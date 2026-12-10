@@ -3378,27 +3378,33 @@ namespace Unbound.Runtime
 
                     if (skinBatch.Count > 0)
                     {
-                        if (skinBatch.Count >= 2)
-                            SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(skinBatch));
-                        else
-                            skinBatch[0].DrawGeometry(out _);
-                        for (int i = 0; i < skinBatch.Count; i++)
+                        try
                         {
-                            var smr = skinBatch[i];
-                            int smrSlot = smr.m_NativeRenderSlot;
-                            if (smrSlot >= 0 && TryPopulateSkinnedNativeDrawTableSlot(table, smrSlot, smr, stamp,
-                                isShadows: true, passTags, rangeLow, rangeHigh, useSortLayer, useQueue, useFrontToBack: false, context))
-                                continue;
-                            if (smrSlot >= 0)
+                            if (skinBatch.Count >= 2)
+                                SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(skinBatch));
+                            else
+                                skinBatch[0].DrawGeometry(out _);
+                            for (int i = 0; i < skinBatch.Count; i++)
                             {
-                                RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)smrSlot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
-                                    ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
-                                table.Populated = true;
+                                var smr = skinBatch[i];
+                                int smrSlot = smr.m_NativeRenderSlot;
+                                if (smrSlot >= 0 && TryPopulateSkinnedNativeDrawTableSlot(table, smrSlot, smr, stamp,
+                                    isShadows: true, passTags, rangeLow, rangeHigh, useSortLayer, useQueue, useFrontToBack: false, context))
+                                    continue;
+                                if (smrSlot >= 0)
+                                {
+                                    RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)smrSlot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
+                                        ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
+                                    table.Populated = true;
+                                }
+                                try { smr.CollectDraws(context, listItems); }
+                                catch (Exception e) { Debug.LogException(e, smr); }
                             }
-                            try { smr.CollectDraws(context, listItems); }
-                            catch (Exception e) { Debug.LogException(e, smr); }
                         }
-                        skinBatch.Clear();
+                        finally
+                        {
+                            skinBatch.Clear();
+                        }
                     }
                 }
             }

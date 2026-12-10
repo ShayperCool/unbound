@@ -704,12 +704,14 @@ namespace UnityEngine
                 return properties;
             var position = ProbeInterpolationPosition(renderer);
             bool isSrpProbe = GraphicsSettings.currentRenderPipeline != null;
+            bool renderingMeasured = Compat.RenderingMeasured;
             var outsideStrategy = GraphicsSettings.lightProbeOutsideHullStrategy;
             var pCache = renderer.m_ProbeLightingCache;
             if (pCache != null
                 && ReferenceEquals(pCache.RenderSet, renderSet)
                 && pCache.SetVersion == renderSet.Version
                 && pCache.IsSrp == isSrpProbe
+                && pCache.RenderingMeasured == renderingMeasured
                 && pCache.OutsideStrategy == outsideStrategy
                 && FloatBits.Same(pCache.Position, position))
             {
@@ -724,9 +726,10 @@ namespace UnityEngine
             pCache.RenderSet = renderSet;
             pCache.SetVersion = renderSet.Version;
             pCache.IsSrp = isSrpProbe;
+            pCache.RenderingMeasured = renderingMeasured;
             pCache.OutsideStrategy = outsideStrategy;
             pCache.Position = position;
-            if (Compat.RenderingMeasured && renderSet.UseAmbientOutsideBounds(position))
+            if (renderingMeasured && renderSet.UseAmbientOutsideBounds(position))
             {
                 pCache.HasResult = false;
                 return properties;
@@ -783,6 +786,7 @@ namespace UnityEngine
             internal ProbeSet RenderSet;
             internal int SetVersion;
             internal bool IsSrp;
+            internal bool RenderingMeasured;
             internal LightProbeOutsideHullStrategy OutsideStrategy;
             internal Vector3 Position;
             internal bool HasResult;
