@@ -232,7 +232,7 @@ namespace UnityEngine
         }
 
         /// <summary>The engine's own check: false for a destroyed behaviour instead of throwing.</summary>
-        internal bool IsActiveAndEnabledNoThrow =>
+        internal virtual bool IsActiveAndEnabledNoThrow =>
             !m_Destroyed && m_Enabled && m_GameObject != null && m_GameObject.ActiveInHierarchyNoThrow;
     }
 }

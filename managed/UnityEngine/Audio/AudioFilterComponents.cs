@@ -625,7 +625,9 @@ namespace Unbound.Runtime
             if (source == null && listener == null) return;
             // Remember an attached script's node. Disabling it immediately afterwards
             // bypasses that existing node rather than undoing creation.
-            if (AudioFilters.IsFilterScript(component))
+            // ComponentAdded runs before Lifecycle.OnComponentAdded activates the script, so
+            // check the script's enabled flag directly (owner active state was checked above).
+            if (AudioFilters.HasFilterScript(component) && ((MonoBehaviour)component).m_Enabled)
             {
                 int id = component.GetInstanceID();
                 if (source != null)

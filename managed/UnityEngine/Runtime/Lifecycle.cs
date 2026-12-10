@@ -299,17 +299,31 @@ namespace Unbound.Runtime
         internal static void OnBehaviourEnabledChanged(Behaviour b, bool enabled)
         {
             var go = b.m_GameObject;
-            if (go == null || go.m_IsPrefabAsset || !go.activeInHierarchy) return;
+            if (go == null || go.m_IsPrefabAsset || !go.activeInHierarchy)
+            {
+                if (b is MonoBehaviour inactiveMb) inactiveMb.m_ActiveAndEnabled = false;
+                return;
+            }
             if (b is MonoBehaviour mb)
             {
-                if (!EditorSession.Runs(mb)) return;
+                if (!EditorSession.Runs(mb))
+                {
+                    mb.m_ActiveAndEnabled = enabled;
+                    return;
+                }
                 if (enabled)
                 {
+                    mb.m_ActiveAndEnabled = true;
                     if (!mb.m_DidAwake) CallAwake(mb);
-                    if (mb.m_Enabled && !mb.m_Destroyed) Enable(mb);
+                    if (mb.m_Enabled && !mb.m_Destroyed && !mb.m_EnabledState && mb.m_GameObject.activeInHierarchy)
+                    {
+                        mb.m_ActiveAndEnabled = true;
+                        Enable(mb);
+                    }
                 }
                 else
                 {
+                    mb.m_ActiveAndEnabled = false;
                     Disable(mb);
                 }
             }
@@ -360,11 +374,21 @@ namespace Unbound.Runtime
             SortByOrder(scripts, Compat.ActivationOrderMeasured ? order : ScriptOrder.Listed);
             foreach (var mb in scripts)
             {
-                if (mb.m_Destroyed || !mb.m_GameObject.activeInHierarchy || !EditorSession.Runs(mb)) continue;
+                if (mb.m_Destroyed || !mb.m_GameObject.activeInHierarchy) continue;
+                if (!EditorSession.Runs(mb))
+                {
+                    mb.m_ActiveAndEnabled = mb.m_Enabled;
+                    continue;
+                }
                 bool wasAwake = mb.m_DidAwake;
+                if (mb.m_Enabled) mb.m_ActiveAndEnabled = true;
                 if (!wasAwake) CallAwake(mb);
                 using var transition = new ActivationTransition(mb.m_GameObject, wasAwake);
-                if (mb.m_Enabled && !mb.m_EnabledState && !mb.m_Destroyed && mb.m_GameObject.activeInHierarchy) Enable(mb);
+                if (mb.m_Enabled && !mb.m_EnabledState && !mb.m_Destroyed && mb.m_GameObject.activeInHierarchy)
+                {
+                    mb.m_ActiveAndEnabled = true;
+                    Enable(mb);
+                }
             }
         }
 
@@ -422,6 +446,7 @@ namespace Unbound.Runtime
                 using var transition = new ActivationTransition(c.m_GameObject, true);
                 if (c is MonoBehaviour mb)
                 {
+                    mb.m_ActiveAndEnabled = false;
                     if (mb.m_Enabled) Disable(mb, includeAwakened: destroying);
                     Coroutines.StopAll(mb);
                 }
@@ -469,6 +494,7 @@ namespace Unbound.Runtime
             if (m.FixedUpdate != null) s_FixedUpdate.Add(mb, m.ExecutionOrder, seq, m.FixedUpdate);
             if (m.OnGUI != null && !IdentityLists.Contains(s_OnGUI, mb)) s_OnGUI.Add(mb);
             if (m.OnRenderObject != null && !IdentityLists.Contains(s_OnRenderObject, mb)) s_OnRenderObject.Add(mb);
+            mb.m_ActiveAndEnabled = true;
             mb.m_EnabledState = true;
             mb.m_DestroyDisableSent = false;
             if (m.OnEnable != null)
@@ -480,6 +506,7 @@ namespace Unbound.Runtime
 
         static void Disable(MonoBehaviour mb, bool includeAwakened = false)
         {
+            mb.m_ActiveAndEnabled = false;
             RemoveFromLists(mb);
             // Ordinary deactivation requires OnEnable. Destruction also notifies an awakened
             // script before OnEnable, exactly once even under callback reentrancy.
@@ -537,7 +564,10 @@ namespace Unbound.Runtime
                     if (behaviour.m_Destroyed || !behaviour.m_Enabled) continue;
                     behaviour.m_Enabled = false;
                     if (Compat.DestroyPhasesMeasured && behaviour is MonoBehaviour mb && mb.m_DidAwake && mb.m_GameObject.activeInHierarchy)
+                    {
+                        mb.m_ActiveAndEnabled = false;
                         Disable(mb, includeAwakened: true);
+                    }
                     else OnBehaviourEnabledChanged(behaviour, false);
                 }
             }
@@ -568,7 +598,10 @@ namespace Unbound.Runtime
         {
             if (c is MonoBehaviour mb)
             {
-                if (mb.isActiveAndEnabled) Disable(mb, includeAwakened: Compat.DestroyPhasesMeasured);
+                bool wasActiveAndEnabled = mb.m_ActiveAndEnabled;
+                mb.m_ActiveAndEnabled = false;
+                if (wasActiveAndEnabled || (Compat.DestroyPhasesMeasured && mb.m_Enabled && mb.m_DidAwake && mb.m_GameObject != null && mb.m_GameObject.ActiveInHierarchyNoThrow))
+                    Disable(mb, includeAwakened: Compat.DestroyPhasesMeasured);
                 else RemoveFromLists(mb);
                 if (s_PendingStart.Count > 0) IdentityLists.Remove(s_PendingStart, mb);
                 Coroutines.StopAll(mb);

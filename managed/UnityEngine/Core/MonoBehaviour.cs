@@ -8,27 +8,43 @@ namespace UnityEngine
 {
     public partial class MonoBehaviour : Behaviour
     {
-        const byte MbFlagDidAwake = 1 << 0;
-        const byte MbFlagEnabledState = 1 << 1;
-        const byte MbFlagDestroyDisableSent = 1 << 2;
-        const byte MbFlagDidStart = 1 << 3;
-        const byte MbFlagTrackedWillRender = 1 << 4;
-        const byte MbFlagUseGUILayout = 1 << 5;
-        const byte MbFlagRunInEditMode = 1 << 6;
-        const byte MbFlagHasDestroyToken = 1 << 7;
+        const ushort MbFlagDidAwake = 1 << 0;
+        const ushort MbFlagEnabledState = 1 << 1;
+        const ushort MbFlagDestroyDisableSent = 1 << 2;
+        const ushort MbFlagDidStart = 1 << 3;
+        const ushort MbFlagTrackedWillRender = 1 << 4;
+        const ushort MbFlagUseGUILayout = 1 << 5;
+        const ushort MbFlagRunInEditMode = 1 << 6;
+        const ushort MbFlagHasDestroyToken = 1 << 7;
+        const ushort MbFlagActiveAndEnabled = 1 << 8;
 
-        byte m_MbFlags = MbFlagUseGUILayout;
+        ushort m_MbFlags = MbFlagUseGUILayout;
         static ConditionalWeakTable<MonoBehaviour, CancellationTokenSource> s_DestroyTokens;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        bool GetMbFlag(byte mask) => (m_MbFlags & mask) != 0;
+        bool GetMbFlag(ushort mask) => (m_MbFlags & mask) != 0;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        void SetMbFlag(byte mask, bool value)
+        void SetMbFlag(ushort mask, bool value)
         {
             if (value) m_MbFlags |= mask;
-            else m_MbFlags &= (byte)~mask;
+            else m_MbFlags &= (ushort)~mask;
         }
+
+        /// <summary>Whether this MonoBehaviour is currently in its active-and-enabled lifecycle
+        /// state: false before its own activation turn (e.g. while an ancestor Canvas sends
+        /// OnCanvasHierarchyChanged before child scripts awake/enable), true from its activation
+        /// turn while enabled and active in hierarchy, and false once disabled, deactivated, or
+        /// destroyed.</summary>
+        internal bool m_ActiveAndEnabled
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagActiveAndEnabled);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagActiveAndEnabled, value);
+        }
+
+        internal override bool IsActiveAndEnabledNoThrow => !m_Destroyed && m_ActiveAndEnabled;
 
         internal bool m_DidAwake
         {
