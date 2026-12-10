@@ -9,6 +9,38 @@ using UnityEngine;
 
 namespace Unbound.Host;
 
+public sealed class EditCompileReloadRequest
+{
+    public CompileRequest Compile { get; set; } = new();
+    public List<AssemblyConfig> Assemblies { get; set; } = new();
+    public Dictionary<string, int> ExecutionOrders { get; set; } = new();
+    public bool Reload { get; set; } = true;
+    public bool Force { get; set; }
+}
+
+public sealed class EditCompileDiagnostic
+{
+    public string File { get; set; } = "";
+    public int Line { get; set; }
+    public int Column { get; set; }
+    public string Severity { get; set; } = "error";
+    public string Code { get; set; } = "";
+    public string Message { get; set; } = "";
+}
+
+public sealed class EditCompileReloadResponse
+{
+    public string Status { get; set; } = "";
+    public bool Reloaded { get; set; }
+    public int ErrorCount { get; set; }
+    public int WarningCount { get; set; }
+    public List<EditCompileDiagnostic> Diagnostics { get; set; } = new();
+    public List<string> CompiledAssemblies { get; set; } = new();
+    public long DurationMs { get; set; }
+    public long SessionGeneration { get; set; }
+    public string? Message { get; set; }
+}
+
 public sealed class HotReloadRequest
 {
     public CompileRequest Compile { get; set; } = new();
@@ -48,10 +80,176 @@ internal static class HotReload
     /// metadata of the deltas applied to it, in order.</summary>
     static readonly Dictionary<string, (byte[] Image, List<byte[]> Deltas)> s_Applied = new();
 
+    static string s_FacadeDir = "";
+    static string s_FrameworkDir = "";
+
+    internal static void RememberStartupSearchDirs(string facadeDir, string frameworkDir)
+    {
+        s_FacadeDir = facadeDir ?? "";
+        s_FrameworkDir = frameworkDir ?? "";
+    }
+
     internal static void ResetSessions()
     {
         s_Enc.Reset();
         s_Applied.Clear();
+    }
+
+    /// <summary>Compiles project scripts and, when requested in Edit mode, performs an in-process
+    /// collectible domain reload while preserving all open scenes (including unsaved edits and
+    /// dirty flags) so the Rust MCP transport never drops.</summary>
+    internal static EditCompileReloadResponse CompileAndReloadInProcess(CompilerService compiler, EditCompileReloadRequest request)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var compiled = compiler.Compile(request.Compile);
+        RaiseCompilationEvents(compiled, request.Force || request.Reload, request.Compile);
+
+        var response = new EditCompileReloadResponse();
+        var compiledByName = new Dictionary<string, AssemblyResult>(StringComparer.Ordinal);
+        bool anyRebuilt = false;
+        foreach (var asm in compiled.Assemblies)
+        {
+            compiledByName[asm.Name] = asm;
+            if (asm.Status == "compiled" || asm.Status == "cached")
+            {
+                response.CompiledAssemblies.Add(asm.Name);
+                if (!Loaded.TryGetValue(asm.Name, out var oldDll) || !string.Equals(oldDll, asm.Dll, StringComparison.Ordinal))
+                    anyRebuilt = true;
+            }
+            foreach (var err in asm.Errors)
+            {
+                response.ErrorCount++;
+                response.Diagnostics.Add(new EditCompileDiagnostic
+                {
+                    File = err.File ?? "",
+                    Line = err.Line,
+                    Column = err.Column,
+                    Severity = "error",
+                    Code = err.Id ?? "",
+                    Message = err.Message ?? "",
+                });
+            }
+            foreach (var warn in asm.WarningList)
+            {
+                response.WarningCount++;
+                response.Diagnostics.Add(new EditCompileDiagnostic
+                {
+                    File = warn.File ?? "",
+                    Line = warn.Line,
+                    Column = warn.Column,
+                    Severity = "warning",
+                    Code = warn.Id ?? "",
+                    Message = warn.Message ?? "",
+                });
+            }
+        }
+
+        if (compiled.Failed > 0 || response.ErrorCount > 0)
+        {
+            UnityEditor.EditorApplication.ClearScriptReloadRequest();
+            response.Status = "compile-errors";
+            response.DurationMs = watch.ElapsedMilliseconds;
+            response.SessionGeneration = EditorSession.SessionGeneration;
+            return response;
+        }
+
+        bool shouldReload = request.Reload && (anyRebuilt || request.Force || request.Assemblies.Count != Loaded.Count);
+        if (shouldReload && EditorSession.IsPlaying)
+        {
+            response.Status = "compiled-reload-deferred-playmode";
+            response.Message = "Compilation succeeded; stop Play mode to reload the script domain.";
+            response.DurationMs = watch.ElapsedMilliseconds;
+            response.SessionGeneration = EditorSession.SessionGeneration;
+            return response;
+        }
+
+        if (shouldReload && GameDomain.CanReloadCollectible)
+        {
+            var updated = new List<GameAssembly>(request.Assemblies.Count);
+            foreach (var a in request.Assemblies)
+            {
+                string dll = a.Dll;
+                string pdb = a.Pdb;
+                if (compiledByName.TryGetValue(a.Name, out var res) && !string.IsNullOrEmpty(res.Dll))
+                {
+                    dll = res.Dll;
+                    pdb = Path.ChangeExtension(dll, ".pdb") ?? "";
+                }
+                var ga = new GameAssembly
+                {
+                    Name = a.Name,
+                    Dll = dll,
+                    Pdb = pdb,
+                    PluginGuid = a.PluginGuid,
+                    SourcePath = a.SourcePath,
+                    Editor = a.Editor,
+                    Sources = a.Sources.ToArray(),
+                    Defines = a.Defines.ToArray(),
+                    References = a.References.ToArray(),
+                    CompiledReferences = a.CompiledReferences.ToArray(),
+                    Asmdef = a.Asmdef ?? "",
+                    RootNamespace = a.RootNamespace ?? "",
+                    AllowUnsafe = a.AllowUnsafe,
+                    ResponseFile = a.ResponseFile,
+                    ResponseFileDefines = a.ResponseFileDefines?.ToArray(),
+                };
+                foreach (var s in a.Scripts) ga.Scripts.Add((s.ClassName ?? s.FileName, s.Guid, s.Namespace, s.FileName));
+                updated.Add(ga);
+            }
+
+            var searchDirs = new List<string> { Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location)!, s_FacadeDir };
+            foreach (var a in updated)
+                if (!string.IsNullOrEmpty(a.Dll)) searchDirs.Add(Path.GetDirectoryName(a.Dll)!);
+            if (!string.IsNullOrEmpty(s_FrameworkDir)) searchDirs.Add(s_FrameworkDir);
+            searchDirs.Add(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+            AccessChecks.SetSearchDirectories(
+                searchDirs.Where(d => !string.IsNullOrEmpty(d)).Distinct(),
+                updated.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
+
+            var snapshot = EditorSession.CaptureOpenScenesSnapshot("DomainReloadSnapshots");
+            EditMcpBridge.CloseAllPrefabEditSessions(save: false);
+            try
+            {
+                UnityEditor.AssemblyReloadEvents.RaiseBefore();
+                foreach (var scene in SceneRegistry.Loaded.ToArray())
+                {
+                    if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                    foreach (var root in scene.Roots.ToArray())
+                        if (root != null) UnityEngine.Object.DestroyImmediate(root);
+                }
+                SceneRegistry.ClearPlayModeScenes();
+
+                if (request.ExecutionOrders != null && request.ExecutionOrders.Count > 0)
+                    GameDomain.SetExecutionOrders(request.ExecutionOrders);
+                UnityEditor.EditStartupDomainReload.ReloadInProcess(collectible: true, updated);
+
+                Loaded.Clear();
+                ResetSessions();
+                foreach (var a in updated)
+                    if (a.PluginGuid == null && !string.IsNullOrEmpty(a.Dll)) Loaded[a.Name] = a.Dll;
+
+                UnityEditor.EditorInitialization.LoadEditorDomain();
+            }
+            finally
+            {
+                EditorSession.RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true);
+                AccessChecks.ReleaseResolved();
+                compiler.ReleaseMemory();
+            }
+            EditorSession.BumpSessionGeneration();
+            UnityEditor.EditorApplication.ClearScriptReloadRequest();
+            response.Reloaded = true;
+            response.Status = "reloaded";
+        }
+        else
+        {
+            compiler.ReleaseMemory();
+            response.Status = anyRebuilt ? "compiled" : "unchanged";
+        }
+
+        response.DurationMs = watch.ElapsedMilliseconds;
+        response.SessionGeneration = EditorSession.SessionGeneration;
+        return response;
     }
 
     internal static HotReloadResponse Run(CompilerService compiler, HotReloadRequest request)

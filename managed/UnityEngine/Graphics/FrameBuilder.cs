@@ -1095,6 +1095,107 @@ namespace Unbound.Runtime
         internal static void BeginCameraRendering() => s_CameraRenderings++;
         internal static void EndCameraRendering() => s_CameraRenderings--;
 
+        /// <summary>Renders a single Edit-mode frame to the live screen using the Editor Scene Camera
+        /// (plus optional world-space grid and gizmos), without running Play-mode gameplay loops.</summary>
+        internal static void RenderEditView(Camera editCamera)
+        {
+            if (editCamera == null) return;
+            RenderWorldNative.InvalidateDynamicSync();
+            InDrawingFrame = true;
+            Camera.Internal_SetCurrent(null);
+            s_DrawDescriptions.Clear();
+            s_CameraCount = s_DrawCount = 0;
+            Screen.BeginRendering();
+            GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
+            GfxStream.SyncDefaultRenderingLayer();
+            EmitLightingGlobals();
+            EmitFrameGlobals();
+            ReflectionProbe.UpdateRealtime();
+
+            var single = new List<Camera>(1) { editCamera };
+            bool srp = RenderPipelineCameras(single);
+            if (srp) s_CameraCount += 1;
+            else
+            {
+                PlanScreenStacks(single);
+                RenderCamera(editCamera, true);
+                s_StackNeeds.Clear();
+                s_SingleSampleStacks.Clear();
+            }
+            EndScreenStack();
+            EndFrameMotion();
+            GraphicsFences.MarkSubmitted(synchronous: false);
+            GfxStream.EndFrame();
+            Immediate.Queued.Clear();
+            Culling.EndFrame();
+            RenderTexture.CollectTemporaries();
+            InDrawingFrame = false;
+        }
+
+        /// <summary>Renders a list of cameras into an explicit offscreen <see cref="RenderTexture"/>
+        /// for on-demand MCP screenshot captures (works in both windowed and headless GPU modes).</summary>
+        internal static void RenderCamerasToTarget(List<Camera> cameras, RenderTexture target, bool drawOverlayCanvases)
+        {
+            if (target == null) return;
+            RenderWorldNative.InvalidateDynamicSync();
+            bool prevInDrawing = InDrawingFrame;
+            var prevActive = RenderTexture.SaveActive();
+            var prevCamera = Camera.current;
+            var prevStream = GfxStream.Current;
+            InDrawingFrame = true;
+            try
+            {
+                GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
+                GfxStream.SyncDefaultRenderingLayer();
+                EmitLightingGlobals();
+                EmitFrameGlobals();
+
+                var savedTargets = new RenderTexture[cameras.Count];
+                for (int i = 0; i < cameras.Count; i++)
+                {
+                    savedTargets[i] = cameras[i].targetTexture;
+                    cameras[i].targetTexture = target;
+                }
+                try
+                {
+                    if (cameras.Count == 0)
+                    {
+                        RenderTexture.active = target;
+                        GL.Clear(true, true, new Color(0.14f, 0.16f, 0.20f, 1f));
+                    }
+                    else
+                    {
+                        bool srp = RenderPipelineCameras(cameras);
+                        if (!srp)
+                        {
+                            for (int i = 0; i < cameras.Count; i++)
+                                RenderCamera(cameras[i], automatic: false, restoreActive: true);
+                        }
+                    }
+                    if (drawOverlayCanvases)
+                    {
+                        RenderTexture.active = target;
+                        DrawOverlayCanvases(null);
+                    }
+                }
+                finally
+                {
+                    for (int i = 0; i < cameras.Count; i++)
+                        cameras[i].targetTexture = savedTargets[i];
+                }
+                GfxStream.Flush();
+                Immediate.Queued.Clear();
+                Culling.EndFrame();
+            }
+            finally
+            {
+                Camera.Internal_SetCurrent(prevCamera);
+                RenderTexture.RestoreActive(prevActive);
+                GfxStream.Restore(prevStream);
+                InDrawingFrame = prevInDrawing;
+            }
+        }
+
         static void Render()
         {
             RenderWorldNative.InvalidateDynamicSync();
@@ -5891,13 +5992,16 @@ namespace Unbound.Runtime
                 var lateTarget = msaaTarget != null ? sceneTarget : cameraTarget;
                 RunEvent(camera, CameraEvent.AfterImageEffects, lateTarget);
                 RunEvent(camera, CameraEvent.AfterEverything, lateTarget);
-                if (automatic && onScreen && Gizmos.GameViewEnabled)
+                if ((automatic && onScreen && Gizmos.GameViewEnabled) || EditModeView.IsRenderingEditorCamera(camera))
                 {
                     var savedGizmoState = GfxStream.Current;
                     GfxStream.SetTarget(lateTarget != null ? TextureHandles.Of(lateTarget) : 0);
                     GfxStream.Camera(context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
                     GfxStream.Viewport(viewport);
-                    Gizmos.Render(camera);
+                    if (EditModeView.IsRenderingEditorCamera(camera))
+                        EditModeView.DrawOverlay(camera);
+                    else
+                        Gizmos.Render(camera);
                     GfxStream.Restore(savedGizmoState);
                 }
                 ResolveIntermediate();

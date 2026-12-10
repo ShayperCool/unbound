@@ -138,15 +138,21 @@ namespace UnityEditor
 
         /// <summary>Performs the Edit-startup-to-Play domain reload in process. Returns true when
         /// the old collectible load context was verified collected (or there was none to collect).</summary>
-        internal static bool Reload()
+        internal static bool Reload() => ReloadInProcess(collectible: false, updatedAssemblies: null);
+
+        /// <summary>Performs an in-process domain reload of the collectible <see cref="GameDomain"/>,
+        /// optionally replacing the assembly list with freshly compiled outputs. Keeping
+        /// <paramref name="collectible"/> true allows repeated reloads across Edit/Play transitions
+        /// and script recompilations in interactive Edit mode without restarting the process.</summary>
+        internal static bool ReloadInProcess(bool collectible, List<GameAssembly> updatedAssemblies = null)
         {
             if (!GameDomain.CanReloadCollectible) return true;
             var captured = CaptureAndEvict(out var weak, out int oldGeneration);
             bool collected = WaitForUnload(weak);
             Unbound.MonoGCHandle.FinishDomainUnload(oldGeneration, freeHandles: collected);
             if (!collected)
-                Debug.LogWarning("Unbound: the Edit-mode startup game domain stayed referenced after reload; Play mode continues with a fresh domain.");
-            GameDomain.ReloadAfterUnload(collectible: false);
+                Debug.LogWarning("Unbound: the previous collectible game domain stayed referenced after reload; continuing with a fresh domain.");
+            GameDomain.ReloadAfterUnload(collectible: collectible, updatedAssemblies: updatedAssemblies);
             RestoreCapturedAssets(captured);
             try { RenderPipelineManager.ActivateConfiguredPipelineTag(); }
             catch (Exception e) { Debug.LogException(e); }

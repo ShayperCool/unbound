@@ -1,0 +1,484 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using UnityEditor;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+namespace Unbound.Runtime
+{
+    internal static partial class EditMcpBridge
+    {
+        // ── Section 6a: Assets & Importers ────────────────────────────────────────────────────
+
+        static JsonNode HandleAssetList(JsonElement args)
+        {
+            string folder = GetString(args, "folder", "Assets")?.Replace('\\', '/').TrimEnd('/') ?? "Assets";
+            string pattern = GetString(args, "pattern");
+            string typeFilter = GetString(args, "type");
+            int offset = Math.Max(0, GetInt(args, "offset") ?? 0);
+            int limit = Math.Clamp(GetInt(args, "limit") ?? 200, 1, 5000);
+
+            Regex globRegex = !string.IsNullOrEmpty(pattern) ? GlobToRegex(pattern) : null;
+            var allPaths = AssetDatabase.GetAllAssetPaths();
+            var filtered = new List<string>();
+            string prefix = string.IsNullOrEmpty(folder) ? "" : folder + "/";
+
+            foreach (var p in allPaths)
+            {
+                if (string.IsNullOrEmpty(p)) continue;
+                if (!string.IsNullOrEmpty(folder)
+                    && !string.Equals(p, folder, StringComparison.OrdinalIgnoreCase)
+                    && !p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (globRegex != null && !globRegex.IsMatch(p) && !globRegex.IsMatch(Path.GetFileName(p)))
+                    continue;
+                if (!string.IsNullOrEmpty(typeFilter))
+                {
+                    var mainType = AssetDatabase.GetMainAssetTypeAtPath(p);
+                    if (mainType == null
+                        || (!string.Equals(mainType.Name, typeFilter, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(mainType.FullName, typeFilter, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                }
+                filtered.Add(p);
+            }
+            filtered.Sort(StringComparer.OrdinalIgnoreCase);
+
+            var arr = new JsonArray();
+            int end = Math.Min(filtered.Count, offset + limit);
+            for (int i = offset; i < end; i++)
+            {
+                var p = filtered[i];
+                var t = AssetDatabase.GetMainAssetTypeAtPath(p);
+                arr.Add(new JsonObject
+                {
+                    ["path"] = p,
+                    ["guid"] = AssetDatabase.AssetPathToGUID(p),
+                    ["type"] = t?.Name ?? (AssetDatabase.IsValidFolder(p) ? "DefaultAsset" : "Object"),
+                    ["isFolder"] = AssetDatabase.IsValidFolder(p),
+                });
+            }
+
+            return new JsonObject
+            {
+                ["total"] = filtered.Count,
+                ["offset"] = offset,
+                ["limit"] = limit,
+                ["assets"] = arr,
+            };
+        }
+
+        static JsonNode HandleAssetFind(JsonElement args)
+        {
+            string guidArg = GetString(args, "guid");
+            if (!string.IsNullOrEmpty(guidArg))
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guidArg);
+                var single = new JsonArray();
+                if (!string.IsNullOrEmpty(path))
+                    single.Add(BuildAssetSummary(path, guidArg));
+                return new JsonObject
+                {
+                    ["total"] = single.Count,
+                    ["offset"] = 0,
+                    ["limit"] = 1,
+                    ["assets"] = single,
+                };
+            }
+
+            var filterParts = new List<string>();
+            if (GetString(args, "query") is string q && !string.IsNullOrEmpty(q)) filterParts.Add(q);
+            if (GetString(args, "type") is string t && !string.IsNullOrEmpty(t)) filterParts.Add("t:" + t);
+            if (TryProp(args, "labels", out var labelsEl) && labelsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var l in labelsEl.EnumerateArray())
+                    if (l.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(l.GetString()))
+                        filterParts.Add("l:" + l.GetString());
+            }
+
+            string[] folders = null;
+            if (TryProp(args, "folders", out var foldersEl) && foldersEl.ValueKind == JsonValueKind.Array)
+            {
+                folders = foldersEl.EnumerateArray()
+                    .Where(e => e.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(e.GetString()))
+                    .Select(e => e.GetString().Replace('\\', '/'))
+                    .ToArray();
+            }
+            else if (GetString(args, "folder") is string singleFolder && !string.IsNullOrEmpty(singleFolder))
+            {
+                folders = new[] { singleFolder.Replace('\\', '/') };
+            }
+
+            string filter = string.Join(" ", filterParts);
+            var guids = folders != null && folders.Length > 0
+                ? AssetDatabase.FindAssets(filter, folders)
+                : AssetDatabase.FindAssets(filter);
+
+            int offset = Math.Max(0, GetInt(args, "offset") ?? 0);
+            int limit = Math.Clamp(GetInt(args, "limit") ?? 200, 1, 5000);
+            var results = new JsonArray();
+            int end = Math.Min(guids.Length, offset + limit);
+            for (int i = offset; i < end; i++)
+            {
+                var p = AssetDatabase.GUIDToAssetPath(guids[i]);
+                if (!string.IsNullOrEmpty(p))
+                    results.Add(BuildAssetSummary(p, guids[i]));
+            }
+
+            return new JsonObject
+            {
+                ["total"] = guids.Length,
+                ["offset"] = offset,
+                ["limit"] = limit,
+                ["assets"] = results,
+            };
+        }
+
+        static JsonNode HandleAssetInfo(JsonElement args)
+        {
+            string path = GetString(args, "path")?.Replace('\\', '/');
+            string guid = GetString(args, "guid");
+            if (string.IsNullOrEmpty(path) && !string.IsNullOrEmpty(guid))
+                path = AssetDatabase.GUIDToAssetPath(guid);
+            if (string.IsNullOrEmpty(path))
+                throw new McpError("invalid_argument", "Provide 'path' or 'guid'.");
+            if (!AssetDatabase.AssetPathExists(path))
+                throw new McpError("not_found", $"Asset '{path}' does not exist.");
+
+            guid ??= AssetDatabase.AssetPathToGUID(path);
+            var info = BuildAssetSummary(path, guid);
+            var importer = AssetImporter.GetAtPath(path);
+            info["importerType"] = importer?.GetType().FullName;
+
+            var mainAsset = AssetDatabase.LoadMainAssetAtPath(path);
+            var labelsArr = new JsonArray();
+            if (mainAsset != null)
+            {
+                foreach (var label in AssetDatabase.GetLabels(mainAsset))
+                    labelsArr.Add(label);
+            }
+            info["labels"] = labelsArr;
+
+            if (GetBool(args, "includeDependencies") ?? true)
+            {
+                bool recursive = GetBool(args, "recursiveDependencies") ?? true;
+                var depsArr = new JsonArray();
+                foreach (var dep in AssetDatabase.GetDependencies(path, recursive))
+                    if (!string.Equals(dep, path, StringComparison.OrdinalIgnoreCase))
+                        depsArr.Add(dep);
+                info["dependencies"] = depsArr;
+            }
+            return info;
+        }
+
+        static JsonObject BuildAssetSummary(string path, string guid)
+        {
+            var mainType = AssetDatabase.GetMainAssetTypeAtPath(path);
+            return new JsonObject
+            {
+                ["path"] = path,
+                ["guid"] = guid ?? AssetDatabase.AssetPathToGUID(path),
+                ["type"] = mainType?.FullName ?? mainType?.Name ?? (AssetDatabase.IsValidFolder(path) ? "UnityEditor.DefaultAsset" : "UnityEngine.Object"),
+                ["shortType"] = mainType?.Name ?? (AssetDatabase.IsValidFolder(path) ? "DefaultAsset" : "Object"),
+                ["isFolder"] = AssetDatabase.IsValidFolder(path),
+            };
+        }
+
+        static JsonNode HandleAssetCreate(JsonElement args)
+        {
+            RequireEditMode("asset_create");
+            string kind = RequireString(args, "kind").ToLowerInvariant();
+            string path = RequireString(args, "path").Replace('\\', '/');
+            bool overwrite = GetBool(args, "overwrite") ?? false;
+
+            if (!path.StartsWith("Assets/", StringComparison.Ordinal) && !path.StartsWith("Packages/", StringComparison.Ordinal))
+                throw new McpError("invalid_argument", $"Asset path '{path}' must start with 'Assets/' or 'Packages/'.");
+
+            switch (kind)
+            {
+                case "folder":
+                {
+                    var guid = EnsureFolderPath(path);
+                    return new JsonObject
+                    {
+                        ["created"] = true,
+                        ["kind"] = "folder",
+                        ["path"] = path,
+                        ["guid"] = guid,
+                    };
+                }
+                case "material":
+                {
+                    if (!path.EndsWith(".mat", StringComparison.OrdinalIgnoreCase))
+                        throw new McpError("invalid_argument", "Material path must end with '.mat'.");
+                    EnsureParentFolderExists(path);
+                    if (overwrite && AssetDatabase.AssetPathExists(path)) AssetDatabase.DeleteAsset(path);
+                    string shaderName = GetString(args, "shader", "Standard");
+                    var shader = Shader.Find(shaderName);
+                    if (shader == null)
+                        throw new McpError("not_found", $"Shader '{shaderName}' was not found.");
+                    var mat = new Material(shader) { name = Path.GetFileNameWithoutExtension(path) };
+                    AssetDatabase.CreateAsset(mat, path);
+                    AssetDatabase.SaveAssets();
+                    return BuildAssetSummary(path, AssetDatabase.AssetPathToGUID(path));
+                }
+                case "scriptableobject":
+                {
+                    if (!path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase))
+                        throw new McpError("invalid_argument", "ScriptableObject path must end with '.asset'.");
+                    string typeName = RequireString(args, "typeName");
+                    var type = ResolveType(typeName, typeof(ScriptableObject));
+                    if (type.IsAbstract)
+                        throw new McpError("invalid_argument", $"Cannot create abstract ScriptableObject '{type.FullName}'.");
+                    EnsureParentFolderExists(path);
+                    if (overwrite && AssetDatabase.AssetPathExists(path)) AssetDatabase.DeleteAsset(path);
+                    var inst = ScriptableObject.CreateInstance(type);
+                    if (inst == null)
+                        throw new McpError("invalid_operation", $"Failed to instantiate ScriptableObject '{type.FullName}'.");
+                    inst.name = Path.GetFileNameWithoutExtension(path);
+                    AssetDatabase.CreateAsset(inst, path);
+                    AssetDatabase.SaveAssets();
+                    return BuildAssetSummary(path, AssetDatabase.AssetPathToGUID(path));
+                }
+                case "animationclip":
+                {
+                    if (!path.EndsWith(".anim", StringComparison.OrdinalIgnoreCase))
+                        throw new McpError("invalid_argument", "AnimationClip path must end with '.anim'.");
+                    EnsureParentFolderExists(path);
+                    if (overwrite && AssetDatabase.AssetPathExists(path)) AssetDatabase.DeleteAsset(path);
+                    var clip = new AnimationClip { name = Path.GetFileNameWithoutExtension(path) };
+                    AssetDatabase.CreateAsset(clip, path);
+                    AssetDatabase.SaveAssets();
+                    return BuildAssetSummary(path, AssetDatabase.AssetPathToGUID(path));
+                }
+                case "prefab":
+                {
+                    if (!path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                        throw new McpError("invalid_argument", "Prefab path must end with '.prefab'.");
+                    EnsureParentFolderExists(path);
+                    var temp = new GameObject(Path.GetFileNameWithoutExtension(path));
+                    try
+                    {
+                        var saved = PrefabUtility.SaveAsPrefabAsset(temp, path, out bool ok);
+                        if (!ok || saved == null)
+                            throw new McpError("save_failed", $"Failed to create prefab '{path}'.");
+                    }
+                    finally { Object.DestroyImmediate(temp); }
+                    return BuildAssetSummary(path, AssetDatabase.AssetPathToGUID(path));
+                }
+                case "script":
+                case "text":
+                {
+                    EnsureParentFolderExists(path);
+                    var full = Path.Combine(ProjectInfo.ProjectPath, path);
+                    if (!overwrite && File.Exists(full))
+                        throw new McpError("already_exists", $"File '{path}' already exists. Pass overwrite: true to replace it.");
+                    string contents = GetString(args, "contents");
+                    if (contents == null)
+                    {
+                        string clsName = Path.GetFileNameWithoutExtension(path);
+                        contents = kind == "script"
+                            ? $"using UnityEngine;\n\npublic class {clsName} : MonoBehaviour\n{{\n}}\n"
+                            : "";
+                    }
+                    File.WriteAllText(full, contents);
+                    AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+                    return BuildAssetSummary(path, AssetDatabase.AssetPathToGUID(path));
+                }
+                default:
+                    throw new McpError("invalid_argument", $"Unsupported asset kind '{kind}'. Expected folder, material, scriptableObject, script, animationClip, prefab, or text.");
+            }
+        }
+
+        static JsonNode HandleAssetCopy(JsonElement args)
+        {
+            RequireEditMode("asset_copy");
+            string src = RequireString(args, "sourcePath").Replace('\\', '/');
+            string dst = RequireString(args, "destPath").Replace('\\', '/');
+            if (!AssetDatabase.AssetPathExists(src))
+                throw new McpError("not_found", $"Source asset '{src}' does not exist.");
+            EnsureParentFolderExists(dst);
+            if (!AssetDatabase.CopyAsset(src, dst))
+                throw new McpError("invalid_operation", $"Failed to copy asset '{src}' to '{dst}'.");
+            return BuildAssetSummary(dst, AssetDatabase.AssetPathToGUID(dst));
+        }
+
+        static JsonNode HandleAssetMove(JsonElement args)
+        {
+            RequireEditMode("asset_move");
+            string src = RequireString(args, "sourcePath").Replace('\\', '/');
+            string dst = RequireString(args, "destPath").Replace('\\', '/');
+            if (!AssetDatabase.AssetPathExists(src))
+                throw new McpError("not_found", $"Source asset '{src}' does not exist.");
+            EnsureParentFolderExists(dst);
+            string err = AssetDatabase.MoveAsset(src, dst);
+            if (!string.IsNullOrEmpty(err))
+                throw new McpError("invalid_operation", $"Failed to move asset '{src}' to '{dst}': {err}");
+            return BuildAssetSummary(dst, AssetDatabase.AssetPathToGUID(dst));
+        }
+
+        static JsonNode HandleAssetDelete(JsonElement args)
+        {
+            RequireEditMode("asset_delete");
+            string path = RequireString(args, "path").Replace('\\', '/');
+            if (!AssetDatabase.AssetPathExists(path))
+                throw new McpError("not_found", $"Asset '{path}' does not exist.");
+            if (!AssetDatabase.DeleteAsset(path))
+                throw new McpError("invalid_operation", $"Failed to delete asset '{path}'.");
+            return new JsonObject
+            {
+                ["deleted"] = true,
+                ["path"] = path,
+            };
+        }
+
+        static JsonNode HandleAssetPropertyGet(JsonElement args)
+        {
+            string path = RequireString(args, "path").Replace('\\', '/');
+            var asset = AssetDatabase.LoadMainAssetAtPath(path);
+            if (asset == null)
+                throw new McpError("not_found", $"Could not load asset at '{path}'.");
+            return ReadSerializedProperties(asset, GetString(args, "propertyPath"));
+        }
+
+        static JsonNode HandleAssetPropertySet(JsonElement args)
+        {
+            RequireEditMode("asset_property_set");
+            string path = RequireString(args, "path").Replace('\\', '/');
+            var asset = AssetDatabase.LoadMainAssetAtPath(path);
+            if (asset == null)
+                throw new McpError("not_found", $"Could not load asset at '{path}'.");
+            string propPath = RequireString(args, "propertyPath");
+            if (!TryProp(args, "value", out var valEl))
+                throw new McpError("invalid_argument", "Missing required parameter 'value'.");
+
+            var result = WriteSerializedProperty(asset, propPath, valEl, withUndo: true);
+            EditorUtility.SetDirty(asset);
+            AssetDatabase.SaveAssetIfDirty(asset);
+            result["assetPath"] = path;
+            return result;
+        }
+
+        static JsonNode HandleImporterGet(JsonElement args)
+        {
+            string path = RequireString(args, "path").Replace('\\', '/');
+            var importer = AssetImporter.GetAtPath(path);
+            if (importer == null)
+                throw new McpError("not_found", $"No AssetImporter found for '{path}'.");
+            var res = ReadSerializedProperties(importer, GetString(args, "propertyPath"));
+            res["assetPath"] = path;
+            res["importerType"] = importer.GetType().FullName;
+            return res;
+        }
+
+        static JsonNode HandleImporterSet(JsonElement args)
+        {
+            RequireEditMode("importer_set");
+            string path = RequireString(args, "path").Replace('\\', '/');
+            var importer = AssetImporter.GetAtPath(path);
+            if (importer == null)
+                throw new McpError("not_found", $"No AssetImporter found for '{path}'.");
+            bool reimport = GetBool(args, "reimport") ?? true;
+
+            var updatedPaths = new JsonArray();
+            using (var so = new SerializedObject(importer))
+            {
+                so.Update();
+                if (TryProp(args, "properties", out var propsObj) && propsObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var kv in propsObj.EnumerateObject())
+                    {
+                        var prop = so.FindProperty(kv.Name);
+                        if (prop == null)
+                            throw new McpError("not_found", $"Importer property '{kv.Name}' not found on {importer.GetType().Name}.");
+                        ApplyJsonToProperty(prop, kv.Value, kv.Name);
+                        updatedPaths.Add(kv.Name);
+                    }
+                }
+                else
+                {
+                    string propPath = RequireString(args, "propertyPath");
+                    if (!TryProp(args, "value", out var valEl))
+                        throw new McpError("invalid_argument", "Provide 'properties' object or 'propertyPath' + 'value'.");
+                    var prop = so.FindProperty(propPath);
+                    if (prop == null)
+                        throw new McpError("not_found", $"Importer property '{propPath}' not found on {importer.GetType().Name}.");
+                    ApplyJsonToProperty(prop, valEl, propPath);
+                    updatedPaths.Add(propPath);
+                }
+                so.ApplyModifiedProperties();
+            }
+
+            if (reimport) importer.SaveAndReimport();
+            else AssetDatabase.WriteImportSettingsIfDirty(path);
+
+            return new JsonObject
+            {
+                ["assetPath"] = path,
+                ["importerType"] = importer.GetType().FullName,
+                ["reimported"] = reimport,
+                ["updated"] = updatedPaths,
+            };
+        }
+
+        static JsonNode HandleAssetRefresh(JsonElement args)
+        {
+            AssetDatabase.Refresh(ImportAssetOptions.Default);
+            return new JsonObject
+            {
+                ["refreshed"] = true,
+            };
+        }
+
+        static JsonNode HandleAssetReimport(JsonElement args)
+        {
+            string path = RequireString(args, "path").Replace('\\', '/');
+            if (!AssetDatabase.AssetPathExists(path))
+                throw new McpError("not_found", $"Asset '{path}' does not exist.");
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+            return BuildAssetSummary(path, AssetDatabase.AssetPathToGUID(path));
+        }
+
+        internal static void EnsureParentFolderExists(string assetPath)
+        {
+            var normalized = assetPath.Replace('\\', '/');
+            int slash = normalized.LastIndexOf('/');
+            if (slash > 0) EnsureFolderPath(normalized.Substring(0, slash));
+        }
+
+        internal static string EnsureFolderPath(string folderPath)
+        {
+            var normalized = folderPath.Replace('\\', '/').TrimEnd('/');
+            if (AssetDatabase.IsValidFolder(normalized))
+                return AssetDatabase.AssetPathToGUID(normalized);
+
+            var parts = normalized.Split('/');
+            if (parts.Length == 0 || (parts[0] != "Assets" && parts[0] != "Packages"))
+                throw new McpError("invalid_argument", $"Folder path '{folderPath}' must start with 'Assets' or 'Packages'.");
+
+            string current = parts[0];
+            string guid = AssetDatabase.AssetPathToGUID(current);
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string next = current + "/" + parts[i];
+                if (!AssetDatabase.IsValidFolder(next))
+                    guid = AssetDatabase.CreateFolder(current, parts[i]);
+                else
+                    guid = AssetDatabase.AssetPathToGUID(next);
+                current = next;
+            }
+            return guid;
+        }
+
+        static Regex GlobToRegex(string glob)
+        {
+            var escaped = Regex.Escape(glob).Replace("\\*", ".*").Replace("\\?", ".");
+            return new Regex("^" + escaped + "$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+    }
+}

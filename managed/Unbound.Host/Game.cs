@@ -37,6 +37,9 @@ public sealed class GameConfig
     public string FacadeDir { get; set; } = "";
     public string FirstScene { get; set; } = "";
     public bool EditMode { get; set; }
+    /// <summary>Interactive <c>unbound edit</c> MCP session: keeps a collectible domain for
+    /// in-process reloads, snapshots Edit scenes across Play mode, and renders the Edit view.</summary>
+    public bool InteractiveEditMode { get; set; }
     public List<string> CommandLine { get; set; } = new();
     public List<string> VirtualPlayers { get; set; } = new();
     public bool ReadOnly { get; set; }
@@ -353,14 +356,17 @@ public static unsafe class Game
             searchDirectories.Add(settings.FrameworkDir);
             searchDirectories.Add(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
             AccessChecks.SetSearchDirectories(searchDirectories.Distinct(), assemblies.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
-            bool collectibleStart = !settings.EditMode
-                && Unbound.Runtime.Compat.StartupImportDomainReloadMeasured
-                && (UnityEditor.EditorSettings.ActiveEnterPlayModeOptions & UnityEditor.EnterPlayModeOptions.DisableDomainReload) == 0
-                && !UnityEditor.EditorInitialization.ContinuesScriptReload();
+            bool collectibleStart = settings.InteractiveEditMode
+                || (!settings.EditMode
+                    && Unbound.Runtime.Compat.StartupImportDomainReloadMeasured
+                    && (UnityEditor.EditorSettings.ActiveEnterPlayModeOptions & UnityEditor.EnterPlayModeOptions.DisableDomainReload) == 0
+                    && !UnityEditor.EditorInitialization.ContinuesScriptReload());
+            EditorSession.InteractiveEditMode = settings.InteractiveEditMode;
             GameDomain.SetExecutionOrders(settings.ExecutionOrders);
             GameDomain.Load(assemblies, settings.FacadeDir, collectible: collectibleStart);
             HotReload.Loaded.Clear();
             HotReload.ResetSessions();
+            HotReload.RememberStartupSearchDirs(settings.FacadeDir, settings.FrameworkDir);
             foreach (var a in settings.Assemblies)
                 if (a.PluginGuid == null) HotReload.Loaded[a.Name] = a.Dll;
             PlayerLoopDriver.HandleTerminationSignals();

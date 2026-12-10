@@ -130,6 +130,16 @@ public static unsafe class Entry
                 var fields = JsonSerializer.Deserialize<List<Unbound.Runtime.FieldCoverage.Input>>(body, Json)
                     ?? throw new ArgumentException("empty field-coverage request");
                 return JsonSerializer.Serialize(Unbound.Runtime.FieldCoverage.Report(fields), Json);
+            case "mcp-exec":
+                return Unbound.Runtime.EditMcpBridge.Execute(body);
+            case "mcp-status":
+                return Unbound.Runtime.EditMcpBridge.StatusJson();
+            case "mcp-compile-reload":
+            {
+                var req = JsonSerializer.Deserialize<EditCompileReloadRequest>(body, Json)
+                    ?? throw new ArgumentException("empty mcp-compile-reload request");
+                return JsonSerializer.Serialize(HotReload.CompileAndReloadInProcess(Compiler, req), Json);
+            }
             case "class-coverage":
                 var coverage = JsonSerializer.Deserialize<ClassCoverageRequest>(body, Json)
                     ?? throw new ArgumentException("empty class-coverage request");

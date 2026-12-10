@@ -128,6 +128,44 @@ namespace UnityEngine
             finally { GfxStream.RestoreCamera(previous); }
         }
 
+        internal static void DrawEditorWireMesh(Mesh mesh, Matrix4x4 model, Color color)
+        {
+            bool wasDrawing = s_Drawing;
+            var prevMatrix = s_Matrix;
+            var prevColor = s_Color;
+            s_Drawing = true;
+            s_Matrix = Matrix4x4.identity;
+            color = new Color(Mathf.Clamp01(color.r), Mathf.Clamp01(color.g), Mathf.Clamp01(color.b), Mathf.Clamp01(color.a));
+            s_Color = new Color32(Channel(color.r), Channel(color.g), Channel(color.b), Channel(color.a));
+            try { Draw(mesh, model, wire: true); }
+            finally
+            {
+                s_Drawing = wasDrawing;
+                s_Matrix = prevMatrix;
+                s_Color = prevColor;
+            }
+        }
+
+        internal static void DrawEditorWireCube(Vector3 center, Vector3 size, Color color) =>
+            DrawEditorWireMesh(EdgeCube, Matrix4x4.TRS(center, Quaternion.identity, size), color);
+
+        internal static void DrawEditorLine(Vector3 from, Vector3 to, Color color)
+        {
+            bool wasDrawing = s_Drawing;
+            var prevMatrix = s_Matrix;
+            var prevColor = s_Color;
+            s_Drawing = true;
+            s_Matrix = Matrix4x4.identity;
+            s_Color = new Color32(Channel(color.r), Channel(color.g), Channel(color.b), Channel(color.a));
+            try { Line(from, to); }
+            finally
+            {
+                s_Drawing = wasDrawing;
+                s_Matrix = prevMatrix;
+                s_Color = prevColor;
+            }
+        }
+
         static Mesh Cube => s_Cube ??= BuiltinMeshes.Create("Cube");
         static Mesh Sphere => s_Sphere ??= BuiltinMeshes.Icosphere();
         static Mesh EdgeCube
