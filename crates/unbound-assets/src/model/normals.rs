@@ -262,6 +262,9 @@ impl Adjacency {
                 }
                 let a = corners[range.start + k];
                 let b = corners[range.start + (k + 1) % n];
+                if a == b {
+                    continue;
+                }
                 let (fa, fb) = (&faces_of[a as usize], &faces_of[b as usize]);
                 let (mut i, mut j) = (0, 0);
                 while i < fa.len() && j < fb.len() {
@@ -283,6 +286,10 @@ impl Adjacency {
                                 faces: [f as u32, g as u32],
                                 corners: [k as u8, l as u8],
                             });
+                            // Each half-edge pairs with at most one opposite-winding neighbor;
+                            // continuing on a non-manifold edge would overwrite `corner_edge`
+                            // and leave a one-way link that can loop during the fan walk.
+                            break;
                         }
                     }
                     if fa[i] == fb[j] {
@@ -396,7 +403,9 @@ pub fn calculate(
                 continue;
             }
             let mut sum = weighted(f, c).map(|v| v * area[f]);
-            // Around the control point both ways, across smooth edges; a closed fan stops the walk.
+            owner[c] = c as u32;
+            // Around the control point both ways, across smooth edges; a closed fan or an
+            // already-visited corner (possible on non-manifold or degenerate faces) stops the walk.
             'walk: for direction in 0..2 {
                 let mut current = f as u32;
                 let mut e = adjacency.corner_edge[range.start + (k + n - direction) % n];
@@ -407,9 +416,15 @@ pub fn calculate(
                     if g == f {
                         break 'walk;
                     }
+                    if g == current as usize {
+                        break;
+                    }
                     let other = faces.range(g);
                     let m = other.len();
                     let corner = other.start + (at + 1 - direction) % m;
+                    if owner[corner] == c as u32 {
+                        break;
+                    }
                     let term = weighted(g, corner);
                     owner[corner] = c as u32;
                     let next = if direction == 0 {
@@ -504,6 +519,73 @@ mod tests {
             None,
         );
         assert_ne!(hard[0], hard[3]);
+    }
+
+    #[test]
+    fn non_manifold_and_degenerate_faces_terminate_with_symmetric_edges() {
+        // Non-manifold fan around vertex 0: face 0 shares edge (0, 1) with BOTH face 1 and face 2,
+        // and face 2 closes back to face 0 via edge (2, 0). Without breaking after the first match
+        // in `Adjacency::new`, face 0's half-edge was overwritten to face 2 while face 1 still
+        // linked into face 0, forming a lasso cycle `face 1 -> face 0 -> face 2 -> face 0` that
+        // never returned to face 1 and spun forever in `calculate`.
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.5, 0.05],
+        ];
+        let faces = Faces {
+            corners: &[
+                0, 1, 2, // face 0: (0,1), (1,2), (2,0)
+                1, 0, 3, // face 1: (1,0) matches face 0's (0,1)
+                1, 0,
+                2, // face 2: (1,0) ALSO matches face 0's (0,1), and (0,2) matches face 0's (2,0)
+            ],
+            start: &[0, 3, 6, 9],
+        };
+        let adjacency = Adjacency::new(&faces, positions.len());
+        for (edge_idx, edge) in adjacency.edges.iter().enumerate() {
+            for side in 0..2 {
+                let corner =
+                    faces.start[edge.faces[side] as usize] as usize + edge.corners[side] as usize;
+                assert_eq!(
+                    adjacency.corner_edge[corner], edge_idx as u32,
+                    "half-edge {corner} must point back to edge {edge_idx}"
+                );
+            }
+        }
+        let normals = calculate(
+            &positions,
+            &faces,
+            Weighting::AreaAndAngle,
+            SmoothingSource::FromAngle,
+            180.0,
+            None,
+        );
+        assert_eq!(normals.len(), faces.corners.len());
+        for n in &normals {
+            assert!(n.iter().all(|c| c.is_finite()));
+            let len = squared_length(*n).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "expected unit normal, got {n:?}");
+        }
+
+        // Control: degenerate faces with repeated control points (a == b) also terminate cleanly.
+        let deg_faces = Faces {
+            corners: &[0, 0, 1, 0, 0, 2, 0, 1, 2],
+            start: &[0, 3, 6, 9],
+        };
+        let deg_normals = calculate(
+            &positions,
+            &deg_faces,
+            Weighting::AreaAndAngle,
+            SmoothingSource::FromAngle,
+            180.0,
+            None,
+        );
+        assert_eq!(deg_normals.len(), deg_faces.corners.len());
+        for n in &deg_normals {
+            assert!(n.iter().all(|c| c.is_finite()));
+        }
     }
     /// Per weighting mode of tests/projects/lightmapuvs' Tent, each corner's normal as Unbound
     /// calculates it, the index of its vertex in the reference row and the reference's normal.

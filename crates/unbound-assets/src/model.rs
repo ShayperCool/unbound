@@ -1090,7 +1090,8 @@ impl Importer for ModelImporter {
     // 66: FBX cameras, lights, CameraDescription/LightDescription, takes, and animated user properties.
     // 67: sliced native animated user-property curves and warnings for animated camera/light properties.
     // 68: sequential floating-point summation in lightmap UV parametrization, metrics, and chart packing.
-    const VERSION: u32 = 68;
+    // 69: stop after the first opposite-winding neighbor per half-edge and guard fan walks on non-manifold meshes.
+    const VERSION: u32 = 69;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
