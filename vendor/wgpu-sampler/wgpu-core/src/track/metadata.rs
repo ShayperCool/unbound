@@ -19,6 +19,15 @@ pub(super) struct ResourceMetadata<T: Clone> {
 
     /// A vector holding clones of members' `T`s.
     resources: Vec<Option<T>>,
+
+    /// Dense list of indices inserted since the last clear. When `has_removed` is false, this
+    /// holds the exact set of owned indices without duplicates, making iteration and clearing
+    /// O(touched) instead of O(device resources).
+    touched: Vec<u32>,
+
+    /// Set when `remove()` is called; switches iteration to the fast bitvec scan while keeping
+    /// `clear_preserving_size` O(touched).
+    has_removed: bool,
 }
 
 impl<T: Clone> ResourceMetadata<T> {
@@ -26,21 +35,30 @@ impl<T: Clone> ResourceMetadata<T> {
         Self {
             owned: BitVec::default(),
             resources: Vec::new(),
+            touched: Vec::new(),
+            has_removed: false,
         }
     }
 
     pub(super) fn set_size(&mut self, size: usize) {
+        let prev = self.resources.len();
         self.resources.resize(size, None);
         resize_bitvec(&mut self.owned, size);
+        if size < prev {
+            self.touched.retain(|&i| (i as usize) < size);
+        }
     }
 
     pub(super) fn clear_preserving_size(&mut self) {
-        for index in iterate_bitvec_indices(&self.owned) {
+        for &index in &self.touched {
+            let idx = index as usize;
+            self.owned.set(idx, false);
             unsafe {
-                *self.resources.get_unchecked_mut(index) = None;
+                *self.resources.get_unchecked_mut(idx) = None;
             }
         }
-        self.owned.fill(false);
+        self.touched.clear();
+        self.has_removed = false;
     }
 
     /// Ensures a given index is in bounds for all arrays and does
@@ -61,7 +79,11 @@ impl<T: Clone> ResourceMetadata<T> {
     ///
     /// This is a O(n) operation.
     pub(super) fn is_empty(&self) -> bool {
-        !self.owned.any()
+        if !self.has_removed {
+            self.touched.is_empty()
+        } else {
+            !self.owned.any()
+        }
     }
 
     /// Returns true if the set contains the resource with the given index.
@@ -94,7 +116,10 @@ impl<T: Clone> ResourceMetadata<T> {
     /// existing tables. See `tracker_assert_in_bounds`.
     #[inline(always)]
     pub(super) unsafe fn insert(&mut self, index: usize, resource: T) -> &T {
-        self.owned.set(index, true);
+        if !unsafe { self.owned.get(index).unwrap_unchecked() } {
+            self.owned.set(index, true);
+            self.touched.push(index as u32);
+        }
         let resource_dst = unsafe { self.resources.get_unchecked_mut(index) };
         resource_dst.insert(resource)
     }
@@ -120,18 +145,22 @@ impl<T: Clone> ResourceMetadata<T> {
         if !self.owned.is_empty() {
             self.tracker_assert_in_bounds(self.owned.len() - 1)
         };
-        iterate_bitvec_indices(&self.owned).map(move |index| {
+        self.owned_indices().map(move |index| {
             let resource = unsafe { self.resources.get_unchecked(index) };
             resource.as_ref().unwrap()
         })
     }
 
     /// Returns an iterator over the indices of all resources owned by `self`.
-    pub(super) fn owned_indices(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn owned_indices(&self) -> OwnedIndicesIter<'_> {
         if !self.owned.is_empty() {
             self.tracker_assert_in_bounds(self.owned.len() - 1)
         };
-        iterate_bitvec_indices(&self.owned)
+        if !self.has_removed {
+            OwnedIndicesIter::Touched(self.touched.iter())
+        } else {
+            OwnedIndicesIter::BitVec(BitVecIndicesIter::new(&self.owned))
+        }
     }
 
     /// Remove the resource with the given index from the set.
@@ -140,6 +169,7 @@ impl<T: Clone> ResourceMetadata<T> {
             *self.resources.get_unchecked_mut(index) = None;
         }
         self.owned.set(index, false);
+        self.has_removed = true;
     }
 }
 
@@ -186,27 +216,70 @@ fn resize_bitvec<B: bit_vec::BitBlock>(vec: &mut BitVec<B>, size: usize) {
     }
 }
 
-/// Produces an iterator that yields the indexes of all bits that are set in the bitvec.
-///
-/// Will skip entire usize's worth of bits if they are all false.
-fn iterate_bitvec_indices(ownership: &BitVec<usize>) -> impl Iterator<Item = usize> + '_ {
-    const BITS_PER_BLOCK: usize = usize::BITS as usize;
+pub(super) enum OwnedIndicesIter<'a> {
+    Touched(core::slice::Iter<'a, u32>),
+    BitVec(BitVecIndicesIter<'a>),
+}
 
-    let size = ownership.len();
+impl Iterator for OwnedIndicesIter<'_> {
+    type Item = usize;
 
-    ownership
-        .blocks()
-        .enumerate()
-        .filter(|&(_, word)| word != 0)
-        .flat_map(move |(word_index, mut word)| {
-            let bit_start = word_index * BITS_PER_BLOCK;
-            let bit_end = (bit_start + BITS_PER_BLOCK).min(size);
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Touched(it) => it.next().map(|&i| i as usize),
+            Self::BitVec(it) => it.next(),
+        }
+    }
+}
 
-            (bit_start..bit_end).filter(move |_| {
-                let active = word & 0b1 != 0;
-                word >>= 1;
+pub(super) struct BitVecIndicesIter<'a> {
+    blocks: bit_vec::Blocks<'a, usize>,
+    size: usize,
+    word: usize,
+    bit_base: usize,
+}
 
-                active
-            })
-        })
+impl<'a> BitVecIndicesIter<'a> {
+    fn new(ownership: &'a BitVec<usize>) -> Self {
+        Self {
+            blocks: ownership.blocks(),
+            size: ownership.len(),
+            word: 0,
+            bit_base: 0,
+        }
+    }
+}
+
+impl Iterator for BitVecIndicesIter<'_> {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        const BITS_PER_BLOCK: usize = usize::BITS as usize;
+        loop {
+            if self.word != 0 {
+                let tz = self.word.trailing_zeros() as usize;
+                self.word &= self.word - 1;
+                let idx = self.bit_base + tz;
+                if idx < self.size {
+                    return Some(idx);
+                }
+                self.word = 0;
+                continue;
+            }
+            let next_word = self.blocks.next()?;
+            let base = self.bit_base;
+            self.bit_base += BITS_PER_BLOCK;
+            if next_word != 0 {
+                let tz = next_word.trailing_zeros() as usize;
+                self.word = next_word & (next_word - 1);
+                let idx = base + tz;
+                if idx < self.size {
+                    return Some(idx);
+                }
+                self.word = 0;
+            }
+        }
+    }
 }

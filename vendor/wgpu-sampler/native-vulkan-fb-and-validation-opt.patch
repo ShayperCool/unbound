@@ -1,0 +1,560 @@
+diff --git a/wgpu-core/src/binding_model.rs b/wgpu-core/src/binding_model.rs
+index 61eaffff5f..827c5f5966 100644
+--- a/wgpu-core/src/binding_model.rs
++++ b/wgpu-core/src/binding_model.rs
+@@ -1414,7 +1414,12 @@ impl BindGroup {
+         {
+             let (alignment, limit_name) =
+                 buffer_binding_type_alignment(&self.device.limits, info.binding_type);
+-            if !(offset as wgt::BufferAddress).is_multiple_of(alignment as u64) {
++            let unaligned = if alignment.is_power_of_two() {
++                ((offset as wgt::BufferAddress) & ((alignment as u64) - 1)) != 0
++            } else {
++                !(offset as wgt::BufferAddress).is_multiple_of(alignment as u64)
++            };
++            if unaligned {
+                 return Err(BindError::UnalignedDynamicBinding {
+                     bind_group: self.error_ident(),
+                     group: bind_group_index,
+diff --git a/wgpu-core/src/command/render.rs b/wgpu-core/src/command/render.rs
+index 5277c36adc..38ebe217e9 100644
+--- a/wgpu-core/src/command/render.rs
++++ b/wgpu-core/src/command/render.rs
+@@ -569,8 +569,10 @@ pub(crate) struct VertexSlot {
+ #[derive(Debug, Default)]
+ pub(crate) struct VertexState {
+     slots: [Option<VertexSlot>; hal::MAX_VERTEX_BUFFERS],
++    occupied_mask: u32,
+     dirty_mask: u32,
+-    limits_dirty: bool,
++    vertex_limits_dirty: bool,
++    instance_limits_dirty: bool,
+     pub(crate) limits: VertexLimits,
+ }
+ 
+@@ -587,19 +589,24 @@ impl VertexState {
+             range,
+             is_dirty: true,
+         });
++        self.occupied_mask |= 1u32 << slot;
+         self.dirty_mask |= 1u32 << slot;
+-        self.limits_dirty = true;
++        self.vertex_limits_dirty = true;
++        self.instance_limits_dirty = true;
+     }
+ 
+     /// Clear a vertex buffer slot.
+     pub(crate) fn clear_buffer(&mut self, slot: usize) {
+         self.slots[slot] = None;
++        self.occupied_mask &= !(1u32 << slot);
+         self.dirty_mask &= !(1u32 << slot);
+-        self.limits_dirty = true;
++        self.vertex_limits_dirty = true;
++        self.instance_limits_dirty = true;
+     }
+ 
+     pub(crate) fn mark_limits_dirty(&mut self) {
+-        self.limits_dirty = true;
++        self.vertex_limits_dirty = true;
++        self.instance_limits_dirty = true;
+     }
+ 
+     /// Recompute the cached vertex and instance limits based on the current slots and pipeline.
+@@ -610,16 +617,59 @@ impl VertexState {
+                 .map(|s| s.as_ref().map(|s| s.range.end - s.range.start)),
+             pipeline_steps,
+         );
+-        self.limits_dirty = false;
++        self.vertex_limits_dirty = false;
++        self.instance_limits_dirty = false;
++    }
++
++    /// Recompute only instance limits (used by `draw_indexed`, which never reads `vertex_limit`).
++    /// Skips all 64-bit divisions for `VertexStepMode::Vertex` streams.
++    pub(crate) fn update_instance_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
++        let mut instance_limit = u64::MAX;
++        let mut instance_limit_slot = 0u32;
++        for (idx, step) in pipeline_steps.iter().enumerate() {
++            let Some(step) = step else {
++                continue;
++            };
++            if step.mode != VertexStepMode::Instance {
++                continue;
++            }
++            let Some(slot) = self.slots[idx].as_ref() else {
++                instance_limit = 0;
++                instance_limit_slot = 0;
++                break;
++            };
++            let buffer_size = slot.range.end - slot.range.start;
++            let limit = if buffer_size < step.last_stride {
++                0
++            } else if step.stride == 0 {
++                continue;
++            } else {
++                (buffer_size - step.last_stride) / step.stride + 1
++            };
++            if limit < instance_limit {
++                instance_limit = limit;
++                instance_limit_slot = idx as u32;
++            }
++        }
++        self.limits.instance_limit = instance_limit;
++        self.limits.instance_limit_slot = instance_limit_slot;
++        self.instance_limits_dirty = false;
+     }
+ 
+     #[inline]
+     pub(crate) fn ensure_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
+-        if self.limits_dirty {
++        if self.vertex_limits_dirty || self.instance_limits_dirty {
+             self.update_limits(pipeline_steps);
+         }
+     }
+ 
++    #[inline]
++    pub(crate) fn ensure_instance_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
++        if self.instance_limits_dirty {
++            self.update_instance_limits(pipeline_steps);
++        }
++    }
++
+     fn last_assigned_index(&self) -> Option<usize> {
+         self.slots
+             .iter()
+@@ -802,9 +852,13 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
+     }
+ 
+     /// Flush dirty vertex buffer slots to the HAL encoder in preparation for a draw call.
+-    fn flush_vertex_buffers(&mut self) -> Result<(), RenderPassErrorInner> {
++    fn flush_vertex_buffers(&mut self, need_vertex_limit: bool) -> Result<(), RenderPassErrorInner> {
+         if let Some(pipeline) = self.pipeline.as_ref() {
+-            self.vertex.ensure_limits(&pipeline.vertex_steps);
++            if need_vertex_limit {
++                self.vertex.ensure_limits(&pipeline.vertex_steps);
++            } else {
++                self.vertex.ensure_instance_limits(&pipeline.vertex_steps);
++            }
+         }
+         let vertex = &mut self.vertex;
+         if vertex.dirty_mask == 0 {
+@@ -3305,8 +3359,11 @@ fn set_index_buffer(
+         .binding(offset, size, state.pass.base.snatch_guard)
+         .map_err(RenderCommandError::from)?;
+     let end = offset + resolved_size;
++    let prev_format = state.index.buffer_format;
+     state.index.update_buffer(offset..end, index_format);
+-    state.ready_mask = 0;
++    if prev_format != Some(index_format) {
++        state.ready_mask = 0;
++    }
+ 
+     if let Some(action) =
+         buffer.create_init_action(offset..end, MemoryInitKind::NeedsInitializedMemory)
+@@ -3352,6 +3409,7 @@ fn set_vertex_buffer(
+         .into());
+     }
+ 
++    let prev_occupied = state.vertex.occupied_mask;
+     if let Some(buffer) = buffer {
+         buffer.same_device(device)?;
+         buffer.check_usage(BufferUsages::VERTEX)?;
+@@ -3401,7 +3459,9 @@ fn set_vertex_buffer(
+ 
+         state.vertex.clear_buffer(slot as usize);
+     }
+-    state.ready_mask = 0;
++    if prev_occupied != state.vertex.occupied_mask {
++        state.ready_mask = 0;
++    }
+ 
+     Ok(())
+ }
+@@ -3543,7 +3603,7 @@ fn draw(
+     api_log!("RenderPass::draw {vertex_count} {instance_count} {first_vertex} {first_instance}");
+ 
+     state.is_ready(DrawCommandFamily::Draw)?;
+-    state.flush_vertex_buffers()?;
++    state.flush_vertex_buffers(true)?;
+     state.flush_bindings()?;
+ 
+     state
+@@ -3581,7 +3641,7 @@ fn draw_indexed(
+     );
+ 
+     state.is_ready(DrawCommandFamily::DrawIndexed)?;
+-    state.flush_vertex_buffers()?;
++    state.flush_vertex_buffers(false)?;
+     state.flush_bindings()?;
+ 
+     let last_index = first_index as u64 + index_count as u64;
+@@ -3676,7 +3736,7 @@ fn multi_draw_indirect(
+     );
+ 
+     state.is_ready(family)?;
+-    state.flush_vertex_buffers()?;
++    state.flush_vertex_buffers(true)?;
+     state.flush_bindings()?;
+ 
+     if family == DrawCommandFamily::DrawMeshTasks {
+@@ -3871,7 +3931,7 @@ fn multi_draw_indirect_count(
+     );
+ 
+     state.is_ready(family)?;
+-    state.flush_vertex_buffers()?;
++    state.flush_vertex_buffers(true)?;
+     state.flush_bindings()?;
+ 
+     if family == DrawCommandFamily::DrawMeshTasks {
+diff --git a/wgpu-core/src/track/metadata.rs b/wgpu-core/src/track/metadata.rs
+index 912a0ba0b1..77e57b89e3 100644
+--- a/wgpu-core/src/track/metadata.rs
++++ b/wgpu-core/src/track/metadata.rs
+@@ -19,6 +19,15 @@ pub(super) struct ResourceMetadata<T: Clone> {
+ 
+     /// A vector holding clones of members' `T`s.
+     resources: Vec<Option<T>>,
++
++    /// Dense list of indices inserted since the last clear. When `has_removed` is false, this
++    /// holds the exact set of owned indices without duplicates, making iteration and clearing
++    /// O(touched) instead of O(device resources).
++    touched: Vec<u32>,
++
++    /// Set when `remove()` is called; switches iteration to the fast bitvec scan while keeping
++    /// `clear_preserving_size` O(touched).
++    has_removed: bool,
+ }
+ 
+ impl<T: Clone> ResourceMetadata<T> {
+@@ -26,21 +35,30 @@ impl<T: Clone> ResourceMetadata<T> {
+         Self {
+             owned: BitVec::default(),
+             resources: Vec::new(),
++            touched: Vec::new(),
++            has_removed: false,
+         }
+     }
+ 
+     pub(super) fn set_size(&mut self, size: usize) {
++        let prev = self.resources.len();
+         self.resources.resize(size, None);
+         resize_bitvec(&mut self.owned, size);
++        if size < prev {
++            self.touched.retain(|&i| (i as usize) < size);
++        }
+     }
+ 
+     pub(super) fn clear_preserving_size(&mut self) {
+-        for index in iterate_bitvec_indices(&self.owned) {
++        for &index in &self.touched {
++            let idx = index as usize;
++            self.owned.set(idx, false);
+             unsafe {
+-                *self.resources.get_unchecked_mut(index) = None;
++                *self.resources.get_unchecked_mut(idx) = None;
+             }
+         }
+-        self.owned.fill(false);
++        self.touched.clear();
++        self.has_removed = false;
+     }
+ 
+     /// Ensures a given index is in bounds for all arrays and does
+@@ -61,7 +79,11 @@ impl<T: Clone> ResourceMetadata<T> {
+     ///
+     /// This is a O(n) operation.
+     pub(super) fn is_empty(&self) -> bool {
+-        !self.owned.any()
++        if !self.has_removed {
++            self.touched.is_empty()
++        } else {
++            !self.owned.any()
++        }
+     }
+ 
+     /// Returns true if the set contains the resource with the given index.
+@@ -94,7 +116,10 @@ impl<T: Clone> ResourceMetadata<T> {
+     /// existing tables. See `tracker_assert_in_bounds`.
+     #[inline(always)]
+     pub(super) unsafe fn insert(&mut self, index: usize, resource: T) -> &T {
+-        self.owned.set(index, true);
++        if !unsafe { self.owned.get(index).unwrap_unchecked() } {
++            self.owned.set(index, true);
++            self.touched.push(index as u32);
++        }
+         let resource_dst = unsafe { self.resources.get_unchecked_mut(index) };
+         resource_dst.insert(resource)
+     }
+@@ -120,18 +145,22 @@ impl<T: Clone> ResourceMetadata<T> {
+         if !self.owned.is_empty() {
+             self.tracker_assert_in_bounds(self.owned.len() - 1)
+         };
+-        iterate_bitvec_indices(&self.owned).map(move |index| {
++        self.owned_indices().map(move |index| {
+             let resource = unsafe { self.resources.get_unchecked(index) };
+             resource.as_ref().unwrap()
+         })
+     }
+ 
+     /// Returns an iterator over the indices of all resources owned by `self`.
+-    pub(super) fn owned_indices(&self) -> impl Iterator<Item = usize> + '_ {
++    pub(super) fn owned_indices(&self) -> OwnedIndicesIter<'_> {
+         if !self.owned.is_empty() {
+             self.tracker_assert_in_bounds(self.owned.len() - 1)
+         };
+-        iterate_bitvec_indices(&self.owned)
++        if !self.has_removed {
++            OwnedIndicesIter::Touched(self.touched.iter())
++        } else {
++            OwnedIndicesIter::BitVec(BitVecIndicesIter::new(&self.owned))
++        }
+     }
+ 
+     /// Remove the resource with the given index from the set.
+@@ -140,6 +169,7 @@ impl<T: Clone> ResourceMetadata<T> {
+             *self.resources.get_unchecked_mut(index) = None;
+         }
+         self.owned.set(index, false);
++        self.has_removed = true;
+     }
+ }
+ 
+@@ -186,27 +216,70 @@ fn resize_bitvec<B: bit_vec::BitBlock>(vec: &mut BitVec<B>, size: usize) {
+     }
+ }
+ 
+-/// Produces an iterator that yields the indexes of all bits that are set in the bitvec.
+-///
+-/// Will skip entire usize's worth of bits if they are all false.
+-fn iterate_bitvec_indices(ownership: &BitVec<usize>) -> impl Iterator<Item = usize> + '_ {
+-    const BITS_PER_BLOCK: usize = usize::BITS as usize;
+-
+-    let size = ownership.len();
+-
+-    ownership
+-        .blocks()
+-        .enumerate()
+-        .filter(|&(_, word)| word != 0)
+-        .flat_map(move |(word_index, mut word)| {
+-            let bit_start = word_index * BITS_PER_BLOCK;
+-            let bit_end = (bit_start + BITS_PER_BLOCK).min(size);
+-
+-            (bit_start..bit_end).filter(move |_| {
+-                let active = word & 0b1 != 0;
+-                word >>= 1;
+-
+-                active
+-            })
+-        })
++pub(super) enum OwnedIndicesIter<'a> {
++    Touched(core::slice::Iter<'a, u32>),
++    BitVec(BitVecIndicesIter<'a>),
++}
++
++impl Iterator for OwnedIndicesIter<'_> {
++    type Item = usize;
++
++    #[inline(always)]
++    fn next(&mut self) -> Option<usize> {
++        match self {
++            Self::Touched(it) => it.next().map(|&i| i as usize),
++            Self::BitVec(it) => it.next(),
++        }
++    }
++}
++
++pub(super) struct BitVecIndicesIter<'a> {
++    blocks: bit_vec::Blocks<'a, usize>,
++    size: usize,
++    word: usize,
++    bit_base: usize,
++}
++
++impl<'a> BitVecIndicesIter<'a> {
++    fn new(ownership: &'a BitVec<usize>) -> Self {
++        Self {
++            blocks: ownership.blocks(),
++            size: ownership.len(),
++            word: 0,
++            bit_base: 0,
++        }
++    }
++}
++
++impl Iterator for BitVecIndicesIter<'_> {
++    type Item = usize;
++
++    #[inline(always)]
++    fn next(&mut self) -> Option<usize> {
++        const BITS_PER_BLOCK: usize = usize::BITS as usize;
++        loop {
++            if self.word != 0 {
++                let tz = self.word.trailing_zeros() as usize;
++                self.word &= self.word - 1;
++                let idx = self.bit_base + tz;
++                if idx < self.size {
++                    return Some(idx);
++                }
++                self.word = 0;
++                continue;
++            }
++            let next_word = self.blocks.next()?;
++            let base = self.bit_base;
++            self.bit_base += BITS_PER_BLOCK;
++            if next_word != 0 {
++                let tz = next_word.trailing_zeros() as usize;
++                self.word = next_word & (next_word - 1);
++                let idx = base + tz;
++                if idx < self.size {
++                    return Some(idx);
++                }
++                self.word = 0;
++            }
++        }
++    }
+ }
+diff --git a/wgpu-hal/src/vulkan/adapter.rs b/wgpu-hal/src/vulkan/adapter.rs
+index 73b83dc051..9150c59c6f 100644
+--- a/wgpu-hal/src/vulkan/adapter.rs
++++ b/wgpu-hal/src/vulkan/adapter.rs
+@@ -2940,6 +2940,7 @@ impl super::Adapter {
+             features,
+             workarounds: self.workarounds,
+             render_passes: Mutex::new(Default::default()),
++            framebuffers: Mutex::new(Default::default()),
+             sampler_cache: Mutex::new(super::sampler::SamplerCache::new(
+                 self.private_caps.maximum_samplers,
+             )),
+diff --git a/wgpu-hal/src/vulkan/command.rs b/wgpu-hal/src/vulkan/command.rs
+index 3ea853e67b..1ce5f31e46 100644
+--- a/wgpu-hal/src/vulkan/command.rs
++++ b/wgpu-hal/src/vulkan/command.rs
+@@ -798,6 +798,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             extent: desc.extent,
+         };
+ 
++        let mut uses_temp_view = false;
+         for cat in desc.color_attachments {
+             if let Some(cat) = cat.as_ref() {
+                 let color_view = if cat.target.view.dimension == wgt::TextureViewDimension::D3 {
+@@ -808,6 +809,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                         mip_level: cat.target.view.base_mip_level,
+                         depth_slice: cat.depth_slice.unwrap(),
+                     };
++                    uses_temp_view = true;
+                     self.make_temp_texture_view(key)?
+                 } else {
+                     cat.target.view.identified_raw_view()
+@@ -867,7 +869,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+ 
+         let raw_pass = self.device.make_render_pass(rp_key).unwrap();
+         fb_key.raw_pass = raw_pass;
+-        let raw_framebuffer = self.make_framebuffer(fb_key).unwrap();
++        let raw_framebuffer = if uses_temp_view {
++            self.make_framebuffer(fb_key).unwrap()
++        } else {
++            self.device.make_persistent_framebuffer(fb_key).unwrap()
++        };
+ 
+         let vk_info = vk::RenderPassBeginInfo::default()
+             .render_pass(raw_pass)
+diff --git a/wgpu-hal/src/vulkan/device.rs b/wgpu-hal/src/vulkan/device.rs
+index 6c5044b201..8cdefc19d1 100644
+--- a/wgpu-hal/src/vulkan/device.rs
++++ b/wgpu-hal/src/vulkan/device.rs
+@@ -1757,6 +1757,7 @@ impl crate::Device for super::Device {
+         })
+     }
+     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
++        self.shared.evict_framebuffers_for_view(view.view_identity);
+         unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
+ 
+         self.counters.texture_views.sub(1);
+diff --git a/wgpu-hal/src/vulkan/mod.rs b/wgpu-hal/src/vulkan/mod.rs
+index 68329baf47..a6eef67057 100644
+--- a/wgpu-hal/src/vulkan/mod.rs
++++ b/wgpu-hal/src/vulkan/mod.rs
+@@ -523,6 +523,7 @@ struct DeviceShared {
+     workarounds: Workarounds,
+     features: wgt::Features,
+     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
++    framebuffers: Mutex<PersistentFramebuffers>,
+     sampler_cache: Mutex<sampler::SamplerCache>,
+     memory_allocations_counter: InternalCounter,
+ 
+@@ -543,6 +544,13 @@ struct DeviceShared {
+ 
+ impl Drop for DeviceShared {
+     fn drop(&mut self) {
++        let mut fbs = self.framebuffers.lock();
++        for &raw in fbs.map.values() {
++            unsafe { self.raw.destroy_framebuffer(raw, None) };
++        }
++        fbs.map.clear();
++        fbs.by_view.clear();
++        drop(fbs);
+         for &raw in self.render_passes.lock().values() {
+             unsafe { self.raw.destroy_render_pass(raw, None) };
+         }
+@@ -1013,6 +1021,61 @@ struct ResourceIdentity<T> {
+     _phantom: PhantomData<T>,
+ }
+ 
++#[derive(Default)]
++struct PersistentFramebuffers {
++    map: FastHashMap<FramebufferKey, vk::Framebuffer>,
++    by_view: FastHashMap<ResourceIdentity<vk::ImageView>, Vec<FramebufferKey>>,
++}
++
++impl DeviceShared {
++    fn make_persistent_framebuffer(
++        &self,
++        key: FramebufferKey,
++    ) -> Result<vk::Framebuffer, crate::DeviceError> {
++        let mut cache = self.framebuffers.lock();
++        if let Some(&raw) = cache.map.get(&key) {
++            return Ok(raw);
++        }
++        let vk_info = vk::FramebufferCreateInfo::default()
++            .render_pass(key.raw_pass)
++            .width(key.extent.width)
++            .height(key.extent.height)
++            .layers(key.extent.depth_or_array_layers)
++            .attachments(&key.attachment_views);
++        let raw = unsafe { self.raw.create_framebuffer(&vk_info, None).unwrap() };
++        for &id in &key.attachment_identities {
++            let list = cache.by_view.entry(id).or_default();
++            if !list.contains(&key) {
++                list.push(key.clone());
++            }
++        }
++        cache.map.insert(key, raw);
++        Ok(raw)
++    }
++
++    fn evict_framebuffers_for_view(&self, view_identity: ResourceIdentity<vk::ImageView>) {
++        let mut cache = self.framebuffers.lock();
++        let Some(keys) = cache.by_view.remove(&view_identity) else {
++            return;
++        };
++        for key in keys {
++            if let Some(raw) = cache.map.remove(&key) {
++                for &other_id in &key.attachment_identities {
++                    if other_id != view_identity {
++                        if let Some(other_keys) = cache.by_view.get_mut(&other_id) {
++                            other_keys.retain(|k| k != &key);
++                            if other_keys.is_empty() {
++                                cache.by_view.remove(&other_id);
++                            }
++                        }
++                    }
++                }
++                unsafe { self.raw.destroy_framebuffer(raw, None) };
++            }
++        }
++    }
++}
++
+ #[derive(Clone, Eq, Hash, PartialEq)]
+ struct FramebufferKey {
+     raw_pass: vk::RenderPass,

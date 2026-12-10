@@ -1414,7 +1414,12 @@ impl BindGroup {
         {
             let (alignment, limit_name) =
                 buffer_binding_type_alignment(&self.device.limits, info.binding_type);
-            if !(offset as wgt::BufferAddress).is_multiple_of(alignment as u64) {
+            let unaligned = if alignment.is_power_of_two() {
+                ((offset as wgt::BufferAddress) & ((alignment as u64) - 1)) != 0
+            } else {
+                !(offset as wgt::BufferAddress).is_multiple_of(alignment as u64)
+            };
+            if unaligned {
                 return Err(BindError::UnalignedDynamicBinding {
                     bind_group: self.error_ident(),
                     group: bind_group_index,

@@ -523,6 +523,7 @@ struct DeviceShared {
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+    framebuffers: Mutex<PersistentFramebuffers>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -543,6 +544,13 @@ struct DeviceShared {
 
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        let mut fbs = self.framebuffers.lock();
+        for &raw in fbs.map.values() {
+            unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
+        fbs.map.clear();
+        fbs.by_view.clear();
+        drop(fbs);
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
         }
@@ -1011,6 +1019,61 @@ impl<T> ResourceIdentityFactory<T> {
 struct ResourceIdentity<T> {
     id: u64,
     _phantom: PhantomData<T>,
+}
+
+#[derive(Default)]
+struct PersistentFramebuffers {
+    map: FastHashMap<FramebufferKey, vk::Framebuffer>,
+    by_view: FastHashMap<ResourceIdentity<vk::ImageView>, Vec<FramebufferKey>>,
+}
+
+impl DeviceShared {
+    fn make_persistent_framebuffer(
+        &self,
+        key: FramebufferKey,
+    ) -> Result<vk::Framebuffer, crate::DeviceError> {
+        let mut cache = self.framebuffers.lock();
+        if let Some(&raw) = cache.map.get(&key) {
+            return Ok(raw);
+        }
+        let vk_info = vk::FramebufferCreateInfo::default()
+            .render_pass(key.raw_pass)
+            .width(key.extent.width)
+            .height(key.extent.height)
+            .layers(key.extent.depth_or_array_layers)
+            .attachments(&key.attachment_views);
+        let raw = unsafe { self.raw.create_framebuffer(&vk_info, None).unwrap() };
+        for &id in &key.attachment_identities {
+            let list = cache.by_view.entry(id).or_default();
+            if !list.contains(&key) {
+                list.push(key.clone());
+            }
+        }
+        cache.map.insert(key, raw);
+        Ok(raw)
+    }
+
+    fn evict_framebuffers_for_view(&self, view_identity: ResourceIdentity<vk::ImageView>) {
+        let mut cache = self.framebuffers.lock();
+        let Some(keys) = cache.by_view.remove(&view_identity) else {
+            return;
+        };
+        for key in keys {
+            if let Some(raw) = cache.map.remove(&key) {
+                for &other_id in &key.attachment_identities {
+                    if other_id != view_identity {
+                        if let Some(other_keys) = cache.by_view.get_mut(&other_id) {
+                            other_keys.retain(|k| k != &key);
+                            if other_keys.is_empty() {
+                                cache.by_view.remove(&other_id);
+                            }
+                        }
+                    }
+                }
+                unsafe { self.raw.destroy_framebuffer(raw, None) };
+            }
+        }
+    }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]

@@ -798,6 +798,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             extent: desc.extent,
         };
 
+        let mut uses_temp_view = false;
         for cat in desc.color_attachments {
             if let Some(cat) = cat.as_ref() {
                 let color_view = if cat.target.view.dimension == wgt::TextureViewDimension::D3 {
@@ -808,6 +809,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         mip_level: cat.target.view.base_mip_level,
                         depth_slice: cat.depth_slice.unwrap(),
                     };
+                    uses_temp_view = true;
                     self.make_temp_texture_view(key)?
                 } else {
                     cat.target.view.identified_raw_view()
@@ -867,7 +869,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let raw_pass = self.device.make_render_pass(rp_key).unwrap();
         fb_key.raw_pass = raw_pass;
-        let raw_framebuffer = self.make_framebuffer(fb_key).unwrap();
+        let raw_framebuffer = if uses_temp_view {
+            self.make_framebuffer(fb_key).unwrap()
+        } else {
+            self.device.make_persistent_framebuffer(fb_key).unwrap()
+        };
 
         let vk_info = vk::RenderPassBeginInfo::default()
             .render_pass(raw_pass)

@@ -567,3 +567,24 @@ Eliminates per-pass Vulkan command-buffer splitting and redundant per-draw valid
   - Skips empty `transition_buffers` / `transition_textures` HAL calls in `drain_barriers`.
 
 Verified by `wgpu-core` unit tests and Linux Vulkan/OpenGL rendering probes.
+
+## Persistent Vulkan framebuffer cache and per-draw validation fast paths (`native-vulkan-fb-and-validation-opt.patch`)
+
+- **Persistent `VkFramebuffer` cache (`wgpu-hal/src/vulkan/{mod.rs,adapter.rs,command.rs,device.rs}`):**
+  - Moves non-3D-slice framebuffer caching from `CommandEncoder` (which destroyed all framebuffers
+    on every encoder retirement) to `DeviceShared::framebuffers`, paired with a reverse index keyed
+    by `ResourceIdentity<vk::ImageView>` so `destroy_texture_view` evicts and destroys every
+    framebuffer referencing a destroyed view and `DeviceShared::drop` destroys remaining entries.
+  - 3D-slice temporary views continue using the encoder-local `framebuffers` cache.
+- **O(touched) `ResourceMetadata` and `trailing_zeros` bitvec iteration (`wgpu-core/src/track/metadata.rs`):**
+  - Tracks inserted indices in `ResourceMetadata::touched` for O(touched) clearing and iteration
+    when no elements were removed, and falls back to `trailing_zeros()` + `word &= word - 1`
+    word-level bit scanning when `remove()` was used.
+- **Per-draw validation fast paths (`wgpu-core/src/{binding_model.rs,command/render.rs}`):**
+  - Uses a power-of-two bitmask check in `BindGroup::validate_dynamic_bindings` instead of integer
+    division.
+  - Splits `VertexState` limit dirtiness into vertex vs instance limits so `draw_indexed` skips
+    per-vertex-stream division calculations when no `VertexStepMode::Instance` streams are used.
+  - Tracks `VertexState::occupied_mask` and preserves `State::ready_mask` across vertex/index
+    buffer switches whose occupied slot mask and index format are unchanged.
+

@@ -569,8 +569,10 @@ pub(crate) struct VertexSlot {
 #[derive(Debug, Default)]
 pub(crate) struct VertexState {
     slots: [Option<VertexSlot>; hal::MAX_VERTEX_BUFFERS],
+    occupied_mask: u32,
     dirty_mask: u32,
-    limits_dirty: bool,
+    vertex_limits_dirty: bool,
+    instance_limits_dirty: bool,
     pub(crate) limits: VertexLimits,
 }
 
@@ -587,19 +589,24 @@ impl VertexState {
             range,
             is_dirty: true,
         });
+        self.occupied_mask |= 1u32 << slot;
         self.dirty_mask |= 1u32 << slot;
-        self.limits_dirty = true;
+        self.vertex_limits_dirty = true;
+        self.instance_limits_dirty = true;
     }
 
     /// Clear a vertex buffer slot.
     pub(crate) fn clear_buffer(&mut self, slot: usize) {
         self.slots[slot] = None;
+        self.occupied_mask &= !(1u32 << slot);
         self.dirty_mask &= !(1u32 << slot);
-        self.limits_dirty = true;
+        self.vertex_limits_dirty = true;
+        self.instance_limits_dirty = true;
     }
 
     pub(crate) fn mark_limits_dirty(&mut self) {
-        self.limits_dirty = true;
+        self.vertex_limits_dirty = true;
+        self.instance_limits_dirty = true;
     }
 
     /// Recompute the cached vertex and instance limits based on the current slots and pipeline.
@@ -610,13 +617,56 @@ impl VertexState {
                 .map(|s| s.as_ref().map(|s| s.range.end - s.range.start)),
             pipeline_steps,
         );
-        self.limits_dirty = false;
+        self.vertex_limits_dirty = false;
+        self.instance_limits_dirty = false;
+    }
+
+    /// Recompute only instance limits (used by `draw_indexed`, which never reads `vertex_limit`).
+    /// Skips all 64-bit divisions for `VertexStepMode::Vertex` streams.
+    pub(crate) fn update_instance_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
+        let mut instance_limit = u64::MAX;
+        let mut instance_limit_slot = 0u32;
+        for (idx, step) in pipeline_steps.iter().enumerate() {
+            let Some(step) = step else {
+                continue;
+            };
+            if step.mode != VertexStepMode::Instance {
+                continue;
+            }
+            let Some(slot) = self.slots[idx].as_ref() else {
+                instance_limit = 0;
+                instance_limit_slot = 0;
+                break;
+            };
+            let buffer_size = slot.range.end - slot.range.start;
+            let limit = if buffer_size < step.last_stride {
+                0
+            } else if step.stride == 0 {
+                continue;
+            } else {
+                (buffer_size - step.last_stride) / step.stride + 1
+            };
+            if limit < instance_limit {
+                instance_limit = limit;
+                instance_limit_slot = idx as u32;
+            }
+        }
+        self.limits.instance_limit = instance_limit;
+        self.limits.instance_limit_slot = instance_limit_slot;
+        self.instance_limits_dirty = false;
     }
 
     #[inline]
     pub(crate) fn ensure_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
-        if self.limits_dirty {
+        if self.vertex_limits_dirty || self.instance_limits_dirty {
             self.update_limits(pipeline_steps);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_instance_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
+        if self.instance_limits_dirty {
+            self.update_instance_limits(pipeline_steps);
         }
     }
 
@@ -802,9 +852,13 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
     }
 
     /// Flush dirty vertex buffer slots to the HAL encoder in preparation for a draw call.
-    fn flush_vertex_buffers(&mut self) -> Result<(), RenderPassErrorInner> {
+    fn flush_vertex_buffers(&mut self, need_vertex_limit: bool) -> Result<(), RenderPassErrorInner> {
         if let Some(pipeline) = self.pipeline.as_ref() {
-            self.vertex.ensure_limits(&pipeline.vertex_steps);
+            if need_vertex_limit {
+                self.vertex.ensure_limits(&pipeline.vertex_steps);
+            } else {
+                self.vertex.ensure_instance_limits(&pipeline.vertex_steps);
+            }
         }
         let vertex = &mut self.vertex;
         if vertex.dirty_mask == 0 {
@@ -3305,8 +3359,11 @@ fn set_index_buffer(
         .binding(offset, size, state.pass.base.snatch_guard)
         .map_err(RenderCommandError::from)?;
     let end = offset + resolved_size;
+    let prev_format = state.index.buffer_format;
     state.index.update_buffer(offset..end, index_format);
-    state.ready_mask = 0;
+    if prev_format != Some(index_format) {
+        state.ready_mask = 0;
+    }
 
     if let Some(action) =
         buffer.create_init_action(offset..end, MemoryInitKind::NeedsInitializedMemory)
@@ -3352,6 +3409,7 @@ fn set_vertex_buffer(
         .into());
     }
 
+    let prev_occupied = state.vertex.occupied_mask;
     if let Some(buffer) = buffer {
         buffer.same_device(device)?;
         buffer.check_usage(BufferUsages::VERTEX)?;
@@ -3401,7 +3459,9 @@ fn set_vertex_buffer(
 
         state.vertex.clear_buffer(slot as usize);
     }
-    state.ready_mask = 0;
+    if prev_occupied != state.vertex.occupied_mask {
+        state.ready_mask = 0;
+    }
 
     Ok(())
 }
@@ -3543,7 +3603,7 @@ fn draw(
     api_log!("RenderPass::draw {vertex_count} {instance_count} {first_vertex} {first_instance}");
 
     state.is_ready(DrawCommandFamily::Draw)?;
-    state.flush_vertex_buffers()?;
+    state.flush_vertex_buffers(true)?;
     state.flush_bindings()?;
 
     state
@@ -3581,7 +3641,7 @@ fn draw_indexed(
     );
 
     state.is_ready(DrawCommandFamily::DrawIndexed)?;
-    state.flush_vertex_buffers()?;
+    state.flush_vertex_buffers(false)?;
     state.flush_bindings()?;
 
     let last_index = first_index as u64 + index_count as u64;
@@ -3676,7 +3736,7 @@ fn multi_draw_indirect(
     );
 
     state.is_ready(family)?;
-    state.flush_vertex_buffers()?;
+    state.flush_vertex_buffers(true)?;
     state.flush_bindings()?;
 
     if family == DrawCommandFamily::DrawMeshTasks {
@@ -3871,7 +3931,7 @@ fn multi_draw_indirect_count(
     );
 
     state.is_ready(family)?;
-    state.flush_vertex_buffers()?;
+    state.flush_vertex_buffers(true)?;
     state.flush_bindings()?;
 
     if family == DrawCommandFamily::DrawMeshTasks {

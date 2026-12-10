@@ -69,5 +69,7 @@ PATCHES.append('native-metal-present-pacing.patch')
 PATCHES.append('native-metal-perf.patch')
 # Vulkan single-CB pre-scan coalescing for render and compute passes, zero-copy dynamic-offset bind-group slice, lazy vertex limits/dirty-mask flush, and draw readiness caching.
 PATCHES.append('native-vulkan-cb-coalesce.patch')
+# Persistent DeviceShared Vulkan framebuffer cache (evicted in destroy_texture_view), O(touched) ResourceMetadata & trailing_zeros bitvec iteration, power-of-two dynamic offset alignment mask, and indexed-draw VertexLimits / ready_mask fast paths.
+PATCHES.append('native-vulkan-fb-and-validation-opt.patch')
 
 if __name__ == '__main__': main()
