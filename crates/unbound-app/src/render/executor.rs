@@ -2133,6 +2133,13 @@ pub struct UnityRenderer {
     texture_group_epoch: u64,
     /// Monotonic counter bumped whenever the active render target changes (`drawn_into` check).
     target_generation: u64,
+    /// Snapshot of state under which `self.state.target` was last resolved so redundant
+    /// `SetTarget` commands to the same target skip re-resolution and `camera_revision` churn.
+    target_resolved_generation: u64,
+    target_resolved_color_space: i32,
+    target_resolved_screen_slot: usize,
+    target_resolved_screen_size: (u32, u32),
+    target_resolved_stand_in: u64,
     /// Monotonic counter bumped on each `reset_pending_batch` for once-per-batch texture marking.
     batch_id: u64,
     generation: u64,
@@ -2357,6 +2364,11 @@ impl UnityRenderer {
             unaligned_count: None,
             texture_group_epoch: 1,
             target_generation: 1,
+            target_resolved_generation: 0,
+            target_resolved_color_space: -1,
+            target_resolved_screen_slot: usize::MAX,
+            target_resolved_screen_size: (0, 0),
+            target_resolved_stand_in: u64::MAX,
             batch_id: 1,
             generation: 1,
             draw_buffer: None,
@@ -6477,6 +6489,27 @@ impl UnityRenderer {
                             && passes.len() == before_ops
                             && Self::last_pass_is_native_packed(&passes);
                         self.framebuffer_dirty |= changed;
+                        let target_still_valid = !changed
+                            && self.state.target.is_some()
+                            && self.target_resolved_generation == self.generation
+                            && self.target_resolved_color_space == self.color_space
+                            && self.target_resolved_screen_slot == self.screen_slot
+                            && self.target_resolved_screen_size == self.screen_size
+                            && self.target_resolved_stand_in == self.screen_stand_in;
+                        if target_still_valid {
+                            if !self.resolve_history.is_empty()
+                                || self.resolve_targets.iter().any(Option::is_some)
+                            {
+                                let next = self.msaa_targets(self.state.target.as_deref());
+                                self.switch_msaa_targets(next, &mut passes);
+                            }
+                            if let Some(t) = &self.state.target {
+                                self.state.viewport = [0.0, 0.0, t.width as f32, t.height as f32];
+                                self.state.cached_viewport = None;
+                            }
+                            open = keep_open && passes.len() == before_ops;
+                            continue;
+                        }
                         self.target_handles = (color, depth);
                         self.target_extra_handles.clear();
                         self.target_extra_handles.extend_from_slice(extra);
@@ -6531,6 +6564,11 @@ impl UnityRenderer {
                             target.refresh_cached_formats();
                         }
                         self.state.target = resolved_target.map(Arc::new);
+                        self.target_resolved_generation = self.generation;
+                        self.target_resolved_color_space = self.color_space;
+                        self.target_resolved_screen_slot = self.screen_slot;
+                        self.target_resolved_screen_size = self.screen_size;
+                        self.target_resolved_stand_in = self.screen_stand_in;
                         if !self.resolve_history.is_empty()
                             || self.resolve_targets.iter().any(Option::is_some)
                         {
@@ -7024,16 +7062,27 @@ impl UnityRenderer {
                             self.framebuffer_dirty = false;
                         }
                         let mut tried_srp_cache = false;
-                        // Direct zero-Vec fast path for simple, DOTS, and GPU-instanced SRP draws
-                        // (including the first draw of a pass when `!open`): avoids
-                        // `planned_scratch` and falls back to `plan_draw` on cache miss.
+                        // Direct zero-Vec fast path for simple, DOTS (including indirect GPU-culled
+                        // draws), and GPU-instanced SRP draws (including the first draw of a pass
+                        // when `!open`): avoids `planned_scratch` and falls back to `plan_draw` on
+                        // cache miss.
+                        let simple_draw_setup_ok = match self.state.draw_setup {
+                            None => true,
+                            Some((_, args, offset, indexed)) => {
+                                args != 0
+                                    && self.conventions.indirect_instance_id_from_start
+                                    && self.buffers.get(&args).is_some_and(|b| {
+                                        let size = if indexed { INDIRECT_ARGS_SLOT } else { 16 };
+                                        u64::from(offset) % 4 == 0
+                                            && u64::from(offset) + size <= b.buffer.size()
+                                    })
+                            }
+                        };
                         if !self.framebuffer_dirty
                             && self.pending_packed.is_empty()
                             && mesh_instance.is_none()
-                            && dots.as_ref().is_none_or(|d| d.indirect == 0)
                             && indices.is_none()
-                            && self.state.draw_setup.is_none()
-                            && raw_shape.is_none()
+                            && simple_draw_setup_ok
                             && self.state.instance_multiplier == 1
                             && self.state.srp_batching
                             && self.uav_textures == [0; 8]
@@ -7045,6 +7094,8 @@ impl UnityRenderer {
                             let inst_ref = instanced_batch
                                 .as_ref()
                                 .map(|b| (b, instanced_floats.as_slice()));
+                            let simple_shape = raw_shape.unwrap_or_default();
+                            let is_indirect_args = self.state.draw_setup.is_some();
                             if open
                                 && let Some(Op::Pass(pass)) = passes.last_mut()
                                 && self
@@ -7062,39 +7113,62 @@ impl UnityRenderer {
                                     dots_ref,
                                     inst_ref,
                                     index_range,
+                                    simple_shape,
+                                    is_indirect_args,
                                 ) {
                                     SimpleSrpResult::Hit(mut d) => {
                                         if instanced_batch.is_some() {
                                             self.state.instanced_floats = instanced_floats;
                                         }
-                                        if dots.is_some() {
+                                        if let Some(dots_val) = &dots {
                                             let vis_len = dots_visible.len();
                                             self.state.dots_visible = dots_visible;
-                                            if vis_len == 0 {
-                                                continue;
-                                            }
-                                            d.instances = vis_len as u32;
-                                        }
-                                        if let Some(copy) = d.window.take() {
-                                            if !pass.writes_buffers {
-                                                pass.windows.push(copy);
-                                            } else {
-                                                let target = pass.target.clone();
-                                                let mut next_pass = self.new_pass(target);
-                                                next_pass.windows.push(copy);
-                                                self.draw_from_first_vertex(&mut d);
-                                                draws += 1;
-                                                let need_depth = next_pass.target.depth.is_some();
-                                                next_pass.msaa_marked = true;
-                                                next_pass.depth_marked = need_depth;
-                                                next_pass.items.push(PassItem::Draw(d));
-                                                self.mark_msaa_written_if_needed(&next_pass.target);
-                                                if need_depth {
-                                                    self.mark_current_depth_dirty();
+                                            if dots_val.indirect == 0 {
+                                                if vis_len == 0 {
+                                                    self.state.draw_setup = None;
+                                                    continue;
                                                 }
-                                                passes.push(Op::Pass(next_pass));
-                                                continue;
+                                                d.instances = vis_len as u32;
                                             }
+                                        }
+                                        let mut has_indirect = false;
+                                        if let Some((_, args, offset, indexed)) =
+                                            self.state.draw_setup.take()
+                                        {
+                                            self.pending_buffer_handles.insert(args);
+                                            let source = self
+                                                .buffers
+                                                .get(&args)
+                                                .expect("validated indirect args")
+                                                .buffer
+                                                .clone();
+                                            d.indirect = Some((source, u64::from(offset), indexed));
+                                            has_indirect = true;
+                                        }
+                                        let window_copy = d.window.take();
+                                        let need_new_pass = pass.writes_buffers
+                                            && (window_copy.is_some() || has_indirect);
+                                        if need_new_pass {
+                                            let target = pass.target.clone();
+                                            let mut next_pass = self.new_pass(target);
+                                            if let Some(copy) = window_copy {
+                                                next_pass.windows.push(copy);
+                                            }
+                                            self.draw_from_first_vertex(&mut d);
+                                            draws += 1;
+                                            let need_depth = next_pass.target.depth.is_some();
+                                            next_pass.msaa_marked = true;
+                                            next_pass.depth_marked = need_depth;
+                                            next_pass.items.push(PassItem::Draw(d));
+                                            self.mark_msaa_written_if_needed(&next_pass.target);
+                                            if need_depth {
+                                                self.mark_current_depth_dirty();
+                                            }
+                                            passes.push(Op::Pass(next_pass));
+                                            continue;
+                                        }
+                                        if let Some(copy) = window_copy {
+                                            pass.windows.push(copy);
                                         }
                                         self.draw_from_first_vertex(&mut d);
                                         draws += 1;
@@ -7123,6 +7197,7 @@ impl UnityRenderer {
                                         if dots.is_some() {
                                             self.state.dots_visible = dots_visible;
                                         }
+                                        self.state.draw_setup = None;
                                         continue;
                                     }
                                     SimpleSrpResult::Miss => {}
@@ -7137,18 +7212,35 @@ impl UnityRenderer {
                                     dots_ref,
                                     inst_ref,
                                     index_range,
+                                    simple_shape,
+                                    is_indirect_args,
                                 ) {
                                     SimpleSrpResult::Hit(mut d) => {
                                         if instanced_batch.is_some() {
                                             self.state.instanced_floats = instanced_floats;
                                         }
-                                        if dots.is_some() {
+                                        if let Some(dots_val) = &dots {
                                             let vis_len = dots_visible.len();
                                             self.state.dots_visible = dots_visible;
-                                            if vis_len == 0 {
-                                                continue;
+                                            if dots_val.indirect == 0 {
+                                                if vis_len == 0 {
+                                                    self.state.draw_setup = None;
+                                                    continue;
+                                                }
+                                                d.instances = vis_len as u32;
                                             }
-                                            d.instances = vis_len as u32;
+                                        }
+                                        if let Some((_, args, offset, indexed)) =
+                                            self.state.draw_setup.take()
+                                        {
+                                            self.pending_buffer_handles.insert(args);
+                                            let source = self
+                                                .buffers
+                                                .get(&args)
+                                                .expect("validated indirect args")
+                                                .buffer
+                                                .clone();
+                                            d.indirect = Some((source, u64::from(offset), indexed));
                                         }
                                         self.sync_msaa_targets(Some(&target), &mut passes);
                                         let mut pass = self.new_pass(target);
@@ -7176,6 +7268,7 @@ impl UnityRenderer {
                                         if dots.is_some() {
                                             self.state.dots_visible = dots_visible;
                                         }
+                                        self.state.draw_setup = None;
                                         continue;
                                     }
                                     SimpleSrpResult::Miss => {}
@@ -8443,9 +8536,9 @@ impl UnityRenderer {
         })
     }
 
-    /// Direct SRP cache-hit planner for simple, DOTS, and GPU-instanced draws (no indirect
-    /// setup, custom shape/indices, mesh-instance replay, or UAVs). Borrows `&Target` without
-    /// cloning `Arc<Target>` (on open passes) or touching `planned_scratch`.
+    /// Direct SRP cache-hit planner for simple, DOTS (including indirect GPU-culled), and
+    /// GPU-instanced draws (no custom index buffer, mesh-instance replay, or UAVs). Borrows
+    /// `&Target` without cloning `Arc<Target>` (on open passes) or touching `planned_scratch`.
     #[allow(clippy::too_many_arguments)]
     fn try_plan_simple_srp_draw(
         &mut self,
@@ -8456,6 +8549,8 @@ impl UnityRenderer {
         dots: Option<(&commands::DotsDraw, &[u32])>,
         instanced_batch: Option<(&commands::InstancedBatch, &[f32])>,
         index_range: Option<(u32, u32, i32)>,
+        shape: DrawShape,
+        is_indirect_args: bool,
     ) -> SimpleSrpResult {
         let (tw, th) = (target.width, target.height);
         let (viewport, viewport_scissor) = self.clamped_viewport_and_scissor(tw, th);
@@ -8485,15 +8580,21 @@ impl UnityRenderer {
         if !buffers_ok || prop_summary.has_mesh_batch_limits {
             return SimpleSrpResult::Miss;
         }
+        let dots_indirect = dots.is_some_and(|(d, _)| d.indirect != 0);
         let dots_data_buf = if draw_instancing_mode == InstancingMode::Dots {
             prop_summary.dots_data_buffer
+        } else {
+            0
+        };
+        let dots_ind_vis_buf = if dots_indirect {
+            prop_summary.dots_indirect_vis_buffer
         } else {
             0
         };
         let Some(mesh) = self.meshes.get(&draw.mesh) else {
             return SimpleSrpResult::Miss;
         };
-        let sub = if let Some((first_index, index_count, base_vertex)) = index_range {
+        let mut sub = if let Some((first_index, index_count, base_vertex)) = index_range {
             let max_indices = (mesh.index.size() / 4) as u32;
             let clamped_start = first_index.min(max_indices);
             let clamped_count = index_count.min(max_indices.saturating_sub(clamped_start));
@@ -8521,6 +8622,12 @@ impl UnityRenderer {
             }
             sub.clone()
         };
+        if let Some(topology) = shape.topology {
+            sub.topology = topology;
+        }
+        if shape.count > 0 {
+            sub.count = sub.count.min(shape.count);
+        }
         let state_flags = pack_state_flags(
             self.state.overlay,
             self.state.invert_culling,
@@ -8542,16 +8649,25 @@ impl UnityRenderer {
             dots,
             instanced_batch,
             dots_data_buf,
-            0,
-            false,
-            DrawShape::default(),
+            dots_ind_vis_buf,
+            dots_indirect,
+            shape,
             state_flags,
             depth_bias_bits,
             target_format_key,
             prop_summary.has_texture_override,
             &mut ignored,
         ) {
-            Some(d) => SimpleSrpResult::Hit(d),
+            Some(d) => {
+                if is_indirect_args
+                    && self.conventions.vertex_id_from_draw_start
+                    && !self.compiled.program(d.program.0).vertex_inputs
+                {
+                    SimpleSrpResult::Miss
+                } else {
+                    SimpleSrpResult::Hit(d)
+                }
+            }
             None => SimpleSrpResult::Miss,
         }
     }
@@ -11347,57 +11463,75 @@ impl UnityRenderer {
                         load => load,
                     }
                 };
-            let colors: Vec<_> = pass
-                .target
-                .color
-                .as_ref()
-                .zip(pass.target.format)
-                .map(|(view, format)| {
-                    Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: pass.target.depth_slice,
-                        resolve_target: pass.target.resolve.as_ref(),
-                        ops: wgpu::Operations {
-                            load: load(
-                                pass.color_load,
-                                format,
-                                pass.target.alpha_one,
-                                pass.target.packed,
-                                pass.target.native_packed,
-                                level_of(&pass.target.texture),
-                            ),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })
-                })
-                .into_iter()
-                .chain(pass.target.extra.iter().enumerate().map(|(idx, e)| {
-                    let op = pass
-                        .extra_color_loads
-                        .get(idx)
-                        .copied()
-                        .unwrap_or(pass.color_load);
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &e.color,
-                        depth_slice: e.depth_slice,
-                        resolve_target: e.resolve.as_ref(),
-                        ops: wgpu::Operations {
-                            load: load(
-                                op,
-                                e.format,
-                                e.alpha_one,
-                                e.packed,
-                                e.native_packed,
-                                level_of(&e.texture),
-                            ),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })
-                }))
-                .collect();
+            let mut colors_stack: [Option<wgpu::RenderPassColorAttachment<'_>>; 8] =
+                [const { None }; 8];
+            let mut colors_len = 0usize;
+            let mut colors_overflow: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> = Vec::new();
+            let total_colors =
+                usize::from(pass.target.color.is_some() && pass.target.format.is_some())
+                    + pass.target.extra.len();
+            if let Some((view, format)) = pass.target.color.as_ref().zip(pass.target.format) {
+                let att = Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: pass.target.depth_slice,
+                    resolve_target: pass.target.resolve.as_ref(),
+                    ops: wgpu::Operations {
+                        load: load(
+                            pass.color_load,
+                            format,
+                            pass.target.alpha_one,
+                            pass.target.packed,
+                            pass.target.native_packed,
+                            level_of(&pass.target.texture),
+                        ),
+                        store: wgpu::StoreOp::Store,
+                    },
+                });
+                if total_colors <= colors_stack.len() {
+                    colors_stack[colors_len] = att;
+                    colors_len += 1;
+                } else {
+                    colors_overflow.push(att);
+                }
+            }
+            for (idx, e) in pass.target.extra.iter().enumerate() {
+                let op = pass
+                    .extra_color_loads
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(pass.color_load);
+                let att = Some(wgpu::RenderPassColorAttachment {
+                    view: &e.color,
+                    depth_slice: e.depth_slice,
+                    resolve_target: e.resolve.as_ref(),
+                    ops: wgpu::Operations {
+                        load: load(
+                            op,
+                            e.format,
+                            e.alpha_one,
+                            e.packed,
+                            e.native_packed,
+                            level_of(&e.texture),
+                        ),
+                        store: wgpu::StoreOp::Store,
+                    },
+                });
+                if total_colors <= colors_stack.len() {
+                    colors_stack[colors_len] = att;
+                    colors_len += 1;
+                } else {
+                    colors_overflow.push(att);
+                }
+            }
+            let colors: &[Option<wgpu::RenderPassColorAttachment<'_>>] =
+                if total_colors <= colors_stack.len() {
+                    &colors_stack[..colors_len]
+                } else {
+                    &colors_overflow
+                };
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("unbound pass"),
-                color_attachments: &colors,
+                color_attachments: colors,
                 depth_stencil_attachment: pass.target.depth.as_ref().map(|depth| {
                     wgpu::RenderPassDepthStencilAttachment {
                         view: depth,
