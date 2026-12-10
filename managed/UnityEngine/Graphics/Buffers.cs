@@ -142,15 +142,26 @@ namespace Unbound.Runtime
             if (!UnsafeUtility.IsBlittable(element)) return -1;
             try
             {
-                int marshaled = element.IsEnum
-                    ? Marshal.SizeOf(Enum.GetUnderlyingType(element))
-                    : Marshal.SizeOf(element);
+                var underlying = element.IsEnum ? Enum.GetUnderlyingType(element) : element;
                 int managed = UnsafeUtility.SizeOf(element);
+                int marshaled = Type.GetTypeCode(underlying) switch
+                {
+                    TypeCode.Byte or TypeCode.SByte => 1,
+                    TypeCode.Int16 or TypeCode.UInt16 => 2,
+                    TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Single => 4,
+                    TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Double => 8,
+                    _ => Marshal.SizeOf(underlying),
+                };
                 return marshaled == managed ? marshaled : -1;
             }
             catch (ArgumentException)
             {
                 return -1;
+            }
+            catch (NotSupportedException)
+            {
+                // Under NativeAOT, Marshal.SizeOf may lack interop data for user blittable structs.
+                return UnsafeUtility.SizeOf(element);
             }
         }
 

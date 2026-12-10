@@ -665,7 +665,14 @@ namespace Unbound.Runtime
                         case char ch: bits = ch; size = 2; break;
                         default:
                             var raw = elementType.IsEnum ? Convert.ChangeType(item, stored, CultureInfo.InvariantCulture) : item;
-                            size = System.Runtime.InteropServices.Marshal.SizeOf(stored);
+                            size = Type.GetTypeCode(stored) switch
+                            {
+                                TypeCode.Byte or TypeCode.SByte => 1,
+                                TypeCode.Int16 or TypeCode.UInt16 => 2,
+                                TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Single => 4,
+                                TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Double => 8,
+                                _ => System.Runtime.InteropServices.Marshal.SizeOf(stored),
+                            };
                             bits = raw switch
                             {
                                 sbyte v => (byte)v, byte v => v, short v => (ushort)v, ushort v => v,
