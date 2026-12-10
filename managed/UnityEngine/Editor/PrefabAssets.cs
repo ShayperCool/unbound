@@ -174,16 +174,19 @@ namespace Unbound.Runtime
         /// <c>(instanceFileId ^ sourceFileId) &amp; long.MaxValue</c> (with collision-avoiding
         /// fallback). Records every evicted file ID in <paramref name="removed"/> and surviving
         /// object remappings in <paramref name="remappedIds"/>.</summary>
-        static void SyncNewInstanceFileIds(LoadedFile file, GameObject root, Dictionary<Object, long> writtenStrippedIds,
+        internal static void SyncNewInstanceFileIds(LoadedFile file, GameObject root, Dictionary<Object, long> writtenStrippedIds,
             List<long> removed, Dictionary<long, long> remappedIds)
         {
             var allObjects = HierarchyObjects(root);
+            var liveSet = new HashSet<Object>(allObjects, ReferenceEqualityComparer.Instance);
             var existingByObj = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
             var usedIds = new HashSet<long>();
             foreach (var pair in file.Objects)
             {
                 if (pair.Value is null) continue;
                 existingByObj[pair.Value] = pair.Key;
+                // Stale objects about to be evicted must not reserve IDs that will not be written.
+                if (pair.Value is GameObject or Component && !liveSet.Contains(pair.Value)) continue;
                 var objLink = PrefabLinks.Of(pair.Value);
                 if (objLink?.Instance == null || objLink.Instance.FileId == 0 || objLink.SourceFileId == 0)
                     usedIds.Add(pair.Key);
@@ -193,36 +196,53 @@ namespace Unbound.Runtime
                 foreach (var sid in writtenStrippedIds.Values)
                     if (sid != 0) usedIds.Add(sid);
             }
-            foreach (var o in allObjects)
+            // Match SceneFiles.PrefabOrder / unbound-scene flattening: allocate in ascending
+            // PrefabInstance FileId order, preserving hierarchy order within each instance.
+            var linked = new List<(long InstanceId, int Order, Object Obj, long SourceId)>();
+            for (int i = 0; i < allObjects.Count; i++)
             {
+                var o = allObjects[i];
                 if (o == null || o.m_Destroyed) continue;
                 var link = PrefabLinks.Of(o);
-                if (link?.Instance != null && link.Instance.FileId != 0)
-                    usedIds.Add(link.Instance.FileId);
+                if (link?.Instance == null || link.Instance.FileId == 0) continue;
+                usedIds.Add(link.Instance.FileId);
+                if (link.SourceFileId != 0)
+                    linked.Add((link.Instance.FileId, i, o, link.SourceFileId));
             }
-            bool changed = false;
-            foreach (var o in allObjects)
+            linked.Sort((a, b) =>
             {
-                if (o == null || o.m_Destroyed) continue;
-                var link = PrefabLinks.Of(o);
-                if (link?.Instance == null || link.Instance.FileId == 0 || link.SourceFileId == 0) continue;
-                long expected = writtenStrippedIds != null && writtenStrippedIds.TryGetValue(o, out var sid) && sid != 0
+                int c = a.InstanceId.CompareTo(b.InstanceId);
+                return c != 0 ? c : a.Order.CompareTo(b.Order);
+            });
+            var reassigned = new List<(Object Obj, long Current, bool HasCurrent, long Expected)>();
+            foreach (var item in linked)
+            {
+                long expected = writtenStrippedIds != null && writtenStrippedIds.TryGetValue(item.Obj, out var sid) && sid != 0
                     ? sid
-                    : AllocInstanceId(link.Instance.FileId, link.SourceFileId, usedIds);
-                if (existingByObj.TryGetValue(o, out var current) && current == expected) continue;
-                if (existingByObj.TryGetValue(o, out current))
-                {
-                    file.Objects.Remove(current);
-                    removed.Add(current);
-                    remappedIds[current] = expected;
-                }
-                file.Objects[expected] = o;
-                existingByObj[o] = expected;
-                changed = true;
+                    : AllocInstanceId(item.InstanceId, item.SourceId, usedIds);
+                bool hasCurrent = existingByObj.TryGetValue(item.Obj, out var current);
+                if (hasCurrent && current == expected) continue;
+                reassigned.Add((item.Obj, current, hasCurrent, expected));
             }
-            if (changed)
+            if (reassigned.Count > 0)
             {
-                var liveSet = new HashSet<Object>(allObjects, ReferenceEqualityComparer.Instance);
+                // Two-phase update so removing one object's old ID never evicts another object
+                // moving into that same ID.
+                foreach (var entry in reassigned)
+                {
+                    if (entry.HasCurrent && file.Objects.TryGetValue(entry.Current, out var holder) && ReferenceEquals(holder, entry.Obj))
+                        file.Objects.Remove(entry.Current);
+                }
+                foreach (var entry in reassigned)
+                {
+                    file.Objects[entry.Expected] = entry.Obj;
+                    if (entry.HasCurrent) remappedIds[entry.Current] = entry.Expected;
+                }
+                foreach (var entry in reassigned)
+                {
+                    if (entry.HasCurrent && !file.Objects.ContainsKey(entry.Current))
+                        removed.Add(entry.Current);
+                }
                 foreach (var pair in new List<KeyValuePair<long, Object>>(file.Objects))
                     if (pair.Value is GameObject or Component && !liveSet.Contains(pair.Value))
                     {

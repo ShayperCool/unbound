@@ -2025,3 +2025,27 @@ PrefabInstance:
         Some(900)
     );
 }
+
+/// Shared exact vectors pinned identically in `PrefabInstanceFileIdCollisionTests` on the managed
+/// side (`PrefabAssets.AllocInstanceId`) to prevent SplitMix64 drift between Rust and C#.
+#[test]
+fn alloc_instance_id_matches_managed_parity_vectors() {
+    use crate::flatten::alloc_instance_id;
+    let p: i64 = 6_966_201_273_671_299_470;
+    assert_eq!(
+        alloc_instance_id(p, p ^ 308, &mut HashSet::from([308])),
+        2_223_871_859_468_663_325
+    );
+    assert_eq!(
+        alloc_instance_id(p, p, &mut HashSet::new()),
+        6_815_921_201_850_307_161
+    );
+    assert_eq!(
+        alloc_instance_id(-42, -42, &mut HashSet::new()),
+        2_674_679_057_018_897_444
+    );
+    assert_eq!(
+        alloc_instance_id(-42, (-42) ^ 7, &mut HashSet::from([7])),
+        1_524_751_698_004_519_490
+    );
+}

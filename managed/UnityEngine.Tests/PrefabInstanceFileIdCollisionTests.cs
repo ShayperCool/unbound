@@ -224,29 +224,109 @@ MonoBehaviour:
         }
 
         [Fact]
-        public void AllocInstanceIdAvoidsZeroAndCollisionsDeterministically()
+        public void AllocInstanceIdMatchesRustParityVectors()
         {
             const long p = 6966201273671299470L;
-            var usedA = new HashSet<long> { 308L };
-            var usedB = new HashSet<long> { 308L };
-
             // Non-colliding ID keeps (p ^ s) & long.MaxValue.
-            Assert.Equal(741L, PrefabAssets.AllocInstanceId(p, p ^ 741L, usedA));
-            Assert.Equal(741L, PrefabAssets.AllocInstanceId(p, p ^ 741L, usedB));
+            Assert.Equal(741L, PrefabAssets.AllocInstanceId(p, p ^ 741L, new HashSet<long> { 308L }));
 
-            // Colliding ID (p ^ s == 308) gets a deterministic positive fallback != 308.
-            long fallbackA = PrefabAssets.AllocInstanceId(p, p ^ 308L, usedA);
-            long fallbackB = PrefabAssets.AllocInstanceId(p, p ^ 308L, usedB);
-            Assert.Equal(fallbackA, fallbackB);
-            Assert.True(fallbackA > 0);
-            Assert.NotEqual(308L, fallbackA);
+            // Exact vectors shared with `alloc_instance_id_matches_managed_parity_vectors` in
+            // `crates/unbound-scene/src/tests.rs` (collision, zero-XOR, and negative IDs).
+            Assert.Equal(2223871859468663325L, PrefabAssets.AllocInstanceId(p, p ^ 308L, new HashSet<long> { 308L }));
+            Assert.Equal(6815921201850307161L, PrefabAssets.AllocInstanceId(p, p, new HashSet<long>()));
+            Assert.Equal(2674679057018897444L, PrefabAssets.AllocInstanceId(-42L, -42L, new HashSet<long>()));
+            Assert.Equal(1524751698004519490L, PrefabAssets.AllocInstanceId(-42L, (-42L) ^ 7L, new HashSet<long> { 7L }));
+        }
 
-            // Zero XOR (p == s) gets a deterministic positive fallback != 0.
-            long zeroA = PrefabAssets.AllocInstanceId(p, p, usedA);
-            long zeroB = PrefabAssets.AllocInstanceId(p, p, usedB);
-            Assert.Equal(zeroA, zeroB);
-            Assert.True(zeroA > 0);
-            Assert.NotEqual(fallbackA, zeroA);
+        [Fact]
+        public void SyncNewInstanceFileIdsHandlesCollisionsStaleObjectsOrderAndSwaps()
+        {
+            var root = new GameObject("OuterPrefab");
+            var ownChild = new GameObject("OwnChild");
+            ownChild.transform.SetParent(root.transform, false);
+            var staleOld = new GameObject("StaleOld");
+
+            // Visit the larger PrefabInstance ID (pHigh) before the smaller (pLow) in hierarchy
+            // order to verify allocation still sorts by Instance.FileId ascending like Rust.
+            const long pLow = 1000L;
+            const long pHigh = 2000L;
+            var instHigh = new PrefabInstanceData { FileId = pHigh, SourceGuid = PrefabGuid, InAsset = true };
+            var instLow = new PrefabInstanceData { FileId = pLow, SourceGuid = PrefabGuid, InAsset = true };
+
+            var highGo = new GameObject("HighInstanceChild");
+            highGo.transform.SetParent(root.transform, false);
+            var lowGo = new GameObject("LowInstanceChild");
+            lowGo.transform.SetParent(root.transform, false);
+
+            // Swap pair: swapA currently sits at 800 (which swapB wants), swapB sits at 900 (which
+            // swapA wants). Neither must evict the other during two-phase update.
+            var swapA = new GameObject("SwapA");
+            swapA.transform.SetParent(root.transform, false);
+            var swapB = new GameObject("SwapB");
+            swapB.transform.SetParent(root.transform, false);
+
+            // Object colliding with ownChild's file ID (308).
+            var collidingOwn = new GameObject("CollidingOwn");
+            collidingOwn.transform.SetParent(root.transform, false);
+
+            try
+            {
+                const long ownId = 308L;
+                const long staleId = 555L;
+                const long sharedXor = 777L;
+
+                // Both highGo and lowGo want `sharedXor` (777). Ascending instance ID (pLow) must
+                // win 777, while pHigh gets the SplitMix64 fallback.
+                PrefabLinks.Set(highGo, new PrefabLink { Instance = instHigh, SourceGuid = PrefabGuid, SourceFileId = pHigh ^ sharedXor });
+                PrefabLinks.Set(lowGo, new PrefabLink { Instance = instLow, SourceGuid = PrefabGuid, SourceFileId = pLow ^ sharedXor });
+                // lowGo's transform wants staleId (555), which belongs only to staleOld (about to be evicted).
+                PrefabLinks.Set(lowGo.transform, new PrefabLink { Instance = instLow, SourceGuid = PrefabGuid, SourceFileId = pLow ^ staleId });
+                // swapA wants 900, swapB wants 800.
+                PrefabLinks.Set(swapA, new PrefabLink { Instance = instLow, SourceGuid = PrefabGuid, SourceFileId = pLow ^ 900L });
+                PrefabLinks.Set(swapB, new PrefabLink { Instance = instLow, SourceGuid = PrefabGuid, SourceFileId = pLow ^ 800L });
+                // collidingOwn wants 308 (taken by live ownChild).
+                PrefabLinks.Set(collidingOwn, new PrefabLink { Instance = instLow, SourceGuid = PrefabGuid, SourceFileId = pLow ^ ownId });
+
+                var file = new LoadedFile { Path = "Assets/OuterPrefab.prefab", Guid = PrefabGuid, MainObject = root };
+                file.Objects[10L] = root;
+                file.Objects[11L] = root.transform;
+                file.Objects[ownId] = ownChild;
+                file.Objects[309L] = ownChild.transform;
+                file.Objects[staleId] = staleOld;
+                file.Objects[800L] = swapA;
+                file.Objects[900L] = swapB;
+
+                var removed = new List<long>();
+                var remapped = new Dictionary<long, long>();
+                PrefabAssets.SyncNewInstanceFileIds(file, root, null, removed, remapped);
+
+                // Live ownChild keeps 308 untouched; collidingOwn gets a non-308 fallback.
+                Assert.Same(ownChild, file.Objects[ownId]);
+                long expectedColliding = PrefabAssets.AllocInstanceId(pLow, pLow ^ ownId, new HashSet<long> { ownId });
+                Assert.Same(collidingOwn, file.Objects[expectedColliding]);
+
+                // Stale object did NOT block staleId (555): lowGo.transform takes 555 directly.
+                Assert.Same(lowGo.transform, file.Objects[staleId]);
+                Assert.DoesNotContain(staleOld, file.Objects.Values);
+
+                // Ascending instance ID order: pLow wins sharedXor (777); pHigh gets fallback.
+                Assert.Same(lowGo, file.Objects[sharedXor]);
+                long expectedHigh = PrefabAssets.AllocInstanceId(pHigh, pHigh ^ sharedXor, new HashSet<long> { sharedXor });
+                Assert.Same(highGo, file.Objects[expectedHigh]);
+
+                // Two-phase swap: both swapA (900) and swapB (800) survive intact and neither ID is marked removed.
+                Assert.Same(swapA, file.Objects[900L]);
+                Assert.Same(swapB, file.Objects[800L]);
+                Assert.DoesNotContain(800L, removed);
+                Assert.DoesNotContain(900L, removed);
+                Assert.Equal(900L, remapped[800L]);
+                Assert.Equal(800L, remapped[900L]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(staleOld);
+                Object.DestroyImmediate(root);
+            }
         }
     }
 }

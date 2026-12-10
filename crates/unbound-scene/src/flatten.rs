@@ -101,7 +101,7 @@ fn object_ref(file_id: i64) -> Value {
 /// Picks the flattened file ID for `source_id` inside `instance_id`: `(instance_id ^ source_id) &
 /// ID_MASK` when nonzero and unused, otherwise a deterministic SplitMix64 fallback so expanded
 /// prefab objects never collide with scene-owned documents, stripped stand-ins, or other instances.
-fn alloc_instance_id(instance_id: i64, source_id: i64, used: &mut HashSet<i64>) -> i64 {
+pub(crate) fn alloc_instance_id(instance_id: i64, source_id: i64, used: &mut HashSet<i64>) -> i64 {
     let preferred = (instance_id ^ source_id) & ID_MASK;
     if preferred != 0 && used.insert(preferred) {
         return preferred;
