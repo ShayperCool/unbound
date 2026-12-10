@@ -994,6 +994,7 @@ fn find_admob_ios_app_id(project_root: &Path) -> Option<String> {
 }
 
 /// Generates the app's `Info.plist`, merging any overrides from `Assets/Plugins/iOS/Info.plist`.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_merged_info_plist(
     project_root: &Path,
     product_name: &str,
@@ -1003,6 +1004,7 @@ pub fn generate_merged_info_plist(
     deployment_target: &str,
     orientations: &[&str],
     use_launch_storyboard: bool,
+    use_fallback_bundle_icons: bool,
 ) -> String {
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     entries.insert(
@@ -1050,6 +1052,16 @@ pub fn generate_merged_info_plist(
         );
     } else {
         entries.insert("UILaunchScreen".into(), "<dict/>".into());
+    }
+    if use_fallback_bundle_icons {
+        entries.insert(
+            "CFBundleIcons".into(),
+            "<dict>\n\t\t<key>CFBundlePrimaryIcon</key>\n\t\t<dict>\n\t\t\t<key>CFBundleIconFiles</key>\n\t\t\t<array>\n\t\t\t\t<string>AppIcon60x60</string>\n\t\t\t</array>\n\t\t</dict>\n\t</dict>".into(),
+        );
+        entries.insert(
+            "CFBundleIcons~ipad".into(),
+            "<dict>\n\t\t<key>CFBundlePrimaryIcon</key>\n\t\t<dict>\n\t\t\t<key>CFBundleIconFiles</key>\n\t\t\t<array>\n\t\t\t\t<string>AppIcon76x76</string>\n\t\t\t</array>\n\t\t</dict>\n\t</dict>".into(),
+        );
     }
     entries.insert(
         "UIRequiredDeviceCapabilities".into(),
@@ -1459,6 +1471,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     );
     let launch_storyboard_path = xcode_dir.join("LaunchScreen.storyboard");
     fs::write(&launch_storyboard_path, LAUNCH_SCREEN_STORYBOARD)?;
+    generate_ios_app_icon_catalog(&project_root, &xcode_dir)?;
     let compile_launch_storyboard =
         can_compile_launch_storyboard(&launch_storyboard_path, &deployment_target);
     if !compile_launch_storyboard {
@@ -1467,6 +1480,17 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
              falling back to UILaunchScreen dictionary in Info.plist"
         );
     }
+    let compile_asset_catalog =
+        can_compile_asset_catalog(&xcode_dir.join("Images.xcassets"), &deployment_target);
+    let fallback_bundle_icons = if compile_asset_catalog {
+        Vec::new()
+    } else {
+        tracing::warn!(
+            "actool cannot compile Images.xcassets with the installed Xcode SDK runtime; \
+             bundling pre-sized AppIcon PNGs with CFBundleIcons in Info.plist"
+        );
+        generate_fallback_bundle_app_icons(&xcode_dir)?
+    };
     let info_plist = generate_merged_info_plist(
         &project_root,
         &product_name,
@@ -1476,9 +1500,9 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         &deployment_target,
         &orientations,
         compile_launch_storyboard,
+        !fallback_bundle_icons.is_empty(),
     );
     fs::write(xcode_dir.join("Info.plist"), &info_plist)?;
-    generate_ios_app_icon_catalog(&project_root, &xcode_dir)?;
 
     if let Some(gs_src) = &google_service_plist {
         fs::copy(gs_src, xcode_dir.join("GoogleService-Info.plist"))?;
@@ -1515,12 +1539,25 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             has_google_service_plist: google_service_plist.is_some(),
             has_managed_aot,
             compile_launch_storyboard,
+            compile_asset_catalog,
+            fallback_bundle_icons: &fallback_bundle_icons,
             staged_plugins: &staged_plugins,
         },
     )?;
 
     // 6. Invoke Editor Postprocess build callbacks (allows PBXProject / PlistDocument patching
-    //    before xcodebuild compiles).
+    //    before `pod install` and `xcodebuild` run). Remove any stale `Pods/` left from a prior
+    //    build into the same output directory when CocoaPods is about to regenerate it, so
+    //    postprocessors see a clean pre-CocoaPods project just like a fresh export.
+    let should_run_pods = podfile_path.is_file()
+        && !args.no_pod_install
+        && (args.pod_install || (toolchain.pod_bin.is_some() && !args.no_xcodebuild));
+    if should_run_pods {
+        let stale_pods = xcode_dir.join("Pods");
+        if stale_pods.is_dir() {
+            let _ = fs::remove_dir_all(&stale_pods);
+        }
+    }
     if callbacks.has_postprocess() {
         let rt = ensure_managed_runtime(&mut managed_runtime)?;
         let invoked = invoke_ios_build_callbacks(
@@ -1537,9 +1574,6 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
 
     // 7. CocoaPods install (`--pod-install`, or auto-detected when `Podfile` + `pod` CLI exist).
     let mut use_workspace = false;
-    let should_run_pods = podfile_path.is_file()
-        && !args.no_pod_install
-        && (args.pod_install || (toolchain.pod_bin.is_some() && !args.no_xcodebuild));
     if should_run_pods {
         if let Some(pod_bin) = &toolchain.pod_bin {
             println!(
@@ -3591,6 +3625,8 @@ struct XcodeProjectSpec<'a> {
     has_google_service_plist: bool,
     has_managed_aot: bool,
     compile_launch_storyboard: bool,
+    compile_asset_catalog: bool,
+    fallback_bundle_icons: &'a [String],
     staged_plugins: &'a [StagedPlugin],
 }
 
@@ -3635,6 +3671,90 @@ fn can_compile_launch_storyboard(storyboard_path: &Path, deployment_target: &str
         let _ = fs::remove_dir_all(&probe_dir);
         ok
     }
+}
+
+/// Probes whether `xcrun actool` can compile `Images.xcassets` with the active Xcode installation.
+fn can_compile_asset_catalog(xcassets_path: &Path, deployment_target: &str) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (xcassets_path, deployment_target);
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let probe_dir = std::env::temp_dir().join(format!(
+            "unbound-actool-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        if fs::create_dir_all(&probe_dir).is_err() {
+            return true;
+        }
+        let partial = probe_dir.join("partial.plist");
+        let ok = Command::new("/usr/bin/xcrun")
+            .args([
+                "actool",
+                "--output-format",
+                "human-readable-text",
+                "--platform",
+                "iphoneos",
+                "--minimum-deployment-target",
+                deployment_target,
+                "--target-device",
+                "iphone",
+                "--target-device",
+                "ipad",
+                "--app-icon",
+                "AppIcon",
+                "--output-partial-info-plist",
+            ])
+            .arg(&partial)
+            .arg("--compile")
+            .arg(&probe_dir)
+            .arg(xcassets_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let _ = fs::remove_dir_all(&probe_dir);
+        ok
+    }
+}
+
+/// Produces pre-sized bundle-root PNG app icons (`AppIcon60x60@2x.png`, `AppIcon60x60@3x.png`,
+/// `AppIcon76x76@2x~ipad.png`) from `Images.xcassets/AppIcon.appiconset/Icon-1024.png` for hosts
+/// whose Xcode SDK lacks the matching iOS platform runtime for `actool`.
+fn generate_fallback_bundle_app_icons(xcode_dir: &Path) -> Result<Vec<String>> {
+    let src = xcode_dir.join("Images.xcassets/AppIcon.appiconset/Icon-1024.png");
+    if !src.is_file() {
+        return Ok(Vec::new());
+    }
+    let targets = [
+        ("AppIcon60x60@2x.png", "120"),
+        ("AppIcon60x60@3x.png", "180"),
+        ("AppIcon76x76@2x~ipad.png", "152"),
+    ];
+    let mut created = Vec::new();
+    for (name, px) in targets {
+        let dst = xcode_dir.join(name);
+        let resized = Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png", "-z", px, px])
+            .arg(&src)
+            .arg("--out")
+            .arg(&dst)
+            .output()
+            .map(|o| o.status.success() && dst.is_file())
+            .unwrap_or(false);
+        if !resized {
+            let _ = fs::copy(&src, &dst);
+        }
+        if dst.is_file() {
+            created.push(name.to_string());
+        }
+    }
+    Ok(created)
 }
 
 fn pbx_id(label: &str) -> String {
@@ -3772,9 +3892,12 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let mut file_refs_section = String::new();
     let mut sources_phase_files = vec![main_mm_build.clone(), app_ctrl_mm_build.clone()];
     let mut frameworks_phase_files = vec![lib_unbound_build.clone()];
-    let mut resources_phase_files = vec![data_dir_build.clone(), xcassets_build.clone()];
+    let mut resources_phase_files = vec![data_dir_build.clone()];
     if spec.compile_launch_storyboard {
-        resources_phase_files.insert(1, launch_sb_build.clone());
+        resources_phase_files.push(launch_sb_build.clone());
+    }
+    if spec.compile_asset_catalog {
+        resources_phase_files.push(xcassets_build.clone());
     }
     let mut embed_phase_files: Vec<String> = Vec::new();
     let mut libs_group_children = vec![lib_unbound_ref.clone()];
@@ -3801,9 +3924,24 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
             "\t\t{launch_sb_build} /* LaunchScreen.storyboard in Resources */ = {{isa = PBXBuildFile; fileRef = {launch_sb_ref}; }};\n"
         ));
     }
-    build_files_section.push_str(&format!(
-        "\t\t{xcassets_build} /* Images.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = {xcassets_ref}; }};\n"
-    ));
+    if spec.compile_asset_catalog {
+        build_files_section.push_str(&format!(
+            "\t\t{xcassets_build} /* Images.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = {xcassets_ref}; }};\n"
+        ));
+    }
+    for icon_name in spec.fallback_bundle_icons {
+        let icon_ref = pbx_id(&format!("PBXFileReference:{icon_name}"));
+        let icon_build = pbx_id(&format!("PBXBuildFile:{icon_name}"));
+        build_files_section.push_str(&format!(
+            "\t\t{icon_build} /* {icon_name} in Resources */ = {{isa = PBXBuildFile; fileRef = {icon_ref}; }};\n"
+        ));
+        file_refs_section.push_str(&format!(
+            "\t\t{icon_ref} /* {icon_name} */ = {{isa = PBXFileReference; lastKnownFileType = image.png; path = {}; sourceTree = \"<group>\"; }};\n",
+            pbx_quote(icon_name)
+        ));
+        resources_phase_files.push(icon_build);
+        resources_group_children.push(icon_ref);
+    }
     build_files_section.push_str(&format!(
         "\t\t{lib_unbound_build} /* libunbound_ios.a in Frameworks */ = {{isa = PBXBuildFile; fileRef = {lib_unbound_ref}; }};\n"
     ));
@@ -4592,6 +4730,17 @@ const PREFIX_PCH: &str = r#"#ifndef UNBOUND_IOS_PREFIX_PCH
 typedef id<MTLDevice> MTLDeviceObject;
 typedef id<MTLCommandQueue> MTLCommandQueueObject;
 typedef id<MTLTexture> MTLTextureObject;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+UIViewController* UnityGetGLViewController(void);
+UIView* UnityGetGLView(void);
+UIWindow* UnityGetMainWindow(void);
+void UnitySendMessage(const char* obj, const char* method, const char* msg);
+#ifdef __cplusplus
+}
+#endif
 #endif
 
 #endif
@@ -6032,6 +6181,7 @@ mod tests {
             "15.0",
             &["UIInterfaceOrientationPortrait"],
             true,
+            false,
         );
         let _ = fs::remove_dir_all(&dir);
 
@@ -6183,6 +6333,8 @@ MonoBehaviour:
                 has_google_service_plist: false,
                 has_managed_aot: true,
                 compile_launch_storyboard: true,
+                compile_asset_catalog: true,
+                fallback_bundle_icons: &[],
                 staged_plugins: &[],
             },
         )
@@ -6488,6 +6640,8 @@ SpriteRenderer:
                 has_google_service_plist: false,
                 has_managed_aot: false,
                 compile_launch_storyboard: true,
+                compile_asset_catalog: true,
+                fallback_bundle_icons: &[],
                 staged_plugins: &[],
             },
         )
@@ -6508,13 +6662,17 @@ SpriteRenderer:
             "15.0",
             &["UIInterfaceOrientationPortrait"],
             true,
+            false,
         );
         assert!(plist.contains("<key>UILaunchStoryboardName</key>"));
         assert!(plist.contains("<string>LaunchScreen</string>"));
+        assert!(!plist.contains("<key>CFBundleIcons</key>"));
 
-        // Verify fallback when ibtool cannot compile storyboards: AppIcon catalog remains wired,
-        // LaunchScreen.storyboard stays in the project file tree but is omitted from the build
-        // phase, and Info.plist uses UILaunchScreen.
+        // Verify fallback when ibtool/actool cannot compile on the host: Images.xcassets and
+        // LaunchScreen.storyboard stay in the project file tree, pre-sized PNGs are bundled, and
+        // Info.plist uses UILaunchScreen + CFBundleIcons.
+        let fallback_icons = generate_fallback_bundle_app_icons(&xcode_dir).unwrap();
+        assert!(!fallback_icons.is_empty());
         generate_xcode_project(
             &xcode_dir,
             &XcodeProjectSpec {
@@ -6527,13 +6685,17 @@ SpriteRenderer:
                 has_google_service_plist: false,
                 has_managed_aot: false,
                 compile_launch_storyboard: false,
+                compile_asset_catalog: false,
+                fallback_bundle_icons: &fallback_icons,
                 staged_plugins: &[],
             },
         )
         .unwrap();
         let pbx_fallback =
             fs::read_to_string(xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj")).unwrap();
-        assert!(pbx_fallback.contains("Images.xcassets in Resources"));
+        assert!(!pbx_fallback.contains("Images.xcassets in Resources"));
+        assert!(pbx_fallback.contains("Images.xcassets"));
+        assert!(pbx_fallback.contains("AppIcon60x60@2x.png in Resources"));
         assert!(!pbx_fallback.contains("LaunchScreen.storyboard in Resources"));
         assert!(pbx_fallback.contains("LaunchScreen.storyboard"));
         let plist_fallback = generate_merged_info_plist(
@@ -6545,9 +6707,12 @@ SpriteRenderer:
             "15.0",
             &["UIInterfaceOrientationPortrait"],
             false,
+            true,
         );
         assert!(plist_fallback.contains("<key>UILaunchScreen</key>"));
         assert!(!plist_fallback.contains("<key>UILaunchStoryboardName</key>"));
+        assert!(plist_fallback.contains("<key>CFBundleIcons</key>"));
+        assert!(plist_fallback.contains("<string>AppIcon60x60</string>"));
 
         let _ = fs::remove_dir_all(&dir);
     }

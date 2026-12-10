@@ -89,7 +89,7 @@ namespace UnityEditor
                         string assetFull = metaPath.Substring(0, metaPath.Length - 5);
                         string tail = System.IO.Path.GetRelativePath(dir, assetFull).Replace('\\', '/');
                         string rel = string.IsNullOrEmpty(tail) || tail == "." ? unityPrefix : $"{unityPrefix}/{tail}";
-                        string guid = ReadGuidFromMetaFile(metaPath);
+                        var (guid, labels) = ReadMetaSummary(metaPath);
                         if (string.IsNullOrEmpty(guid)) continue;
                         bool isDir = System.IO.Directory.Exists(assetFull);
                         string ext = isDir ? "" : System.IO.Path.GetExtension(assetFull).ToLowerInvariant();
@@ -125,7 +125,7 @@ namespace UnityEditor
                             Path = rel,
                             Kind = kind,
                             Importer = importer,
-                            Labels = Array.Empty<string>(),
+                            Labels = labels,
                             Bundle = "",
                             Variant = "",
                         });
@@ -181,22 +181,42 @@ namespace UnityEditor
             }
         }
 
-        static string ReadGuidFromMetaFile(string metaPath)
+        static string ReadGuidFromMetaFile(string metaPath) => ReadMetaSummary(metaPath).Guid;
+
+        static (string Guid, string[] Labels) ReadMetaSummary(string metaPath)
         {
+            string guid = null;
+            List<string> labels = null;
+            bool inLabels = false;
             try
             {
-                foreach (string line in System.IO.File.ReadLines(metaPath))
+                foreach (string raw in System.IO.File.ReadLines(metaPath))
                 {
-                    string t = line.Trim();
-                    if (t.StartsWith("guid:", StringComparison.Ordinal))
+                    if (inLabels)
+                    {
+                        if (raw.StartsWith("- ", StringComparison.Ordinal) || raw.StartsWith("  - ", StringComparison.Ordinal))
+                        {
+                            int dash = raw.IndexOf('-');
+                            string lbl = raw.Substring(dash + 1).Trim().Trim('\'', '"');
+                            if (!string.IsNullOrEmpty(lbl)) (labels ??= new List<string>()).Add(lbl);
+                            continue;
+                        }
+                        inLabels = false;
+                    }
+                    string t = raw.Trim();
+                    if (guid == null && t.StartsWith("guid:", StringComparison.Ordinal))
                     {
                         string g = t.Substring(5).Trim();
-                        if (g.Length == 32) return g.ToLowerInvariant();
+                        if (g.Length == 32) guid = g.ToLowerInvariant();
+                    }
+                    else if (t == "labels:")
+                    {
+                        inLabels = true;
                     }
                 }
             }
             catch { }
-            return null;
+            return (guid, labels != null ? labels.ToArray() : Array.Empty<string>());
         }
 
         /// <summary>The listing taken from the engine's answer to <c>asset-list</c>.</summary>
