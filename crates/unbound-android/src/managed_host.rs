@@ -757,6 +757,14 @@ fn dilate_transparent_edges_rgba8(rgba: &mut [u8], width: u32, height: u32) {
     }
 }
 
+pub(crate) fn resolve_packed_asset_file_by_guid(guid: &str) -> Option<PathBuf> {
+    let key = guid.to_ascii_lowercase();
+    extracted_assets()
+        .lock()
+        .ok()
+        .and_then(|t| t.by_guid.get(&key).map(|e| e.local_file.clone()))
+}
+
 /// Imports a packed texture asset by GUID (uploading host-compressed `.utex` ETC2/ASTC blocks
 /// directly to the GPU when present, otherwise decoding PNG/JPG/TGA/BMP/GIF to RGBA8) and fills
 /// `out_info` matching `Native.ImportTexture`.
@@ -1577,6 +1585,22 @@ pub unsafe extern "C" fn unbound_android_call(
                 let msg = format!("{err:#}");
                 unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
                 1
+            }
+        },
+        "audio-settings" | "audio-load-clip" | "audio-unload-clip" | "audio-reset"
+        | "audio-mixer-group" => match crate::audio::handle_audio_call(name.as_ref(), &req_str) {
+            Some(Ok(json)) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
+                0
+            }
+            Some(Err(err)) => {
+                let msg = format!("{name}: {err:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                1
+            }
+            None => {
+                unsafe { *out_buf = NativeBuffer::from_vec(b"{}".to_vec()) };
+                0
             }
         },
         "asset-list"

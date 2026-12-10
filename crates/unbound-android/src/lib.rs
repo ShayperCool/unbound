@@ -8,6 +8,7 @@
 //! - Unity Native Plugin ABI (`plugins`) sharing `unbound_plugin_api` (`IUnityInterfaces`,
 //!   `IUnityGraphics`, `IUnityGraphicsVulkan`, `UnityPluginLoad`, `UnityPluginUnload`)
 pub mod asset_pack;
+pub mod audio;
 pub mod bundles;
 pub mod fonts;
 pub mod jni_bridge;
@@ -129,6 +130,7 @@ mod app_loop {
                 }
             };
             if let Some(renderer) = &mut self.renderer {
+                crate::audio::resume_device();
                 match renderer.recreate_surface(window.clone()) {
                     Ok(()) => {
                         crate::android_log_info(
@@ -164,6 +166,7 @@ mod app_loop {
                     }
                     if !self.managed_attempted && !self.manifest.managed_assemblies.is_empty() {
                         self.managed_attempted = true;
+                        crate::audio::init_device();
                         let (w, h) = renderer.surface_size();
                         match AndroidManagedHost::start(
                             &self.android_app,
@@ -198,6 +201,7 @@ mod app_loop {
 
         fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
             crate::android_log_info("Unbound: Android surface suspended");
+            crate::audio::pause_device();
             if let Some(renderer) = &mut self.renderer {
                 renderer.suspend_surface();
             }
@@ -237,6 +241,13 @@ mod app_loop {
                     jni_bridge::dispatch_pending_unity_messages();
                     for ev in jni_bridge::drain_lifecycle_events() {
                         crate::android_log_info(&format!("Unbound: lifecycle {ev:?}"));
+                        if let jni_bridge::LifecycleEvent::Lifecycle(ref name) = ev {
+                            if name == "onPause" {
+                                crate::audio::pause_device();
+                            } else if name == "onResume" {
+                                crate::audio::resume_device();
+                            }
+                        }
                     }
                     let frame_start = Instant::now();
                     let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
@@ -288,6 +299,7 @@ mod app_loop {
             if let Some(mut managed) = self.managed.take() {
                 managed.shutdown();
             }
+            crate::audio::shutdown_device();
             plugins::shutdown_plugins();
             self.renderer = None;
             self.window = None;

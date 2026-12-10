@@ -119,6 +119,41 @@ pub fn close(id: u64) {
         .remove(&id);
 }
 
+/// Copies a byte range `[offset..offset+size]` from an entry inside an open AssetBundle (used for
+/// FSB5 `.resource` audio streams referenced by `AudioClip.ReadSerialized`).
+pub fn read_stream_slice(
+    bundle_id: u64,
+    stream_name: &str,
+    offset: usize,
+    size: usize,
+) -> Result<Vec<u8>> {
+    let bundle = bundles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&bundle_id)
+        .cloned()
+        .with_context(|| format!("AssetBundle {bundle_id} is not open"))?;
+    let entry = bundle
+        .files
+        .iter()
+        .find(|f| {
+            f.path == stream_name
+                || f.path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|base| base == stream_name)
+        })
+        .with_context(|| format!("stream '{stream_name}' not found in AssetBundle {bundle_id}"))?;
+    let end = offset
+        .checked_add(size)
+        .context("AssetBundle stream slice overflow")?;
+    let slice = entry
+        .data
+        .get(offset..end)
+        .with_context(|| format!("stream '{stream_name}' slice {offset}..{end} out of bounds"))?;
+    Ok(slice.to_vec())
+}
+
 /// Handles `Native.Call("bundle-open", request)`.
 pub fn open_request(request: &str, data_dir: Option<&Path>) -> Result<String> {
     #[derive(serde::Deserialize)]
