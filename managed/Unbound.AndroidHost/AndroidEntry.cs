@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Unbound.Runtime;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace Unbound.AndroidHost;
 
@@ -34,6 +35,22 @@ internal sealed class AndroidBootConfig
     public List<AndroidSceneEntry> BuildScenes { get; set; } = new();
     public List<AndroidAssemblyEntry> Assemblies { get; set; } = new();
     public List<AndroidPreloadedAssetEntry> PreloadedAssets { get; set; } = new();
+    public List<string> Tags { get; set; } = new();
+    public List<string> Layers { get; set; } = new();
+    public List<AndroidSortingLayerEntry> SortingLayers { get; set; } = new();
+    public float FixedDeltaTime { get; set; } = 0.02f;
+    public float MaximumDeltaTime { get; set; } = 0.33333334f;
+    public float TimeScale { get; set; } = 1f;
+    public int ColorSpace { get; set; }
+    public int TransparencySortMode { get; set; }
+    public float[] TransparencySortAxis { get; set; } = new[] { 0f, 0f, 1f };
+}
+
+internal sealed class AndroidSortingLayerEntry
+{
+    public string Name { get; set; } = "";
+    public int Id { get; set; }
+    public bool Locked { get; set; }
 }
 
 internal sealed class AndroidPreloadedAssetEntry
@@ -76,26 +93,45 @@ internal struct AndroidTouchEvent
 /// <summary>
 /// Native entry points invoked by <c>libunbound.so</c> via <c>coreclr_create_delegate</c>.
 /// Boots Unbound's managed <c>UnityEngine</c> runtime on Android, enables the live JNI bridge,
-/// texture/image importers, touch forwarding, and submits cameras, 3D meshes, Spine meshes,
-/// 2D sprites, and uGUI/TextMeshPro canvases to <c>unbound-android</c>'s <c>wgpu</c> renderer.
+/// real-time AAudio backend, texture/image/font importers, touch forwarding, and submits cameras,
+/// 3D/skinned/Spine meshes, 2D sprites, particles, trails, lines, stencil/depth masks, and
+/// uGUI/TextMeshPro canvases in unified Unity sort order to <c>unbound-android</c>'s <c>wgpu</c>
+/// renderer.
 /// </summary>
 public static unsafe class AndroidEntry
 {
     const string Lib = "unbound";
     const int VertexFloats = 12;
+
+    // Shader modes matching `crates/unbound-android/src/managed_host.rs`.
     const uint DrawModeLit3D = 0;
     const uint DrawModeUnlit2D = 1;
     const uint DrawModeTmpSdf = 2;
     const uint DrawModeAlphaFont = 3;
+    const uint DrawModePremul2D = 4;
+    const uint DrawModePackedUi = 5;
+
+    // Packed state_flags matching `draw_state` in `crates/unbound-android/src/managed_host.rs`.
+    const ulong BlendAlpha = 0;
+    const ulong BlendOpaque = 1;
+    const ulong BlendPremul = 2;
+    const ulong BlendAdditive = 3;
+    const ulong BlendPremulAdditive = 4;
+    const ulong BlendMultiply = 5;
+    const ulong BlendScreen = 6;
+    const ulong StateDepthWrite = 1UL << 3;
+    const int StateDepthCompShift = 4;
+    const ulong StateColorWriteOff = 1UL << 8;
+    const int StateStencilCompShift = 9;
+    const int StateStencilOpShift = 13;
+    const int StateStencilRefShift = 17;
+    const int StateStencilReadShift = 25;
+    const int StateStencilWriteShift = 33;
+    const ulong StateHasStencilMasks = 1UL << 41;
+
     const uint ClearNone = 0;
     const uint ClearColorAndDepth = 1;
     const uint ClearDepthOnly = 2;
-
-    static readonly JsonSerializerOptions s_Json = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
 
     static readonly Dictionary<int, (int PosVer, int IdxVer)> s_UploadedMeshes = new();
     static float[] s_VertexScratch = new float[VertexFloats * 256];
@@ -103,13 +139,20 @@ public static unsafe class AndroidEntry
     static readonly byte[] s_EmptyKeys = new byte[64];
     static readonly List<Camera> s_CameraScratch = new(8);
     static readonly List<Canvas> s_CanvasScratch = new(16);
-    static readonly List<SpriteRenderer> s_SpriteScratch = new(64);
-    static readonly List<MeshRenderer> s_MeshScratch = new(64);
-    static readonly List<SkinnedMeshRenderer> s_SkinnedMeshScratch = new(32);
+    static readonly List<Renderer> s_ActiveRenderers = new(128);
+    static readonly List<AndroidDrawEntry> s_OpaqueDraws = new(64);
+    static readonly List<AndroidDrawEntry> s_TransparentDraws = new(256);
+    static readonly List<Mesh> s_BakedMeshPool = new(32);
+    static int s_BakedMeshUsed;
+    static readonly List<SortGroupLevel[]> s_GroupChainPool = new(32);
+    static readonly List<SortingGroup> s_GroupWalkScratch = new(8);
     static readonly Dictionary<int, ActiveTouch> s_ActiveTouches = new(10);
     static readonly List<int> s_TouchRemoveScratch = new(10);
     static readonly Touch[] s_TouchOutScratch = new Touch[16];
     static readonly AndroidTouchEvent[] s_RawTouchScratch = new AndroidTouchEvent[32];
+    static readonly Comparison<AndroidDrawEntry> s_CompareOpaque = CompareOpaqueDraws;
+    static readonly Comparison<AndroidDrawEntry> s_CompareTransparent = CompareTransparentDraws;
+    static readonly Comparison<Canvas> s_CompareCanvases = CompareCanvases;
     static float s_LastPointerX;
     static float s_LastPointerY;
     static bool s_HasPointerPos;
@@ -123,6 +166,43 @@ public static unsafe class AndroidEntry
         public Vector2 Delta;
         public TouchPhase Phase;
         public bool UpdatedThisFrame;
+    }
+
+    enum DrawEntryKind : byte
+    {
+        MeshSubmesh,
+        Sprite,
+        BakedMesh,
+        Canvas,
+    }
+
+    struct SortGroupLevel
+    {
+        public int Id;
+        public int SortingLayer;
+        public int SortingOrder;
+        public float Distance;
+    }
+
+    struct AndroidDrawEntry
+    {
+        public DrawEntryKind Kind;
+        public Mesh? Mesh;
+        public int Submesh;
+        public SpriteRenderer? Sprite;
+        public Canvas? Canvas;
+        public Material? Material;
+        public Texture? OverrideTexture;
+        public Matrix4x4 Model;
+        public Color Color;
+        public int Queue;
+        public int SortingLayer;
+        public int SortingOrder;
+        public float Distance;
+        public int Sequence;
+        public int GroupDepth;
+        public SortGroupLevel Group0;
+        public SortGroupLevel Group1;
     }
 
     // ---- Native callbacks exported by libunbound.so ----
@@ -167,6 +247,55 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_font_render_glyph", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativeFontRenderGlyph(ulong font, uint glyph, int pixelSize, int loadFlags, int renderMode, int padding, TextCoreGlyphInfo* outInfo, NativeBuffer* outBuf);
 
+    // ---- Audio native callbacks exported by libunbound.so ----
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_import_clip", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeAudioImportClip(ulong handle, byte* guid, int guidLen, AudioClipInfo* outInfo);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_decode_clip", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeAudioDecodeClip(ulong handle, byte* data, int len, int audioType, int headerOnly, AudioClipInfo* outInfo);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_create_clip", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioCreateClip(ulong handle, int frames, int channels, int frequency, int stream);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_clip_data", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeAudioClipData(ulong handle, int offsetFrames, float* data, int len, int write);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_release_clip", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioReleaseClip(ulong handle);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_update_source", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeAudioUpdateSource(ulong handle, AudioSourcePacket* packet);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_source_command", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeAudioSourceCommand(ulong handle, AudioSourceCommand* cmd);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_source_state", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioSourceState(ulong handle, AudioSourceState* outState);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_release_source", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioReleaseSource(ulong handle);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_update_group", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioUpdateGroup(ulong handle, float gain, float pitch);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_frame", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioFrame(AudioFramePacket* packet, AudioStatus* outStatus);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_dsp_time", CallingConvention = CallingConvention.Cdecl)]
+    static extern double NativeAudioDspTime();
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_advance", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioAdvance(double realDelta);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_output_data", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeAudioOutputData(ulong handle, int channel, float* data, int len, int window);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_audio_set_callback", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeAudioSetCallback(delegate* unmanaged<int, ulong, float*, int, int, long, void> cb);
+
+    // ---- Plugins, Jobs, World, Touch & Render native callbacks ----
+
     [DllImport(Lib, EntryPoint = "unbound_android_plugin_load", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativePluginLoad(void* loadFn);
 
@@ -196,6 +325,7 @@ public static unsafe class AndroidEntry
         ulong meshId,
         ulong textureId,
         uint mode,
+        ulong stateFlags,
         float* vertices,
         uint vertexCount,
         uint* indices,
@@ -205,6 +335,8 @@ public static unsafe class AndroidEntry
         float* outlineColor4,
         float* sdfParams4,
         float* clipRect4);
+
+    // ---- UnmanagedCallersOnly trampolines for NativeApi ----
 
     [UnmanagedCallersOnly]
     static void LogTrampoline(int level, byte* text, int length) => NativeLog(level, text, length);
@@ -250,6 +382,66 @@ public static unsafe class AndroidEntry
     [UnmanagedCallersOnly]
     static int FontRenderGlyphTrampoline(ulong font, uint glyph, int pixelSize, int loadFlags, int renderMode, int padding, TextCoreGlyphInfo* outInfo, NativeBuffer* outBuf) =>
         NativeFontRenderGlyph(font, glyph, pixelSize, loadFlags, renderMode, padding, outInfo, outBuf);
+
+    [UnmanagedCallersOnly]
+    static int AudioImportClipTrampoline(ulong handle, byte* guid, int guidLen, AudioClipInfo* outInfo) =>
+        NativeAudioImportClip(handle, guid, guidLen, outInfo);
+
+    [UnmanagedCallersOnly]
+    static int AudioDecodeClipTrampoline(ulong handle, byte* data, int len, int audioType, int headerOnly, AudioClipInfo* outInfo) =>
+        NativeAudioDecodeClip(handle, data, len, audioType, headerOnly, outInfo);
+
+    [UnmanagedCallersOnly]
+    static void AudioCreateClipTrampoline(ulong handle, int frames, int channels, int frequency, int stream) =>
+        NativeAudioCreateClip(handle, frames, channels, frequency, stream);
+
+    [UnmanagedCallersOnly]
+    static int AudioClipDataTrampoline(ulong handle, int offsetFrames, float* data, int len, int write) =>
+        NativeAudioClipData(handle, offsetFrames, data, len, write);
+
+    [UnmanagedCallersOnly]
+    static void AudioReleaseClipTrampoline(ulong handle) =>
+        NativeAudioReleaseClip(handle);
+
+    [UnmanagedCallersOnly]
+    static int AudioUpdateSourceTrampoline(ulong handle, AudioSourcePacket* packet) =>
+        NativeAudioUpdateSource(handle, packet);
+
+    [UnmanagedCallersOnly]
+    static int AudioSourceCommandTrampoline(ulong handle, AudioSourceCommand* cmd) =>
+        NativeAudioSourceCommand(handle, cmd);
+
+    [UnmanagedCallersOnly]
+    static void AudioSourceStateTrampoline(ulong handle, AudioSourceState* outState) =>
+        NativeAudioSourceState(handle, outState);
+
+    [UnmanagedCallersOnly]
+    static void AudioReleaseSourceTrampoline(ulong handle) =>
+        NativeAudioReleaseSource(handle);
+
+    [UnmanagedCallersOnly]
+    static void AudioUpdateGroupTrampoline(ulong handle, float gain, float pitch) =>
+        NativeAudioUpdateGroup(handle, gain, pitch);
+
+    [UnmanagedCallersOnly]
+    static void AudioFrameTrampoline(AudioFramePacket* packet, AudioStatus* outStatus) =>
+        NativeAudioFrame(packet, outStatus);
+
+    [UnmanagedCallersOnly]
+    static double AudioDspTimeTrampoline() =>
+        NativeAudioDspTime();
+
+    [UnmanagedCallersOnly]
+    static void AudioAdvanceTrampoline(double realDelta) =>
+        NativeAudioAdvance(realDelta);
+
+    [UnmanagedCallersOnly]
+    static int AudioOutputDataTrampoline(ulong handle, int channel, float* data, int len, int window) =>
+        NativeAudioOutputData(handle, channel, data, len, window);
+
+    [UnmanagedCallersOnly]
+    static void AudioSetCallbackTrampoline(delegate* unmanaged<int, ulong, float*, int, int, long, void> cb) =>
+        NativeAudioSetCallback(cb);
 
     [UnmanagedCallersOnly]
     static void PluginLoadTrampoline(void* loadFn) => NativePluginLoad(loadFn);
@@ -318,6 +510,21 @@ public static unsafe class AndroidEntry
                 FontGlyph = &FontGlyphTrampoline,
                 FontGlyphIndex = &FontGlyphIndexTrampoline,
                 FontRenderGlyph = &FontRenderGlyphTrampoline,
+                AudioImportClip = &AudioImportClipTrampoline,
+                AudioDecodeClip = &AudioDecodeClipTrampoline,
+                AudioCreateClip = &AudioCreateClipTrampoline,
+                AudioClipData = &AudioClipDataTrampoline,
+                AudioReleaseClip = &AudioReleaseClipTrampoline,
+                AudioUpdateSource = &AudioUpdateSourceTrampoline,
+                AudioSourceCommand = &AudioSourceCommandTrampoline,
+                AudioSourceState = &AudioSourceStateTrampoline,
+                AudioReleaseSource = &AudioReleaseSourceTrampoline,
+                AudioUpdateGroup = &AudioUpdateGroupTrampoline,
+                AudioFrame = &AudioFrameTrampoline,
+                AudioDspTime = &AudioDspTimeTrampoline,
+                AudioAdvance = &AudioAdvanceTrampoline,
+                AudioOutputData = &AudioOutputDataTrampoline,
+                AudioSetCallback = &AudioSetCallbackTrampoline,
                 PluginLoad = &PluginLoadTrampoline,
                 JobsApi = &JobsApiTrampoline,
                 WorldApi = &WorldApiTrampoline,
@@ -361,7 +568,26 @@ public static unsafe class AndroidEntry
 
             AndroidBridge.EnsureInitialized();
 
-            Time.SetFixedDeltaTime(0.02f);
+            // Apply packed ProjectSettings (tags, layers, sorting layers, time, color space, sort mode).
+            if (cfg.Tags.Count > 0) TagManager.SetProjectTags(cfg.Tags);
+            if (cfg.Layers.Count > 0) TagManager.SetProjectLayers(cfg.Layers);
+            if (cfg.SortingLayers.Count > 0)
+            {
+                SortingLayer.s_Layers.Clear();
+                for (int i = 0; i < cfg.SortingLayers.Count; i++)
+                {
+                    var sl = cfg.SortingLayers[i];
+                    SortingLayer.AddProjectLayer(sl.Name, sl.Id, sl.Locked);
+                }
+            }
+            Time.SetFixedDeltaTime(cfg.FixedDeltaTime > 0f ? cfg.FixedDeltaTime : 0.02f);
+            Time.s_MaximumDeltaTime = cfg.MaximumDeltaTime > 0f ? cfg.MaximumDeltaTime : 0.33333334f;
+            Time.s_TimeScale = cfg.TimeScale >= 0f ? cfg.TimeScale : 1f;
+            QualitySettings.s_ColorSpace = cfg.ColorSpace == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
+            GraphicsSettings.transparencySortMode = (TransparencySortMode)cfg.TransparencySortMode;
+            if (cfg.TransparencySortAxis.Length == 3)
+                GraphicsSettings.transparencySortAxis = new Vector3(cfg.TransparencySortAxis[0], cfg.TransparencySortAxis[1], cfg.TransparencySortAxis[2]);
+
             Screen.SetInitialSize(Math.Max(cfg.ScreenWidth, 1), Math.Max(cfg.ScreenHeight, 1));
             SeedDefaultInputAxes();
             SeedBuiltinResources();
@@ -402,7 +628,7 @@ public static unsafe class AndroidEntry
             PlayerLoopDriver.Boot(cfg.FirstScene);
 
             s_Initialized = true;
-            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
+            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, sortingLayers={SortingLayer.s_Layers.Count}, audio={Native.HasAudio}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
             return 0;
         }
         catch (Exception e)
@@ -464,7 +690,6 @@ public static unsafe class AndroidEntry
         out uint mouseButtons,
         out int pointerKnown)
     {
-        // Clear ended/canceled touches from the previous frame and mark remaining ones Stationary.
         s_TouchRemoveScratch.Clear();
         foreach (var kv in s_ActiveTouches)
         {
@@ -474,7 +699,6 @@ public static unsafe class AndroidEntry
         for (int i = 0; i < s_TouchRemoveScratch.Count; i++)
             s_ActiveTouches.Remove(s_TouchRemoveScratch[i]);
 
-        // Reset deltas for surviving touches before applying new events.
         if (s_ActiveTouches.Count > 0)
         {
             s_TouchRemoveScratch.Clear();
@@ -497,7 +721,6 @@ public static unsafe class AndroidEntry
         for (int i = 0; i < polled; i++)
         {
             var ev = s_RawTouchScratch[i];
-            // Convert Android top-left coordinates to Unity bottom-left screen coordinates.
             var pos = new Vector2(
                 Math.Clamp(ev.X, 0f, screenWidth),
                 Math.Clamp(screenHeight - ev.Y, 0f, screenHeight));
@@ -567,7 +790,6 @@ public static unsafe class AndroidEntry
             }
             if (!anyPrimaryDown)
             {
-                // FrameInput.MouseY expects window top-left pixels (Input.Update flips it to bottom-left).
                 s_LastPointerX = t.Position.x;
                 s_LastPointerY = screenHeight - t.Position.y;
                 s_HasPointerPos = true;
@@ -672,6 +894,10 @@ public static unsafe class AndroidEntry
             e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         static int Int(JsonElement e, string prop, int fallback) =>
             e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n) ? n : fallback;
+        static float Flt(JsonElement e, string prop, float fallback) =>
+            e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetSingle(out float f) ? f : fallback;
+        static bool Bool(JsonElement e, string prop, bool fallback = false) =>
+            e.TryGetProperty(prop, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False) ? v.GetBoolean() : fallback;
 
         cfg.DataDir = Str(root, "dataDir");
         cfg.ManagedDir = Str(root, "managedDir");
@@ -692,7 +918,41 @@ public static unsafe class AndroidEntry
         cfg.FirstScene = Str(root, "firstScene");
         cfg.ScreenWidth = Int(root, "screenWidth", cfg.ScreenWidth);
         cfg.ScreenHeight = Int(root, "screenHeight", cfg.ScreenHeight);
+        cfg.FixedDeltaTime = Flt(root, "fixedDeltaTime", cfg.FixedDeltaTime);
+        cfg.MaximumDeltaTime = Flt(root, "maximumDeltaTime", cfg.MaximumDeltaTime);
+        cfg.TimeScale = Flt(root, "timeScale", cfg.TimeScale);
+        cfg.ColorSpace = Int(root, "colorSpace", 0);
+        cfg.TransparencySortMode = Int(root, "transparencySortMode", 0);
 
+        if (root.TryGetProperty("transparencySortAxis", out var axis) && axis.ValueKind == JsonValueKind.Array)
+        {
+            var vals = new List<float>(3);
+            foreach (var v in axis.EnumerateArray())
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetSingle(out float f)) vals.Add(f);
+            if (vals.Count == 3) cfg.TransparencySortAxis = vals.ToArray();
+        }
+        if (root.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var v in tags.EnumerateArray())
+                if (v.ValueKind == JsonValueKind.String) cfg.Tags.Add(v.GetString() ?? "");
+        }
+        if (root.TryGetProperty("layers", out var layers) && layers.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var v in layers.EnumerateArray())
+                if (v.ValueKind == JsonValueKind.String) cfg.Layers.Add(v.GetString() ?? "");
+        }
+        if (root.TryGetProperty("sortingLayers", out var slayers) && slayers.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var s in slayers.EnumerateArray())
+            {
+                cfg.SortingLayers.Add(new AndroidSortingLayerEntry
+                {
+                    Name = Str(s, "name"),
+                    Id = Int(s, "id", 0),
+                    Locked = Bool(s, "locked"),
+                });
+            }
+        }
         if (root.TryGetProperty("buildScenes", out var scenes) && scenes.ValueKind == JsonValueKind.Array)
         {
             foreach (var s in scenes.EnumerateArray())
@@ -770,6 +1030,7 @@ public static unsafe class AndroidEntry
     static void SeedBuiltinResources()
     {
         const int meshClassId = 43;
+        const int shaderClassId = 48;
         BuiltinObjects.DefaultClasses[10202] = meshClassId;
         BuiltinObjects.DefaultClasses[10206] = meshClassId;
         BuiltinObjects.DefaultClasses[10207] = meshClassId;
@@ -792,39 +1053,62 @@ public static unsafe class AndroidEntry
         BuiltinObjects.ExtraClasses[10758] = materialClassId; // Sprites-Mask
         BuiltinObjects.ExtraClasses[10303] = materialClassId; // Default-Material
 
-        long shaderFileId = 46;
-        foreach (string shaderName in new[]
+        // Canonical unity_builtin_extra shader fileIDs so materials serialized against built-in
+        // shaders (e.g. fileID 10770 = UI/Default, 10753 = Sprites/Default, 46 = Standard) resolve
+        // to the exact built-in shader name and render queue.
+        var canonicalShaders = new (long FileId, string Name)[]
         {
-            "Standard",
-            "Unlit/Color",
-            "Unlit/Texture",
-            "Unlit/Transparent",
-            "Unlit/Transparent Cutout",
-            "Sprites/Default",
-            "Sprites/Mask",
-            "UI/Default",
-            "UI/DefaultETC1",
-            "TextMeshPro/Mobile/Distance Field",
-            "TextMeshPro/Distance Field",
-            "TextMeshPro/Sprite",
-            "Spine/Skeleton",
-            "Spine/SkeletonGraphic",
-            "Legacy Shaders/Transparent/Diffuse",
-            "Hidden/InternalErrorShader",
-        })
+            (46, "Standard"),
+            (10753, "Sprites/Default"),
+            (10757, "Sprites/Mask"),
+            (10770, "UI/Default"),
+            (10771, "UI/DefaultETC1"),
+            (10772, "UI/Default Font"),
+            (200, "Particles/Standard Unlit"),
+            (201, "Particles/Standard Surface"),
+            (10700, "Unlit/Color"),
+            (10701, "Unlit/Texture"),
+            (10702, "Unlit/Transparent"),
+            (10703, "Unlit/Transparent Cutout"),
+            (10704, "Mobile/Particles/Alpha Blended"),
+            (10705, "Mobile/Particles/Additive"),
+            (10706, "Legacy Shaders/Particles/Alpha Blended"),
+            (10707, "Legacy Shaders/Particles/Additive"),
+            (10708, "Legacy Shaders/Transparent/Diffuse"),
+            (10709, "TextMeshPro/Mobile/Distance Field"),
+            (10710, "TextMeshPro/Distance Field"),
+            (10711, "TextMeshPro/Sprite"),
+            (10712, "Spine/Skeleton"),
+            (10713, "Spine/SkeletonGraphic"),
+            (10714, "Hidden/InternalErrorShader"),
+        };
+        for (int i = 0; i < canonicalShaders.Length; i++)
         {
-            BuiltinShaders.ExtraNames[shaderFileId++] = shaderName;
-            Shader.Register(BuiltinShaders.Internal(shaderName));
+            var (fid, sname) = canonicalShaders[i];
+            BuiltinShaders.ExtraNames[fid] = sname;
+            BuiltinObjects.ExtraClasses[fid] = shaderClassId;
+            Shader.Register(BuiltinShaders.Internal(sname));
         }
     }
 
     // -------------------------------------------------------------------------
-    // Unified 3D + 2D Sprite + Spine + uGUI Canvas + TextMeshPro Render Bridge
+    // Unified 3D + 2D Sprite + Spine + Particles + Trails + Lines + uGUI Bridge
     // -------------------------------------------------------------------------
+
+    static Mesh AcquireBakedMesh()
+    {
+        if (s_BakedMeshUsed < s_BakedMeshPool.Count)
+            return s_BakedMeshPool[s_BakedMeshUsed++];
+        var m = new Mesh { name = "AndroidBakedScratch" };
+        s_BakedMeshPool.Add(m);
+        s_BakedMeshUsed++;
+        return m;
+    }
 
     static void SubmitSceneForRender(int width, int height)
     {
         NativeBeginFrame();
+        s_BakedMeshUsed = 0;
         float aspect = (float)width / Math.Max(height, 1);
 
         // Collect enabled active cameras targeting the screen, sorted by depth ascending.
@@ -836,32 +1120,21 @@ public static unsafe class AndroidEntry
             if (c != null && c.enabled && c.gameObject.activeInHierarchy && c.targetTexture == null)
                 s_CameraScratch.Add(c);
         }
-        s_CameraScratch.Sort((a, b) => a.depth.CompareTo(b.depth));
+        if (s_CameraScratch.Count > 1)
+            s_CameraScratch.Sort((a, b) => a.depth.CompareTo(b.depth));
 
         // Gather active renderers once per frame.
-        s_MeshScratch.Clear();
-        s_SkinnedMeshScratch.Clear();
-        s_SpriteScratch.Clear();
+        s_ActiveRenderers.Clear();
         foreach (var r in RenderRegistry.Renderers)
         {
             if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
-            if (r is MeshRenderer mr) s_MeshScratch.Add(mr);
-            else if (r is SkinnedMeshRenderer smr) s_SkinnedMeshScratch.Add(smr);
-            else if (r is SpriteRenderer sr) s_SpriteScratch.Add(sr);
-        }
-        if (s_SpriteScratch.Count > 1)
-        {
-            s_SpriteScratch.Sort((a, b) =>
-            {
-                int cmp = SortingLayer.GetLayerValueFromID(a.sortingLayerID).CompareTo(SortingLayer.GetLayerValueFromID(b.sortingLayerID));
-                return cmp != 0 ? cmp : a.sortingOrder.CompareTo(b.sortingOrder);
-            });
+            if (r is MeshRenderer or SkinnedMeshRenderer or SpriteRenderer or ParticleSystemRenderer or LineRenderer or TrailRenderer)
+                s_ActiveRenderers.Add(r);
         }
 
         float* vpBuf = stackalloc float[16];
         if (s_CameraScratch.Count == 0)
         {
-            // No active camera yet: still clear the screen and allow ScreenSpaceOverlay canvases to draw!
             Matrix4x4 proj = BuildWgpuPerspective(60f * Mathf.Deg2Rad, aspect, 0.1f, 1000f);
             Matrix4x4 view = Matrix4x4.TRS(new Vector3(0f, 0f, -5f), Quaternion.identity, Vector3.one).inverse;
             view.m20 = -view.m20; view.m21 = -view.m21; view.m22 = -view.m22; view.m23 = -view.m23;
@@ -887,10 +1160,7 @@ public static unsafe class AndroidEntry
                 WriteMatrixColumnMajor(in vp, vpBuf);
                 NativeBeginPass(0, clearFlags, bg.r, bg.g, bg.b, bg.a, vpBuf);
 
-                int mask = cam.cullingMask;
-                SubmitMeshRenderers(mask);
-                SubmitSpriteRenderers(mask);
-                SubmitCameraCanvases(cam, mask);
+                SubmitCameraPass(cam, in vp, width, height);
             }
         }
 
@@ -898,174 +1168,528 @@ public static unsafe class AndroidEntry
         SubmitOverlayCanvases(width, height);
     }
 
-    static void SubmitMeshRenderers(int cullingMask)
+    static float ComputeCameraDistance(Camera cam, Vector3 camPos, Vector3 camForward, TransparencySortMode sortMode, Vector3 sortAxis, Vector3 worldPos)
     {
-        float* modelBuf = stackalloc float[16];
-        float* colorBuf = stackalloc float[4];
-        float* outlineBuf = stackalloc float[4];
-        float* sdfBuf = stackalloc float[4];
-
-        for (int mi = 0; mi < s_MeshScratch.Count; mi++)
+        var delta = worldPos - camPos;
+        return sortMode switch
         {
-            var mr = s_MeshScratch[mi];
-            if ((cullingMask & (1 << mr.gameObject.layer)) == 0) continue;
-            var mf = mr.GetComponent<MeshFilter>();
-            if (mf == null) continue;
-            SubmitRendererMesh(mf.sharedMesh, mr.transform, mr.sharedMaterials, mr.sharedMaterial, modelBuf, colorBuf, outlineBuf, sdfBuf);
-        }
+            TransparencySortMode.Orthographic => Vector3.Dot(delta, camForward),
+            TransparencySortMode.CustomAxis => Vector3.Dot(worldPos, sortAxis),
+            TransparencySortMode.Perspective => delta.sqrMagnitude,
+            _ => cam.orthographic ? Vector3.Dot(delta, camForward) : delta.sqrMagnitude,
+        };
+    }
 
-        for (int si = 0; si < s_SkinnedMeshScratch.Count; si++)
+    static void PopulateSortingGroups(
+        Renderer renderer,
+        Camera cam,
+        Vector3 camPos,
+        Vector3 camForward,
+        TransparencySortMode sortMode,
+        Vector3 sortAxis,
+        ref AndroidDrawEntry entry)
+    {
+        entry.GroupDepth = 0;
+        if (!SortingGroup.HasAnyLive) return;
+        var enclosing = SortingGroup.Enclosing(renderer);
+        if (enclosing == null) return;
+
+        s_GroupWalkScratch.Clear();
+        for (var g = enclosing; g != null; g = SortingGroup.NearestFrom(g.transform.m_Parent))
+            s_GroupWalkScratch.Add(g);
+
+        // Outermost first (up to 2 nested SortingGroups inline, zero allocations).
+        int count = s_GroupWalkScratch.Count;
+        for (int i = count - 1; i >= 0 && entry.GroupDepth < 2; i--)
         {
-            var smr = s_SkinnedMeshScratch[si];
-            if ((cullingMask & (1 << smr.gameObject.layer)) == 0) continue;
-            SubmitRendererMesh(smr.sharedMesh, smr.transform, smr.sharedMaterials, smr.sharedMaterial, modelBuf, colorBuf, outlineBuf, sdfBuf);
+            var g = s_GroupWalkScratch[i];
+            var lvl = new SortGroupLevel
+            {
+                Id = g.GetInstanceID(),
+                SortingLayer = SortingLayer.GetLayerValueFromID(g.m_SortingLayerID),
+                SortingOrder = g.m_SortingOrder,
+                Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, g.transform.position),
+            };
+            if (entry.GroupDepth == 0) entry.Group0 = lvl;
+            else entry.Group1 = lvl;
+            entry.GroupDepth++;
         }
     }
 
-    static void SubmitRendererMesh(
-        Mesh? mesh,
-        Transform transform,
-        Material[]? mats,
-        Material? fallbackMat,
-        float* modelBuf,
-        float* colorBuf,
-        float* outlineBuf,
-        float* sdfBuf)
+    static void SubmitCameraPass(Camera cam, in Matrix4x4 camViewProj, int screenWidth, int screenHeight)
     {
-        if (mesh == null) return;
-        if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
-        var verts = mesh.m_Vertices;
-        if (verts == null || verts.Length == 0) return;
+        int mask = cam.cullingMask;
+        var camPos = cam.transform.position;
+        var camForward = cam.transform.forward;
+        var sortMode = cam.transparencySortMode != TransparencySortMode.Default
+            ? cam.transparencySortMode
+            : GraphicsSettings.transparencySortMode;
+        var sortAxis = cam.transparencySortMode == TransparencySortMode.CustomAxis
+            ? cam.transparencySortAxis
+            : GraphicsSettings.transparencySortAxis;
 
-        var localToWorld = transform.localToWorldMatrix;
-        WriteMatrixColumnMajor(in localToWorld, modelBuf);
+        s_OpaqueDraws.Clear();
+        s_TransparentDraws.Clear();
+        int seq = 0;
 
-        int subCount = mesh.m_SubMeshes.Count;
-        for (int sub = 0; sub < subCount; sub++)
+        for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
         {
-            var indices = mesh.m_SubMeshes[sub].Indices;
-            if (indices == null || indices.Length < 3) continue;
+            var r = s_ActiveRenderers[ri];
+            if ((mask & (1 << r.gameObject.layer)) == 0) continue;
 
-            var mat = (mats != null && sub < mats.Length && mats[sub] != null) ? mats[sub] : fallbackMat;
-            ResolveMaterial(mat, null, Color.white, out ulong texId, out uint mode, out Color tint, out Color outlineCol, out Vector4 sdfParams);
+            int sortingLayer = SortingLayer.GetLayerValueFromID(r.m_SortingLayerID);
+            int sortingOrder = r.m_SortingOrder;
 
-            colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
-            outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
-            sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
-
-            // Use dynamic streaming for 2D/Spine/TMP/multi-submesh meshes, cached GPU buffer for static 3D.
-            if (subCount == 1 && mode == DrawModeLit3D)
+            if (r is SpriteRenderer sr)
             {
-                int meshKey = mesh.GetInstanceID();
-                ulong meshId = unchecked((ulong)(uint)meshKey);
-                bool needUpload = !s_UploadedMeshes.TryGetValue(meshKey, out var ver)
-                    || ver.PosVer != mesh.m_PositionsVersion
-                    || ver.IdxVer != mesh.m_IndicesVersion;
-                if (needUpload)
+                var sprite = sr.sprite;
+                if (sprite == null || sr.color.a <= 0.001f) continue;
+                var mat = sr.sharedMaterial;
+                int queue = mat != null ? mat.renderQueue : 3000;
+                var entry = new AndroidDrawEntry
                 {
-                    PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
-                    s_UploadedMeshes[meshKey] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion);
-                    fixed (float* vPtr = s_VertexScratch)
-                    fixed (uint* iPtr = s_IndexScratch)
-                        NativeSubmitDraw(meshId, texId, mode, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+                    Kind = DrawEntryKind.Sprite,
+                    Sprite = sr,
+                    Material = mat,
+                    Color = sr.color,
+                    Queue = queue,
+                    SortingLayer = sortingLayer,
+                    SortingOrder = sortingOrder,
+                    Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, sr.transform.position),
+                    Sequence = seq++,
+                };
+                PopulateSortingGroups(sr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
+                AddSortedEntry(in entry);
+            }
+            else if (r is MeshRenderer mr)
+            {
+                var mf = mr.GetComponent<MeshFilter>();
+                var mesh = mf?.sharedMesh;
+                if (mesh == null) continue;
+                if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+                if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
+                EnqueueMeshRendererDraws(mr, mesh, mr.sharedMaterials, mr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+            }
+            else if (r is SkinnedMeshRenderer smr)
+            {
+                var mesh = smr.sharedMesh;
+                if (mesh == null) continue;
+                if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+                if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
+                EnqueueMeshRendererDraws(smr, mesh, smr.sharedMaterials, smr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+            }
+            else if (r is ParticleSystemRenderer psr)
+            {
+                var mat = psr.sharedMaterial;
+                var scratch = AcquireBakedMesh();
+                if (psr.BuildDirectMesh(cam, scratch, out var spriteTex, out var center))
+                {
+                    int queue = mat != null ? mat.renderQueue : 3000;
+                    float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, center);
+                    if (psr.sortingFudge != 0f)
+                        dist += cam.orthographic ? psr.sortingFudge : psr.sortingFudge * psr.sortingFudge;
+                    var entry = new AndroidDrawEntry
+                    {
+                        Kind = DrawEntryKind.BakedMesh,
+                        Mesh = scratch,
+                        Submesh = 0,
+                        Material = mat,
+                        OverrideTexture = spriteTex,
+                        Model = Matrix4x4.identity,
+                        Color = Color.white,
+                        Queue = queue,
+                        SortingLayer = sortingLayer,
+                        SortingOrder = sortingOrder,
+                        Distance = dist,
+                        Sequence = seq++,
+                    };
+                    PopulateSortingGroups(psr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
+                    AddSortedEntry(in entry);
                 }
-                else
+                var trailMat = psr.trailMaterial ?? mat;
+                var trailScratch = AcquireBakedMesh();
+                if (psr.BuildDirectTrailsMesh(cam, trailScratch, out var trailCenter))
                 {
-                    NativeSubmitDraw(meshId, texId, mode, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+                    int queue = trailMat != null ? trailMat.renderQueue : 3000;
+                    var entry = new AndroidDrawEntry
+                    {
+                        Kind = DrawEntryKind.BakedMesh,
+                        Mesh = trailScratch,
+                        Submesh = 0,
+                        Material = trailMat,
+                        Model = Matrix4x4.identity,
+                        Color = Color.white,
+                        Queue = queue,
+                        SortingLayer = sortingLayer,
+                        SortingOrder = sortingOrder,
+                        Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, trailCenter),
+                        Sequence = seq++,
+                    };
+                    PopulateSortingGroups(psr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
+                    AddSortedEntry(in entry);
                 }
             }
-            else
+            else if (r is LineRenderer lr)
             {
-                PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
-                fixed (float* vPtr = s_VertexScratch)
-                fixed (uint* iPtr = s_IndexScratch)
-                    NativeSubmitDraw(0, texId, mode, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+                var scratch = AcquireBakedMesh();
+                if (lr.BuildDirectMesh(cam, scratch))
+                {
+                    var mat = lr.sharedMaterial;
+                    int queue = mat != null ? mat.renderQueue : 3000;
+                    var entry = new AndroidDrawEntry
+                    {
+                        Kind = DrawEntryKind.BakedMesh,
+                        Mesh = scratch,
+                        Submesh = 0,
+                        Material = mat,
+                        Model = Matrix4x4.identity,
+                        Color = Color.white,
+                        Queue = queue,
+                        SortingLayer = sortingLayer,
+                        SortingOrder = sortingOrder,
+                        Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, lr.transform.position),
+                        Sequence = seq++,
+                    };
+                    PopulateSortingGroups(lr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
+                    AddSortedEntry(in entry);
+                }
+            }
+            else if (r is TrailRenderer tr)
+            {
+                var scratch = AcquireBakedMesh();
+                if (tr.StepAndBuildDirectMesh(cam, scratch))
+                {
+                    var mat = tr.sharedMaterial;
+                    int queue = mat != null ? mat.renderQueue : 3000;
+                    var entry = new AndroidDrawEntry
+                    {
+                        Kind = DrawEntryKind.BakedMesh,
+                        Mesh = scratch,
+                        Submesh = 0,
+                        Material = mat,
+                        Model = Matrix4x4.identity,
+                        Color = Color.white,
+                        Queue = queue,
+                        SortingLayer = sortingLayer,
+                        SortingOrder = sortingOrder,
+                        Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, tr.transform.position),
+                        Sequence = seq++,
+                    };
+                    PopulateSortingGroups(tr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
+                    AddSortedEntry(in entry);
+                }
             }
         }
-    }
 
-    static void SubmitSpriteRenderers(int cullingMask)
-    {
-        float* modelBuf = stackalloc float[16];
-        float* colorBuf = stackalloc float[4];
-
-        for (int si = 0; si < s_SpriteScratch.Count; si++)
+        // Collect WorldSpace and ScreenSpaceCamera canvases belonging to this camera so they
+        // interleave cleanly with sprites, Spine skeletons, and VFX via SortingLayer & SortingOrder.
+        var allCanvases = CanvasSystem.AllCanvases;
+        for (int i = 0; i < allCanvases.Count; i++)
         {
-            var sr = s_SpriteScratch[si];
-            if ((cullingMask & (1 << sr.gameObject.layer)) == 0) continue;
-            var sprite = sr.sprite;
-            if (sprite == null) continue;
-            var tex = sprite.texture;
-            ulong texId = TextureHandles.Of(tex);
-
-            Color col = sr.color;
-            if (col.a <= 0.001f) continue;
-
-            float texW = tex != null && tex.width > 0 ? tex.width : 1f;
-            float texH = tex != null && tex.height > 0 ? tex.height : 1f;
-            Rect r = sprite.rect;
-            float ppu = sprite.pixelsPerUnit > 0f ? sprite.pixelsPerUnit : 100f;
-            float w = sr.drawMode == SpriteDrawMode.Simple ? r.width / ppu : sr.size.x;
-            float h = sr.drawMode == SpriteDrawMode.Simple ? r.height / ppu : sr.size.y;
-            if (w <= 0f || h <= 0f) continue;
-
-            Vector2 pivotNorm = r.width > 0f && r.height > 0f
-                ? new Vector2(sprite.pivot.x / r.width, sprite.pivot.y / r.height)
-                : new Vector2(0.5f, 0.5f);
-            float x0 = -pivotNorm.x * w;
-            float x1 = x0 + w;
-            float y0 = -pivotNorm.y * h;
-            float y1 = y0 + h;
-
-            float u0 = r.x / texW;
-            float v0 = r.y / texH;
-            float u1 = (r.x + r.width) / texW;
-            float v1 = (r.y + r.height) / texH;
-            if (sr.flipX) (u0, u1) = (u1, u0);
-            if (sr.flipY) (v0, v1) = (v1, v0);
-
-            EnsureVertexScratch(4);
-            EnsureIndexScratch(6);
-            WriteQuadVertex(0, x0, y0, 0f, u0, v0);
-            WriteQuadVertex(1, x1, y0, 0f, u1, v0);
-            WriteQuadVertex(2, x1, y1, 0f, u1, v1);
-            WriteQuadVertex(3, x0, y1, 0f, u0, v1);
-            s_IndexScratch[0] = 0; s_IndexScratch[1] = 1; s_IndexScratch[2] = 2;
-            s_IndexScratch[3] = 0; s_IndexScratch[4] = 2; s_IndexScratch[5] = 3;
-
-            var localToWorld = sr.transform.localToWorldMatrix;
-            WriteMatrixColumnMajor(in localToWorld, modelBuf);
-            colorBuf[0] = col.r; colorBuf[1] = col.g; colorBuf[2] = col.b; colorBuf[3] = col.a;
-
-            fixed (float* vPtr = s_VertexScratch)
-            fixed (uint* iPtr = s_IndexScratch)
-                NativeSubmitDraw(0, texId, DrawModeUnlit2D, vPtr, 4, iPtr, 6, modelBuf, colorBuf, null, null, null);
-        }
-    }
-
-    static void SubmitCameraCanvases(Camera cam, int cullingMask)
-    {
-        s_CanvasScratch.Clear();
-        var all = CanvasSystem.AllCanvases;
-        for (int i = 0; i < all.Count; i++)
-        {
-            var c = all[i];
+            var c = allCanvases[i];
             if (c == null || c.m_Destroyed || !c.isActiveAndEnabled) continue;
             if (!c.isRootCanvas && !c.m_OverrideSorting) continue;
             var root = c.rootCanvas;
             if (root.m_RenderMode == RenderMode.ScreenSpaceOverlay) continue;
             if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera != cam) continue;
-            if ((cullingMask & (1 << c.gameObject.layer)) == 0) continue;
+            if ((mask & (1 << c.gameObject.layer)) == 0) continue;
             if (IsUnderDisabledCanvas(c)) continue;
-            s_CanvasScratch.Add(c);
+
+            var entry = new AndroidDrawEntry
+            {
+                Kind = DrawEntryKind.Canvas,
+                Canvas = c,
+                Queue = 3000,
+                SortingLayer = c.cachedSortingLayerValue,
+                SortingOrder = c.sortingOrder,
+                Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, c.transform.position),
+                Sequence = seq++,
+            };
+            s_TransparentDraws.Add(entry);
         }
-        if (s_CanvasScratch.Count == 0) return;
-        s_CanvasScratch.Sort(CompareCanvases);
-        for (int i = 0; i < s_CanvasScratch.Count; i++)
+
+        if (s_OpaqueDraws.Count > 1) s_OpaqueDraws.Sort(s_CompareOpaque);
+        if (s_TransparentDraws.Count > 1) s_TransparentDraws.Sort(s_CompareTransparent);
+
+        float* modelBuf = stackalloc float[16];
+        float* colorBuf = stackalloc float[4];
+        float* outlineBuf = stackalloc float[4];
+        float* sdfBuf = stackalloc float[4];
+
+        for (int i = 0; i < s_OpaqueDraws.Count; i++)
+            ExecuteDrawEntry(s_OpaqueDraws[i], in camViewProj, screenWidth, screenHeight, modelBuf, colorBuf, outlineBuf, sdfBuf);
+
+        for (int i = 0; i < s_TransparentDraws.Count; i++)
+            ExecuteDrawEntry(s_TransparentDraws[i], in camViewProj, screenWidth, screenHeight, modelBuf, colorBuf, outlineBuf, sdfBuf);
+    }
+
+    static void EnqueueMeshRendererDraws(
+        Renderer renderer,
+        Mesh mesh,
+        Material[]? mats,
+        Material? fallbackMat,
+        Camera cam,
+        Vector3 camPos,
+        Vector3 camForward,
+        TransparencySortMode sortMode,
+        Vector3 sortAxis,
+        int sortingLayer,
+        int sortingOrder,
+        ref int seq)
+    {
+        var model = renderer.transform.localToWorldMatrix;
+        float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
+        int subCount = mesh.m_SubMeshes.Count;
+        for (int sub = 0; sub < subCount; sub++)
         {
-            var c = s_CanvasScratch[i];
-            WalkCanvasHierarchy(c.transform, c, c.rootCanvas, isCanvasRoot: true, isOverlay: false, parentAlpha: InheritedCanvasGroupAlpha(c.transform.m_Parent));
+            var indices = mesh.m_SubMeshes[sub].Indices;
+            if (indices == null || indices.Length < 3) continue;
+            var mat = (mats != null && sub < mats.Length && mats[sub] != null) ? mats[sub] : fallbackMat;
+            int queue = mat != null ? mat.renderQueue : 2000;
+            var entry = new AndroidDrawEntry
+            {
+                Kind = DrawEntryKind.MeshSubmesh,
+                Mesh = mesh,
+                Submesh = sub,
+                Material = mat,
+                Model = model,
+                Color = Color.white,
+                Queue = queue,
+                SortingLayer = sortingLayer,
+                SortingOrder = sortingOrder,
+                Distance = dist,
+                Sequence = seq++,
+            };
+            PopulateSortingGroups(renderer, cam, camPos, camForward, sortMode, sortAxis, ref entry);
+            AddSortedEntry(in entry);
         }
+    }
+
+    static void AddSortedEntry(in AndroidDrawEntry entry)
+    {
+        if (entry.Queue <= 2500)
+            s_OpaqueDraws.Add(entry);
+        else
+            s_TransparentDraws.Add(entry);
+    }
+
+    static int CompareOpaqueDraws(AndroidDrawEntry a, AndroidDrawEntry b)
+    {
+        int c = a.Queue.CompareTo(b.Queue);
+        if (c != 0) return c;
+        c = a.Distance.CompareTo(b.Distance);
+        if (c != 0) return c;
+        return a.Sequence.CompareTo(b.Sequence);
+    }
+
+    static int CompareTransparentDraws(AndroidDrawEntry a, AndroidDrawEntry b)
+    {
+        for (int level = 0; ; level++)
+        {
+            bool groupA = level < a.GroupDepth;
+            bool groupB = level < b.GroupDepth;
+            var gA = level == 0 ? a.Group0 : a.Group1;
+            var gB = level == 0 ? b.Group0 : b.Group1;
+            if (groupA && groupB && gA.Id == gB.Id) continue;
+
+            int layerA = groupA ? gA.SortingLayer : a.SortingLayer;
+            int layerB = groupB ? gB.SortingLayer : b.SortingLayer;
+            int c = layerA.CompareTo(layerB);
+            if (c != 0) return c;
+
+            int orderA = groupA ? gA.SortingOrder : a.SortingOrder;
+            int orderB = groupB ? gB.SortingOrder : b.SortingOrder;
+            c = orderA.CompareTo(orderB);
+            if (c != 0) return c;
+
+            if (!groupA && !groupB)
+            {
+                c = a.Queue.CompareTo(b.Queue);
+                if (c != 0) return c;
+            }
+
+            float distA = groupA ? gA.Distance : a.Distance;
+            float distB = groupB ? gB.Distance : b.Distance;
+            c = distB.CompareTo(distA);
+            if (c != 0) return c;
+
+            if (groupA && groupB) return gA.Id.CompareTo(gB.Id);
+            return a.Sequence.CompareTo(b.Sequence);
+        }
+    }
+
+    static void ExecuteDrawEntry(
+        in AndroidDrawEntry entry,
+        in Matrix4x4 camViewProj,
+        int screenWidth,
+        int screenHeight,
+        float* modelBuf,
+        float* colorBuf,
+        float* outlineBuf,
+        float* sdfBuf)
+    {
+        switch (entry.Kind)
+        {
+            case DrawEntryKind.Canvas:
+                if (entry.Canvas != null)
+                {
+                    WalkCanvasHierarchy(
+                        entry.Canvas.transform,
+                        entry.Canvas,
+                        entry.Canvas.rootCanvas,
+                        isCanvasRoot: true,
+                        isOverlay: false,
+                        in camViewProj,
+                        screenWidth,
+                        screenHeight,
+                        parentAlpha: InheritedCanvasGroupAlpha(entry.Canvas.transform.m_Parent));
+                }
+                break;
+
+            case DrawEntryKind.Sprite:
+                if (entry.Sprite != null)
+                    SubmitSingleSprite(entry.Sprite, modelBuf, colorBuf, outlineBuf, sdfBuf);
+                break;
+
+            case DrawEntryKind.MeshSubmesh:
+            case DrawEntryKind.BakedMesh:
+                if (entry.Mesh != null)
+                    SubmitSingleMeshSubmesh(entry, modelBuf, colorBuf, outlineBuf, sdfBuf);
+                break;
+        }
+    }
+
+    static void SubmitSingleMeshSubmesh(
+        in AndroidDrawEntry entry,
+        float* modelBuf,
+        float* colorBuf,
+        float* outlineBuf,
+        float* sdfBuf)
+    {
+        var mesh = entry.Mesh!;
+        if (entry.Submesh >= mesh.m_SubMeshes.Count) return;
+        var indices = mesh.m_SubMeshes[entry.Submesh].Indices;
+        if (indices == null || indices.Length < 3) return;
+
+        ResolveMaterialAndState(
+            entry.Material,
+            entry.OverrideTexture,
+            entry.Color,
+            isOverlay: false,
+            isCanvas: false,
+            out ulong texId,
+            out uint mode,
+            out ulong stateFlags,
+            out Color tint,
+            out Color outlineCol,
+            out Vector4 sdfParams);
+
+        WriteMatrixColumnMajor(in entry.Model, modelBuf);
+        colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
+        outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
+        sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
+
+        bool canCacheStatic = entry.Kind == DrawEntryKind.MeshSubmesh
+            && mesh.m_SubMeshes.Count == 1
+            && mode == DrawModeLit3D;
+        if (canCacheStatic)
+        {
+            int meshKey = mesh.GetInstanceID();
+            ulong meshId = unchecked((ulong)(uint)meshKey);
+            bool needUpload = !s_UploadedMeshes.TryGetValue(meshKey, out var ver)
+                || ver.PosVer != mesh.m_PositionsVersion
+                || ver.IdxVer != mesh.m_IndicesVersion;
+            if (needUpload)
+            {
+                PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+                s_UploadedMeshes[meshKey] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion);
+                fixed (float* vPtr = s_VertexScratch)
+                fixed (uint* iPtr = s_IndexScratch)
+                    NativeSubmitDraw(meshId, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+            }
+            else
+            {
+                NativeSubmitDraw(meshId, texId, mode, stateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+            }
+        }
+        else
+        {
+            PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+            fixed (float* vPtr = s_VertexScratch)
+            fixed (uint* iPtr = s_IndexScratch)
+                NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+        }
+    }
+
+    static void SubmitSingleSprite(
+        SpriteRenderer sr,
+        float* modelBuf,
+        float* colorBuf,
+        float* outlineBuf,
+        float* sdfBuf)
+    {
+        var sprite = sr.sprite;
+        if (sprite == null) return;
+        var tex = sprite.texture;
+
+        Color col = sr.color;
+        if (col.a <= 0.001f) return;
+
+        float texW = tex != null && tex.width > 0 ? tex.width : 1f;
+        float texH = tex != null && tex.height > 0 ? tex.height : 1f;
+        Rect r = sprite.rect;
+        float ppu = sprite.pixelsPerUnit > 0f ? sprite.pixelsPerUnit : 100f;
+        float w = sr.drawMode == SpriteDrawMode.Simple ? r.width / ppu : sr.size.x;
+        float h = sr.drawMode == SpriteDrawMode.Simple ? r.height / ppu : sr.size.y;
+        if (w <= 0f || h <= 0f) return;
+
+        Vector2 pivotNorm = r.width > 0f && r.height > 0f
+            ? new Vector2(sprite.pivot.x / r.width, sprite.pivot.y / r.height)
+            : new Vector2(0.5f, 0.5f);
+        float x0 = -pivotNorm.x * w;
+        float x1 = x0 + w;
+        float y0 = -pivotNorm.y * h;
+        float y1 = y0 + h;
+
+        float u0 = r.x / texW;
+        float v0 = r.y / texH;
+        float u1 = (r.x + r.width) / texW;
+        float v1 = (r.y + r.height) / texH;
+        if (sr.flipX) (u0, u1) = (u1, u0);
+        if (sr.flipY) (v0, v1) = (v1, v0);
+
+        EnsureVertexScratch(4);
+        EnsureIndexScratch(6);
+        WriteQuadVertex(0, x0, y0, 0f, u0, v0);
+        WriteQuadVertex(1, x1, y0, 0f, u1, v0);
+        WriteQuadVertex(2, x1, y1, 0f, u1, v1);
+        WriteQuadVertex(3, x0, y1, 0f, u0, v1);
+        s_IndexScratch[0] = 0; s_IndexScratch[1] = 1; s_IndexScratch[2] = 2;
+        s_IndexScratch[3] = 0; s_IndexScratch[4] = 2; s_IndexScratch[5] = 3;
+
+        ResolveMaterialAndState(
+            sr.sharedMaterial,
+            tex,
+            col,
+            isOverlay: false,
+            isCanvas: false,
+            out ulong texId,
+            out uint mode,
+            out ulong stateFlags,
+            out Color tint,
+            out Color outlineCol,
+            out Vector4 sdfParams);
+        if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
+
+        var localToWorld = sr.transform.localToWorldMatrix;
+        WriteMatrixColumnMajor(in localToWorld, modelBuf);
+        colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
+        outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
+        sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
+
+        fixed (float* vPtr = s_VertexScratch)
+        fixed (uint* iPtr = s_IndexScratch)
+            NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, 4, iPtr, 6, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
     }
 
     static void SubmitOverlayCanvases(int width, int height)
@@ -1085,9 +1709,8 @@ public static unsafe class AndroidEntry
             s_CanvasScratch.Add(c);
         }
         if (s_CanvasScratch.Count == 0) return;
-        s_CanvasScratch.Sort(CompareCanvases);
+        s_CanvasScratch.Sort(s_CompareCanvases);
 
-        // Orthographic screen-space projection: [0..width, 0..height] -> clip [-1..1, -1..1, 0.5].
         Matrix4x4 ortho = new Matrix4x4();
         ortho.m00 = 2f / Math.Max(width, 1);
         ortho.m03 = -1f;
@@ -1104,7 +1727,16 @@ public static unsafe class AndroidEntry
         for (int i = 0; i < s_CanvasScratch.Count; i++)
         {
             var c = s_CanvasScratch[i];
-            WalkCanvasHierarchy(c.transform, c, c.rootCanvas, isCanvasRoot: true, isOverlay: true, parentAlpha: InheritedCanvasGroupAlpha(c.transform.m_Parent));
+            WalkCanvasHierarchy(
+                c.transform,
+                c,
+                c.rootCanvas,
+                isCanvasRoot: true,
+                isOverlay: true,
+                in ortho,
+                width,
+                height,
+                parentAlpha: InheritedCanvasGroupAlpha(c.transform.m_Parent));
         }
     }
 
@@ -1147,7 +1779,16 @@ public static unsafe class AndroidEntry
         return alpha;
     }
 
-    static void WalkCanvasHierarchy(Transform t, Canvas canvas, Canvas rootCanvas, bool isCanvasRoot, bool isOverlay, float parentAlpha)
+    static void WalkCanvasHierarchy(
+        Transform t,
+        Canvas canvas,
+        Canvas rootCanvas,
+        bool isCanvasRoot,
+        bool isOverlay,
+        in Matrix4x4 viewProj,
+        int screenWidth,
+        int screenHeight,
+        float parentAlpha)
     {
         var go = t.m_GameObject;
         if (!go.m_IsActive) return;
@@ -1180,20 +1821,27 @@ public static unsafe class AndroidEntry
         {
             float effAlpha = cr.m_Color.a * groupAlpha;
             if (effAlpha > 0.001f)
-                SubmitCanvasRenderer(cr, t, rootCanvas, isOverlay, groupAlpha);
+                SubmitCanvasRenderer(cr, t, rootCanvas, isOverlay, in viewProj, screenWidth, screenHeight, groupAlpha);
         }
 
         var children = t.m_Children;
         for (int i = 0; i < children.Count; i++)
-            WalkCanvasHierarchy(children[i], canvas, rootCanvas, isCanvasRoot: false, isOverlay, groupAlpha);
+            WalkCanvasHierarchy(children[i], canvas, rootCanvas, isCanvasRoot: false, isOverlay, in viewProj, screenWidth, screenHeight, groupAlpha);
     }
 
-    static void SubmitCanvasRenderer(CanvasRenderer cr, Transform t, Canvas rootCanvas, bool isOverlay, float groupAlpha)
+    static void SubmitCanvasRenderer(
+        CanvasRenderer cr,
+        Transform t,
+        Canvas rootCanvas,
+        bool isOverlay,
+        in Matrix4x4 viewProj,
+        int screenWidth,
+        int screenHeight,
+        float groupAlpha)
     {
         var mesh = cr.m_Mesh;
         if (mesh == null || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) return;
 
-        // Skip uGUI Mask stencil-only passes that write no color (ColorMask == 0).
         var localToWorld = t.localToWorldMatrix;
         float* modelBuf = stackalloc float[16];
         WriteMatrixColumnMajor(in localToWorld, modelBuf);
@@ -1204,16 +1852,34 @@ public static unsafe class AndroidEntry
         float* clipBuf = stackalloc float[4];
         float* clipPtr = null;
 
-        if (isOverlay && cr.m_HasRectClipping)
+        if (cr.m_HasRectClipping)
         {
             var rootMat = rootCanvas.transform.localToWorldMatrix;
-            var p0 = rootMat.MultiplyPoint3x4(new Vector3(cr.m_ClipRect.xMin, cr.m_ClipRect.yMin, 0f));
-            var p1 = rootMat.MultiplyPoint3x4(new Vector3(cr.m_ClipRect.xMax, cr.m_ClipRect.yMax, 0f));
-            clipBuf[0] = Math.Min(p0.x, p1.x);
-            clipBuf[1] = Math.Min(p0.y, p1.y);
-            clipBuf[2] = Math.Max(p0.x, p1.x);
-            clipBuf[3] = Math.Max(p0.y, p1.y);
-            clipPtr = clipBuf;
+            if (isOverlay)
+            {
+                var p0 = rootMat.MultiplyPoint3x4(new Vector3(cr.m_ClipRect.xMin, cr.m_ClipRect.yMin, 0f));
+                var p1 = rootMat.MultiplyPoint3x4(new Vector3(cr.m_ClipRect.xMax, cr.m_ClipRect.yMax, 0f));
+                clipBuf[0] = Math.Min(p0.x, p1.x);
+                clipBuf[1] = Math.Min(p0.y, p1.y);
+                clipBuf[2] = Math.Max(p0.x, p1.x);
+                clipBuf[3] = Math.Max(p0.y, p1.y);
+                clipPtr = clipBuf;
+            }
+            else
+            {
+                // Project the 4 corners of the ScreenSpaceCamera/WorldSpace RectMask2D clip rect
+                // into Unity bottom-left screen pixel coordinates.
+                var mvp = viewProj * rootMat;
+                ProjectClipCorner(in mvp, cr.m_ClipRect.xMin, cr.m_ClipRect.yMin, screenWidth, screenHeight, out float sx0, out float sy0);
+                ProjectClipCorner(in mvp, cr.m_ClipRect.xMax, cr.m_ClipRect.yMin, screenWidth, screenHeight, out float sx1, out float sy1);
+                ProjectClipCorner(in mvp, cr.m_ClipRect.xMax, cr.m_ClipRect.yMax, screenWidth, screenHeight, out float sx2, out float sy2);
+                ProjectClipCorner(in mvp, cr.m_ClipRect.xMin, cr.m_ClipRect.yMax, screenWidth, screenHeight, out float sx3, out float sy3);
+                clipBuf[0] = Math.Min(Math.Min(sx0, sx1), Math.Min(sx2, sx3));
+                clipBuf[1] = Math.Min(Math.Min(sy0, sy1), Math.Min(sy2, sy3));
+                clipBuf[2] = Math.Max(Math.Max(sx0, sx1), Math.Max(sx2, sx3));
+                clipBuf[3] = Math.Max(Math.Max(sy0, sy1), Math.Max(sy2, sy3));
+                clipPtr = clipBuf;
+            }
         }
 
         Color baseCol = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, cr.m_Color.a * groupAlpha);
@@ -1223,11 +1889,19 @@ public static unsafe class AndroidEntry
             var indices = mesh.m_SubMeshes[sub].Indices;
             if (indices == null || indices.Length < 3) continue;
             var mat = (sub < cr.m_Materials.Length ? cr.m_Materials[sub] : null) ?? (cr.m_Materials.Length > 0 ? cr.m_Materials[0] : null);
-            if (mat != null && mat.HasProperty("_ColorMask") && mat.GetFloat("_ColorMask") == 0f)
-                continue;
 
-            ResolveMaterial(mat, cr.m_Texture, baseCol, out ulong texId, out uint mode, out Color tint, out Color outlineCol, out Vector4 sdfParams);
-            if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
+            ResolveMaterialAndState(
+                mat,
+                cr.m_Texture,
+                baseCol,
+                isOverlay,
+                isCanvas: true,
+                out ulong texId,
+                out uint mode,
+                out ulong stateFlags,
+                out Color tint,
+                out Color outlineCol,
+                out Vector4 sdfParams);
 
             colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
             outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
@@ -1236,78 +1910,197 @@ public static unsafe class AndroidEntry
             PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
             fixed (float* vPtr = s_VertexScratch)
             fixed (uint* iPtr = s_IndexScratch)
-                NativeSubmitDraw(0, texId, mode, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, clipPtr);
+                NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, clipPtr);
         }
     }
 
-    static void ResolveMaterial(
+    static void ProjectClipCorner(in Matrix4x4 mvp, float x, float y, int w, int h, out float sx, out float sy)
+    {
+        float cx = mvp.m00 * x + mvp.m01 * y + mvp.m03;
+        float cy = mvp.m10 * x + mvp.m11 * y + mvp.m13;
+        float cw = mvp.m30 * x + mvp.m31 * y + mvp.m33;
+        float invW = MathF.Abs(cw) > 1e-6f ? 1f / cw : 1f;
+        sx = (cx * invW * 0.5f + 0.5f) * w;
+        sy = (cy * invW * 0.5f + 0.5f) * h;
+    }
+
+    static ulong MapBlendFactors(int src, int dst)
+    {
+        // UnityEngine.Rendering.BlendMode: 0=Zero, 1=One, 2=DstColor, 3=SrcColor,
+        // 4=OneMinusDstColor, 5=SrcAlpha, 6=OneMinusSrcColor, 7=DstAlpha, 8=OneMinusDstAlpha, 10=OneMinusSrcAlpha
+        if (src == 1 && dst == 0) return BlendOpaque;
+        if (src == 1 && dst == 10) return BlendPremul;
+        if (src == 5 && dst == 1) return BlendAdditive;
+        if (src == 1 && dst == 1) return BlendPremulAdditive;
+        if (src == 2 && dst == 0) return BlendMultiply;
+        if (src == 4 && dst == 1) return BlendScreen;
+        return BlendAlpha;
+    }
+
+    static void ResolveMaterialAndState(
         Material? mat,
         Texture? overrideTex,
         Color baseTint,
+        bool isOverlay,
+        bool isCanvas,
         out ulong texId,
         out uint mode,
+        out ulong stateFlags,
         out Color tint,
         out Color outlineCol,
         out Vector4 sdfParams)
     {
         texId = 0;
-        mode = DrawModeLit3D;
         tint = baseTint;
         outlineCol = Color.clear;
         sdfParams = Vector4.zero;
 
-        Texture? tex = overrideTex;
-        string shaderName = mat?.shader?.name ?? "";
+        var shader = mat?.shader;
+        string shaderName = shader?.name ?? "";
+        var ps = shader != null ? shader.m_PassState : default;
+        int queue = mat != null ? mat.renderQueue : (isCanvas ? 3000 : 2000);
+        bool isOpaqueQueue = queue <= 2500;
 
-        if (mat != null)
+        // 1. Resolve albedo texture.
+        Texture? tex = overrideTex;
+        if (mat != null && tex == null)
         {
-            if (tex == null)
-            {
-                if (mat.HasProperty("_MainTex")) tex = mat.GetTexture("_MainTex");
-                if (tex == null && mat.HasProperty("_BaseMap")) tex = mat.GetTexture("_BaseMap");
-                if (tex == null) tex = mat.mainTexture;
-            }
-            if (shaderName.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
-                || shaderName.Contains("Distance Field", StringComparison.OrdinalIgnoreCase)
-                || mat.HasProperty("_FaceDilate"))
-            {
-                mode = DrawModeTmpSdf;
-                if (mat.HasProperty("_FaceColor"))
-                {
-                    Color fc = mat.GetColor("_FaceColor");
-                    tint = new Color(tint.r * fc.r, tint.g * fc.g, tint.b * fc.b, tint.a * fc.a);
-                }
-                if (mat.HasProperty("_OutlineColor"))
-                    outlineCol = mat.GetColor("_OutlineColor");
-                float dilate = mat.HasProperty("_FaceDilate") ? mat.GetFloat("_FaceDilate") : 0f;
-                float outlineW = mat.HasProperty("_OutlineWidth") ? mat.GetFloat("_OutlineWidth") : 0f;
-                float softness = mat.HasProperty("_OutlineSoftness") ? mat.GetFloat("_OutlineSoftness") : 0f;
-                sdfParams = new Vector4(dilate, outlineW, softness, 0f);
-            }
-            else if (shaderName.StartsWith("UI/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.StartsWith("Sprites/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.Contains("Spine", StringComparison.OrdinalIgnoreCase)
-                || shaderName.Contains("tk2d", StringComparison.OrdinalIgnoreCase))
-            {
-                mode = DrawModeUnlit2D;
-                if (mat.HasProperty("_Color"))
-                {
-                    Color mc = mat.GetColor("_Color");
-                    tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
-                }
-            }
+            if (mat.HasProperty("_MainTex")) tex = mat.GetTexture("_MainTex");
+            if (tex == null && mat.HasProperty("_BaseMap")) tex = mat.GetTexture("_BaseMap");
+            if (tex == null) tex = mat.mainTexture;
+        }
+
+        // 2. Resolve blend mode from parsed ShaderLab state, material properties, or shader family.
+        ulong blendMode;
+        if (ps.Parsed && ps.HasBlend)
+        {
+            if (ps.BlendFromProps && mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
+                blendMode = MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"));
             else
-            {
-                Color mc = Color.white;
-                if (mat.HasProperty("_BaseColor")) mc = mat.GetColor("_BaseColor");
-                else if (mat.HasProperty("_Color")) mc = mat.GetColor("_Color");
-                tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
-            }
+                blendMode = ps.BlendMode;
+        }
+        else if (shaderName.Contains("PMA Additive", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("SkeletonGraphic Additive", StringComparison.OrdinalIgnoreCase))
+        {
+            blendMode = BlendPremulAdditive;
+        }
+        else if (shaderName.Contains("Additive", StringComparison.OrdinalIgnoreCase))
+        {
+            blendMode = BlendAdditive;
+        }
+        else if (shaderName.Contains("Multiply", StringComparison.OrdinalIgnoreCase))
+        {
+            blendMode = BlendMultiply;
+        }
+        else if (shaderName.Contains("Screen", StringComparison.OrdinalIgnoreCase) && shaderName.Contains("Spine", StringComparison.OrdinalIgnoreCase))
+        {
+            blendMode = BlendScreen;
+        }
+        else if (shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("Premultiply", StringComparison.OrdinalIgnoreCase))
+        {
+            blendMode = BlendPremul;
+        }
+        else if (isOpaqueQueue && !isCanvas)
+        {
+            blendMode = BlendOpaque;
         }
         else
         {
-            mode = DrawModeUnlit2D;
+            blendMode = BlendAlpha;
+        }
+
+        // 3. Resolve shader draw mode and material tint.
+        bool isTmp = mat != null && (
+            shaderName.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("Distance Field", StringComparison.OrdinalIgnoreCase)
+            || mat.HasProperty("_FaceDilate"));
+        bool isPackedUi = isCanvas && (
+            ps.UsesPackedUv
+            || shaderName.Contains("UIShiny", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("UIEffect", StringComparison.OrdinalIgnoreCase)
+            || (mat != null && mat.HasProperty("_ParamTex")));
+
+        if (isTmp)
+        {
+            mode = DrawModeTmpSdf;
+            if (mat!.HasProperty("_FaceColor"))
+            {
+                Color fc = mat.GetColor("_FaceColor");
+                tint = new Color(tint.r * fc.r, tint.g * fc.g, tint.b * fc.b, tint.a * fc.a);
+            }
+            if (mat.HasProperty("_OutlineColor"))
+                outlineCol = mat.GetColor("_OutlineColor");
+            float dilate = mat.HasProperty("_FaceDilate") ? mat.GetFloat("_FaceDilate") : 0f;
+            float outlineW = mat.HasProperty("_OutlineWidth") ? mat.GetFloat("_OutlineWidth") : 0f;
+            float softness = mat.HasProperty("_OutlineSoftness") ? mat.GetFloat("_OutlineSoftness") : 0f;
+            sdfParams = new Vector4(dilate, outlineW, softness, 0f);
+        }
+        else if (isPackedUi)
+        {
+            mode = DrawModePackedUi;
+            if (mat != null && mat.HasProperty("_Color"))
+            {
+                Color mc = mat.GetColor("_Color");
+                tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
+            }
+            // Subtle animated diagonal sheen matching UIShiny highlight.
+            float cycle = (Time.unscaledTime * 0.35f) % 1.8f;
+            sdfParams = new Vector4(cycle - 0.4f, 0.25f, 0.65f, 0f);
+        }
+        else if (blendMode == BlendPremul || blendMode == BlendPremulAdditive)
+        {
+            mode = DrawModePremul2D;
+            if (mat != null && mat.HasProperty("_Color"))
+            {
+                Color mc = mat.GetColor("_Color");
+                tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
+            }
+            bool straightAlphaInput = mat != null
+                && ((mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
+                    || mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT")
+                    || mat.IsKeywordEnabled("_STRAIGHT_ALPHA_TEXTURE"));
+            sdfParams = new Vector4(straightAlphaInput ? 1f : 0f, 0f, 0f, 0f);
+        }
+        else
+        {
+            bool isUnlit = isCanvas
+                || ps.LightingOff
+                || (ps.Parsed && !ps.HasSurfaceOrLit)
+                || shaderName.Length == 0
+                || shaderName.StartsWith("UI/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Sprites/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Particles", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Spine", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("tk2d", StringComparison.OrdinalIgnoreCase);
+
+            mode = isUnlit ? DrawModeUnlit2D : DrawModeLit3D;
+
+            if (mat != null)
+            {
+                Color mc = Color.white;
+                if (mat.HasProperty("_TintColor"))
+                {
+                    mc = mat.GetColor("_TintColor");
+                    // Unity's Legacy/Mobile Particle shaders multiply _TintColor * 2.0.
+                    mc = new Color(MathF.Min(mc.r * 2f, 2f), MathF.Min(mc.g * 2f, 2f), MathF.Min(mc.b * 2f, 2f), MathF.Min(mc.a * 2f, 1f));
+                }
+                else if (mat.HasProperty("_BaseColor"))
+                {
+                    mc = mat.GetColor("_BaseColor");
+                }
+                else if (mat.HasProperty("_Color"))
+                {
+                    mc = mat.GetColor("_Color");
+                }
+                tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
+            }
+            if (mode == DrawModeUnlit2D && blendMode == BlendOpaque)
+            {
+                // Disable alpha discard on Blend Off shaders (e.g. opaque unlit map quads).
+                sdfParams = new Vector4(0f, 0f, 1f, 0f);
+            }
         }
 
         // Legacy GUI/Text font textures are Alpha8 (non-SDF).
@@ -1315,6 +2108,111 @@ public static unsafe class AndroidEntry
             mode = DrawModeAlphaFont;
 
         if (tex != null) texId = TextureHandles.Of(tex);
+
+        // 4. Resolve depth write, depth compare, color mask, and stencil state -> packed `stateFlags`.
+        bool depthWrite;
+        if (isOverlay)
+        {
+            depthWrite = false;
+        }
+        else if (ps.Parsed && ps.HasZWrite)
+        {
+            depthWrite = ps.ZWriteFromProp && mat != null && mat.HasProperty("_ZWrite")
+                ? mat.GetFloat("_ZWrite") > 0.5f
+                : ps.ZWrite;
+        }
+        else if (isCanvas)
+        {
+            depthWrite = false;
+        }
+        else
+        {
+            depthWrite = isOpaqueQueue;
+        }
+
+        ulong depthComp;
+        if (isOverlay)
+        {
+            depthComp = 8UL; // Always
+        }
+        else if (ps.Parsed && (ps.ZTest != 0 || ps.ZTestFromProp))
+        {
+            depthComp = ps.ZTestFromProp && mat != null && mat.HasProperty("_ZTest")
+                ? (ulong)Math.Clamp((int)mat.GetFloat("_ZTest"), 1, 8)
+                : (ps.ZTest != 0 ? (ulong)ps.ZTest : 4UL);
+        }
+        else if (isCanvas)
+        {
+            depthComp = 4UL; // LessEqual (allows DepthMask quads in ScreenSpaceCamera passes!)
+        }
+        else
+        {
+            depthComp = 4UL; // LessEqual
+        }
+
+        bool colorWriteOff = ps.Parsed && ps.ColorMaskZero;
+        if (!colorWriteOff && mat != null && mat.HasProperty("_ColorMask") && mat.GetFloat("_ColorMask") == 0f)
+            colorWriteOff = true;
+
+        // Stencil state: honor both ShaderLab Stencil blocks and uGUI/Spine material properties.
+        ulong stencilComp = 8UL; // Always
+        ulong stencilOp = 0UL;   // Keep
+        ulong stencilRef = 0UL;
+        ulong stencilRead = 255UL;
+        ulong stencilWrite = 255UL;
+        bool hasCustomMasks = false;
+
+        if (mat != null)
+        {
+            if (mat.HasProperty("_StencilComp"))
+                stencilComp = (ulong)Math.Clamp((int)mat.GetFloat("_StencilComp"), 0, 8);
+            else if (ps.Parsed && ps.HasStencil && ps.StencilComp != 0)
+                stencilComp = ps.StencilComp;
+
+            if (mat.HasProperty("_StencilOp"))
+                stencilOp = (ulong)Math.Clamp((int)mat.GetFloat("_StencilOp"), 0, 7);
+            else if (ps.Parsed && ps.HasStencil && ps.StencilOp != 0)
+                stencilOp = ps.StencilOp;
+
+            if (mat.HasProperty("_Stencil"))
+                stencilRef = (ulong)Math.Clamp((int)mat.GetFloat("_Stencil"), 0, 255);
+            else if (mat.HasProperty("_StencilRef"))
+                stencilRef = (ulong)Math.Clamp((int)mat.GetFloat("_StencilRef"), 0, 255);
+            else if (ps.Parsed && ps.HasStencil)
+                stencilRef = ps.StencilRef;
+
+            if (mat.HasProperty("_StencilReadMask"))
+            {
+                stencilRead = (ulong)Math.Clamp((int)mat.GetFloat("_StencilReadMask"), 0, 255);
+                hasCustomMasks = true;
+            }
+            if (mat.HasProperty("_StencilWriteMask"))
+            {
+                stencilWrite = (ulong)Math.Clamp((int)mat.GetFloat("_StencilWriteMask"), 0, 255);
+                hasCustomMasks = true;
+            }
+        }
+        else if (ps.Parsed && ps.HasStencil)
+        {
+            stencilComp = ps.StencilComp != 0 ? (ulong)ps.StencilComp : 8UL;
+            stencilOp = ps.StencilOp;
+            stencilRef = ps.StencilRef;
+        }
+        if (stencilComp == 0UL) stencilComp = 8UL;
+
+        stateFlags = (blendMode & 0x7UL)
+            | (depthWrite ? StateDepthWrite : 0UL)
+            | ((depthComp & 0xFUL) << StateDepthCompShift)
+            | (colorWriteOff ? StateColorWriteOff : 0UL)
+            | ((stencilComp & 0xFUL) << StateStencilCompShift)
+            | ((stencilOp & 0xFUL) << StateStencilOpShift)
+            | ((stencilRef & 0xFFUL) << StateStencilRefShift);
+        if (hasCustomMasks)
+        {
+            stateFlags |= StateHasStencilMasks
+                | ((stencilRead & 0xFFUL) << StateStencilReadShift)
+                | ((stencilWrite & 0xFFUL) << StateStencilWriteShift);
+        }
     }
 
     static void PackMeshVertices(Mesh mesh, int[] indices, out uint vertCount, out uint idxCount)

@@ -349,6 +349,15 @@ namespace UnityEngine
                 : LineDrawing.Space(this, m_Parameters, drawCamera, frame, false, inputToWorld, worldToOutput);
         }
 
+        internal bool BuildDirectMesh(Camera camera, Mesh mesh)
+        {
+            mesh.Clear(false);
+            if (!m_Strip.Build(m_Positions, null, m_Loop, m_Parameters, Space(camera, null, true)))
+                return false;
+            m_Strip.WriteTo(mesh, streaming: false);
+            return mesh.m_Vertices != null && mesh.m_Vertices.Length > 0 && mesh.m_SubMeshes.Count > 0;
+        }
+
         public void BakeMesh(Mesh mesh, [Internal.DefaultValue("false")] bool useTransform = false) => BakeMesh(mesh, Camera.main, useTransform);
 
         public void BakeMesh(Mesh mesh, Camera camera, [Internal.DefaultValue("false")] bool useTransform = false)
@@ -736,6 +745,23 @@ namespace UnityEngine
         }
 
         public void BakeMesh(Mesh mesh, [Internal.DefaultValue("false")] bool useTransform = false) => BakeMesh(mesh, Camera.main, useTransform);
+
+        internal bool StepAndBuildDirectMesh(Camera camera, Mesh mesh)
+        {
+            TrackMovement();
+            Age(Now);
+            if (m_Points.Count == 0 && m_HadPoints && m_Autodestruct && Application.isPlaying)
+                TrailSystem.RequestDestroy(m_GameObject);
+            mesh.Clear(false);
+            var points = DrawPoints();
+            if (points.Count < 2) return false;
+            var space = LineDrawing.Space(this, m_Parameters, camera, transform.localToWorldMatrix, true, Matrix4x4.identity, Matrix4x4.identity);
+            if (m_Points.Count > 0) space.StaticOffset = Vector3.Distance(points[0], m_Points[m_Points.Count - 1].Position) + m_StaticPath;
+            if (!m_Strip.Build(points, m_DrawWidths, false, m_Parameters, space))
+                return false;
+            m_Strip.WriteTo(mesh, streaming: false);
+            return mesh.m_Vertices != null && mesh.m_Vertices.Length > 0 && mesh.m_SubMeshes.Count > 0;
+        }
 
         /// <summary>The trail's strip in world space as seen from <paramref name="camera"/>.
         /// useTransform only turns a TransformZ trail to face its transform's z axis.</summary>

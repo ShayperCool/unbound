@@ -56,6 +56,7 @@ namespace UnityEngine
             internal ShaderProfilerLayout m_ProfilerPropertyLayout;
             internal int m_ProfilerLayoutVersion;
             internal string m_AssetFile;
+            internal Unbound.Runtime.ShaderPassState m_PassState;
             internal UnityEditor.ShaderMessage[] m_CachedMessages;
             internal bool m_MessagesLoaded;
             internal bool m_MessagesCleared;
@@ -63,6 +64,7 @@ namespace UnityEngine
         readonly ShaderState m_State = new ShaderState();
 
         internal int m_RenderQueue { get => m_State.m_RenderQueue; set => m_State.m_RenderQueue = value; }
+        internal Unbound.Runtime.ShaderPassState m_PassState { get => m_State.m_PassState; set => m_State.m_PassState = value; }
         /// <summary>Default textures of texture properties (EditorMaterialUtility.SetShaderDefaults):
         /// new materials start with them.</summary>
         internal Dictionary<string, Texture> m_DefaultTextures => m_State.m_DefaultTextures;

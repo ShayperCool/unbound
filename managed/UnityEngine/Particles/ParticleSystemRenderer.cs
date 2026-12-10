@@ -303,6 +303,33 @@ namespace UnityEngine
 
         /// <summary>The camera-facing geometry with the selected parts of the simulation pose.
         /// World-space systems already contain their world pose.</summary>
+        internal bool BuildDirectMesh(Camera camera, Mesh mesh, out Texture spriteTexture, out Vector3 center)
+        {
+            spriteTexture = null;
+            center = transform.position;
+            var ps = System;
+            if (ps == null || ps.m_DrawPending || ps.m_Count == 0 || m_RenderMode == ParticleSystemRenderMode.None)
+                return false;
+            mesh.Clear(false);
+            if (!m_Geometry.Build(this, ps, View.Of(camera))) return false;
+            m_Geometry.WriteTo(mesh, Matrix4x4.identity);
+            spriteTexture = m_Geometry.Texture;
+            center = m_Geometry.Center;
+            return mesh.m_Vertices != null && mesh.m_Vertices.Length > 0 && mesh.m_SubMeshes.Count > 0;
+        }
+
+        internal bool BuildDirectTrailsMesh(Camera camera, Mesh mesh, out Vector3 center)
+        {
+            center = transform.position;
+            var ps = System;
+            if (ps == null || ps.m_DrawPending || !ps.m_Trails.enabled) return false;
+            mesh.Clear(false);
+            if (!m_TrailGeometry.BuildTrails(ps, View.Of(camera), TrailStreams(ps))) return false;
+            m_TrailGeometry.WriteTo(mesh, Matrix4x4.identity);
+            center = m_TrailGeometry.Center;
+            return mesh.m_Vertices != null && mesh.m_Vertices.Length > 0 && mesh.m_SubMeshes.Count > 0;
+        }
+
         public void BakeMesh(Mesh mesh, Camera camera, ParticleSystemBakeMeshOptions options)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh), "The mesh to bake into is null.");
