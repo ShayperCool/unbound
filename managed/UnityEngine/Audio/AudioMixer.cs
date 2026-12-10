@@ -534,9 +534,9 @@ namespace UnityEngine.Audio
         {
             state = default;
             m_Mixer?.Build();
-            var parent = m_Parent ?? m_Mixer?.m_OutputGroup;
+            var parent = m_Parent != null ? m_Parent : (m_Mixer != null && m_Mixer.m_OutputGroup != null ? m_Mixer.m_OutputGroup : null);
             if (parent != null && parent.m_Handle == 0) return false;
-            var master = m_Mixer?.m_MasterGroup;
+            var master = m_Mixer != null && m_Mixer.m_MasterGroup != null ? m_Mixer.m_MasterGroup : null;
             if (master != null && master.m_Handle == 0) return false;
 
             ulong h1 = 14695981039346656037UL;
@@ -599,8 +599,8 @@ namespace UnityEngine.Audio
                 Backend = backend,
                 ResetGeneration = AudioSystem.s_ResetGeneration,
                 Handle = m_Handle,
-                ParentHandle = parent?.m_Handle ?? 0UL,
-                MasterHandle = master?.m_Handle ?? 0UL,
+                ParentHandle = parent != null ? parent.m_Handle : 0UL,
+                MasterHandle = master != null ? master.m_Handle : 0UL,
                 GainBits = BitConverter.SingleToInt32Bits(EffectiveGain(0)),
                 PitchBits = BitConverter.SingleToInt32Bits(EffectivePitch(0)),
                 Hash1 = h1,
@@ -828,9 +828,10 @@ namespace UnityEngine.Audio
                     sendLevel = targetGroup != null ? AudioMixer.DspGain(wetDb) : 0f,
                 });
             }
-            var parent = m_Parent ?? m_Mixer?.m_OutputGroup;
-            return new { handle = m_Handle, parent = parent?.Handle ?? 0UL,
-                mixer = m_Mixer?.m_MasterGroup?.Handle ?? 0UL,
+            var parent = m_Parent != null ? m_Parent : (m_Mixer != null && m_Mixer.m_OutputGroup != null ? m_Mixer.m_OutputGroup : null);
+            var master = m_Mixer != null && m_Mixer.m_MasterGroup != null ? m_Mixer.m_MasterGroup : null;
+            return new { handle = m_Handle, parent = parent != null ? parent.Handle : 0UL,
+                mixer = master != null ? master.Handle : 0UL,
                 inputFadeFromMixer = Compat.MixerGraphStartupMeasured,
                 enableSuspend = m_Parent == null && m_Mixer != null && m_Mixer.m_EnableSuspend,
                 suspendThreshold = SuspensionGain(m_Mixer?.m_SuspendThreshold ?? -80f),

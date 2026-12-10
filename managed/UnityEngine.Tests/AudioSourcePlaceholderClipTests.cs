@@ -143,13 +143,42 @@ MonoBehaviour:
             Assert.True(ReferenceEquals(source.clip, null));
             Assert.False(source.isPlaying);
 
-            // Destroying a clip after assignment: Play() must not throw or revive its state,
-            // and assigning a live clip afterwards must work.
+            // Destroying a clip after assignment and flush: Play() must flush Clip = 0 even when
+            // a cloned clip's shared handle stays alive in the backend, and assigning a live clip
+            // afterwards must work.
             var temp = MakeClip("temp");
             source.clip = temp;
+            source.Play();
+            Assert.True(source.isPlaying);
+            source.Stop();
+            Assert.False(source.isPlaying);
             Object.DestroyImmediate(temp, true);
             source.Play();
             Assert.False(source.isPlaying);
+
+            if (Compat.AssetCloneResourcesMeasured)
+            {
+                const string sharedKey = "placeholder-shared-clone";
+                m_Backend.Assets[sharedKey] = (new AudioClipInfo
+                {
+                    Frames = 4410,
+                    Channels = 1,
+                    Frequency = 44100,
+                    LoadType = (int)AudioClipLoadType.DecompressOnLoad,
+                    Preload = 1,
+                }, new float[4410]);
+                var imported = AudioClip.FromImport(sharedKey, sharedKey);
+                m_Objects.Add(imported);
+                var clone = Object.Instantiate(imported);
+                m_Objects.Add(clone);
+                source.clip = clone;
+                source.Play();
+                Assert.True(source.isPlaying);
+                source.Stop();
+                Object.DestroyImmediate(clone, true);
+                source.Play();
+                Assert.False(source.isPlaying);
+            }
 
             source.clip = live;
             source.Play();
@@ -192,6 +221,19 @@ MonoBehaviour:
             element.audioClip = bank.singleClip;
             Assert.True(ReferenceEquals(element.audioClip, null));
 
+            var container = new AudioRandomContainer();
+            m_Objects.Add(container);
+            var placeholderElement = (AudioContainerElement)Placeholders.Make(
+                typeof(AudioContainerElement),
+                Placeholders.Unassigned("element", "Test"));
+            Assert.True(placeholderElement == null && !ReferenceEquals(placeholderElement, null));
+            container.elements = new AudioContainerElement[] { placeholderElement };
+            Assert.Single(container.elements);
+            Assert.True(ReferenceEquals(container.elements[0], null));
+
+            source.PlayOneShot(bank.singleClip);
+            Assert.False(source.isPlaying);
+
             var graph = PlayableGraph.Create("placeholder-audio-test");
             try
             {
@@ -205,6 +247,10 @@ MonoBehaviour:
                 Assert.True(ReferenceEquals(clipPlayable.GetClip(), null));
 
                 var output = AudioPlayableOutput.Create(graph, "audio", bank.sourceRef);
+                Assert.True(ReferenceEquals(output.GetTarget(), null));
+                output.SetTarget(source);
+                Assert.Same(source, output.GetTarget());
+                output.SetTarget(bank.sourceRef);
                 Assert.True(ReferenceEquals(output.GetTarget(), null));
             }
             finally

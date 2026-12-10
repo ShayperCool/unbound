@@ -295,10 +295,14 @@ namespace UnityEngine.Audio
                 var next = value ?? Array.Empty<AudioContainerElement>();
                 bool same = next.Length == m_Elements.Length;
                 for (int i = 0; same && i < next.Length; i++)
-                    same = ReferenceEquals(next[i], m_Elements[i]);
+                {
+                    var elem = next[i] == null ? null : next[i];
+                    same = ReferenceEquals(elem, m_Elements[i]);
+                }
                 if (same) return;
                 m_Elements = new AudioContainerElement[next.Length];
-                Array.Copy(next, m_Elements, next.Length);
+                for (int i = 0; i < next.Length; i++)
+                    m_Elements[i] = next[i] == null ? null : next[i];
                 m_AvoidRepeatingLast = ClampAvoidRepeatingLast(m_AvoidRepeatingLast);
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
                 NotifyObservers(ChangeEventType.List);

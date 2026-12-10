@@ -1026,7 +1026,10 @@ namespace UnityEngine
         /// <summary>Sends the settings (and the transform) to the mixer when they changed.</summary>
         internal void Flush(bool always = false)
         {
-            if (!m_Dirty && !always && m_Handle != 0 && !m_DeferredClipPresent && m_HasSentPacket) return;
+            ulong clipHandle = m_Clip != null ? m_Clip.m_Handle : 0;
+            bool staleRefs = clipHandle != m_LastPacket.Clip
+                || (m_OutputGroup == null && m_LastPacket.Group != 0);
+            if (!m_Dirty && !always && !staleRefs && m_Handle != 0 && !m_DeferredClipPresent && m_HasSentPacket) return;
             m_Dirty = false;
             SendPacket(Handle, m_Clip, m_Volume, m_Loop);
         }
