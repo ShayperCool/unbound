@@ -2219,6 +2219,74 @@ fn extract_class_base_names(source: &str, class_name: &str) -> (bool, Vec<String
     (is_instantiable, bases)
 }
 
+/// Extracts all concrete, non-generic `[Serializable]` / `[System.Serializable]` class/struct
+/// full names declared in a C# source file (catching helper data types declared alongside a
+/// primary `MonoBehaviour`/`ScriptableObject` in the same file).
+fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending_serializable = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.contains("[Serializable")
+            || trimmed.contains("[System.Serializable")
+            || trimmed.contains("Serializable]")
+        {
+            pending_serializable = true;
+            // Handle single-line `[Serializable] public class Foo`.
+            if !trimmed.contains("class ") && !trimmed.contains("struct ") {
+                continue;
+            }
+        }
+        if !pending_serializable {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            // Another attribute on the same type declaration.
+            continue;
+        }
+        pending_serializable = false;
+        let kw = if trimmed.contains("class ") {
+            "class "
+        } else if trimmed.contains("struct ") {
+            "struct "
+        } else {
+            continue;
+        };
+        let Some((prefix, after)) = trimmed.split_once(kw) else {
+            continue;
+        };
+        if prefix
+            .split_whitespace()
+            .any(|tok| tok == "abstract" || tok == "static")
+        {
+            continue;
+        }
+        let name_tok = after
+            .split([':', '{', ';', ' ', '\t'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if name_tok.is_empty()
+            || name_tok.contains('<')
+            || !name_tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let full = if namespace.is_empty() {
+            name_tok.to_string()
+        } else {
+            format!("{namespace}.{name_tok}")
+        };
+        out.push(full);
+    }
+    out
+}
+
 fn source_uses_preserve_attribute(source: &str, attr_names: &BTreeSet<String>) -> bool {
     for attr in attr_names {
         let bracketed = format!("[{attr}");
@@ -3435,6 +3503,14 @@ fn compile_ios_scripts(
                             .entry(asm.name.clone())
                             .or_default()
                             .insert(full_name.clone());
+                    }
+                    if text.contains("Serializable") {
+                        for ser_ty in extract_serializable_type_names(text, &namespace) {
+                            preserved_types
+                                .entry(asm.name.clone())
+                                .or_default()
+                                .insert(ser_ty);
+                        }
                     }
                     let (instantiable, bases) = extract_class_base_names(text, &class_name);
                     if !bases.is_empty() {
@@ -6757,6 +6833,16 @@ SpriteRenderer:
                 "BaseKernel"
             ),
             (false, vec!["MonoBehaviour".to_string()])
+        );
+        assert_eq!(
+            extract_serializable_type_names(
+                "[Serializable]\npublic class HelperStep {\n  public int count;\n}\n[System.Serializable]\npublic struct InnerItem {}",
+                "Example.Tools"
+            ),
+            vec![
+                "Example.Tools.HelperStep".to_string(),
+                "Example.Tools.InnerItem".to_string()
+            ]
         );
 
         let _ = fs::remove_dir_all(&dir);
