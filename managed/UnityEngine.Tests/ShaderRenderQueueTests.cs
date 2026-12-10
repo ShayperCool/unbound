@@ -464,6 +464,13 @@ namespace UnityEngine.Tests
             // Commented-out Shader header and leading CGINCLUDE block are skipped cleanly.
             Assert.Equal("Real/Name", ShaderLab.Name("// Shader \"Fake\"\nCGINCLUDE\nShader \"Inside\"\nENDCG\nSHADER \"Real/Name\" {}"));
             Assert.Null(ShaderLab.Name("Pass {}"));
+            Assert.Null(ShaderLab.Name("123Shader \"Foo\" {}"));
+            Assert.Null(ShaderLab.Name("ShaderFoo \"Foo\" {}"));
+            Assert.Null(ShaderLab.Name("Properties { Shader (\"Display\", Float) = 0 }"));
+            ShaderLab.Properties("Shader (\"Fake\") { Properties { } }", out bool badHeaderLayoutKnown);
+            Assert.False(badHeaderLayoutKnown);
+            ShaderLab.Properties("shader \"BadBrace\" ( ) { }", out bool badBraceLayoutKnown);
+            Assert.False(badBraceLayoutKnown);
         }
     }
 }

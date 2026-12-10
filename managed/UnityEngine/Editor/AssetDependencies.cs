@@ -112,9 +112,6 @@ namespace UnityEditor
         /// <summary>A shader's <c>Dependency "..." = "name"</c> declarations.</summary>
         static readonly Regex s_ShaderDependency = new Regex(@"\bDependency\s+""[^""]*""\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        /// <summary>The name a shader file declares first (<c>Shader "name"</c>).</summary>
-        static readonly Regex s_ShaderName = new Regex(@"\bShader\s+""([^""]+)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
         /// <summary>A shader file's name and Dependency shaders' names, by its file and stamp.</summary>
         static readonly Dictionary<string, (Stamp Stamp, string Name, string[] Dependencies)> s_ShaderSources =
             new Dictionary<string, (Stamp, string, string[])>(StringComparer.OrdinalIgnoreCase);
@@ -127,7 +124,7 @@ namespace UnityEditor
                 var stamp = Stamp.Of(file);
                 if (s_ShaderSources.TryGetValue(file, out var cached) && cached.Stamp == stamp) return (cached.Name, cached.Dependencies);
                 var text = stamp.Length > 0 ? File.ReadAllText(file) : "";
-                var name = s_ShaderName.Match(text) is { Success: true } m ? m.Groups[1].Value : null;
+                var name = Unbound.Runtime.ShaderLab.Name(text);
                 var dependencies = s_ShaderDependency.Matches(text).Select(d => d.Groups[1].Value).Distinct(StringComparer.Ordinal).ToArray();
                 s_ShaderSources[file] = (stamp, name, dependencies);
                 return (name, dependencies);

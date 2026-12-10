@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Case-insensitive ShaderLab keywords and 1D texture sampling (sampler1D / Texture1D); see README.md."""
+"""Case-insensitive ShaderLab keywords and 1D texture sampling (sampler1D / tex1D); see README.md."""
 from pathlib import Path
 import sys
 

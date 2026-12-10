@@ -951,14 +951,14 @@ const SRP_INSTANCE_MACROS: &str =
 const SAMPLERS_TEX_MACROS_OPENGL: &str = "\
 float _unbound_tex1dproj_u(float2 v) { return v.x / v.y; } float _unbound_tex1dproj_u(float4 v) { return v.x / v.w; }\n\
 float2 _unbound_tex2dproj_uv(float3 v) { return v.xy / v.z; } float2 _unbound_tex2dproj_uv(float4 v) { return v.xy / v.w; }\n\
-#define _UNBOUND_T1D_2(x, v) ((x).t.Sample((x).s, float2((v), 0.5)))\n\
-#define _UNBOUND_T1D_4(x, v, dx, dy) ((x).t.SampleGrad((x).s, float2((v), 0.5), float2((dx), 0.0), float2((dy), 0.0)))\n\
+#define _UNBOUND_T1D_2(smp, coord) ((smp).t.Sample((smp).s, float2((coord), 0.5)))\n\
+#define _UNBOUND_T1D_4(smp, coord, dx, dy) ((smp).t.SampleGrad((smp).s, float2((coord), 0.5), float2((dx), 0.0), float2((dy), 0.0)))\n\
 #define _UNBOUND_T1D_PICK(_1, _2, _3, _4, M, ...) M\n\
 #define tex1D(...) _UNBOUND_T1D_PICK(__VA_ARGS__, _UNBOUND_T1D_4, _, _UNBOUND_T1D_2)(__VA_ARGS__)\n\
-#define tex1Dlod(x, v) ((x).t.SampleLevel((x).s, float2((v).x, 0.5), (v).w))\n\
-#define tex1Dbias(x, v) ((x).t.SampleBias((x).s, float2((v).x, 0.5), (v).w))\n\
-#define tex1Dgrad(x, v, dx, dy) ((x).t.SampleGrad((x).s, float2((v), 0.5), float2((dx), 0.0), float2((dy), 0.0)))\n\
-#define tex1Dproj(x, v) ((x).t.Sample((x).s, float2(_unbound_tex1dproj_u(v), 0.5)))\n\
+#define tex1Dlod(smp, coord) ((smp).t.SampleLevel((smp).s, float2((coord).x, 0.5), (coord).w))\n\
+#define tex1Dbias(smp, coord) ((smp).t.SampleBias((smp).s, float2((coord).x, 0.5), (coord).w))\n\
+#define tex1Dgrad(smp, coord, dx, dy) ((smp).t.SampleGrad((smp).s, float2((coord), 0.5), float2((dx), 0.0), float2((dy), 0.0)))\n\
+#define tex1Dproj(smp, coord) ((smp).t.Sample((smp).s, float2(_unbound_tex1dproj_u(coord), 0.5)))\n\
 #define _UNBOUND_T2D_2(x, v) ((x).t.Sample((x).s, (v)))\n\
 #define _UNBOUND_T2D_4(x, v, dx, dy) ((x).t.SampleGrad((x).s, (v), (dx), (dy)))\n\
 #define _UNBOUND_T2D_PICK(_1, _2, _3, _4, M, ...) M\n\
@@ -9045,5 +9045,55 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             err.to_string().contains("D1") && err.to_string().contains("not supported"),
             "unexpected error for explicit Texture1D: {err}"
         );
+
+        // OpenGL multi-stage path (`SAMPLERS_TEX_MACROS_OPENGL`) exercises every `tex1D*` macro.
+        let mut gl_compiler = ShaderCompiler::new(Settings {
+            opengl_shading_language: true,
+            ..Settings::default()
+        })
+        .unwrap();
+        let geom_prog = Program {
+            file: PathBuf::from("Sampler1DGeom.shader"),
+            source: r#"
+                #pragma vertex vert
+                #pragma geometry geom
+                #pragma fragment frag
+                sampler1D _DiffuseRampTex;
+                float _U;
+                int _Mode;
+                struct v2g { float4 pos : SV_POSITION; };
+                struct g2f { float4 pos : SV_POSITION; float4 vSample : TEXCOORD0; };
+                v2g vert(float4 p : POSITION) { v2g o; o.pos = p; return o; }
+                [maxvertexcount(1)]
+                void geom(point v2g input[1], inout PointStream<g2f> stream) {
+                    g2f o;
+                    o.pos = input[0].pos;
+                    o.vSample = tex1Dlod(_DiffuseRampTex, float4(_U, 0.0, 0.0, 0.0));
+                    stream.Append(o);
+                }
+                float4 frag(g2f i) : SV_Target {
+                    if (_Mode == 0) return tex1D(_DiffuseRampTex, _U);
+                    if (_Mode == 1) return tex1Dlod(_DiffuseRampTex, float4(_U, 0.0, 0.0, 0.0));
+                    if (_Mode == 2) return tex1Dbias(_DiffuseRampTex, float4(_U, 0.0, 0.0, 0.0));
+                    if (_Mode == 3) return tex1Dgrad(_DiffuseRampTex, _U, 0.0, 0.0);
+                    if (_Mode == 4) return tex1D(_DiffuseRampTex, _U, 0.0, 0.0);
+                    if (_Mode == 5) return tex1Dproj(_DiffuseRampTex, float2(_U * 2.0, 2.0));
+                    if (_Mode == 6) return tex1Dproj(_DiffuseRampTex, float4(_U * 2.0, 0.0, 0.0, 2.0));
+                    return i.vSample;
+                }
+            "#
+            .into(),
+            cg: false,
+            light_mode: None,
+        };
+        let gl_compiled = gl_compiler
+            .compile(&geom_prog, &[], true)
+            .expect("multi-stage OpenGL sampler1D macros must compile");
+        let gl_idx = gl_compiled
+            .textures
+            .iter()
+            .position(|t| t == "_DiffuseRampTex")
+            .expect("_DiffuseRampTex must be reflected in multi-stage OpenGL shader");
+        assert_eq!(gl_compiled.texture_dims[gl_idx], TextureDim::D2);
     }
 }

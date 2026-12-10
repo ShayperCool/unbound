@@ -24,6 +24,13 @@ namespace Unbound.Runtime
         static readonly Regex s_SourceTrivia = new Regex(@"""(?:\\.|[^""\\])*""|/\*[\s\S]*?\*/|//[^\r\n]*");
         static readonly Regex s_PropertiesBlock = new Regex(@"""(?:\\.|[^""\\])*""|\bProperties\s*\{", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+        static bool IsGapWhiteSpace(ReadOnlySpan<char> span)
+        {
+            for (int i = 0; i < span.Length; i++)
+                if (!char.IsWhiteSpace(span[i]) && span[i] != '\uFEFF') return false;
+            return true;
+        }
+
         /// <summary>Finds the first top-level <c>Shader "Name"</c> declaration (ASCII
         /// case-insensitive, skipping comments and leading program blocks), returning the name's
         /// interior slice <c>(start, length)</c> and the index right after the closing quote.</summary>
@@ -36,10 +43,18 @@ namespace Unbound.Runtime
                 var token = m.Value;
                 if (token.Length == 0 || token[0] == '/') continue;
                 if (!token.Equals("Shader", StringComparison.OrdinalIgnoreCase)) continue;
+                if (m.Index > 0 && (char.IsLetterOrDigit(source[m.Index - 1]) || source[m.Index - 1] == '_'))
+                    continue;
+                int prevEnd = m.Index + m.Length;
                 for (var next = m.NextMatch(); next.Success; next = next.NextMatch())
                 {
+                    if (!IsGapWhiteSpace(source.AsSpan(prevEnd, next.Index - prevEnd))) break;
                     var nt = next.Value;
-                    if (nt.Length > 0 && nt[0] == '/') continue;
+                    if (nt.Length > 0 && nt[0] == '/')
+                    {
+                        prevEnd = next.Index + next.Length;
+                        continue;
+                    }
                     if (nt.Length >= 3 && nt[0] == '"' && nt[^1] == '"')
                     {
                         nameStart = next.Index + 1;
@@ -541,10 +556,17 @@ namespace Unbound.Runtime
         // A profiler layout needs the actual block directly within the Shader declaration.
         static bool IsShaderPropertiesBlock(string source, int open)
         {
-            if (!TryFindShaderName(source, out _, out _, out int afterQuote)) return false;
-            var token = s_QueueScan.Match(source, afterQuote);
-            while (token.Success && token.Value.Length > 0 && token.Value[0] == '/') token = token.NextMatch();
-            if (!token.Success || token.Length != 1 || source[token.Index] != '{') return false;
+            if (!TryFindShaderName(source, out _, out _, out int prevEnd)) return false;
+            var token = s_QueueScan.Match(source, prevEnd);
+            while (token.Success && token.Value.Length > 0 && token.Value[0] == '/')
+            {
+                if (!IsGapWhiteSpace(source.AsSpan(prevEnd, token.Index - prevEnd))) return false;
+                prevEnd = token.Index + token.Length;
+                token = token.NextMatch();
+            }
+            if (!token.Success || !IsGapWhiteSpace(source.AsSpan(prevEnd, token.Index - prevEnd))
+                || token.Length != 1 || source[token.Index] != '{')
+                return false;
             int depth = 1;
             for (token = token.NextMatch(); token.Success && token.Index <= open; token = token.NextMatch())
             {
@@ -558,10 +580,16 @@ namespace Unbound.Runtime
 
         static bool HasShaderDeclaration(string source)
         {
-            if (!TryFindShaderName(source, out _, out _, out int afterQuote)) return false;
-            var token = s_QueueScan.Match(source, afterQuote);
-            while (token.Success && token.Value.Length > 0 && token.Value[0] == '/') token = token.NextMatch();
-            return token.Success && token.Length == 1 && source[token.Index] == '{';
+            if (!TryFindShaderName(source, out _, out _, out int prevEnd)) return false;
+            var token = s_QueueScan.Match(source, prevEnd);
+            while (token.Success && token.Value.Length > 0 && token.Value[0] == '/')
+            {
+                if (!IsGapWhiteSpace(source.AsSpan(prevEnd, token.Index - prevEnd))) return false;
+                prevEnd = token.Index + token.Length;
+                token = token.NextMatch();
+            }
+            return token.Success && IsGapWhiteSpace(source.AsSpan(prevEnd, token.Index - prevEnd))
+                && token.Length == 1 && source[token.Index] == '{';
         }
 
         internal static List<ShaderPropertyInfo> Properties(string source) => Properties(source, out _);
