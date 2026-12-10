@@ -14,13 +14,18 @@ namespace Unbound.Runtime
     /// <see cref="SceneRegistry.Detached"/> so it never appears in scene hierarchies, never gets
     /// saved into scene files, and never interferes with Play-mode cameras.
     /// </summary>
-    internal static class EditModeView
+    internal static partial class EditModeView
     {
         static GameObject s_CameraObject;
         static Camera s_Camera;
         static bool s_ShowGrid = true;
         static bool s_ShowGizmos = true;
         static bool s_RenderingEditCamera;
+
+        static Vector3 s_Pivot = Vector3.zero;
+        static float s_PivotDistance = 11.18034f;
+        static float s_Yaw;
+        static float s_Pitch = 20f;
 
         static Mesh s_GridMinor;
         static Mesh s_GridMajor;
@@ -42,9 +47,93 @@ namespace Unbound.Runtime
 
         internal static bool ShowGrid { get => s_ShowGrid; set => s_ShowGrid = value; }
         internal static bool ShowGizmos { get => s_ShowGizmos; set => s_ShowGizmos = value; }
+        internal static Vector3 Pivot { get => s_Pivot; set => s_Pivot = value; }
+        internal static float PivotDistance { get => s_PivotDistance; set => s_PivotDistance = Mathf.Clamp(value, 0.25f, 5000f); }
 
         internal static bool IsRenderingEditorCamera(Camera camera) =>
             s_RenderingEditCamera && ReferenceEquals(camera, s_Camera);
+
+        internal static string CurrentToolName() => Tools.current switch
+        {
+            Tool.View => "view",
+            Tool.Move => "move",
+            Tool.Rotate => "rotate",
+            Tool.Scale => "scale",
+            Tool.Rect => "rect",
+            Tool.Transform => "transform",
+            _ => "move",
+        };
+
+        internal static bool SetToolByName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            switch (name.Trim().ToLowerInvariant())
+            {
+                case "view":
+                case "hand":
+                    Tools.current = Tool.View;
+                    return true;
+                case "move":
+                case "translate":
+                    Tools.current = Tool.Move;
+                    return true;
+                case "rotate":
+                    Tools.current = Tool.Rotate;
+                    return true;
+                case "scale":
+                    Tools.current = Tool.Scale;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        internal static string CurrentPivotSpaceName() =>
+            Tools.pivotRotation == PivotRotation.Global ? "global" : "local";
+
+        internal static bool SetPivotSpaceByName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            switch (name.Trim().ToLowerInvariant())
+            {
+                case "local":
+                    Tools.pivotRotation = PivotRotation.Local;
+                    return true;
+                case "global":
+                case "world":
+                    Tools.pivotRotation = PivotRotation.Global;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        internal static void SyncFromCameraTransform()
+        {
+            if (s_Camera == null || s_Camera.m_Destroyed) return;
+            var t = s_Camera.transform;
+            ExtractYawPitch(t.rotation, out s_Yaw, out s_Pitch);
+            s_PivotDistance = Mathf.Clamp(s_PivotDistance, 0.25f, 5000f);
+            s_Pivot = t.position + t.forward * s_PivotDistance;
+        }
+
+        internal static void ExtractYawPitch(Quaternion rot, out float yaw, out float pitch)
+        {
+            Vector3 fwd = rot * Vector3.forward;
+            float horiz = Mathf.Sqrt(fwd.x * fwd.x + fwd.z * fwd.z);
+            pitch = Mathf.Clamp(-Mathf.Atan2(fwd.y, Mathf.Max(1e-5f, horiz)) * Mathf.Rad2Deg, -89f, 89f);
+            yaw = Mathf.Atan2(fwd.x, fwd.z) * Mathf.Rad2Deg;
+        }
+
+        internal static void UpdatePivotFromSelection()
+        {
+            var selected = Selection.activeGameObject;
+            if (selected == null || selected.m_Destroyed) return;
+            Vector3 center = TryComputeBounds(selected, out var b) ? b.center : selected.transform.position;
+            s_Pivot = center;
+            if (s_Camera != null && !s_Camera.m_Destroyed)
+                s_PivotDistance = Mathf.Clamp(Vector3.Distance(s_Camera.transform.position, s_Pivot), 0.25f, 5000f);
+        }
 
         internal static Camera EnsureCamera()
         {
@@ -67,6 +156,9 @@ namespace Unbound.Runtime
             s_Camera.farClipPlane = 1000f;
             s_CameraObject.transform.position = new Vector3(0f, 5f, -10f);
             s_CameraObject.transform.rotation = Quaternion.Euler(20f, 0f, 0f);
+            s_Pivot = Vector3.zero;
+            s_PivotDistance = Vector3.Distance(s_CameraObject.transform.position, s_Pivot);
+            ExtractYawPitch(s_CameraObject.transform.rotation, out s_Yaw, out s_Pitch);
             return s_Camera;
         }
 
@@ -84,7 +176,11 @@ namespace Unbound.Runtime
         internal static void DrawOverlay(Camera camera)
         {
             if (s_ShowGrid) DrawGrid();
-            if (s_ShowGizmos) DrawGizmos();
+            if (s_ShowGizmos)
+            {
+                DrawGizmos();
+                DrawTransformGizmoOverlay(camera);
+            }
         }
 
         static void DrawGrid()
@@ -98,32 +194,52 @@ namespace Unbound.Runtime
 
         static void DrawGizmos()
         {
-            // Selection wireframe bounding box.
-            var selected = Selection.activeGameObject;
-            if (selected != null && !selected.m_Destroyed)
+            // Selection wireframe bounding box(es) for all selected GameObjects (zero allocations).
+            var ids = Selection.CurrentIdsSpan;
+            bool drewAnySelected = false;
+            for (int i = 0; i < ids.Length; i++)
             {
-                if (TryComputeBounds(selected, out var bounds))
+                if (ObjectRegistry.FindById(ids[i]) is GameObject sel && !sel.m_Destroyed)
                 {
-                    var size = bounds.size;
-                    if (size.sqrMagnitude < 1e-6f) size = new Vector3(0.5f, 0.5f, 0.5f);
-                    Gizmos.DrawEditorWireCube(bounds.center, size, s_SelectionColor);
+                    DrawSelectionBounds(sel);
+                    drewAnySelected = true;
                 }
-                else
-                {
-                    Gizmos.DrawEditorWireCube(selected.transform.position, new Vector3(0.5f, 0.5f, 0.5f), s_SelectionColor);
-                }
+            }
+            if (!drewAnySelected)
+            {
+                var active = Selection.activeGameObject;
+                if (active != null && !active.m_Destroyed)
+                    DrawSelectionBounds(active);
             }
 
             // Lightweight camera frustum and light markers for scene objects.
             EnsureFrustumMesh();
-            foreach (var scene in SceneRegistry.Loaded)
+            var scenes = SceneRegistry.Loaded;
+            for (int si = 0; si < scenes.Count; si++)
             {
+                var scene = scenes[si];
                 if (scene == null || !scene.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
-                foreach (var root in scene.Roots)
+                var roots = scene.Roots;
+                for (int ri = 0; ri < roots.Count; ri++)
                 {
+                    var root = roots[ri];
                     if (root == null || root.m_Destroyed) continue;
                     DrawHierarchyGizmos(root.m_Transform);
                 }
+            }
+        }
+
+        static void DrawSelectionBounds(GameObject selected)
+        {
+            if (TryComputeBounds(selected, out var bounds))
+            {
+                var size = bounds.size;
+                if (size.sqrMagnitude < 1e-6f) size = new Vector3(0.5f, 0.5f, 0.5f);
+                Gizmos.DrawEditorWireCube(bounds.center, size, s_SelectionColor);
+            }
+            else
+            {
+                Gizmos.DrawEditorWireCube(selected.transform.position, new Vector3(0.5f, 0.5f, 0.5f), s_SelectionColor);
             }
         }
 
@@ -214,6 +330,22 @@ namespace Unbound.Runtime
             return hasBounds;
         }
 
+        internal static Bounds ComputeColliderBounds(Collider col)
+        {
+            if (col == null || col.m_Destroyed) return default;
+            var local = col.LocalBounds();
+            if (local.size.sqrMagnitude <= 1e-12f)
+                return col.bounds;
+            var m = col.transform.localToWorldMatrix;
+            var center = m.MultiplyPoint3x4(local.center);
+            var e = local.extents;
+            var extents = new Vector3(
+                Mathf.Abs(m.m00) * e.x + Mathf.Abs(m.m01) * e.y + Mathf.Abs(m.m02) * e.z,
+                Mathf.Abs(m.m10) * e.x + Mathf.Abs(m.m11) * e.y + Mathf.Abs(m.m12) * e.z,
+                Mathf.Abs(m.m20) * e.x + Mathf.Abs(m.m21) * e.y + Mathf.Abs(m.m22) * e.z);
+            return new Bounds(center, extents * 2f);
+        }
+
         static void AccumulateBounds(Transform t, ref Bounds bounds, ref bool hasBounds)
         {
             var go = t.m_GameObject;
@@ -224,7 +356,7 @@ namespace Unbound.Runtime
                 if (c == null || c.m_Destroyed) continue;
                 Bounds b;
                 if (c is Renderer r) b = r.bounds;
-                else if (c is Collider col) b = col.bounds;
+                else if (c is Collider col) b = ComputeColliderBounds(col);
                 else continue;
                 if (!hasBounds) { bounds = b; hasBounds = true; }
                 else bounds.Encapsulate(b);
@@ -279,6 +411,9 @@ namespace Unbound.Runtime
             }
             cam.transform.rotation = rot;
             cam.transform.position = center - (rot * Vector3.forward) * dist;
+            s_Pivot = center;
+            s_PivotDistance = Mathf.Clamp(dist, 0.25f, 5000f);
+            ExtractYawPitch(rot, out s_Yaw, out s_Pitch);
         }
 
         /// <summary>Captures a PNG screenshot from <c>editor_camera</c>, <c>game_view</c>, or a
