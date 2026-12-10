@@ -111,20 +111,21 @@ pub struct Project {
     pub package_feature_lock: packages::FeatureLock,
 }
 
-/// The name of Unbound's own directory in a project's root, where nothing else is asked for:
-/// everything Unbound keeps per project (caches, the project view, logs, results). `Library/`
-/// is Unity's: Unbound keeps nothing there.
-pub const UNBOUND_DIR: &str = "LibraryUnbound";
+/// The path of Unbound's own directory in a project's root, where nothing else is asked for:
+/// everything Unbound keeps per project (caches, the project view, logs, results). Isolated under
+/// `Library/` so Unity projects' `.gitignore` rules ignore it while keeping Unity's own files in
+/// `Library/` untouched.
+pub const UNBOUND_DIR: &str = "Library/Unbound";
 
 /// The environment variable that names another place for that directory (the command line's
 /// `--project-data` sets it): relative to the project's root, or absolute.
 pub const PROJECT_DATA_VARIABLE: &str = "UNBOUND_PROJECT_DATA";
 
-/// Where Unbound kept its directory before it left Unity's `Library/`, relative to the project.
-pub const FORMER_UNBOUND_DIR: &str = "Library/Unbound";
+/// Where Unbound kept its directory before moving it under `Library/`, relative to the project.
+pub const FORMER_UNBOUND_DIR: &str = "LibraryUnbound";
 
-/// The project folders Unbound's directory may not be, or be in: the authored ones and Unity's.
-const NOT_FOR_PROJECT_DATA: &[&str] = &["Assets", "Packages", "ProjectSettings", "Library"];
+/// The authored project folders Unbound's directory may not be, or be in.
+const NOT_FOR_PROJECT_DATA: &[&str] = &["Assets", "Packages", "ProjectSettings"];
 
 /// The place asked for, read once: the process works on one project.
 fn asked_project_data() -> Option<&'static Path> {
@@ -154,7 +155,7 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// Unbound's directory for a project root and the place asked for (`None`: the default,
-/// `<project>/LibraryUnbound`): a relative place is in the project, an absolute one anywhere.
+/// `<project>/Library/Unbound`): a relative place is in the project, an absolute one anywhere.
 pub fn unbound_dir_at(project_root: &Path, asked: Option<&Path>) -> PathBuf {
     match asked {
         None => project_root.join(UNBOUND_DIR),
@@ -162,7 +163,7 @@ pub fn unbound_dir_at(project_root: &Path, asked: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Unbound's directory of a project: the one place that names it. `<project>/LibraryUnbound`
+/// Unbound's directory of a project: the one place that names it. `<project>/Library/Unbound`
 /// unless `--project-data` or `UNBOUND_PROJECT_DATA` asks for another.
 pub fn unbound_dir(project_root: &Path) -> PathBuf {
     unbound_dir_at(project_root, asked_project_data())
@@ -241,9 +242,10 @@ fn in_project(project_root: &Path, dir: &Path) -> bool {
 }
 
 /// Why a directory cannot be Unbound's for this project (`None`: it can): the project's folder
-/// itself or one that holds it, and the authored folders and Unity's `Library/` or anything in
-/// them. Decided on where the path lands (the directory need not exist yet): through links, and
-/// in the case the volume has for the folders.
+/// itself or one that holds it, the authored folders or anything in them, and Unity's `Library/`
+/// or anything in it other than `Library/Unbound` (and subdirectories under it). Decided on where
+/// the path lands (the directory need not exist yet): through links, and in the case the volume
+/// has for the folders.
 pub fn refused_project_data(project_root: &Path, dir: &Path) -> Option<String> {
     let (root, candidate) = (landing(project_root), landing(dir));
     if root.starts_with(&candidate) {
@@ -253,19 +255,55 @@ pub fn refused_project_data(project_root: &Path, dir: &Path) -> Option<String> {
         ));
     }
     // Where the volume ignores case, a folder that is not there yet is named in any case.
-    let first = candidate
+    let mut rest_parts = candidate
         .strip_prefix(&root)
         .ok()
-        .and_then(|rest| rest.components().next())
+        .into_iter()
+        .flat_map(|rest| rest.components())
         .map(|part| part.as_os_str().to_string_lossy().into_owned());
+    let first = rest_parts.next();
+    let second = rest_parts.next();
+    let case_insensitive = ignores_case(&root);
     for name in NOT_FOR_PROJECT_DATA {
-        let same_name = ignores_case(&root)
+        let same_name = case_insensitive
             && first
                 .as_deref()
                 .is_some_and(|first| first.eq_ignore_ascii_case(name));
         if same_name || candidate.starts_with(landing(&root.join(name))) {
             return Some(format!(
-                "{} is in the project's {name}/ folder: Unbound's project data may not be in Assets/, Packages/, ProjectSettings/ or Library/",
+                "{} is in the project's {name}/ folder: Unbound's project data may not be in Assets/, Packages/, ProjectSettings/ or Unity's Library/ (other than Library/Unbound)",
+                dir.display()
+            ));
+        }
+    }
+    let library_root = landing(&root.join("Library"));
+    let in_library = (case_insensitive
+        && first
+            .as_deref()
+            .is_some_and(|first| first.eq_ignore_ascii_case("Library")))
+        || candidate.starts_with(&library_root);
+    if in_library {
+        // Resolve only up to Library/, not Library/Unbound itself, so a symlink at Library/Unbound
+        // pointing into another Library/ folder is refused.
+        let sub = candidate
+            .strip_prefix(&library_root)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|part| part.as_os_str().to_string_lossy().into_owned());
+        let lib_ignores_case = case_insensitive || ignores_case(&library_root);
+        let under_unbound = sub.as_deref().is_some_and(|s| {
+            s == "Unbound" || (lib_ignores_case && s.eq_ignore_ascii_case("Unbound"))
+        });
+        let same_unbound = case_insensitive
+            && first
+                .as_deref()
+                .is_some_and(|first| first.eq_ignore_ascii_case("Library"))
+            && second
+                .as_deref()
+                .is_some_and(|second| second.eq_ignore_ascii_case("Unbound"));
+        if !same_unbound && !under_unbound {
+            return Some(format!(
+                "{} is in the project's Library/ folder: Unbound's project data may not be in Assets/, Packages/, ProjectSettings/ or Unity's Library/ (other than Library/Unbound)",
                 dir.display()
             ));
         }
@@ -274,11 +312,11 @@ pub fn refused_project_data(project_root: &Path, dir: &Path) -> Option<String> {
 }
 
 /// Whether a directory is the Unbound directory of some project in this process, by the place
-/// asked for (`None`: the default name; a relative place: the path's end; an absolute one:
-/// the path itself).
+/// asked for (`None`: the default `Library/Unbound`; a relative place: the path's end; an absolute
+/// one: the path itself).
 pub fn is_unbound_dir_at(dir: &Path, asked: Option<&Path>) -> bool {
     match asked {
-        None => dir.file_name().is_some_and(|n| n == UNBOUND_DIR),
+        None => dir.ends_with(UNBOUND_DIR),
         Some(asked) if asked.is_absolute() => dir == lexical(asked),
         Some(asked) => dir.ends_with(lexical(asked)),
     }
@@ -297,6 +335,9 @@ const CACHES_OF_FORMER: &[&str] = &[
     "AdaptedAssemblies",
     "GeneratedShaders",
     "ImportArtifacts",
+    "ScriptedImporterCache",
+    "VfxCompiledCache",
+    "shader-declarations",
     "ProjectView",
     "Caching",
     "BakedGI",
@@ -353,11 +394,10 @@ fn copy_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Makes a project's Unbound directory ready: creates it, in the project with a `.gitignore`
-/// that ignores all of it (a Unity project ignores `/Library/`, not this directory, and Unbound
-/// does not edit the project's own `.gitignore`), and retires a former `Library/Unbound`: its
-/// caches ([`CACHES_OF_FORMER`]) are removed, as they are made again; everything else moves
-/// over where the new directory has no entry of that name. Nothing else of `Library/` is
-/// touched. Answers what to say when a former directory was retired.
+/// that ignores all of it (Unbound does not edit the project's own `.gitignore`), and retires a
+/// former `LibraryUnbound`: its caches ([`CACHES_OF_FORMER`]) are removed, as they are made again;
+/// everything else moves over where the new directory has no entry of that name. Nothing else of
+/// `Library/` is touched. Answers what to say when a former directory was retired.
 pub fn prepare_unbound_dir(project_root: &Path, dir: &Path) -> std::io::Result<Option<String>> {
     std::fs::create_dir_all(dir)?;
     // A directory outside the project is in no project's version control.
@@ -366,6 +406,10 @@ pub fn prepare_unbound_dir(project_root: &Path, dir: &Path) -> std::io::Result<O
         std::fs::write(&ignore, "*\n")?;
     }
     let former = project_root.join(FORMER_UNBOUND_DIR);
+    // Do not retire the former directory if the user explicitly asked for it (or a path inside it).
+    if landing(dir).starts_with(landing(&former)) {
+        return Ok(None);
+    }
     // A link is not followed: only a directory of Unbound's own is retired.
     if !std::fs::symlink_metadata(&former).is_ok_and(|m| m.is_dir()) {
         return Ok(None);
@@ -432,8 +476,8 @@ impl Project {
             root.clone()
         } else if let Some(ref redirect) = library_redirect {
             // Unity's layout: <main>/Library/VP/<id> with -library-redirect ../.. -> <main>/Library.
-            // Unbound's project-view layout: <main>/LibraryUnbound/Library/VP/<id> with Assets
-            // symlinked to <main>/LibraryUnbound/ProjectView/Assets -> <main>/Assets.
+            // Unbound's project-view layout: <main>/Library/Unbound/Library/VP/<id> with Assets
+            // symlinked to <main>/Library/Unbound/ProjectView/Assets -> <main>/Assets.
             let from_redirect = redirect
                 .parent()
                 .filter(|p| p.join("Packages/manifest.json").exists())
@@ -518,7 +562,7 @@ impl Project {
         builtin_shaders::BuiltinShaders::find(&self.install, txt.as_deref())
     }
 
-    /// `<project>/LibraryUnbound`: everything Unbound keeps per project.
+    /// `<project>/Library/Unbound`: everything Unbound keeps per project.
     pub fn unbound_dir(&self) -> PathBuf {
         unbound_dir(&self.root)
     }
@@ -928,17 +972,40 @@ mod tests {
 
     #[test]
     fn the_unbound_directory_is_made_with_an_ignore_file_and_leaves_library_alone() {
+        // Fresh project with no Library/ folder yet.
+        let fresh = scratch_project("prepare-fresh");
+        let fresh_dir = super::unbound_dir_at(&fresh, None);
+        assert_eq!(fresh_dir, fresh.join("Library/Unbound"));
+        assert_eq!(
+            super::prepare_unbound_dir(&fresh, &fresh_dir).unwrap(),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(fresh_dir.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+        assert!(!fresh.join("LibraryUnbound").exists());
+        assert!(!fresh.join("Library/.gitignore").exists());
+        std::fs::remove_dir_all(&fresh).unwrap();
+
+        // Existing Unity Library/ stays completely untouched outside Library/Unbound/.
         let root = scratch_project("prepare");
         std::fs::create_dir_all(root.join("Library/PackageCache")).unwrap();
+        std::fs::write(root.join("Library/unity.txt"), "unity's").unwrap();
         let dir = super::unbound_dir_at(&root, None);
-        assert_eq!(dir, root.join("LibraryUnbound"));
+        assert_eq!(dir, root.join("Library/Unbound"));
         assert_eq!(super::prepare_unbound_dir(&root, &dir).unwrap(), None);
         assert_eq!(
             std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
             "*\n"
         );
         assert!(root.join("Library/PackageCache").is_dir());
-        assert!(!root.join("Library/Unbound").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("Library/unity.txt")).unwrap(),
+            "unity's"
+        );
+        assert!(!root.join("LibraryUnbound").exists());
+        assert!(!root.join("Library/.gitignore").exists());
         // An ignore file the user changed stays as it is.
         std::fs::write(dir.join(".gitignore"), "*\n!keep\n").unwrap();
         assert_eq!(super::prepare_unbound_dir(&root, &dir).unwrap(), None);
@@ -952,11 +1019,12 @@ mod tests {
     #[test]
     fn a_former_directory_is_retired_once_keeping_what_is_no_cache() {
         let root = scratch_project("retire");
-        let former = root.join("Library/Unbound");
+        let former = root.join("LibraryUnbound");
         std::fs::create_dir_all(former.join("Imports")).unwrap();
         std::fs::create_dir_all(former.join("TestResults")).unwrap();
         std::fs::create_dir_all(former.join("ProjectView")).unwrap();
         std::fs::create_dir_all(root.join("Assets")).unwrap();
+        std::fs::create_dir_all(root.join("Library")).unwrap();
         std::fs::write(root.join("Assets/kept.txt"), "asset").unwrap();
         // The view's links are removed, not what they name.
         std::os::unix::fs::symlink(root.join("Assets"), former.join("ProjectView/Assets")).unwrap();
@@ -1017,6 +1085,14 @@ mod tests {
         assert!(!dir.join("Imports").exists());
         // Once: nothing is left to retire.
         assert_eq!(super::prepare_unbound_dir(&root, &dir).unwrap(), None);
+        // Explicitly asking for the former directory leaves it intact instead of retiring itself.
+        std::fs::create_dir_all(&former).unwrap();
+        std::fs::write(former.join("explicit.txt"), "kept").unwrap();
+        assert_eq!(super::prepare_unbound_dir(&root, &former).unwrap(), None);
+        assert_eq!(
+            std::fs::read_to_string(former.join("explicit.txt")).unwrap(),
+            "kept"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1038,15 +1114,15 @@ mod tests {
         assert_eq!(super::refused_project_data(&root, &absolute), None);
         // The former directory is retired whatever the place; outside the project no ignore
         // file is written.
-        std::fs::create_dir_all(root.join("Library/Unbound/Imports")).unwrap();
+        std::fs::create_dir_all(root.join("LibraryUnbound/Imports")).unwrap();
         assert!(
             super::prepare_unbound_dir(&root, &absolute)
                 .unwrap()
                 .is_some()
         );
-        assert!(!root.join("Library/Unbound").exists());
-        assert!(absolute.is_dir() && !absolute.join(".gitignore").exists());
         assert!(!root.join("LibraryUnbound").exists());
+        assert!(absolute.is_dir() && !absolute.join(".gitignore").exists());
+        assert!(!root.join("Library/Unbound").exists());
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(outside.parent().unwrap()).unwrap();
     }
@@ -1065,7 +1141,8 @@ mod tests {
             "Packages/x",
             "ProjectSettings",
             "Library",
-            "Library/Unbound",
+            "Library/PackageCache",
+            "Library/Other",
             ".",
             "Sub/..",
             "Sub/../Assets/Data",
@@ -1085,6 +1162,15 @@ mod tests {
         std::fs::create_dir_all(root.join("Assets/Real")).unwrap();
         std::os::unix::fs::symlink(root.join("Assets/Real"), elsewhere.join("link")).unwrap();
         assert!(super::refused_project_data(&root, &elsewhere.join("link")).is_some());
+        // A link at Library/Unbound pointing into Unity's Library/ is refused.
+        std::fs::create_dir_all(root.join("Library/PackageCache")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("Library/PackageCache"),
+            root.join("Library/Unbound"),
+        )
+        .unwrap();
+        assert!(super::refused_project_data(&root, &root.join("Library/Unbound")).is_some());
+        std::fs::remove_file(root.join("Library/Unbound")).unwrap();
         // The project's folder spelled through a link to it, the place not there yet.
         std::os::unix::fs::symlink(&root, elsewhere.join("project")).unwrap();
         let aliased = elsewhere.join("project/Assets/New/Data");
@@ -1093,9 +1179,12 @@ mod tests {
         if root.join("ASSETS").exists() {
             let other_case = super::unbound_dir_at(&root, Some(Path::new("assets/Data")));
             assert!(super::refused_project_data(&root, &other_case).is_some());
-            // Also a folder that is not there yet (Unity makes Library/ later).
+            // Other folders under Library/ stay refused regardless of case.
             let later = super::unbound_dir_at(&root, Some(Path::new("library/Data")));
             assert!(super::refused_project_data(&root, &later).is_some());
+            // Library/Unbound itself is allowed in any case on a case-insensitive volume.
+            let lower_unbound = super::unbound_dir_at(&root, Some(Path::new("library/unbound")));
+            assert_eq!(super::refused_project_data(&root, &lower_unbound), None);
         }
         // In the project by another spelling of its folder: the ignore file is written.
         let spelled = elsewhere.join("project/Build/Data");
@@ -1105,7 +1194,13 @@ mod tests {
             std::fs::read_to_string(root.join("Build/Data/.gitignore")).unwrap(),
             "*\n"
         );
-        for asked in ["LibraryUnbound", "AssetsData", "Build/Data"] {
+        for asked in [
+            "Library/Unbound",
+            "Library/Unbound/sub",
+            "LibraryUnbound",
+            "AssetsData",
+            "Build/Data",
+        ] {
             let dir = super::unbound_dir_at(&root, Some(Path::new(asked)));
             assert_eq!(super::refused_project_data(&root, &dir), None, "{asked}");
         }
@@ -1115,22 +1210,26 @@ mod tests {
 
     /// No source spells the former place: every path into Unbound's directory goes through
     /// `unbound_dir` (Rust) or `ProjectInfo.UnboundDirectory` (managed), so nothing can make
-    /// `Library/Unbound` again. Allowed: this file (the constant that retires it and its tests)
-    /// the checks that the former place is refused, and the README's note on its retirement.
+    /// `LibraryUnbound` again. Allowed: this file (the constant that retires it and its tests),
+    /// tests verifying the former directory is refused/skipped/not created, and skip lists that
+    /// keep older checkouts clean.
     #[test]
     fn no_source_names_the_former_directory() {
         const ALLOWED: &[&str] = &[
             "crates/unbound-project/src/lib.rs",
+            "crates/unbound-runtime/src/view.rs",
+            "crates/unbound-app/src/shaderlab.rs",
+            "crates/unbound/tests/fixture.rs",
             "managed/UnityEngine.Tests/ConsoleLogTests.cs",
+            "managed/UnityEngine.Tests/FileUtilDeleteTests.cs",
+            "tests/probe_paths.py",
+            "tests/test_probe_paths.py",
             "tests/projects/appfacts/test_compare.py",
+            "tests/projects/scenesave/run.py",
+            "tools/agents/gate_paths.py",
+            "tools/agents/test_probe_snapshots.py",
         ];
-        const SPELLINGS: &[&str] = &[
-            "Library/Unbound",
-            "\"Library\", \"Unbound\"",
-            "'Library'/'Unbound'",
-            "'Library', 'Unbound'",
-            "join(\"Library\").join(\"Unbound\")",
-        ];
+        const SPELLINGS: &[&str] = &["LibraryUnbound"];
         fn scan(dir: &Path, repo: &Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
                 let path = entry.path();
@@ -1191,7 +1290,7 @@ mod tests {
         }
         assert!(
             found.is_empty(),
-            "the former Library/Unbound is spelled in: {found:#?}"
+            "the former LibraryUnbound is spelled in: {found:#?}"
         );
     }
 
@@ -1260,6 +1359,14 @@ mod tests {
     #[test]
     fn the_directory_is_known_by_the_place_asked_for() {
         assert!(super::is_unbound_dir_at(
+            Path::new("/p/Library/Unbound"),
+            None
+        ));
+        assert!(!super::is_unbound_dir_at(
+            Path::new("/p/Other/Unbound"),
+            None
+        ));
+        assert!(!super::is_unbound_dir_at(
             Path::new("/p/LibraryUnbound"),
             None
         ));
@@ -1270,7 +1377,7 @@ mod tests {
             relative
         ));
         assert!(!super::is_unbound_dir_at(
-            Path::new("/p/LibraryUnbound"),
+            Path::new("/p/Library/Unbound"),
             relative
         ));
         let absolute = Some(Path::new("/elsewhere/data"));
@@ -1286,8 +1393,7 @@ mod tests {
         let root = scratch_project("retire-link");
         let elsewhere = scratch_project("retire-link-target");
         std::fs::write(elsewhere.join("file"), "theirs").unwrap();
-        std::fs::create_dir_all(root.join("Library")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, root.join("Library/Unbound")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("LibraryUnbound")).unwrap();
         let dir = super::unbound_dir_at(&root, None);
         assert_eq!(super::prepare_unbound_dir(&root, &dir).unwrap(), None);
         assert_eq!(
@@ -1841,14 +1947,14 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate Unbound's ProjectView layout: <main>/LibraryUnbound/Library/VP/mppm1234
+        // Simulate Unbound's ProjectView layout: <main>/Library/Unbound/Library/VP/mppm1234
         // with Assets and ProjectSettings symlinked via ProjectView, empty Packages/ and Temp/.
-        let view = main.join("LibraryUnbound/ProjectView");
+        let view = main.join("Library/Unbound/ProjectView");
         std::fs::create_dir_all(&view).unwrap();
         std::os::unix::fs::symlink(main.join("Assets"), view.join("Assets")).unwrap();
         std::os::unix::fs::symlink(main.join("ProjectSettings"), view.join("ProjectSettings"))
             .unwrap();
-        let clone = main.join("LibraryUnbound/Library/VP/mppm1234");
+        let clone = main.join("Library/Unbound/Library/VP/mppm1234");
         std::fs::create_dir_all(clone.join("Packages")).unwrap();
         std::fs::create_dir_all(clone.join("Temp")).unwrap();
         std::os::unix::fs::symlink(view.join("Assets"), clone.join("Assets")).unwrap();
@@ -1864,7 +1970,7 @@ mod tests {
         assert_eq!(opened.packages_root, main.canonicalize().unwrap());
         assert_eq!(
             opened.library_redirect,
-            Some(main.join("LibraryUnbound/Library").canonicalize().unwrap())
+            Some(main.join("Library/Unbound/Library").canonicalize().unwrap())
         );
         assert!(opened.open_options.read_only);
         assert!(opened.editable_roots().is_empty());

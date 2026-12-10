@@ -77,13 +77,13 @@ namespace UnityEngine
         /// bakeCompleted (isRunning false again), answers true, and the scene then has the bake's
         /// realtime GI, in Edit mode at once and in Play mode, and is dirty (not saved). The
         /// realtime GI is Unbound's own precompute of the scene's renderers (<see cref="Bake"/>),
-        /// cached under LibraryUnbound/RealtimeGI. The lighting data the Editor writes beside the
+        /// cached under Library/Unbound/RealtimeGI. The lighting data the Editor writes beside the
         /// scene, which the scene then names, is written for a bake of the environment alone
         /// (<see cref="WriteLightingData"/>). Baked lightmaps and the light probes' baked lighting
         /// are made where measured (Q677) and otherwise said once per scene; baked reflection
         /// probes are not made (said). The environment lighting is
         /// made (<see cref="BakeEnvironment"/>). Of the baked lightmaps Unbound lays out where each renderer would
-        /// go (<see cref="BakedAtlas"/>, written to LibraryUnbound/BakedGI; renderers get
+        /// go (<see cref="BakedAtlas"/>, written to Library/Unbound/BakedGI; renderers get
         /// nothing). Renderers, lights, LOD Groups, Terrains and
         /// Light Probe Groups a script added to the scene after it loaded are not baked (named),
         /// and the scene's lightmaps are then not written. Several open scenes are baked one by one as they would load (not
@@ -731,7 +731,7 @@ namespace UnityEngine
             {
                 if (!string.IsNullOrEmpty(scene.Path)) s_WrittenLightingData.Remove(scene.Path);
                 string name = folder == null ? "an untitled scene" : scene.Path;
-                Warn("script-bake-asset:" + name, $"{name}: Lightmapping.Bake writes its lighting data (LightingData.asset beside it) in the Editor, which the scene then names; {unwritten}: Unbound keeps this bake for the session (LibraryUnbound/RealtimeGI) without writing it.");
+                Warn("script-bake-asset:" + name, $"{name}: Lightmapping.Bake writes its lighting data (LightingData.asset beside it) in the Editor, which the scene then names; {unwritten}: Unbound keeps this bake for the session (Library/Unbound/RealtimeGI) without writing it.");
                 return;
             }
             var faces = environment.Drawn;

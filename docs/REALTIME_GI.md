@@ -525,7 +525,7 @@ UVs scaled by `realtimeLightmapScaleOffset`: the precompute repacks each mesh's 
 result in its GI cache, not in the project (a player build stores it in
 `MeshRenderer.enlightenVertexStream`); the LightingData asset holds only where each renderer's UV
 space lies in its system and the system's chart mask. Unbound makes them itself
-(`crates/unbound-gi/src/realtime_uv.rs`, cached in `LibraryUnbound/RealtimeUVs` by a hash of
+(`crates/unbound-gi/src/realtime_uv.rs`, cached in `Library/Unbound/RealtimeUVs` by a hash of
 the inputs and a format version), for renderers with Preserve UVs and triangle meshes, whatever
 their Lightmap Parameters (parameters that change the charts, such as their resolution, fail the
 layout check below; `RoomSystems` gives three renderers parameters of their own with System Tag
@@ -1010,7 +1010,7 @@ is how the Editor's products are made in the measured release, as follows.
   and its light probes' positions: the systems and their layout, then per system its clusters,
   transport and visibility through the whole scene, and one light probe set, in the form the
   runtime reads the Editor's data in. The result is cached under
-  `LibraryUnbound/RealtimeGI/` by a hash of every input and the format versions of the cache
+  `Library/Unbound/RealtimeGI/` by a hash of every input and the format versions of the cache
   and of the precompute (`precompute::FORMAT_VERSION`), with a checksum: a damaged or stale
   entry is made again. Each system is transported with its Lightmap Parameters' Irradiance
   Quality and Budget. A renderer the precompute cannot take (no triangles, a vertex that is
@@ -1055,7 +1055,7 @@ probes), its realtime lightmap UVs as for the Editor's data, its Lightmap
 Parameters' Cluster Resolution, Irradiance Quality and Budget, Modelling Tolerance and System
 Tag, and the light probes of its LightProbeGroups (their positions, tetrahedralized, with no
 baked lighting, as the Editor's bake gives a scene without baked global illumination). The
-bake is cached under `LibraryUnbound/RealtimeGI/` ([A scene's bake](#unbounds-precompute));
+bake is cached under `Library/Unbound/RealtimeGI/` ([A scene's bake](#unbounds-precompute));
 nothing is written to the project's files (the Editor writes `LightingData.asset` beside the
 scene). With it the probe's `roombake-base` puts 57 of its 5070 lightmap values outside the
 comparator's tolerance (1.12%) and `roombake-moved` 91 (1.79%; gated on 4% of them; each renderer compared in

@@ -15,7 +15,7 @@ namespace Unbound.Runtime
 {
     /// <summary>
     /// Persistent content-addressed cache for compiled <see cref="VisualEffectAsset"/> graphs under
-    /// <see cref="ProjectInfo.UnboundDirectory"/> (<c>LibraryUnbound/VfxCompiledCache/</c>).
+    /// <see cref="ProjectInfo.UnboundDirectory"/> (<c>Library/Unbound/VfxCompiledCache/</c>).
     /// Stores the compiled <see cref="VisualEffectCompiledData"/>, <see cref="VisualEffectSettings"/>,
     /// shader source indices, and generated <see cref="Shader"/>/<see cref="ComputeShader"/>/<see cref="Material"/>
     /// sub-assets, keyed by strict content hashes of the <c>.vfx</c> source, <c>.meta</c>,

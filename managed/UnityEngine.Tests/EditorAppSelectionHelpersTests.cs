@@ -486,7 +486,7 @@ namespace UnityEngine.Tests
             try
             {
                 ProjectInfo.ProjectRootPath = "/tmp/MyRealGame/";
-                ProjectInfo.ProjectPath = "/tmp/MyRealGame/LibraryUnbound/ProjectView";
+                ProjectInfo.ProjectPath = "/tmp/MyRealGame/Library/Unbound/ProjectView";
                 Assert.Equal("MyRealGame", EditorApplication.GetDefaultProjectName());
             }
             finally

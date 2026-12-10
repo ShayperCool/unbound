@@ -112,8 +112,8 @@ fn the_fixture_runs_its_script() {
 }
 
 /// Editor code finds a `Library/` as in the Editor, which always has one: Unbound's own
-/// `LibraryUnbound/Library`, kept from run to run. Unity's `Library/` stays out of the game's
-/// view and untouched.
+/// `Library/Unbound/Library`, kept from run to run. Unity's `Library/` stays out of the game's
+/// view and untouched outside `Library/Unbound/`.
 #[test]
 fn editor_code_has_a_library_of_its_own() {
     if !enabled() {
@@ -129,34 +129,47 @@ fn editor_code_has_a_library_of_its_own() {
         assert!(status.success());
     };
     run();
-    let data = project.join("LibraryUnbound");
+    let data = project.join("Library/Unbound");
     let library = data.join("ProjectView/Library");
     assert!(std::fs::symlink_metadata(&library).unwrap().is_symlink());
     assert_eq!(
         library.canonicalize().unwrap(),
         data.join("Library").canonicalize().unwrap()
     );
+    assert!(!library.join("Unbound").exists());
+    assert!(!project.join("LibraryUnbound").exists());
     std::fs::write(library.join("written-by-editor-code.txt"), "kept").unwrap();
-    assert!(!project.join("Library").exists());
+    let fresh_library: Vec<_> = std::fs::read_dir(project.join("Library"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(fresh_library, ["Unbound"]);
 
-    // A project the Editor has opened: its Library/ is not what the game sees.
-    std::fs::create_dir_all(project.join("Library")).unwrap();
+    // A project the Editor has opened: its Library/ is not what the game sees, and its own files
+    // in Library/ stay untouched.
     std::fs::write(project.join("Library/unity.txt"), "Unity's").unwrap();
     run();
     assert!(!library.join("unity.txt").exists());
+    assert!(!library.join("Unbound").exists());
     assert_eq!(
         std::fs::read_to_string(library.join("written-by-editor-code.txt")).unwrap(),
         "kept"
     );
-    let unity: Vec<_> = std::fs::read_dir(project.join("Library"))
+    let mut unity: Vec<_> = std::fs::read_dir(project.join("Library"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(unity, ["unity.txt"]);
+    unity.sort();
+    assert_eq!(unity, ["Unbound", "unity.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(project.join("Library/unity.txt")).unwrap(),
+        "Unity's"
+    );
 }
 
-/// Whatever a run makes for itself goes to Unbound's directory: never into Unity's `Library/`,
-/// and where `--project-data` says when given, outside the project too.
+/// Whatever a run makes for itself goes to Unbound's directory (`Library/Unbound` by default,
+/// isolated from Unity's files in `Library/`, and never `LibraryUnbound`), or where
+/// `--project-data` says when given, outside the project too.
 #[test]
 fn a_run_keeps_nothing_in_library_and_follows_the_place_asked_for() {
     if !enabled() {
@@ -170,14 +183,15 @@ fn a_run_keeps_nothing_in_library_and_follows_the_place_asked_for() {
         .unwrap();
     assert!(status.success());
     assert!(!project.join(unbound_project::FORMER_UNBOUND_DIR).exists());
-    let data = project.join("LibraryUnbound");
+    let data = project.join("Library/Unbound");
     assert!(data.join("ProjectView/Assets").exists());
     assert_eq!(
         std::fs::read_to_string(data.join(".gitignore")).unwrap(),
         "*\n"
     );
     assert!(data.join("Editor.log").is_file());
-    // The view shows the project without Unbound's directory.
+    // The view shows the project without Unbound's directory and without a nested Library/Unbound.
+    assert!(!data.join("ProjectView/Library/Unbound").exists());
     assert!(!data.join("ProjectView/LibraryUnbound").exists());
 
     let project = fixture_copy("data-outside");
@@ -192,34 +206,37 @@ fn a_run_keeps_nothing_in_library_and_follows_the_place_asked_for() {
         .unwrap();
     assert!(status.success());
     assert!(!project.join(unbound_project::FORMER_UNBOUND_DIR).exists());
-    assert!(!project.join("LibraryUnbound").exists());
+    assert!(!project.join("Library").exists());
     assert!(outside.join("ProjectView/Assets").exists());
     assert!(outside.join("Editor.log").is_file());
     assert!(!outside.join(".gitignore").exists());
 
-    // A place in an authored folder is refused before anything is written.
-    let project = fixture_copy("data-refused");
-    let output = unbound()
-        .args([
-            "run",
-            "--headless",
-            "3",
-            "--no-watch",
-            "--project-data",
-            "Assets/Data",
-            "-p",
-        ])
-        .arg(&project)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--project-data"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!project.join("Assets/Data").exists());
-    assert!(!project.join("LibraryUnbound").exists());
+    // A place in an authored folder or Unity's Library/ root is refused before anything is written.
+    for refused in ["Assets/Data", "Library", "Library/Other"] {
+        let project = fixture_copy("data-refused");
+        let output = unbound()
+            .args([
+                "run",
+                "--headless",
+                "3",
+                "--no-watch",
+                "--project-data",
+                refused,
+                "-p",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{refused}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--project-data"),
+            "{refused}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!project.join(refused).exists(), "{refused}");
+        assert!(!project.join("Library/Unbound").exists(), "{refused}");
+        assert!(!project.join("LibraryUnbound").exists(), "{refused}");
+    }
 }
 
 /// A watched headless run whose output lines arrive on a channel; `edit` runs once `ready`

@@ -52,7 +52,7 @@ namespace Unbound.Runtime
             {
                 string resolved = Resolve(path, Veto);
                 if (!Inside(resolved, projectRoot) && !Inside(resolved, cacheRoot) && !Inside(resolved, validationRoot))
-                    throw new IOException("log path must be inside this project's LibraryUnbound or the global XDG cache/unbound directory");
+                    throw new IOException("log path must be inside this project's Library/Unbound or the global XDG cache/unbound directory");
                 return resolved;
             }
 

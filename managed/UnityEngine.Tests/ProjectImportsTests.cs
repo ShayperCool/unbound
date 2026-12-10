@@ -17,7 +17,7 @@ namespace UnityEngine.Tests
     public class ProjectImportsTests : IDisposable
     {
         readonly string m_Root = Path.Combine(Path.GetTempPath(), "unbound-imports-" + Guid.NewGuid().ToString("N"));
-        string Record => Path.Combine(m_Root, "LibraryUnbound", "ImportRecord.json");
+        string Record => Path.Combine(m_Root, ProjectInfo.UnboundFolder, "ImportRecord.json");
 
         public ProjectImportsTests()
         {

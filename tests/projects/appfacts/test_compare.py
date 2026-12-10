@@ -35,7 +35,7 @@ def capture(root, name, value, run=True, log='written', editor_log=None,
     if run:
         recorded = project.relative_to(root) if relative_project else project
         (out/'run.json').write_text(json.dumps({'project': str(recorded), 'command': [], 'started': started}))
-    path = project/'LibraryUnbound/Editor.log'
+    path = project/'Library/Unbound/Editor.log'
     if log is not None:
         path.parent.mkdir(parents=True)
         path.write_text('' if log == 'empty' else 'Unbound: a line\n')
@@ -77,14 +77,14 @@ def main():
         ('empty log', dict(value=None, reported_path='logical', log='empty'), False, True),
         ('log older than the run', dict(value=None, reported_path='logical', log='stale'), False, True),
         ('other file name', dict(value=None, reported_path='other name'), False, True),
-        ('path outside the project', dict(value='/elsewhere/LibraryUnbound/Editor.log'), False, True),
+        ('path outside the project', dict(value='/elsewhere/Library/Unbound/Editor.log'), False, True),
         ('no run.json', dict(value=None, reported_path='logical', run=False), False, True),
         ('editor -logFile', dict(value=None, editor_log='editor.log'), True, False),
         ('editor other file', dict(value=None, editor_log='other.log'), True, True),
         ('logical alias', dict(value=None, physical_alias=True, reported_path='logical'), False, False),
         ('physical path of an alias', dict(value=None, physical_alias=True, reported_path='physical'), False, False),
         ('different fresh file', dict(value=None, physical_alias=True, reported_path='different fresh'), False, True),
-        ('relative reported path', dict(value='LibraryUnbound/Editor.log'), False, True),
+        ('relative reported path', dict(value='Library/Unbound/Editor.log'), False, True),
         ('former place under the project path', dict(value='<project>/LibraryUnbound/Editor.log'), False, True),
         ('physical missing file', dict(value=None, physical_alias=True, reported_path='physical', log=None), False, True),
         ('physical empty file', dict(value=None, physical_alias=True, reported_path='physical', log='empty'), False, True),

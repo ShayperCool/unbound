@@ -348,7 +348,7 @@ namespace UnityEngine.Tests
             try
             {
                 ProjectInfo.ProjectPath = tmpProject;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tmpProject, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tmpProject, ProjectInfo.UnboundFolder);
                 EditorUserSettings.ResetCacheForTests();
 
                 Assert.False(EditorUserSettings.AutomaticAdd);

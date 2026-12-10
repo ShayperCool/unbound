@@ -129,7 +129,7 @@ def engine(label):
     candidate = {}
     layouts = {}
     for scene in scenes():
-        path = project/'LibraryUnbound/BakedGI'/guid_of(project, scene)/'atlas.json'
+        path = project/'Library/Unbound/BakedGI'/guid_of(project, scene)/'atlas.json'
         layouts[scene] = json.loads(path.read_text()) if path.is_file() else None
     for key, value in captured.items():
         where = placement(key)

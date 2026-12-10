@@ -65,7 +65,7 @@ namespace UnityEngine.Tests
                 epValuesField.SetValue(null, null);
                 epDeletedField.SetValue(null, null);
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
 
@@ -238,7 +238,7 @@ namespace UnityEngine.Tests
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
 
@@ -322,7 +322,7 @@ namespace UnityEngine.Tests
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 ProjectInfo.ReadOnly = true;
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
@@ -379,7 +379,7 @@ namespace UnityEngine.Tests
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 ProjectInfo.ReadOnly = true;
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
@@ -835,7 +835,7 @@ public class SeparatePostprocessor : AssetPostprocessor
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
 
@@ -1016,7 +1016,7 @@ public sealed class DomainReloadTestStage : PreviewSceneStage
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
                 ProjectInfo.ProjectPath = project;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, ProjectInfo.UnboundFolder);
                 GameDomain.ImageFilter = null;
                 UnityEditor.SessionState.EraseInt(closingKey);
                 const string pfPath = "Assets/DomainBehaviour.prefab";
@@ -1119,7 +1119,7 @@ public static class DomainClosingListener
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
                 ProjectInfo.ProjectPath = project;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, ProjectInfo.UnboundFolder);
                 GameDomain.ImageFilter = null;
 
                 mvShader = ShaderUtil.CreateShaderAsset("Shader \"Tests/ReloadMotionVectors\" { SubShader { Pass { } } }");
@@ -1288,7 +1288,7 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
                 ProjectInfo.ProjectPath = project;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, ProjectInfo.UnboundFolder);
                 SessionState.EraseInt(finalizerKey);
                 GameDomain.ImageFilter = (image, pdb) => (Unbound.Host.FrameworkShims.Redirect(image), pdb);
 
@@ -1384,7 +1384,7 @@ public sealed class DomainGCHandleLeak
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
                 ProjectInfo.ProjectPath = project;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, ProjectInfo.UnboundFolder);
                 GameDomain.ImageFilter = null;
 
                 var asmName = "SceneEvictAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);
@@ -1521,7 +1521,7 @@ public sealed class RequiringDependentBehaviour : MonoBehaviour { }
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
                 ProjectInfo.ProjectPath = project;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, ProjectInfo.UnboundFolder);
                 SessionState.EraseInt(canvasCallbackKey);
                 GameDomain.ImageFilter = null;
 
@@ -2056,7 +2056,7 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
 
@@ -2264,7 +2264,7 @@ public class DomainAnimatedBehaviour : MonoBehaviour
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 GameDomain.ImageFilter = null;
 
                 File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"

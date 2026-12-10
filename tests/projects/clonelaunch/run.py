@@ -35,7 +35,7 @@ def check():
     main_text = (out/'main.txt').read_text() if (out/'main.txt').exists() else ''
     clone_lines = (out/'clone.txt').read_text().splitlines() if (out/'clone.txt').exists() else []
     editor_log = clone/'Logs'/'Editor.log'
-    native_log = clone/'LibraryUnbound'/'VirtualPlayer.log'
+    native_log = clone/'Library'/'Unbound'/'VirtualPlayer.log'
     text = lambda path: path.read_text(errors='replace') if path.exists() else ''
     checks = [
         ('launcher exit', code == 0, code),
@@ -50,7 +50,7 @@ def check():
         ('clone command line names the Editor', bool(clone_lines) and clone_lines[0].endswith(editor_suffix), clone_lines[:1]),
         ('clone console log in its -logFile', 'The virtual player logs this.' in text(editor_log), str(editor_log)),
         ('clone process output in its own project data', 'INFO' in text(native_log), str(native_log)),
-        ('clone project data its own', (clone/'LibraryUnbound'/'ProjectView').is_dir() and (out/'main-data'/'ProjectView').is_dir()
+        ('clone project data its own', (clone/'Library'/'Unbound'/'ProjectView').is_dir() and (out/'main-data'/'ProjectView').is_dir()
          and not (out/'main-data'/'VirtualPlayer.log').exists(), str(out/'main-data')),
         ('nothing beside the clone log', sorted(p.name for p in (clone/'Logs').iterdir()) == ['Editor.log'] if (clone/'Logs').is_dir() else False,
          sorted(p.name for p in (clone/'Logs').iterdir()) if (clone/'Logs').is_dir() else None),

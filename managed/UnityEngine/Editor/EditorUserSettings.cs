@@ -9,7 +9,7 @@ namespace UnityEditor
 {
     /// <summary>
     /// The project's per-user config values. Values the Editor saved (`UserSettings/EditorUserSettings.asset`)
-    /// are read; what the game sets goes to Unbound's own copy (`LibraryUnbound/EditorUserSettings.asset`,
+    /// are read; what the game sets goes to Unbound's own copy (`Library/Unbound/EditorUserSettings.asset`,
     /// the same format), so the user's file is never written.
     /// </summary>
     public sealed partial class EditorUserSettings : UnityEngine.Object

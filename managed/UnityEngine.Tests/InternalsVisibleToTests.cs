@@ -31,7 +31,7 @@ namespace UnityEngine.Tests
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
                 GameDomain.ImageFilter = null;
                 Debug.unityLogger.logHandler = new WarningCapture(prevHandler, logs);
 

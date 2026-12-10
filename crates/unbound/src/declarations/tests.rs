@@ -2722,7 +2722,12 @@ fn shader_declarations_disk_cache_hits_without_preprocessing_and_invalidates_sou
     assert!(names(&a1).contains(&"FROM_CG_INC".to_string()));
     assert!(names(&a1).contains(&"USE_V1".to_string()));
     assert!(names(&a1).contains(&"FALL_V1".to_string()));
-    assert!(!scratch.0.join("Library").exists());
+    let library_entries: Vec<_> = std::fs::read_dir(scratch.0.join("Library"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(library_entries, ["Unbound"]);
+    assert!(!scratch.0.join(unbound_project::FORMER_UNBOUND_DIR).exists());
 
     // 2. Warm run on a fresh Provider returns exact identical JSON with 0 preprocessing runs
     // and without even initializing ShaderCompiler.

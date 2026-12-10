@@ -1022,7 +1022,7 @@ namespace Unbound.Runtime
                 return null;
             }
 
-            /// <summary>A generated assembly, from LibraryUnbound/AdaptedAssemblies like adapted ones.</summary>
+            /// <summary>A generated assembly, from Library/Unbound/AdaptedAssemblies like adapted ones.</summary>
             Assembly LoadGeneratedAssembly(string name, Func<byte[]> generate)
             {
                 var adapted = ProjectInfo.UnboundPath("AdaptedAssemblies");
@@ -1130,7 +1130,7 @@ namespace Unbound.Runtime
             /// <summary>
             /// Loads from a file, as Unity does, so <c>Assembly.Location</c> names one (code
             /// compares it with asset paths): the assembly's own file when Unbound keeps its image
-            /// as it is, otherwise the adapted image saved under LibraryUnbound/AdaptedAssemblies.
+            /// as it is, otherwise the adapted image saved under Library/Unbound/AdaptedAssemblies.
             /// </summary>
             readonly object m_LoadLock = new object();
 

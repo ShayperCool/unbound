@@ -48,9 +48,10 @@ namespace UnityEngine.Tests
         [InlineData("Packages/sentinel.cs")]
         [InlineData("ProjectSettings/sentinel.cs")]
         [InlineData("Assets/new/sub/log.txt")]
-        [InlineData("LibraryUnbound/../Assets/sentinel.cs")]
-        [InlineData("LibraryUnbound-sibling/log.txt")]
-        [InlineData("Library/Unbound/log.txt")]
+        [InlineData("Library/Unbound/../../Assets/sentinel.cs")]
+        [InlineData("Library/Unbound-sibling/log.txt")]
+        [InlineData("Library/log.txt")]
+        [InlineData("LibraryUnbound/log.txt")]
         public void Unsafe_paths_leave_authored_files_and_directories_unchanged(string relative)
         {
             var before = Authored();
@@ -58,7 +59,7 @@ namespace UnityEngine.Tests
             Assert.Equal("", ConsoleLog.Path);
             Assert.Equal(before, Authored());
             Assert.False(Directory.Exists(Path.Combine(Project, "Library")));
-            Assert.False(Directory.Exists(Path.Combine(Project, "LibraryUnbound-sibling")));
+            Assert.False(Directory.Exists(Path.Combine(Project, "LibraryUnbound")));
         }
 
         [Theory]
@@ -210,8 +211,8 @@ namespace UnityEngine.Tests
             string alias = Path.Combine(root, "project-alias");
             Directory.CreateSymbolicLink(alias, Project);
             ProjectInfo.ProjectPath = alias;
-            Open(Path.Combine(alias, "LibraryUnbound/alias.log"));
-            Assert.Equal(Path.Combine(alias, "LibraryUnbound/alias.log"), ConsoleLog.Path);
+            Open(Path.Combine(alias, ProjectInfo.UnboundFolder, "alias.log"));
+            Assert.Equal(Path.Combine(alias, ProjectInfo.UnboundFolder, "alias.log"), ConsoleLog.Path);
             Directory.CreateDirectory(Cache);
             string relocated = Path.Combine(root, "relocated");
             Directory.CreateDirectory(relocated);

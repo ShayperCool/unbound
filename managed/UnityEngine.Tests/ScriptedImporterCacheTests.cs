@@ -39,7 +39,7 @@ namespace UnityEngine.Tests
         {
             m_TempRoot = Path.Combine(Path.GetTempPath(), "unbound-siac-test-" + Guid.NewGuid().ToString("N"));
             m_AssetsDir = Path.Combine(m_TempRoot, "Assets");
-            m_UnboundDir = Path.Combine(m_TempRoot, "LibraryUnbound");
+            m_UnboundDir = Path.Combine(m_TempRoot, ProjectInfo.UnboundFolder);
             Directory.CreateDirectory(m_AssetsDir);
             Directory.CreateDirectory(m_UnboundDir);
 
@@ -215,7 +215,8 @@ namespace UnityEngine.Tests
             var cachePath = ScriptedImporterArtifactCache.CacheFilePath(guid);
             Assert.True(File.Exists(cachePath));
             Assert.StartsWith(Path.GetFullPath(m_UnboundDir) + Path.DirectorySeparatorChar, Path.GetFullPath(cachePath));
-            Assert.False(Directory.Exists(Path.Combine(m_TempRoot, "Library")));
+            Assert.Equal(new[] { "Unbound" }, Directory.GetFileSystemEntries(Path.Combine(m_TempRoot, "Library")).Select(Path.GetFileName).ToArray());
+            Assert.Equal(new[] { "Assets", "Library" }, Directory.GetFileSystemEntries(m_TempRoot).Select(Path.GetFileName).OrderBy(x => x, StringComparer.Ordinal).ToArray());
             Assert.Equal(2, Directory.GetFiles(m_AssetsDir, "*", SearchOption.AllDirectories).Length); // only asset + .meta
         }
 

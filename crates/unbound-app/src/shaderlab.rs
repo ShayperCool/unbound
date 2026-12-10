@@ -2792,7 +2792,7 @@ pub struct ShaderIndex {
     /// The active render pipeline's tag (empty: built-in): which SubShader shaders run.
     pipeline: String,
     /// Roots that gain shaders while the game runs (the ShaderLab importers generate, Shader
-    /// Graph's: `LibraryUnbound/GeneratedShaders`), with the modification time last scanned.
+    /// Graph's: `Library/Unbound/GeneratedShaders`), with the modification time last scanned.
     live: Vec<(PathBuf, Option<std::time::SystemTime>)>,
     /// Compatibility rules for the project's Unity release (`None` for unmeasured families).
     rules: Option<unbound_compat::ShaderKeywordRules>,
@@ -3735,6 +3735,14 @@ mod tests {
         let outside = |dir: &Path| is_unbound_dir_at(dir, Some(Path::new("/elsewhere/data")));
         let nested = |dir: &Path| is_unbound_dir_at(dir, Some(Path::new("Build/Data")));
         assert!(generated_shaders_of(
+            Path::new("/p/Library/Unbound/GeneratedShaders"),
+            default
+        ));
+        assert!(!generated_shaders_of(
+            Path::new("/p/Other/Unbound/GeneratedShaders"),
+            default
+        ));
+        assert!(!generated_shaders_of(
             Path::new("/p/LibraryUnbound/GeneratedShaders"),
             default
         ));
@@ -3747,7 +3755,7 @@ mod tests {
             outside
         ));
         assert!(!generated_shaders_of(
-            Path::new("/p/LibraryUnbound/GeneratedShaders"),
+            Path::new("/p/Library/Unbound/GeneratedShaders"),
             outside
         ));
         assert!(generated_shaders_of(
