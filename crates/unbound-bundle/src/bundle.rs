@@ -93,7 +93,7 @@ fn decompress(data: &[u8], compression: u32, size: usize) -> Result<Vec<u8>> {
 /// A block of an archive: its uncompressed and stored sizes and its flags (the low six bits are
 /// the compression, 0x40 marks a streamed block).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Block {
+pub struct Block {
     pub size: u32,
     pub stored: u32,
     pub flags: u16,
@@ -101,7 +101,7 @@ pub(crate) struct Block {
 
 /// A file of an archive's directory: where it lies in the content, its flags and path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Node {
+pub struct Node {
     pub offset: i64,
     pub size: i64,
     pub flags: u32,
@@ -111,7 +111,7 @@ pub(crate) struct Node {
 /// A UnityFS archive as stored: its header strings, its block and directory information and
 /// where its data blocks start.
 #[derive(Debug, Clone)]
-pub(crate) struct Layout {
+pub struct Layout {
     pub version: u32,
     pub player: String,
     pub unity_version: String,
@@ -142,7 +142,7 @@ impl std::fmt::Display for CrcMismatch {
 impl std::error::Error for CrcMismatch {}
 
 impl Layout {
-    pub(crate) fn read(data: &[u8]) -> Result<Layout> {
+    pub fn read(data: &[u8]) -> Result<Layout> {
         let mut r = Reader { data, at: 0 };
         let signature = r.cstring()?;
         if signature != "UnityFS" {
@@ -213,7 +213,7 @@ impl Layout {
 
     /// The data blocks decompressed, in order. A nonzero `crc` is checked against them (CRC-32,
     /// IEEE, zlib's), as they decompress: no second pass, no extra copy.
-    pub(crate) fn content(&self, data: &[u8], crc: u32) -> Result<Vec<u8>> {
+    pub fn content(&self, data: &[u8], crc: u32) -> Result<Vec<u8>> {
         let total: usize = self.blocks.iter().map(|b| b.size as usize).sum();
         let mut stream = Vec::with_capacity(total);
         let mut hasher = (crc != 0).then(crc32fast::Hasher::new);
@@ -550,12 +550,19 @@ fn decode_texture_mips(
 }
 
 /// One compressed level as RGBA32 bytes (None for unsupported formats or malformed data).
-fn decode_texture(format: i32, data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+pub fn decode_unity_blocks_to_rgba8(
+    format: i32,
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
     use texture2ddecoder as t;
     if width == 0 || height == 0 {
         return None;
     }
-    let mut image = vec![0u32; width * height];
+    let pixel_count = width.checked_mul(height)?;
+    let rgba_len = pixel_count.checked_mul(4)?;
+    let mut image = vec![0u32; pixel_count];
     let result = match format {
         10 => t::decode_bc1(data, width, height, &mut image),
         12 => t::decode_bc3(data, width, height, &mut image),
@@ -579,12 +586,16 @@ fn decode_texture(format: i32, data: &[u8], width: usize, height: usize) -> Opti
     };
     result.ok()?;
     // The decoder's pixels are B, G, R, A in memory.
-    let mut out = Vec::with_capacity(width * height * 4);
+    let mut out = Vec::with_capacity(rgba_len);
     for p in image {
         let [b, g, r, a] = p.to_le_bytes();
         out.extend_from_slice(&[r, g, b, a]);
     }
     Some(out)
+}
+
+fn decode_texture(format: i32, data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    decode_unity_blocks_to_rgba8(format, data, width, height)
 }
 
 /// A mesh's vertex bytes where the YAML form keeps them (`m_VertexData._typelessdata`, its size
@@ -709,6 +720,122 @@ mod texture_mip_tests {
         assert_eq!(data.len(), 172 * 2);
         assert!(data.ends_with("ffffffff"));
     }
+}
+
+/// An archive prepared for the AssetBundle cache.
+pub struct CacheForm {
+    pub data: Vec<u8>,
+    pub rewritten: bool,
+    pub required_space: u64,
+}
+
+/// Pure-Rust cache-form conversion (LZ4 when `compress` is true, uncompressed streamed blocks
+/// otherwise), matching desktop `bundle_cache::cache_form` semantics for mobile players.
+pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
+    const CACHE_BLOCK_SIZE: usize = 128 * 1024;
+    const COMPRESSION_MASK: u16 = 0x3f;
+    const LZ4: u16 = 2;
+    const STREAMED: u16 = 0x40;
+    // Block/dir info compressed with LZ4 (2), stored together (0x40), after the blocks (0x80).
+    const REWRITTEN_FLAGS: u32 = 0x2 | 0x40 | 0x80;
+    const INFO_HASH: usize = 16;
+
+    let layout = Layout::read(data)?;
+    let lz4 = |flags: u16| flags & (COMPRESSION_MASK & !1) == LZ4;
+    let needs_rewrite = if compress && layout.blocks.iter().any(|b| lz4(b.flags)) {
+        false
+    } else {
+        layout.blocks.iter().any(|b| {
+            let compression = b.flags & COMPRESSION_MASK;
+            if b.flags & STREAMED != 0 && compression != 0 {
+                return true;
+            }
+            if compress {
+                !lz4(b.flags)
+            } else {
+                compression != 0
+            }
+        })
+    };
+    if !needs_rewrite {
+        return Ok(CacheForm {
+            data: data.to_vec(),
+            rewritten: false,
+            required_space: data.len() as u64,
+        });
+    }
+
+    let content = layout.content(data, 0)?;
+    let mut blocks = Vec::new();
+    let mut stored = Vec::with_capacity(if compress {
+        content.len() / 2
+    } else {
+        content.len()
+    });
+    for chunk in content.chunks(CACHE_BLOCK_SIZE) {
+        let start = stored.len();
+        if compress {
+            stored.extend_from_slice(&lz4_flex::block::compress(chunk));
+        } else {
+            stored.extend_from_slice(chunk);
+        }
+        blocks.push(Block {
+            size: chunk.len() as u32,
+            stored: (stored.len() - start) as u32,
+            flags: if compress { LZ4 } else { STREAMED },
+        });
+    }
+    let mut info = vec![0u8; INFO_HASH];
+    info.extend((blocks.len() as u32).to_be_bytes());
+    for block in &blocks {
+        info.extend(block.size.to_be_bytes());
+        info.extend(block.stored.to_be_bytes());
+        info.extend(block.flags.to_be_bytes());
+    }
+    info.extend((layout.nodes.len() as u32).to_be_bytes());
+    for node in &layout.nodes {
+        info.extend(node.offset.to_be_bytes());
+        info.extend(node.size.to_be_bytes());
+        info.extend(node.flags.to_be_bytes());
+        info.extend(node.path.as_bytes());
+        info.push(0);
+    }
+    let packed_info = lz4_flex::block::compress(&info);
+
+    let mut out = b"UnityFS\0".to_vec();
+    out.extend(layout.version.to_be_bytes());
+    out.extend(layout.player.as_bytes());
+    out.push(0);
+    out.extend(layout.unity_version.as_bytes());
+    out.push(0);
+    let size_at = out.len();
+    out.extend(0i64.to_be_bytes());
+    out.extend((packed_info.len() as u32).to_be_bytes());
+    out.extend((info.len() as u32).to_be_bytes());
+    out.extend(REWRITTEN_FLAGS.to_be_bytes());
+    if layout.version >= 7 {
+        out.resize(out.len().div_ceil(16) * 16, 0);
+    }
+    out.extend(&stored);
+    out.extend(&packed_info);
+    let total = out.len() as i64;
+    out[size_at..size_at + 8].copy_from_slice(&total.to_be_bytes());
+
+    let blocks_info = INFO_HASH + 4 + 10 * layout.blocks.len();
+    let directory: usize = 4 + layout
+        .nodes
+        .iter()
+        .map(|n| 8 + 8 + 4 + n.path.len() + 1)
+        .sum::<usize>();
+    let uncompressed_content: u64 = layout.blocks.iter().map(|b| u64::from(b.size)).sum();
+    let required_space =
+        (layout.header_size + blocks_info + directory) as u64 + uncompressed_content;
+
+    Ok(CacheForm {
+        data: out,
+        rewritten: true,
+        required_space,
+    })
 }
 
 #[cfg(test)]

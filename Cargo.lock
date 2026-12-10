@@ -4784,6 +4784,7 @@ name = "unbound"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "cc",
  "clap",
  "libc",
@@ -4795,6 +4796,7 @@ dependencies = [
  "tracing-subscriber",
  "unbound-app",
  "unbound-assets",
+ "unbound-bundle",
  "unbound-compat",
  "unbound-host",
  "unbound-mcp",
@@ -4823,6 +4825,7 @@ dependencies = [
  "serde_json",
  "texture2ddecoder",
  "tracing",
+ "unbound-bundle",
  "unbound-compat",
  "unbound-graphics",
  "unbound-jobs",
@@ -4902,12 +4905,25 @@ dependencies = [
  "ttf-parser",
  "twox-hash",
  "ufbx",
+ "unbound-bundle",
  "unbound-compat",
  "unbound-project",
  "unbound-source-identity",
  "unbound-yaml",
  "walkdir",
  "weezl",
+]
+
+[[package]]
+name = "unbound-bundle"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crc32fast",
+ "lz4_flex",
+ "lzma-rs",
+ "texture2ddecoder",
+ "unbound-yaml",
 ]
 
 [[package]]

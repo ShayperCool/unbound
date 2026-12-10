@@ -58,6 +58,7 @@ texture2ddecoder = "0.1"
 bcdec_rs = "0.2"
 # BC7 compression of imported textures for the GPU (Intel ISPC kernels).
 intel_tex_2 = "0.5"
+unbound-bundle.workspace = true
 unbound-project.workspace = true
 
 [build-dependencies]
