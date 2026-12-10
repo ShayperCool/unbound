@@ -241,7 +241,7 @@ mod app_loop {
                     jni_bridge::dispatch_pending_unity_messages();
                     for ev in jni_bridge::drain_lifecycle_events() {
                         crate::android_log_info(&format!("Unbound: lifecycle {ev:?}"));
-                        if let jni_bridge::LifecycleEvent::Lifecycle(ref name) = ev {
+                        if let jni_bridge::AndroidLifecycleEvent::Lifecycle(ref name) = ev {
                             if name == "onPause" {
                                 crate::audio::pause_device();
                             } else if name == "onResume" {
