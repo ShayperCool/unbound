@@ -13,16 +13,19 @@ Models written to Assets/Resources/Models:
     OutOfSpan       Lcl Translation curves whose keyframes lie strictly outside the take span (2..3 s)
     SingleAxisConst Lcl Translation curve node with only d|X keyed (constant) and d|Y default != rest
     SingleAxisVary  Lcl Rotation curve node with only d|Y keyed (0 -> 45 deg)
-    SingleAxisScale Lcl Scaling curve node with only d|X keyed (constant 2.0 != rest 1.0)
-    ConstMatch      2-key constant curves on T/R/S matching rest pose (control)
-    ConstDiffer     1-key constant curves on T/R/S differing from rest pose (control)
-    Unanimated      no AnimationCurveNodes at all (control)
+    SingleAxisScale         Lcl Scaling curve node with only d|X keyed (2.5) and unkeyed d|Y/Z defaults != rest (2,3,4)
+    ConstScaleNonUnitSame   2-key constant scale (2,2,2) matching non-unit rest scale (2,2,2)
+    ConstScaleNonUnitToOne  2-key constant scale (1,1,1) differing from non-unit rest scale (2,2,2)
+    CubicScalePulse         2-key cubic scale on d|X whose endpoints equal rest (1,1,1) but bows mid-clip
+    ConstMatch              2-key constant curves on T/R/S matching rest pose (control)
+    ConstDiffer             1-key constant curves on T/R/S differing from rest pose (control)
+    Unanimated              no AnimationCurveNodes at all (control)
 - TargetRig:
     Same bone names as Channels* with shifted rest positions, rotations, and scales for runtime playback.
 - MultiLayer:
     2-layer AnimStack testing empty/0-key/keyed combinations across BaseLayer and Layer2.
 - Pivoted:
-    Nodes with a non-zero RotationPivot and either empty AnimationCurveNodes, keyed rotation, or none.
+    Nodes with RotationPivot (empty, keyed rotation, none) and ScalingPivot with partial Lcl Scaling.
 - Extras:
     BlendShape channels (DeformPercent: empty curve node, 0-key curve, keyed curve) and user properties.
 - HumanMaskNone, HumanMaskModel:
@@ -31,6 +34,7 @@ Models written to Assets/Resources/Models:
     Single take where every AnimationCurveNode has 0 connected AnimationCurves.
 """
 import os
+import struct
 
 PROBE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(PROBE, 'Assets', 'Resources', 'Models')
@@ -51,7 +55,7 @@ class FbxBuilder:
         self.counts[kind] = self.counts.get(kind, 0) + 1
 
     def add_node(self, name, parent, translation=(0, 0, 0), rotation=(0, 0, 0), scale=(1, 1, 1),
-                 attr='Skeleton', pivot=None, user_props=()):
+                 attr='Skeleton', pivot=None, scale_pivot=None, user_props=()):
         mid = next(self.ids)
         kind = 'LimbNode' if attr == 'Skeleton' else ('Mesh' if attr == 'Mesh' else 'Null')
         extra = ''
@@ -59,6 +63,8 @@ class FbxBuilder:
             extra += '\n\t\t\tP: "DefaultAttributeIndex", "int", "Integer", "",0'
         if pivot is not None:
             extra += f'\n\t\t\tP: "RotationPivot", "Vector3D", "Vector", "",{pivot[0]},{pivot[1]},{pivot[2]}'
+        if scale_pivot is not None:
+            extra += f'\n\t\t\tP: "ScalingPivot", "Vector3D", "Vector", "",{scale_pivot[0]},{scale_pivot[1]},{scale_pivot[2]}'
         for pname, pval in user_props:
             extra += f'\n\t\t\tP: "{pname}", "Number", "", "A+U",{pval}'
         self.objects.append(f'''\tModel: {mid}, "Model::{name}", "{kind}" {{
@@ -102,7 +108,7 @@ class FbxBuilder:
             layers.append(lid)
         return stack, layers
 
-    def add_curve(self, times, values, default=0.0):
+    def add_curve(self, times, values, default=0.0, cubic_slopes=None):
         cid = next(self.ids)
         n = len(times)
         if n == 0:
@@ -123,6 +129,35 @@ class FbxBuilder:
 \t\t}}
 \t\tKeyAttrRefCount: *0 {{
 \t\t\ta: 
+\t\t}}
+\t}}''')
+        elif cubic_slopes is not None:
+            t_str = ','.join(str(t) for t in times)
+            v_str = ','.join(str(v) for v in values)
+            # KeyAttrFlags 1032 = eInterpolationCubic (0x8) | eTangentUser (0x400).
+            # In ASCII FBX 7.4, KeyAttrDataFloat stores float32 bit patterns as signed int32s.
+            def fbits(x):
+                return struct.unpack('<i', struct.pack('<f', float(x)))[0]
+            flags = ','.join('1032' for _ in cubic_slopes)
+            data = ','.join(f'{fbits(r)},{fbits(l)},0,0' for r, l in cubic_slopes)
+            refs = ','.join('1' for _ in cubic_slopes)
+            self.objects.append(f'''\tAnimationCurve: {cid}, "AnimCurve::", "" {{
+\t\tDefault: {default}
+\t\tKeyVer: 4009
+\t\tKeyTime: *{n} {{
+\t\t\ta: {t_str}
+\t\t}}
+\t\tKeyValueFloat: *{n} {{
+\t\t\ta: {v_str}
+\t\t}}
+\t\tKeyAttrFlags: *{len(cubic_slopes)} {{
+\t\t\ta: {flags}
+\t\t}}
+\t\tKeyAttrDataFloat: *{len(cubic_slopes) * 4} {{
+\t\t\ta: {data}
+\t\t}}
+\t\tKeyAttrRefCount: *{len(cubic_slopes)} {{
+\t\t\ta: {refs}
 \t\t}}
 \t}}''')
         else:
@@ -153,8 +188,8 @@ class FbxBuilder:
     def add_curve_node(self, layer, target_id, prop, channels, defaults, curves_by_channel=None):
         """Creates an AnimationCurveNode connected to `target_id`.`prop` on `layer`.
 
-        `curves_by_channel`: optional dict mapping channel name -> (times, values).
-        Pass None or {} for an empty AnimationCurveNode (0 connected AnimationCurves).
+        `curves_by_channel`: optional dict mapping channel name -> (times, values) or
+        (times, values, cubic_slopes). Pass None or {} for an empty AnimationCurveNode.
         """
         cn = next(self.ids)
         props = '\n'.join(f'\t\t\tP: "d|{c}", "Number", "", "A",{v}' for c, v in zip(channels, defaults))
@@ -168,9 +203,14 @@ class FbxBuilder:
         self.conns.append(f'\tC: "OP",{cn},{target_id}, "{prop}"')
         if curves_by_channel:
             channel_defaults = dict(zip(channels, defaults))
-            for c, (times, values) in curves_by_channel.items():
+            for c, spec in curves_by_channel.items():
+                if len(spec) == 3:
+                    times, values, cubic_slopes = spec
+                else:
+                    times, values = spec
+                    cubic_slopes = None
                 default = values[0] if values else channel_defaults.get(c, 0.0)
-                cid = self.add_curve(times, values, default=default)
+                cid = self.add_curve(times, values, default=default, cubic_slopes=cubic_slopes)
                 self.conns.append(f'\tC: "OP",{cid},{cn}, "d|{c}"')
         return cn
 
@@ -278,10 +318,28 @@ def build_channels():
         'Y': ([0, KTIME], [0, 45]),
     })
 
-    # Case C3: only d|X has a 1-key constant scale curve differing from rest 1.0.
-    single_scale = fbx.add_node('SingleAxisScale', rig, (0, 0, 0), (0, 0, 0), (1, 1, 1))
-    fbx.add_curve_node(layer, single_scale, 'Lcl Scaling', 'XYZ', (2, 1, 1), {
-        'X': ([0], [2]),
+    # Case C3: only d|X has a 1-key constant scale curve; unkeyed d|Y/Z defaults differ from rest (2, 3, 4).
+    single_scale = fbx.add_node('SingleAxisScale', rig, (0, 0, 0), (0, 0, 0), (2, 3, 4))
+    fbx.add_curve_node(layer, single_scale, 'Lcl Scaling', 'XYZ', (2, 50, 60), {
+        'X': ([0], [2.5]),
+    })
+
+    # Case C4: non-unit rest scale (2, 2, 2) with constant curve equal to rest (2, 2, 2) vs (1, 1, 1).
+    const_nonunit_same = fbx.add_node('ConstScaleNonUnitSame', rig, (0, 0, 0), (0, 0, 0), (2, 2, 2))
+    fbx.add_curve_node(layer, const_nonunit_same, 'Lcl Scaling', 'XYZ', (2, 2, 2), {
+        'X': ([0, KTIME], [2, 2]), 'Y': ([0, KTIME], [2, 2]), 'Z': ([0, KTIME], [2, 2]),
+    })
+    const_nonunit_one = fbx.add_node('ConstScaleNonUnitToOne', rig, (0, 0, 0), (0, 0, 0), (2, 2, 2))
+    fbx.add_curve_node(layer, const_nonunit_one, 'Lcl Scaling', 'XYZ', (1, 1, 1), {
+        'X': ([0, KTIME], [1, 1]), 'Y': ([0, KTIME], [1, 1]), 'Z': ([0, KTIME], [1, 1]),
+    })
+
+    # Case C5: 2-key cubic scale pulse whose endpoint keys equal rest (1, 1, 1) but bows mid-clip.
+    cubic_pulse = fbx.add_node('CubicScalePulse', rig, (0, 0, 0), (0, 0, 0), (1, 1, 1))
+    fbx.add_curve_node(layer, cubic_pulse, 'Lcl Scaling', 'XYZ', (1, 1, 1), {
+        'X': ([0, KTIME], [1, 1], [(6, -6), (0, 0)]),
+        'Y': ([0, KTIME], [1, 1]),
+        'Z': ([0, KTIME], [1, 1]),
     })
 
     # Case D1: 2-key constant curves matching rest pose (control).
@@ -321,6 +379,7 @@ def build_target_rig():
     names = [
         'Driver', 'EmptyMatch', 'EmptyDiffer', 'ZeroKeyCurves', 'OutOfSpan',
         'SingleAxisConst', 'SingleAxisVary', 'SingleAxisScale',
+        'ConstScaleNonUnitSame', 'ConstScaleNonUnitToOne', 'CubicScalePulse',
         'ConstMatch', 'ConstDiffer', 'Unanimated',
     ]
     for i, name in enumerate(names):
@@ -396,6 +455,12 @@ def build_pivoted():
 
     # Pivoted node with no AnimationCurveNodes at all.
     fbx.add_node('PivotNone', rig, (10, 20, 30), (0, 0, 0), (1, 1, 1), pivot=(50, 0, 0))
+
+    # ScalingPivot node with single-axis Lcl Scaling whose unkeyed d|Y/Z defaults differ from rest.
+    sp_partial = fbx.add_node('ScalePivotPartial', rig, (10, 20, 30), (0, 0, 0), (2, 3, 4), scale_pivot=(50, 40, 30))
+    fbx.add_curve_node(layer, sp_partial, 'Lcl Scaling', 'XYZ', (2, 50, 60), {
+        'X': ([0, KTIME], [2, 4]),
+    })
 
     return fbx.build()
 
