@@ -3783,6 +3783,21 @@ pub fn flip_rows(data: &mut [u8], row_bytes: usize) {
     }
 }
 
+/// Compresses an RGBA8 image into ETC2 RGB8 blocks (4×4, 8 bytes/block).
+pub fn compress_etc2_rgb8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    etc::compress_level(rgba, width, height, bcn::BlockFormat::Etc2Rgb)
+}
+
+/// Compresses an RGBA8 image into ETC2 RGBA8 blocks (4×4, 16 bytes/block).
+pub fn compress_etc2_rgba8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    etc::compress_level(rgba, width, height, bcn::BlockFormat::Etc2Rgba8)
+}
+
+/// Compresses an RGBA8 image into ASTC 4×4 LDR blocks (4×4, 16 bytes/block).
+pub fn compress_astc_4x4(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    astc::compress(rgba, width, height, bcn::BlockFormat::Astc4x4)
+}
+
 /// sRGB-encoded byte to linear float.
 fn srgb_to_linear_table() -> &'static [f32; 256] {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();

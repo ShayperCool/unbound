@@ -18,7 +18,7 @@ pub mod keyboard_config;
 pub mod light_transport;
 pub mod lighting;
 pub mod mac_sysinfo;
-mod models;
+pub mod models;
 pub mod native_api;
 pub use unbound_plugin_api as plugin_api;
 mod plugin_import;

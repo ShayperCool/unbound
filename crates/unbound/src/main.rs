@@ -402,6 +402,9 @@ enum BuildCommand {
         /// Disable Editor build callbacks even if Editor scripts implement them.
         #[arg(long)]
         no_build_callbacks: bool,
+        /// GPU texture compression format for packed Android textures (`etc2`, `astc`, or `none`).
+        #[arg(long, default_value = "etc2")]
+        texture_compression: String,
         /// Keystore file for signing (auto-generates a debug keystore if omitted).
         #[arg(long)]
         keystore: Option<PathBuf>,
@@ -649,6 +652,7 @@ fn main() -> anyhow::Result<()> {
                 aab,
                 run_build_callbacks,
                 no_build_callbacks,
+                texture_compression,
                 keystore,
                 keystore_pass,
                 key_alias,
@@ -667,6 +671,7 @@ fn main() -> anyhow::Result<()> {
                 aab,
                 run_build_callbacks,
                 no_build_callbacks,
+                texture_compression,
                 keystore,
                 keystore_pass,
                 key_alias,
