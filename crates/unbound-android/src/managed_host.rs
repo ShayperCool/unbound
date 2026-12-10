@@ -1,11 +1,12 @@
 //! Embedded .NET 10 CoreCLR (`libcoreclr.so`, `linux-bionic-arm64`) host inside `libunbound.so`,
 //! plus the C-ABI runtime callbacks (`unbound_android_*`) bridging managed `UnityEngine` and
 //! `Unbound.AndroidHost` to Android `logcat`, `unbound-scene`/`unbound-yaml`, `unbound-jobs`,
-//! `unbound-world`, and `wgpu` rendering.
-use crate::asset_pack::AndroidPackManifest;
+//! `unbound-world`, texture decoding/upload, touch input, and `wgpu` 2D/UI/3D rendering.
+use crate::asset_pack::{AndroidPackManifest, PackedTextureMeta};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Matches `Unbound.Runtime.NativeBuffer` layout.
@@ -36,7 +37,66 @@ impl NativeBuffer {
     }
 }
 
-/// A mesh upload submitted from managed `UnityEngine.Mesh` (interleaved `[px,py,pz,nx,ny,nz]`).
+/// Matches `Unbound.Runtime.ImportedTextureInfo` (`managed/UnityEngine/Graphics/RenderProtocol.cs`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ImportedTextureInfo {
+    pub width: i32,
+    pub height: i32,
+    pub mip_count: i32,
+    pub srgb: i32,
+    pub filter_mode: i32,
+    pub wrap_u: i32,
+    pub wrap_v: i32,
+    pub aniso_level: i32,
+    pub readable: i32,
+    pub sprite_count: i32,
+    pub format: i32,
+    pub dimension: i32,
+    pub wrap_w: i32,
+    pub texture_format: i32,
+    pub usage_mode: i32,
+    pub ignore_mipmap_limit: i32,
+}
+
+/// Matches `Unbound.Runtime.TexturePacket` (`managed/UnityEngine/Graphics/RenderProtocol.cs`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TexturePacket {
+    pub width: i32,
+    pub height: i32,
+    pub format: i32,
+    pub mip_count: i32,
+    pub data: *const u8,
+    pub data_length: i64,
+    pub filter_mode: i32,
+    pub wrap_u: i32,
+    pub wrap_v: i32,
+    pub aniso_level: i32,
+    pub render_target: i32,
+    pub depth_bits: i32,
+    pub layers: i32,
+    pub dimension: i32,
+    pub wrap_w: i32,
+    pub logical_width: i32,
+    pub logical_height: i32,
+}
+
+/// GPU adapter identity reported to managed `MachineIdentity` / `SystemInfo`.
+#[derive(Debug, Clone)]
+pub struct AndroidGpuIdentity {
+    pub device_type: &'static str,
+    pub name: String,
+    pub vendor: String,
+    pub version: String,
+    pub vendor_id: i32,
+    pub device_id: i32,
+}
+
+/// Interleaved vertex stride: `[px, py, pz, nx, ny, nz, u, v, r, g, b, a]` = 12 floats (48 bytes).
+pub const VERTEX_FLOATS: usize = 12;
+
+/// A cached GPU mesh upload submitted from managed `UnityEngine.Mesh` (12 floats per vertex).
 #[derive(Debug, Clone)]
 pub struct MeshUpload {
     pub mesh_id: u64,
@@ -44,36 +104,67 @@ pub struct MeshUpload {
     pub indices: Vec<u32>,
 }
 
-/// A single 3D draw instance submitted for the current frame.
+/// A decoded RGBA8 (bottom-up Unity row layout) texture upload queued for `AndroidRenderer`.
+#[derive(Debug, Clone)]
+pub struct TextureUpload {
+    pub handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub srgb: bool,
+    pub filter_mode: i32,
+    pub wrap_u: i32,
+    pub wrap_v: i32,
+    pub rgba: Vec<u8>,
+}
+
+/// Draw shader mode.
+pub const DRAW_MODE_LIT_3D: u32 = 0;
+pub const DRAW_MODE_UNLIT_2D: u32 = 1;
+pub const DRAW_MODE_TMP_SDF: u32 = 2;
+pub const DRAW_MODE_ALPHA_FONT: u32 = 3;
+
+/// Clear flags for a render pass.
+pub const CLEAR_NONE: u32 = 0;
+pub const CLEAR_COLOR_AND_DEPTH: u32 = 1;
+pub const CLEAR_DEPTH_ONLY: u32 = 2;
+
+/// A single draw command inside a render pass (either cached `mesh_id != 0` or dynamic vertex/index
+/// slice inside `FrameSceneState::dynamic_vertices` / `dynamic_indices`).
 #[derive(Debug, Clone, Copy)]
-pub struct MeshDraw {
+pub struct DrawCmd {
     pub mesh_id: u64,
+    pub texture_id: u64,
     pub model: [f32; 16],
     pub color: [f32; 4],
+    pub outline_color: [f32; 4],
+    /// `[mode as f32, sdf_dilate, sdf_outline_width, sdf_softness]`.
+    pub params: [f32; 4],
+    /// Screen-space clip rect `[x_min, y_min, x_max, y_max]` (bottom-left origin, in pixels).
+    pub clip_rect: [f32; 4],
+    pub dynamic_index_start: u32,
+    pub dynamic_index_count: u32,
+}
+
+/// A render pass (camera pass or screen-space overlay UI pass).
+#[derive(Debug, Clone)]
+pub struct RenderPassCmd {
+    pub is_overlay: bool,
+    pub clear_flags: u32,
+    pub clear_color: [f32; 4],
+    pub view_proj: [f32; 16],
+    pub draws: Vec<DrawCmd>,
 }
 
 /// Scene render state populated by `Unbound.AndroidHost` during `Tick` and consumed by `AndroidRenderer`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameSceneState {
-    pub has_camera: bool,
-    pub clear_color: [f32; 4],
-    pub view_proj: [f32; 16],
-    pub pending_uploads: Vec<MeshUpload>,
-    pub draws: Vec<MeshDraw>,
-}
-
-impl Default for FrameSceneState {
-    fn default() -> Self {
-        Self {
-            has_camera: false,
-            clear_color: [0.19215687, 0.3019608, 0.4745098, 1.0],
-            view_proj: [
-                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-            ],
-            pending_uploads: Vec::new(),
-            draws: Vec::new(),
-        }
-    }
+    pub has_frame: bool,
+    pub passes: Vec<RenderPassCmd>,
+    pub pending_mesh_uploads: Vec<MeshUpload>,
+    pub pending_texture_uploads: Vec<TextureUpload>,
+    pub pending_texture_releases: Vec<u64>,
+    pub dynamic_vertices: Vec<f32>,
+    pub dynamic_indices: Vec<u32>,
 }
 
 static SCENE_STATE: OnceLock<Mutex<FrameSceneState>> = OnceLock::new();
@@ -82,8 +173,73 @@ pub fn scene_state() -> &'static Mutex<FrameSceneState> {
     SCENE_STATE.get_or_init(|| Mutex::new(FrameSceneState::default()))
 }
 
-/// Lookup table from Unity project paths (e.g. `Assets/Scenes/Main.unity`) to extracted local files,
-/// plus asset GUID/path/Resources indices for `asset-info` and `resources-find`.
+// -----------------------------------------------------------------------------
+// Touch input & targetFrameRate bridge
+// -----------------------------------------------------------------------------
+
+/// Matches `Unbound.AndroidHost.AndroidTouchEvent` C-ABI layout.
+/// `phase`: 0=Began, 1=Moved, 2=Stationary, 3=Ended, 4=Canceled (matches `UnityEngine.TouchPhase`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AndroidTouchEvent {
+    pub finger_id: i32,
+    pub phase: i32,
+    pub x: f32,
+    pub y: f32,
+}
+
+static TOUCH_QUEUE: OnceLock<Mutex<Vec<AndroidTouchEvent>>> = OnceLock::new();
+static TARGET_FRAME_RATE: AtomicI32 = AtomicI32::new(-1);
+
+fn touch_queue() -> &'static Mutex<Vec<AndroidTouchEvent>> {
+    TOUCH_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(16)))
+}
+
+pub fn push_android_touch(finger_id: i32, phase: i32, x: f32, y: f32) {
+    if let Ok(mut q) = touch_queue().lock() {
+        q.push(AndroidTouchEvent {
+            finger_id,
+            phase,
+            x,
+            y,
+        });
+    }
+}
+
+pub fn target_frame_rate() -> i32 {
+    TARGET_FRAME_RATE.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_poll_touches(
+    out: *mut AndroidTouchEvent,
+    max_count: i32,
+) -> i32 {
+    if out.is_null() || max_count <= 0 {
+        return 0;
+    }
+    let Ok(mut q) = touch_queue().lock() else {
+        return 0;
+    };
+    let n = q.len().min(max_count as usize);
+    if n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(q.as_ptr(), out, n);
+        }
+        q.drain(..n);
+    }
+    n as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_set_target_frame_rate(fps: i32) {
+    TARGET_FRAME_RATE.store(fps, Ordering::Relaxed);
+}
+
+// -----------------------------------------------------------------------------
+// Extracted asset index & decoded texture pixel cache
+// -----------------------------------------------------------------------------
+
 #[derive(Clone)]
 struct IndexedAsset {
     guid: String,
@@ -91,6 +247,14 @@ struct IndexedAsset {
     local_file: PathBuf,
     kind: String,
     main_file_id: i64,
+    texture: Option<PackedTextureMeta>,
+}
+
+#[derive(Clone)]
+struct DecodedTexture {
+    width: u32,
+    height: u32,
+    rgba_bottom_up: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -100,6 +264,7 @@ struct ExtractedAssetTable {
     by_guid: HashMap<String, IndexedAsset>,
     by_path: HashMap<String, IndexedAsset>,
     resources_by_key: HashMap<String, Vec<IndexedAsset>>,
+    decoded_textures: HashMap<String, DecodedTexture>,
 }
 
 static EXTRACTED_ASSETS: OnceLock<Mutex<ExtractedAssetTable>> = OnceLock::new();
@@ -151,6 +316,7 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
         table.by_guid.clear();
         table.by_path.clear();
         table.resources_by_key.clear();
+        table.decoded_textures.clear();
         for scene in &manifest.scenes {
             let local = data_dir.join(&scene.pack_path);
             table
@@ -178,6 +344,7 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 local_file: local,
                 kind: entry.kind.clone(),
                 main_file_id,
+                texture: entry.texture.clone(),
             };
             if let Some(key) = resources_key_from_unity_path(&entry.unity_path) {
                 table
@@ -192,6 +359,91 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 .insert(indexed.unity_path.to_ascii_lowercase(), indexed);
         }
     }
+    document_loader().invalidate(None);
+}
+
+static DOCUMENT_LOADER: OnceLock<
+    unbound_scene::DocumentLoader<fn(unbound_yaml::Guid) -> Option<PathBuf>>,
+> = OnceLock::new();
+
+fn locate_android_asset_by_guid(guid: unbound_yaml::Guid) -> Option<PathBuf> {
+    let hex = guid.to_string().to_ascii_lowercase();
+    let table = extracted_assets().lock().ok()?;
+    let indexed = table.by_guid.get(&hex)?;
+    indexed
+        .local_file
+        .is_file()
+        .then(|| indexed.local_file.clone())
+}
+
+fn document_loader()
+-> &'static unbound_scene::DocumentLoader<fn(unbound_yaml::Guid) -> Option<PathBuf>> {
+    DOCUMENT_LOADER.get_or_init(|| unbound_scene::DocumentLoader::new(locate_android_asset_by_guid))
+}
+
+static NATIVE_LIB_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn is_runtime_or_system_lib(so_name: &str) -> bool {
+    matches!(
+        so_name,
+        "libunbound.so"
+            | "libcoreclr.so"
+            | "libcrypto.so"
+            | "libssl.so"
+            | "libc.so"
+            | "libm.so"
+            | "libdl.so"
+            | "liblog.so"
+            | "libz.so"
+            | "libandroid.so"
+            | "libEGL.so"
+            | "libGLESv2.so"
+            | "libGLESv3.so"
+            | "libvulkan.so"
+            | "libstdc++.so"
+            | "libc++_shared.so"
+    ) || so_name.starts_with("libSystem.")
+}
+
+/// Resolves a managed P/Invoke native library name against packaged `.so` files in the APK's
+/// native library directory, loading it through Java's `System.loadLibrary` (so ART runs
+/// `JNI_OnLoad` with the app `ClassLoader`) and `UnityPluginLoad` before returning its `dlopen`
+/// handle. Returns null for system or runtime libraries so .NET falls back to its default loader.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_resolve_native_library(
+    name: *const u8,
+    len: i32,
+) -> *mut c_void {
+    if name.is_null() || len <= 0 {
+        return std::ptr::null_mut();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(name, len as usize) };
+    let Ok(raw) = std::str::from_utf8(slice) else {
+        return std::ptr::null_mut();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return std::ptr::null_mut();
+    }
+    let so_name = if trimmed.starts_with("lib") && trimmed.ends_with(".so") {
+        trimmed.to_string()
+    } else if trimmed.ends_with(".so") {
+        format!("lib{trimmed}")
+    } else if trimmed.starts_with("lib") {
+        format!("{trimmed}.so")
+    } else {
+        format!("lib{trimmed}.so")
+    };
+    if is_runtime_or_system_lib(&so_name) {
+        return std::ptr::null_mut();
+    }
+    let Some(dir) = NATIVE_LIB_DIR.get() else {
+        return std::ptr::null_mut();
+    };
+    if !dir.join(&so_name).is_file() {
+        return std::ptr::null_mut();
+    }
+    crate::plugins::ensure_plugin_loaded_handle(&so_name)
 }
 
 fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
@@ -227,6 +479,78 @@ fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
     as_path.is_file().then_some(as_path)
 }
 
+fn flip_rows_rgba8(data: &mut [u8], width: usize, height: usize) {
+    let row_bytes = width * 4;
+    if row_bytes == 0 || height < 2 || data.len() < row_bytes * height {
+        return;
+    }
+    for y in 0..(height / 2) {
+        let top = y * row_bytes;
+        let bot = (height - 1 - y) * row_bytes;
+        let (left, right) = data.split_at_mut(bot);
+        left[top..top + row_bytes].swap_with_slice(&mut right[..row_bytes]);
+    }
+}
+
+fn decode_image_bytes_bottom_up(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut raw = rgba.into_raw();
+    flip_rows_rgba8(&mut raw, w as usize, h as usize);
+    Some((w, h, is_jpeg, raw))
+}
+
+fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedTexture)> {
+    let indexed = extracted_assets()
+        .lock()
+        .ok()
+        .and_then(|t| t.by_guid.get(guid_lower).cloned())?;
+    if let Ok(table) = extracted_assets().lock()
+        && let Some(cached) = table.decoded_textures.get(guid_lower)
+    {
+        return Some((indexed, cached.clone()));
+    }
+    let file_bytes = std::fs::read(&indexed.local_file).ok()?;
+    let (w, h, _, rgba_bottom_up) = decode_image_bytes_bottom_up(&file_bytes)?;
+    let decoded = DecodedTexture {
+        width: w,
+        height: h,
+        rgba_bottom_up,
+    };
+    if let Ok(mut table) = extracted_assets().lock() {
+        table
+            .decoded_textures
+            .insert(guid_lower.to_string(), decoded.clone());
+    }
+    Some((indexed, decoded))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 // -----------------------------------------------------------------------------
 // C-ABI runtime callbacks exported from libunbound.so for Unbound.AndroidHost
 // -----------------------------------------------------------------------------
@@ -251,6 +575,282 @@ pub unsafe extern "C" fn unbound_android_free_buffer(buf: NativeBuffer) {
         let len = buf.length as usize;
         unsafe { drop(Vec::from_raw_parts(buf.data, len, len)) };
     }
+}
+
+/// Decodes a packed texture asset by GUID, queues its RGBA8 GPU upload for `handle`, and fills
+/// `out_info` matching `Native.ImportTexture`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_import_texture(
+    handle: u64,
+    guid: *const u8,
+    guid_len: i32,
+    out_info: *mut ImportedTextureInfo,
+) -> i32 {
+    if guid.is_null() || guid_len <= 0 || out_info.is_null() {
+        return 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(guid, guid_len as usize) };
+    let guid_str = String::from_utf8_lossy(slice).to_ascii_lowercase();
+    let Some((indexed, decoded)) = decode_indexed_texture(&guid_str) else {
+        return 1;
+    };
+    let meta = indexed.texture.as_ref();
+    let srgb = meta.map(|m| m.srgb).unwrap_or(true);
+    let filter_mode = meta.map(|m| m.filter_mode).unwrap_or(1);
+    let wrap_u = meta.map(|m| m.wrap_u).unwrap_or(1);
+    let wrap_v = meta.map(|m| m.wrap_v).unwrap_or(1);
+    let wrap_w = meta.map(|m| m.wrap_w).unwrap_or(1);
+    let aniso_level = meta.map(|m| m.aniso_level).unwrap_or(1);
+    let readable = meta.map(|m| m.readable).unwrap_or(false);
+    let sprite_count = meta.map(|m| m.sprites.len() as i32).unwrap_or(0);
+
+    if let Ok(mut state) = scene_state().lock() {
+        state.pending_texture_uploads.push(TextureUpload {
+            handle,
+            width: decoded.width,
+            height: decoded.height,
+            srgb,
+            filter_mode,
+            wrap_u,
+            wrap_v,
+            rgba: decoded.rgba_bottom_up,
+        });
+    }
+
+    unsafe {
+        *out_info = ImportedTextureInfo {
+            width: decoded.width as i32,
+            height: decoded.height as i32,
+            mip_count: 1,
+            srgb: i32::from(srgb),
+            filter_mode,
+            wrap_u,
+            wrap_v,
+            aniso_level,
+            readable: i32::from(readable),
+            sprite_count,
+            format: if srgb { 0 } else { 1 },
+            dimension: 2,
+            wrap_w,
+            texture_format: 4, // TextureFormat.RGBA32
+            usage_mode: 0,
+            ignore_mipmap_limit: 0,
+        };
+    }
+    0
+}
+
+/// Uploads a script-created or runtime-updated texture (`Texture2D.Apply`, `LoadImage`, TMP SDF
+/// `Alpha8` font atlases, procedural textures) to `AndroidRenderer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_upload_texture(handle: u64, packet: *const TexturePacket) {
+    if packet.is_null() || handle == 0 {
+        return;
+    }
+    let pkt = unsafe { &*packet };
+    if pkt.width <= 0 || pkt.height <= 0 {
+        return;
+    }
+    let w = pkt.width as usize;
+    let h = pkt.height as usize;
+    let pixel_count = w.saturating_mul(h);
+    if pixel_count == 0 {
+        return;
+    }
+    let src = if !pkt.data.is_null() && pkt.data_length > 0 {
+        unsafe { std::slice::from_raw_parts(pkt.data, pkt.data_length as usize) }
+    } else {
+        &[]
+    };
+
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    let srgb = pkt.format == 0;
+    match pkt.format {
+        // RGBA8 (sRGB or Linear)
+        0 | 1 => {
+            let need = pixel_count * 4;
+            if src.len() >= need {
+                rgba.extend_from_slice(&src[..need]);
+            } else {
+                rgba.resize(need, 255);
+            }
+        }
+        // Alpha8 (TMP SDF & legacy Font atlases): expand to white RGB + alpha.
+        3 => {
+            if src.len() >= pixel_count {
+                for &a in &src[..pixel_count] {
+                    rgba.extend_from_slice(&[255, 255, 255, a]);
+                }
+            } else {
+                rgba.resize(pixel_count * 4, 0);
+            }
+        }
+        // RGBAFloat / RGBAHalf (f32x4 upload stream)
+        2 | 9 => {
+            let need = pixel_count * 16;
+            if src.len() >= need {
+                for px in src[..need].chunks_exact(16) {
+                    for c in px.chunks_exact(4) {
+                        let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        rgba.push((f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    }
+                }
+            } else {
+                rgba.resize(pixel_count * 4, 255);
+            }
+        }
+        // Single-channel float (R32F / R16F / R16 unorm sent as f32x4 or f32)
+        6 | 11 | 16 => {
+            let need_f4 = pixel_count * 16;
+            if src.len() >= need_f4 {
+                for px in src[..need_f4].chunks_exact(16) {
+                    let f = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let v = (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    rgba.extend_from_slice(&[v, v, v, 255]);
+                }
+            } else {
+                rgba.resize(pixel_count * 4, 255);
+            }
+        }
+        _ => {
+            // Fallback: treat raw RGBA8 if buffer fits, else solid white.
+            let need = pixel_count * 4;
+            if src.len() >= need {
+                rgba.extend_from_slice(&src[..need]);
+            } else {
+                rgba.resize(need, 255);
+            }
+        }
+    }
+
+    if let Ok(mut state) = scene_state().lock() {
+        state.pending_texture_uploads.push(TextureUpload {
+            handle,
+            width: pkt.width as u32,
+            height: pkt.height as u32,
+            srgb,
+            filter_mode: pkt.filter_mode,
+            wrap_u: pkt.wrap_u,
+            wrap_v: pkt.wrap_v,
+            rgba,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_release_texture(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    if let Ok(mut state) = scene_state().lock() {
+        state.pending_texture_releases.push(handle);
+    }
+}
+
+/// Decodes in-memory PNG/JPG/TGA/BMP/GIF bytes for `ImageConversion.LoadImage` into bottom-up RGBA8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_image_decode(
+    bytes: *const u8,
+    length: i32,
+    out_width: *mut i32,
+    out_height: *mut i32,
+    out_is_jpeg: *mut i32,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if bytes.is_null()
+        || length <= 0
+        || out_width.is_null()
+        || out_height.is_null()
+        || out_is_jpeg.is_null()
+        || out_buf.is_null()
+    {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+    let Some((w, h, is_jpeg, raw)) = decode_image_bytes_bottom_up(slice) else {
+        unsafe { *out_buf = NativeBuffer::empty() };
+        return 0;
+    };
+    unsafe {
+        *out_width = w as i32;
+        *out_height = h as i32;
+        *out_is_jpeg = i32::from(is_jpeg);
+        *out_buf = NativeBuffer::from_vec(raw);
+    }
+    1
+}
+
+/// Rasterizes a legacy `UnityEngine.Font` glyph into an 8-bit top-row-first coverage buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_font_glyph(
+    font: u64,
+    codepoint: u32,
+    size: f32,
+    style: i32,
+    out_info: *mut crate::fonts::GlyphInfo,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_info.is_null() || out_buf.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_info = crate::fonts::GlyphInfo::default();
+        *out_buf = NativeBuffer::empty();
+    }
+    let Some((info, cov)) = crate::fonts::render_legacy_glyph(font, codepoint, size, style) else {
+        return 0;
+    };
+    unsafe {
+        *out_info = info;
+        if !cov.is_empty() {
+            *out_buf = NativeBuffer::from_vec(cov);
+        }
+    }
+    1
+}
+
+/// Returns the TrueType/OpenType glyph index for `codepoint` in `font` (or 0 if missing).
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_font_glyph_index(font: u64, codepoint: u32) -> u32 {
+    crate::fonts::glyph_index(font, codepoint)
+}
+
+/// Rasterizes a TextCore/TMP glyph by glyph index for dynamic font atlases.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_font_render_glyph(
+    font: u64,
+    glyph: u32,
+    pixel_size: i32,
+    load_flags: i32,
+    render_mode: i32,
+    padding: i32,
+    out_info: *mut crate::fonts::TextCoreGlyphInfo,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_info.is_null() || out_buf.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_info = crate::fonts::TextCoreGlyphInfo::default();
+        *out_buf = NativeBuffer::empty();
+    }
+    let Some((info, pixels)) = crate::fonts::render_textcore_glyph(
+        font,
+        glyph,
+        pixel_size,
+        load_flags,
+        render_mode,
+        padding,
+    ) else {
+        return 0;
+    };
+    unsafe {
+        *out_info = info;
+        if !pixels.is_empty() {
+            *out_buf = NativeBuffer::from_vec(pixels);
+        }
+    }
+    1
 }
 
 /// Handles `Unbound.Runtime.Native.Call(method, request)` for the standalone Android player.
@@ -368,6 +968,193 @@ pub unsafe extern "C" fn unbound_android_call(
             unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
             0
         }
+        "texture-sprites" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let guid = req_json
+                .get("guid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (tex_name, dims, sprites) = extracted_assets()
+                .lock()
+                .ok()
+                .and_then(|t| {
+                    let a = t.by_guid.get(&guid)?;
+                    let dims = t
+                        .decoded_textures
+                        .get(&guid)
+                        .map(|d| (d.width as f32, d.height as f32));
+                    let name = a
+                        .local_file
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let list = a
+                        .texture
+                        .as_ref()
+                        .map(|m| m.sprites.clone())
+                        .unwrap_or_default();
+                    Some((name, dims, list))
+                })
+                .unwrap_or_default();
+            let json_sprites: Vec<serde_json::Value> = sprites
+                .iter()
+                .map(|s| {
+                    let mut rect = s.rect;
+                    if let Some((dw, dh)) = dims
+                        && sprites.len() == 1
+                        && rect[2] <= 1.0
+                        && rect[3] <= 1.0
+                        && dw > 1.0
+                    {
+                        rect = [0.0, 0.0, dw, dh];
+                    }
+                    serde_json::json!({
+                        "fileId": s.file_id,
+                        "name": s.name,
+                        "spriteId": s.sprite_id,
+                        "rect": rect,
+                        "pivot": s.pivot,
+                        "border": s.border,
+                        "pixelsPerUnit": s.pixels_per_unit,
+                        "meshType": s.mesh_type,
+                        "polygon": false,
+                    })
+                })
+                .collect();
+            let reply = serde_json::json!({
+                "name": tex_name,
+                "sprites": json_sprites,
+            })
+            .to_string();
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
+        "texture-pixels" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let guid = req_json
+                .get("guid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some((_, decoded)) = decode_indexed_texture(&guid) {
+                let reply = serde_json::json!({
+                    "width": decoded.width,
+                    "height": decoded.height,
+                    "format": 0,
+                    "rgba": base64_encode(&decoded.rgba_bottom_up),
+                })
+                .to_string();
+                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                0
+            } else {
+                let err = format!("texture-pixels: asset {guid} not decoded");
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                1
+            }
+        }
+        "texture-sampler-state" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"0.0".to_vec()) };
+            0
+        }
+        "texture-mipmap-limit" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"0".to_vec()) };
+            0
+        }
+        "font-open" => {
+            let resolve_guid = |guid: &str| {
+                let lower = guid.to_ascii_lowercase();
+                let table = extracted_assets().lock().ok()?;
+                let indexed = table.by_guid.get(&lower)?;
+                indexed
+                    .local_file
+                    .is_file()
+                    .then(|| indexed.local_file.clone())
+            };
+            let resolve_path = |path: &str| resolve_local_document_path(path);
+            match crate::fonts::open(&req_str, resolve_guid, resolve_path) {
+                Ok(val) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(val.to_string().into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "font-face" => {
+            let handle = serde_json::from_str::<serde_json::Value>(&req_str)
+                .ok()
+                .and_then(|v| v.get("handle").and_then(|h| h.as_u64()))
+                .unwrap_or(0);
+            match crate::fonts::describe(handle) {
+                Ok(val) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(val.to_string().into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "font-strike" => {
+            let parsed = serde_json::from_str::<serde_json::Value>(&req_str).ok();
+            let handle = parsed
+                .as_ref()
+                .and_then(|v| v.get("handle").and_then(|h| h.as_u64()))
+                .unwrap_or(0);
+            let pixels = parsed
+                .as_ref()
+                .and_then(|v| v.get("pixels").and_then(|p| p.as_i64()))
+                .unwrap_or(16) as i32;
+            match crate::fonts::strike(handle, pixels) {
+                Ok(val) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(val.to_string().into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "font-has-character" => {
+            let parsed = serde_json::from_str::<serde_json::Value>(&req_str).ok();
+            let handle = parsed
+                .as_ref()
+                .and_then(|v| v.get("handle").and_then(|h| h.as_u64()))
+                .unwrap_or(0);
+            let cp = parsed
+                .as_ref()
+                .and_then(|v| v.get("codepoint").and_then(|c| c.as_u64()))
+                .unwrap_or(0) as u32;
+            let body = if crate::fonts::has_char(handle, cp) {
+                b"true".to_vec()
+            } else {
+                b"false".to_vec()
+            };
+            unsafe { *out_buf = NativeBuffer::from_vec(body) };
+            0
+        }
+        "font-os-fonts" => {
+            let reply = crate::fonts::os_fonts().to_string();
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
+        "font-kerning"
+        | "font-legacy-kerning"
+        | "font-single-adjustments"
+        | "font-marks"
+        | "font-ligatures"
+        | "font-pair-adjustments" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"[]".to_vec()) };
+            0
+        }
         "asset-list"
         | "audio-mic-devices"
         | "audio-spatializer-names"
@@ -416,18 +1203,16 @@ pub unsafe extern "C" fn unbound_android_load_documents(
         unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
         return 1;
     };
-    let text = match std::fs::read_to_string(&local) {
-        Ok(t) => t,
-        Err(e) => {
-            let err = format!("failed reading {}: {e}", local.display());
-            unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
-            return 1;
-        }
+    let is_raw = req.starts_with("raw:");
+    let docs = if is_raw {
+        unbound_scene::read_documents(&local)
+    } else {
+        document_loader().load(&local)
     };
-    let docs = match unbound_yaml::parse_documents(&text) {
+    let docs = match docs {
         Ok(d) => d,
         Err(e) => {
-            let err = format!("failed parsing YAML {}: {e}", local.display());
+            let err = format!("failed loading YAML {}: {e:#}", local.display());
             unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
             return 1;
         }
@@ -447,8 +1232,23 @@ pub extern "C" fn unbound_android_world_api() -> *const c_void {
     std::ptr::from_ref(unbound_world::ffi::api()).cast()
 }
 
+/// Resets per-frame render passes and dynamic geometry buffers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_begin_frame_scene(
+pub extern "C" fn unbound_android_begin_frame() {
+    let Ok(mut state) = scene_state().lock() else {
+        return;
+    };
+    state.has_frame = true;
+    state.passes.clear();
+    state.dynamic_vertices.clear();
+    state.dynamic_indices.clear();
+}
+
+/// Starts a camera or overlay UI render pass inside the current frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_begin_pass(
+    is_overlay: i32,
+    clear_flags: u32,
     r: f32,
     g: f32,
     b: f32,
@@ -458,54 +1258,117 @@ pub unsafe extern "C" fn unbound_android_begin_frame_scene(
     let Ok(mut state) = scene_state().lock() else {
         return;
     };
-    state.has_camera = true;
-    state.clear_color = [r, g, b, a];
+    state.has_frame = true;
+    let mut vp = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
     if !view_proj_16.is_null() {
         let slice = unsafe { std::slice::from_raw_parts(view_proj_16, 16) };
-        state.view_proj.copy_from_slice(slice);
+        vp.copy_from_slice(slice);
     }
-    state.draws.clear();
+    state.passes.push(RenderPassCmd {
+        is_overlay: is_overlay != 0,
+        clear_flags,
+        clear_color: [r, g, b, a],
+        view_proj: vp,
+        draws: Vec::new(),
+    });
 }
 
+/// Submits a draw call into the active render pass.
+/// - When `mesh_id != 0`: reuses or uploads a cached GPU mesh (`vertices` = `vertex_count * 12` floats).
+/// - When `mesh_id == 0`: appends vertices & indices into the per-frame dynamic geometry buffer
+///   (used for uGUI `CanvasRenderer`, `TextMeshPro`, `SpriteRenderer`, and animated Spine meshes).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_submit_mesh_draw(
+pub unsafe extern "C" fn unbound_android_submit_draw(
     mesh_id: u64,
+    texture_id: u64,
+    mode: u32,
     vertices: *const f32,
     vertex_count: u32,
     indices: *const u32,
     index_count: u32,
     model_16: *const f32,
     color_4: *const f32,
+    outline_color_4: *const f32,
+    sdf_params_4: *const f32,
+    clip_rect_4: *const f32,
 ) {
     let Ok(mut state) = scene_state().lock() else {
         return;
     };
-    if !vertices.is_null() && vertex_count > 0 && !indices.is_null() && index_count > 0 {
-        let v_slice = unsafe { std::slice::from_raw_parts(vertices, (vertex_count as usize) * 6) };
+    let mut dynamic_index_start = 0u32;
+    let mut dynamic_index_count = 0u32;
+
+    if mesh_id != 0 {
+        if !vertices.is_null() && vertex_count > 0 && !indices.is_null() && index_count > 0 {
+            let v_slice = unsafe {
+                std::slice::from_raw_parts(vertices, (vertex_count as usize) * VERTEX_FLOATS)
+            };
+            let i_slice = unsafe { std::slice::from_raw_parts(indices, index_count as usize) };
+            state.pending_mesh_uploads.push(MeshUpload {
+                mesh_id,
+                vertices: v_slice.to_vec(),
+                indices: i_slice.to_vec(),
+            });
+        }
+    } else {
+        if vertices.is_null() || vertex_count == 0 || indices.is_null() || index_count == 0 {
+            return;
+        }
+        let base_vertex = (state.dynamic_vertices.len() / VERTEX_FLOATS) as u32;
+        dynamic_index_start = state.dynamic_indices.len() as u32;
+        dynamic_index_count = index_count;
+        let v_slice = unsafe {
+            std::slice::from_raw_parts(vertices, (vertex_count as usize) * VERTEX_FLOATS)
+        };
         let i_slice = unsafe { std::slice::from_raw_parts(indices, index_count as usize) };
-        state.pending_uploads.push(MeshUpload {
-            mesh_id,
-            vertices: v_slice.to_vec(),
-            indices: i_slice.to_vec(),
-        });
+        state.dynamic_vertices.extend_from_slice(v_slice);
+        state.dynamic_indices.reserve(i_slice.len());
+        for &idx in i_slice {
+            state.dynamic_indices.push(base_vertex.saturating_add(idx));
+        }
     }
+
     let mut model = [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     if !model_16.is_null() {
-        let m_slice = unsafe { std::slice::from_raw_parts(model_16, 16) };
-        model.copy_from_slice(m_slice);
+        model.copy_from_slice(unsafe { std::slice::from_raw_parts(model_16, 16) });
     }
     let mut color = [1.0, 1.0, 1.0, 1.0];
     if !color_4.is_null() {
-        let c_slice = unsafe { std::slice::from_raw_parts(color_4, 4) };
-        color.copy_from_slice(c_slice);
+        color.copy_from_slice(unsafe { std::slice::from_raw_parts(color_4, 4) });
     }
-    state.draws.push(MeshDraw {
-        mesh_id,
-        model,
-        color,
-    });
+    let mut outline_color = [0.0, 0.0, 0.0, 0.0];
+    if !outline_color_4.is_null() {
+        outline_color.copy_from_slice(unsafe { std::slice::from_raw_parts(outline_color_4, 4) });
+    }
+    let mut params = [mode as f32, 0.0, 0.0, 0.0];
+    if !sdf_params_4.is_null() {
+        let p = unsafe { std::slice::from_raw_parts(sdf_params_4, 4) };
+        params[1] = p[0];
+        params[2] = p[1];
+        params[3] = p[2];
+    }
+    let mut clip_rect = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];
+    if !clip_rect_4.is_null() {
+        clip_rect.copy_from_slice(unsafe { std::slice::from_raw_parts(clip_rect_4, 4) });
+    }
+
+    if let Some(pass) = state.passes.last_mut() {
+        pass.draws.push(DrawCmd {
+            mesh_id,
+            texture_id,
+            model,
+            color,
+            outline_color,
+            params,
+            clip_rect,
+            dynamic_index_start,
+            dynamic_index_count,
+        });
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -534,14 +1397,16 @@ mod android_coreclr {
         domain_id: *mut c_uint,
     ) -> c_int;
 
-    type CoreClrExecuteAssemblyFn = unsafe extern "C" fn(
+    type CoreClrCreateDelegateFn = unsafe extern "C" fn(
         host_handle: *mut c_void,
         domain_id: c_uint,
-        argc: c_int,
-        argv: *const *const c_char,
-        managed_assembly_path: *const c_char,
-        exit_code: *mut c_uint,
+        entry_point_assembly_name: *const c_char,
+        entry_point_type_name: *const c_char,
+        entry_point_method_name: *const c_char,
+        delegate: *mut *mut c_void,
     ) -> c_int;
+
+    type ManagedRegisterCallbacksFn = unsafe extern "C" fn() -> c_int;
 
     type CoreClrShutdownFn =
         unsafe extern "C" fn(host_handle: *mut c_void, domain_id: c_uint) -> c_int;
@@ -592,6 +1457,13 @@ mod android_coreclr {
         version_name: &'a str,
         unity_version: &'a str,
         graphics_device: &'a str,
+        graphics_device_name: &'a str,
+        graphics_device_vendor: &'a str,
+        graphics_device_version: &'a str,
+        graphics_device_vendor_id: i32,
+        graphics_device_id: i32,
+        operating_system: String,
+        device_model: String,
         first_scene: String,
         screen_width: i32,
         screen_height: i32,
@@ -623,6 +1495,122 @@ mod android_coreclr {
         class_name: Option<&'a str>,
         guid: &'a str,
         namespace: Option<&'a str>,
+    }
+
+    /// Reads an Android system property via Bionic's `__system_property_get`.
+    fn read_android_prop(name: &std::ffi::CStr) -> String {
+        unsafe extern "C" {
+            fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+        }
+        let mut buf = [0u8; 128];
+        let len = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr().cast()) };
+        if len <= 0 {
+            return String::new();
+        }
+        let n = (len as usize).min(buf.len() - 1);
+        String::from_utf8_lossy(&buf[..n]).trim().to_string()
+    }
+
+    /// Formats `SystemInfo.operatingSystem` matching Unity Android's convention:
+    /// `Android OS <release> / API-<sdk> (<build_id>/<incremental>)`.
+    fn android_operating_system_string() -> String {
+        let release = read_android_prop(c"ro.build.version.release");
+        let sdk = read_android_prop(c"ro.build.version.sdk");
+        let id = read_android_prop(c"ro.build.id");
+        let inc = read_android_prop(c"ro.build.version.incremental");
+        let rel = if release.is_empty() { "14" } else { &release };
+        let api = if sdk.is_empty() { "34" } else { &sdk };
+        if !id.is_empty() && !inc.is_empty() {
+            format!("Android OS {rel} / API-{api} ({id}/{inc})")
+        } else {
+            format!("Android OS {rel} / API-{api}")
+        }
+    }
+
+    fn android_device_model_string() -> String {
+        let mfg = read_android_prop(c"ro.product.manufacturer");
+        let model = read_android_prop(c"ro.product.model");
+        if !mfg.is_empty() && !model.is_empty() {
+            format!("{mfg} {model}")
+        } else if !model.is_empty() {
+            model
+        } else {
+            "Android".to_string()
+        }
+    }
+
+    /// Configures OpenSSL's CA certificate directory on Android (Android 14+ moved root CAs to
+    /// `/apex/com.android.conscrypt/cacerts`; older releases use `/system/etc/security/cacerts`).
+    fn configure_android_tls_certs() {
+        if std::env::var_os("SSL_CERT_DIR").is_some() {
+            return;
+        }
+        let mut dirs = Vec::new();
+        for p in [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ] {
+            if Path::new(p).is_dir() {
+                dirs.push(p);
+            }
+        }
+        if !dirs.is_empty() {
+            let joined = dirs.join(":");
+            if let Ok(val) = CString::new(joined.as_str()) {
+                unsafe {
+                    libc::setenv(c"SSL_CERT_DIR".as_ptr(), val.as_ptr(), 0);
+                }
+            }
+            crate::android_log_info(&format!("Unbound: SSL_CERT_DIR={joined}"));
+        }
+    }
+
+    /// Preloads our bundled OpenSSL 3 `libcrypto.so` / `libssl.so` from the app's native library
+    /// directory with `RTLD_LOCAL` so `.NET`'s `libSystem.Security.Cryptography.Native.OpenSsl.so`
+    /// resolves our OpenSSL 3 libraries rather than Android's system BoringSSL, without exporting
+    /// OpenSSL entries globally to unrelated native plugins.
+    fn preload_android_openssl(native_dir: &str) {
+        if native_dir.is_empty() {
+            return;
+        }
+        let dir = Path::new(native_dir);
+        let crypto = dir.join("libcrypto.so");
+        let ssl = dir.join("libssl.so");
+        if !crypto.is_file() || !ssl.is_file() {
+            return;
+        }
+        for path in [&crypto, &ssl] {
+            if let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) {
+                unsafe {
+                    let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                    if handle.is_null() {
+                        let err = libc::dlerror();
+                        let msg = if err.is_null() {
+                            "unknown dlopen error".to_string()
+                        } else {
+                            CStr::from_ptr(err).to_string_lossy().into_owned()
+                        };
+                        crate::android_log_warn(&format!(
+                            "Unbound: preload {} failed: {msg}",
+                            path.display()
+                        ));
+                        return;
+                    }
+                    if path == &ssl {
+                        let ver_sym = libc::dlsym(handle, c"OpenSSL_version_num".as_ptr());
+                        if !ver_sym.is_null() {
+                            let ver_fn: unsafe extern "C" fn() -> libc::c_ulong =
+                                std::mem::transmute(ver_sym);
+                            let ver = ver_fn();
+                            crate::android_log_info(&format!(
+                                "Unbound: preloaded OpenSSL from {} (version=0x{ver:08x})",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Disables Rust's small 8 KiB alternate signal stack so CoreCLR/Mono's SIGSEGV handler can
@@ -671,7 +1659,6 @@ mod android_coreclr {
                 .is_some_and(|s| s == expected_stamp);
 
         if !already_extracted {
-            // Clear stale runtime DLLs/scenes on upgrade before extracting fresh ones.
             for sub in ["managed", "facades", "game", "scenes"] {
                 let d = data_dir.join(sub);
                 if d.exists() {
@@ -738,11 +1725,12 @@ mod android_coreclr {
         pub fn start(
             app: &AndroidApp,
             manifest: &AndroidPackManifest,
-            graphics_device: &str,
+            gpu: &AndroidGpuIdentity,
             screen_width: u32,
             screen_height: u32,
         ) -> Result<Self> {
             prepare_thread();
+            configure_android_tls_certs();
             let data_dir = extract_apk_payload(app, manifest)?;
             let managed_dir = data_dir.join("managed");
             let facade_dir = data_dir.join("facades");
@@ -755,7 +1743,6 @@ mod android_coreclr {
                 );
             }
 
-            // Build TRUSTED_PLATFORM_ASSEMBLIES from extracted runtime/BCL/UnityEngine/AndroidHost DLLs.
             let mut tpa_paths: Vec<String> = Vec::new();
             tpa_paths.push(corelib.to_string_lossy().into_owned());
             let mut other_dlls: Vec<PathBuf> = fs::read_dir(&managed_dir)?
@@ -774,8 +1761,12 @@ mod android_coreclr {
             let tpa_str = tpa_paths.join(":");
 
             let native_dir = detect_native_lib_dir()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| {
+                    let _ = NATIVE_LIB_DIR.set(p.clone());
+                    p.to_string_lossy().into_owned()
+                })
                 .unwrap_or_default();
+            preload_android_openssl(&native_dir);
             let native_search = if native_dir.is_empty() {
                 "/system/lib64:/vendor/lib64".to_string()
             } else {
@@ -803,8 +1794,8 @@ mod android_coreclr {
                 .with_context(|| format!("dlopen({coreclr_path}) failed"))?;
 
             let init_coreclr: CoreClrInitializeFn = unsafe { *lib.get(b"coreclr_initialize\0")? };
-            let execute_assembly: CoreClrExecuteAssemblyFn =
-                unsafe { *lib.get(b"coreclr_execute_assembly\0")? };
+            let create_delegate: CoreClrCreateDelegateFn =
+                unsafe { *lib.get(b"coreclr_create_delegate\0")? };
             let shutdown_coreclr: Option<CoreClrShutdownFn> = unsafe {
                 lib.get::<CoreClrShutdownFn>(b"coreclr_shutdown\0")
                     .ok()
@@ -857,21 +1848,34 @@ mod android_coreclr {
                 "Unbound: CoreCLR initialized (domain_id={domain_id})"
             ));
 
-            let mut exit_code: c_uint = 0;
-            let exec_hr = unsafe {
-                execute_assembly(
+            // Use `coreclr_create_delegate` rather than `coreclr_execute_assembly`: in .NET's
+            // MonoVM Android runtime, returning from `coreclr_execute_assembly` marks the runtime
+            // as shutting down, causing subsequent `new Thread().Start()` calls to exit the caller
+            // thread via `pthread_exit`.
+            let asm_name = CString::new("Unbound.AndroidHost")?;
+            let type_name = CString::new("Unbound.AndroidHost.AndroidEntry")?;
+            let method_name = CString::new("RegisterCallbacks")?;
+            let mut register_ptr: *mut c_void = std::ptr::null_mut();
+            let del_hr = unsafe {
+                create_delegate(
                     host_handle,
                     domain_id,
-                    0,
-                    std::ptr::null(),
-                    exe_path.as_ptr(),
-                    &mut exit_code,
+                    asm_name.as_ptr(),
+                    type_name.as_ptr(),
+                    method_name.as_ptr(),
+                    &mut register_ptr,
                 )
             };
-            if exec_hr != 0 || exit_code != 0 {
+            if del_hr != 0 || register_ptr.is_null() {
                 bail!(
-                    "coreclr_execute_assembly(Unbound.AndroidHost.dll) failed: hr=0x{exec_hr:08x}, exit={exit_code}"
+                    "coreclr_create_delegate(Unbound.AndroidHost.AndroidEntry.RegisterCallbacks) failed: hr=0x{del_hr:08x}"
                 );
+            }
+            let register_fn: ManagedRegisterCallbacksFn =
+                unsafe { std::mem::transmute(register_ptr) };
+            let reg_status = unsafe { register_fn() };
+            if reg_status != 0 {
+                bail!("Unbound.AndroidHost.AndroidEntry.RegisterCallbacks returned {reg_status}");
             }
 
             let callbacks = REGISTERED_CALLBACKS
@@ -899,7 +1903,14 @@ mod android_coreclr {
                 package_name: &manifest.package_name,
                 version_name: &manifest.version_name,
                 unity_version: &manifest.unity_version,
-                graphics_device,
+                graphics_device: gpu.device_type,
+                graphics_device_name: &gpu.name,
+                graphics_device_vendor: &gpu.vendor,
+                graphics_device_version: &gpu.version,
+                graphics_device_vendor_id: gpu.vendor_id,
+                graphics_device_id: gpu.device_id,
+                operating_system: android_operating_system_string(),
+                device_model: android_device_model_string(),
                 first_scene,
                 screen_width: screen_width.max(1) as i32,
                 screen_height: screen_height.max(1) as i32,
@@ -985,30 +1996,111 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scene_submission_records_camera_and_draws() {
+    fn scene_submission_records_passes_and_draws() {
         let vp = [2.0f32; 16];
         let model = [3.0f32; 16];
         let color = [0.2, 0.4, 0.6, 1.0];
-        let verts = [0.0f32; 18];
+        let verts = [0.0f32; VERTEX_FLOATS * 3];
         let indices = [0u32, 1, 2];
         unsafe {
-            unbound_android_begin_frame_scene(0.1, 0.2, 0.3, 1.0, vp.as_ptr());
-            unbound_android_submit_mesh_draw(
+            unbound_android_begin_frame();
+            unbound_android_begin_pass(0, CLEAR_COLOR_AND_DEPTH, 0.1, 0.2, 0.3, 1.0, vp.as_ptr());
+            unbound_android_submit_draw(
                 7,
+                42,
+                DRAW_MODE_LIT_3D,
                 verts.as_ptr(),
                 3,
                 indices.as_ptr(),
                 3,
                 model.as_ptr(),
                 color.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            unbound_android_begin_pass(1, CLEAR_NONE, 0.0, 0.0, 0.0, 0.0, vp.as_ptr());
+            unbound_android_submit_draw(
+                0,
+                99,
+                DRAW_MODE_UNLIT_2D,
+                verts.as_ptr(),
+                3,
+                indices.as_ptr(),
+                3,
+                model.as_ptr(),
+                color.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
             );
         }
         let state = scene_state().lock().unwrap();
-        assert!(state.has_camera);
-        assert_eq!(state.clear_color, [0.1, 0.2, 0.3, 1.0]);
-        assert_eq!(state.draws.len(), 1);
-        assert_eq!(state.draws[0].mesh_id, 7);
-        assert_eq!(state.draws[0].color, color);
-        assert!(!state.pending_uploads.is_empty());
+        assert!(state.has_frame);
+        assert_eq!(state.passes.len(), 2);
+        assert_eq!(state.passes[0].clear_color, [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(state.passes[0].draws.len(), 1);
+        assert_eq!(state.passes[0].draws[0].mesh_id, 7);
+        assert_eq!(state.passes[0].draws[0].texture_id, 42);
+        assert!(state.passes[1].is_overlay);
+        assert_eq!(state.passes[1].draws[0].dynamic_index_count, 3);
+        assert_eq!(state.dynamic_indices, vec![0, 1, 2]);
+        assert!(!state.pending_mesh_uploads.is_empty());
+    }
+
+    #[test]
+    fn touch_queue_and_target_fps_round_trip() {
+        push_android_touch(1, 0, 120.5, 340.25);
+        push_android_touch(2, 1, 200.0, 400.0);
+        let mut out = [AndroidTouchEvent::default(); 4];
+        let count = unsafe { unbound_android_poll_touches(out.as_mut_ptr(), 4) };
+        assert_eq!(count, 2);
+        assert_eq!(out[0].finger_id, 1);
+        assert_eq!(out[0].phase, 0);
+        assert_eq!(out[1].finger_id, 2);
+        assert_eq!(out[1].phase, 1);
+
+        unbound_android_set_target_frame_rate(30);
+        assert_eq!(target_frame_rate(), 30);
+    }
+
+    #[test]
+    fn image_decode_png_returns_bottom_up_rgba8() {
+        // Encode a tiny 2x2 PNG where top row is red and bottom row is blue.
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(0, 1, image::Rgba([0, 0, 255, 255]));
+        img.put_pixel(1, 1, image::Rgba([0, 0, 255, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let mut w = 0;
+        let mut h = 0;
+        let mut is_jpeg = 1;
+        let mut buf = NativeBuffer::empty();
+        let ok = unsafe {
+            unbound_android_image_decode(
+                png_bytes.as_ptr(),
+                png_bytes.len() as i32,
+                &mut w,
+                &mut h,
+                &mut is_jpeg,
+                &mut buf,
+            )
+        };
+        assert_eq!(ok, 1);
+        assert_eq!((w, h, is_jpeg), (2, 2, 0));
+        assert_eq!(buf.length, 16);
+        let pixels = unsafe { std::slice::from_raw_parts(buf.data, 16) };
+        // Row 0 in Unity bottom-up layout must be the blue bottom row.
+        assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&pixels[8..12], &[255, 0, 0, 255]);
+        unsafe { unbound_android_free_buffer(buf) };
     }
 }

@@ -1,9 +1,12 @@
-//! Android `wgpu` surface, device, and 3D scene renderer supporting Vulkan (preferred) and
-//! OpenGL ES 3 fallback.
+//! Android `wgpu` surface, device, and unified 2D/UI/TMP/Sprite/Spine/3D renderer supporting
+//! Vulkan (preferred) and OpenGL ES 3 fallback.
 #![cfg(target_os = "android")]
 
 use crate::asset_pack::AndroidPackManifest;
-use crate::managed_host::{MeshDraw, MeshUpload, scene_state};
+use crate::managed_host::{
+    AndroidGpuIdentity, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, DRAW_MODE_LIT_3D, DrawCmd,
+    MeshUpload, RenderPassCmd, TextureUpload, VERTEX_FLOATS, scene_state,
+};
 use crate::plugins;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -14,43 +17,139 @@ use winit::window::Window;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 /// Alignment for dynamic uniform buffer slices (guaranteed valid for all Vulkan & GLES3 devices).
 const UNIFORM_STRIDE: usize = 256;
+const UNIFORM_BYTES: u64 = 208;
+const VERTEX_STRIDE_BYTES: u64 = (VERTEX_FLOATS * std::mem::size_of::<f32>()) as u64;
 
 const SHADER_WGSL: &str = r#"
 struct DrawUniforms {
     mvp: mat4x4<f32>,
     model: mat4x4<f32>,
     color: vec4<f32>,
+    outline_color: vec4<f32>,
+    // x = mode (0=Lit3D, 1=Unlit2D, 2=TmpSdf, 3=AlphaFont)
+    // y = sdf_dilate, z = sdf_outline_width, w = sdf_softness
+    params: vec4<f32>,
+    // [x_min, y_min, x_max, y_max] in Unity bottom-left screen pixels
+    clip_rect: vec4<f32>,
+    // x = screen_width, y = screen_height, z = surface_is_srgb (0 or 1), w = unused
+    screen_info: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> u: DrawUniforms;
 
+@group(1) @binding(0)
+var tex_albedo: texture_2d<f32>;
+@group(1) @binding(1)
+var samp_albedo: sampler;
+
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) vcolor: vec4<f32>,
 };
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
 };
+
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn maybe_linear(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if (is_srgb > 0.5) {
+        return vec3<f32>(
+            srgb_to_linear_channel(max(rgb.r, 0.0)),
+            srgb_to_linear_channel(max(rgb.g, 0.0)),
+            srgb_to_linear_channel(max(rgb.b, 0.0)),
+        );
+    }
+    return rgb;
+}
 
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     var out: VsOut;
     out.clip_pos = u.mvp * vec4<f32>(v.pos, 1.0);
     out.world_normal = (u.model * vec4<f32>(v.normal, 0.0)).xyz;
+    out.uv = v.uv;
+    let tint_rgb = maybe_linear(v.vcolor.rgb * u.color.rgb, u.screen_info.z);
+    out.color = vec4<f32>(tint_rgb, v.vcolor.a * u.color.a);
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.world_normal);
+    // RectMask2D screen-space clip check (convert top-left frag coord to Unity bottom-left).
+    let px = in.clip_pos.x;
+    let py = u.screen_info.y - in.clip_pos.y;
+    if (px < u.clip_rect.x || px > u.clip_rect.z || py < u.clip_rect.y || py > u.clip_rect.w) {
+        discard;
+    }
+
+    let sample = textureSample(tex_albedo, samp_albedo, in.uv);
+    let mode = i32(u.params.x + 0.5);
+
+    if (mode == 2) {
+        // TextMeshPro SDF text rendering (atlas stored in alpha channel).
+        let dist = sample.a;
+        let edge = 0.5 - u.params.y * 0.5;
+        let fw = max(fwidth(dist), 0.002);
+        let soft = max(fw, u.params.w * 0.5);
+        let outline_w = max(u.params.z, 0.0) * 0.5;
+        let face_alpha = smoothstep(edge - soft, edge + soft, dist);
+        if (outline_w > 0.001) {
+            let out_edge = edge - outline_w;
+            let total_alpha = smoothstep(out_edge - soft, out_edge + soft, dist);
+            let out_rgb = maybe_linear(u.outline_color.rgb, u.screen_info.z);
+            let rgb = mix(out_rgb, in.color.rgb, face_alpha);
+            let a = total_alpha * in.color.a;
+            if (a < 0.003) {
+                discard;
+            }
+            return vec4<f32>(rgb, a);
+        }
+        let a = face_alpha * in.color.a;
+        if (a < 0.003) {
+            discard;
+        }
+        return vec4<f32>(in.color.rgb, a);
+    }
+
+    if (mode == 3) {
+        // Legacy bitmap / Alpha8 font atlas.
+        let a = sample.a * in.color.a;
+        if (a < 0.003) {
+            discard;
+        }
+        return vec4<f32>(in.color.rgb, a);
+    }
+
+    if (mode == 1) {
+        // Unlit 2D / uGUI / Sprite / Spine.
+        let out_col = sample * in.color;
+        if (out_col.a < 0.002) {
+            discard;
+        }
+        return out_col;
+    }
+
+    // Mode 0: Lit 3D mesh with directional + fill lighting.
+    let n_len = length(in.world_normal);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
     let light_dir = normalize(vec3<f32>(0.45, 0.80, 0.55));
     let ndotl = max(dot(n, light_dir), 0.0);
     let fill = max(dot(n, vec3<f32>(-0.4, -0.3, -0.6)), 0.0) * 0.20;
-    let lit = u.color.rgb * (0.28 + 0.72 * ndotl + fill);
-    return vec4<f32>(lit, u.color.a);
+    let lit = sample.rgb * in.color.rgb * (0.28 + 0.72 * ndotl + fill);
+    return vec4<f32>(lit, sample.a * in.color.a);
 }
 "#;
 
@@ -87,6 +186,11 @@ struct GpuMesh {
     index_count: u32,
 }
 
+struct GpuTexture {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
 pub struct AndroidRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -96,24 +200,39 @@ pub struct AndroidRenderer {
     config: wgpu::SurfaceConfiguration,
     clear_color: wgpu::Color,
     backend: wgpu::Backend,
+    gpu_identity: AndroidGpuIdentity,
     depth_view: wgpu::TextureView,
-    pipeline: wgpu::RenderPipeline,
+    pipeline_3d: wgpu::RenderPipeline,
+    pipeline_world_2d: wgpu::RenderPipeline,
+    pipeline_overlay_ui: wgpu::RenderPipeline,
     uniform_layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     uniform_capacity: usize,
     uniform_staging: Vec<u8>,
+    dynamic_vb: wgpu::Buffer,
+    dynamic_vb_capacity_bytes: usize,
+    dynamic_ib: wgpu::Buffer,
+    dynamic_ib_capacity_bytes: usize,
+    default_white_tex: GpuTexture,
+    sampler_linear_clamp: wgpu::Sampler,
+    sampler_linear_repeat: wgpu::Sampler,
+    sampler_point_clamp: wgpu::Sampler,
+    sampler_point_repeat: wgpu::Sampler,
     gpu_meshes: HashMap<u64, GpuMesh>,
-    frame_uploads: Vec<MeshUpload>,
-    frame_draws: Vec<MeshDraw>,
+    gpu_textures: HashMap<u64, GpuTexture>,
+    // Per-frame reused scratch vectors (zero per-frame heap churn).
+    frame_mesh_uploads: Vec<MeshUpload>,
+    frame_tex_uploads: Vec<TextureUpload>,
+    frame_tex_releases: Vec<u64>,
+    frame_passes: Vec<RenderPassCmd>,
+    frame_dyn_verts: Vec<f32>,
+    frame_dyn_indices: Vec<u32>,
 }
 
 impl AndroidRenderer {
     pub fn new(window: Arc<Window>, manifest: &AndroidPackManifest) -> Result<Self> {
-        // On Android, an ANativeWindow can only be bound to one graphics API (Vulkan OR EGL)
-        // at a time. Creating a multi-backend wgpu::Instance would attach both VkSurfaceKHR and
-        // EGLSurface to the same ANativeWindow, causing the second backend's surface to fail with
-        // Invalid surface. Probe each preferred backend with its own dedicated Instance instead.
         let ordered = preferred_backend_order(&manifest.graphics_apis);
         let mut last_err = None;
         for backend in ordered {
@@ -162,9 +281,43 @@ impl AndroidRenderer {
 
         let info = adapter.get_info();
         crate::android_log_info(&format!(
-            "Unbound: GPU adapter '{}' ({:?}, {:?})",
-            info.name, info.backend, info.device_type
+            "Unbound: GPU adapter '{}' ({:?}, {:?}, driver='{}')",
+            info.name, info.backend, info.device_type, info.driver
         ));
+
+        let device_type = match info.backend {
+            wgpu::Backend::Vulkan => "Vulkan",
+            _ => "OpenGLES3",
+        };
+        let vendor = if !info.driver.is_empty() {
+            info.driver.clone()
+        } else {
+            vendor_name_from_id(info.vendor).to_string()
+        };
+        let version = match info.backend {
+            wgpu::Backend::Vulkan => {
+                if info.driver_info.is_empty() {
+                    "Vulkan 1.1".to_string()
+                } else {
+                    format!("Vulkan ({})", info.driver_info)
+                }
+            }
+            _ => {
+                if info.driver_info.is_empty() {
+                    "OpenGL ES 3.0".to_string()
+                } else {
+                    format!("OpenGL ES 3.0 ({})", info.driver_info)
+                }
+            }
+        };
+        let gpu_identity = AndroidGpuIdentity {
+            device_type,
+            name: info.name.clone(),
+            vendor,
+            version,
+            vendor_id: info.vendor as i32,
+            device_id: info.device as i32,
+        };
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("unbound-android-device"),
@@ -203,7 +356,7 @@ impl AndroidRenderer {
         let depth_view = create_depth_view(&device, width, height);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("unbound-android-lit-shader"),
+            label: Some("unbound-android-unified-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
         });
 
@@ -215,77 +368,122 @@ impl AndroidRenderer {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(144),
+                    min_binding_size: wgpu::BufferSize::new(UNIFORM_BYTES),
                 },
                 count: None,
             }],
         });
 
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unbound-android-texture-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unbound-android-pipeline-layout"),
-            bind_group_layouts: &[Some(&uniform_layout)],
+            bind_group_layouts: &[Some(&uniform_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
 
-        let vertex_attrs = [
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 12,
-                shader_location: 1,
-            },
-        ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("unbound-android-3d-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 24,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &vertex_attrs,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Cw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline_3d = create_pipeline(
+            &device,
+            &pipeline_layout,
+            &shader,
+            format,
+            "unbound-android-3d-pipeline",
+            true,
+            wgpu::CompareFunction::LessEqual,
+        );
+        let pipeline_world_2d = create_pipeline(
+            &device,
+            &pipeline_layout,
+            &shader,
+            format,
+            "unbound-android-2d-pipeline",
+            false,
+            wgpu::CompareFunction::LessEqual,
+        );
+        let pipeline_overlay_ui = create_pipeline(
+            &device,
+            &pipeline_layout,
+            &shader,
+            format,
+            "unbound-android-ui-pipeline",
+            false,
+            wgpu::CompareFunction::Always,
+        );
 
-        let initial_cap = 32usize;
+        let sampler_linear_clamp = create_sampler(
+            &device,
+            wgpu::FilterMode::Linear,
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::ClampToEdge,
+        );
+        let sampler_linear_repeat = create_sampler(
+            &device,
+            wgpu::FilterMode::Linear,
+            wgpu::AddressMode::Repeat,
+            wgpu::AddressMode::Repeat,
+        );
+        let sampler_point_clamp = create_sampler(
+            &device,
+            wgpu::FilterMode::Nearest,
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::ClampToEdge,
+        );
+        let sampler_point_repeat = create_sampler(
+            &device,
+            wgpu::FilterMode::Nearest,
+            wgpu::AddressMode::Repeat,
+            wgpu::AddressMode::Repeat,
+        );
+
+        let default_white_tex = create_gpu_texture(
+            &device,
+            &queue,
+            &texture_layout,
+            &sampler_linear_clamp,
+            1,
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &[255, 255, 255, 255],
+        );
+
+        let initial_cap = 128usize;
         let (uniform_buf, uniform_bind_group) =
             create_uniform_ring(&device, &uniform_layout, initial_cap);
+
+        let dynamic_vb_capacity_bytes = 64 * 1024;
+        let dynamic_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unbound-android-dyn-vb"),
+            size: dynamic_vb_capacity_bytes as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dynamic_ib_capacity_bytes = 32 * 1024;
+        let dynamic_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unbound-android-dyn-ib"),
+            size: dynamic_ib_capacity_bytes as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let renderer_id = match info.backend {
             wgpu::Backend::Vulkan => RENDERER_VULKAN,
@@ -312,21 +510,37 @@ impl AndroidRenderer {
                 a: f64::from(a),
             },
             backend: info.backend,
+            gpu_identity,
             depth_view,
-            pipeline,
+            pipeline_3d,
+            pipeline_world_2d,
+            pipeline_overlay_ui,
             uniform_layout,
+            texture_layout,
             uniform_buf,
             uniform_bind_group,
             uniform_capacity: initial_cap,
             uniform_staging: vec![0u8; initial_cap * UNIFORM_STRIDE],
+            dynamic_vb,
+            dynamic_vb_capacity_bytes,
+            dynamic_ib,
+            dynamic_ib_capacity_bytes,
+            default_white_tex,
+            sampler_linear_clamp,
+            sampler_linear_repeat,
+            sampler_point_clamp,
+            sampler_point_repeat,
             gpu_meshes: HashMap::new(),
-            frame_uploads: Vec::new(),
-            frame_draws: Vec::new(),
+            gpu_textures: HashMap::new(),
+            frame_mesh_uploads: Vec::new(),
+            frame_tex_uploads: Vec::new(),
+            frame_tex_releases: Vec::new(),
+            frame_passes: Vec::new(),
+            frame_dyn_verts: Vec::new(),
+            frame_dyn_indices: Vec::new(),
         })
     }
 
-    /// Drops the active `ANativeWindow`-backed `wgpu::Surface` on `onPause` / surface loss
-    /// while preserving `wgpu::Device`, `Queue`, and native plugin `VkDevice` handles.
     pub fn suspend_surface(&mut self) {
         if self.surface.is_some() {
             plugins::notify_before_reset();
@@ -334,8 +548,6 @@ impl AndroidRenderer {
         }
     }
 
-    /// Recreates the `wgpu::Surface` after `onResume` (e.g. returning from a full-screen ad or
-    /// billing Activity) on the existing `wgpu::Instance` and `Device`.
     pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<()> {
         let surface = self
             .instance
@@ -367,11 +579,8 @@ impl AndroidRenderer {
         self.backend
     }
 
-    pub fn graphics_device_name(&self) -> &'static str {
-        match self.backend {
-            wgpu::Backend::Vulkan => "Vulkan",
-            _ => "OpenGLES3",
-        }
+    pub fn gpu_identity(&self) -> &AndroidGpuIdentity {
+        &self.gpu_identity
     }
 
     pub fn surface_size(&self) -> (u32, u32) {
@@ -407,34 +616,77 @@ impl AndroidRenderer {
             other => anyhow::bail!("failed to acquire Android surface texture: {other:?}"),
         };
 
-        // Snapshot pending mesh uploads and frame draws from the managed scene bridge.
-        let mut clear = self.clear_color;
-        let mut view_proj = [
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ];
-        self.frame_uploads.clear();
-        self.frame_draws.clear();
+        self.frame_mesh_uploads.clear();
+        self.frame_tex_uploads.clear();
+        self.frame_tex_releases.clear();
+        self.frame_passes.clear();
+        self.frame_dyn_verts.clear();
+        self.frame_dyn_indices.clear();
+        let mut has_frame = false;
+
         if let Ok(mut state) = scene_state().lock() {
-            if state.has_camera {
-                clear = wgpu::Color {
-                    r: f64::from(state.clear_color[0]),
-                    g: f64::from(state.clear_color[1]),
-                    b: f64::from(state.clear_color[2]),
-                    a: f64::from(state.clear_color[3]),
-                };
-                view_proj = state.view_proj;
-            }
-            self.frame_uploads.append(&mut state.pending_uploads);
-            self.frame_draws.extend_from_slice(&state.draws);
+            has_frame = state.has_frame;
+            self.frame_mesh_uploads
+                .append(&mut state.pending_mesh_uploads);
+            self.frame_tex_uploads
+                .append(&mut state.pending_texture_uploads);
+            self.frame_tex_releases
+                .append(&mut state.pending_texture_releases);
+            std::mem::swap(&mut self.frame_passes, &mut state.passes);
+            std::mem::swap(&mut self.frame_dyn_verts, &mut state.dynamic_vertices);
+            std::mem::swap(&mut self.frame_dyn_indices, &mut state.dynamic_indices);
+            state.passes.clear();
+            state.dynamic_vertices.clear();
+            state.dynamic_indices.clear();
         }
 
-        // Upload any newly created or modified Unity meshes into cached GPU buffers.
-        for upload in self.frame_uploads.drain(..) {
+        // Release deleted textures.
+        for handle in self.frame_tex_releases.drain(..) {
+            self.gpu_textures.remove(&handle);
+        }
+
+        // Upload pending textures.
+        let surface_is_srgb = self.config.format.is_srgb();
+        for upload in self.frame_tex_uploads.drain(..) {
+            let expected = (upload.width as usize)
+                .saturating_mul(upload.height as usize)
+                .saturating_mul(4);
+            if upload.width == 0 || upload.height == 0 || upload.rgba.len() < expected {
+                continue;
+            }
+            let format = if upload.srgb && surface_is_srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            };
+            let is_point = upload.filter_mode == 0;
+            let is_repeat = upload.wrap_u == 0 || upload.wrap_v == 0;
+            let sampler = match (is_point, is_repeat) {
+                (true, true) => &self.sampler_point_repeat,
+                (true, false) => &self.sampler_point_clamp,
+                (false, true) => &self.sampler_linear_repeat,
+                (false, false) => &self.sampler_linear_clamp,
+            };
+            let tex = create_gpu_texture(
+                &self.device,
+                &self.queue,
+                &self.texture_layout,
+                sampler,
+                upload.width,
+                upload.height,
+                format,
+                &upload.rgba[..expected],
+            );
+            self.gpu_textures.insert(upload.handle, tex);
+        }
+
+        // Upload cached 3D meshes.
+        for upload in self.frame_mesh_uploads.drain(..) {
             let v_bytes = floats_as_bytes(&upload.vertices);
             let i_bytes = u32s_as_bytes(&upload.indices);
             let vertex_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("unbound-android-mesh-vb"),
-                size: v_bytes.len().max(24) as u64,
+                size: v_bytes.len().max(VERTEX_STRIDE_BYTES as usize) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -456,9 +708,39 @@ impl AndroidRenderer {
             );
         }
 
-        // Grow reusable uniform buffer only if needed.
-        if self.frame_draws.len() > self.uniform_capacity {
-            let new_cap = self.frame_draws.len().next_power_of_two();
+        // Upload per-frame dynamic UI/2D/TMP/Sprite geometry in one contiguous write.
+        if !self.frame_dyn_verts.is_empty() && !self.frame_dyn_indices.is_empty() {
+            let v_bytes = floats_as_bytes(&self.frame_dyn_verts);
+            if v_bytes.len() > self.dynamic_vb_capacity_bytes {
+                let new_cap = v_bytes.len().next_power_of_two();
+                self.dynamic_vb = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound-android-dyn-vb"),
+                    size: new_cap as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.dynamic_vb_capacity_bytes = new_cap;
+            }
+            self.queue.write_buffer(&self.dynamic_vb, 0, v_bytes);
+
+            let i_bytes = u32s_as_bytes(&self.frame_dyn_indices);
+            if i_bytes.len() > self.dynamic_ib_capacity_bytes {
+                let new_cap = i_bytes.len().next_power_of_two();
+                self.dynamic_ib = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound-android-dyn-ib"),
+                    size: new_cap as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.dynamic_ib_capacity_bytes = new_cap;
+            }
+            self.queue.write_buffer(&self.dynamic_ib, 0, i_bytes);
+        }
+
+        // Count total draws across all passes and pack uniform ring in one write.
+        let total_draws: usize = self.frame_passes.iter().map(|p| p.draws.len()).sum();
+        if total_draws > self.uniform_capacity {
+            let new_cap = total_draws.next_power_of_two();
             let (buf, bg) = create_uniform_ring(&self.device, &self.uniform_layout, new_cap);
             self.uniform_buf = buf;
             self.uniform_bind_group = bg;
@@ -466,20 +748,39 @@ impl AndroidRenderer {
             self.uniform_staging.resize(new_cap * UNIFORM_STRIDE, 0);
         }
 
-        // Pack all draw uniforms into one contiguous queue write.
-        if !self.frame_draws.is_empty() {
-            let total_bytes = self.frame_draws.len() * UNIFORM_STRIDE;
-            for (idx, draw) in self.frame_draws.iter().enumerate() {
-                let mvp = mul_mat4_col_major(&view_proj, &draw.model);
-                let base = idx * UNIFORM_STRIDE;
-                self.uniform_staging[base..base + 64].copy_from_slice(floats_as_bytes(&mvp));
-                self.uniform_staging[base + 64..base + 128]
-                    .copy_from_slice(floats_as_bytes(&draw.model));
-                self.uniform_staging[base + 128..base + 144]
-                    .copy_from_slice(floats_as_bytes(&draw.color));
+        let screen_info = [
+            self.config.width as f32,
+            self.config.height as f32,
+            if surface_is_srgb { 1.0 } else { 0.0 },
+            0.0,
+        ];
+        if total_draws > 0 {
+            let mut slot = 0usize;
+            for pass in &self.frame_passes {
+                for draw in &pass.draws {
+                    let mvp = mul_mat4_col_major(&pass.view_proj, &draw.model);
+                    let base = slot * UNIFORM_STRIDE;
+                    self.uniform_staging[base..base + 64].copy_from_slice(floats_as_bytes(&mvp));
+                    self.uniform_staging[base + 64..base + 128]
+                        .copy_from_slice(floats_as_bytes(&draw.model));
+                    self.uniform_staging[base + 128..base + 144]
+                        .copy_from_slice(floats_as_bytes(&draw.color));
+                    self.uniform_staging[base + 144..base + 160]
+                        .copy_from_slice(floats_as_bytes(&draw.outline_color));
+                    self.uniform_staging[base + 160..base + 176]
+                        .copy_from_slice(floats_as_bytes(&draw.params));
+                    self.uniform_staging[base + 176..base + 192]
+                        .copy_from_slice(floats_as_bytes(&draw.clip_rect));
+                    self.uniform_staging[base + 192..base + 208]
+                        .copy_from_slice(floats_as_bytes(&screen_info));
+                    slot += 1;
+                }
             }
-            self.queue
-                .write_buffer(&self.uniform_buf, 0, &self.uniform_staging[..total_bytes]);
+            self.queue.write_buffer(
+                &self.uniform_buf,
+                0,
+                &self.uniform_staging[..total_draws * UNIFORM_STRIDE],
+            );
         }
 
         let view = output
@@ -490,15 +791,16 @@ impl AndroidRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound-android-frame"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("unbound-android-main-pass"),
+
+        if !has_frame || self.frame_passes.is_empty() {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unbound-android-default-clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: wgpu::LoadOp::Clear(self.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -514,23 +816,290 @@ impl AndroidRenderer {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            if !self.frame_draws.is_empty() {
-                pass.set_pipeline(&self.pipeline);
-                for (idx, draw) in self.frame_draws.iter().enumerate() {
-                    let Some(gpu_mesh) = self.gpu_meshes.get(&draw.mesh_id) else {
-                        continue;
+        } else {
+            let mut slot = 0usize;
+            for (pass_idx, pass_cmd) in self.frame_passes.iter().enumerate() {
+                let clear_col = wgpu::Color {
+                    r: f64::from(pass_cmd.clear_color[0]),
+                    g: f64::from(pass_cmd.clear_color[1]),
+                    b: f64::from(pass_cmd.clear_color[2]),
+                    a: f64::from(pass_cmd.clear_color[3]),
+                };
+                let color_load = if pass_idx == 0 || pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH {
+                    wgpu::LoadOp::Clear(clear_col)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let depth_load = if pass_idx == 0
+                    || pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH
+                    || pass_cmd.clear_flags == CLEAR_DEPTH_ONLY
+                {
+                    wgpu::LoadOp::Clear(1.0)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(if pass_cmd.is_overlay {
+                        "unbound-android-overlay-ui-pass"
+                    } else {
+                        "unbound-android-camera-pass"
+                    }),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: color_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: depth_load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+
+                let mut active_pipeline: u8 = 255;
+                let mut dyn_bound = false;
+                for draw in &pass_cmd.draws {
+                    let wanted_pipe: u8 = if pass_cmd.is_overlay {
+                        2
+                    } else if (draw.params[0] + 0.5) as u32 == DRAW_MODE_LIT_3D {
+                        0
+                    } else {
+                        1
                     };
-                    let offset = (idx * UNIFORM_STRIDE) as u32;
-                    pass.set_bind_group(0, &self.uniform_bind_group, &[offset]);
-                    pass.set_vertex_buffer(0, gpu_mesh.vertex_buf.slice(..));
-                    pass.set_index_buffer(gpu_mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+                    if active_pipeline != wanted_pipe {
+                        match wanted_pipe {
+                            0 => rpass.set_pipeline(&self.pipeline_3d),
+                            1 => rpass.set_pipeline(&self.pipeline_world_2d),
+                            _ => rpass.set_pipeline(&self.pipeline_overlay_ui),
+                        }
+                        active_pipeline = wanted_pipe;
+                    }
+
+                    let tex_bg = if draw.texture_id != 0 {
+                        self.gpu_textures
+                            .get(&draw.texture_id)
+                            .map(|t| &t.bind_group)
+                            .unwrap_or(&self.default_white_tex.bind_group)
+                    } else {
+                        &self.default_white_tex.bind_group
+                    };
+
+                    let offset = (slot * UNIFORM_STRIDE) as u32;
+                    rpass.set_bind_group(0, &self.uniform_bind_group, &[offset]);
+                    rpass.set_bind_group(1, tex_bg, &[]);
+
+                    if draw.mesh_id != 0 {
+                        if let Some(gpu_mesh) = self.gpu_meshes.get(&draw.mesh_id) {
+                            rpass.set_vertex_buffer(0, gpu_mesh.vertex_buf.slice(..));
+                            rpass.set_index_buffer(
+                                gpu_mesh.index_buf.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            dyn_bound = false;
+                            rpass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+                        }
+                    } else if draw.dynamic_index_count > 0 {
+                        if !dyn_bound {
+                            rpass.set_vertex_buffer(0, self.dynamic_vb.slice(..));
+                            rpass.set_index_buffer(
+                                self.dynamic_ib.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            dyn_bound = true;
+                        }
+                        let start = draw.dynamic_index_start;
+                        let end = start.saturating_add(draw.dynamic_index_count);
+                        rpass.draw_indexed(start..end, 0, 0..1);
+                    }
+                    slot += 1;
                 }
             }
         }
+
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(output);
         Ok(())
+    }
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    label: &str,
+    depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
+) -> wgpu::RenderPipeline {
+    let vertex_attrs = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 24,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 32,
+            shader_location: 3,
+        },
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: VERTEX_STRIDE_BYTES,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vertex_attrs,
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_sampler(
+    device: &wgpu::Device,
+    filter: wgpu::FilterMode,
+    wrap_u: wgpu::AddressMode,
+    wrap_v: wgpu::AddressMode,
+) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("unbound-android-sampler"),
+        address_mode_u: wrap_u,
+        address_mode_v: wrap_v,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_gpu_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    rgba: &[u8],
+) -> GpuTexture {
+    let size = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound-android-tex"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.max(1) * 4),
+            rows_per_image: Some(height.max(1)),
+        },
+        size,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound-android-tex-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    GpuTexture {
+        _texture: texture,
+        bind_group,
+    }
+}
+
+fn vendor_name_from_id(vendor_id: u32) -> &'static str {
+    match vendor_id {
+        0x5143 => "Qualcomm",
+        0x13B5 => "ARM",
+        0x1010 => "Imagination Technologies",
+        0x10DE => "NVIDIA",
+        0x1002 => "AMD",
+        0x8086 => "Intel",
+        0x106B => "Apple",
+        0x1AE0 => "Google",
+        _ => "Unknown",
     }
 }
 
@@ -571,7 +1140,7 @@ fn create_uniform_ring(
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &buf,
                 offset: 0,
-                size: wgpu::BufferSize::new(144),
+                size: wgpu::BufferSize::new(UNIFORM_BYTES),
             }),
         }],
     });

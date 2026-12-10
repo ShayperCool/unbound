@@ -4810,15 +4810,18 @@ dependencies = [
 name = "unbound-android"
 version = "0.3.0"
 dependencies = [
+ "ab_glyph",
  "android-activity",
  "anyhow",
  "ash",
+ "image",
  "jni-sys 0.3.1",
  "libc",
  "libloading",
  "ndk",
  "serde",
  "serde_json",
+ "texture2ddecoder",
  "tracing",
  "unbound-compat",
  "unbound-graphics",

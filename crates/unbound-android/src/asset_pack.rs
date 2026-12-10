@@ -44,12 +44,44 @@ pub struct AndroidPackManifest {
     pub asset_index: Vec<PackedAssetEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PackedAssetEntry {
     pub guid: String,
     pub unity_path: String,
     pub pack_path: String,
     pub kind: String,
+    /// Optional pre-parsed `TextureImporter` metadata & sprites for `"texture"` assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<PackedTextureMeta>,
+}
+
+/// Compact `TextureImporter` settings packed into `manifest.json` so Android does not need to
+/// extract `.meta` files at runtime to load textures and sliced sprites.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedTextureMeta {
+    pub srgb: bool,
+    pub filter_mode: i32,
+    pub wrap_u: i32,
+    pub wrap_v: i32,
+    pub wrap_w: i32,
+    pub aniso_level: i32,
+    pub readable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sprites: Vec<PackedSpriteMeta>,
+}
+
+/// Compact sprite slice metadata matching `AssetImporters.SpriteJson`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedSpriteMeta {
+    pub file_id: i64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sprite_id: String,
+    pub rect: [f32; 4],
+    pub pivot: [f32; 2],
+    pub border: [f32; 4],
+    pub pixels_per_unit: f32,
+    pub mesh_type: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
