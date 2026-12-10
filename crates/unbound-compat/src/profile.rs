@@ -309,7 +309,11 @@ impl Profile {
         let d = &self.data;
         let mut out = self.version_defines();
         out.extend(d.common.iter().cloned());
-        out.extend(d.platforms.get(target_group).into_iter().flatten().cloned());
+        let platform_key = match target_group {
+            "iPhone" => "iOS",
+            other => other,
+        };
+        out.extend(d.platforms.get(platform_key).into_iter().flatten().cloned());
         // Editor-only assemblies build against .NET Framework whatever the level.
         if net_standard && !editor_only_assembly {
             out.extend(d.scripting_net_standard.iter().cloned());
@@ -553,5 +557,31 @@ mod tests {
             profile.version_defines().last().unwrap(),
             "UNITY_2022_3_OR_NEWER"
         );
+    }
+
+    #[test]
+    fn ios_player_defines_include_unity_ios_and_exclude_unity_editor() {
+        let profile = Profile::for_version("6000.0.71f1".parse().unwrap()).unwrap();
+        let ios = profile.engine_defines(
+            CompileMode::Player,
+            "iOS",
+            false,
+            false,
+            InputHandling::InputManager,
+            &|_| true,
+        );
+        let iphone = profile.engine_defines(
+            CompileMode::Player,
+            "iPhone",
+            false,
+            false,
+            InputHandling::InputManager,
+            &|_| true,
+        );
+        assert_eq!(ios, iphone);
+        assert!(ios.iter().any(|d| d == "UNITY_IOS"));
+        assert!(ios.iter().any(|d| d == "UNITY_IPHONE"));
+        assert!(ios.iter().any(|d| d == "PLATFORM_IOS"));
+        assert!(!ios.iter().any(|d| d == "UNITY_EDITOR"));
     }
 }
