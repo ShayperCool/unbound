@@ -107,6 +107,7 @@ namespace Unbound.Runtime
         internal struct DrawRef
         {
             internal Output Output;
+            internal BatchRendererGroup.Batch Batch;
             internal int Command;
             internal Header Header;
             internal CommandKind Kind;
@@ -715,6 +716,9 @@ namespace Unbound.Runtime
             var group = output.Group;
             uint lastBatchId = 0;
             BatchRendererGroup.Batch lastBatch = null;
+            uint lastMeshId = 0;
+            Mesh lastMesh = null;
+            ulong lastMeshHandle = 0;
             uint lastMatId = 0;
             Material lastMat = null;
             int lastMatQueue = 0;
@@ -738,7 +742,21 @@ namespace Unbound.Runtime
                     lastBatchId = command.batchID.value;
                     lastBatch = batch;
                 }
-                var mesh = group.GetRegisteredMesh(command.meshID);
+                Mesh mesh;
+                ulong meshHandle;
+                if (command.meshID.value == lastMeshId && lastMesh != null)
+                {
+                    mesh = lastMesh;
+                    meshHandle = lastMeshHandle;
+                }
+                else
+                {
+                    mesh = group.GetRegisteredMesh(command.meshID);
+                    lastMeshId = command.meshID.value;
+                    lastMesh = mesh;
+                    meshHandle = mesh != null ? mesh.Sync() : 0;
+                    lastMeshHandle = meshHandle;
+                }
                 Material material;
                 int queue;
                 if (command.materialID.value == lastMatId && lastMat != null)
@@ -778,7 +796,7 @@ namespace Unbound.Runtime
                 if (!lastMatHasPass) continue;
                 LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
                 if (lastMatLodHidden) continue;
-                var item = Item(output, (int)c, CommandKind.Direct, mesh, command.submeshIndex, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
+                var item = Item(output, batch, (int)c, CommandKind.Direct, mesh, meshHandle, command.submeshIndex, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
             }
         }
@@ -835,7 +853,7 @@ namespace Unbound.Runtime
                 if ((long)command.visibleOffset + command.visibleCount > d.visibleInstanceCount) continue;
                 LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, null, default, command.batchID);
                 if (!ProceduralShape(command.topology, command.indexBufferHandle, command.indexOffsetBytes, command.elementCount, false, out var mesh, out _)) continue;
-                var item = Item(output, (int)c, CommandKind.Procedural, mesh, 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
+                var item = Item(output, batch, (int)c, CommandKind.Procedural, mesh, mesh.Sync(), 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
             }
         }
@@ -980,7 +998,7 @@ namespace Unbound.Runtime
                 if (RefusedWindow(command.visibleInstancesBufferWindowOffset, command.visibleInstancesBufferWindowSizeBytes)) continue;
                 if (!PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out _)) continue;
                 if (!ProceduralShape(command.topology, command.indexBufferHandle, 0, 0, true, out var mesh, out _)) continue;
-                var item = Item(output, (int)c, CommandKind.ProceduralIndirect, mesh, 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex,
+                var item = Item(output, batch, (int)c, CommandKind.ProceduralIndirect, mesh, mesh.Sync(), 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex,
                     batch.WithVisibility(command.visibleInstancesBufferHandle), filter, main, ref sequence);
                 item.Distance = IndirectDistance(camera, ref d, command.flags, command.sortingPosition);
                 into.Add(item);
@@ -1004,6 +1022,9 @@ namespace Unbound.Runtime
             var group = output.Group;
             uint lastBatchId = 0;
             BatchRendererGroup.Batch lastBatch = null;
+            uint lastMeshId = 0;
+            Mesh lastMesh = null;
+            ulong lastMeshHandle = 0;
             uint lastMatId = 0;
             Material lastMat = null;
             int lastMatQueue = 0;
@@ -1030,7 +1051,21 @@ namespace Unbound.Runtime
                     lastBatch = batch;
                     lastVisProps = null;
                 }
-                var mesh = group.GetRegisteredMesh(command.meshID);
+                Mesh mesh;
+                ulong meshHandle;
+                if (command.meshID.value == lastMeshId && lastMesh != null)
+                {
+                    mesh = lastMesh;
+                    meshHandle = lastMeshHandle;
+                }
+                else
+                {
+                    mesh = group.GetRegisteredMesh(command.meshID);
+                    lastMeshId = command.meshID.value;
+                    lastMesh = mesh;
+                    meshHandle = mesh != null ? mesh.Sync() : 0;
+                    lastMeshHandle = meshHandle;
+                }
                 Material material;
                 int queue;
                 if (command.materialID.value == lastMatId && lastMat != null)
@@ -1085,7 +1120,7 @@ namespace Unbound.Runtime
                 }
                 // The arguments give the indices (the first one and the count): the mesh's whole
                 // index buffer is read.
-                var item = Item(output, (int)c, CommandKind.Indirect, mesh, 0, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex,
+                var item = Item(output, batch, (int)c, CommandKind.Indirect, mesh, meshHandle, 0, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex,
                     props, filter, main, ref sequence);
                 item.Distance = IndirectDistance(camera, ref d, command.flags, command.sortingPosition);
                 into.Add(item);
@@ -1132,7 +1167,7 @@ namespace Unbound.Runtime
         /// <summary>A command's draw item: its mesh (a procedural command's stand-in), submesh and
         /// material at the default sorting layer, its batch's properties and its header, whose
         /// mesh bounds are <paramref name="bounds"/> (a procedural command's: none).</summary>
-        static FrameBuilder.DrawItem Item(Output output, int command, CommandKind kind, Mesh mesh, int submesh, in Bounds bounds, Material material, int queue, bool preFiltered, BatchDrawCommandFlags commandFlags,
+        static FrameBuilder.DrawItem Item(Output output, BatchRendererGroup.Batch batch, int command, CommandKind kind, Mesh mesh, ulong meshHandle, int submesh, in Bounds bounds, Material material, int queue, bool preFiltered, BatchDrawCommandFlags commandFlags,
             ushort lightmapIndex, Dictionary<int, object> properties, in BatchFilterSettings filter, Light main, ref long sequence)
         {
             uint motion = filter.motionMode switch
@@ -1169,7 +1204,7 @@ namespace Unbound.Runtime
                 Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, clampedSubmesh, 1, out tris, out verts);
             return new FrameBuilder.DrawItem
             {
-                Mesh = mesh.Sync(),
+                Mesh = meshHandle,
                 Submesh = clampedSubmesh,
                 Triangles = tris,
                 Vertices = verts,
@@ -1189,6 +1224,7 @@ namespace Unbound.Runtime
                 Dots = new DrawRef
                 {
                     Output = output,
+                    Batch = batch,
                     Command = command,
                     Header = header,
                     Kind = kind,
@@ -1239,7 +1275,7 @@ namespace Unbound.Runtime
                 case CommandKind.Indirect:
                 {
                     var command = d.indirectDrawCommands[dots.Command];
-                    var batch = group?.GetBatch(command.batchID);
+                    var batch = dots.Batch ?? group?.GetBatch(command.batchID);
                     if (batch == null || !PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out uint packed)) return;
                     GfxStream.DotsDraw(dots.Header, batch.Offset, batch.Window, packed, null, 0);
                     GfxStream.DrawShape(IndirectTopology(command.topology), 0);
@@ -1252,7 +1288,7 @@ namespace Unbound.Runtime
                 case CommandKind.ProceduralIndirect:
                 {
                     var command = d.proceduralIndirectDrawCommands[dots.Command];
-                    var batch = group?.GetBatch(command.batchID);
+                    var batch = dots.Batch ?? group?.GetBatch(command.batchID);
                     if (batch == null || !PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out uint packed)
                         || !ProceduralShape(command.topology, command.indexBufferHandle, 0, 0, true, out _, out var setup)) return;
                     GfxStream.DotsDraw(dots.Header, batch.Offset, batch.Window, packed, null, 0);
@@ -1268,7 +1304,7 @@ namespace Unbound.Runtime
                 case CommandKind.Procedural:
                 {
                     var command = d.proceduralDrawCommands[dots.Command];
-                    var batch = group?.GetBatch(command.batchID);
+                    var batch = dots.Batch ?? group?.GetBatch(command.batchID);
                     if (batch == null || !ProceduralShape(command.topology, command.indexBufferHandle, command.indexOffsetBytes, command.elementCount, false, out _, out var setup)) return;
                     // With an index buffer its indices plus the base vertex; without one the shared
                     // stand-in's first vertex ids, the base vertex left out (tests/projects/brg
@@ -1282,7 +1318,7 @@ namespace Unbound.Runtime
                 default:
                 {
                     var command = d.drawCommands[dots.Command];
-                    var batch = group?.GetBatch(command.batchID);
+                    var batch = dots.Batch ?? group?.GetBatch(command.batchID);
                     if (batch == null) return;
                     DrawInstances(item, dots, batch, d.visibleInstances + command.visibleOffset, command.visibleCount, default, 0, 0, item.Triangles, item.Vertices, material, pass, properties, passes, srpSetPassKey);
                     return;
