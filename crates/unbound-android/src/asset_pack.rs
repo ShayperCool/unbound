@@ -45,6 +45,45 @@ pub struct AndroidPackManifest {
     /// `PlayerSettings.preloadedAssets` (`guid`, `file_id`) loaded before the first scene starts.
     #[serde(default)]
     pub preloaded_assets: Vec<PackedPreloadedAsset>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub layers: Vec<String>,
+    #[serde(default)]
+    pub sorting_layers: Vec<PackedSortingLayer>,
+    #[serde(default = "default_fixed_delta_time")]
+    pub fixed_delta_time: f32,
+    #[serde(default = "default_maximum_delta_time")]
+    pub maximum_delta_time: f32,
+    #[serde(default = "default_time_scale")]
+    pub time_scale: f32,
+    #[serde(default)]
+    pub color_space: i32,
+    #[serde(default)]
+    pub transparency_sort_mode: i32,
+    #[serde(default = "default_transparency_sort_axis")]
+    pub transparency_sort_axis: [f32; 3],
+}
+
+fn default_fixed_delta_time() -> f32 {
+    0.02
+}
+fn default_maximum_delta_time() -> f32 {
+    0.33333334
+}
+fn default_time_scale() -> f32 {
+    1.0
+}
+fn default_transparency_sort_axis() -> [f32; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedSortingLayer {
+    pub name: String,
+    pub id: i32,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +114,8 @@ pub struct PackedTextureMeta {
     pub wrap_w: i32,
     pub aniso_level: i32,
     pub readable: bool,
+    #[serde(default)]
+    pub alpha_is_transparency: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sprites: Vec<PackedSpriteMeta>,
 }
@@ -143,6 +184,15 @@ impl Default for AndroidPackManifest {
             assets: Vec::new(),
             asset_index: Vec::new(),
             preloaded_assets: Vec::new(),
+            tags: Vec::new(),
+            layers: Vec::new(),
+            sorting_layers: Vec::new(),
+            fixed_delta_time: default_fixed_delta_time(),
+            maximum_delta_time: default_maximum_delta_time(),
+            time_scale: default_time_scale(),
+            color_space: 0,
+            transparency_sort_mode: 0,
+            transparency_sort_axis: default_transparency_sort_axis(),
         }
     }
 }

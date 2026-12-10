@@ -3747,7 +3747,7 @@ impl Image {
 /// Dilates transparent (alpha == 0) RGBA8 texels in place using the importer's jump flood
 /// (`MAX_STEP = 16`). `top_down` selects whether `data` stores rows top-down (converted to Unity's
 /// bottom-up order for the flood) or already bottom-up.
-fn dilate_rgba8(data: &mut [u8], w: usize, h: usize, top_down: bool) {
+pub fn dilate_rgba8(data: &mut [u8], w: usize, h: usize, top_down: bool) {
     /// The importer's longest jump.
     const MAX_STEP: usize = 16;
     let index = |x: usize, y: usize| {
