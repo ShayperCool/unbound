@@ -54,34 +54,46 @@ impl Plugin {
 
     /// A platform's entry of `platformData` (its `enabled` and `settings`).
     fn platform_entry(&self, key: &str) -> Option<&Value> {
+        fn match_pair_items<'a>(
+            items: impl Iterator<Item = &'a Value>,
+            key: &str,
+        ) -> Option<&'a Value> {
+            let mut fallback = None;
+            for item in items {
+                let Some(first) = item.get("first").and_then(Value::as_map) else {
+                    continue;
+                };
+                if first.iter().any(|(group, _)| group == key) {
+                    return item.get("second");
+                }
+                if fallback.is_none()
+                    && first.iter().any(|(group, name)| {
+                        name.as_str() == Some(key)
+                            || format!("{group} {}", name.as_str().unwrap_or("")) == key
+                    })
+                {
+                    fallback = item.get("second");
+                }
+            }
+            fallback
+        }
+
         match self.importer.get("platformData")? {
             // `platformData: {Any: {enabled: 1}, Editor: {...}}`
-            Value::Map(map) => map.get(key),
+            // or legacy Unity 5/2017 repeated `data:` map entries:
+            // `platformData: {data: {first: {iPhone: iOS}, second: {enabled: 1}}, ...}`
+            Value::Map(map) => map.get(key).or_else(|| {
+                match_pair_items(
+                    map.iter().filter(|(k, _)| *k == "data").map(|(_, v)| v),
+                    key,
+                )
+            }),
             // `- first: {Any: }  second: {enabled: 1}` and `- first: {Editor: Editor} ...`
             // Unity serializedVersion 2 `.meta` files (such as `nunit.framework.dll.meta`) can
             // contain both a legacy empty-group entry (`- first: {: Any}`, `enabled: 0`) and the
             // modern group-key entry (`- first: {Any: }`, `enabled: 1`). Prefer an exact group
             // match before falling back to legacy value/composite matches.
-            Value::Seq(items) => {
-                let mut fallback = None;
-                for item in items {
-                    let Some(first) = item.get("first").and_then(Value::as_map) else {
-                        continue;
-                    };
-                    if first.iter().any(|(group, _)| group == key) {
-                        return item.get("second");
-                    }
-                    if fallback.is_none()
-                        && first.iter().any(|(group, name)| {
-                            name.as_str() == Some(key)
-                                || format!("{group} {}", name.as_str().unwrap_or("")) == key
-                        })
-                    {
-                        fallback = item.get("second");
-                    }
-                }
-                fallback
-            }
+            Value::Seq(items) => match_pair_items(items.iter(), key),
             _ => None,
         }
     }
@@ -478,6 +490,13 @@ mod tests {
         assert!(dual.compatible_with("iOS"));
         assert!(dual.compatible_with("Android"));
         assert!(dual.compatible_with("Editor"));
+        // Legacy Unity 5/2017 repeated `data:` map entries under `platformData:`.
+        let legacy_data_map = plugin(
+            "PluginImporter:\n  platformData:\n    data:\n      first:\n        Any:\n      second:\n        enabled: 0\n        settings: {}\n    data:\n      first:\n        iPhone: iOS\n      second:\n        enabled: 1\n        settings: {}\n",
+        );
+        assert!(legacy_data_map.compatible_with("iOS"));
+        assert!(!legacy_data_map.compatible_with("Editor"));
+        assert!(!legacy_data_map.compatible_with("Android"));
     }
 
     #[test]
