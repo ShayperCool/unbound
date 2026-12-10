@@ -1510,6 +1510,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         scene: None,
         simulate_touch: false,
         edit_mode: true,
+        interactive_edit_mode: false,
         code_optimization: unbound_project::CodeOptimization::at_startup(&command_line),
         command_line,
         player_prefs: None,
@@ -1781,6 +1782,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
                 .editor_args
                 .windows(2)
                 .any(|pair| pair[0] == "-editor-mode" && pair[1] == "com.unity.mppm.clone"),
+        interactive_edit_mode: false,
         code_optimization: unbound_project::CodeOptimization::at_startup(&command_line),
         command_line,
         player_prefs: run
@@ -1913,6 +1915,229 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             shader_roots,
             shader_compiler: Some(shader_compiler),
             remote,
+            mac_warp_measured: project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            mac_pen_measured: project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            linux_warp_measured: project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            ime_supported,
+            metal_packed_measured: project.version.measured_family()
+                == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+        },
+    )
+}
+
+pub struct EditArgs {
+    pub scene: Option<String>,
+    pub size: Option<String>,
+    pub headless: bool,
+    pub mcp_stdio: bool,
+    pub mcp_http: Option<String>,
+    pub watch: bool,
+    pub fixed_fps: Option<f64>,
+    pub player_prefs: Option<PathBuf>,
+    pub persistent_data_path: Option<PathBuf>,
+    pub forced_device: Option<unbound_compat::GraphicsDevice>,
+    pub force_gfx_mt: bool,
+}
+
+pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
+    // Redirect OS fd 1 -> stderr BEFORE any project/GPU/CoreCLR startup so `--mcp-stdio`
+    // carries 100% pure JSON-RPC 2.0 frames even if managed code or plugins write to stdout.
+    let stdio_out = if edit.mcp_stdio {
+        Some(unbound_mcp::StdioTransport::redirect_stdout_to_stderr()?)
+    } else {
+        None
+    };
+
+    let http_addr = match &edit.mcp_http {
+        Some(addr) => Some(
+            addr.parse::<std::net::SocketAddr>()
+                .with_context(|| format!("--mcp-http {addr}: expected ADDRESS:PORT"))?,
+        ),
+        None => None,
+    };
+
+    let project = open_in_editor(args)?;
+    crate::editor_launch::install(&project.install.editor_executable());
+
+    let (width, height) = match &edit.size {
+        Some(size) => parse_size(size)?,
+        None => project.settings.default_screen_for(&args.target),
+    };
+    let (width, height) = if edit.headless {
+        (width.max(64), height.max(64))
+    } else {
+        unbound_app::fitted_window_size(width, height)
+    };
+
+    let initial_snapshot = unbound_mcp::StatusSnapshot {
+        phase: unbound_mcp::SessionPhase::Starting,
+        mode: "Starting".into(),
+        is_playing: false,
+        is_paused: false,
+        session_generation: 1,
+        project_path: project.root.display().to_string(),
+        unity_version: project.version.to_string(),
+        viewport_width: width.max(1) as u32,
+        viewport_height: height.max(1) as u32,
+        headless: edit.headless,
+        ..Default::default()
+    };
+
+    let mcp_config = unbound_mcp::McpConfig {
+        enable_stdio: edit.mcp_stdio,
+        http_addr,
+        initial_snapshot,
+        shutdown_on_stdio_eof: Some(edit.mcp_stdio && http_addr.is_none() && edit.headless),
+    };
+    let mcp = unbound_mcp::McpServer::start_with_stdio_file(mcp_config, stdio_out)?;
+    if let Some(url) = mcp.http_url() {
+        eprintln!("MCP HTTP listening on {url}");
+        tracing::info!("MCP HTTP listening on {url}");
+    }
+    crate::edit_session::install_console_sink(mcp.shared().clone());
+
+    let command_line = vec![
+        crate::editor_launch::normalized(&project.install.editor_executable()),
+        "-projectPath".into(),
+        project.root.display().to_string(),
+    ];
+
+    let options = unbound_runtime::GameOptions {
+        target: args.target.clone(),
+        mode: mode(args),
+        scene: edit.scene.clone(),
+        simulate_touch: false,
+        edit_mode: true,
+        interactive_edit_mode: true,
+        code_optimization: unbound_project::CodeOptimization::Debug,
+        command_line,
+        player_prefs: edit
+            .player_prefs
+            .as_deref()
+            .map(from_current_dir)
+            .transpose()?,
+        persistent_data_path: edit
+            .persistent_data_path
+            .as_deref()
+            .map(from_current_dir)
+            .transpose()?,
+        screen: Some((width, height)),
+        virtual_players: Vec::new(),
+    };
+
+    let gpu_started = choose_graphics_device(&project, edit.forced_device, true, edit.force_gfx_mt);
+    if let Err(e) = &gpu_started {
+        if !edit.headless {
+            return Err(anyhow::anyhow!("{e:#}"));
+        }
+        tracing::warn!(
+            "headless edit mode could not start GPU device ({e:#}); continuing without GPU screenshots"
+        );
+    }
+    install_shader_declarations(&project, &args.target);
+    unbound_app::initialize_display();
+    if !edit.headless
+        && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0)
+    {
+        unbound_app::initialize_keyboard();
+    }
+
+    let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &args.target);
+    shader_roots.extend(builtin_roots);
+    let backend = std::sync::Arc::new(
+        unbound_app::backend::GpuBackend::with_shader_roots_and_rules(
+            shader_roots.clone(),
+            unbound_compat::ShaderKeywordRules::for_release(project.version),
+        ),
+    );
+    let ime_supported = ime_supported_for(project.version);
+    if edit.headless {
+        if ime_supported {
+            unbound_runtime::ime::attach_silent_unavailable();
+        }
+        let headless_renderer = if gpu_started.is_ok() {
+            Some(unbound_app::init_headless_renderer(
+                &backend,
+                &shader_roots,
+                Some(shader_compiler),
+                project.version.measured_family()
+                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            )?)
+        } else {
+            None
+        };
+        let mut game = unbound_runtime::Game::start_with_backend(
+            &project,
+            &options,
+            if headless_renderer.is_some() {
+                Some(backend.clone())
+            } else {
+                None
+            },
+        )?;
+        if edit.watch {
+            let _ = game.watch();
+        }
+        if let Some(fps) = edit.fixed_fps {
+            game.fix_frame_rate(fps);
+        }
+        let session = crate::edit_session::EditSession::new(
+            game,
+            mcp,
+            project.root.clone(),
+            project.unbound_dir(),
+            args.target.clone(),
+            edit.watch,
+            width,
+            height,
+            headless_renderer,
+        );
+        return session.run_headless_loop();
+    }
+
+    if ime_supported {
+        unbound_app::initialize_ime();
+    }
+    let mut game =
+        unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
+    if edit.watch {
+        let _ = game.watch();
+    }
+    if let Some(fps) = edit.fixed_fps {
+        game.fix_frame_rate(fps);
+    }
+    let title = if project.settings.product_name.is_empty() {
+        "Unbound Edit".to_string()
+    } else {
+        format!("{} — Unbound Edit", project.settings.product_name)
+    };
+    let session = crate::edit_session::EditSession::new(
+        game,
+        mcp,
+        project.root.clone(),
+        project.unbound_dir(),
+        args.target.clone(),
+        edit.watch,
+        width,
+        height,
+        None,
+    );
+    unbound_app::run(
+        Box::new(session),
+        backend,
+        unbound_app::AppOptions {
+            title,
+            width: width.max(1) as u32,
+            height: height.max(1) as u32,
+            screenshot: None,
+            frames: None,
+            snapshots: Vec::new(),
+            shader_roots,
+            shader_compiler: Some(shader_compiler),
+            remote: None,
             mac_warp_measured: project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0),
             mac_pen_measured: project.version.measured_family()

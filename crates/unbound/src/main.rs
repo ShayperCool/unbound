@@ -2,6 +2,7 @@
 mod commands;
 mod declarations;
 mod doctor;
+mod edit_session;
 mod editor_launch;
 
 use clap::{Parser, Subcommand};
@@ -189,6 +190,50 @@ enum Command {
         /// starts gets its arguments (after `--`).
         #[arg(last = true)]
         editor_args: Vec<String>,
+    },
+    /// Open the project in Interactive Edit Mode with an optional Rust-hosted MCP server.
+    Edit {
+        #[command(flatten)]
+        project: ProjectArgs,
+        /// The scene to open at startup (`Assets/...`); the first build scene by default.
+        #[arg(long)]
+        scene: Option<String>,
+        /// Window (or headless viewport) size, `WIDTHxHEIGHT`.
+        #[arg(long)]
+        size: Option<String>,
+        /// Run without a window while keeping full offscreen GPU rendering and screenshots.
+        #[arg(long)]
+        headless: bool,
+        /// Serve MCP JSON-RPC 2.0 over stdin/stdout (newline-delimited; all logs go to stderr).
+        #[arg(long)]
+        mcp_stdio: bool,
+        /// Serve Streamable HTTP MCP JSON-RPC at `ADDRESS:PORT` (e.g. `127.0.0.1:7842` or `127.0.0.1:0`).
+        #[arg(long, value_name = "ADDRESS:PORT", num_args = 0..=1, default_missing_value = "127.0.0.1:7842")]
+        mcp_http: Option<String>,
+        /// Watch project files and auto-recompile scripts / refresh assets on edits (default: on).
+        #[arg(long, overrides_with = "no_watch")]
+        watch: bool,
+        /// Disable automatic file watching for edits.
+        #[arg(long)]
+        no_watch: bool,
+        /// Advance game time by exactly 1/FPS per frame for deterministic Play-mode stepping.
+        #[arg(long, value_name = "FPS")]
+        fixed_fps: Option<f64>,
+        /// Keep PlayerPrefs in this file instead of the Editor's own.
+        #[arg(long, value_name = "FILE")]
+        player_prefs: Option<PathBuf>,
+        /// Application.persistentDataPath in this directory instead of the Editor's.
+        #[arg(long, value_name = "DIR")]
+        persistent_data_path: Option<PathBuf>,
+        /// Run on the Vulkan graphics device.
+        #[arg(long, conflicts_with = "force_glcore")]
+        force_vulkan: bool,
+        /// Run on the OpenGL Core graphics device.
+        #[arg(long)]
+        force_glcore: bool,
+        /// Run with multithreaded rendering.
+        #[arg(long)]
+        force_gfx_mt: bool,
     },
     /// Compile the project's script assemblies.
     Compile {
@@ -452,6 +497,43 @@ fn main() -> anyhow::Result<()> {
                 force_gfx_mt,
                 virtual_players,
                 editor_args,
+            },
+        )),
+        Command::Edit {
+            project,
+            scene,
+            size,
+            headless,
+            mcp_stdio,
+            mcp_http,
+            watch,
+            no_watch,
+            fixed_fps,
+            player_prefs,
+            persistent_data_path,
+            force_vulkan,
+            force_glcore,
+            force_gfx_mt,
+        } => exit_after(commands::edit(
+            &project,
+            commands::EditArgs {
+                scene,
+                size,
+                headless,
+                mcp_stdio,
+                mcp_http,
+                watch: if no_watch { false } else { watch || true },
+                fixed_fps,
+                player_prefs,
+                persistent_data_path,
+                forced_device: if force_vulkan {
+                    Some(unbound_compat::GraphicsDevice::Vulkan)
+                } else if force_glcore {
+                    Some(unbound_compat::GraphicsDevice::OpenGLCore)
+                } else {
+                    None
+                },
+                force_gfx_mt,
             },
         )),
         Command::Facades { project } => commands::facades(&project),

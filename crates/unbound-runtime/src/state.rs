@@ -453,6 +453,12 @@ pub fn state() -> &'static RuntimeState {
     STATE.get().expect("the runtime state is not initialized")
 }
 
+/// Refreshes the native asset database (generating `.meta` files for new assets and rescanning
+/// external disk changes), returning the refreshed asset records.
+pub fn refresh_assets() -> Vec<serde_json::Value> {
+    STATE.get().map_or_else(Vec::new, |s| s.refresh_assets())
+}
+
 /// Persists the runtime import cache's file-hash index (`Imports/index.bin`) if dirty.
 /// `RuntimeState` lives in a process-global `OnceLock` whose `Drop` does not run at exit, so
 /// callers flush the index explicitly after startup and on shutdown.

@@ -229,14 +229,19 @@ pub fn start(device: GraphicsDevice) -> bool {
     true
 }
 
+/// The GPU device [`start`] made for the run's device (made now when none was), or `None` when
+/// its backend has no GPU that can draw it.
+pub fn try_take_started(device: GraphicsDevice) -> Option<RenderResources> {
+    let started = || STARTED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    started().or_else(|| {
+        start(device);
+        started()
+    })
+}
+
 /// The GPU device [`start`] made for the run's device (made now when none was).
 pub fn take_started(device: GraphicsDevice) -> RenderResources {
-    let started = || STARTED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    started()
-        .or_else(|| {
-            start(device);
-            started()
-        })
+    try_take_started(device)
         .unwrap_or_else(|| panic!("the {device} graphics device has no GPU that can draw it"))
 }
 

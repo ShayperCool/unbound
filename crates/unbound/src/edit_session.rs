@@ -1,0 +1,1152 @@
+//! Interactive Edit Mode (`unbound edit`) main-thread session driver and MCP command executor.
+//!
+//! Runs identically inside a live `winit` window (via [`unbound_app::FrameDriver`]) or headless
+//! with an offscreen GPU renderer (`--headless`), draining ordered MCP commands deterministically
+//! on the engine's main loop while keeping the Rust-hosted MCP server alive across Play transitions,
+//! script recompilation, and in-process domain reloads.
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, mpsc::SyncSender},
+    time::{Duration, Instant},
+};
+use unbound_mcp::{
+    CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
+    parse_nunit_xml,
+};
+use unbound_runtime::{FrameInput, Game};
+
+enum PendingOp {
+    WaitFrames {
+        remaining: u32,
+        started_frame: u32,
+        reply: SyncSender<ToolOutput>,
+    },
+    InputFrames {
+        remaining: u32,
+        summary: Value,
+        reply: SyncSender<ToolOutput>,
+    },
+    PlayStep {
+        remaining: u32,
+        reply: SyncSender<ToolOutput>,
+    },
+    WaitFor {
+        kind: String,
+        args: Value,
+        after_console_seq: u64,
+        deadline: Instant,
+        max_frames: u32,
+        frames_waited: u32,
+        reply: SyncSender<ToolOutput>,
+    },
+}
+
+pub struct EditSession {
+    game: Game,
+    mcp: McpServer,
+    project_root: PathBuf,
+    unbound_dir: PathBuf,
+    target: String,
+    watch: bool,
+    width: i32,
+    height: i32,
+    pending: Option<PendingOp>,
+    should_quit: bool,
+    last_status_sync: Instant,
+    _headless_renderer: Option<unbound_app::HeadlessRenderer>,
+}
+
+impl EditSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        game: Game,
+        mcp: McpServer,
+        project_root: PathBuf,
+        unbound_dir: PathBuf,
+        target: String,
+        watch: bool,
+        width: i32,
+        height: i32,
+        headless_renderer: Option<unbound_app::HeadlessRenderer>,
+    ) -> Self {
+        let mut session = Self {
+            game,
+            mcp,
+            project_root,
+            unbound_dir,
+            target,
+            watch,
+            width,
+            height,
+            pending: None,
+            should_quit: false,
+            last_status_sync: Instant::now() - Duration::from_secs(10),
+            _headless_renderer: headless_renderer,
+        };
+        session.sync_status_from_managed();
+        session.mcp.shared().set_phase(SessionPhase::Edit);
+        session
+    }
+
+    /// Runs the interactive headless Edit-mode main loop until `session_close`, stdin EOF,
+    /// or a game quit request.
+    pub fn run_headless_loop(mut self) -> Result<()> {
+        // Render one initial Edit frame so the GPU screen buffer and Edit camera are warm.
+        if !self.game.step_headless_frame(self.width, self.height) {
+            self.finish_shutdown();
+            return Ok(());
+        }
+        self.sync_status_from_managed();
+
+        while !self.should_quit && !self.mcp.shared().is_shutdown_requested() {
+            if self.pending.is_none() {
+                let is_playing = self.mcp.shared().snapshot().is_playing;
+                if is_playing {
+                    self.drain_commands();
+                } else {
+                    // In idle Edit mode, block briefly for immediate <1 ms MCP response with near-zero CPU.
+                    if let Some(cmd) = self.mcp.recv_timeout(Duration::from_millis(16)) {
+                        self.handle_command(cmd);
+                        self.drain_commands();
+                    }
+                }
+            }
+
+            if self.should_quit || self.mcp.shared().is_shutdown_requested() {
+                break;
+            }
+
+            self.poll_watch_and_compile();
+
+            if !self.game.step_headless_frame(self.width, self.height) {
+                self.should_quit = true;
+                break;
+            }
+
+            self.advance_pending_after_frame();
+            if self.last_status_sync.elapsed() >= Duration::from_millis(250) {
+                self.sync_status_from_managed();
+            }
+        }
+
+        self.finish_shutdown();
+        Ok(())
+    }
+
+    fn finish_shutdown(&mut self) {
+        self.mcp.shared().set_phase(SessionPhase::ShuttingDown);
+        if let Some(op) = self.pending.take() {
+            let reply = match op {
+                PendingOp::WaitFrames { reply, .. }
+                | PendingOp::InputFrames { reply, .. }
+                | PendingOp::PlayStep { reply, .. }
+                | PendingOp::WaitFor { reply, .. } => reply,
+            };
+            let _ = reply.send(ToolOutput::Error {
+                code: "shutting_down".into(),
+                message: "Edit session shut down before the operation completed.".into(),
+                stack_trace: None,
+                phase: SessionPhase::ShuttingDown.as_str().into(),
+                details: None,
+            });
+        }
+        unbound_runtime::set_log_sink(None);
+        self.game.shutdown();
+        self.mcp.shutdown();
+    }
+
+    fn drain_commands(&mut self) {
+        while self.pending.is_none() && !self.should_quit {
+            let Some(cmd) = self.mcp.try_recv() else {
+                break;
+            };
+            self.handle_command(cmd);
+        }
+    }
+
+    fn poll_watch_and_compile(&mut self) {
+        if self.pending.is_some() || self.should_quit {
+            return;
+        }
+        let is_playing = self.mcp.shared().snapshot().is_playing;
+        let (compile_req, reload_req) = self.game.take_pending_compile_request();
+        let watched = if self.watch {
+            self.game.poll_watcher_changes()
+        } else {
+            None
+        };
+
+        let scripts_changed = watched
+            .as_ref()
+            .is_some_and(|c| !c.scripts.is_empty() || c.graph);
+        let content_changed = watched.as_ref().is_some_and(|c| !c.content.is_empty());
+
+        if content_changed && !is_playing {
+            let _ = self.exec_managed_raw("asset_refresh", json!({}));
+        }
+
+        if (scripts_changed || compile_req || reload_req) && !is_playing {
+            let _ = self.run_compile_and_reload(true, reload_req);
+        }
+    }
+
+    fn advance_pending_after_frame(&mut self) {
+        let Some(op) = self.pending.take() else {
+            return;
+        };
+        match op {
+            PendingOp::WaitFrames {
+                mut remaining,
+                started_frame,
+                reply,
+            } => {
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    let current = self.game.frame_count();
+                    self.sync_status_from_managed();
+                    let _ = reply.send(ToolOutput::Json(json!({
+                        "waitedFrames": current.saturating_sub(started_frame),
+                        "frameCount": current,
+                    })));
+                } else {
+                    self.pending = Some(PendingOp::WaitFrames {
+                        remaining,
+                        started_frame,
+                        reply,
+                    });
+                }
+            }
+            PendingOp::InputFrames {
+                mut remaining,
+                summary,
+                reply,
+            } => {
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    let _ = reply.send(ToolOutput::Json(summary));
+                } else {
+                    self.pending = Some(PendingOp::InputFrames {
+                        remaining,
+                        summary,
+                        reply,
+                    });
+                }
+            }
+            PendingOp::PlayStep {
+                mut remaining,
+                reply,
+            } => {
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    self.sync_status_from_managed();
+                    let _ = reply.send(ToolOutput::Json(json!({
+                        "stepped": true,
+                        "frameCount": self.game.frame_count(),
+                        "isPaused": self.mcp.shared().snapshot().is_paused,
+                    })));
+                } else {
+                    // Request one more step on the managed side before the next frame.
+                    let _ = self.exec_managed_raw("play_step", json!({}));
+                    self.pending = Some(PendingOp::PlayStep { remaining, reply });
+                }
+            }
+            PendingOp::WaitFor {
+                kind,
+                args,
+                after_console_seq,
+                deadline,
+                max_frames,
+                mut frames_waited,
+                reply,
+            } => {
+                frames_waited += 1;
+                match self.evaluate_wait_for(&kind, &args, after_console_seq) {
+                    Ok(Some(match_val)) => {
+                        self.sync_status_from_managed();
+                        let _ = reply.send(ToolOutput::Json(json!({
+                            "matched": true,
+                            "kind": kind,
+                            "framesWaited": frames_waited,
+                            "match": match_val,
+                        })));
+                    }
+                    Ok(None) => {
+                        if frames_waited >= max_frames || Instant::now() >= deadline {
+                            let _ = reply.send(ToolOutput::Error {
+                                code: "timeout".into(),
+                                message: format!(
+                                    "wait_for '{kind}' did not match within {frames_waited} frame(s)."
+                                ),
+                                stack_trace: None,
+                                phase: self.mcp.shared().phase().as_str().into(),
+                                details: Some(json!({ "framesWaited": frames_waited })),
+                            });
+                        } else {
+                            self.pending = Some(PendingOp::WaitFor {
+                                kind,
+                                args,
+                                after_console_seq,
+                                deadline,
+                                max_frames,
+                                frames_waited,
+                                reply,
+                            });
+                        }
+                    }
+                    Err(err_output) => {
+                        let _ = reply.send(err_output);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_command(&mut self, cmd: McpCommand) {
+        let McpCommand {
+            tool,
+            arguments,
+            reply,
+        } = cmd;
+
+        match tool.as_str() {
+            "wait_frames" => {
+                let frames = arguments
+                    .get("frames")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 10_000) as u32;
+                self.pending = Some(PendingOp::WaitFrames {
+                    remaining: frames,
+                    started_frame: self.game.frame_count(),
+                    reply,
+                });
+            }
+            "wait_for" => self.start_wait_for(arguments, reply),
+            "input_mouse" => self.handle_input_mouse(arguments, reply),
+            "input_key" => self.handle_input_key(arguments, reply),
+            "input_text" => self.handle_input_text(arguments, reply),
+            "scripts_compile" => {
+                let reload = arguments
+                    .get("reload")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let force = arguments
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let out = self.run_compile_and_reload(reload, force);
+                let _ = reply.send(out);
+            }
+            "tests_run" => self.spawn_tests_run(arguments, reply),
+            "play_enter" => {
+                self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
+                let out = self.exec_managed_tool(&tool, &arguments);
+                self.sync_status_from_managed();
+                let _ = reply.send(out);
+            }
+            "play_stop" => {
+                self.mcp.shared().set_phase(SessionPhase::ExitingPlay);
+                let out = self.exec_managed_tool(&tool, &arguments);
+                self.sync_status_from_managed();
+                let _ = reply.send(out);
+            }
+            "play_step" => {
+                let frames = arguments
+                    .get("frames")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 1000) as u32;
+                let out = self.exec_managed_tool("play_step", &arguments);
+                match out {
+                    ToolOutput::Error { .. } => {
+                        let _ = reply.send(out);
+                    }
+                    _ => {
+                        self.pending = Some(PendingOp::PlayStep {
+                            remaining: frames,
+                            reply,
+                        });
+                    }
+                }
+            }
+            "session_close" => {
+                let out = self.exec_managed_tool("session_close", &arguments);
+                let closed = matches!(
+                    &out,
+                    ToolOutput::Json(v) if v.get("closed").and_then(|c| c.as_bool()) == Some(true)
+                );
+                if closed {
+                    self.mcp.shared().set_phase(SessionPhase::ShuttingDown);
+                    self.should_quit = true;
+                }
+                let _ = reply.send(out);
+            }
+            _ => {
+                let out = self.exec_managed_tool(&tool, &arguments);
+                if matches!(
+                    tool.as_str(),
+                    "play_pause"
+                        | "play_resume"
+                        | "scene_new"
+                        | "scene_open"
+                        | "scene_close"
+                        | "scene_set_active"
+                        | "scene_save"
+                        | "scene_save_as"
+                        | "scene_save_all"
+                        | "editor_camera_set"
+                        | "editor_camera_focus"
+                        | "undo"
+                        | "redo"
+                        | "gameobject_create"
+                        | "gameobject_delete"
+                        | "gameobject_duplicate"
+                ) {
+                    self.sync_status_from_managed();
+                }
+                let _ = reply.send(out);
+            }
+        }
+    }
+
+    fn start_wait_for(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+        let Some(kind) = args
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            let _ = reply.send(ToolOutput::Error {
+                code: "invalid_argument".into(),
+                message: "wait_for requires string parameter 'kind' ('object_exists' | 'object_missing' | 'property' | 'console_log').".into(),
+                stack_trace: None,
+                phase: self.mcp.shared().phase().as_str().into(),
+                details: None,
+            });
+            return;
+        };
+
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5_000)
+            .clamp(10, 120_000);
+        let max_frames = args
+            .get("maxFrames")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(600)
+            .clamp(1, 60_000) as u32;
+        let include_existing_logs = args
+            .get("includeExisting")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let after_console_seq = if include_existing_logs {
+            0
+        } else {
+            self.mcp.shared().latest_console_seq()
+        };
+
+        match self.evaluate_wait_for(&kind, &args, after_console_seq) {
+            Ok(Some(match_val)) => {
+                let _ = reply.send(ToolOutput::Json(json!({
+                    "matched": true,
+                    "kind": kind,
+                    "framesWaited": 0,
+                    "match": match_val,
+                })));
+            }
+            Ok(None) => {
+                self.pending = Some(PendingOp::WaitFor {
+                    kind,
+                    args,
+                    after_console_seq,
+                    deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                    max_frames,
+                    frames_waited: 0,
+                    reply,
+                });
+            }
+            Err(err_output) => {
+                let _ = reply.send(err_output);
+            }
+        }
+    }
+
+    fn evaluate_wait_for(
+        &self,
+        kind: &str,
+        args: &Value,
+        after_console_seq: u64,
+    ) -> std::result::Result<Option<Value>, ToolOutput> {
+        if kind == "console_log" {
+            let pattern = args
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+            let levels: Option<Vec<ConsoleLevel>> =
+                args.get("levels").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().and_then(ConsoleLevel::parse))
+                        .collect()
+                });
+            match self.mcp.shared().matches_console_since(
+                after_console_seq,
+                levels.as_deref(),
+                pattern,
+                use_regex,
+            ) {
+                Ok(Some(entry)) => Ok(Some(serde_json::to_value(entry).unwrap_or(Value::Null))),
+                Ok(None) => Ok(None),
+                Err(msg) => Err(ToolOutput::Error {
+                    code: "invalid_argument".into(),
+                    message: msg,
+                    stack_trace: None,
+                    phase: self.mcp.shared().phase().as_str().into(),
+                    details: None,
+                }),
+            }
+        } else {
+            let out = self.exec_managed_tool("_wait_for_probe", args);
+            match out {
+                ToolOutput::Json(val) => {
+                    if val.get("satisfied").and_then(|v| v.as_bool()) == Some(true) {
+                        Ok(Some(val))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                ToolOutput::Error { .. } => Err(out),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    fn handle_input_mouse(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+        let Some(action) = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            let _ = reply.send(self.error_out(
+                "invalid_argument",
+                "input_mouse requires 'action' ('move' | 'down' | 'up' | 'click' | 'drag' | 'scroll').",
+            ));
+            return;
+        };
+        let button = args.get("button").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        let x = args.get("x").and_then(|v| v.as_f64()).map(|v| v as f32);
+        let y = args.get("y").and_then(|v| v.as_f64()).map(|v| v as f32);
+
+        let frames_to_run = match action.as_str() {
+            "move" => {
+                let (Some(mx), Some(my)) = (x, y) else {
+                    let _ =
+                        reply.send(self.error_out(
+                            "invalid_argument",
+                            "input_mouse move requires 'x' and 'y'.",
+                        ));
+                    return;
+                };
+                self.game.inject_mouse_move(0, mx, my);
+                1
+            }
+            "down" => {
+                if let (Some(mx), Some(my)) = (x, y) {
+                    self.game.inject_mouse_move(0, mx, my);
+                }
+                self.game.inject_mouse_button(0, button, true);
+                1
+            }
+            "up" => {
+                if let (Some(mx), Some(my)) = (x, y) {
+                    self.game.inject_mouse_move(0, mx, my);
+                }
+                self.game.inject_mouse_button(0, button, false);
+                1
+            }
+            "click" => {
+                if let (Some(mx), Some(my)) = (x, y) {
+                    self.game.inject_mouse_move(0, mx, my);
+                }
+                self.game.inject_mouse_button(0, button, true);
+                self.game.inject_mouse_button(1, button, false);
+                2
+            }
+            "drag" => {
+                let (Some(sx), Some(sy)) = (x, y) else {
+                    let _ = reply.send(self.error_out(
+                        "invalid_argument",
+                        "input_mouse drag requires start 'x' and 'y'.",
+                    ));
+                    return;
+                };
+                let (Some(ex), Some(ey)) = (
+                    args.get("toX").and_then(|v| v.as_f64()).map(|v| v as f32),
+                    args.get("toY").and_then(|v| v.as_f64()).map(|v| v as f32),
+                ) else {
+                    let _ = reply.send(self.error_out(
+                        "invalid_argument",
+                        "input_mouse drag requires 'toX' and 'toY'.",
+                    ));
+                    return;
+                };
+                let steps = args
+                    .get("steps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5)
+                    .clamp(1, 120) as u32;
+                self.game.inject_mouse_move(0, sx, sy);
+                self.game.inject_mouse_button(0, button, true);
+                for s in 1..=steps {
+                    let t = s as f32 / steps as f32;
+                    let ix = sx + (ex - sx) * t;
+                    let iy = sy + (ey - sy) * t;
+                    self.game.inject_mouse_move(s, ix, iy);
+                }
+                self.game.inject_mouse_button(steps + 1, button, false);
+                steps + 2
+            }
+            "scroll" => {
+                let dx = args.get("deltaX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let dy = args.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                if let (Some(mx), Some(my)) = (x, y) {
+                    self.game.inject_mouse_move(0, mx, my);
+                }
+                self.game.inject_mouse_scroll(0, dx, dy);
+                1
+            }
+            other => {
+                let _ = reply.send(self.error_out(
+                    "invalid_argument",
+                    &format!("Unknown input_mouse action '{other}'."),
+                ));
+                return;
+            }
+        };
+
+        self.pending = Some(PendingOp::InputFrames {
+            remaining: frames_to_run,
+            summary: json!({
+                "ok": true,
+                "action": action,
+                "frames": frames_to_run,
+            }),
+            reply,
+        });
+    }
+
+    fn handle_input_key(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+        let Some(action) = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            let _ = reply.send(self.error_out(
+                "invalid_argument",
+                "input_key requires 'action' ('down' | 'up' | 'press').",
+            ));
+            return;
+        };
+        let Some(key) = args.get("key").and_then(|v| v.as_str()) else {
+            let _ =
+                reply.send(self.error_out("invalid_argument", "input_key requires 'key' name."));
+            return;
+        };
+        let hold_frames = args
+            .get("holdFrames")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 120) as u32;
+
+        let frames_to_run = match action.as_str() {
+            "down" => {
+                if let Err(e) = self.game.inject_key(0, key, true) {
+                    let _ = reply.send(self.error_out("invalid_argument", &e.to_string()));
+                    return;
+                }
+                1
+            }
+            "up" => {
+                if let Err(e) = self.game.inject_key(0, key, false) {
+                    let _ = reply.send(self.error_out("invalid_argument", &e.to_string()));
+                    return;
+                }
+                1
+            }
+            "press" => {
+                if let Err(e) = self.game.inject_key(0, key, true) {
+                    let _ = reply.send(self.error_out("invalid_argument", &e.to_string()));
+                    return;
+                }
+                if let Err(e) = self.game.inject_key(hold_frames, key, false) {
+                    let _ = reply.send(self.error_out("invalid_argument", &e.to_string()));
+                    return;
+                }
+                hold_frames + 1
+            }
+            other => {
+                let _ = reply.send(self.error_out(
+                    "invalid_argument",
+                    &format!("Unknown input_key action '{other}'."),
+                ));
+                return;
+            }
+        };
+
+        self.pending = Some(PendingOp::InputFrames {
+            remaining: frames_to_run,
+            summary: json!({
+                "ok": true,
+                "action": action,
+                "key": key,
+                "frames": frames_to_run,
+            }),
+            reply,
+        });
+    }
+
+    fn handle_input_text(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+        let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
+            let _ = reply
+                .send(self.error_out("invalid_argument", "input_text requires string 'text'."));
+            return;
+        };
+        self.game.inject_text(0, text);
+        self.pending = Some(PendingOp::InputFrames {
+            remaining: 1,
+            summary: json!({
+                "ok": true,
+                "text": text,
+                "frames": 1,
+            }),
+            reply,
+        });
+    }
+
+    fn run_compile_and_reload(&mut self, reload: bool, force: bool) -> ToolOutput {
+        let prev_phase = self.mcp.shared().phase();
+        self.mcp.shared().set_phase(SessionPhase::Compiling);
+        self.mcp.shared().update_snapshot(|snap| {
+            snap.compile.status = "compiling".into();
+        });
+
+        let result = self.game.edit_compile_and_reload(reload, force);
+        match result {
+            Ok(val) => {
+                let status_str = val
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("succeeded");
+                let error_count =
+                    val.get("errorCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let warning_count = val
+                    .get("warningCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let duration_ms = val.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                let diagnostics: Vec<CompileDiagnostic> = val
+                    .get("diagnostics")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+
+                self.mcp.shared().update_snapshot(|snap| {
+                    snap.compile = CompileState {
+                        status: if error_count > 0 {
+                            "failed".into()
+                        } else {
+                            "succeeded".into()
+                        },
+                        error_count,
+                        warning_count,
+                        diagnostics,
+                        last_duration_ms: duration_ms,
+                    };
+                });
+                self.sync_status_from_managed();
+                if self.mcp.shared().phase().is_busy() {
+                    self.mcp.shared().set_phase(prev_phase);
+                }
+                if status_str == "compile-errors" {
+                    ToolOutput::Json(val)
+                } else {
+                    ToolOutput::Json(val)
+                }
+            }
+            Err(e) => {
+                self.mcp.shared().update_snapshot(|snap| {
+                    snap.compile.status = "failed".into();
+                });
+                self.sync_status_from_managed();
+                if self.mcp.shared().phase().is_busy() {
+                    self.mcp.shared().set_phase(prev_phase);
+                }
+                self.error_out("compile_failed", &format!("{e:#}"))
+            }
+        }
+    }
+
+    fn spawn_tests_run(&self, args: Value, reply: SyncSender<ToolOutput>) {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("EditMode")
+            .to_string();
+        let platform = match mode.to_ascii_lowercase().as_str() {
+            "editmode" | "editor" => "EditMode".to_string(),
+            "playmode" | "play" => "PlayMode".to_string(),
+            other => {
+                let _ = reply.send(self.error_out(
+                    "invalid_argument",
+                    &format!("tests_run 'mode' must be 'EditMode' or 'PlayMode', got '{other}'."),
+                ));
+                return;
+            }
+        };
+
+        let filter = args
+            .get("filter")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let category = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let assembly_names = args
+            .get("assemblyNames")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let project_root = self.project_root.clone();
+        let unbound_dir = self.unbound_dir.clone();
+        let target = self.target.clone();
+        let phase_str = self.mcp.shared().phase().as_str().to_string();
+
+        std::thread::Builder::new()
+            .name("unbound-mcp-tests".into())
+            .spawn(move || {
+                let out = run_tests_subprocess(
+                    &project_root,
+                    &unbound_dir,
+                    &target,
+                    &platform,
+                    filter.as_deref(),
+                    category.as_deref(),
+                    assembly_names.as_deref(),
+                    &phase_str,
+                );
+                let _ = reply.send(out);
+            })
+            .ok();
+    }
+
+    fn exec_managed_raw(&self, tool: &str, arguments: Value) -> Result<Vec<u8>> {
+        let payload = serde_json::to_vec(&json!({
+            "tool": tool,
+            "arguments": arguments,
+        }))?;
+        self.game.call_managed_raw("mcp-exec", &payload)
+    }
+
+    fn exec_managed_tool(&self, tool: &str, arguments: &Value) -> ToolOutput {
+        let payload = match serde_json::to_vec(&json!({
+            "tool": tool,
+            "arguments": arguments,
+        })) {
+            Ok(p) => p,
+            Err(e) => return self.error_out("serialization_error", &e.to_string()),
+        };
+
+        let raw = match self.game.call_managed_raw("mcp-exec", &payload) {
+            Ok(bytes) => bytes,
+            Err(e) => return self.error_out("managed_bridge_error", &format!("{e:#}")),
+        };
+
+        let parsed: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return self.error_out(
+                    "invalid_managed_response",
+                    &format!("Managed bridge returned invalid JSON: {e}"),
+                );
+            }
+        };
+
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(b64) = parsed.get("imageBase64").and_then(|v| v.as_str()) {
+                let mime = parsed
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image/png")
+                    .to_string();
+                let metadata = parsed.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                return ToolOutput::Image {
+                    mime_type: mime,
+                    data_base64: b64.to_string(),
+                    metadata,
+                };
+            }
+            return ToolOutput::Json(parsed.get("result").cloned().unwrap_or_else(|| json!({})));
+        }
+
+        let err = parsed.get("error");
+        let code = err
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("error")
+            .to_string();
+        let message = err
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown managed error")
+            .to_string();
+        let stack_trace = err
+            .and_then(|e| e.get("stackTrace"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let details = err.and_then(|e| e.get("details")).cloned();
+        let phase = err
+            .and_then(|e| e.get("phase"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| self.mcp.shared().phase().as_str())
+            .to_string();
+        ToolOutput::Error {
+            code,
+            message,
+            stack_trace,
+            phase,
+            details,
+        }
+    }
+
+    fn sync_status_from_managed(&mut self) {
+        self.last_status_sync = Instant::now();
+        let Ok(raw) = self.game.call_managed_raw("mcp-status", b"{}") else {
+            return;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+            return;
+        };
+        let is_playing = val
+            .get("isPlaying")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_paused = val
+            .get("isPaused")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let generation = val
+            .get("sessionGeneration")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        let open_scenes = val
+            .get("openScenes")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let undo = val.get("undo").cloned().unwrap_or_else(|| json!({}));
+        let editor_camera = val
+            .get("editorCamera")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let next_phase = if self.should_quit {
+            SessionPhase::ShuttingDown
+        } else if is_playing {
+            if is_paused {
+                SessionPhase::Paused
+            } else {
+                SessionPhase::Play
+            }
+        } else {
+            SessionPhase::Edit
+        };
+
+        self.mcp.shared().update_snapshot(|snap| {
+            snap.phase = next_phase;
+            snap.mode = match next_phase {
+                SessionPhase::Play => "Play".into(),
+                SessionPhase::Paused => "Paused".into(),
+                _ => "Edit".into(),
+            };
+            snap.is_playing = is_playing;
+            snap.is_paused = is_paused;
+            snap.session_generation = generation;
+            snap.open_scenes = open_scenes;
+            snap.undo = undo;
+            snap.editor_camera = editor_camera;
+        });
+        self.mcp.shared().set_phase(next_phase);
+    }
+
+    fn error_out(&self, code: &str, message: &str) -> ToolOutput {
+        ToolOutput::Error {
+            code: code.into(),
+            message: message.into(),
+            stack_trace: None,
+            phase: self.mcp.shared().phase().as_str().into(),
+            details: None,
+        }
+    }
+}
+
+impl unbound_app::FrameDriver for EditSession {
+    fn frame(&mut self, input: &FrameInput) -> bool {
+        if self.should_quit || self.mcp.shared().is_shutdown_requested() {
+            return false;
+        }
+        if self.pending.is_none() {
+            self.drain_commands();
+        }
+        if self.should_quit || self.mcp.shared().is_shutdown_requested() {
+            return false;
+        }
+        self.poll_watch_and_compile();
+        if !self.game.frame(input) {
+            self.should_quit = true;
+            return false;
+        }
+        self.advance_pending_after_frame();
+        if self.last_status_sync.elapsed() >= Duration::from_millis(250) {
+            self.sync_status_from_managed();
+        }
+        !self.should_quit && !self.mcp.shared().is_shutdown_requested()
+    }
+
+    fn shutdown(&mut self) {
+        self.finish_shutdown();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tests_subprocess(
+    project_root: &PathBuf,
+    unbound_dir: &PathBuf,
+    target: &str,
+    platform: &str,
+    filter: Option<&str>,
+    category: Option<&str>,
+    assembly_names: Option<&str>,
+    phase: &str,
+) -> ToolOutput {
+    let exe = match std::env::current_exe().context("locate unbound executable") {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput::Error {
+                code: "test_run_failed".into(),
+                message: e.to_string(),
+                stack_trace: None,
+                phase: phase.into(),
+                details: None,
+            };
+        }
+    };
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let results_dir = unbound_dir.join("TestResults");
+    let _ = std::fs::create_dir_all(&results_dir);
+    let xml_path = results_dir.join(format!("mcp-{platform}-{stamp}.xml"));
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("test")
+        .arg("-p")
+        .arg(project_root)
+        .arg("--target")
+        .arg(target)
+        .arg("--platform")
+        .arg(platform)
+        .arg("--results")
+        .arg(&xml_path);
+    if let Some(f) = filter {
+        if !f.is_empty() {
+            cmd.arg("--filter").arg(f);
+        }
+    }
+    if let Some(c) = category {
+        if !c.is_empty() {
+            cmd.arg("--category").arg(c);
+        }
+    }
+    if let Some(a) = assembly_names {
+        if !a.is_empty() {
+            cmd.arg("--assembly-names").arg(a);
+        }
+    }
+
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            return ToolOutput::Error {
+                code: "test_run_failed".into(),
+                message: format!("Failed to launch `unbound test`: {e}"),
+                stack_trace: None,
+                phase: phase.into(),
+                details: None,
+            };
+        }
+    };
+
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stderr_tail = String::from_utf8_lossy(&output.stderr);
+    let stdout_tail = String::from_utf8_lossy(&output.stdout);
+
+    if xml_path.exists() {
+        let xml_text = std::fs::read_to_string(&xml_path);
+        let _ = std::fs::remove_file(&xml_path);
+        match xml_text
+            .and_then(|t| parse_nunit_xml(&t).map_err(|e| std::io::Error::other(e.to_string())))
+        {
+            Ok(report) => {
+                return ToolOutput::Json(json!({
+                    "mode": platform,
+                    "exitCode": exit_code,
+                    "result": report.result,
+                    "total": report.total,
+                    "passed": report.passed,
+                    "failed": report.failed,
+                    "skipped": report.skipped,
+                    "inconclusive": report.inconclusive,
+                    "duration": report.duration,
+                    "tests": report.test_cases,
+                }));
+            }
+            Err(e) => {
+                return ToolOutput::Error {
+                    code: "test_parse_failed".into(),
+                    message: format!("Failed to parse NUnit XML results: {e}"),
+                    stack_trace: None,
+                    phase: phase.into(),
+                    details: Some(json!({ "exitCode": exit_code })),
+                };
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&xml_path);
+    ToolOutput::Error {
+        code: "test_run_failed".into(),
+        message: format!(
+            "`unbound test --platform {platform}` exited with code {exit_code} without producing NUnit XML results."
+        ),
+        stack_trace: None,
+        phase: phase.into(),
+        details: Some(json!({
+            "exitCode": exit_code,
+            "stdout": stdout_tail.chars().rev().take(4000).collect::<String>().chars().rev().collect::<String>(),
+            "stderr": stderr_tail.chars().rev().take(4000).collect::<String>().chars().rev().collect::<String>(),
+        })),
+    }
+}
+
+/// Installs the global log sink forwarding every Unity `Debug.Log*` message into the
+/// Rust-owned `ConsoleBuffer` inside `McpServer::shared()`.
+pub fn install_console_sink(shared: Arc<unbound_mcp::SharedState>) {
+    unbound_runtime::set_log_sink(Some(Arc::new(move |level, text| {
+        shared.push_log(level, text);
+    })));
+}
