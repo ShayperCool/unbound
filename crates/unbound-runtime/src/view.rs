@@ -472,6 +472,39 @@ mod tests {
         );
         assert!(existing.join("Library/PackageCache").is_dir());
 
+        // (c) On a case-insensitive volume, a lowercase `library/` folder is still skipped and
+        // never linked into ProjectView as a cycle.
+        if existing.join("ASSETS").exists() {
+            let lower = base.join("lower");
+            std::fs::create_dir_all(lower.join("Assets")).unwrap();
+            std::fs::create_dir_all(lower.join("Packages")).unwrap();
+            std::fs::create_dir_all(lower.join("ProjectSettings")).unwrap();
+            std::fs::create_dir_all(lower.join("library")).unwrap();
+            std::fs::write(lower.join("library/unity.txt"), "Unity's").unwrap();
+            std::fs::write(
+                lower.join("Packages/manifest.json"),
+                r#"{"dependencies":{}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                lower.join("ProjectSettings/ProjectVersion.txt"),
+                "m_EditorVersion: 6000.0.71f1\n",
+            )
+            .unwrap();
+            let project = Project::open(&lower).unwrap();
+            let view = build(&project).unwrap();
+            let view_lib = view.join("Library");
+            assert_eq!(
+                view_lib.canonicalize().unwrap(),
+                lower
+                    .join("Library/Unbound/Library")
+                    .canonicalize()
+                    .unwrap()
+            );
+            assert!(!view_lib.join("Unbound").exists());
+            assert!(!view_lib.join("unity.txt").exists());
+        }
+
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
