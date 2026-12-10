@@ -81,7 +81,12 @@ pub fn load_plugins(names: &[String]) {
         if loaded.iter().any(|p| p.name == *name) {
             continue;
         }
-        // SAFETY: Loading a packaged shared library from the APK's native library directory.
+        // Prefer loading through Java's `System.loadLibrary` on the app's `ClassLoader` so ART
+        // invokes `JNI_OnLoad` with the application ClassLoader active (allowing `FindClass` to
+        // resolve app and SDK classes) and without running `JNI_OnLoad` twice.
+        let loaded_via_java = crate::jni_bridge::load_native_library_via_java(name);
+        // SAFETY: Loading (or retrieving the already-loaded handle of) a packaged shared library
+        // from the APK's native library directory.
         let lib = match unsafe { Library::new(name) } {
             Ok(lib) => lib,
             Err(err) => {
@@ -91,14 +96,16 @@ pub fn load_plugins(names: &[String]) {
                 continue;
             }
         };
-        let jni_on_load = unsafe { lib.get::<JniOnLoadFn>(b"JNI_OnLoad\0").ok().map(|s| *s) };
-        if let Some(on_load) = jni_on_load
-            && !vm.is_null()
-        {
-            let version = unsafe { on_load(vm, std::ptr::null_mut()) };
-            crate::android_log_info(&format!(
-                "Unbound: invoked JNI_OnLoad for {name} (version=0x{version:x})"
-            ));
+        if !loaded_via_java {
+            let jni_on_load = unsafe { lib.get::<JniOnLoadFn>(b"JNI_OnLoad\0").ok().map(|s| *s) };
+            if let Some(on_load) = jni_on_load
+                && !vm.is_null()
+            {
+                let version = unsafe { on_load(vm, std::ptr::null_mut()) };
+                crate::android_log_info(&format!(
+                    "Unbound: invoked JNI_OnLoad for {name} (version=0x{version:x})"
+                ));
+            }
         }
         let load_fn = unsafe {
             lib.get::<UnityPluginLoadFn>(b"UnityPluginLoad\0")

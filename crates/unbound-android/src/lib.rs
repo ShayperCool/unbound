@@ -280,6 +280,10 @@ mod app_loop {
     /// Native entry point invoked by `android.app.NativeActivity` / `UnityPlayerActivity`.
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
+        std::panic::set_hook(Box::new(|info| {
+            let bt = std::backtrace::Backtrace::force_capture();
+            crate::android_log_error(&format!("Unbound panic: {info}\n{bt}"));
+        }));
         jni_bridge::register_from_android_app(app.vm_as_ptr(), app.activity_as_ptr());
         let manifest = load_android_manifest(&app);
         crate::android_log_info(&format!(
