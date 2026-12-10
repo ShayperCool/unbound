@@ -683,6 +683,80 @@ pub unsafe extern "C" fn unbound_android_free_buffer(buf: NativeBuffer) {
     }
 }
 
+/// Dilates opaque RGB colors into adjacent `alpha == 0` pixels (2-pass 8-neighbor bleed)
+/// for uncompressed straight-alpha sprites so GPU bilinear filtering does not bleed black halos.
+fn dilate_transparent_edges_rgba8(rgba: &mut [u8], width: u32, height: u32) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return;
+    }
+    let mut has_transparent = false;
+    let mut has_opaque = false;
+    for px in rgba.chunks_exact(4) {
+        if px[3] == 0 {
+            has_transparent = true;
+        } else {
+            has_opaque = true;
+        }
+        if has_transparent && has_opaque {
+            break;
+        }
+    }
+    if !has_transparent || !has_opaque {
+        return;
+    }
+    let mut filled = vec![false; w * h];
+    for i in 0..(w * h) {
+        filled[i] = rgba[i * 4 + 3] != 0;
+    }
+    let mut next_filled = filled.clone();
+    let mut src_rgb = vec![0u8; w * h * 3];
+    for _pass in 0..2 {
+        for i in 0..(w * h) {
+            src_rgb[i * 3] = rgba[i * 4];
+            src_rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            src_rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        let mut changed = false;
+        for y in 0..h {
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            for x in 0..w {
+                let idx = y * w + x;
+                if filled[idx] {
+                    continue;
+                }
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                let (mut sr, mut sg, mut sb, mut count) = (0u32, 0u32, 0u32, 0u32);
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let nidx = ny * w + nx;
+                        if filled[nidx] {
+                            sr += u32::from(src_rgb[nidx * 3]);
+                            sg += u32::from(src_rgb[nidx * 3 + 1]);
+                            sb += u32::from(src_rgb[nidx * 3 + 2]);
+                            count += 1;
+                        }
+                    }
+                }
+                if count > 0 {
+                    rgba[idx * 4] = (sr / count) as u8;
+                    rgba[idx * 4 + 1] = (sg / count) as u8;
+                    rgba[idx * 4 + 2] = (sb / count) as u8;
+                    next_filled[idx] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        filled.copy_from_slice(&next_filled);
+    }
+}
+
 /// Imports a packed texture asset by GUID (uploading host-compressed `.utex` ETC2/ASTC blocks
 /// directly to the GPU when present, otherwise decoding PNG/JPG/TGA/BMP/GIF to RGBA8) and fills
 /// `out_info` matching `Native.ImportTexture`.
@@ -735,9 +809,14 @@ pub unsafe extern "C" fn unbound_android_import_texture(
                 },
             )
         } else {
-            let Some((w, h, _, rgba_bottom_up)) = decode_image_bytes_bottom_up(&file_bytes) else {
+            let Some((w, h, is_jpeg, mut rgba_bottom_up)) =
+                decode_image_bytes_bottom_up(&file_bytes)
+            else {
                 return 1;
             };
+            if !is_jpeg && meta.map(|m| m.alpha_is_transparency).unwrap_or(false) {
+                dilate_transparent_edges_rgba8(&mut rgba_bottom_up, w, h);
+            }
             let srgb = meta.map(|m| m.srgb).unwrap_or(true);
             (
                 w,
@@ -1845,6 +1924,23 @@ mod android_coreclr {
         build_scenes: Vec<BootSceneJson<'a>>,
         assemblies: Vec<BootAssemblyJson<'a>>,
         preloaded_assets: Vec<BootPreloadedAssetJson<'a>>,
+        tags: &'a [String],
+        layers: &'a [String],
+        sorting_layers: Vec<BootSortingLayerJson<'a>>,
+        fixed_delta_time: f32,
+        maximum_delta_time: f32,
+        time_scale: f32,
+        color_space: i32,
+        transparency_sort_mode: i32,
+        transparency_sort_axis: [f32; 3],
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BootSortingLayerJson<'a> {
+        name: &'a str,
+        id: i32,
+        locked: bool,
     }
 
     #[derive(Serialize)]
@@ -2332,6 +2428,23 @@ mod android_coreclr {
                         file_id: p.file_id,
                     })
                     .collect(),
+                tags: &manifest.tags,
+                layers: &manifest.layers,
+                sorting_layers: manifest
+                    .sorting_layers
+                    .iter()
+                    .map(|l| BootSortingLayerJson {
+                        name: &l.name,
+                        id: l.id,
+                        locked: l.locked,
+                    })
+                    .collect(),
+                fixed_delta_time: manifest.fixed_delta_time,
+                maximum_delta_time: manifest.maximum_delta_time,
+                time_scale: manifest.time_scale,
+                color_space: manifest.color_space,
+                transparency_sort_mode: manifest.transparency_sort_mode,
+                transparency_sort_axis: manifest.transparency_sort_axis,
             };
             let cfg_bytes = serde_json::to_vec(&cfg)?;
             let status = unsafe { init_fn(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };

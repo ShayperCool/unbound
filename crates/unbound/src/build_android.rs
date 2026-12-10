@@ -501,6 +501,22 @@ struct PackManifest {
     assets: Vec<String>,
     asset_index: Vec<PackedAssetEntry>,
     preloaded_assets: Vec<PackedPreloadedAsset>,
+    tags: Vec<String>,
+    layers: Vec<String>,
+    sorting_layers: Vec<PackedSortingLayer>,
+    fixed_delta_time: f32,
+    maximum_delta_time: f32,
+    time_scale: f32,
+    color_space: i32,
+    transparency_sort_mode: i32,
+    transparency_sort_axis: [f32; 3],
+}
+
+#[derive(Debug, Serialize)]
+struct PackedSortingLayer {
+    name: String,
+    id: i32,
+    locked: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -528,6 +544,7 @@ struct PackedTextureMeta {
     wrap_w: i32,
     aniso_level: i32,
     readable: bool,
+    alpha_is_transparency: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sprites: Vec<PackedSpriteMeta>,
 }
@@ -814,6 +831,13 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         );
     }
 
+    // 4c. Stage essential `ProjectSettings/*.asset` YAML files (TagManager, Physics2DSettings,
+    //     DynamicsManager, AudioManager, TimeManager, GraphicsSettings, QualitySettings,
+    //     InputManager, ProjectSettings) so Android extracts them into `<DataDir>/ProjectSettings/`
+    //     and loads sorting layers, layer collision matrices, tags, time, and audio settings.
+    let project_runtime_settings =
+        stage_project_settings(&project.root, &unbound_assets, &mut packed_assets)?;
+
     let graphics_apis = resolve_android_graphics_apis(settings);
     let build_id = format!(
         "{}",
@@ -849,6 +873,15 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
                 file_id: *file_id,
             })
             .collect(),
+        tags: settings.tags.clone(),
+        layers: settings.layers.clone(),
+        sorting_layers: project_runtime_settings.sorting_layers,
+        fixed_delta_time: project_runtime_settings.fixed_delta_time,
+        maximum_delta_time: project_runtime_settings.maximum_delta_time,
+        time_scale: project_runtime_settings.time_scale,
+        color_space: project_runtime_settings.color_space,
+        transparency_sort_mode: project_runtime_settings.transparency_sort_mode,
+        transparency_sort_axis: project_runtime_settings.transparency_sort_axis,
     };
     fs::write(
         unbound_assets.join("manifest.json"),
@@ -2423,18 +2456,19 @@ impl AndroidTextureCompression {
     }
 }
 
-/// Returns true if `<asset>.meta` explicitly disables texture compression or selects an
-/// uncompressed format on Android (or the default platform settings), delegating to the shared
+/// Reads `(uncompressed, dilate_alpha)` from `<asset>.meta` using the shared
 /// `TextureImporter` `.meta` parser in `unbound_assets::texture::TextureSettings`.
-fn texture_meta_requests_uncompressed(source_path: &Path) -> bool {
+fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool) {
     let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
     let Ok(text) = fs::read_to_string(&meta_path) else {
-        return false;
+        return (false, false);
     };
     let Ok(val) = unbound_yaml::parse_value(&text) else {
-        return false;
+        return (false, false);
     };
-    unbound_assets::texture::TextureSettings::read(&val, "Android").uncompressed
+    let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
+    let dilate = settings.alpha_is_transparency && settings.format_alpha != Some(false);
+    (settings.uncompressed, dilate)
 }
 
 /// Host-compresses eligible packed Android textures (4×4-aligned, >= 16×16, non-StreamingAssets,
@@ -2454,13 +2488,14 @@ fn compress_android_textures(
     if mode == AndroidTextureCompression::None {
         return Ok(());
     }
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 1;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 2;
 
     struct TexJob {
         index: usize,
         old_pack_path: String,
         source_path: PathBuf,
         srgb: bool,
+        dilate: bool,
     }
 
     let mut jobs = Vec::new();
@@ -2477,7 +2512,11 @@ fn compress_android_textures(
             continue;
         }
         let source_path = resolve_unity_source_path(project, &entry.unity_path);
-        if !source_path.is_file() || texture_meta_requests_uncompressed(&source_path) {
+        if !source_path.is_file() {
+            continue;
+        }
+        let (uncompressed, dilate) = texture_meta_compression_flags(&source_path);
+        if uncompressed {
             continue;
         }
         let srgb = entry.texture.as_ref().map(|t| t.srgb).unwrap_or(true);
@@ -2486,6 +2525,7 @@ fn compress_android_textures(
             old_pack_path: entry.pack_path.clone(),
             source_path,
             srgb,
+            dilate,
         });
     }
     if jobs.is_empty() {
@@ -2506,7 +2546,7 @@ fn compress_android_textures(
             hasher.update(&ANDROID_UTEX_CACHE_VERSION.to_le_bytes());
             hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
             hasher.update(mode.cache_tag().as_bytes());
-            hasher.update(&[u8::from(job.srgb)]);
+            hasher.update(&[u8::from(job.srgb), u8::from(job.dilate)]);
             hasher.update(&source_bytes);
             let cache_file = cache_dir.join(format!("{}.utex", hasher.finalize().to_hex()));
 
@@ -2522,7 +2562,7 @@ fn compress_android_textures(
                 total_compressed_bytes.fetch_add(parsed.blocks.len(), Ordering::Relaxed);
                 hit
             } else {
-                let decoded = unbound_assets::image_io::decode(&source_bytes).ok()?;
+                let mut decoded = unbound_assets::image_io::decode(&source_bytes).ok()?;
                 let (w, h) = (decoded.width, decoded.height);
                 // wgpu block-compressed textures require dimensions to be multiples of 4×4 blocks;
                 // skip tiny or non-4×4-aligned textures so UV coordinates stay pixel-exact.
@@ -2530,6 +2570,17 @@ fn compress_android_textures(
                     return None;
                 }
                 let opaque = decoded.jpeg || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
+                if !opaque && job.dilate {
+                    // Dilate transparent texel RGB into alpha == 0 pixels before block compression
+                    // (matching Unity's alphaIsTransparency importer step) so bilinear filtering
+                    // and 4×4 ETC2/ASTC blocks do not bleed black halos around sprite edges.
+                    unbound_assets::texture::dilate_rgba8(
+                        &mut decoded.rgba,
+                        w as usize,
+                        h as usize,
+                        false,
+                    );
+                }
                 let (fmt, blocks) = match mode {
                     AndroidTextureCompression::Etc2 => {
                         if opaque {
@@ -2844,8 +2895,130 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
         wrap_w: settings.wrap_w as i32,
         aniso_level: settings.aniso,
         readable: settings.is_readable,
+        alpha_is_transparency: settings.alpha_is_transparency
+            && settings.format_alpha != Some(false),
         sprites,
     })
+}
+
+struct ProjectRuntimeSettings {
+    sorting_layers: Vec<PackedSortingLayer>,
+    fixed_delta_time: f32,
+    maximum_delta_time: f32,
+    time_scale: f32,
+    color_space: i32,
+    transparency_sort_mode: i32,
+    transparency_sort_axis: [f32; 3],
+}
+
+/// Copies essential `ProjectSettings/*.asset` YAML files into `unbound_assets/ProjectSettings/`
+/// (so Android extracts them to `<DataDir>/ProjectSettings/`) and parses sorting layers, time,
+/// color space, and transparency sort settings for `manifest.json`.
+fn stage_project_settings(
+    project_root: &Path,
+    unbound_assets: &Path,
+    packed_assets: &mut Vec<String>,
+) -> Result<ProjectRuntimeSettings> {
+    const FILES: &[&str] = &[
+        "TagManager.asset",
+        "Physics2DSettings.asset",
+        "DynamicsManager.asset",
+        "AudioManager.asset",
+        "TimeManager.asset",
+        "GraphicsSettings.asset",
+        "QualitySettings.asset",
+        "InputManager.asset",
+        "ProjectSettings.asset",
+    ];
+    let src_dir = project_root.join("ProjectSettings");
+    let dst_dir = unbound_assets.join("ProjectSettings");
+    if src_dir.is_dir() {
+        fs::create_dir_all(&dst_dir)?;
+        for name in FILES {
+            let src = src_dir.join(name);
+            if src.is_file() {
+                fs::copy(&src, dst_dir.join(name))?;
+                let rel = format!("ProjectSettings/{name}");
+                if !packed_assets.contains(&rel) {
+                    packed_assets.push(rel);
+                }
+            }
+        }
+    }
+
+    let mut out = ProjectRuntimeSettings {
+        sorting_layers: Vec::new(),
+        fixed_delta_time: 0.02,
+        maximum_delta_time: 0.33333334,
+        time_scale: 1.0,
+        color_space: 0,
+        transparency_sort_mode: 0,
+        transparency_sort_axis: [0.0, 0.0, 1.0],
+    };
+
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("TagManager.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+        && let Some(seq) = body.get("m_SortingLayers").and_then(Value::as_seq)
+    {
+        for entry in seq {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let id = entry
+                .get("uniqueID")
+                .and_then(Value::as_i64)
+                .map(|v| v as u32 as i32)
+                .unwrap_or(0);
+            let locked = entry.get("locked").and_then(Value::as_i64).unwrap_or(0) != 0;
+            out.sorting_layers
+                .push(PackedSortingLayer { name, id, locked });
+        }
+    }
+
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("TimeManager.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+    {
+        if let Some(v) = body.get("Fixed Timestep").and_then(Value::as_f64)
+            && v > 0.0
+        {
+            out.fixed_delta_time = v as f32;
+        }
+        if let Some(v) = body.get("Maximum Allowed Timestep").and_then(Value::as_f64)
+            && v > 0.0
+        {
+            out.maximum_delta_time = v as f32;
+        }
+        if let Some(v) = body.get("m_TimeScale").and_then(Value::as_f64)
+            && v >= 0.0
+        {
+            out.time_scale = v as f32;
+        }
+    }
+
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("ProjectSettings.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+        && let Some(v) = body.get("m_ActiveColorSpace").and_then(Value::as_i64)
+    {
+        out.color_space = v as i32;
+    }
+
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("GraphicsSettings.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+    {
+        if let Some(v) = body.get("m_TransparencySortMode").and_then(Value::as_i64) {
+            out.transparency_sort_mode = v as i32;
+        }
+        if let Some(axis) = body.get("m_TransparencySortAxis") {
+            let x = axis.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let y = axis.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let z = axis.get("z").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+            out.transparency_sort_axis = [x, y, z];
+        }
+    }
+
+    Ok(out)
 }
 
 fn is_streaming_assets_path(path: &Path) -> bool {
