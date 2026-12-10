@@ -3605,17 +3605,39 @@ fn compile_ios_scripts(
 
     // Choose NativeAOT trim roots:
     // - Small projects (<= 8 compiled player assemblies): root all compiled assemblies directly.
-    // - Larger production projects: root `Assembly-CSharp*` directly and preserve specific
-    //   scene/Resources `MonoBehaviour` types + `[RuntimeInitializeOnLoadMethod]` types via
-    //   `GameTrimRoots.xml` so unused code in UPM/third-party packages is aggressively trimmed.
+    // - Larger production projects: root `Assembly-CSharp*` and primary game script assemblies
+    //   (`Assets/*.asmdef` or `Assets/Scripts/**/*.asmdef`) so DI-bound game classes keep their
+    //   constructors, while third-party/UPM packages remain aggressively trimmed via
+    //   `GameTrimRoots.xml` and `LinkXmlTrimRoots.xml`.
     if compiled_assemblies.len() <= 8 {
         result.root_assembly_names = compiled_assemblies.clone();
         result.initializer_assemblies = compiled_assemblies;
     } else {
         let compiled_set: BTreeSet<&str> = compiled_assemblies.iter().map(String::as_str).collect();
         let mut init_asms: BTreeSet<String> = BTreeSet::new();
+        let assets_root = project.root.join("Assets");
+        let mut primary_game_asms: BTreeSet<String> = BTreeSet::new();
+        for asm in &graph.assemblies {
+            if !compiled_set.contains(asm.name.as_str()) {
+                continue;
+            }
+            let is_predefined =
+                asm.name == "Assembly-CSharp" || asm.name == "Assembly-CSharp-firstpass";
+            let is_primary_assets_asmdef = asm.asmdef.as_ref().is_some_and(|p| {
+                p.strip_prefix(&assets_root).ok().is_some_and(|rel| {
+                    let comps: Vec<_> = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                        .collect();
+                    comps.len() == 1 || comps.first().is_some_and(|c| c == "scripts")
+                })
+            });
+            if is_predefined || is_primary_assets_asmdef {
+                primary_game_asms.insert(asm.name.clone());
+            }
+        }
         for asm_name in &compiled_assemblies {
-            if asm_name == "Assembly-CSharp" || asm_name == "Assembly-CSharp-firstpass" {
+            if primary_game_asms.contains(asm_name) {
                 result.root_assembly_names.push(asm_name.clone());
                 init_asms.insert(asm_name.clone());
             }
