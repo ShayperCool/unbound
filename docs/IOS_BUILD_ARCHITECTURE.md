@@ -180,24 +180,29 @@ standard Unity iOS C ABI entry points and `UIApplicationDelegate` hooks:
 Apple's iOS App Store strictly forbids executable JIT memory (`MAP_JIT` / dynamic code generation).
 Unbound's iOS managed pipeline targets full AOT compilation:
 
-1. **Production Target (M006) — .NET 10 NativeAOT / Mono AOT (`ios-arm64` / `iossimulator-arm64`)**:
-   - Compiles game assemblies + trimmed `UnityEngine` + trimmed BCL (`PublishTrimmed=true`,
-     `TrimMode=full`, `PublishAot=true` or Mono Full-AOT) into a static archive (`libunbound_managed.a`)
-     linked directly alongside `libunbound_ios.a` in the Xcode project.
-   - Resolves `[DllImport("__Internal")]` natively against the same executable image with zero
-     dynamic library lookup overhead.
-   - Expected compressed contribution: **~6–10 MB**.
-2. **Milestone 1 Path — Host-Compiled IL Assemblies (`Data/unbound/managed/*.dll`)**:
+1. **Production Path (Implemented in M006) — .NET 10 NativeAOT (`ios-arm64` / `iossimulator-arm64`)**:
+   - `managed/Unbound.IosHost/` compiles game assemblies (`TrimmerRootAssembly`) + trimmed
+     `UnityEngine` (`PublishTrimmed=true`, `TrimMode=full`, `PublishAot=true`,
+     `InvariantGlobalization=true`, `OptimizationPreference=Size`, `StackTraceSupport=false` in
+     Release) into `Libraries/libunbound_managed.a` (dead-strippable) plus the tiny 6.8 KiB
+     `Libraries/libunbound_managed_bootstrap.a` (`libbootstrapperdll.o`, force-loaded so its
+     `__mod_init_func` initializer registers the NativeAOT runtime).
+   - Resolves `[DllImport("__Internal")]` via `<DirectPInvoke Include="__Internal" />` directly
+     against static Objective-C/C++/Rust entry points in the final executable image with zero JIT and
+     zero dynamic lookup overhead.
+   - Measured compressed contribution (`aarch64-apple-ios`): **~5.55 MiB** in `.ipa` (~11.8 MiB
+     uncompressed Mach-O delta on top of `libunbound_ios.a`).
+2. **Host-Compiled IL Assemblies (`Data/unbound/managed/*.dll`)**:
    - Host `Unbound.Compiler` compiles game scripts with `UNITY_IOS`, `UNITY_IPHONE`, `!UNITY_EDITOR`
-     and packs them into `Data/unbound/managed/` so script compilation, define filtering, and build
-     callbacks are validated end-to-end immediately while M006 integrates the AOT static runtime.
+     and feeds them directly into `Unbound.IosHost` for NativeAOT compilation alongside packed
+     scene descriptors (`Data/unbound/scenes/*.scene.json`).
 
 ## 6. Size Budget vs. Unity 6000.0 iOS IL2CPP Baseline
 
-| Component | Unity 6000.0 IL2CPP iOS Baseline (compressed `.ipa`) | Unbound Target Budget (compressed `.ipa`) | Milestone 1 Measured (`aarch64-apple-ios` / `aarch64-apple-ios-sim`) |
+| Component | Unity 6000.0 IL2CPP iOS Baseline (compressed `.ipa`) | Unbound Target Budget (compressed `.ipa`) | M006 Measured (`aarch64-apple-ios` with Zero-JIT NativeAOT) |
 |---|---|---|---|
-| Native engine (`libiPhone-lib.a` / `libunbound_ios.a` linked) | ~10–14 MB | 1.5–4.0 MB | **1.52 MiB** compressed in `.ipa` (**4.87 MiB** dead-stripped Mach-O in `.app`; 64.3 MiB pre-link `libunbound_ios.a` archive before Xcode `-dead_strip`) |
-| Managed AOT runtime + game (`libil2cpp` / NativeAOT) | ~6–9 MB | 6.0–9.0 MB (M006 AOT); <0.1 MB (M1 IL only) | **1.6 KB** compressed (3.5 KB raw `Assembly-CSharp.dll`, host-compiled IL; NativeAOT/Mono AOT in M006) |
+| Native engine (`libiPhone-lib.a` / `libunbound_ios.a` linked) | ~10–14 MB | 1.5–4.0 MB | **1.52 MiB** compressed in `.ipa` (**4.87 MiB** bare dead-stripped Mach-O) |
+| Managed AOT runtime + `UnityEngine` + game (`libil2cpp` / .NET 10 NativeAOT) | ~6–9 MB | 6.0–9.0 MB | **~5.55 MiB** compressed delta in `.ipa` (**~11.78 MiB** stripped Mach-O delta; 98.9 MiB pre-link archive before Xcode `-dead_strip` & `strip -x`) |
 | Optional PhysX / NvCloth | Included unless stripped | 0 MB (unused) / ~2.5 MB (opt-in) | **0 MB** (gated out when unused) |
-| Packed scenes, shaders & assets | ~0.5–1.5 MB | ~0.2–1.0 MB | **2.5 KB** compressed (`manifest.json`, `scenes/0.unity`, `GoogleService-Info.plist`) |
-| **Total Minimal `.ipa`** | **~18–25 MB** | **~10–16 MB (<= Unity)** | **1.54 MiB** compressed (4.87 MiB `.app` device / 4.89 MiB `.app` simulator; leaves ~16–23 MB headroom for M006 managed AOT runtime) |
+| Packed scenes, descriptors & assets | ~0.5–1.5 MB | ~0.2–1.0 MB | **~4.6 KiB** compressed (`manifest.json`, `scenes/0.scene.json`, `scenes/0.unity`, `GoogleService-Info.plist`) |
+| **Total Minimal `.ipa`** | **~18–25 MB** | **~10–16 MB (<= Unity)** | **7.07 MiB** compressed `.ipa` (**16.65 MiB** stripped Mach-O `.app` — **2.5×–3.5× smaller than Unity IL2CPP**) |

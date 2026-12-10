@@ -64,6 +64,13 @@ impl IosSdk {
         }
     }
 
+    pub fn dotnet_rid(self) -> &'static str {
+        match self {
+            Self::Simulator => "iossimulator-arm64",
+            Self::Device => "ios-arm64",
+        }
+    }
+
     pub fn build_products_subdir(self, config: &str) -> String {
         format!("{config}-{}", self.xcode_sdk_name())
     }
@@ -76,6 +83,7 @@ pub struct IosToolchain {
     pub sdk_path: PathBuf,
     pub pod_bin: Option<PathBuf>,
     pub cargo_bin: PathBuf,
+    pub dotnet_bin: Option<PathBuf>,
 }
 
 impl IosToolchain {
@@ -111,12 +119,14 @@ impl IosToolchain {
         let sdk_path = PathBuf::from(String::from_utf8_lossy(&sdk_out.stdout).trim());
         let pod_bin = find_on_path("pod");
         let cargo_bin = find_cargo()?;
+        let dotnet_bin = find_dotnet();
 
         Ok(Self {
             xcode_version,
             sdk_path,
             pod_bin,
             cargo_bin,
+            dotnet_bin,
         })
     }
 }
@@ -809,6 +819,14 @@ fn consume_xml_node(s: &str) -> Option<(&str, usize)> {
 // Main `unbound build ios` Orchestrator
 // =============================================================================
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IosScriptEntry {
+    pub assembly: String,
+    pub namespace: String,
+    pub class_name: String,
+    pub execution_order: i32,
+}
+
 #[derive(Debug, Serialize)]
 struct IosRuntimeManifest {
     product_name: String,
@@ -819,7 +837,10 @@ struct IosRuntimeManifest {
     clear_color: [f32; 4],
     orientation: String,
     scenes: Vec<String>,
+    packed_scene_descriptors: Vec<String>,
     managed_assemblies: Vec<String>,
+    root_assemblies: Vec<String>,
+    script_map: BTreeMap<String, IosScriptEntry>,
     native_plugins: Vec<String>,
 }
 
@@ -929,9 +950,10 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     }
     fs::create_dir_all(&scenes_out_dir)?;
 
-    let (packed_scenes, clear_color) = pack_ios_scenes(&project, &scenes_out_dir)?;
-    let managed_assemblies = if args.skip_scripts {
-        Vec::new()
+    let (packed_scenes, packed_scene_descriptors, clear_color) =
+        pack_ios_scenes(&project, &scenes_out_dir)?;
+    let compiled_managed = if args.skip_scripts {
+        IosCompiledManaged::default()
     } else {
         compile_ios_scripts(&project, &managed_out_dir, &mut managed_runtime)?
     };
@@ -945,7 +967,10 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         clear_color,
         orientation: orientation_label(project.settings.default_orientation).to_string(),
         scenes: packed_scenes,
-        managed_assemblies,
+        packed_scene_descriptors,
+        managed_assemblies: compiled_managed.packed_paths.clone(),
+        root_assemblies: compiled_managed.root_assembly_names.clone(),
+        script_map: compiled_managed.script_map.clone(),
         native_plugins: ios_plugins.iter().map(|p| p.rel_path.clone()).collect(),
     };
     fs::write(
@@ -966,6 +991,28 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         sdk.rust_target(),
         lib_size as f64 / (1024.0 * 1024.0)
     );
+
+    // 4b. Compile Zero-JIT .NET 10 NativeAOT managed static libraries
+    // (`Libraries/libunbound_managed.a` + `Libraries/libunbound_managed_bootstrap.a`).
+    let has_managed_aot = if args.skip_scripts {
+        false
+    } else {
+        let managed_aot = build_managed_ios_aot(
+            &toolchain,
+            sdk,
+            args.release,
+            &out_dir,
+            &libs_dir,
+            &compiled_managed,
+        )?;
+        println!(
+            "Built NativeAOT managed runtime ({}, libunbound_managed.a={:.2} MiB, bootstrap={:.1} KiB)",
+            sdk.dotnet_rid(),
+            managed_aot.managed_lib_bytes as f64 / (1024.0 * 1024.0),
+            managed_aot.bootstrap_lib_bytes as f64 / 1024.0,
+        );
+        true
+    };
 
     // 5. Generate Xcode project (`Unity-iPhone.xcodeproj`, `Classes/`, `Info.plist`, `Podfile`).
     let orientations = supported_orientations(
@@ -1009,6 +1056,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             deployment_target: &deployment_target,
             team_id: team_id.as_deref(),
             has_google_service_plist: google_service_plist.is_some(),
+            has_managed_aot,
             staged_plugins: &staged_plugins,
         },
     )?;
@@ -1275,8 +1323,459 @@ fn find_unbound_repo_root() -> Result<PathBuf> {
 // Scene Packing, Script Compilation, and Build Callbacks
 // =============================================================================
 
-fn pack_ios_scenes(project: &Project, scenes_out_dir: &Path) -> Result<(Vec<String>, [f32; 4])> {
+#[derive(Debug, Clone, Default)]
+struct IosCompiledManaged {
+    packed_paths: Vec<String>,
+    dll_paths: Vec<PathBuf>,
+    root_assembly_names: Vec<String>,
+    facade_dir: Option<PathBuf>,
+    script_map: BTreeMap<String, IosScriptEntry>,
+}
+
+struct IosManagedAotArtifacts {
+    managed_lib_bytes: u64,
+    bootstrap_lib_bytes: u64,
+}
+
+fn build_managed_ios_aot(
+    toolchain: &IosToolchain,
+    sdk: IosSdk,
+    release: bool,
+    out_dir: &Path,
+    libs_dir: &Path,
+    compiled: &IosCompiledManaged,
+) -> Result<IosManagedAotArtifacts> {
+    let dotnet = toolchain
+        .dotnet_bin
+        .as_ref()
+        .context("dotnet SDK 10 is required to build the iOS NativeAOT managed runtime")?;
+    let repo_root = find_unbound_repo_root()?;
+    let host_csproj = repo_root.join("managed/Unbound.IosHost/Unbound.IosHost.csproj");
+    if !host_csproj.is_file() {
+        bail!(
+            "Unbound.IosHost project not found at {}",
+            host_csproj.display()
+        );
+    }
+
+    let aot_work_dir = out_dir.join("ManagedAot");
+    fs::create_dir_all(&aot_work_dir)?;
+    fs::create_dir_all(libs_dir)?;
+
+    let mut props = String::new();
+    props.push_str("<Project>\n  <PropertyGroup>\n");
+    props.push_str(&format!(
+        "    <UnboundIosLibsOutputDir>{}</UnboundIosLibsOutputDir>\n",
+        xml_escape(&libs_dir.to_string_lossy())
+    ));
+    props.push_str("  </PropertyGroup>\n  <ItemGroup>\n");
+
+    let mut seen_refs: BTreeSet<String> = BTreeSet::new();
+    for dll in &compiled.dll_paths {
+        let key = dll
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if key.is_empty() || !seen_refs.insert(key) {
+            continue;
+        }
+        props.push_str(&format!(
+            "    <Reference Include=\"{}\" />\n",
+            xml_escape(&dll.to_string_lossy())
+        ));
+    }
+
+    // Include Unity module type-forwarding facades (e.g. UnityEngine.InputLegacyModule.dll)
+    // so game scripts compiled against Unity's split modules resolve seamlessly to our
+    // UnityEngine.CoreModule implementation under NativeAOT.
+    if let Some(facade_dir) = &compiled.facade_dir
+        && facade_dir.is_dir()
+    {
+        let mut facade_dlls: Vec<PathBuf> = fs::read_dir(facade_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+            .collect();
+        facade_dlls.sort();
+        for dll in facade_dlls {
+            let Some(fname) = dll.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            // Skip our own UnityEngine.CoreModule (referenced via ProjectReference), Editor
+            // facades, and framework assemblies provided by the NativeAOT runtime pack.
+            if lower == "unityengine.coremodule.dll"
+                || lower.starts_with("unityeditor")
+                || lower == "mscorlib.dll"
+                || lower == "netstandard.dll"
+                || lower.starts_with("system.")
+            {
+                continue;
+            }
+            if !lower.starts_with("unityengine") && !lower.starts_with("unity.") {
+                continue;
+            }
+            if seen_refs.insert(lower) {
+                props.push_str(&format!(
+                    "    <Reference Include=\"{}\" />\n",
+                    xml_escape(&dll.to_string_lossy())
+                ));
+            }
+        }
+    }
+
+    for root_asm in &compiled.root_assembly_names {
+        props.push_str(&format!(
+            "    <TrimmerRootAssembly Include=\"{}\" />\n",
+            xml_escape(root_asm)
+        ));
+    }
+    props.push_str("  </ItemGroup>\n</Project>\n");
+
+    let props_path = aot_work_dir.join("ios_game.props");
+    fs::write(&props_path, &props)?;
+
+    let config = if release { "Release" } else { "Debug" };
+    let rid = sdk.dotnet_rid();
+    println!(
+        "Compiling Zero-JIT .NET NativeAOT managed host ({rid}, {config}, {} rooted assembly/ies)...",
+        compiled.root_assembly_names.len()
+    );
+
+    let output = Command::new(dotnet)
+        .arg("publish")
+        .arg(&host_csproj)
+        .args(["-r", rid, "-c", config, "-v", "minimal"])
+        .arg(format!("-p:UnboundIosPropsFile={}", props_path.display()))
+        .output()
+        .with_context(|| format!("running dotnet publish for {rid}"))?;
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "dotnet publish Unbound.IosHost ({rid}) failed ({}):\n{}\n{}",
+            output.status,
+            tail_lines(&stdout, 60),
+            tail_lines(&stderr, 60),
+        );
+    }
+
+    let managed_lib = libs_dir.join("libunbound_managed.a");
+    let bootstrap_lib = libs_dir.join("libunbound_managed_bootstrap.a");
+    if !managed_lib.is_file() || !bootstrap_lib.is_file() {
+        bail!(
+            "Unbound.IosHost publish succeeded, but static archives were not found in {}",
+            libs_dir.display()
+        );
+    }
+
+    Ok(IosManagedAotArtifacts {
+        managed_lib_bytes: fs::metadata(&managed_lib)?.len(),
+        bootstrap_lib_bytes: fs::metadata(&bootstrap_lib)?.len(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedIosScene {
+    pub name: String,
+    pub game_objects: Vec<PackedIosGameObject>,
+    pub transforms: Vec<PackedIosTransform>,
+    pub cameras: Vec<PackedIosCamera>,
+    pub mono_behaviours: Vec<PackedIosMonoBehaviour>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedIosGameObject {
+    pub file_id: i64,
+    pub name: String,
+    pub is_active: bool,
+    pub layer: i32,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedIosTransform {
+    pub file_id: i64,
+    pub game_object_id: i64,
+    pub father_id: i64,
+    pub local_position: [f32; 3],
+    pub local_rotation: [f32; 4],
+    pub local_scale: [f32; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedIosCamera {
+    pub file_id: i64,
+    pub game_object_id: i64,
+    pub enabled: bool,
+    pub background_color: [f32; 4],
+    pub field_of_view: f32,
+    pub orthographic: bool,
+    pub orthographic_size: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedIosMonoBehaviour {
+    pub file_id: i64,
+    pub game_object_id: i64,
+    pub enabled: bool,
+    pub script_guid: String,
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+/// Parses a Unity `.unity` YAML scene into a compact AOT-friendly JSON descriptor.
+pub fn parse_scene_yaml_to_descriptor(scene_name: &str, yaml_text: &str) -> PackedIosScene {
+    let mut out = PackedIosScene {
+        name: scene_name.to_string(),
+        game_objects: Vec::new(),
+        transforms: Vec::new(),
+        cameras: Vec::new(),
+        mono_behaviours: Vec::new(),
+    };
+    let Ok(docs) = unbound_yaml::parse_documents(yaml_text) else {
+        return out;
+    };
+
+    const BUILTIN_MB_KEYS: &[&str] = &[
+        "m_ObjectHideFlags",
+        "m_CorrespondingSourceObject",
+        "m_PrefabInstance",
+        "m_PrefabAsset",
+        "m_GameObject",
+        "m_Enabled",
+        "m_EditorHideFlags",
+        "m_Script",
+        "m_Name",
+        "m_EditorClassIdentifier",
+    ];
+
+    for doc in &docs {
+        if doc.stripped {
+            continue;
+        }
+        match doc.class_id {
+            // GameObject
+            1 => {
+                let name = doc
+                    .body
+                    .get("m_Name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_active = doc
+                    .body
+                    .get("m_IsActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let layer = doc
+                    .body
+                    .get("m_Layer")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32;
+                let tag = doc
+                    .body
+                    .get("m_TagString")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Untagged")
+                    .to_string();
+                out.game_objects.push(PackedIosGameObject {
+                    file_id: doc.file_id,
+                    name,
+                    is_active,
+                    layer,
+                    tag,
+                });
+            }
+            // Transform (4) or RectTransform (224)
+            4 | 224 => {
+                let go_id = doc
+                    .body
+                    .get("m_GameObject")
+                    .and_then(|v| v.as_ref())
+                    .map(|r| r.file_id)
+                    .unwrap_or(0);
+                let father_id = doc
+                    .body
+                    .get("m_Father")
+                    .and_then(|v| v.as_ref())
+                    .map(|r| r.file_id)
+                    .unwrap_or(0);
+                let local_position = read_yaml_vec3(doc.body.get("m_LocalPosition"), [0.0; 3]);
+                let local_rotation =
+                    read_yaml_quat(doc.body.get("m_LocalRotation"), [0.0, 0.0, 0.0, 1.0]);
+                let local_scale = read_yaml_vec3(doc.body.get("m_LocalScale"), [1.0, 1.0, 1.0]);
+                out.transforms.push(PackedIosTransform {
+                    file_id: doc.file_id,
+                    game_object_id: go_id,
+                    father_id,
+                    local_position,
+                    local_rotation,
+                    local_scale,
+                });
+            }
+            // Camera
+            20 => {
+                let go_id = doc
+                    .body
+                    .get("m_GameObject")
+                    .and_then(|v| v.as_ref())
+                    .map(|r| r.file_id)
+                    .unwrap_or(0);
+                let enabled = doc
+                    .body
+                    .get("m_Enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let background_color = read_yaml_color(
+                    doc.body.get("m_BackGroundColor"),
+                    [0.192, 0.302, 0.475, 1.0],
+                );
+                let field_of_view = doc
+                    .body
+                    .get("field of view")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(60.0) as f32;
+                let orthographic = doc
+                    .body
+                    .get("orthographic")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let orthographic_size = doc
+                    .body
+                    .get("orthographic size")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(5.0) as f32;
+                let near_clip = doc
+                    .body
+                    .get("near clip plane")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.3) as f32;
+                let far_clip = doc
+                    .body
+                    .get("far clip plane")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1000.0) as f32;
+                out.cameras.push(PackedIosCamera {
+                    file_id: doc.file_id,
+                    game_object_id: go_id,
+                    enabled,
+                    background_color,
+                    field_of_view,
+                    orthographic,
+                    orthographic_size,
+                    near_clip,
+                    far_clip,
+                });
+            }
+            // MonoBehaviour
+            114 => {
+                let go_id = doc
+                    .body
+                    .get("m_GameObject")
+                    .and_then(|v| v.as_ref())
+                    .map(|r| r.file_id)
+                    .unwrap_or(0);
+                let enabled = doc
+                    .body
+                    .get("m_Enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let script_guid = doc
+                    .body
+                    .get("m_Script")
+                    .and_then(|v| v.as_ref())
+                    .filter(|r| !r.guid.is_zero())
+                    .map(|r| r.guid.to_string())
+                    .unwrap_or_default();
+                if script_guid.is_empty() {
+                    continue;
+                }
+                let mut fields = BTreeMap::new();
+                if let Some(map) = doc.body.as_map() {
+                    for (k, v) in map.iter() {
+                        if BUILTIN_MB_KEYS.contains(&k) {
+                            continue;
+                        }
+                        if let Some(s) = v.as_str() {
+                            fields.insert(k.to_string(), serde_json::Value::String(s.to_string()));
+                        }
+                    }
+                }
+                out.mono_behaviours.push(PackedIosMonoBehaviour {
+                    file_id: doc.file_id,
+                    game_object_id: go_id,
+                    enabled,
+                    script_guid,
+                    fields,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn read_yaml_vec3(v: Option<&unbound_yaml::Value>, fallback: [f32; 3]) -> [f32; 3] {
+    let Some(val) = v else { return fallback };
+    [
+        val.get("x")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[0] as f64) as f32,
+        val.get("y")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[1] as f64) as f32,
+        val.get("z")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[2] as f64) as f32,
+    ]
+}
+
+fn read_yaml_quat(v: Option<&unbound_yaml::Value>, fallback: [f32; 4]) -> [f32; 4] {
+    let Some(val) = v else { return fallback };
+    [
+        val.get("x")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[0] as f64) as f32,
+        val.get("y")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[1] as f64) as f32,
+        val.get("z")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[2] as f64) as f32,
+        val.get("w")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[3] as f64) as f32,
+    ]
+}
+
+fn read_yaml_color(v: Option<&unbound_yaml::Value>, fallback: [f32; 4]) -> [f32; 4] {
+    let Some(val) = v else { return fallback };
+    [
+        val.get("r")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[0] as f64) as f32,
+        val.get("g")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[1] as f64) as f32,
+        val.get("b")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[2] as f64) as f32,
+        val.get("a")
+            .and_then(|c| c.as_f64())
+            .unwrap_or(fallback[3] as f64) as f32,
+    ]
+}
+
+fn pack_ios_scenes(
+    project: &Project,
+    scenes_out_dir: &Path,
+) -> Result<(Vec<String>, Vec<String>, [f32; 4])> {
     let mut packed = Vec::new();
+    let mut descriptors = Vec::new();
     let mut clear_color = [0.192f32, 0.302, 0.475, 1.0];
     let mut clear_found = false;
 
@@ -1296,18 +1795,28 @@ fn pack_ios_scenes(project: &Project, scenes_out_dir: &Path) -> Result<(Vec<Stri
     };
 
     for (idx, scene_path) in scene_paths.iter().enumerate() {
-        if !clear_found
-            && let Ok(text) = fs::read_to_string(scene_path)
-            && let Some(c) = extract_camera_clear_color(&text)
-        {
-            clear_color = c;
-            clear_found = true;
+        let scene_name = scene_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Main");
+        if let Ok(text) = fs::read_to_string(scene_path) {
+            if !clear_found && let Some(c) = extract_camera_clear_color(&text) {
+                clear_color = c;
+                clear_found = true;
+            }
+            let desc = parse_scene_yaml_to_descriptor(scene_name, &text);
+            let desc_name = format!("{idx}.scene.json");
+            fs::write(
+                scenes_out_dir.join(&desc_name),
+                serde_json::to_string_pretty(&desc)?,
+            )?;
+            descriptors.push(format!("scenes/{desc_name}"));
         }
         let dest_name = format!("{idx}.unity");
         fs::copy(scene_path, scenes_out_dir.join(&dest_name))?;
         packed.push(format!("scenes/{dest_name}"));
     }
-    Ok((packed, clear_color))
+    Ok((packed, descriptors, clear_color))
 }
 
 fn find_first_unity_scene(project_root: &Path) -> Option<PathBuf> {
@@ -1519,67 +2028,132 @@ fn compile_ios_scripts(
     project: &Project,
     out_dir: &Path,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
-) -> Result<Vec<String>> {
+) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "iOS", &plugins)?;
-    if graph.assemblies.is_empty() {
-        return Ok(Vec::new());
+    let mut result = IosCompiledManaged::default();
+
+    // Build script GUID -> (assembly, namespace, class_name, execution_order) table from sources + .meta.
+    for asm in &graph.assemblies {
+        for src in &asm.sources {
+            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
+            let Ok(meta_text) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(meta_val) = unbound_yaml::parse_value(&meta_text) else {
+                continue;
+            };
+            let Some(guid) = meta_val
+                .get("guid")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let execution_order = meta_val
+                .get("MonoImporter")
+                .and_then(|m| m.get("executionOrder"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let stem = src.file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let (namespace, class_name) = fs::read_to_string(&src.file)
+                .ok()
+                .and_then(|text| unbound_project::script_class::script_class(&text, stem))
+                .unwrap_or_else(|| (String::new(), stem.to_string()));
+            if !class_name.is_empty() {
+                result.script_map.insert(
+                    guid.to_string(),
+                    IosScriptEntry {
+                        assembly: asm.name.clone(),
+                        namespace,
+                        class_name,
+                        execution_order,
+                    },
+                );
+            }
+        }
     }
+
     let request = project.compile_request(
         &graph,
         CompileMode::Player,
         false,
         unbound_project::CodeOptimization::Release,
     );
-    if request.assemblies.is_empty() {
-        return Ok(Vec::new());
-    }
 
-    println!(
-        "Compiling {} managed script assemblies for iOS...",
-        request.assemblies.len()
-    );
-    let runtime = ensure_managed_runtime(runtime_slot)?;
-    let response: unbound_project::compile::CompileResponse = runtime.call("compile", &request)?;
-    if response.failed > 0 {
+    if !request.assemblies.is_empty() {
+        println!(
+            "Compiling {} managed script assemblies for iOS...",
+            request.assemblies.len()
+        );
+        let runtime = ensure_managed_runtime(runtime_slot)?;
+        let facade_dir = unbound_project::cache_root()
+            .join("facades")
+            .join(project.version.to_string());
+        let facades: serde_json::Value = runtime.call(
+            "facades",
+            &json!({
+                "unityManagedEngineDir": project.install.managed_engine_dir(),
+                "platformModules": project.install.platform_modules(),
+                "outputDir": facade_dir,
+            }),
+        )?;
+        if let Some(dir_str) = facades["outputDir"].as_str() {
+            result.facade_dir = Some(PathBuf::from(dir_str));
+        }
+
+        let response: unbound_project::compile::CompileResponse =
+            runtime.call("compile", &request)?;
+        if response.failed > 0 {
+            for asm in &response.assemblies {
+                if asm.status == "failed" {
+                    for err in &asm.errors {
+                        eprintln!("  [{}] {err}", asm.name);
+                    }
+                }
+            }
+            bail!(
+                "{} iOS script assembly(s) failed to compile",
+                response.failed
+            );
+        }
+
+        fs::create_dir_all(out_dir)?;
         for asm in &response.assemblies {
-            if asm.status == "failed" {
-                for err in &asm.errors {
-                    eprintln!("  [{}] {err}", asm.name);
+            if let Some(dll) = &asm.dll
+                && dll.is_file()
+            {
+                let asm_simple = asm.name.strip_suffix(".dll").unwrap_or(&asm.name);
+                let file_name = format!("{asm_simple}.dll");
+                let dest = out_dir.join(&file_name);
+                fs::copy(dll, &dest)?;
+                result.packed_paths.push(format!("managed/{file_name}"));
+                result.dll_paths.push(dest);
+                if !result.root_assembly_names.iter().any(|n| n == asm_simple) {
+                    result.root_assembly_names.push(asm_simple.to_string());
                 }
             }
         }
-        bail!(
-            "{} iOS script assembly(s) failed to compile",
-            response.failed
-        );
     }
 
-    fs::create_dir_all(out_dir)?;
-    let mut packed = Vec::new();
-    for asm in &response.assemblies {
-        if let Some(dll) = &asm.dll
-            && dll.is_file()
-        {
-            let file_name = if asm.name.ends_with(".dll") {
-                asm.name.clone()
-            } else {
-                format!("{}.dll", asm.name)
-            };
-            fs::copy(dll, out_dir.join(&file_name))?;
-            packed.push(format!("managed/{file_name}"));
-        }
-    }
     for plugin in &plugins {
         if plugin.compatible_with("iOS") && plugin.file.is_file() {
             let file_name = plugin.file_name();
             if !file_name.is_empty() && !out_dir.join(file_name).exists() {
-                fs::copy(&plugin.file, out_dir.join(file_name))?;
-                packed.push(format!("managed/{file_name}"));
+                fs::create_dir_all(out_dir)?;
+                let dest = out_dir.join(file_name);
+                fs::copy(&plugin.file, &dest)?;
+                result.packed_paths.push(format!("managed/{file_name}"));
+                result.dll_paths.push(dest);
+                let simple = file_name.strip_suffix(".dll").unwrap_or(file_name);
+                if !result.root_assembly_names.iter().any(|n| n == simple) {
+                    result.root_assembly_names.push(simple.to_string());
+                }
             }
         }
     }
-    Ok(packed)
+    Ok(result)
 }
 
 // =============================================================================
@@ -1649,6 +2223,7 @@ struct XcodeProjectSpec<'a> {
     deployment_target: &'a str,
     team_id: Option<&'a str>,
     has_google_service_plist: bool,
+    has_managed_aot: bool,
     staged_plugins: &'a [StagedPlugin],
 }
 
@@ -1711,12 +2286,16 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let data_dir_build = pbx_id("PBXBuildFile:Data");
     let lib_unbound_ref = pbx_id("PBXFileReference:Libraries/libunbound_ios.a");
     let lib_unbound_build = pbx_id("PBXBuildFile:Libraries/libunbound_ios.a");
+    let lib_managed_ref = pbx_id("PBXFileReference:Libraries/libunbound_managed.a");
+    let lib_managed_build = pbx_id("PBXBuildFile:Libraries/libunbound_managed.a");
+    let lib_managed_boot_ref = pbx_id("PBXFileReference:Libraries/libunbound_managed_bootstrap.a");
     let gs_plist_ref = pbx_id("PBXFileReference:GoogleService-Info.plist");
     let gs_plist_build = pbx_id("PBXBuildFile:GoogleService-Info.plist");
 
-    // Collect Apple system frameworks (baseline + plugin FrameworkDependencies).
+    // Collect Apple system frameworks (baseline + NativeAOT + plugin FrameworkDependencies).
     let mut system_frameworks: BTreeSet<String> = [
         "Foundation",
+        "CoreFoundation",
         "UIKit",
         "Metal",
         "QuartzCore",
@@ -1729,6 +2308,10 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     .into_iter()
     .map(String::from)
     .collect();
+    if spec.has_managed_aot {
+        system_frameworks.insert("Network".to_string());
+        system_frameworks.insert("GSS".to_string());
+    }
 
     let mut has_swift = false;
     let mut header_dirs: BTreeSet<String> = [
@@ -1824,6 +2407,21 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     file_refs_section.push_str(&format!(
         "\t\t{lib_unbound_ref} /* libunbound_ios.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; name = libunbound_ios.a; path = Libraries/libunbound_ios.a; sourceTree = \"<group>\"; }};\n"
     ));
+
+    if spec.has_managed_aot {
+        build_files_section.push_str(&format!(
+            "\t\t{lib_managed_build} /* libunbound_managed.a in Frameworks */ = {{isa = PBXBuildFile; fileRef = {lib_managed_ref}; }};\n"
+        ));
+        file_refs_section.push_str(&format!(
+            "\t\t{lib_managed_ref} /* libunbound_managed.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; name = libunbound_managed.a; path = Libraries/libunbound_managed.a; sourceTree = \"<group>\"; }};\n"
+        ));
+        file_refs_section.push_str(&format!(
+            "\t\t{lib_managed_boot_ref} /* libunbound_managed_bootstrap.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; name = libunbound_managed_bootstrap.a; path = Libraries/libunbound_managed_bootstrap.a; sourceTree = \"<group>\"; }};\n"
+        ));
+        frameworks_phase_files.push(lib_managed_build);
+        libs_group_children.push(lib_managed_ref);
+        libs_group_children.push(lib_managed_boot_ref);
+    }
 
     if spec.has_google_service_plist {
         build_files_section.push_str(&format!(
@@ -1926,6 +2524,17 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         "-ObjC".to_string(),
         "-lc++".to_string(),
     ];
+    if spec.has_managed_aot {
+        // Force-load the tiny 6.8 KiB NativeAOT bootstrapper archive so its __mod_init_func
+        // constructor registers the runtime initializer while libunbound_managed.a remains
+        // fully dead-strippable.
+        ldflags.push("-Wl,-force_load,$(SRCROOT)/Libraries/libunbound_managed_bootstrap.a".into());
+        ldflags.push("-lz".into());
+        ldflags.push("-licucore".into());
+        ldflags.push("-ldl".into());
+        ldflags.push("-lobjc".into());
+        ldflags.push("-lm".into());
+    }
     for fw in &system_frameworks {
         ldflags.push("-framework".to_string());
         ldflags.push(fw.clone());
@@ -1937,6 +2546,12 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         }
         s.push_str("\t\t\t\t)");
         s
+    };
+
+    let managed_preproc_setting = if spec.has_managed_aot {
+        "\t\t\t\tGCC_PREPROCESSOR_DEFINITIONS = (\n\t\t\t\t\t\"$(inherited)\",\n\t\t\t\t\t\"UNBOUND_IOS_HAS_MANAGED=1\",\n\t\t\t\t);\n"
+    } else {
+        ""
     };
 
     let team_setting = spec
@@ -2141,6 +2756,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 				CLANG_ENABLE_OBJC_ARC = YES;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_BITCODE = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_OPTIMIZATION_LEVEL = z;
@@ -2157,7 +2773,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 			isa = XCBuildConfiguration;
 			buildSettings = {{
 				CURRENT_PROJECT_VERSION = {build_number_q};
-{team_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
+{team_setting}{managed_preproc_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
 				HEADER_SEARCH_PATHS = {header_paths_pbx};
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2177,7 +2793,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 			buildSettings = {{
 				CURRENT_PROJECT_VERSION = {build_number_q};
 				DEAD_CODE_STRIPPING = YES;
-{team_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
+{team_setting}{managed_preproc_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
 				HEADER_SEARCH_PATHS = {header_paths_pbx};
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2480,6 +3096,67 @@ UNITY_INTERFACE_EXPORT void UnitySendMessage(const char* obj, const char* method
 UNITY_INTERFACE_EXPORT void UnityRegisterRenderingPlugin(UnityPluginLoadFunc loadPlugin, UnityPluginUnloadFunc unloadPlugin);
 UNITY_INTERFACE_EXPORT void UnityRegisterRenderingPluginV5(UnityPluginLoadFunc loadPlugin, UnityPluginUnloadFunc unloadPlugin);
 
+// Blittable device metrics, touch points, and managed runtime hooks shared with libunbound_ios.a
+// and Unbound.IosHost (NativeAOT).
+typedef struct UnboundIosDeviceMetrics {
+    const char* system_version_utf8;
+    const char* machine_model_utf8;
+    const char* vendor_identifier_utf8;
+    int32_t low_power_mode;
+    int32_t ios_app_on_mac;
+    int32_t runs_on_simulator;
+    int32_t screen_width;
+    int32_t screen_height;
+    float screen_dpi;
+    float safe_area_x;
+    float safe_area_y;
+    float safe_area_width;
+    float safe_area_height;
+    int32_t screen_orientation;
+} UnboundIosDeviceMetrics;
+
+typedef struct UnboundIosTouchPoint {
+    int32_t finger_id;
+    float pos_x;
+    float pos_y;
+    float raw_pos_x;
+    float raw_pos_y;
+    float delta_x;
+    float delta_y;
+    float delta_time;
+    int32_t tap_count;
+    int32_t phase;
+    float pressure;
+    float max_pressure;
+    float radius;
+    float radius_variance;
+    int32_t touch_type;
+} UnboundIosTouchPoint;
+
+typedef struct UnboundIosFrameState {
+    int32_t screen_width;
+    int32_t screen_height;
+    float screen_dpi;
+    float safe_area_x;
+    float safe_area_y;
+    float safe_area_width;
+    float safe_area_height;
+    int32_t screen_orientation;
+    int32_t low_power_mode;
+    const UnboundIosTouchPoint* touches;
+    int32_t touch_count;
+} UnboundIosFrameState;
+
+typedef struct UnboundIosManagedHooks {
+    int32_t (*boot)(const char*, const char*, const char*, const UnboundIosDeviceMetrics*);
+    int32_t (*tick)(double, const UnboundIosFrameState*);
+    int32_t (*send_message)(const char*, const char*, const char*);
+    void (*lifecycle)(int32_t, const char*);
+    void (*shutdown)(void);
+} UnboundIosManagedHooks;
+
+typedef void (*UnboundIosNativeLogSink)(int32_t level, const char* msg);
+
 // Internal Rust runtime FFI (libunbound_ios.a).
 int32_t unbound_ios_init(const char* bundle_data_dir);
 int32_t unbound_ios_attach_metal_layer(void* ca_metal_layer, uint32_t width, uint32_t height);
@@ -2492,6 +3169,12 @@ void unbound_ios_lifecycle_event(int32_t kind, const char* payload);
 void unbound_ios_unity_send_message(const char* obj, const char* method, const char* msg);
 void unbound_ios_issue_plugin_event(UnityRenderingEvent callback, int32_t event_id);
 void unbound_ios_issue_plugin_event_and_data(UnityRenderingEventAndData callback, int32_t event_id, void* data);
+void unbound_ios_set_native_log_sink(UnboundIosNativeLogSink sink);
+void unbound_ios_register_managed_hooks(const UnboundIosManagedHooks* hooks);
+int32_t unbound_ios_boot_managed(const char* data_dir, const char* docs_dir, const char* cache_dir, const UnboundIosDeviceMetrics* metrics);
+void unbound_ios_update_display_metrics(int32_t width, int32_t height, float dpi, float safe_x, float safe_y, float safe_w, float safe_h, int32_t orientation, int32_t low_power_mode);
+void unbound_ios_set_touches(const UnboundIosTouchPoint* touches, int32_t count);
+void unbound_ios_managed_log(int32_t level, const uint8_t* utf8, int32_t length);
 
 UNITY_INTERFACE_EXPORT void UnboundSetAppControllerClass(Class cls);
 UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
@@ -2513,6 +3196,20 @@ UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
 
 const UNITY_APP_CONTROLLER_MM: &str = r#"#import "UnityAppController.h"
 #import <Metal/Metal.h>
+#import <TargetConditionals.h>
+#import <os/log.h>
+#include <sys/utsname.h>
+#include <stdlib.h>
+
+#if defined(UNBOUND_IOS_HAS_MANAGED) && UNBOUND_IOS_HAS_MANAGED
+extern "C" {
+int32_t unbound_ios_managed_boot(const char* data_dir, const char* docs_dir, const char* cache_dir, const UnboundIosDeviceMetrics* metrics);
+int32_t unbound_ios_managed_tick(double delta_time, const UnboundIosFrameState* frame);
+int32_t unbound_ios_managed_send_message(const char* obj, const char* method, const char* msg);
+void unbound_ios_managed_lifecycle(int32_t kind, const char* payload);
+void unbound_ios_managed_shutdown(void);
+}
+#endif
 
 NSString* const kUnityDidFinishLaunchingNotification = @"kUnityDidFinishLaunchingNotification";
 NSString* const kUnityOnOpenURLNotification = @"kUnityOnOpenURLNotification";
@@ -2520,6 +3217,97 @@ NSString* const kUnityOnContinueUserActivityNotification = @"kUnityOnContinueUse
 
 static Class s_appControllerClass = nil;
 static __weak UnityAppController* s_appController = nil;
+static os_log_t s_unboundLog = nil;
+
+static void UnboundNativeOsLogSink(int32_t level, const char* msg) {
+    if (msg == NULL) {
+        return;
+    }
+    if (s_unboundLog == nil) {
+        s_unboundLog = os_log_create("com.unbound.engine", "runtime");
+    }
+    os_log_type_t logType = OS_LOG_TYPE_DEFAULT;
+    if (level == 0 || level == 1 || level == 4) {
+        logType = OS_LOG_TYPE_ERROR;
+    } else if (level == 2) {
+        logType = OS_LOG_TYPE_INFO;
+    }
+    os_log_with_type(s_unboundLog, logType, "%{public}s", msg);
+}
+
+static NSString* UnboundMachineModelIdentifier(void) {
+#if TARGET_OS_SIMULATOR
+    const char* simModel = getenv("SIMULATOR_MODEL_IDENTIFIER");
+    if (simModel != NULL && simModel[0] != '\0') {
+        return [NSString stringWithUTF8String:simModel];
+    }
+#endif
+    struct utsname sysinfo;
+    if (uname(&sysinfo) == 0 && sysinfo.machine[0] != '\0') {
+        return [NSString stringWithUTF8String:sysinfo.machine];
+    }
+    return @"iPhoneUnknown";
+}
+
+static float UnboundEstimateScreenDpi(CGFloat scale) {
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        return 264.0f;
+    }
+    if (scale >= 3.0) {
+        return 460.0f;
+    }
+    if (scale >= 2.0) {
+        return 326.0f;
+    }
+    return 163.0f;
+}
+
+static int32_t UnboundCurrentScreenOrientation(UIView* view) {
+    UIInterfaceOrientation iface = UIInterfaceOrientationPortrait;
+    if (view.window.windowScene != nil) {
+        iface = view.window.windowScene.interfaceOrientation;
+    }
+    switch (iface) {
+        case UIInterfaceOrientationPortrait: return 1;
+        case UIInterfaceOrientationPortraitUpsideDown: return 2;
+        case UIInterfaceOrientationLandscapeLeft: return 3;
+        case UIInterfaceOrientationLandscapeRight: return 4;
+        default: return 1;
+    }
+}
+
+static void UnboundSyncViewMetrics(UIView* view) {
+    if (view == nil) {
+        return;
+    }
+    CGFloat scale = view.window.screen.nativeScale;
+    if (scale <= 0.0) {
+        scale = [UIScreen mainScreen].scale;
+    }
+    if (scale <= 0.0) {
+        scale = 1.0;
+    }
+    int32_t width = (int32_t)MAX(1.0, view.bounds.size.width * scale);
+    int32_t height = (int32_t)MAX(1.0, view.bounds.size.height * scale);
+    UIEdgeInsets insets = view.safeAreaInsets;
+    float left = (float)(insets.left * scale);
+    float right = (float)(insets.right * scale);
+    float top = (float)(insets.top * scale);
+    float bottom = (float)(insets.bottom * scale);
+    float safeW = MAX(1.0f, (float)width - left - right);
+    float safeH = MAX(1.0f, (float)height - top - bottom);
+    int32_t lowPower = [NSProcessInfo processInfo].lowPowerModeEnabled ? 1 : 0;
+    unbound_ios_update_display_metrics(
+        width,
+        height,
+        UnboundEstimateScreenDpi(scale),
+        left,
+        bottom, // Unity Screen.safeArea uses bottom-left origin.
+        safeW,
+        safeH,
+        UnboundCurrentScreenOrientation(view),
+        lowPower);
+}
 
 // Lifecycle codes matching `crates/unbound-ios/src/messages.rs`.
 enum {
@@ -2544,6 +3332,7 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_unity_send_message,
     (const void*)&unbound_ios_issue_plugin_event,
     (const void*)&unbound_ios_issue_plugin_event_and_data,
+    (const void*)&unbound_ios_managed_log,
 };
 
 extern "C" void UnboundSetAppControllerClass(Class cls) {
@@ -2585,6 +3374,14 @@ extern "C" UIView* UnityGetGLView(void) {
     return [CAMetalLayer class];
 }
 
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self != nil) {
+        self.multipleTouchEnabled = YES;
+    }
+    return self;
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat scale = self.window.screen.nativeScale;
@@ -2601,6 +3398,88 @@ extern "C" UIView* UnityGetGLView(void) {
         MAX(1.0, self.bounds.size.height * scale));
     metalLayer.drawableSize = drawableSize;
     unbound_ios_resize((uint32_t)drawableSize.width, (uint32_t)drawableSize.height);
+    UnboundSyncViewMetrics(self);
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    UnboundSyncViewMetrics(self);
+}
+
+- (void)unboundForwardTouches:(UIEvent*)event {
+    NSSet<UITouch*>* allTouches = event.allTouches;
+    if (allTouches.count == 0) {
+        unbound_ios_set_touches(NULL, 0);
+        return;
+    }
+    CGFloat scale = self.window.screen.nativeScale;
+    if (scale <= 0.0) {
+        scale = [UIScreen mainScreen].scale;
+    }
+    if (scale <= 0.0) {
+        scale = 1.0;
+    }
+    CGFloat viewHeightPx = MAX(1.0, self.bounds.size.height * scale);
+    UnboundIosTouchPoint points[16];
+    int32_t count = 0;
+    for (UITouch* t in allTouches) {
+        if (count >= 16) {
+            break;
+        }
+        CGPoint loc = [t locationInView:self];
+        CGPoint prev = [t previousLocationInView:self];
+        float px = (float)(loc.x * scale);
+        float py = (float)(viewHeightPx - loc.y * scale);
+        float ppx = (float)(prev.x * scale);
+        float ppy = (float)(viewHeightPx - prev.y * scale);
+        int32_t phase = 2; // Stationary
+        switch (t.phase) {
+            case UITouchPhaseBegan: phase = 0; break;
+            case UITouchPhaseMoved: phase = 1; break;
+            case UITouchPhaseStationary: phase = 2; break;
+            case UITouchPhaseEnded: phase = 3; break;
+            case UITouchPhaseCancelled: phase = 4; break;
+            default: phase = 2; break;
+        }
+        UnboundIosTouchPoint pt;
+        pt.finger_id = (int32_t)((uintptr_t)t & 0x7FFFFFFF);
+        pt.pos_x = px;
+        pt.pos_y = py;
+        pt.raw_pos_x = px;
+        pt.raw_pos_y = py;
+        pt.delta_x = px - ppx;
+        pt.delta_y = py - ppy;
+        pt.delta_time = 1.0f / 60.0f;
+        pt.tap_count = (int32_t)t.tapCount;
+        pt.phase = phase;
+        pt.pressure = (float)t.force;
+        pt.max_pressure = (float)t.maximumPossibleForce;
+        pt.radius = (float)(t.majorRadius * scale);
+        pt.radius_variance = (float)(t.majorRadiusTolerance * scale);
+        pt.touch_type = (t.type == UITouchTypePencil) ? 2 : 0;
+        points[count++] = pt;
+    }
+    unbound_ios_set_touches(points, count);
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)touches;
+    [self unboundForwardTouches:event];
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)touches;
+    [self unboundForwardTouches:event];
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)touches;
+    [self unboundForwardTouches:event];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)touches;
+    [self unboundForwardTouches:event];
 }
 
 @end
@@ -2624,6 +3503,17 @@ extern "C" UIView* UnityGetGLView(void) {
     didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id>*)launchOptions {
     s_appController = self;
     (void)s_retainedUnityAbiSymbols;
+    unbound_ios_set_native_log_sink(&UnboundNativeOsLogSink);
+
+#if defined(UNBOUND_IOS_HAS_MANAGED) && UNBOUND_IOS_HAS_MANAGED
+    UnboundIosManagedHooks managedHooks;
+    managedHooks.boot = &unbound_ios_managed_boot;
+    managedHooks.tick = &unbound_ios_managed_tick;
+    managedHooks.send_message = &unbound_ios_managed_send_message;
+    managedHooks.lifecycle = &unbound_ios_managed_lifecycle;
+    managedHooks.shutdown = &unbound_ios_managed_shutdown;
+    unbound_ios_register_managed_hooks(&managedHooks);
+#endif
 
     NSString* dataPath = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"Data"];
     unbound_ios_init(dataPath.UTF8String);
@@ -2671,7 +3561,51 @@ extern "C" UIView* UnityGetGLView(void) {
 
     if (unbound_ios_attach_metal_layer((__bridge void*)metalLayer, width, height) == 0) {
         self.metalAttached = YES;
-        // Render an immediate initial frame so plugins and surface output are ready right away.
+
+        NSString* dataPath = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"Data"];
+        NSString* docsPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        NSString* cachePath = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        NSString* sysVersion = [UIDevice currentDevice].systemVersion ?: @"";
+        NSString* modelId = UnboundMachineModelIdentifier();
+        NSString* vendorId = [UIDevice currentDevice].identifierForVendor.UUIDString ?: @"";
+
+        UIEdgeInsets insets = self.unityView.safeAreaInsets;
+        float left = (float)(insets.left * scale);
+        float right = (float)(insets.right * scale);
+        float top = (float)(insets.top * scale);
+        float bottom = (float)(insets.bottom * scale);
+
+        UnboundIosDeviceMetrics metrics;
+        metrics.system_version_utf8 = sysVersion.UTF8String;
+        metrics.machine_model_utf8 = modelId.UTF8String;
+        metrics.vendor_identifier_utf8 = vendorId.UTF8String;
+        metrics.low_power_mode = [NSProcessInfo processInfo].lowPowerModeEnabled ? 1 : 0;
+        if (@available(iOS 14.0, *)) {
+            metrics.ios_app_on_mac = [NSProcessInfo processInfo].isiOSAppOnMac ? 1 : 0;
+        } else {
+            metrics.ios_app_on_mac = 0;
+        }
+#if TARGET_OS_SIMULATOR
+        metrics.runs_on_simulator = 1;
+#else
+        metrics.runs_on_simulator = 0;
+#endif
+        metrics.screen_width = (int32_t)width;
+        metrics.screen_height = (int32_t)height;
+        metrics.screen_dpi = UnboundEstimateScreenDpi(scale);
+        metrics.safe_area_x = left;
+        metrics.safe_area_y = bottom;
+        metrics.safe_area_width = MAX(1.0f, (float)width - left - right);
+        metrics.safe_area_height = MAX(1.0f, (float)height - top - bottom);
+        metrics.screen_orientation = UnboundCurrentScreenOrientation(self.unityView);
+
+        unbound_ios_boot_managed(
+            dataPath.UTF8String,
+            docsPath.UTF8String,
+            cachePath.UTF8String,
+            &metrics);
+
+        // Render an immediate initial frame so Start()/Update(), plugins, and surface output are ready right away.
         unbound_ios_render_frame();
     }
 
@@ -2910,6 +3844,28 @@ fn find_cargo() -> Result<PathBuf> {
     bail!("could not locate `cargo` executable")
 }
 
+fn find_dotnet() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("DOTNET_ROOT") {
+        let p = PathBuf::from(root).join("dotnet");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join(".dotnet/dotnet");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for candidate in ["/usr/local/share/dotnet/dotnet", "/opt/homebrew/bin/dotnet"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_on_path("dotnet")
+}
+
 fn sanitize_bundle_id(company: &str, product: &str) -> String {
     let clean = |s: &str, fallback: &str| -> String {
         let filtered: String = s
@@ -3145,5 +4101,100 @@ PluginImporter:
             vec!["StoreKit", "AdSupport", "AppTrackingTransparency"]
         );
         assert_eq!(dev_plugins.len(), 2);
+    }
+
+    #[test]
+    fn parse_scene_yaml_extracts_gameobjects_transforms_cameras_and_monobehaviours() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &10
+GameObject:
+  m_Name: Bootstrap
+  m_Layer: 5
+  m_TagString: MainCamera
+  m_IsActive: 1
+--- !u!4 &20
+Transform:
+  m_GameObject: {fileID: 10}
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 1.5, y: 2.5, z: -10}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Father: {fileID: 0}
+--- !u!20 &30
+Camera:
+  m_GameObject: {fileID: 10}
+  m_Enabled: 1
+  m_BackGroundColor: {r: 0.12, g: 0.48, b: 0.62, a: 1}
+  field of view: 60
+  orthographic: 0
+  orthographic size: 5
+  near clip plane: 0.3
+  far clip plane: 1000
+--- !u!114 &40
+MonoBehaviour:
+  m_GameObject: {fileID: 10}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: aabbccddeeff00112233445566778899, type: 3}
+  greeting: hello_ios
+  count: 7
+"#;
+        let desc = parse_scene_yaml_to_descriptor("Main", yaml);
+        assert_eq!(desc.name, "Main");
+        assert_eq!(desc.game_objects.len(), 1);
+        assert_eq!(desc.game_objects[0].name, "Bootstrap");
+        assert_eq!(desc.game_objects[0].layer, 5);
+        assert_eq!(desc.game_objects[0].tag, "MainCamera");
+        assert_eq!(desc.transforms.len(), 1);
+        assert_eq!(desc.transforms[0].local_position, [1.5, 2.5, -10.0]);
+        assert_eq!(desc.cameras.len(), 1);
+        assert_eq!(desc.cameras[0].background_color, [0.12, 0.48, 0.62, 1.0]);
+        assert_eq!(desc.mono_behaviours.len(), 1);
+        assert_eq!(
+            desc.mono_behaviours[0].script_guid,
+            "aabbccddeeff00112233445566778899"
+        );
+        assert_eq!(
+            desc.mono_behaviours[0].fields.get("greeting"),
+            Some(&serde_json::Value::String("hello_ios".into()))
+        );
+        assert_eq!(
+            desc.mono_behaviours[0].fields.get("count"),
+            Some(&serde_json::Value::String("7".into()))
+        );
+    }
+
+    #[test]
+    fn generate_xcode_project_wires_managed_aot_libraries_and_force_load() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ios-pbx-aot-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        generate_xcode_project(
+            &dir,
+            &XcodeProjectSpec {
+                product_name: "SampleAot",
+                bundle_id: "com.example.sampleaot",
+                version_name: "1.0.0",
+                build_number: "1",
+                deployment_target: "15.0",
+                team_id: None,
+                has_google_service_plist: false,
+                has_managed_aot: true,
+                staged_plugins: &[],
+            },
+        )
+        .unwrap();
+        let pbx = fs::read_to_string(dir.join("Unity-iPhone.xcodeproj/project.pbxproj")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(pbx.contains("libunbound_managed.a"));
+        assert!(pbx.contains("libunbound_managed_bootstrap.a"));
+        assert!(
+            pbx.contains("-Wl,-force_load,$(SRCROOT)/Libraries/libunbound_managed_bootstrap.a")
+        );
+        assert!(pbx.contains("UNBOUND_IOS_HAS_MANAGED=1"));
+        assert!(pbx.contains("-licucore"));
+        assert!(pbx.contains("-lz"));
+        assert!(pbx.contains("GSS.framework"));
     }
 }
