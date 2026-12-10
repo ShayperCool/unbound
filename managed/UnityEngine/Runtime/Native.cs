@@ -96,9 +96,20 @@ namespace Unbound.Runtime
             if (rented != null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
         }
 
+        /// <summary>Optional offline control call handler installed by standalone/mobile hosts
+        /// (for example iOS `bundle-open` / `bundle-close` / `bundle-cache-form`). Returning
+        /// <c>null</c> falls through to the desktop native bridge.</summary>
+        internal static Func<string, string, string> CallOverride;
+
         /// <summary>A control call into the native side. Throws with the native error message.</summary>
         internal static string Call(string method, string request)
         {
+            var callOverride = CallOverride;
+            if (callOverride != null)
+            {
+                var answer = callOverride(method, request);
+                if (answer != null) return answer;
+            }
             var fn = s_Api.Call;
             if (!s_Ready || fn == null) throw new InvalidOperationException("the native side is not connected");
             long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;

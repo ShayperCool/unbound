@@ -5,6 +5,7 @@
 //! - Thread-safe `UnitySendMessage` queue and `UIApplicationDelegate` lifecycle bridge
 //!   (`didFinishLaunchingWithOptions`, `didBecomeActive`, `willResignActive`, `openURL`,
 //!   `continueUserActivity`)
+pub mod bundles;
 pub mod gfx;
 pub mod managed;
 pub mod manifest;
@@ -618,4 +619,109 @@ pub unsafe extern "C" fn unbound_ios_gfx_submit_frame(
         unsafe { std::slice::from_raw_parts(draws, draw_count as usize) }
     };
     gfx::submit_frame(cam, light_slice, ambient, draw_slice);
+}
+
+fn write_rust_buffer(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut i32) {
+    if out_ptr.is_null() || out_len.is_null() {
+        return;
+    }
+    let len = bytes.len();
+    if len == 0 {
+        unsafe {
+            *out_ptr = std::ptr::null_mut();
+            *out_len = 0;
+        }
+        return;
+    }
+    let boxed = bytes.into_boxed_slice();
+    let ptr = Box::into_raw(boxed) as *mut u8;
+    unsafe {
+        *out_ptr = ptr;
+        *out_len = len as i32;
+    }
+}
+
+/// Frees a byte buffer previously returned by `unbound_ios_native_call` or
+/// `unbound_ios_bundle_load_documents`.
+///
+/// # Safety
+/// `(ptr, len)` must come from a prior iOS Rust buffer allocation and be freed at most once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_free_rust_buffer(ptr: *mut u8, len: i32) {
+    if ptr.is_null() || len <= 0 {
+        return;
+    }
+    let slice = std::ptr::slice_from_raw_parts_mut(ptr, len as usize);
+    let _ = unsafe { Box::from_raw(slice) };
+}
+
+/// Dispatches an iOS native control call (`bundle-open`, `bundle-close`, `bundle-cache-form`).
+/// Returns `0` on success with UTF-8 JSON written to `(out_ptr, out_len)`, or `-1` with the UTF-8
+/// error message written to `(out_ptr, out_len)`.
+///
+/// # Safety
+/// Input pointers must be readable for their lengths; output pointers must be valid writable slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_native_call(
+    method_utf8: *const u8,
+    method_len: i32,
+    request_utf8: *const u8,
+    request_len: i32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut i32,
+) -> i32 {
+    if method_utf8.is_null() || method_len <= 0 {
+        write_rust_buffer(b"empty native method".to_vec(), out_ptr, out_len);
+        return -1;
+    }
+    let method_bytes = unsafe { std::slice::from_raw_parts(method_utf8, method_len as usize) };
+    let method = String::from_utf8_lossy(method_bytes);
+    let req_bytes = if request_utf8.is_null() || request_len <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(request_utf8, request_len as usize) }
+    };
+    let request = String::from_utf8_lossy(req_bytes);
+    match bundles::handle_native_call(method.as_ref(), request.as_ref()) {
+        Ok(resp) => {
+            write_rust_buffer(resp.into_bytes(), out_ptr, out_len);
+            0
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            write_rust_buffer(msg.into_bytes(), out_ptr, out_len);
+            -1
+        }
+    }
+}
+
+/// Decodes a serialized file inside a loaded iOS AssetBundle (`bundle:<id>/<file>`) into `YBinary`
+/// encoded documents. Returns `0` on success, or `-1` with UTF-8 error text.
+///
+/// # Safety
+/// Input key pointer must be readable for `key_len` bytes; output pointers must be valid writable slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_bundle_load_documents(
+    key_utf8: *const u8,
+    key_len: i32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut i32,
+) -> i32 {
+    if key_utf8.is_null() || key_len <= 0 {
+        write_rust_buffer(b"empty bundle document key".to_vec(), out_ptr, out_len);
+        return -1;
+    }
+    let key_bytes = unsafe { std::slice::from_raw_parts(key_utf8, key_len as usize) };
+    let key = String::from_utf8_lossy(key_bytes);
+    match bundles::load_documents(key.as_ref()) {
+        Ok(bytes) => {
+            write_rust_buffer(bytes, out_ptr, out_len);
+            0
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            write_rust_buffer(msg.into_bytes(), out_ptr, out_len);
+            -1
+        }
+    }
 }

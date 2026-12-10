@@ -110,6 +110,7 @@ pub struct Node {
 
 /// A UnityFS archive as stored: its header strings, its block and directory information and
 /// where its data blocks start.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub version: u32,
