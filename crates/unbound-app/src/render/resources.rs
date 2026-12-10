@@ -814,6 +814,12 @@ pub struct GpuTexture {
     pub storage_views: Vec<wgpu::TextureView>,
     /// One attachment view per volume mip, made with the resource and reused across draws.
     pub volume_targets: Vec<(wgpu::TextureView, Option<wgpu::TextureView>)>,
+    /// Cached per-`(mip, layer, color_space)` color attachment views for non-volume render targets,
+    /// avoiding repeated `create_view` calls and preserving stable Vulkan `ImageView` identities
+    /// for persistent framebuffer caching.
+    pub color_target_views: rustc_hash::FxHashMap<(u32, u32, i32), wgpu::TextureView>,
+    /// Cached per-`(mip, layer)` depth attachment views for render targets.
+    pub depth_target_views: rustc_hash::FxHashMap<(u32, u32), wgpu::TextureView>,
     pub width: u32,
     pub height: u32,
     /// A dynamically scaled render texture's size before scaling, which its `_TexelSize` gives.
@@ -2491,6 +2497,8 @@ pub fn upload_texture_with_packed(
                 array: t.dimension == TEX2D_ARRAY,
                 volume,
                 volume_targets,
+                color_target_views: Default::default(),
+                depth_target_views: Default::default(),
                 storage_views,
                 width,
                 height,

@@ -50,6 +50,8 @@ struct BindingPlan {
 struct OverrideTarget {
     /// Bitmask of uniform bindings affected by an override of this property name.
     binding_mask: u8,
+    /// Bitmask of uniform bindings where this property name targets an array uniform (`stride > 0`).
+    array_binding_mask: u8,
     /// Index into `Compiled::uniforms` for a direct read non-array uniform (`u32::MAX` if none).
     direct_uniform: u32,
     /// Index into `Compiled::uniforms` for a read `<name>_ST` uniform (`u32::MAX` if none).
@@ -83,6 +85,10 @@ struct ProgramBindings {
     /// Single-lookup override resolution table keyed by interned read uniform name and by stripped
     /// `_ST`/`_TexelSize` texture base name.
     override_targets: rustc_hash::FxHashMap<PropName, OverrideTarget>,
+    /// Dense `PropName::id()` lookup into `override_list` (`u16::MAX` = absent) for O(1) non-hashed
+    /// lookup on the hot draw path; falls back to `override_targets` only if an ID exceeds the table.
+    override_dense: Box<[u16]>,
+    override_list: Box<[OverrideTarget]>,
     /// 512-bit prefilter over `override_targets` keys (`PropName::id() & 511`) so per-draw
     /// overrides not declared by this program are rejected without touching the hash table.
     override_bits: [u64; 8],
@@ -221,11 +227,15 @@ impl ProgramBindings {
             };
             let entry = override_targets.entry(prop).or_insert(OverrideTarget {
                 binding_mask: 0,
+                array_binding_mask: 0,
                 direct_uniform: u32::MAX,
                 tex_st_uniform: u32::MAX,
                 tex_size_uniform: u32::MAX,
             });
             entry.binding_mask |= bit;
+            if u.stride > 0 {
+                entry.array_binding_mask |= bit;
+            }
             entry.direct_uniform = direct;
             if let Some(b) = bindings.get_mut(k) {
                 if u.stride > 0 {
@@ -273,6 +283,7 @@ impl ProgramBindings {
                             .entry(uniform_tex_base[i])
                             .or_insert(OverrideTarget {
                                 binding_mask: 0,
+                                array_binding_mask: 0,
                                 direct_uniform: u32::MAX,
                                 tex_st_uniform: u32::MAX,
                                 tex_size_uniform: u32::MAX,
@@ -288,9 +299,28 @@ impl ProgramBindings {
         }
 
         let mut override_bits = [0u64; 8];
+        let mut max_dense_id = 0usize;
         for &prop in override_targets.keys() {
-            let bidx = (prop.id() as usize) & 511;
+            let id = prop.id() as usize;
+            let bidx = id & 511;
             override_bits[bidx >> 6] |= 1u64 << (bidx & 63);
+            if id < 8192 {
+                max_dense_id = max_dense_id.max(id + 1);
+            }
+        }
+        let mut override_list = Vec::with_capacity(override_targets.len());
+        let mut override_dense = vec![u16::MAX; max_dense_id];
+        if override_targets.len() < u16::MAX as usize {
+            for (&prop, &target) in &override_targets {
+                let id = prop.id() as usize;
+                if id < override_dense.len() {
+                    let idx = override_list.len() as u16;
+                    override_list.push(target);
+                    override_dense[id] = idx;
+                }
+            }
+        } else {
+            override_dense.clear();
         }
 
         let max_draw_bytes = bindings
@@ -308,9 +338,23 @@ impl ProgramBindings {
             uniform_binding,
             uniform_local_offset,
             override_targets,
+            override_dense: override_dense.into_boxed_slice(),
+            override_list: override_list.into_boxed_slice(),
             override_bits,
             max_draw_bytes,
         }
+    }
+
+    #[inline]
+    fn find_override(&self, prop: PropName) -> Option<OverrideTarget> {
+        let id = prop.id() as usize;
+        if let Some(&slot) = self.override_dense.get(id) {
+            if slot != u16::MAX {
+                return Some(self.override_list[slot as usize]);
+            }
+            return None;
+        }
+        self.override_targets.get(&prop).copied()
     }
 
     fn map_offset(&self, offsets: &DrawOffsets, logical: u32) -> Option<usize> {
@@ -3034,6 +3078,9 @@ pub struct MaterialBlock {
     /// Per binding: true if this material contributes static values, material arrays, or declared
     /// material texture `_ST`/`_TexelSize` properties to the binding (requires keying by `id`).
     binding_material_dependent: Vec<bool>,
+    /// Per binding: true if any dynamic uniform or array in this binding can read global shader
+    /// properties (false for pure `UnityPerMaterial` or pure camera-builtin bindings).
+    binding_globals_dependent: Vec<bool>,
 }
 
 /// Where a uniform the draw fills takes its value from, its own properties left out.
@@ -3578,6 +3625,7 @@ fn material_block(
         }
     }
     let mut binding_material_dependent = Vec::with_capacity(n_bindings);
+    let mut binding_globals_dependent = Vec::with_capacity(n_bindings);
     for (k, bp) in layout.bindings.iter().enumerate() {
         let has_static = !binding_bytes[k].is_empty();
         let has_material_array = bp.arrays.iter().any(|&i| {
@@ -3591,6 +3639,12 @@ fn material_block(
             .iter()
             .any(|tex| lab.property(tex).is_some() || material.get(tex).is_some());
         binding_material_dependent.push(has_static || has_material_array || has_material_tex);
+        let reads_globals = !bp.arrays.is_empty()
+            || binding_shared_dynamic[k]
+                .iter()
+                .chain(binding_per_draw_dynamic[k].iter())
+                .any(|d| matches!(d.shared, Shared::Global | Shared::GlobalOnly));
+        binding_globals_dependent.push(reads_globals);
     }
     MaterialBlock {
         id: NEXT_MATERIAL_BLOCK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3599,6 +3653,7 @@ fn material_block(
         binding_per_draw_dynamic,
         is_dynamic,
         binding_material_dependent,
+        binding_globals_dependent,
     }
 }
 
@@ -3749,7 +3804,11 @@ fn binding_cache_key(
         program_id,
         binding: k as u8,
         camera_id: if bp.has_camera_builtin { cam.id } else { 0 },
-        globals_revision: values.globals_revision,
+        globals_revision: if block.binding_globals_dependent[k] {
+            values.globals_revision
+        } else {
+            0
+        },
         textures_generation: if bp.has_texel_size {
             values.textures_generation
         } else {
@@ -3880,6 +3939,7 @@ fn push_program_uniforms_with_hints(
     // `PropName` IDs so later stages avoid re-hashing every override name.
     caches.override_scratch.clear();
     let mut override_mask = 0u8;
+    let mut array_override_mask = 0u8;
     let mut simple_overrides =
         values.instance.is_none() && !values.instance_empty && values.element.is_none();
     let mut any_non_tex_derived = false;
@@ -3893,8 +3953,9 @@ fn push_program_uniforms_with_hints(
             if (layout.override_bits[bidx >> 6] >> (bidx & 63)) & 1 == 0 {
                 continue;
             }
-            if let Some(&target) = layout.override_targets.get(property) {
+            if let Some(target) = layout.find_override(*property) {
                 override_mask |= target.binding_mask;
+                array_override_mask |= target.array_binding_mask;
                 if !matches!(
                     value,
                     PropertyValue::Float(_)
@@ -4121,13 +4182,7 @@ fn push_program_uniforms_with_hints(
             // Skip templating when a draw overrides an array uniform in this binding so shorter
             // array overrides or non-Array overrides never inherit stale tail elements from the
             // baked material/global array template.
-            let has_array_override = !bp.arrays.is_empty()
-                && (override_mask & bit) != 0
-                && bp.arrays.iter().any(|&i| {
-                    values
-                        .override_of_prop(layout.uniform_names[i as usize])
-                        .is_some()
-                });
+            let has_array_override = (array_override_mask & bit) != 0;
             if !has_array_override {
                 let (tpl_start, tpl_len) = if k < MAX_UNIFORM_BINDINGS
                     && let Some((last_key, s, l)) = caches.last_binding_template[k]

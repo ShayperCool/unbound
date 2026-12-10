@@ -178,10 +178,14 @@ impl BindingCache {
         bindings: &[(u32, Bound)],
         properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
         globals: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
+        globals_index: &unbound_runtime::render_protocol::owned::NameIndex,
         reversed_z: bool,
         vulkan_strict_shadow_compare: bool,
     ) -> wgpu::BindGroup {
-        let groups = self.groups.entry(gpu.layout.clone()).or_default();
+        let groups = match self.groups.get_mut(&gpu.layout) {
+            Some(g) => g,
+            None => self.groups.entry(gpu.layout.clone()).or_default(),
+        };
         let slots = match groups.get_mut(bindings) {
             Some(slots) => slots,
             None => groups.entry(bindings.to_vec()).or_default(),
@@ -266,7 +270,9 @@ impl BindingCache {
                 .iter()
                 .zip(&gpu.block_uniform_names[*index])
             {
-                if let Some(v) = UnityRenderer::dispatch_value(properties, globals, u_name) {
+                if let Some(v) =
+                    UnityRenderer::dispatch_value(properties, globals, globals_index, u_name)
+                {
                     write_uniform(u, v, &mut uniform.data);
                 }
             }
@@ -549,7 +555,8 @@ impl UnityRenderer {
                 mapped_at_creation: false,
             })
         });
-        self.buffers.insert(
+        let has_shadow = shadow.is_some();
+        let prev = self.buffers.insert(
             handle,
             GpuBuffer {
                 revision: 0,
@@ -560,6 +567,13 @@ impl UnityRenderer {
                 counter_used: false,
             },
         );
+        if prev.as_ref().is_some_and(|b| b.shadow.is_some()) {
+            self.shadow_buffer_count = self.shadow_buffer_count.saturating_sub(1);
+        }
+        if has_shadow {
+            self.shadow_buffer_count += 1;
+        }
+        self.refresh_has_global_shadow_buffer();
     }
 
     /// Sets an Append or Counter buffer's hidden counter in exact stream order using coalesced
@@ -937,6 +951,10 @@ fn main() {
         self.evict_buffer_groups(handle);
         self.indirect_args.cache.retain(|k, _| k.0 != handle);
         if let Some(buffer) = self.buffers.remove(&handle) {
+            if buffer.shadow.is_some() {
+                self.shadow_buffer_count = self.shadow_buffer_count.saturating_sub(1);
+                self.refresh_has_global_shadow_buffer();
+            }
             self.compute_bindings.release_buffer(&buffer.buffer);
             if let Some(counter) = buffer.counter {
                 self.compute_bindings.release_buffer(&counter);
@@ -1319,18 +1337,18 @@ fn main() {
         }))
     }
 
-    /// A property of a dispatch: its own, else the global one.
+    /// A property of a dispatch: its own, else the global one (via O(1) `globals_index`).
     #[inline]
     fn dispatch_value<'a>(
         properties: &'a [(PropName, PropertyValue)],
         globals: &'a [(PropName, PropertyValue)],
+        globals_index: &unbound_runtime::render_protocol::owned::NameIndex,
         name: PropName,
     ) -> Option<&'a PropertyValue> {
-        properties
-            .iter()
-            .chain(globals.iter())
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| v)
+        if let Some((_, v)) = properties.iter().find(|(n, _)| *n == name) {
+            return Some(v);
+        }
+        globals_index.find(globals, name)
     }
 
     /// The pipeline and bindings of a dispatch, or `None` (logged) when it cannot run.
@@ -1340,6 +1358,10 @@ fn main() {
         keywords: &[unbound_runtime::render_protocol::PropName],
         properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
     ) -> Option<Op> {
+        if self.globals_index_revision != self.globals_revision {
+            self.globals_index.refresh(&self.globals);
+            self.globals_index_revision = self.globals_revision;
+        }
         // RW textures compile in the formats of the textures bound to them.
         let mut formats = std::mem::take(&mut self.compute_bindings.formats);
         formats.clear();
@@ -1378,11 +1400,12 @@ fn main() {
             {
                 // Bind the original GPU buffer so earlier GPU writes remain ordered and visible.
                 if let Some(PropertyValue::Buffer(handle)) =
-                    Self::dispatch_value(properties, &self.globals, block_name)
+                    Self::dispatch_value(properties, &self.globals, &self.globals_index, block_name)
                 {
                     let integer = |name: PropName| match Self::dispatch_value(
                         properties,
                         &self.globals,
+                        &self.globals_index,
                         name,
                     ) {
                         Some(PropertyValue::Int(value)) => (*value).max(0) as u64,
@@ -1414,6 +1437,7 @@ fn main() {
                 let value = Self::dispatch_value(
                     properties,
                     &self.globals,
+                    &self.globals_index,
                     gpu.resource_names[resource_index],
                 );
                 match &r.kind {
@@ -1423,11 +1447,15 @@ fn main() {
                         // The hidden counter of the buffer bound to the name before the suffix.
                         let owner_prop = gpu.counter_owner_names[resource_index].unwrap();
                         let owner = owner_prop.as_str();
-                        let bound_to =
-                            match Self::dispatch_value(properties, &self.globals, owner_prop) {
-                                Some(PropertyValue::Buffer(h)) => Some(*h),
-                                _ => None,
-                            };
+                        let bound_to = match Self::dispatch_value(
+                            properties,
+                            &self.globals,
+                            &self.globals_index,
+                            owner_prop,
+                        ) {
+                            Some(PropertyValue::Buffer(h)) => Some(*h),
+                            _ => None,
+                        };
                         let counter =
                             bound_to
                                 .and_then(|h| self.buffers.get_mut(&h))
@@ -1644,10 +1672,17 @@ fn main() {
                             |(tex_name, alt_name)| match Self::dispatch_value(
                                 properties,
                                 &self.globals,
+                                &self.globals_index,
                                 tex_name,
                             )
-                            .or_else(|| Self::dispatch_value(properties, &self.globals, alt_name))
-                            {
+                            .or_else(|| {
+                                Self::dispatch_value(
+                                    properties,
+                                    &self.globals,
+                                    &self.globals_index,
+                                    alt_name,
+                                )
+                            }) {
                                 Some(
                                     PropertyValue::Texture { handle, .. }
                                     | PropertyValue::Image { handle, .. },
@@ -1734,6 +1769,7 @@ fn main() {
                 &bound,
                 properties,
                 &self.globals,
+                &self.globals_index,
                 self.conventions.reversed_z,
                 self.vulkan_strict_shadow_compare,
             );

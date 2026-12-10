@@ -792,6 +792,29 @@ impl GpuMaterial {
             blocks: Default::default(),
         }
     }
+
+    fn update_same_shader(&mut self, material: owned::Material) {
+        self.srp_cache = Default::default();
+        self.blocks.clear();
+        let resolved = Arc::make_mut(&mut self.resolved);
+        let (keywords_same, _state_same, textures_same) =
+            resolved.update_same_shader_in_place(material);
+        self.main_tex_handle = resolved.texture_ref("_MainTex").0;
+        self.has_buffer_props = resolved
+            .material
+            .properties
+            .iter()
+            .any(|(_, v)| matches!(v, owned::PropertyValue::Buffer(_)));
+        if !keywords_same {
+            self.last_variant = None;
+            self.variants_no_uav.clear();
+            self.variants.clear();
+        }
+        if !textures_same {
+            self.texture_plans.clear();
+            self.fast_texture_bgs.clear();
+        }
+    }
 }
 
 /// How many [`UnityRenderer::repack_texture`] shapes are kept.
@@ -2155,6 +2178,10 @@ pub struct UnityRenderer {
     global_buffers: rustc_hash::FxHashMap<PropName, u64>,
     /// Monotonic revision incremented only when a global `PropertyValue::Buffer` changes.
     global_buffers_revision: u64,
+    /// Number of live `GpuBuffer`s with CPU shadow storage (`buffer::CONSTANT`).
+    shadow_buffer_count: usize,
+    /// True when at least one buffer currently bound in `global_buffers` has CPU shadow storage.
+    has_global_shadow_buffer: bool,
     /// Active random-write render texture handles bound at UAV registers `0..8` (0 when unbound
     /// or holding a buffer), mirrored from `globals` to keep per-draw checks allocation-free.
     uav_textures: [u64; 8],
@@ -2356,6 +2383,8 @@ impl UnityRenderer {
             global_textures_revision: 0,
             global_buffers: Default::default(),
             global_buffers_revision: 0,
+            shadow_buffer_count: 0,
+            has_global_shadow_buffer: false,
             uav_textures: [0; 8],
             keywords: Vec::new(),
             keyword_set: 0,
@@ -3150,8 +3179,14 @@ impl UnityRenderer {
                 }
             }
             Upload::UpdateMaterial(handle, material) => {
-                let resolved = self.resolver.resolve(&material);
-                self.materials.insert(handle, GpuMaterial::new(resolved));
+                if let Some(existing) = self.materials.get_mut(&handle)
+                    && existing.resolved.material.shader == material.shader
+                {
+                    existing.update_same_shader(material);
+                } else {
+                    let resolved = self.resolver.resolve(&material);
+                    self.materials.insert(handle, GpuMaterial::new(resolved));
+                }
             }
             Upload::ReleaseMaterial(handle) => {
                 self.materials.remove(&handle);
@@ -5677,6 +5712,14 @@ impl UnityRenderer {
     }
 
     /// The target `SetTarget` names: the screen or a render texture.
+    pub(super) fn refresh_has_global_shadow_buffer(&mut self) {
+        self.has_global_shadow_buffer = self.shadow_buffer_count > 0
+            && self
+                .global_buffers
+                .values()
+                .any(|h| self.buffers.get(h).is_some_and(|b| b.shadow.is_some()));
+    }
+
     fn resolve_target(&mut self, color: u64, depth: u64, mip: i32, slice: i32) -> Option<Target> {
         // Stored as the screen is when its color or its depth is the screen's stand-in; a target
         // pairing the stand-in with another texture draws both as the stand-in is stored
@@ -5706,7 +5749,7 @@ impl UnityRenderer {
             };
             (*self.screen_target(screen_space)).clone()
         } else {
-            let Some(t) = self.textures.get(&color).filter(|t| t.render_target) else {
+            let Some(t) = self.textures.get_mut(&color).filter(|t| t.render_target) else {
                 self.warn_once(format!("rt{color}"), || {
                     format!("rendering into texture {color}, which is not a render target: skipped")
                 });
@@ -5725,20 +5768,29 @@ impl UnityRenderer {
             }
             let mip = mip as u32;
             let layer = slice as u32;
-            let depth_view = t
+            let depth_view = if let Some(d) = t
                 .depth_texture
                 .as_ref()
                 .filter(|d| mip < d.mip_level_count())
-                .map(|d| {
-                    d.create_view(&wgpu::TextureViewDescriptor {
-                        dimension: Some(wgpu::TextureViewDimension::D2),
-                        base_mip_level: mip,
-                        mip_level_count: Some(1),
-                        base_array_layer: layer,
-                        array_layer_count: Some(1),
-                        ..Default::default()
+            {
+                let view = t
+                    .depth_target_views
+                    .entry((mip, layer))
+                    .or_insert_with(|| {
+                        d.create_view(&wgpu::TextureViewDescriptor {
+                            dimension: Some(wgpu::TextureViewDimension::D2),
+                            base_mip_level: mip,
+                            mip_level_count: Some(1),
+                            base_array_layer: layer,
+                            array_layer_count: Some(1),
+                            ..Default::default()
+                        })
                     })
-                });
+                    .clone();
+                Some(view)
+            } else {
+                None
+            };
             if t.depth_only && depth_view.is_none() {
                 self.warn_once(format!("rt-depth-only{color}/{mip}"), || {
                     format!("render target {color} is depth-only and has no depth at mip {mip}: draw skipped")
@@ -5772,6 +5824,7 @@ impl UnityRenderer {
                     alpha_one_mask: 0,
                 }
             } else {
+                let target_fmt = t.target_format(space);
                 let view = if t.volume {
                     let (raw, srgb) = &t.volume_targets[mip as usize];
                     if space == 1 {
@@ -5781,16 +5834,22 @@ impl UnityRenderer {
                     }
                     .clone()
                 } else {
-                    t.texture.create_view(&wgpu::TextureViewDescriptor {
-                        format: Some(t.target_format(space)),
-                        usage: resources::view_usage(&t.texture, Some(t.target_format(space))),
-                        dimension: Some(wgpu::TextureViewDimension::D2),
-                        base_mip_level: mip,
-                        mip_level_count: Some(1),
-                        base_array_layer: layer,
-                        array_layer_count: Some(1),
-                        ..Default::default()
-                    })
+                    let tex = &t.texture;
+                    t.color_target_views
+                        .entry((mip, layer, space))
+                        .or_insert_with(|| {
+                            tex.create_view(&wgpu::TextureViewDescriptor {
+                                format: Some(target_fmt),
+                                usage: resources::view_usage(tex, Some(target_fmt)),
+                                dimension: Some(wgpu::TextureViewDimension::D2),
+                                base_mip_level: mip,
+                                mip_level_count: Some(1),
+                                base_array_layer: layer,
+                                array_layer_count: Some(1),
+                                ..Default::default()
+                            })
+                        })
+                        .clone()
                 };
                 let (color_view, resolve, samples) = match &t.msaa {
                     Some((raw, srgb)) if mip == 0 => {
@@ -6166,13 +6225,13 @@ impl UnityRenderer {
                         let cutoff = self
                             .frame_number
                             .saturating_sub(PROGRAM_BINDING_IDLE_FRAMES - 1);
-                        self.program_texture_groups
-                            .retain(|_, (last, _)| *last >= cutoff);
-                        self.program_buffer_groups
-                            .retain(|_, (last, _, _)| *last >= cutoff);
-                        self.fast_buffer_bgs
-                            .retain(|_, entry| entry.last_frame >= cutoff);
                         if self.frame_number % 60 == 0 {
+                            self.program_texture_groups
+                                .retain(|_, (last, _)| *last >= cutoff);
+                            self.program_buffer_groups
+                                .retain(|_, (last, _, _)| *last >= cutoff);
+                            self.fast_buffer_bgs
+                                .retain(|_, entry| entry.last_frame >= cutoff);
                             for mat in self.materials.values_mut() {
                                 mat.fast_texture_bgs
                                     .retain(|_, entry| entry.last_frame >= cutoff);
@@ -6623,6 +6682,7 @@ impl UnityRenderer {
                                         }
                                         self.global_buffers_revision =
                                             self.global_buffers_revision.wrapping_add(1);
+                                        self.refresh_has_global_shadow_buffer();
                                     }
                                 }
                             }
@@ -6637,6 +6697,7 @@ impl UnityRenderer {
                                     self.global_buffers.insert(name, h);
                                     self.global_buffers_revision =
                                         self.global_buffers_revision.wrapping_add(1);
+                                    self.refresh_has_global_shadow_buffer();
                                 }
                             }
                         }
@@ -6951,6 +7012,18 @@ impl UnityRenderer {
                         // Taken first: a draw's indices and shape never pass to a later draw.
                         let indices = self.state.draw_indices.take();
                         let raw_shape = self.state.draw_shape.take();
+                        // When the framebuffer only needs deferred mips (no pending packed/mips
+                        // ops to flush), prepare it up front so pass-opening draws after an
+                        // uncleared SetTarget still hit the zero-Vec SRP fast path.
+                        if self.framebuffer_dirty
+                            && self.pending_packed.is_empty()
+                            && self.pending_mips.is_empty()
+                            && self.state.target.is_some()
+                        {
+                            self.defer_target_mips();
+                            self.framebuffer_dirty = false;
+                        }
+                        let mut tried_srp_cache = false;
                         // Direct zero-Vec fast path for simple, DOTS, and GPU-instanced SRP draws
                         // (including the first draw of a pass when `!open`): avoids
                         // `planned_scratch` and falls back to `plan_draw` on cache miss.
@@ -6980,6 +7053,7 @@ impl UnityRenderer {
                                     .as_ref()
                                     .is_some_and(|t| Arc::ptr_eq(t, &pass.target))
                             {
+                                tried_srp_cache = true;
                                 match self.try_plan_simple_srp_draw(
                                     &draw,
                                     overrides,
@@ -7054,6 +7128,7 @@ impl UnityRenderer {
                                     SimpleSrpResult::Miss => {}
                                 }
                             } else if !open && let Some(target) = self.state.target.clone() {
+                                tried_srp_cache = true;
                                 match self.try_plan_simple_srp_draw(
                                     &draw,
                                     overrides,
@@ -7172,6 +7247,7 @@ impl UnityRenderer {
                                     .map(|b| (b, instanced_floats.as_slice())),
                                 index_range,
                                 shape,
+                                !tried_srp_cache,
                                 &mut planned,
                                 &mut gpu_batch_fallback,
                             )
@@ -7259,6 +7335,7 @@ impl UnityRenderer {
                                     None,
                                     index_range,
                                     shape,
+                                    true,
                                     &mut planned,
                                     &mut ignored,
                                 );
@@ -8002,9 +8079,8 @@ impl UnityRenderer {
         let dots_flip = dots.is_some_and(|(d, _)| {
             d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
         });
-        let mirrored = determinant3(&draw.model) < 0.0;
-        let winding_flip =
-            (((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down) != dots_flip;
+        let mirrored = !draw.raw_winding && determinant3(&draw.model) < 0.0;
+        let winding_flip = ((mirrored != draw.flip_winding) != top_down) != dots_flip;
         let tex_override_hash = if has_texture_override {
             texture_overrides_hash(overrides, true, draw.main_texture)
         } else {
@@ -8100,7 +8176,7 @@ impl UnityRenderer {
                     let Some(t) = textures.get(&h) else {
                         return false;
                     };
-                    if t.depth_copy_dirty || t.native_depth.is_some() {
+                    if (t.depth_copy.is_some() && t.depth_copy_dirty) || t.native_depth.is_some() {
                         return false;
                     }
                     if t.depth_only && target_handles.0 == h {
@@ -8190,10 +8266,6 @@ impl UnityRenderer {
                 vertex_tint(draw.tint, draw.color)
             },
         );
-        if self.globals_index_revision != self.globals_revision {
-            self.globals_index.refresh(&self.globals);
-            self.globals_index_revision = self.globals_revision;
-        }
         let material_props: &owned::Material = &resolved.material;
         let globals: &[(PropName, owned::PropertyValue)] = &self.globals;
         let textures = &self.textures;
@@ -8220,10 +8292,11 @@ impl UnityRenderer {
         let buffers = &self.buffers;
         let global_buffers = &self.global_buffers;
         let mat_has_buffer_props = cached.mat_has_buffer_props;
-        let has_any_cb = mat_has_buffer_props
-            || !global_buffers.is_empty()
-            || dots_data_buf != 0
-            || dots_ind_vis_buf != 0;
+        let has_any_cb = self.shadow_buffer_count > 0
+            && (mat_has_buffer_props
+                || self.has_global_shadow_buffer
+                || dots_data_buf != 0
+                || dots_ind_vis_buf != 0);
         let dots_data_prop = self.known_props.dots_instance_data;
         let dots_ind_vis_prop = dots_indirect_vis_prop();
         let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
@@ -8497,6 +8570,7 @@ impl UnityRenderer {
         instanced_batch: Option<(&commands::InstancedBatch, &[f32])>,
         index_range: Option<(u32, u32, i32)>,
         shape: DrawShape,
+        allow_srp_cache: bool,
         planned: &mut Vec<Planned>,
         gpu_batch_fallback: &mut bool,
     ) -> Option<[f32; 4]> {
@@ -8615,7 +8689,7 @@ impl UnityRenderer {
         );
         let depth_bias_bits = self.state.depth_bias.map(f32::to_bits);
         let target_format_key = target.format_key();
-        if srp_eligible {
+        if allow_srp_cache && srp_eligible {
             let dots_data_buf = if draw_instancing_mode == InstancingMode::Dots {
                 prop_summary.dots_data_buffer
             } else {
@@ -9264,7 +9338,8 @@ impl UnityRenderer {
             let draw_has_buffer = prop_summary.has_buffer_override;
             let buffers = &self.buffers;
             let global_buffers = &self.global_buffers;
-            let has_any_cb = draw_has_buffer || mat_has_buffer_props || !global_buffers.is_empty();
+            let has_any_cb = self.shadow_buffer_count > 0
+                && (draw_has_buffer || mat_has_buffer_props || self.has_global_shadow_buffer);
             let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
                 if !has_any_cb {
                     return None;
@@ -9752,6 +9827,7 @@ impl UnityRenderer {
                     if old_is_buf {
                         self.global_buffers.remove(&key);
                         self.global_buffers_revision = self.global_buffers_revision.wrapping_add(1);
+                        self.refresh_has_global_shadow_buffer();
                     }
                 }
             }
@@ -9922,6 +9998,7 @@ impl UnityRenderer {
                     if old_is_buf {
                         self.global_buffers.remove(&slot_name);
                         self.global_buffers_revision = self.global_buffers_revision.wrapping_add(1);
+                        self.refresh_has_global_shadow_buffer();
                     }
                 }
             }

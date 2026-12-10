@@ -134,6 +134,89 @@ pub struct ResolvedMaterial {
 }
 
 impl ResolvedMaterial {
+    /// Updates `self` in place for a new [`Material`] snapshot sharing the exact same shader
+    /// selection string (`self.material.shader == material.shader`). Reuses `lab` and every
+    /// pass's HLSL [`unbound_shaders::Program`] without cloning, recomputing only dynamic
+    /// ShaderLab render states. Returns `(keywords_same, state_same, textures_same)`.
+    pub fn update_same_shader_in_place(&mut self, material: Material) -> (bool, bool, bool) {
+        let keywords_same = self.material.keywords == material.keywords;
+        let textures_same = {
+            let mut old_tex = self
+                .material
+                .properties
+                .iter()
+                .filter(|(_, v)| matches!(v, PropertyValue::Texture { .. }));
+            let mut new_tex = material
+                .properties
+                .iter()
+                .filter(|(_, v)| matches!(v, PropertyValue::Texture { .. }));
+            let mut same = true;
+            loop {
+                match (old_tex.next(), new_tex.next()) {
+                    (None, None) => break,
+                    (
+                        Some((k1, PropertyValue::Texture { handle: h1, .. })),
+                        Some((k2, PropertyValue::Texture { handle: h2, .. })),
+                    ) if k1 == k2 && h1 == h2 => {}
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            same
+        };
+        let mut state_same = true;
+        {
+            let props = Props {
+                material: &material,
+                lab: &self.lab,
+            };
+            for (pass_info, resolved) in self.lab.passes.iter().zip(&mut self.all) {
+                if let Ok(rp) = resolved
+                    && rp.grab.is_none()
+                {
+                    let (state, stencil_ref) = render_state(&props, pass_info);
+                    if rp.state != state || rp.stencil_ref != stencil_ref {
+                        state_same = false;
+                        rp.state = state;
+                        rp.stencil_ref = stencil_ref;
+                    }
+                }
+            }
+            let mut fwd = self.passes.iter_mut();
+            for index in self.lab.forward_passes() {
+                if let Ok(src) = &self.all[index]
+                    && let Some(dst) = fwd.next()
+                {
+                    dst.state = src.state;
+                    dst.stencil_ref = src.stencil_ref;
+                }
+            }
+        }
+        if let Some((explicit_lab, explicit_passes)) = &mut self.explicit_all {
+            let props = Props {
+                material: &material,
+                lab: explicit_lab,
+            };
+            for (pass_info, resolved) in explicit_lab.passes.iter().zip(explicit_passes.iter_mut())
+            {
+                if let Ok(rp) = resolved
+                    && rp.grab.is_none()
+                {
+                    let (state, stencil_ref) = render_state(&props, pass_info);
+                    if rp.state != state || rp.stencil_ref != stencil_ref {
+                        state_same = false;
+                        rp.state = state;
+                        rp.stencil_ref = stencil_ref;
+                    }
+                }
+            }
+        }
+        self.material = material;
+        (keywords_same, state_same, textures_same)
+    }
+
     /// A texture property's texture handle (0: none) and default texture name, without allocating.
     pub fn texture_ref(&self, name: &str) -> (u64, &str) {
         let handle = match self.material.get(name) {
