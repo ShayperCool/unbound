@@ -852,12 +852,18 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
     }
 
     /// Flush dirty vertex buffer slots to the HAL encoder in preparation for a draw call.
-    fn flush_vertex_buffers(&mut self, need_vertex_limit: bool) -> Result<(), RenderPassErrorInner> {
-        if let Some(pipeline) = self.pipeline.as_ref() {
-            if need_vertex_limit {
-                self.vertex.ensure_limits(&pipeline.vertex_steps);
-            } else {
-                self.vertex.ensure_instance_limits(&pipeline.vertex_steps);
+    fn flush_vertex_buffers(
+        &mut self,
+        need_vertex_limit: bool,
+        need_instance_limit: bool,
+    ) -> Result<(), RenderPassErrorInner> {
+        if need_vertex_limit || need_instance_limit {
+            if let Some(pipeline) = self.pipeline.as_ref() {
+                if need_vertex_limit {
+                    self.vertex.ensure_limits(&pipeline.vertex_steps);
+                } else {
+                    self.vertex.ensure_instance_limits(&pipeline.vertex_steps);
+                }
             }
         }
         let vertex = &mut self.vertex;
@@ -2516,6 +2522,7 @@ fn try_prescan_vulkan_render_pass(
     let mut last_bgs: [Option<*const crate::binding_model::BindGroup>; 8] = [None; 8];
     let mut last_ib: Option<*const Buffer> = None;
     let mut last_vbs: [Option<*const Buffer>; 8] = [None; 8];
+    let mut last_indirect: Option<*const Buffer> = None;
 
     for cmd in commands {
         match cmd {
@@ -2617,8 +2624,14 @@ fn try_prescan_vulkan_render_pass(
                 }
             }
             ArcRenderCommand::DrawIndirect { buffer, .. } => {
-                if has_indirect_validation
-                    || buffer.same_device(device).is_err()
+                if has_indirect_validation {
+                    return false;
+                }
+                let ptr = Arc::as_ptr(buffer);
+                if last_indirect == Some(ptr) {
+                    continue;
+                }
+                if buffer.same_device(device).is_err()
                     || buffer.check_usage(BufferUsages::INDIRECT).is_err()
                     || buffer.try_raw(snatch_guard).is_err()
                 {
@@ -2631,6 +2644,7 @@ fn try_prescan_vulkan_render_pass(
                 {
                     return false;
                 }
+                last_indirect = Some(ptr);
             }
             ArcRenderCommand::MultiDrawIndirectCount { .. }
             | ArcRenderCommand::ExecuteBundle(_)
@@ -2988,6 +3002,7 @@ pub(super) fn encode_render_pass<'scope>(
                         offset,
                         count,
                         family,
+                        !vulkan_prescanned,
                     )
                     .map_pass_err(scope)?;
                 }
@@ -3358,11 +3373,11 @@ fn set_index_buffer(
             .scope
             .buffers
             .merge_single(&buffer, wgt::BufferUses::INDEX)?;
+
+        buffer.same_device(device)?;
+
+        buffer.check_usage(BufferUsages::INDEX)?;
     }
-
-    buffer.same_device(device)?;
-
-    buffer.check_usage(BufferUsages::INDEX)?;
 
     if !offset.is_multiple_of(u64::from(index_format.byte_size())) {
         return Err(RenderCommandError::UnalignedIndexBuffer {
@@ -3427,8 +3442,10 @@ fn set_vertex_buffer(
 
     let prev_occupied = state.vertex.occupied_mask;
     if let Some(buffer) = buffer {
-        buffer.same_device(device)?;
-        buffer.check_usage(BufferUsages::VERTEX)?;
+        if merge_scope {
+            buffer.same_device(device)?;
+            buffer.check_usage(BufferUsages::VERTEX)?;
+        }
 
         if !offset.is_multiple_of(wgt::VERTEX_ALIGNMENT) {
             return Err(RenderCommandError::UnalignedVertexBuffer { slot, offset }.into());
@@ -3619,7 +3636,7 @@ fn draw(
     api_log!("RenderPass::draw {vertex_count} {instance_count} {first_vertex} {first_instance}");
 
     state.is_ready(DrawCommandFamily::Draw)?;
-    state.flush_vertex_buffers(true)?;
+    state.flush_vertex_buffers(true, true)?;
     state.flush_bindings()?;
 
     state
@@ -3657,7 +3674,7 @@ fn draw_indexed(
     );
 
     state.is_ready(DrawCommandFamily::DrawIndexed)?;
-    state.flush_vertex_buffers(false)?;
+    state.flush_vertex_buffers(false, true)?;
     state.flush_bindings()?;
 
     let last_index = first_index as u64 + index_count as u64;
@@ -3745,14 +3762,18 @@ fn multi_draw_indirect(
     offset: u64,
     count: u32,
     family: DrawCommandFamily,
+    merge_scope: bool,
 ) -> Result<(), RenderPassErrorInner> {
     api_log!(
         "RenderPass::draw_indirect (family:{family:?}) {} {offset} {count:?}",
         indirect_buffer.error_ident()
     );
 
+    let has_indirect_validation = state.pass.base.device.indirect_validation.is_some()
+        && family != DrawCommandFamily::DrawMeshTasks;
+
     state.is_ready(family)?;
-    state.flush_vertex_buffers(true)?;
+    state.flush_vertex_buffers(has_indirect_validation, has_indirect_validation)?;
     state.flush_bindings()?;
 
     if family == DrawCommandFamily::DrawMeshTasks {
@@ -3765,9 +3786,11 @@ fn multi_draw_indirect(
         .device
         .require_downlevel_flags(wgt::DownlevelFlags::INDIRECT_EXECUTION)?;
 
-    indirect_buffer.same_device(device)?;
-    indirect_buffer.check_usage(BufferUsages::INDIRECT)?;
-    indirect_buffer.check_destroyed(state.pass.base.snatch_guard)?;
+    if merge_scope {
+        indirect_buffer.same_device(device)?;
+        indirect_buffer.check_usage(BufferUsages::INDIRECT)?;
+        indirect_buffer.check_destroyed(state.pass.base.snatch_guard)?;
+    }
 
     if !offset.is_multiple_of(4) {
         return Err(RenderPassErrorInner::UnalignedIndirectBufferOffset(offset));
@@ -3786,13 +3809,12 @@ fn multi_draw_indirect(
         }
     };
 
-    state.pass.base.buffer_memory_init_actions.extend(
-        indirect_buffer.initialization_status.read().create_action(
-            &indirect_buffer,
-            offset..offset + args_size,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
+    if let Some(action) = indirect_buffer.create_init_action(
+        offset..offset + args_size,
+        MemoryInitKind::NeedsInitializedMemory,
+    ) {
+        state.pass.base.buffer_memory_init_actions.push(action);
+    }
 
     fn draw(
         raw_encoder: &mut dyn hal::DynCommandEncoder,
@@ -3814,9 +3836,7 @@ fn multi_draw_indirect(
         }
     }
 
-    if state.pass.base.device.indirect_validation.is_some()
-        && family != DrawCommandFamily::DrawMeshTasks
-    {
+    if has_indirect_validation {
         state
             .pass
             .scope
@@ -3912,11 +3932,13 @@ fn multi_draw_indirect(
 
         draw_ctx.draw(current_draw_data);
     } else {
-        state
-            .pass
-            .scope
-            .buffers
-            .merge_single(&indirect_buffer, wgt::BufferUses::INDIRECT)?;
+        if merge_scope {
+            state
+                .pass
+                .scope
+                .buffers
+                .merge_single(&indirect_buffer, wgt::BufferUses::INDIRECT)?;
+        }
 
         draw(
             state.pass.base.raw_encoder,
@@ -3947,7 +3969,7 @@ fn multi_draw_indirect_count(
     );
 
     state.is_ready(family)?;
-    state.flush_vertex_buffers(true)?;
+    state.flush_vertex_buffers(true, true)?;
     state.flush_bindings()?;
 
     if family == DrawCommandFamily::DrawMeshTasks {

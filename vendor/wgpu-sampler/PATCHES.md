@@ -593,4 +593,8 @@ Verified by `wgpu-core` unit tests and Linux Vulkan/OpenGL rendering probes.
     and `Binder` allocations.
   - Stores up to 8 dynamic offsets inline in `EntryPayload::dynamic_offsets` (`SmallDynamicOffsets`)
     with `Vec` overflow for larger counts, avoiding heap allocations on bind-group updates.
+  - Skips vertex/instance limit computation in `multi_draw_indirect` when indirect validation is
+    inactive, caches `last_indirect` in `try_prescan_vulkan_render_pass`, avoids redundant
+    `same_device`/`check_usage`/`merge_single` checks on prescanned Vulkan indirect/vertex/index
+    commands, and uses the atomic `Buffer::create_init_action` fast path for indirect buffers.
 
