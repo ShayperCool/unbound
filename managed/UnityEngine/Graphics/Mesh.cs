@@ -235,7 +235,8 @@ namespace UnityEngine
                 m_HasStreamedSubMeshCounts = false;
                 for (int i = 0; i < m_SubMeshes.Count; i++) m_SubMeshes[i].StreamIndexCount = -1;
             }
-            m_Dirty = true; m_DeformedOnlyDirty = false; m_GraphicsBuffersDirty = true; s_AnyVersion++;
+            m_Dirty = true; m_DeformedOnlyDirty = false; m_GraphicsBuffersDirty = true;
+            if (m_UsedByMeshFilter) s_AnyVersion++;
             m_GraphicsVerticesDirty |= vertices; m_GraphicsDirtyIndices |= indices;
             if (vertices) m_DeformVersion++;
             if (!m_LoadingModel) ObjectDispatch.Changed(this);
@@ -346,11 +347,11 @@ namespace UnityEngine
         internal static int s_BoundsRevision;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        void MarkBoundsChanged()
+        void MarkBoundsChanged(bool invalidateDynamicSync = true)
         {
             m_BoundsVersion++;
             if (m_UsedByMeshFilter) s_BoundsRevision++;
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            if (invalidateDynamicSync) Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         public Bounds bounds
@@ -506,7 +507,7 @@ namespace UnityEngine
                 m_Layout[m_Layout.Length - 1] = new VertexAttributeDescriptor(VertexAttribute.Position);
             }
             m_Bounds = bounds;
-            MarkBoundsChanged();
+            MarkBoundsChanged(invalidateDynamicSync: m_UsedByMeshFilter);
             InvalidatePackedChannel(VertexAttribute.Position);
             if (normals != null || m_PackedChannels?[(int)VertexAttribute.Normal] != null)
                 InvalidatePackedChannel(VertexAttribute.Normal);

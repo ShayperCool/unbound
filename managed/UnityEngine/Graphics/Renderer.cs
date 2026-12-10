@@ -149,7 +149,7 @@ namespace UnityEngine
             if (m_BlockMaterials != null)
                 foreach (var b in m_BlockMaterials) if (b.Drawn) Destroy(b.Drawn);
             m_BlockMaterials = null;
-            s_AnyStateVersion++;
+            if (this is MeshRenderer && !RenderWorldNative.HasDrawTable) s_AnyStateVersion++;
         }
 
         internal static int s_AnyStateVersion;
@@ -160,9 +160,9 @@ namespace UnityEngine
         /// its type.</summary>
         internal void Dirty()
         {
-            s_AnyStateVersion++;
             ObjectDispatch.Changed(this);
             if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
+            else if (this is MeshRenderer) s_AnyStateVersion++;
         }
 
         bool m_AllowGPUDrivenRendering = true;
@@ -1094,7 +1094,6 @@ namespace UnityEngine
         /// <summary>The renderer draws the filter's mesh: a change of the mesh is the renderer's.</summary>
         void RendererChanged()
         {
-            Renderer.s_AnyStateVersion++;
             if (m_Mesh != null) m_Mesh.m_UsedByMeshFilter = true;
             if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is MeshRenderer renderer)
             {
@@ -1290,7 +1289,8 @@ namespace UnityEngine
             m_MeshFilterCached = false;
             m_NativeMeshRef = null;
             m_NativeMeshBoundsVersion = -1;
-            s_AnyStateVersion++;
+            if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
+            else s_AnyStateVersion++;
         }
 
         internal Mesh CachedFilterMesh()

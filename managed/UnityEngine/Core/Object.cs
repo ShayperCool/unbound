@@ -645,7 +645,7 @@ namespace UnityEngine
             UnityEditor.EditorUtility.ForgetDestroyed(m_InstanceID);
             if (this is Texture) Texture.s_DestroyedEpoch++;
             else if (this is Material) Material.s_AnyVersion++;
-            else if (this is Mesh) Mesh.s_AnyVersion++;
+            else if (this is Mesh mesh && mesh.m_UsedByMeshFilter) Mesh.s_AnyVersion++;
             var unloading = IsPersistentAsset && AssetDatabaseRuntime.IsUnloading(this);
             if (IsPersistentAsset) AssetDatabaseRuntime.OnAssetDestroyed(this);
             ObjectDispatch.Destroyed(this);

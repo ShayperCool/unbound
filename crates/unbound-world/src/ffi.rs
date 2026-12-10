@@ -572,7 +572,7 @@ extern "C" fn rw_renderer_add(
         )
     };
     render_world::with_render_world(|rw| {
-        rw.renderers.add(
+        let slot = rw.renderers.add(
             flags,
             layer,
             shadow_mode,
@@ -587,7 +587,9 @@ extern "C" fn rw_renderer_add(
             le,
             wc,
             we,
-        )
+        );
+        rw.invalidate_draw_slot_all(slot as usize);
+        slot
     })
 }
 
@@ -650,7 +652,8 @@ extern "C" fn rw_renderer_set_meta(
             sorting_layer_value,
             lod_group_slot,
             lod_level_mask,
-        )
+        );
+        rw.invalidate_draw_slot_all(slot as usize);
     });
 }
 

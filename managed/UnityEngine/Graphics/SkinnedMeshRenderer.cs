@@ -964,6 +964,7 @@ namespace UnityEngine
                 // The deformed copy shares everything but positions, normals and tangents with its source.
                 if (m_Skinned != null) DestroyImmediate(m_Skinned);
                 m_Skinned = (Mesh)mesh.CloneObject();
+                m_Skinned.m_UsedByMeshFilter = false;
                 m_Skinned.ClearBlendShapes();
                 m_Skinned.m_BoneWeights = null;
                 m_Skinned.DropRuntimeBoneWeights();
