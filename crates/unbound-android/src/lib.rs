@@ -8,6 +8,7 @@
 //! - Unity Native Plugin ABI (`plugins`) sharing `unbound_plugin_api` (`IUnityInterfaces`,
 //!   `IUnityGraphics`, `IUnityGraphicsVulkan`, `UnityPluginLoad`, `UnityPluginUnload`)
 pub mod asset_pack;
+pub mod fonts;
 pub mod jni_bridge;
 pub mod managed_host;
 pub mod plugins;
@@ -166,7 +167,7 @@ mod app_loop {
                         match AndroidManagedHost::start(
                             &self.android_app,
                             &self.manifest,
-                            renderer.graphics_device_name(),
+                            renderer.gpu_identity(),
                             w,
                             h,
                         ) {
@@ -215,12 +216,18 @@ mod app_loop {
                     }
                 }
                 WindowEvent::Touch(touch) => {
-                    if matches!(touch.phase, TouchPhase::Started) {
-                        crate::android_log_info(&format!(
-                            "Unbound: touch id={} at ({:.1}, {:.1})",
-                            touch.id, touch.location.x, touch.location.y
-                        ));
-                    }
+                    let phase = match touch.phase {
+                        TouchPhase::Started => 0,
+                        TouchPhase::Moved => 1,
+                        TouchPhase::Ended => 3,
+                        TouchPhase::Cancelled => 4,
+                    };
+                    crate::managed_host::push_android_touch(
+                        touch.id as i32,
+                        phase,
+                        touch.location.x as f32,
+                        touch.location.y as f32,
+                    );
                 }
                 WindowEvent::CloseRequested => {
                     event_loop.exit();
@@ -230,9 +237,9 @@ mod app_loop {
                     for ev in jni_bridge::drain_lifecycle_events() {
                         crate::android_log_info(&format!("Unbound: lifecycle {ev:?}"));
                     }
-                    let now = Instant::now();
-                    let dt = now.duration_since(self.last_frame).as_secs_f32();
-                    self.last_frame = now;
+                    let frame_start = Instant::now();
+                    let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
+                    self.last_frame = frame_start;
 
                     if let (Some(managed), Some(renderer)) = (&self.managed, &self.renderer) {
                         let (w, h) = renderer.surface_size();
@@ -253,6 +260,15 @@ mod app_loop {
                                     self.frame_count
                                 ));
                             }
+                        }
+                    }
+                    let target_fps = crate::managed_host::target_frame_rate();
+                    if target_fps > 0 {
+                        let budget =
+                            std::time::Duration::from_secs_f64(1.0 / f64::from(target_fps));
+                        let spent = frame_start.elapsed();
+                        if spent < budget {
+                            std::thread::sleep(budget - spent);
                         }
                     }
                     if let Some(window) = &self.window {
@@ -277,11 +293,69 @@ mod app_loop {
         }
     }
 
+    fn format_android_backtrace() -> String {
+        #[repr(C)]
+        struct UnwindContext {
+            _private: [u8; 0],
+        }
+        type TraceFn = unsafe extern "C" fn(*mut UnwindContext, *mut std::ffi::c_void) -> i32;
+        unsafe extern "C" {
+            fn _Unwind_Backtrace(trace: TraceFn, arg: *mut std::ffi::c_void) -> i32;
+            fn _Unwind_GetIP(ctx: *mut UnwindContext) -> usize;
+        }
+        struct State {
+            addrs: Vec<usize>,
+        }
+        unsafe extern "C" fn cb(ctx: *mut UnwindContext, arg: *mut std::ffi::c_void) -> i32 {
+            let state = unsafe { &mut *(arg as *mut State) };
+            if state.addrs.len() < 40 {
+                let ip = unsafe { _Unwind_GetIP(ctx) };
+                if ip != 0 {
+                    state.addrs.push(ip);
+                }
+            }
+            0 // _URC_NO_REASON
+        }
+        let mut state = State {
+            addrs: Vec::with_capacity(40),
+        };
+        unsafe {
+            _Unwind_Backtrace(cb, (&mut state as *mut State).cast());
+        }
+        let mut out = String::new();
+        for (i, &addr) in state.addrs.iter().enumerate() {
+            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+            if unsafe { libc::dladdr(addr as *const std::ffi::c_void, &mut info) } != 0 {
+                let fname = if info.dli_fname.is_null() {
+                    "<unknown>"
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }
+                        .to_str()
+                        .unwrap_or("<non-utf8>")
+                };
+                let sname = if info.dli_sname.is_null() {
+                    ""
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }
+                        .to_str()
+                        .unwrap_or("")
+                };
+                let off = addr.saturating_sub(info.dli_fbase as usize);
+                out.push_str(&format!(
+                    "  #{i:02}: 0x{addr:x} {fname}+0x{off:x} {sname}\n"
+                ));
+            } else {
+                out.push_str(&format!("  #{i:02}: 0x{addr:x} <jit/unknown>\n"));
+            }
+        }
+        out
+    }
+
     /// Native entry point invoked by `android.app.NativeActivity` / `UnityPlayerActivity`.
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
         std::panic::set_hook(Box::new(|info| {
-            let bt = std::backtrace::Backtrace::force_capture();
+            let bt = format_android_backtrace();
             crate::android_log_error(&format!("Unbound panic: {info}\n{bt}"));
         }));
         jni_bridge::register_from_android_app(app.vm_as_ptr(), app.activity_as_ptr());

@@ -135,6 +135,89 @@ pub fn load_plugins(names: &[String]) {
     }
 }
 
+/// Ensures a packaged native plugin `.so` (e.g. `libFirebaseCppApp-12_3_0.so`) has been loaded
+/// through Java's `System.loadLibrary` (so ART invokes `JNI_OnLoad` with the application
+/// `ClassLoader`) and `UnityPluginLoad` before its first managed P/Invoke, returning the
+/// `dlopen` handle for .NET's `DllImportResolver` (or null on failure).
+#[cfg(unix)]
+pub fn ensure_plugin_loaded_handle(so_name: &str) -> *mut c_void {
+    let already_loaded = {
+        let loaded = plugins().lock().unwrap();
+        loaded.iter().any(|p| p.name == so_name)
+    };
+    if !already_loaded {
+        let interfaces = unbound_plugin_api::interfaces();
+        let vm = crate::jni_bridge::java_vm_ptr();
+        let loaded_via_java = crate::jni_bridge::load_native_library_via_java(so_name);
+        let lib = match unsafe { Library::new(so_name) } {
+            Ok(lib) => lib,
+            Err(err) => {
+                crate::android_log_warn(&format!(
+                    "Unbound: on-demand dlopen({so_name}) failed: {err}"
+                ));
+                return std::ptr::null_mut();
+            }
+        };
+        if !loaded_via_java {
+            let jni_on_load = unsafe { lib.get::<JniOnLoadFn>(b"JNI_OnLoad\0").ok().map(|s| *s) };
+            if let Some(on_load) = jni_on_load
+                && !vm.is_null()
+            {
+                let version = unsafe { on_load(vm, std::ptr::null_mut()) };
+                crate::android_log_info(&format!(
+                    "Unbound: invoked JNI_OnLoad for {so_name} (version=0x{version:x})"
+                ));
+            }
+        }
+        let load_fn = unsafe {
+            lib.get::<UnityPluginLoadFn>(b"UnityPluginLoad\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let unload_fn = unsafe {
+            lib.get::<UnityPluginUnloadFn>(b"UnityPluginUnload\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let legacy_render_event = unsafe {
+            lib.get::<UnityRenderingEvent>(b"UnityRenderEvent\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let inserted = {
+            let mut loaded = plugins().lock().unwrap();
+            if loaded.iter().any(|p| p.name == so_name) {
+                false
+            } else {
+                loaded.push(LoadedPlugin {
+                    name: so_name.to_string(),
+                    _library: lib,
+                    unload: unload_fn,
+                    legacy_render_event,
+                });
+                true
+            }
+        };
+        if inserted {
+            if let Some(load) = load_fn {
+                unsafe { load(interfaces) };
+            }
+            crate::android_log_info(&format!(
+                "Unbound: loaded native plugin on-demand {so_name}"
+            ));
+        }
+    }
+    let Ok(c_name) = std::ffi::CString::new(so_name) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }
+}
+
+#[cfg(not(unix))]
+pub fn ensure_plugin_loaded_handle(_so_name: &str) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 /// Notifies registered plugin device callbacks of `kUnityGfxDeviceEventInitialize`.
 pub fn notify_device_initialized() {
     unbound_plugin_api::send_device_event(device_event::INITIALIZE);
