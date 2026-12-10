@@ -17,11 +17,25 @@ namespace UnityEngine
             public string Path { get; set; }
         }
 
+        /// <summary>Optional offline finder installed by standalone/mobile hosts (e.g. Unbound.IosHost)
+        /// so Resources.Load* resolves from a packed table without requiring a desktop native bridge.</summary>
+        internal static Func<string, bool, List<(string Guid, string Path)>> PackedFinder;
+
         /// <summary>Assets whose Resources path is `path` (several when only extensions differ),
         /// or, with `folder`, every asset below it.</summary>
         static List<Entry> Find(string path, bool folder)
         {
             path = (path ?? "").Replace('\\', '/').Trim('/');
+            var finder = PackedFinder;
+            if (finder != null)
+            {
+                var found = finder(path, folder);
+                if (found == null || found.Count == 0) return new List<Entry>();
+                var list = new List<Entry>(found.Count);
+                for (int i = 0; i < found.Count; i++)
+                    list.Add(new Entry { Guid = found[i].Guid, Path = found[i].Path });
+                return list;
+            }
             var text = Native.Call("resources-find", JsonSerializer.Serialize(new { path, folder }, s_Json));
             return JsonSerializer.Deserialize<List<Entry>>(text, s_Json) ?? new List<Entry>();
         }

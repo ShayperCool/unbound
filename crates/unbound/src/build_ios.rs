@@ -1211,8 +1211,10 @@ struct IosRuntimeManifest {
     managed_assemblies: Vec<String>,
     root_assemblies: Vec<String>,
     script_map: BTreeMap<String, IosScriptEntry>,
+    plugin_dll_guids: BTreeMap<String, String>,
     native_plugins: Vec<String>,
     asset_index: String,
+    resources_index: String,
     shader_pack: String,
 }
 
@@ -1331,14 +1333,29 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     let (packed_scenes, packed_scene_descriptors, clear_color) =
         pack_ios_scenes(&project, &scenes_out_dir)?;
     let streaming_src = project_root.join("Assets/StreamingAssets");
+    let raw_dst = data_dir.join("Raw");
     if streaming_src.is_dir() {
-        let raw_dst = data_dir.join("Raw");
         copy_dir_skip_meta(&streaming_src, &raw_dst)?;
+    }
+    // Pack Addressables iOS catalog/bundles if built under Library/com.unity.addressables/aa/iOS.
+    let aa_candidates = [
+        project_root.join("Library/com.unity.addressables/aa/iOS"),
+        project_root.join("Library/com.unity.addressables/aa/iOS/iOS"),
+    ];
+    for aa_src in aa_candidates {
+        if aa_src.is_dir() {
+            let aa_dst = raw_dst.join("aa/iOS");
+            if !aa_dst.exists() {
+                copy_dir_skip_meta(&aa_src, &aa_dst)?;
+                println!("Packed Addressables iOS payload from {}", aa_src.display());
+            }
+            break;
+        }
     }
     let asset_summary =
         crate::build_ios_assets::pack_ios_assets_and_shaders(&project, &unbound_data_dir, sdk)?;
     println!(
-        "Packed iOS assets: textures={} (ASTC={}, {:.1} KiB -> {:.1} KiB), meshes={}, materials={}, sprites={}, shaders={} (metallib={})",
+        "Packed iOS assets: textures={} (ASTC={}, {:.1} KiB -> {:.1} KiB), meshes={}, materials={}, sprites={}, resources={}, docs={}, shaders={} (metallib={})",
         asset_summary.texture_count,
         asset_summary.astc_texture_count,
         asset_summary.texture_raw_bytes as f64 / 1024.0,
@@ -1346,6 +1363,8 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         asset_summary.mesh_count,
         asset_summary.material_count,
         asset_summary.sprite_count,
+        asset_summary.resource_count,
+        asset_summary.packed_doc_count,
         asset_summary.shader_count,
         asset_summary.has_metallib,
     );
@@ -1356,6 +1375,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             &project,
             &managed_out_dir,
             &scenes_out_dir,
+            &asset_summary.reachable_guids,
             &mut managed_runtime,
         )?
     };
@@ -1377,8 +1397,10 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             compiled_managed.initializer_assemblies.clone()
         },
         script_map: compiled_managed.script_map.clone(),
+        plugin_dll_guids: compiled_managed.plugin_dll_guids.clone(),
         native_plugins: ios_plugins.iter().map(|p| p.rel_path.clone()).collect(),
         asset_index: "assets/index.json".to_string(),
+        resources_index: "resources.json".to_string(),
         shader_pack: "shaders/shader_pack.json".to_string(),
     };
     fs::write(
@@ -2118,6 +2140,8 @@ struct IosCompiledManaged {
     initializer_assemblies: Vec<String>,
     facade_dir: Option<PathBuf>,
     script_map: BTreeMap<String, IosScriptEntry>,
+    /// Precompiled plugin DLL `.meta` GUID -> simple assembly name (for `{fileID: hash, guid}` scripts).
+    plugin_dll_guids: BTreeMap<String, String>,
 }
 
 struct IosManagedAotArtifacts {
@@ -3196,6 +3220,7 @@ fn compile_ios_scripts(
     project: &Project,
     out_dir: &Path,
     scenes_out_dir: &Path,
+    extra_reachable_guids: &BTreeSet<String>,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
 ) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
@@ -3396,6 +3421,19 @@ fn compile_ios_scripts(
             result.packed_paths.push(format!("managed/{file_name}"));
             result.dll_paths.push(dest);
         }
+        let meta_path = PathBuf::from(format!("{}.meta", plugin.file.display()));
+        if let Ok(meta_text) = fs::read_to_string(&meta_path)
+            && let Ok(meta_val) = unbound_yaml::parse_value(&meta_text)
+            && let Some(guid) = meta_val
+                .get("guid")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.len() == 32)
+        {
+            result
+                .plugin_dll_guids
+                .insert(guid.to_ascii_lowercase(), simple.to_string());
+        }
     }
 
     // Choose NativeAOT trim roots:
@@ -3415,7 +3453,8 @@ fn compile_ios_scripts(
                 init_asms.insert(asm_name.clone());
             }
         }
-        let referenced_guids = collect_referenced_script_guids(&project.root, scenes_out_dir);
+        let mut referenced_guids = collect_referenced_script_guids(&project.root, scenes_out_dir);
+        referenced_guids.extend(extra_reachable_guids.iter().cloned());
         for guid in &referenced_guids {
             if let Some(entry) = result.script_map.get(guid)
                 && compiled_set.contains(entry.assembly.as_str())
@@ -3432,6 +3471,13 @@ fn compile_ios_scripts(
                     .or_default()
                     .insert(full_name);
                 init_asms.insert(entry.assembly.clone());
+            }
+        }
+        // Always include UnityEngine.UI and Unity.TextMeshPro in initializer/runtime assembly list
+        // when compiled so legacy GUID remapping and uGUI/TMP prefabs resolve cleanly.
+        for ui_asm in ["UnityEngine.UI", "Unity.TextMeshPro"] {
+            if compiled_set.contains(ui_asm) {
+                init_asms.insert(ui_asm.to_string());
             }
         }
         for (asm_name, types) in initializer_types {

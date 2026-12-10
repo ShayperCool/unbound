@@ -146,6 +146,7 @@ namespace Unbound.IosHost
         static readonly Dictionary<string, string> s_MeshKeyByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedMaterialInfo> s_MaterialsByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedSpriteInfo> s_SpritesByKey = new(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, List<(long FileId, string Key)>> s_SpriteKeysByTextureGuid = new(StringComparer.OrdinalIgnoreCase);
 
         static readonly Dictionary<int, uint> s_UploadedMeshes = new();
         static readonly Dictionary<int, uint> s_UploadedTextures = new();
@@ -173,6 +174,7 @@ namespace Unbound.IosHost
             s_MeshKeyByGuid.Clear();
             s_MaterialsByGuid.Clear();
             s_SpritesByKey.Clear();
+            s_SpriteKeysByTextureGuid.Clear();
             s_UploadedMeshes.Clear();
             s_UploadedTextures.Clear();
             s_PackedMeshPathsByInstanceId.Clear();
@@ -273,6 +275,20 @@ namespace Unbound.IosHost
                             Pivot = pivArr,
                             PixelsPerUnit = v.TryGetProperty("pixels_per_unit", out var ppu) && ppu.TryGetSingle(out var pv2) ? pv2 : 100f,
                         };
+                        var spInfo = s_SpritesByKey[prop.Name];
+                        if (!string.IsNullOrEmpty(spInfo.TextureGuid))
+                        {
+                            long spFileId = 21300000;
+                            int colon = prop.Name.LastIndexOf(':');
+                            if (colon >= 0 && long.TryParse(prop.Name.AsSpan(colon + 1), out var parsedFid))
+                                spFileId = parsedFid;
+                            if (!s_SpriteKeysByTextureGuid.TryGetValue(spInfo.TextureGuid, out var spList))
+                            {
+                                spList = new List<(long, string)>();
+                                s_SpriteKeysByTextureGuid[spInfo.TextureGuid] = spList;
+                            }
+                            spList.Add((spFileId, prop.Name));
+                        }
                     }
                 }
             }
@@ -382,6 +398,29 @@ namespace Unbound.IosHost
                 s_MaterialMetaByInstanceId[mat.GetInstanceID()] = info;
             }
             return info.ManagedMaterial;
+        }
+
+        internal static bool HasPackedTexture(string guid) =>
+            !string.IsNullOrEmpty(guid) && s_TexturesByGuid.ContainsKey(guid);
+
+        internal static bool HasPackedMaterial(string guid) =>
+            !string.IsNullOrEmpty(guid) && s_MaterialsByGuid.ContainsKey(guid);
+
+        internal static IEnumerable<(long FileId, Sprite Sprite)> ResolveAllSpritesForTexture(string textureGuid)
+        {
+            if (string.IsNullOrEmpty(textureGuid)) yield break;
+            if (s_SpriteKeysByTextureGuid.TryGetValue(textureGuid, out var list) && list.Count > 0)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var (fid, key) = list[i];
+                    var sp = ResolveSprite(textureGuid, fid);
+                    if (sp != null) yield return (fid, sp);
+                }
+                yield break;
+            }
+            var fallback = ResolveSprite(textureGuid, 21300000);
+            if (fallback != null) yield return (21300000, fallback);
         }
 
         internal static Sprite ResolveSprite(string guid, long fileId)
