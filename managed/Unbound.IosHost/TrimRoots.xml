@@ -15,7 +15,12 @@
     <type fullname="UnityEngine.AudioSource"><method name=".ctor" /></type>
     <type fullname="UnityEngine.MeshFilter"><method name=".ctor" /></type>
     <type fullname="UnityEngine.MeshRenderer"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.SpriteRenderer"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Canvas"><method name=".ctor" /></type>
     <type fullname="UnityEngine.CanvasRenderer"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Mesh"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Material"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Texture2D"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Sprite"><method name=".ctor" /></type>
   </assembly>
 </linker>
