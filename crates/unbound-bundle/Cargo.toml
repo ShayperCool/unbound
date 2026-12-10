@@ -3,7 +3,7 @@ name = "unbound-bundle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust UnityFS AssetBundle and binary SerializedFile reader/writer shared by desktop and mobile runtimes"
+description = "UnityFS AssetBundle, binary SerializedFile, FSB5 audio bank, and mobile container (.umesh/.utex) library shared by desktop and mobile runtimes"
 
 [dependencies]
 anyhow.workspace = true
@@ -12,3 +12,9 @@ lz4_flex = "0.14"
 lzma-rs = "0.3"
 texture2ddecoder = "0.1"
 unbound-yaml.workspace = true
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[dev-dependencies]
+serde_json.workspace = true
