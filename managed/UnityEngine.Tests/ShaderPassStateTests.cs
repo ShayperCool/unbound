@@ -102,5 +102,48 @@ namespace UnityEngine.Tests
             Assert.True(stProp.StencilOpFromProp);
             Assert.True(stProp.ColorMaskFromProp);
         }
+
+        [Fact]
+        public void ShortCommentOnlyAndMultiPassShaders_DoNotThrowOrLeakSecondaryPassState()
+        {
+            // Short / comment-only shader without a SubShader must not throw ArgumentOutOfRangeException.
+            var shortSt = ShaderLab.ParsePassState("// hi");
+            Assert.True(shortSt.Parsed);
+            Assert.False(shortSt.HasBlend);
+
+            // Commented-out CGPROGRAM must not swallow following commands, and ShadowCaster Pass 1
+            // must not overwrite Pass 0 ZWrite Off / Blend One OneMinusSrcAlpha.
+            const string multiPass = """
+                Shader "Custom/SpineLike"
+                {
+                    SubShader
+                    {
+                        // CGPROGRAM (commented out)
+                        ZWrite Off
+                        Blend One OneMinusSrcAlpha
+                        Pass
+                        {
+                            Name "Normal"
+                            CGPROGRAM
+                            ENDCG
+                        }
+                        Pass
+                        {
+                            Name "ShadowCaster"
+                            ZWrite On
+                            Blend Off
+                            ColorMask 0
+                        }
+                    }
+                }
+                """;
+            var st = ShaderLab.ParsePassState(multiPass);
+            Assert.True(st.Parsed);
+            Assert.True(st.HasZWrite);
+            Assert.False(st.ZWrite);
+            Assert.True(st.HasBlend);
+            Assert.Equal((byte)2, st.BlendMode); // PremulAlpha from Pass 0
+            Assert.False(st.ColorMaskZero);
+        }
     }
 }

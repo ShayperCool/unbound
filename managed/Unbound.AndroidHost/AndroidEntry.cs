@@ -1016,6 +1016,25 @@ public static unsafe class AndroidEntry
                 }
             }
         }
+        if (root.TryGetProperty("builtins", out var builtins) && builtins.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var tableProp in builtins.EnumerateObject())
+            {
+                if (tableProp.Value.ValueKind != JsonValueKind.Object) continue;
+                var table = new Dictionary<string, AndroidBuiltinEntry>(StringComparer.Ordinal);
+                foreach (var itemProp in tableProp.Value.EnumerateObject())
+                {
+                    if (itemProp.Value.ValueKind != JsonValueKind.Object) continue;
+                    table[itemProp.Name] = new AndroidBuiltinEntry
+                    {
+                        Class = Int(itemProp.Value, "class", 0),
+                        Name = Str(itemProp.Value, "name"),
+                        Path = Str(itemProp.Value, "path"),
+                    };
+                }
+                cfg.Builtins[tableProp.Name] = table;
+            }
+        }
         return cfg;
     }
 
@@ -1504,18 +1523,19 @@ public static unsafe class AndroidEntry
             c = orderA.CompareTo(orderB);
             if (c != 0) return c;
 
-            if (!groupA && !groupB)
-            {
-                c = a.Queue.CompareTo(b.Queue);
-                if (c != 0) return c;
-            }
-
             float distA = groupA ? gA.Distance : a.Distance;
             float distB = groupB ? gB.Distance : b.Distance;
             c = distB.CompareTo(distA);
             if (c != 0) return c;
 
+            // Total, group-consistent tie-breakers so SortingGroups never split and
+            // strict weak ordering holds across mixed group/non-group pairs.
+            c = groupA.CompareTo(groupB);
+            if (c != 0) return c;
             if (groupA && groupB) return gA.Id.CompareTo(gB.Id);
+
+            c = a.Queue.CompareTo(b.Queue);
+            if (c != 0) return c;
             return a.Sequence.CompareTo(b.Sequence);
         }
     }
@@ -1900,16 +1920,17 @@ public static unsafe class AndroidEntry
         }
 
         float groupAlpha = ignoreParent ? localAlpha : parentAlpha * localAlpha;
-        if (cr != null && !cr.m_Cull && cr.m_Mesh != null && cr.m_MaterialCount > 0)
-        {
-            float effAlpha = cr.m_Color.a * groupAlpha;
-            if (effAlpha > 0.001f)
-                SubmitCanvasRenderer(cr, t, rootCanvas, isOverlay, in viewProj, screenWidth, screenHeight, groupAlpha);
-        }
+        bool drawCr = cr != null && !cr.m_Cull && cr.m_Mesh != null && (cr.m_Color.a * groupAlpha) > 0.001f;
+        if (drawCr && cr!.m_MaterialCount > 0)
+            SubmitCanvasRenderer(cr, t, rootCanvas, isOverlay, in viewProj, screenWidth, screenHeight, groupAlpha, usePopMaterials: false);
 
         var children = t.m_Children;
         for (int i = 0; i < children.Count; i++)
             WalkCanvasHierarchy(children[i], canvas, rootCanvas, isCanvasRoot: false, isOverlay, in viewProj, screenWidth, screenHeight, groupAlpha);
+
+        // Emit uGUI Mask pop materials after children so stencil state is restored cleanly for siblings.
+        if (cr != null && !cr.m_Cull && cr.m_Mesh != null && cr.m_PopMaterialCount > 0)
+            SubmitCanvasRenderer(cr, t, rootCanvas, isOverlay, in viewProj, screenWidth, screenHeight, groupAlpha, usePopMaterials: true);
     }
 
     static void SubmitCanvasRenderer(
@@ -1920,7 +1941,8 @@ public static unsafe class AndroidEntry
         in Matrix4x4 viewProj,
         int screenWidth,
         int screenHeight,
-        float groupAlpha)
+        float groupAlpha,
+        bool usePopMaterials)
     {
         var mesh = cr.m_Mesh;
         if (mesh == null || mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) return;
@@ -1966,12 +1988,15 @@ public static unsafe class AndroidEntry
         }
 
         Color baseCol = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, cr.m_Color.a * groupAlpha);
-        int subCount = Math.Min(mesh.m_SubMeshes.Count, Math.Max(1, cr.m_MaterialCount));
+        var matArray = usePopMaterials ? cr.m_PopMaterials : cr.m_Materials;
+        int matCount = usePopMaterials ? cr.m_PopMaterialCount : cr.m_MaterialCount;
+        int subCount = Math.Min(mesh.m_SubMeshes.Count, Math.Max(1, matCount));
         for (int sub = 0; sub < subCount; sub++)
         {
             var indices = mesh.m_SubMeshes[sub].Indices;
             if (indices == null || indices.Length < 3) continue;
-            var mat = (sub < cr.m_Materials.Length ? cr.m_Materials[sub] : null) ?? (cr.m_Materials.Length > 0 ? cr.m_Materials[0] : null);
+            var mat = (sub < matArray.Length ? matArray[sub] : null) ?? (matArray.Length > 0 ? matArray[0] : null);
+            if (usePopMaterials && mat == null) continue;
 
             ResolveMaterialAndState(
                 mat,
@@ -2132,9 +2157,17 @@ public static unsafe class AndroidEntry
                 Color mc = mat.GetColor("_Color");
                 tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
             }
-            // Subtle animated diagonal sheen matching UIShiny highlight.
-            float cycle = (Time.unscaledTime * 0.35f) % 1.8f;
-            sdfParams = new Vector4(cycle - 0.4f, 0.25f, 0.65f, 0f);
+            // Enable animated diagonal sheen only for UIShiny shaders; other packed-UV UIEffect
+            // shaders (grayscale, blur, shadow, dissolve) unpack UVs without an artificial glare.
+            if (shaderName.Contains("UIShiny", StringComparison.OrdinalIgnoreCase))
+            {
+                float cycle = (Time.unscaledTime * 0.35f) % 1.8f;
+                sdfParams = new Vector4(cycle - 0.4f, 0.25f, 0.65f, 0f);
+            }
+            else
+            {
+                sdfParams = Vector4.zero;
+            }
         }
         else if (blendMode == BlendPremul || blendMode == BlendPremulAdditive)
         {
@@ -2294,6 +2327,7 @@ public static unsafe class AndroidEntry
             stencilRef = ps.StencilRef;
         }
         if (stencilComp == 0UL) stencilComp = 8UL;
+        bool stencilActive = stencilComp != 8UL || stencilOp != 0UL;
 
         stateFlags = (blendMode & 0x7UL)
             | (depthWrite ? StateDepthWrite : 0UL)
@@ -2302,7 +2336,7 @@ public static unsafe class AndroidEntry
             | ((stencilComp & 0xFUL) << StateStencilCompShift)
             | ((stencilOp & 0xFUL) << StateStencilOpShift)
             | ((stencilRef & 0xFFUL) << StateStencilRefShift);
-        if (hasCustomMasks)
+        if (hasCustomMasks && stencilActive && (stencilRead != 255UL || stencilWrite != 255UL))
         {
             stateFlags |= StateHasStencilMasks
                 | ((stencilRead & 0xFFUL) << StateStencilReadShift)

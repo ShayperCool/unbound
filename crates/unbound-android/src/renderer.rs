@@ -155,12 +155,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (mode == 4) {
-        // Premultiplied alpha (Spine / PMA sprites / PMA additive).
-        var s = sample;
+        // Premultiplied alpha (Spine / PMA sprites / PMA additive / straight-alpha Blend One One).
+        var out_col: vec4<f32>;
         if (u.params.y > 0.5) {
-            s = vec4<f32>(s.rgb * s.a, s.a);
+            // Straight-alpha texture (e.g. Sprites/Default, UI/Additive): premultiply RGB by combined alpha.
+            let c = sample * in.color;
+            out_col = vec4<f32>(c.rgb * c.a, c.a);
+        } else {
+            // Already-premultiplied texture (e.g. Spine PMA): scale RGB by uniform tint/CanvasGroup alpha too.
+            let c = sample * in.color;
+            out_col = vec4<f32>(c.rgb * u.color.a, c.a);
         }
-        let out_col = s * in.color;
         let energy = max(out_col.a, max(out_col.r, max(out_col.g, out_col.b)));
         if (energy < 0.002) {
             discard;
