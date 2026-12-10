@@ -533,7 +533,16 @@ namespace UnityEngine
             public static IntPtr ConvertToNative(AssetBundleCreateRequest assetBundleCreateRequest) => assetBundleCreateRequest.m_Ptr;
         }
 
-        public AssetBundle assetBundle => RequireState<AssetBundleCreateRequestState>()?.AssetBundle;
+        public AssetBundle assetBundle
+        {
+            get
+            {
+                var state = RequireState<AssetBundleCreateRequestState>();
+                if (state == null) return null;
+                Complete();
+                return state.AssetBundle;
+            }
+        }
 
         internal void DisableCompatibilityChecks() { }
     }
@@ -551,11 +560,26 @@ namespace UnityEngine
             public static IntPtr ConvertToNative(AssetBundleRequest request) => request.m_Ptr;
         }
 
-        protected override Object GetResult() => RequireState<AssetBundleRequestState>()?.Asset;
+        protected override Object GetResult()
+        {
+            var state = RequireState<AssetBundleRequestState>();
+            if (state == null) return null;
+            Complete();
+            return state.Asset;
+        }
 
         public new Object asset => GetResult();
 
-        public Object[] allAssets => RequireState<AssetBundleRequestState>()?.AllAssets ?? Array.Empty<Object>();
+        public Object[] allAssets
+        {
+            get
+            {
+                var state = RequireState<AssetBundleRequestState>();
+                if (state == null) return Array.Empty<Object>();
+                Complete();
+                return state.AllAssets ?? Array.Empty<Object>();
+            }
+        }
     }
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]

@@ -158,6 +158,52 @@ namespace Unbound
     }
 
     /// <summary>
+    /// Deterministic 32-bit string hashing matching Unity's Mono and IL2CPP runtimes. Unity
+    /// packages (such as Addressables 2.x <c>ContentCatalogData</c>'s binary catalog header magic)
+    /// persist <c>string.GetHashCode()</c> across builds, whereas .NET Core / .NET 10 randomizes
+    /// string hashes per process.
+    /// </summary>
+    public static class MonoString
+    {
+        public static int GetHashCode(string value)
+        {
+            if (value == null) throw new NullReferenceException();
+            unchecked
+            {
+                int hash1 = 5381;
+                int hash2 = hash1;
+                int len = value.Length;
+                for (int i = 0; i < len; i += 2)
+                {
+                    hash1 = ((hash1 << 5) + hash1) ^ value[i];
+                    if (i + 1 < len)
+                        hash2 = ((hash2 << 5) + hash2) ^ value[i + 1];
+                }
+                return hash1 + (hash2 * 1566083941);
+            }
+        }
+
+        public static int GetHashCodeObject(object value)
+        {
+            if (value == null) throw new NullReferenceException();
+            return value is string s ? GetHashCode(s) : value.GetHashCode();
+        }
+
+        public static int GetHashCodeGeneric<T>(ref T value)
+        {
+            if (typeof(T) == typeof(string))
+            {
+                var s = (string)(object)value;
+                if (s == null) throw new NullReferenceException();
+                return GetHashCode(s);
+            }
+            if (value is string boxed) return GetHashCode(boxed);
+            if (value == null) throw new NullReferenceException();
+            return value.GetHashCode();
+        }
+    }
+
+    /// <summary>
     /// Tracks <see cref="System.Runtime.InteropServices.GCHandle"/> allocations made by game
     /// assemblies while a collectible Edit-startup <see cref="Unbound.Runtime.GameDomain"/> is
     /// active so <see cref="UnityEditor.EditStartupDomainReload"/> can release handles that game

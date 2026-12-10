@@ -275,6 +275,76 @@ public static class AndroidShimProbe
         }
 
         [Fact]
+        public void AndroidPlayerShims_DeterministicMonoStringHashMatchesAddressablesCatalogMagic()
+        {
+            const string source = @"
+public class CustomHashObj
+{
+    public override int GetHashCode() => 777;
+    public int BaseHash() => base.GetHashCode();
+}
+public static class HashShimProbe
+{
+    public static int CatalogMagic() => ""ContentCatalogData"".GetHashCode();
+    public static int BoxedString(object o) => o.GetHashCode();
+    public static int GenericHash<T>(T value) => value.GetHashCode();
+    public static int CustomObj() => new CustomHashObj().GetHashCode();
+    public static int BaseObj() => new CustomHashObj().BaseHash();
+}";
+            var image = WideFloatsTests.Emit(WideFloatsTests.Compilation(source, Microsoft.CodeAnalysis.OptimizationLevel.Release, "HashShimProbe")).Image;
+            var rewritten = Unbound.Host.FrameworkShims.RedirectForPlayer(Unbound.Host.NativeCallbacks.KeepAlive(image));
+            var asm = new System.Runtime.Loader.AssemblyLoadContext("hash-shim-" + Guid.NewGuid())
+                .LoadFromStream(new MemoryStream(rewritten));
+            var probe = asm.GetType("HashShimProbe")!;
+
+            Assert.Equal(0x0de38942, (int)probe.GetMethod("CatalogMagic")!.Invoke(null, null)!);
+            Assert.Equal(0x0de38942, (int)probe.GetMethod("BoxedString")!.Invoke(null, new object[] { "ContentCatalogData" })!);
+            Assert.Equal(0x0de38942, (int)probe.GetMethod("GenericHash")!.MakeGenericMethod(typeof(string)).Invoke(null, new object[] { "ContentCatalogData" })!);
+            Assert.Equal(42.GetHashCode(), (int)probe.GetMethod("GenericHash")!.MakeGenericMethod(typeof(int)).Invoke(null, new object[] { 42 })!);
+            Assert.Equal(777, (int)probe.GetMethod("CustomObj")!.Invoke(null, null)!);
+            Assert.NotEqual(777, (int)probe.GetMethod("BaseObj")!.Invoke(null, null)!);
+        }
+
+        [Fact]
+        public void AssetBundleRequests_ReadingAssetOrAssetBundleCompletesSynchronously()
+        {
+            var marker = ScriptableObject.CreateInstance<PreloadedSingletonFixture>();
+            try
+            {
+                var req = AsyncOperation.BindState(new AssetBundleRequest(),
+                    new AssetBundleRequestState { Asset = marker, AllAssets = new UnityEngine.Object[] { marker } });
+                AsyncOperations.CompleteNextFrame(req);
+                int completedCount = 0;
+                req.completed += _ => completedCount++;
+
+                Assert.False(req.isDone);
+                Assert.Same(marker, req.asset);
+                Assert.True(req.isDone);
+                Assert.Equal(1, completedCount);
+                // Subsequent reads and Complete() calls must remain idempotent.
+                Assert.Single(req.allAssets);
+                req.Complete();
+                Assert.Equal(1, completedCount);
+
+                var createReq = AsyncOperation.BindState(new AssetBundleCreateRequest(),
+                    new AssetBundleCreateRequestState { AssetBundle = null },
+                    completionProgress: 0f);
+                AsyncOperations.CompleteNextFrame(createReq);
+                int createCompleted = 0;
+                createReq.completed += _ => createCompleted++;
+
+                Assert.False(createReq.isDone);
+                Assert.Null(createReq.assetBundle);
+                Assert.True(createReq.isDone);
+                Assert.Equal(1, createCompleted);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(marker);
+            }
+        }
+
+        [Fact]
         public void PrepareStartupScene_PreservesPackedBuildScenesOnAndroidPlayer()
         {
             bool prevAndroid = ProjectInfo.IsAndroidPlayer;
@@ -300,6 +370,50 @@ public static class AndroidShimProbe
                 ProjectInfo.BuildScenes.AddRange(prevScenes);
                 EditorSession.IsPlaying = prevPlaying;
                 ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
+
+        sealed class PreloadedSingletonFixture : ScriptableObject { }
+
+        [Fact]
+        public void PreloadPlayerAssets_LoadsConfiguredScriptableObjectForFindFirstObjectByType()
+        {
+            var prevRefs = new List<(string Guid, long FileId)>(UnityEditor.PlayerSettings.s_PreloadedRefs);
+            var prevPreloaded = UnityEditor.PlayerSettings.s_Preloaded;
+            const string guid = "aabbccddeeff00112233445566778899";
+            const long fileId = 11400000;
+            var fixture = ScriptableObject.CreateInstance<PreloadedSingletonFixture>();
+            fixture.name = "PreloadedFixture";
+            fixture.IsPersistentAsset = true;
+            var loadedFile = new LoadedFile
+            {
+                Guid = guid,
+                Path = "Assets/Settings/PreloadedFixture.asset",
+                MainObject = fixture,
+            };
+            loadedFile.Objects[fileId] = fixture;
+            try
+            {
+                AssetDatabaseRuntime.AddLoaded(loadedFile);
+                UnityEditor.PlayerSettings.ClearPreloadedCache();
+                UnityEditor.PlayerSettings.s_PreloadedRefs.Clear();
+                UnityEditor.PlayerSettings.s_PreloadedRefs.Add((guid, fileId));
+                // Include an invalid/missing entry to verify preloading stays resilient.
+                UnityEditor.PlayerSettings.s_PreloadedRefs.Add(("00000000000000000000000000000000", 11400000));
+
+                PlayerLoopDriver.PreloadPlayerAssets();
+
+                Assert.NotNull(UnityEditor.PlayerSettings.s_Preloaded);
+                Assert.Contains(fixture, UnityEditor.PlayerSettings.s_Preloaded);
+                Assert.Same(fixture, UnityEngine.Object.FindFirstObjectByType<PreloadedSingletonFixture>());
+            }
+            finally
+            {
+                AssetDatabaseRuntime.EvictForDomainReload(guid);
+                UnityEditor.PlayerSettings.s_PreloadedRefs.Clear();
+                UnityEditor.PlayerSettings.s_PreloadedRefs.AddRange(prevRefs);
+                UnityEditor.PlayerSettings.s_Preloaded = prevPreloaded;
+                UnityEngine.Object.DestroyImmediate(fixture);
             }
         }
     }

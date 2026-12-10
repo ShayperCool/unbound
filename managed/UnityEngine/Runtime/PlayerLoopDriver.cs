@@ -606,6 +606,8 @@ namespace Unbound.Runtime
             // Each Play mode is an analytics session, counted in the project's preferences.
             UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
             UnityEngine.Time.PlayStarting();
+            if (ProjectInfo.IsAndroidPlayer)
+                PreloadPlayerAssets();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
             RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
@@ -651,6 +653,31 @@ namespace Unbound.Runtime
         {
             NativePlugins.Boot();
             NativePlugins.Preload(GameDomain.PreloadedNativePlugins);
+        }
+
+        /// <summary>Loads PlayerSettings.preloadedAssets before RuntimeInitializeOnLoadMethod
+        /// callbacks and the first scene in standalone Android players, keeping strong references
+        /// in PlayerSettings.s_Preloaded so singleton ScriptableObjects (e.g. LocalizationSettings)
+        /// stay live for Object.FindFirstObjectByType.</summary>
+        internal static void PreloadPlayerAssets()
+        {
+            var refs = UnityEditor.PlayerSettings.s_PreloadedRefs;
+            if (refs == null || refs.Count == 0) return;
+            var loaded = new List<UnityEngine.Object>(refs.Count);
+            foreach (var (guid, fileId) in refs)
+            {
+                if (string.IsNullOrEmpty(guid) || fileId == 0) continue;
+                try
+                {
+                    var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(UnityEngine.Object));
+                    if (obj != null) loaded.Add(obj);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: failed preloading PlayerSettings asset {guid} ({fileId}): {e.Message}");
+                }
+            }
+            UnityEditor.PlayerSettings.s_Preloaded = loaded.ToArray();
         }
 
         static void PrepareEditorPipelineTag()
