@@ -76,12 +76,23 @@ namespace Unbound.Runtime
 
         internal static Vector3 CameraForward(CullingData data)
         {
+            if (data.HasCachedCameraForward) return data.CachedCameraForward;
+            Vector3 fwd;
             if (data.Parameters.cullingPlaneCount >= 6)
             {
                 var n = -data.Parameters.GetCullingPlane(5).normal;
-                if (n.sqrMagnitude > 1e-6f) return n;
+                if (n.sqrMagnitude > 1e-6f)
+                {
+                    fwd = n;
+                    data.CachedCameraForward = fwd;
+                    data.HasCachedCameraForward = true;
+                    return fwd;
+                }
             }
-            return data.Camera != null ? data.Camera.transform.forward : Vector3.forward;
+            fwd = data.Camera != null ? data.Camera.transform.forward : Vector3.forward;
+            data.CachedCameraForward = fwd;
+            data.HasCachedCameraForward = true;
+            return fwd;
         }
 
         /// <summary>Tests ordinary shadow casters against their light's selected split and per-layer
@@ -134,14 +145,8 @@ namespace Unbound.Runtime
             [System.Runtime.CompilerServices.InlineArray(10)]
             struct Plane10 { Plane m_Element0; }
 
-            [System.Runtime.CompilerServices.InlineArray(10)]
-            struct Vec3_10 { Vector3 m_Element0; }
-
             [System.Runtime.CompilerServices.InlineArray(18)]
             struct Plane18 { Plane m_Element0; }
-
-            [System.Runtime.CompilerServices.InlineArray(18)]
-            struct Vec3_18 { Vector3 m_Element0; }
 
             [System.Runtime.CompilerServices.InlineArray(MaxCascades)]
             struct Vec4_4 { Vector4 m_Element0; }
@@ -163,11 +168,9 @@ namespace Unbound.Runtime
 
             int m_PlaneCount;
             Plane10 m_Planes;
-            Vec3_10 m_AbsNormals;
 
             int m_HullPlaneCount;
             Plane18 m_HullPlanes;
-            Vec3_18 m_HullAbsNormals;
             bool m_IsPoint;
             bool m_IsSpot;
             Vector3 m_LightPos;
@@ -220,12 +223,7 @@ namespace Unbound.Runtime
                 int planeCount = Math.Min(activeSplit.cullingPlaneCount, 10);
                 ctx.m_PlaneCount = planeCount;
                 for (int i = 0; i < planeCount; i++)
-                {
-                    var plane = activeSplit.GetCullingPlane(i);
-                    ctx.m_Planes[i] = plane;
-                    var n = plane.normal;
-                    ctx.m_AbsNormals[i] = new Vector3(Mathf.Abs(n.x), Mathf.Abs(n.y), Mathf.Abs(n.z));
-                }
+                    ctx.m_Planes[i] = activeSplit.GetCullingPlane(i);
 
                 if (shadowLight != null)
                 {
@@ -251,12 +249,7 @@ namespace Unbound.Runtime
                             int hullCount = GetOrComputeSweptHull(data, light, faces, lightPos, positional: true, hullBuf);
                             ctx.m_HullPlaneCount = hullCount;
                             for (int i = 0; i < hullCount; i++)
-                            {
-                                var plane = hullBuf[i];
-                                ctx.m_HullPlanes[i] = plane;
-                                var n = plane.normal;
-                                ctx.m_HullAbsNormals[i] = new Vector3(Mathf.Abs(n.x), Mathf.Abs(n.y), Mathf.Abs(n.z));
-                            }
+                                ctx.m_HullPlanes[i] = hullBuf[i];
                         }
                     }
                 }
@@ -369,15 +362,15 @@ namespace Unbound.Runtime
                 for (int i = 0; i < m_PlaneCount; i++)
                 {
                     var plane = m_Planes[i];
-                    var absN = m_AbsNormals[i];
-                    float radius = absN.x * extent.x + absN.y * extent.y + absN.z * extent.z;
+                    var n = plane.normal;
+                    float radius = MathF.Abs(n.x) * extent.x + MathF.Abs(n.y) * extent.y + MathF.Abs(n.z) * extent.z;
                     if (plane.GetDistanceToPoint(center) + radius < 0) return false;
                 }
                 for (int i = 0; i < m_HullPlaneCount; i++)
                 {
                     var plane = m_HullPlanes[i];
-                    var absN = m_HullAbsNormals[i];
-                    float radius = absN.x * extent.x + absN.y * extent.y + absN.z * extent.z;
+                    var n = plane.normal;
+                    float radius = MathF.Abs(n.x) * extent.x + MathF.Abs(n.y) * extent.y + MathF.Abs(n.z) * extent.z;
                     if (plane.GetDistanceToPoint(center) + radius < 0) return false;
                 }
                 return true;

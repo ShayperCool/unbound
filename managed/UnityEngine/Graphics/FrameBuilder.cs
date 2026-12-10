@@ -2354,7 +2354,7 @@ namespace Unbound.Runtime
             return h == 0UL ? 1UL : h;
         }
 
-        const int MaxRetainedShadowSlotDraws = 8192;
+        const int MaxRetainedShadowSlotDraws = 32768;
         static int s_ShadowSlotCacheDepth;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
@@ -2737,7 +2737,7 @@ namespace Unbound.Runtime
                     if (!it.PreFiltered && LeftOutCore(in it, range, in drawing, motion: false, excludeMotion: false, passTags, scratch))
                         continue;
                     uint modeBit = it.Dots.HasValue ? 2u : 0u;
-                    bool mirrored = it.StaticBatchIndexCount > 0 && it.Renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null
+                    bool mirrored = (it.Dots.HasValue || (it.StaticBatchIndexCount > 0 && it.Renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null))
                         ? false : IsMirrored(in it.Model);
                     int rawLm = (!isShadows && it.Renderer != null) ? it.Renderer.lightmapIndex : -1;
                     int lm = (rawLm >= 0 && rawLm < 0xFFFE) ? rawLm : -1;
@@ -2820,6 +2820,7 @@ namespace Unbound.Runtime
             Material lastPassCountMat = null;
             int lastPassCount = 1;
             int lastSrpPassIndex = -1;
+            bool lastHasDisabledTagPass = false;
             var emitItems = CollectionsMarshal.AsSpan(listItems);
             bool attachedPendingHandles = false;
 
@@ -2860,25 +2861,20 @@ namespace Unbound.Runtime
                         int fi = seg.FallbackIndex;
                         ref readonly var item = ref emitItems[fi];
                         ulong matHandle = scratch.MaterialHandles[fi];
-                        if (HasDisabledTagPass(item.Material, passTags) && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
-                        {
-                            foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: false))
-                                EmitRendererListDraw(in item, item.Material, matHandle, p, lightmaps: false, probes: false, proxyVolumes: false,
-                                    checkReflectionProbes: false, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
-                                    passes: 1, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: p, ref keywords);
-                            continue;
-                        }
                         int drawnPasses;
                         int srpPassIndex;
+                        bool hasDisabledTagPass;
                         if (ReferenceEquals(item.Material, lastPassCountMat))
                         {
                             drawnPasses = lastPassCount;
                             srpPassIndex = lastSrpPassIndex;
+                            hasDisabledTagPass = lastHasDisabledTagPass;
                         }
                         else
                         {
                             lastPassCountMat = item.Material;
-                            if (item.Material.shader?.PassInfo is { Found: true } listed)
+                            hasDisabledTagPass = lastHasDisabledTagPass = HasDisabledTagPass(item.Material, passTags);
+                            if (!hasDisabledTagPass && item.Material.shader?.PassInfo is { Found: true } listed)
                             {
                                 var pm = MatchListPasses(listed, scratch);
                                 drawnPasses = lastPassCount = pm.Count;
@@ -2889,6 +2885,14 @@ namespace Unbound.Runtime
                                 drawnPasses = lastPassCount = 1;
                                 srpPassIndex = lastSrpPassIndex = -1;
                             }
+                        }
+                        if (hasDisabledTagPass && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
+                        {
+                            foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: false))
+                                EmitRendererListDraw(in item, item.Material, matHandle, p, lightmaps: false, probes: false, proxyVolumes: false,
+                                    checkReflectionProbes: false, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
+                                    passes: 1, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: p, ref keywords);
+                            continue;
                         }
                         // Coalesce consecutive fallback instanced Terrain patches (matches DrawRendererList Path 2).
                         if (item.Setup.HasValue && si + 1 < segCount
@@ -3032,7 +3036,7 @@ namespace Unbound.Runtime
                     break;
                 }
             }
-            bool canDirectEmit = data.QueuedVisible.Count == 0 && data.Batches.Count == 0 && !hasActiveSources;
+            bool canDirectEmit = data.QueuedVisible.Count == 0 && !BatchCulling.HasOutputsFor(data, false, -1) && !hasActiveSources;
             var table = AcquireNativeDrawTable(isShadows: false, useSortLayer, passTags);
 
             var prevCollecting = s_CollectingList;
@@ -3207,7 +3211,7 @@ namespace Unbound.Runtime
             {
                 if (Sources[si] is not CanvasSystem) { hasNonCanvasSources = true; break; }
             }
-            bool canDirectEmit = data.Queued.Count == 0 && data.Batches.Count == 0 && !hasNonCanvasSources;
+            bool canDirectEmit = data.Queued.Count == 0 && !BatchCulling.HasOutputsFor(data, true, shadowLight) && !hasNonCanvasSources;
             var table = AcquireNativeDrawTable(isShadows: true, useSortLayer, passTags);
 
             var prevCollecting = s_CollectingList;

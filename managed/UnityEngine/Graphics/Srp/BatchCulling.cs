@@ -337,12 +337,35 @@ namespace Unbound.Runtime
         }
 
         static readonly Dictionary<(ShadowCastingMode, bool, int), ImmediateLighting> s_Lighting = new Dictionary<(ShadowCastingMode, bool, int), ImmediateLighting>();
+        static readonly ImmediateLighting[] s_NoLightmapLighting = BuildNoLightmapLighting();
+
+        static ImmediateLighting[] BuildNoLightmapLighting()
+        {
+            var table = new ImmediateLighting[8];
+            for (int mode = 0; mode < 4; mode++)
+            {
+                for (int recv = 0; recv < 2; recv++)
+                {
+                    table[(mode << 1) | recv] = new ImmediateLighting
+                    {
+                        Cast = (ShadowCastingMode)mode,
+                        Receive = recv != 0,
+                        Probes = LightProbeUsage.Off,
+                        Reflections = ReflectionProbeUsage.Off,
+                        LightmapIndex = -1,
+                    };
+                }
+            }
+            return table;
+        }
 
         /// <summary>A draw's lighting: its range's shadow settings and its command's lightmap (-1:
         /// none), without light or reflection probes (a group provides its instances' lighting data
         /// itself).</summary>
         static ImmediateLighting LightingOf(in BatchFilterSettings filter, int lightmap)
         {
+            if (lightmap < 0 && (uint)filter.shadowCastingMode < 4u)
+                return s_NoLightmapLighting[((int)filter.shadowCastingMode << 1) | (filter.receiveShadows ? 1 : 0)];
             var key = (filter.shadowCastingMode, filter.receiveShadows, lightmap);
             if (!s_Lighting.TryGetValue(key, out var lighting))
                 s_Lighting[key] = lighting = new ImmediateLighting
@@ -511,6 +534,23 @@ namespace Unbound.Runtime
             Debug.LogWarning("Unbound: " + s_Unsupported[what]);
         }
 
+        /// <summary>Whether <paramref name="data"/> holds any non-empty BRG culling output for the
+        /// given camera or shadow-light view.</summary>
+        internal static bool HasOutputsFor(CullingData data, bool shadows, int shadowLight)
+        {
+            var batches = data.Batches;
+            for (int i = 0; i < batches.Count; i++)
+            {
+                var output = batches[i];
+                if (output.Group == null) continue;
+                if (shadows ? output.View != BatchCullingViewType.Light || output.Light != shadowLight
+                            : output.View != BatchCullingViewType.Camera)
+                    continue;
+                if (output.Drawn.drawRangeCount > 0) return true;
+            }
+            return false;
+        }
+
         /// <summary>
         /// The draw commands a renderer list draws of a camera culling's outputs: the direct
         /// commands of the ranges whose filter settings pass the list's layer, rendering layer and
@@ -646,13 +686,44 @@ namespace Unbound.Runtime
             Light main, ushort splitBit, List<FrameBuilder.DrawItem> into, ref long sequence)
         {
             long end = Math.Min((long)range.drawCommandsBegin + range.drawCommandsCount, d.drawCommandCount);
+            var group = output.Group;
+            uint lastBatchId = 0;
+            BatchRendererGroup.Batch lastBatch = null;
+            uint lastMatId = 0;
+            Material lastMat = null;
+            int lastMatQueue = 0;
+            int lowQ = s_ListQueues.lowerBound;
+            int highQ = s_ListQueues.upperBound;
             for (long c = range.drawCommandsBegin; c < end; c++)
             {
                 var command = d.drawCommands[c];
-                var group = output.Group;
-                var batch = group.GetBatch(command.batchID);
+                BatchRendererGroup.Batch batch;
+                if (command.batchID.value == lastBatchId && lastBatch != null)
+                {
+                    batch = lastBatch;
+                }
+                else
+                {
+                    batch = group.GetBatch(command.batchID);
+                    lastBatchId = command.batchID.value;
+                    lastBatch = batch;
+                }
                 var mesh = group.GetRegisteredMesh(command.meshID);
-                var material = group.GetRegisteredMaterial(command.materialID);
+                Material material;
+                int queue;
+                if (command.materialID.value == lastMatId && lastMat != null)
+                {
+                    material = lastMat;
+                    queue = lastMatQueue;
+                }
+                else
+                {
+                    material = group.GetRegisteredMaterial(command.materialID);
+                    lastMatId = command.materialID.value;
+                    lastMat = material;
+                    queue = material != null ? material.renderQueue : 0;
+                    lastMatQueue = queue;
+                }
                 if (batch == null || mesh == null || material == null)
                 {
                     LogInvalidId(c, c - range.drawCommandsBegin, r, command.materialID, material, command.meshID, mesh, command.batchID);
@@ -661,8 +732,7 @@ namespace Unbound.Runtime
                 if (command.visibleCount == 0) continue;
                 if (splitBit != 0 && (command.splitVisibilityMask & splitBit) == 0) continue;
                 if ((long)command.visibleOffset + command.visibleCount > d.visibleInstanceCount) continue;
-                int queue = material.renderQueue;
-                if (queue < s_ListQueues.lowerBound || queue > s_ListQueues.upperBound) continue;
+                if (queue < lowQ || queue > highQ) continue;
                 LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
                 var item = Item(output, (int)c, CommandKind.Direct, mesh, command.submeshIndex, mesh.bounds, material, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
@@ -885,13 +955,47 @@ namespace Unbound.Runtime
                 return;
             }
             long end = Math.Min((long)range.drawCommandsBegin + range.drawCommandsCount, d.indirectDrawCommandCount);
+            var group = output.Group;
+            uint lastBatchId = 0;
+            BatchRendererGroup.Batch lastBatch = null;
+            uint lastMatId = 0;
+            Material lastMat = null;
+            int lastMatQueue = 0;
+            uint lastVisBuf = 0;
+            Dictionary<int, object> lastVisProps = null;
+            int lowQ = s_ListQueues.lowerBound;
+            int highQ = s_ListQueues.upperBound;
             for (long c = range.drawCommandsBegin; c < end; c++)
             {
                 var command = d.indirectDrawCommands[c];
-                var group = output.Group;
-                var batch = group.GetBatch(command.batchID);
+                BatchRendererGroup.Batch batch;
+                if (command.batchID.value == lastBatchId && lastBatch != null)
+                {
+                    batch = lastBatch;
+                }
+                else
+                {
+                    batch = group.GetBatch(command.batchID);
+                    lastBatchId = command.batchID.value;
+                    lastBatch = batch;
+                    lastVisProps = null;
+                }
                 var mesh = group.GetRegisteredMesh(command.meshID);
-                var material = group.GetRegisteredMaterial(command.materialID);
+                Material material;
+                int queue;
+                if (command.materialID.value == lastMatId && lastMat != null)
+                {
+                    material = lastMat;
+                    queue = lastMatQueue;
+                }
+                else
+                {
+                    material = group.GetRegisteredMaterial(command.materialID);
+                    lastMatId = command.materialID.value;
+                    lastMat = material;
+                    queue = material != null ? material.renderQueue : 0;
+                    lastMatQueue = queue;
+                }
                 if (batch == null || mesh == null || material == null) continue;
                 // A shadow split's list (splitBit set) draws the commands visible in the split.
                 if (splitBit != 0 && (command.splitVisibilityMask & splitBit) == 0) continue;
@@ -903,12 +1007,22 @@ namespace Unbound.Runtime
                 }
                 if (RefusedWindow(command.visibleInstancesBufferWindowOffset, command.visibleInstancesBufferWindowSizeBytes)) continue;
                 if (!PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out _)) continue;
-                int queue = material.renderQueue;
-                if (queue < s_ListQueues.lowerBound || queue > s_ListQueues.upperBound) continue;
+                if (queue < lowQ || queue > highQ) continue;
+                Dictionary<int, object> props;
+                if (lastVisProps != null && command.visibleInstancesBufferHandle.value == lastVisBuf)
+                {
+                    props = lastVisProps;
+                }
+                else
+                {
+                    props = batch.WithVisibility(command.visibleInstancesBufferHandle);
+                    lastVisBuf = command.visibleInstancesBufferHandle.value;
+                    lastVisProps = props;
+                }
                 // The arguments give the indices (the first one and the count): the mesh's whole
                 // index buffer is read.
                 var item = Item(output, (int)c, CommandKind.Indirect, mesh, 0, mesh.bounds, material, command.flags, command.lightmapIndex,
-                    batch.WithVisibility(command.visibleInstancesBufferHandle), filter, main, ref sequence);
+                    props, filter, main, ref sequence);
                 item.Distance = IndirectDistance(camera, ref d, command.flags, command.sortingPosition);
                 into.Add(item);
             }

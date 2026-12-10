@@ -1507,6 +1507,8 @@ namespace Unbound.Runtime
         internal LODGroup.CameraLodParams LodParams;
         internal bool HasCamera;
         internal bool UsedNativeCull;
+        internal bool HasCachedCameraForward;
+        internal Vector3 CachedCameraForward;
         /// <summary>How many times the culling's lists draw the camera's canvases (see
         /// <see cref="Culling.EmitUI"/>).</summary>
         internal int CanvasCopies;
@@ -1538,6 +1540,8 @@ namespace Unbound.Runtime
             LodParams = default;
             HasCamera = false;
             UsedNativeCull = false;
+            HasCachedCameraForward = false;
+            CachedCameraForward = default;
             m_RenderersMaterialized = false;
             CanvasCopies = 0;
             m_Renderers.Clear();
