@@ -772,6 +772,8 @@ namespace Unbound.Runtime
             MainThreadContext.Instance.RunPending();
             EditorSession.RunQueuedEditModeUpdate();
             UnityEditor.EditorApplication.RunEditorCallbacksNow();
+            if (EditorSession.InteractiveEditMode)
+                EditModeView.RenderFrame();
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();

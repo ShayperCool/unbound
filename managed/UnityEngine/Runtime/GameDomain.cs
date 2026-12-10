@@ -638,9 +638,12 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Loads the project's assemblies again into a fresh load context after
-        /// <see cref="UnloadCurrent"/>.</summary>
-        internal static void ReloadAfterUnload(bool collectible = false)
+        /// <see cref="UnloadCurrent"/>. When <paramref name="updatedAssemblies"/> is provided,
+        /// replaces the remembered assembly list (used by in-process script recompilation in
+        /// interactive Edit mode).</summary>
+        internal static void ReloadAfterUnload(bool collectible = false, List<GameAssembly> updatedAssemblies = null)
         {
+            if (updatedAssemblies != null) s_LastAssemblies = updatedAssemblies;
             if (s_LastAssemblies == null) return;
             Load(s_LastAssemblies, s_LastFacadeDir, collectible);
         }

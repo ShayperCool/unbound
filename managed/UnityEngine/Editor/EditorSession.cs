@@ -23,6 +23,162 @@ namespace Unbound.Runtime
         /// <summary>The session started in Edit mode, as a test or virtual player.</summary>
         internal static bool StartedInEditMode;
 
+        /// <summary>The session is an interactive `unbound edit` session with MCP control:
+        /// keeps a collectible domain for in-process reloads and snapshots/restores all open
+        /// Edit-mode scenes across Play mode transitions.</summary>
+        internal static bool InteractiveEditMode;
+
+        static long s_SessionGeneration = 1;
+
+        /// <summary>Monotonically increasing generation bumped on Play transitions, domain reloads,
+        /// and single-scene replacements so stale MCP object handles are detected deterministically.</summary>
+        internal static long SessionGeneration => System.Threading.Volatile.Read(ref s_SessionGeneration);
+
+        internal static void BumpSessionGeneration() => System.Threading.Interlocked.Increment(ref s_SessionGeneration);
+
+        /// <summary>Optional per-transition override for Enter Play Mode Options supplied by
+        /// interactive `play_enter`, cleared as soon as the transition begins.</summary>
+        internal static EnterPlayModeOptions? PlayModeOptionsOverride;
+
+        internal sealed class EditSceneSnapshotEntry
+        {
+            internal string Name;
+            internal string Path;
+            internal int BuildIndex;
+            internal bool IsLoaded;
+            internal bool IsDirty;
+            internal int DirtyID;
+            internal bool IsActive;
+            internal string SnapshotFile;
+        }
+
+        internal sealed class EditSceneSnapshotSet
+        {
+            internal string Directory;
+            internal List<EditSceneSnapshotEntry> Entries = new List<EditSceneSnapshotEntry>();
+        }
+
+        static EditSceneSnapshotSet s_InteractivePlaySnapshot;
+
+        internal static EditSceneSnapshotSet CaptureOpenScenesSnapshot(string subfolder)
+        {
+            Undo.FlushDirtiness();
+            var dir = ProjectInfo.UnboundPath("EditSession", subfolder, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var set = new EditSceneSnapshotSet { Directory = dir };
+            int idx = 0;
+            foreach (var scene in SceneRegistry.Loaded.ToArray())
+            {
+                if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                string snapshotFile = null;
+                if (scene.IsLoaded)
+                {
+                    var yaml = SceneFiles.Write(scene);
+                    if (yaml != null)
+                    {
+                        snapshotFile = Path.Combine(dir, $"scene_{idx}.unity");
+                        File.WriteAllText(snapshotFile, yaml);
+                    }
+                }
+                set.Entries.Add(new EditSceneSnapshotEntry
+                {
+                    Name = scene.Name ?? "",
+                    Path = scene.Path ?? "",
+                    BuildIndex = scene.BuildIndex,
+                    IsLoaded = scene.IsLoaded,
+                    IsDirty = scene.IsDirty,
+                    DirtyID = scene.DirtyID,
+                    IsActive = ReferenceEquals(scene, SceneRegistry.Active),
+                    SnapshotFile = snapshotFile,
+                });
+                idx++;
+            }
+            return set;
+        }
+
+        internal static Dictionary<SceneData, IReadOnlyList<GameObject>> RestoreOpenScenesSnapshot(
+            EditSceneSnapshotSet snapshot, bool playModeEntry, bool deleteTempFiles)
+        {
+            var builtRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
+            try
+            {
+                foreach (var existing in SceneRegistry.Loaded.ToArray())
+                {
+                    if (existing == null || SceneRegistry.IsDontDestroyOnLoad(existing)) continue;
+                    SceneNavMesh.SceneUnloaded(existing.Handle.Value);
+                    RealtimeGI.SceneUnloaded(existing.Handle.Value);
+                    foreach (var root in existing.Roots.ToArray())
+                    {
+                        if (root == null) continue;
+                        if (SceneManagerInternal.KeptBySingleLoad(root))
+                            SceneRegistry.MoveToScene(root, SceneRegistry.Detached);
+                        else
+                            Object.DestroyImmediate(root);
+                    }
+                }
+                SceneRegistry.ClearPlayModeScenes();
+                LightmapSettings.Reset();
+
+                if (snapshot == null || snapshot.Entries.Count == 0)
+                {
+                    SceneRegistry.EnsureActive();
+                    return builtRoots;
+                }
+
+                SceneData activeScene = null;
+                SceneData firstLoaded = null;
+                int loadedIndex = 0;
+                foreach (var entry in snapshot.Entries)
+                {
+                    int buildIndex = !string.IsNullOrEmpty(entry.Path)
+                        ? SceneUtility.GetBuildIndexByScenePath(entry.Path)
+                        : entry.BuildIndex;
+                    var scene = SceneRegistry.Create(entry.Name ?? "", entry.Path ?? "", buildIndex);
+                    scene.OpenedInEditor = !playModeEntry;
+                    SceneRegistry.Loaded.Add(scene);
+                    if (entry.IsLoaded)
+                    {
+                        scene.LoadingState = playModeEntry ? Scene.LoadingState.Loading : Scene.LoadingState.Loaded;
+                        scene.IsLoaded = true;
+                        if (!string.IsNullOrEmpty(entry.SnapshotFile) && File.Exists(entry.SnapshotFile))
+                        {
+                            var yaml = File.ReadAllText(entry.SnapshotFile);
+                            var docs = EditStartupDomainReload.ParseYamlDocuments(yaml);
+                            var file = SceneLoader.BuildPrepared(scene, docs, firstOverride: loadedIndex == 0);
+                            builtRoots[scene] = file.Roots;
+                            if (playModeEntry)
+                                foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
+                        }
+                        scene.IsDirty = entry.IsDirty;
+                        scene.DirtyID = entry.DirtyID;
+                        if (!playModeEntry && !entry.IsDirty)
+                            scene.EditModeSnapshot = CaptureEditModeSnapshot(scene);
+                        if (firstLoaded == null) firstLoaded = scene;
+                        loadedIndex++;
+                    }
+                    else
+                    {
+                        scene.IsLoaded = false;
+                        scene.LoadingState = Scene.LoadingState.NotLoaded;
+                        scene.IsDirty = entry.IsDirty;
+                        scene.DirtyID = entry.DirtyID;
+                    }
+                    if (entry.IsActive) activeScene = scene;
+                }
+                SceneRegistry.Active = activeScene ?? firstLoaded ?? SceneRegistry.EnsureActive();
+                return builtRoots;
+            }
+            finally
+            {
+                if (deleteTempFiles && snapshot != null && !string.IsNullOrEmpty(snapshot.Directory))
+                {
+                    try { if (Directory.Exists(snapshot.Directory)) Directory.Delete(snapshot.Directory, recursive: true); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+
         internal static bool IsPlaying = true;
 
         /// <summary>1: enter Play mode on the next update; -1: leave it.</summary>
@@ -246,6 +402,11 @@ namespace Unbound.Runtime
 
         static void EnterPlayMode()
         {
+            if (InteractiveEditMode)
+            {
+                EnterInteractivePlayMode();
+                return;
+            }
             s_DirectPlayPreparedReload = null;
             s_DirectPlayPreparedFirstScene = null;
             bool synchronize = VirtualPlayerActivation.SynchronizesPlayMode;
@@ -1545,8 +1706,103 @@ namespace Unbound.Runtime
                     if (root != null) Object.DestroyImmediate(root);
         }
 
+        static void EnterInteractivePlayMode()
+        {
+            s_DirectPlayPreparedReload = null;
+            s_DirectPlayPreparedFirstScene = null;
+            var options = PlayModeOptionsOverride ?? (EditorSettings.enterPlayModeOptionsEnabled
+                ? EditorSettings.enterPlayModeOptions
+                : EnterPlayModeOptions.None);
+            PlayModeOptionsOverride = null;
+
+            bool reloadDomain = (options & EnterPlayModeOptions.DisableDomainReload) == 0
+                && GameDomain.CanReloadCollectible;
+            bool reloadScene = (options & EnterPlayModeOptions.DisableSceneReload) == 0 || reloadDomain;
+
+            // Snapshot every currently open scene (including unsaved edits and isDirty flags) into
+            // a private directory inside UnboundDirectory before Play mode touches anything.
+            s_InteractivePlaySnapshot = CaptureOpenScenesSnapshot("PlaySnapshots");
+
+            Application.Internal_PlayModeStarting();
+            BeginEnteringPlayMode();
+            Dictionary<SceneData, IReadOnlyList<GameObject>> reloadedRoots = null;
+            try
+            {
+                UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
+                LeaveEditModeForPlay();
+                EditorInitialization.EnterPlayModeMethodsKeepingTheDomain();
+                if (reloadDomain)
+                {
+                    foreach (var scene in SceneRegistry.Loaded.ToArray())
+                    {
+                        if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                        DestroyRootsForReload(scene.Roots);
+                    }
+                    SceneRegistry.ClearPlayModeScenes();
+                    EditStartupDomainReload.ReloadInProcess(collectible: true);
+                }
+                else if (!reloadScene)
+                {
+                    StopOpenScenesForPlay();
+                }
+            }
+            finally { EndEnteringPlayMode(); }
+
+            if (reloadScene)
+                reloadedRoots = RestoreOpenScenesSnapshot(s_InteractivePlaySnapshot, playModeEntry: true, deleteTempFiles: false);
+
+            FixPlayModeBuildList();
+            Time.ResetForPlayMode();
+            try
+            {
+                RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
+                RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
+                RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
+                try { RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad); }
+                finally
+                {
+                    if (reloadedRoots != null)
+                        foreach (var roots in reloadedRoots.Values)
+                            foreach (var root in roots) root.m_AwaitingSceneAwake = false;
+                }
+                PlayOpenScenes(reloaded: reloadScene, reloadedRoots);
+            }
+            finally
+            {
+                if (reloadedRoots != null)
+                {
+                    foreach (var roots in reloadedRoots.Values)
+                        foreach (var root in roots) root.m_AwaitingSceneAwake = false;
+                    foreach (var scene in reloadedRoots.Keys)
+                        if (SceneRegistry.Loaded.Contains(scene) && scene.LoadingState == Scene.LoadingState.Loading)
+                            scene.LoadingState = Scene.LoadingState.Loaded;
+                }
+            }
+            PlayerLoopDriver.SendPlayModeStart();
+            RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
+            ActiveEditorTracker.MarkAllDirtyForPlayMode();
+            PlayerLoopDriver.RestartPlayMode(s_SingleSceneOpenedThisEditorUpdate);
+            BumpSessionGeneration();
+        }
+
         static void ExitPlayMode()
         {
+            if (InteractiveEditMode)
+            {
+                BeginLeavingPlayMode();
+                EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
+                Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
+                if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
+                DestroyPlayModeObjects();
+                EndLeavingPlayMode();
+                var snapshot = s_InteractivePlaySnapshot;
+                s_InteractivePlaySnapshot = null;
+                RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true);
+                EditorApplication.ClearPlayModePause();
+                BumpSessionGeneration();
+                EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.EnteredEditMode);
+                return;
+            }
             var setup = s_VirtualPlayerEditScenes;
             EditorSceneManager.PreparedSceneSetup[] preparedRestore = null;
             if (VirtualPlayerActivation.SynchronizesPlayMode && setup != null)
