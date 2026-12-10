@@ -459,13 +459,14 @@ fn name_prefab_root(docs: &mut [Document], file: &std::path::Path) {
 pub fn read_documents(file: &std::path::Path) -> Result<Vec<Document>> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     if !text.starts_with("%YAML") {
         anyhow::bail!(
             "{} is not in Unity's text serialization (binary assets are not supported)",
             file.display()
         );
     }
-    unbound_yaml::parse_documents(&text).with_context(|| format!("parsing {}", file.display()))
+    unbound_yaml::parse_documents(text).with_context(|| format!("parsing {}", file.display()))
 }
 
 #[cfg(test)]

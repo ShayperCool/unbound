@@ -55,6 +55,22 @@ internal sealed class RunBuildCallbacksResponse
     public List<string> Invoked { get; set; } = new();
 }
 
+internal sealed class BakeScriptedAssetItem
+{
+    public string Guid { get; set; } = "";
+    public string OutputPath { get; set; } = "";
+}
+
+internal sealed class BakeScriptedAssetsRequest
+{
+    public List<BakeScriptedAssetItem> Assets { get; set; } = new();
+}
+
+internal sealed class BakeScriptedAssetsResponse
+{
+    public List<string> BakedGuids { get; set; } = new();
+}
+
 public static class BuildCallbacksHost
 {
     [UnmanagedCallersOnly]
@@ -112,6 +128,8 @@ public static class BuildCallbacksHost
             }
         }
         GameDomain.Load(assemblies, setup.FacadeDir);
+        AssetImporters.EnsureRegistered();
+        ScriptedImports.RegisterExtensions(rewriteStale: false);
 
         var discovered = BuildCallbackPipeline.Discover(GameDomain.Assemblies());
         return new BuildCallbacksPrepareResponse
@@ -181,5 +199,68 @@ public static class BuildCallbacksHost
             if (changedCwd && Directory.Exists(prevCwd))
                 Directory.SetCurrentDirectory(prevCwd);
         }
+    }
+
+    internal static BakeScriptedAssetsResponse BakeScriptedAssets(BakeScriptedAssetsRequest request)
+    {
+        var baked = new List<string>();
+        if (request?.Assets == null || request.Assets.Count == 0)
+            return new BakeScriptedAssetsResponse { BakedGuids = baked };
+
+        string prevCwd = Directory.GetCurrentDirectory();
+        bool changedCwd = !string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+            && Directory.Exists(ProjectInfo.ProjectPath);
+        if (changedCwd) Directory.SetCurrentDirectory(ProjectInfo.ProjectPath);
+        try
+        {
+            foreach (var item in request.Assets)
+            {
+                if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.OutputPath)) continue;
+                try
+                {
+                    var file = AssetDatabaseRuntime.LoadFile(item.Guid);
+                    if (file == null || file.Objects.Count == 0) continue;
+
+                    var ids = new Dictionary<UnityEngine.Object, long>(ReferenceEqualityComparer.Instance);
+                    var ordered = new List<UnityEngine.Object>();
+                    if (file.MainObject != null && UnityYamlWriter.WritesNew(file.MainObject))
+                    {
+                        foreach (var kv in file.Objects)
+                        {
+                            if (ReferenceEquals(kv.Value, file.MainObject))
+                            {
+                                ids[kv.Value] = kv.Key;
+                                ordered.Add(kv.Value);
+                                break;
+                            }
+                        }
+                    }
+                    foreach (var kv in file.Objects)
+                    {
+                        if (kv.Value == null || ids.ContainsKey(kv.Value) || !UnityYamlWriter.WritesNew(kv.Value))
+                            continue;
+                        ids[kv.Value] = kv.Key;
+                        ordered.Add(kv.Value);
+                    }
+                    if (ordered.Count == 0) continue;
+
+                    string yaml = UnityYamlWriter.Write(ordered.ToArray(), ids);
+                    string? parent = Path.GetDirectoryName(item.OutputPath);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    File.WriteAllText(item.OutputPath, yaml, System.Text.Encoding.UTF8);
+                    baked.Add(item.Guid.ToLowerInvariant());
+                }
+                catch (Exception e)
+                {
+                    UnityEngine.Debug.LogWarning($"Unbound: baking ScriptedImporter asset {item.Guid} failed: {e.Message}");
+                }
+            }
+        }
+        finally
+        {
+            if (changedCwd && Directory.Exists(prevCwd))
+                Directory.SetCurrentDirectory(prevCwd);
+        }
+        return new BakeScriptedAssetsResponse { BakedGuids = baked };
     }
 }
