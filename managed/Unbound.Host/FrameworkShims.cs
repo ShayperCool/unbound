@@ -54,6 +54,10 @@ static class FrameworkShims
         [("System.Reflection.Module", "get_FullyQualifiedName")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_FullyQualifiedName))!,
         [("System.Reflection.Module", "get_Name")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_Name))!,
         [("System.Runtime.InteropServices.GCHandle", "Free")] = typeof(Unbound.MonoGCHandle).GetMethod(nameof(Unbound.MonoGCHandle.Free))!,
+        // Deterministic 32-bit Mono/IL2CPP string hashing for Unity Addressables binary catalogs and
+        // assets that persist string.GetHashCode() across processes.
+        [("System.String", "GetHashCode")] = typeof(Unbound.MonoString).GetMethod(nameof(Unbound.MonoString.GetHashCode), new[] { typeof(string) })!,
+        [("System.Object", "GetHashCode")] = typeof(Unbound.MonoString).GetMethod(nameof(Unbound.MonoString.GetHashCodeObject), new[] { typeof(object) })!,
     };
 
     /// <summary>Virtual members of <see cref="s_Replaced"/>: only their virtual calls are redirected; a
@@ -65,7 +69,11 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_Location"), ("System.Reflection.Assembly", "get_CodeBase"),
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"), ("System.Reflection.Module", "get_Name"),
+        ("System.Object", "GetHashCode"),
     };
+
+    static readonly System.Reflection.MethodInfo s_MonoStringGetHashCodeGeneric =
+        typeof(Unbound.MonoString).GetMethod(nameof(Unbound.MonoString.GetHashCodeGeneric))!;
 
     /// <summary>Members .NET has, with parameters, that must answer as the Editor's Mono does: the
     /// replacement takes the same parameters (a generic method's the same type arguments).</summary>
@@ -146,9 +154,27 @@ static class FrameworkShims
                         continue;
                     if (!s_Names.Contains(target.Name)) continue;
                     if (target.Parameters.Count == 0
+                        && instruction.OpCode == OpCodes.Callvirt
+                        && instruction.Previous is { OpCode.Code: Code.Constrained, Operand: Mono.Cecil.TypeReference constrainedType }
+                        && target.DeclaringType.FullName == "System.Object"
+                        && target.Name == "GetHashCode")
+                    {
+                        // Redirect `constrained. T; callvirt Object::GetHashCode()` to
+                        // `nop; call MonoString::GetHashCodeGeneric<T>(ref T)`.
+                        instruction.Previous.OpCode = OpCodes.Nop;
+                        instruction.Previous.Operand = null;
+                        var generic = new GenericInstanceMethod(module.ImportReference(s_MonoStringGetHashCodeGeneric));
+                        generic.GenericArguments.Add(constrainedType);
+                        instruction.OpCode = OpCodes.Call;
+                        instruction.Operand = generic;
+                        changed = true;
+                        continue;
+                    }
+                    if (target.Parameters.Count == 0
                         && !(playerOnly && s_EditorOnlyReplaced.Contains((target.DeclaringType.FullName, target.Name)))
                         && s_Replaced.TryGetValue((target.DeclaringType.FullName, target.Name), out var replacement)
-                        && !(instruction.OpCode == OpCodes.Call && s_VirtualOnly.Contains((target.DeclaringType.FullName, target.Name))))
+                        && !(instruction.OpCode == OpCodes.Call && s_VirtualOnly.Contains((target.DeclaringType.FullName, target.Name)))
+                        && instruction.Previous?.OpCode != OpCodes.Constrained)
                     {
                         instruction.OpCode = OpCodes.Call;
                         instruction.Operand = module.ImportReference(replacement);
