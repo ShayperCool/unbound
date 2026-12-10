@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Unbound.Compiler;
 using Unbound.Runtime;
 using UnityEditor;
@@ -11,11 +12,21 @@ using UnityEngine;
 
 namespace Unbound.Host;
 
+internal sealed class BuildCallbackScriptInfo
+{
+    public string ClassName { get; set; } = "";
+    public string Guid { get; set; } = "";
+    public string? Namespace { get; set; }
+    public string FileName { get; set; } = "";
+}
+
 internal sealed class BuildCallbacksSetup
 {
     public CompileRequest Compilation { get; set; } = new();
     public string Release { get; set; } = "";
     public string FacadeDir { get; set; } = "";
+    public string UnboundDir { get; set; } = "";
+    public Dictionary<string, List<BuildCallbackScriptInfo>> Scripts { get; set; } = new();
 }
 
 internal sealed class BuildCallbacksPrepareResponse
@@ -44,8 +55,16 @@ internal sealed class RunBuildCallbacksResponse
     public List<string> Invoked { get; set; } = new();
 }
 
-internal static class BuildCallbacksHost
+public static class BuildCallbacksHost
 {
+    [UnmanagedCallersOnly]
+    public static unsafe int InitializeNative(void* api)
+    {
+        if (api == null) return 1;
+        Native.Initialize((NativeApi*)api);
+        return 0;
+    }
+
     internal static BuildCallbacksPrepareResponse Prepare(BuildCallbacksSetup setup)
     {
         var compiled = Entry.Compiler.Compile(setup.Compilation);
@@ -64,6 +83,10 @@ internal static class BuildCallbacksHost
         }
 
         ProjectInfo.ProjectPath = setup.Compilation.ProjectPath;
+        ProjectInfo.ProjectRootPath = setup.Compilation.ProjectPath;
+        ProjectInfo.AssetsPath = Path.Combine(setup.Compilation.ProjectPath, "Assets");
+        if (!string.IsNullOrEmpty(setup.UnboundDir))
+            ProjectInfo.UnboundDirectoryPath = setup.UnboundDir;
         ProjectInfo.UnityVersion = setup.Release;
         GameDomain.FrameworkDir = setup.Compilation.BclReferences.Select(Path.GetDirectoryName).FirstOrDefault();
 
@@ -74,12 +97,18 @@ internal static class BuildCallbacksHost
             if (result.Dll == null) continue;
             var spec = setup.Compilation.Assemblies.First(a => a.Name == result.Name);
             var assembly = new GameAssembly { Name = result.Name, Dll = result.Dll, Pdb = result.Pdb };
+            if (setup.Scripts.TryGetValue(result.Name, out var scriptList))
+            {
+                foreach (var sc in scriptList)
+                    assembly.Scripts.Add((sc.ClassName, sc.Guid, sc.Namespace, sc.FileName));
+            }
             assemblies.Add(assembly);
             added.Add(assembly.Name);
             foreach (var plugin in spec.Plugins)
             {
                 string name = Path.GetFileNameWithoutExtension(plugin);
-                if (added.Add(name)) assemblies.Add(new GameAssembly { Name = name, Dll = plugin });
+                if (added.Add(name))
+                    assemblies.Add(new GameAssembly { Name = name, Dll = plugin, PluginGuid = GuidOf(plugin + ".meta") });
             }
         }
         GameDomain.Load(assemblies, setup.FacadeDir);
@@ -92,6 +121,14 @@ internal static class BuildCallbacksHost
             PostGenerateGradleCount = discovered.PostGenerateGradleCount,
             PostprocessCount = discovered.PostprocessCount,
         };
+    }
+
+    static string? GuidOf(string path)
+    {
+        if (!File.Exists(path)) return null;
+        foreach (var line in File.ReadLines(path))
+            if (line.StartsWith("guid: ", StringComparison.Ordinal)) return line.Substring(6).Trim();
+        return null;
     }
 
     internal static RunBuildCallbacksResponse Run(RunBuildCallbacksRequest request)
@@ -123,14 +160,26 @@ internal static class BuildCallbacksHost
         var report = BuildReport.Create(summary, files);
         var loaded = GameDomain.Assemblies();
 
-        List<string> invoked = request.Phase switch
+        string prevCwd = Directory.GetCurrentDirectory();
+        bool changedCwd = !string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+            && Directory.Exists(ProjectInfo.ProjectPath);
+        if (changedCwd) Directory.SetCurrentDirectory(ProjectInfo.ProjectPath);
+        try
         {
-            "preprocess" => BuildCallbackPipeline.RunPreprocessBuild(loaded, report),
-            "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
-            "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
-            _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
-        };
+            List<string> invoked = request.Phase switch
+            {
+                "preprocess" => BuildCallbackPipeline.RunPreprocessBuild(loaded, report),
+                "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
+                "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
+                _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
+            };
 
-        return new RunBuildCallbacksResponse { Invoked = invoked };
+            return new RunBuildCallbacksResponse { Invoked = invoked };
+        }
+        finally
+        {
+            if (changedCwd && Directory.Exists(prevCwd))
+                Directory.SetCurrentDirectory(prevCwd);
+        }
     }
 }

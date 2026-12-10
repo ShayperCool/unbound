@@ -393,26 +393,41 @@ pub fn collect_android_sdk_plugins(
     let mut out = AndroidSdkPlugins::default();
     let wanted_abis: BTreeSet<&str> = abis.iter().map(|a| a.android_name()).collect();
 
-    // 1. Scan EDM4U `*Dependencies.xml` across `Assets/` and `Packages/` (including `Editor/`).
-    out.edm = scan_edm4u_dependencies(&project.root)?;
+    // 1. Scan EDM4U `*Dependencies.xml` and local `m2repository` folders across `Assets/`,
+    //    `Packages/`, and all resolved non-built-in UPM package roots.
+    let mut scan_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_root = |dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_roots.insert(canon) {
+            scan_roots.push(dir);
+        }
+    };
+    push_root(project.root.join("Assets"));
+    push_root(project.root.join("Packages"));
+    for pkg in &project.packages {
+        if pkg.source != unbound_project::packages::PackageSource::BuiltIn {
+            push_root(pkg.root.clone());
+        }
+    }
+    out.edm = scan_edm4u_dependencies_in_roots(&project.root, &scan_roots)?;
 
     // 2. Detect `google-services.json` anywhere under `Assets/`.
     out.google_services_json = find_google_services_json(&project.root);
 
-    // 3. Discover `.androidlib` folders under `Assets/` (skipping `Editor/`).
+    // 3. Discover `.androidlib` folders across `Assets/` and resolved packages (skipping `Editor/`).
     let mut androidlib_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let assets_dir = project.root.join("Assets");
-    if assets_dir.is_dir() {
-        let mut iter = WalkDir::new(&assets_dir).into_iter();
+    for root in &scan_roots {
+        let mut iter = WalkDir::new(root).into_iter();
         while let Some(Ok(entry)) = iter.next() {
             if !entry.file_type().is_dir() {
                 continue;
             }
             let p = entry.path();
-            if p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("Editor"))
-            {
+            if should_skip_plugin_scan_dir(p) {
                 iter.skip_current_dir();
                 continue;
             }
@@ -425,10 +440,7 @@ pub fn collect_android_sdk_plugins(
                     .unwrap_or(p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let enabled = unbound_project::plugins::native_plugin(p, &rel)
-                    .map(|plug| plug.compatible_with("Android"))
-                    .unwrap_or(true);
-                if enabled {
+                if is_plugin_enabled_for_android(p, &rel) {
                     let lib = collect_androidlib_module(
                         &project.root,
                         p,
@@ -451,7 +463,10 @@ pub fn collect_android_sdk_plugins(
         }
     }
 
-    // 4. Scan `Assets/Plugins/Android/` and Android-compatible plugins under `Assets/Plugins/`.
+    // 4. Scan `Assets/Plugins/Android/` for direct resources, manifests, and Gradle templates,
+    //    then scan `Assets/` and resolved packages for Android-compatible plugins (`.so`, `.aar`,
+    //    `.jar`, `.java`, `.kt`), skipping `Editor/`, `Tests/`, `Samples/`, `m2repository/`, and
+    //    already-collected `.androidlib` subtrees.
     let mut aar_index = 0usize;
     let android_dir = project.root.join("Assets/Plugins/Android");
     if android_dir.is_dir() {
@@ -467,19 +482,15 @@ pub fn collect_android_sdk_plugins(
         }
     }
 
-    let plugins_dir = project.root.join("Assets/Plugins");
-    if plugins_dir.is_dir() {
-        let mut iter = WalkDir::new(&plugins_dir).into_iter();
+    for root in &scan_roots {
+        let mut iter = WalkDir::new(root).into_iter();
         while let Some(Ok(entry)) = iter.next() {
             let path = entry.path();
             if entry.file_type().is_dir() {
                 if androidlib_dirs.contains(path)
                     || path == android_dir.join("res")
                     || path == android_dir.join("assets")
-                    || path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("Editor"))
+                    || should_skip_plugin_scan_dir(path)
                 {
                     iter.skip_current_dir();
                 }
@@ -496,34 +507,10 @@ pub fn collect_android_sdk_plugins(
             }
 
             let in_android_dir = path.starts_with(&android_dir);
-            let rel = path
-                .strip_prefix(&project.root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-
-            // Check PluginImporter compatibility for Android.
-            let plugin_meta = unbound_project::plugins::native_plugin(path, &rel);
-            if let Some(ref plugin) = plugin_meta
-                && !plugin.compatible_with("Android")
-            {
-                continue;
-            }
-            // Outside `Assets/Plugins/Android/`, only pick up files explicitly enabled for Android
-            // via `.meta` (or Android-specific extensions `.aar`/`.jar`/`.java`/`.kt`).
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !in_android_dir
-                && plugin_meta.is_none()
-                && !matches!(ext.as_str(), "aar" | "jar" | "java" | "kt")
-            {
-                continue;
-            }
-
-            if in_android_dir {
+            // Special Unity Android manifest & Gradle templates live directly in
+            // `Assets/Plugins/Android/` and use `TextScriptImporter` / `DefaultImporter` (not
+            // `PluginImporter`), so handle them before plugin platform filtering.
+            if in_android_dir && path.parent() == Some(android_dir.as_path()) {
                 match file_name {
                     "AndroidManifest.xml" => {
                         out.manifests.push(path.to_path_buf());
@@ -556,6 +543,25 @@ pub fn collect_android_sdk_plugins(
                     }
                     _ => {}
                 }
+            }
+
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "so" | "jar" | "aar" | "java" | "kt") {
+                continue;
+            }
+
+            let rel = path
+                .strip_prefix(&project.root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            if !is_plugin_enabled_for_android(path, &rel) {
+                continue;
             }
 
             match ext.as_str() {
@@ -793,17 +799,48 @@ fn extract_aar_into_plugins(
 // =============================================================================
 
 /// Scans `Assets/` and `Packages/` (including `Editor/` folders) for Unity EDM4U
-/// `*Dependencies.xml` files and aggregates all `<androidPackages>` specs, exclusions, and Maven
-/// repositories.
+/// `*Dependencies.xml` files and local `m2repository` folders, aggregating all `<androidPackages>`
+/// specs, exclusions, and Maven repositories.
+#[allow(dead_code)]
 pub fn scan_edm4u_dependencies(project_root: &Path) -> Result<EdmResolution> {
+    let roots = vec![project_root.join("Assets"), project_root.join("Packages")];
+    scan_edm4u_dependencies_in_roots(project_root, &roots)
+}
+
+/// Scans an explicit list of root directories (`Assets/`, `Packages/`, resolved UPM packages) for
+/// EDM4U `*Dependencies.xml` files and local `m2repository` directories.
+pub fn scan_edm4u_dependencies_in_roots(
+    project_root: &Path,
+    roots: &[PathBuf],
+) -> Result<EdmResolution> {
     let mut resolution = EdmResolution::default();
-    for root_name in ["Assets", "Packages"] {
-        let dir = project_root.join(root_name);
+    let mut xml_files = Vec::new();
+    for dir in roots {
         if !dir.is_dir() {
             continue;
         }
-        let mut xml_files = Vec::new();
-        for entry in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
+        let mut iter = WalkDir::new(dir).into_iter();
+        while let Some(Ok(entry)) = iter.next() {
+            let p = entry.path();
+            if entry.file_type().is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.eq_ignore_ascii_case("m2repository") {
+                        resolution
+                            .repositories
+                            .insert(format!("file://{}", p.to_string_lossy().replace('\\', "/")));
+                        iter.skip_current_dir();
+                        continue;
+                    }
+                    if name.ends_with('~')
+                        || name.eq_ignore_ascii_case("Tests")
+                        || name.eq_ignore_ascii_case("Samples")
+                    {
+                        iter.skip_current_dir();
+                        continue;
+                    }
+                }
+                continue;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -811,22 +848,115 @@ pub fn scan_edm4u_dependencies(project_root: &Path) -> Result<EdmResolution> {
                 continue;
             };
             if name.to_ascii_lowercase().ends_with("dependencies.xml") {
-                xml_files.push(entry.path().to_path_buf());
+                xml_files.push(p.to_path_buf());
             }
-        }
-        xml_files.sort();
-        for path in xml_files {
-            let Ok(xml) = fs::read_to_string(&path) else {
-                continue;
-            };
-            if !xml.contains("<androidPackages") && !xml.contains("<androidPackage") {
-                continue;
-            }
-            parse_edm4u_xml_into(&xml, project_root, &mut resolution)?;
-            resolution.source_files.push(path);
         }
     }
+    xml_files.sort();
+    xml_files.dedup();
+    for path in xml_files {
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !xml.contains("<androidPackages") && !xml.contains("<androidPackage") {
+            continue;
+        }
+        parse_edm4u_xml_into(&xml, project_root, &mut resolution)?;
+        resolution.source_files.push(path);
+    }
     Ok(resolution)
+}
+
+fn should_skip_plugin_scan_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("Editor")
+        || name.eq_ignore_ascii_case("Tests")
+        || name.eq_ignore_ascii_case("Samples")
+        || name.eq_ignore_ascii_case("m2repository")
+        || name.eq_ignore_ascii_case("UnityTemplatesBackup")
+        || name.ends_with('~')
+}
+
+/// Checks whether a plugin file or `.androidlib` folder is enabled for Android according to its
+/// Unity `.meta` file. Handles modern `PluginImporter` maps, sequence-form `platformData`, and
+/// legacy Unity 2017 `serializedVersion: 2` repeated `data:` entries.
+fn is_plugin_enabled_for_android(path: &Path, rel: &str) -> bool {
+    let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+    let Ok(meta_text) = fs::read_to_string(&meta_path) else {
+        // Without a `.meta`, Android-specific files under `Android/` or with `.aar`/`.androidlib`
+        // default to enabled, whereas arbitrary `.so` files outside `Android/` do not.
+        let lower_rel = rel.to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        return lower_rel.contains("/android/") || matches!(ext.as_str(), "aar" | "androidlib");
+    };
+
+    // Legacy Unity 2017 `PluginImporter` format uses repeated `data:` keys inside `platformData:`,
+    // which YAML maps deduplicate. Check the Android block directly before falling back.
+    if meta_text.contains("PluginImporter:") && meta_text.contains("\n    data:\n") {
+        if let Some(enabled) = parse_legacy_plugin_platform_enabled(&meta_text, "Android") {
+            return enabled;
+        }
+    }
+
+    if let Some(plugin) = unbound_project::plugins::native_plugin(path, rel) {
+        return plugin.compatible_with("Android");
+    }
+    true
+}
+
+/// Parses legacy Unity `PluginImporter` `platformData` with repeated `data:` blocks to check
+/// whether `Android` is enabled (or `Any` is enabled and `Exclude Android` is not set).
+fn parse_legacy_plugin_platform_enabled(meta_text: &str, platform: &str) -> Option<bool> {
+    let (_, rest) = meta_text.split_once("platformData:")?;
+    let mut any_enabled: Option<bool> = None;
+    let mut exclude_platform = false;
+    let mut platform_enabled: Option<bool> = None;
+
+    for raw_block in rest.split("\n    data:\n").skip(1) {
+        // Stop at the next top-level `PluginImporter:` sibling (indent <= 2 spaces).
+        let mut block = String::new();
+        for line in raw_block.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !line.starts_with("    ") {
+                break;
+            }
+            block.push_str(line);
+            block.push('\n');
+        }
+        let is_any = block.contains("'': Any") || block.contains("Any:");
+        let is_target = block.contains(&format!("{platform}: {platform}"))
+            || block.contains(&format!("'': {platform}"));
+        let enabled = block
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("enabled:"))
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n != 0);
+        if is_any {
+            if enabled == Some(true) {
+                any_enabled = Some(true);
+            } else if any_enabled.is_none() {
+                any_enabled = enabled;
+            }
+            if block.contains(&format!("Exclude {platform}: 1")) {
+                exclude_platform = true;
+            }
+        }
+        if is_target && enabled.is_some() {
+            platform_enabled = enabled;
+        }
+    }
+
+    if any_enabled == Some(true) {
+        Some(!exclude_platform)
+    } else {
+        platform_enabled
+    }
 }
 
 /// Parses a single EDM4U `*Dependencies.xml` document into `EdmResolution`.
@@ -1158,6 +1288,7 @@ pub fn merge_manifest_strings(
     let mut features: BTreeMap<String, String> = BTreeMap::new();
     let mut queries_blocks: Vec<String> = Vec::new();
     let mut meta_data: BTreeMap<String, String> = BTreeMap::new();
+    let mut properties: BTreeMap<String, String> = BTreeMap::new();
     let mut providers: Vec<String> = Vec::new();
     let mut services: Vec<String> = Vec::new();
     let mut receivers: Vec<String> = Vec::new();
@@ -1166,7 +1297,7 @@ pub fn merge_manifest_strings(
     let mut uses_tools_ns = false;
 
     for raw in plugin_manifest_texts {
-        let clean = strip_xml_comments(raw);
+        let clean = strip_xml_comments(raw.trim_start_matches('\u{feff}'));
         if clean.contains("tools:") {
             uses_tools_ns = true;
         }
@@ -1210,6 +1341,11 @@ pub fn merge_manifest_strings(
                             .unwrap_or_else(|| child.raw.clone());
                         meta_data.insert(key, child.raw);
                     }
+                    "property" => {
+                        let key = extract_xml_attr(opening_tag_slice(&child.raw), "android:name")
+                            .unwrap_or_else(|| child.raw.clone());
+                        properties.insert(key, child.raw);
+                    }
                     "provider" => providers.push(child.raw),
                     "service" => services.push(child.raw),
                     "receiver" => receivers.push(child.raw),
@@ -1217,7 +1353,8 @@ pub fn merge_manifest_strings(
                         let is_launcher = child.raw.contains("android.intent.action.MAIN")
                             && child.raw.contains("android.intent.category.LAUNCHER");
                         if is_launcher {
-                            custom_launcher_activity = Some(ensure_lib_name_meta(&child.raw));
+                            custom_launcher_activity =
+                                Some(ensure_lib_name_meta(&child.raw, opts.screen_orientation));
                         } else {
                             activities.push(child.raw);
                         }
@@ -1297,6 +1434,10 @@ pub fn merge_manifest_strings(
         app_children.push_str(&indent_xml(md, "        "));
         app_children.push('\n');
     }
+    for prop in properties.values() {
+        app_children.push_str(&indent_xml(prop, "        "));
+        app_children.push('\n');
+    }
     for prov in &providers {
         app_children.push_str(&indent_xml(prov, "        "));
         app_children.push('\n');
@@ -1332,20 +1473,40 @@ pub fn merge_manifest_strings(
     ))
 }
 
-fn ensure_lib_name_meta(activity_xml: &str) -> String {
-    if activity_xml.contains("android.app.lib_name") {
-        return activity_xml.to_string();
+fn ensure_lib_name_meta(activity_xml: &str, screen_orientation: &str) -> String {
+    let mut out = activity_xml.to_string();
+    // Android 12+ (`targetSdk >= 31`) requires explicit `android:exported="true"` on activities
+    // with intent-filters (such as the launcher activity), and we apply PlayerSettings screen
+    // orientation when the project manifest's launcher activity does not override it.
+    if let Some(tag_end) = out.find('>') {
+        let header = out[..tag_end].to_string();
+        let mut extra_attrs = String::new();
+        if !header.contains("android:exported=") {
+            extra_attrs.push_str(" android:exported=\"true\"");
+        }
+        if !header.contains("android:screenOrientation=") && !screen_orientation.is_empty() {
+            extra_attrs.push_str(&format!(
+                " android:screenOrientation=\"{}\"",
+                xml_escape(screen_orientation)
+            ));
+        }
+        if !extra_attrs.is_empty() {
+            out.insert_str(tag_end, &extra_attrs);
+        }
     }
-    if let Some(pos) = activity_xml.rfind("</activity>") {
-        let mut out = String::with_capacity(activity_xml.len() + 80);
-        out.push_str(&activity_xml[..pos]);
-        out.push_str(
+    if out.contains("android.app.lib_name") {
+        return out;
+    }
+    if let Some(pos) = out.rfind("</activity>") {
+        let mut with_meta = String::with_capacity(out.len() + 80);
+        with_meta.push_str(&out[..pos]);
+        with_meta.push_str(
             "    <meta-data android:name=\"android.app.lib_name\" android:value=\"unbound\" />\n",
         );
-        out.push_str(&activity_xml[pos..]);
-        out
+        with_meta.push_str(&out[pos..]);
+        with_meta
     } else {
-        activity_xml.to_string()
+        out
     }
 }
 
@@ -1583,6 +1744,23 @@ public class UnityPlayer extends FrameLayout {
             nativeSendMessage(go, method, msg);
         } catch (UnsatisfiedLinkError e) {
             sPendingMessages.add(new PendingMessage(go, method, msg));
+        }
+    }
+
+    /**
+     * Loads a packaged native library through the app's ClassLoader so ART invokes JNI_OnLoad
+     * with the app ClassLoader active (allowing FindClass to resolve app and SDK classes).
+     */
+    public static boolean loadNativeLibrary(String libName) {
+        if (libName == null || libName.isEmpty()) {
+            return false;
+        }
+        try {
+            System.loadLibrary(libName);
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.e("Unbound", "System.loadLibrary(" + libName + ") failed: " + t);
+            return false;
         }
     }
 
@@ -2092,26 +2270,32 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     // 2. `gradle.properties`
     if let Some(props) = &cfg.plugins.gradle_template_properties {
         let content = fs::read_to_string(props)?;
-        let content = substitute_unity_template_tokens(&content, cfg);
+        let content = sanitize_gradle_properties(&substitute_unity_template_tokens(&content, cfg));
         fs::write(out_dir.join("gradle.properties"), content)?;
     } else {
         fs::write(
             out_dir.join("gradle.properties"),
-            "android.useAndroidX=true\nandroid.enableJetifier=true\norg.gradle.jvmargs=-Xmx2048m\n",
+            "android.useAndroidX=true\nandroid.enableJetifier=true\norg.gradle.jvmargs=-Xmx4096m\n",
         )?;
     }
 
-    // 3. Generate `.androidlib` library subprojects
+    // 3. Generate `:unbound_compat` library subproject (`com.unity3d.player.*` + `com.unbound.android.*`)
+    //    so both `:app` and Unity `.androidlib` subprojects (e.g. `mobilenotifications.androidlib`)
+    //    can compile against `com.unity3d.player.UnityPlayer` without duplicating classes.
+    emit_unbound_compat_subproject(out_dir, cfg)?;
+
+    // 4. Generate `.androidlib` library subprojects
     let mut subproject_names = Vec::new();
     for lib in &cfg.plugins.androidlibs {
         emit_androidlib_subproject(out_dir, lib, cfg)?;
         subproject_names.push(lib.module_name.clone());
     }
 
-    // 4. `settings.gradle`
+    // 4. `settings.gradle` (staging any Unity EDM4U `.srcaar` local Maven repos as real `.aar` repos)
     let agp_version = detect_agp_version();
     let kotlin_version = detect_kotlin_plugin_version();
-    let settings_gradle = generate_settings_gradle(cfg, &subproject_names)?;
+    let staged_repos = stage_local_maven_repositories(out_dir, &cfg.plugins.edm.repositories)?;
+    let settings_gradle = generate_settings_gradle(cfg, &subproject_names, &staged_repos)?;
     fs::write(out_dir.join("settings.gradle"), settings_gradle)?;
 
     // 5. Root `build.gradle`
@@ -2162,8 +2346,18 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         }
     }
 
-    // 10. Java / Kotlin sources (`com.unity3d.player.*`, `UnboundProxyHandler`, project `.java`/`.kt`)
-    copy_dir_recursive(cfg.java_stage, &app_main.join("java"))?;
+    // 10. Project Java / Kotlin sources (`com.unity3d.player.*` & `UnboundProxyHandler` live in `:unbound_compat`).
+    copy_dir_recursive_excluding(
+        cfg.java_stage,
+        &app_main.join("java"),
+        &[
+            "com/unity3d/player/UnityPlayer.java",
+            "com/unity3d/player/UnityPlayerActivity.java",
+            "com/unity3d/player/IUnityPlayerLifecycleEvents.java",
+            "com/unity3d/player/IPermissionRequestCallbacks.java",
+            "com/unbound/android/UnboundProxyHandler.java",
+        ],
+    )?;
     for kt in &cfg.plugins.kotlin_sources {
         copy_jvm_source_with_package_layout(kt, &app_main.join("java"))?;
     }
@@ -2179,18 +2373,60 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     if !cfg.plugins.direct_jars.is_empty() || !cfg.plugins.aars.is_empty() {
         let libs_out = app_dir.join("libs");
         fs::create_dir_all(&libs_out)?;
-        for jar in &cfg.plugins.direct_jars {
-            if let Some(name) = jar.file_name() {
-                fs::copy(jar, libs_out.join(name))?;
-            }
-        }
-        for aar in &cfg.plugins.aars {
-            if let Some(name) = aar.file_name() {
-                fs::copy(aar, libs_out.join(name))?;
+        let mut used_names: BTreeSet<String> = BTreeSet::new();
+        for (idx, src) in cfg
+            .plugins
+            .direct_jars
+            .iter()
+            .chain(cfg.plugins.aars.iter())
+            .enumerate()
+        {
+            if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
+                let target_name = if used_names.insert(name.to_string()) {
+                    name.to_string()
+                } else {
+                    format!("{idx}_{name}")
+                };
+                fs::copy(src, libs_out.join(target_name))?;
             }
         }
     }
 
+    Ok(())
+}
+
+fn emit_unbound_compat_subproject(gradle_root: &Path, cfg: &GradleProjectConfig<'_>) -> Result<()> {
+    let mod_dir = gradle_root.join("unbound_compat");
+    let main_dir = mod_dir.join("src/main");
+    fs::create_dir_all(&main_dir)?;
+    fs::write(
+        main_dir.join("AndroidManifest.xml"),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n",
+    )?;
+    write_full_java_compat_layer(&main_dir.join("java"))?;
+    let build_gradle = format!(
+        r#"plugins {{
+    id 'com.android.library'
+}}
+
+android {{
+    namespace "com.unbound.compat"
+    compileSdk {target_sdk}
+
+    defaultConfig {{
+        minSdk {min_sdk}
+    }}
+
+    compileOptions {{
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }}
+}}
+"#,
+        target_sdk = cfg.target_sdk,
+        min_sdk = cfg.min_sdk,
+    );
+    fs::write(mod_dir.join("build.gradle"), build_gradle)?;
     Ok(())
 }
 
@@ -2270,12 +2506,13 @@ android {{
     }}
 
     compileOptions {{
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }}
 }}
 
 dependencies {{
+    compileOnly project(':unbound_compat')
     implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
 }}
 "#,
@@ -2287,23 +2524,123 @@ dependencies {{
     Ok(())
 }
 
+/// Converts any Unity EDM4U `.srcaar` local Maven repositories (`<packaging>srcaar</packaging>`)
+/// into a standard Gradle-consumable `.aar` Maven repository under `<gradle_out>/local-m2repository`,
+/// and returns the ordered repository URL list for `settings.gradle` with real `.aar` repos taking
+/// precedence over raw `.srcaar` repos.
+fn stage_local_maven_repositories(
+    gradle_out: &Path,
+    repositories: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let staged_root = gradle_out.join("local-m2repository");
+    let mut staged_any = false;
+    let mut local_aar_repos = Vec::new();
+    let mut remote_repos = Vec::new();
+
+    for repo in repositories {
+        if let Some(raw_path) = repo.strip_prefix("file://") {
+            let local_dir = PathBuf::from(raw_path);
+            if !local_dir.is_dir() {
+                continue;
+            }
+            if dir_contains_srcaar(&local_dir) {
+                stage_srcaar_repo_into(&local_dir, &staged_root)?;
+                staged_any = true;
+            } else {
+                local_aar_repos.push(repo.clone());
+            }
+        } else {
+            remote_repos.push(repo.clone());
+        }
+    }
+
+    let mut ordered = Vec::new();
+    if staged_any {
+        ordered.push(format!(
+            "file://{}",
+            staged_root.to_string_lossy().replace('\\', "/")
+        ));
+    }
+    ordered.extend(local_aar_repos);
+    ordered.extend(remote_repos);
+    Ok(ordered)
+}
+
+fn dir_contains_srcaar(dir: &Path) -> bool {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_type().is_file()
+                && e.path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("srcaar"))
+        })
+}
+
+fn stage_srcaar_repo_into(src_dir: &Path, dst_root: &Path) -> Result<()> {
+    for entry in WalkDir::new(src_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && (name.ends_with(".meta") || name == ".DS_Store")
+        {
+            continue;
+        }
+        let rel = path.strip_prefix(src_dir)?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let target = if ext == "srcaar" {
+            dst_root.join(rel).with_extension("aar")
+        } else {
+            dst_root.join(rel)
+        };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if ext == "pom" {
+            let xml = fs::read_to_string(path)?;
+            let patched = xml.trim_start_matches('\u{feff}').replace(
+                "<packaging>srcaar</packaging>",
+                "<packaging>aar</packaging>",
+            );
+            fs::write(&target, patched)?;
+        } else {
+            fs::copy(path, &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn generate_settings_gradle(
     cfg: &GradleProjectConfig<'_>,
     subprojects: &[String],
+    repositories: &[String],
 ) -> Result<String> {
     if let Some(tpl) = &cfg.plugins.settings_template_gradle {
         let content = fs::read_to_string(tpl)?;
-        return Ok(substitute_unity_template_tokens(&content, cfg));
+        // Unity's `settingsTemplate.gradle` wires `:launcher` / `:unityLibrary` and uses
+        // Unity-internal macros (`**ARTIFACTORYREPOSITORY**`, `**DIR_UNITYPROJECT**`). Only emit
+        // it verbatim when it does not reference Unity's multi-module layout or unexpanded macros.
+        if !content.contains(":unityLibrary") && !content.contains("**ARTIFACTORYREPOSITORY**") {
+            return Ok(substitute_unity_template_tokens(&content, cfg));
+        }
     }
 
     let mut extra_repos = String::new();
-    for repo in &cfg.plugins.edm.repositories {
+    for repo in repositories {
         extra_repos.push_str(&format!(
             "        maven {{ url \"{}\" }}\n",
             groovy_escape(repo)
         ));
     }
-    let mut includes = String::from("include ':app'\n");
+    let mut includes = String::from("include ':app'\ninclude ':unbound_compat'\n");
     for sub in subprojects {
         includes.push_str(&format!("include ':{sub}'\n"));
     }
@@ -2341,15 +2678,18 @@ fn generate_root_build_gradle(
 ) -> Result<String> {
     if let Some(tpl) = &cfg.plugins.base_project_template_gradle {
         let content = fs::read_to_string(tpl)?;
-        return Ok(substitute_unity_template_tokens(&content, cfg));
+        // Only emit a project's `baseProjectTemplate.gradle` verbatim when it does not rely on
+        // Unity-internal macros (`**BUILD_SCRIPT_DEPS**`) or `allprojects` repositories that
+        // conflict with AGP 8 `RepositoriesMode.PREFER_SETTINGS`.
+        if !content.contains("**BUILD_SCRIPT_DEPS**") && !content.contains("allprojects") {
+            return Ok(substitute_unity_template_tokens(&content, cfg));
+        }
     }
     let mut plugins_block =
         format!("    id 'com.android.application' version '{agp_version}' apply false\n");
-    if !cfg.plugins.androidlibs.is_empty() {
-        plugins_block.push_str(&format!(
-            "    id 'com.android.library' version '{agp_version}' apply false\n"
-        ));
-    }
+    plugins_block.push_str(&format!(
+        "    id 'com.android.library' version '{agp_version}' apply false\n"
+    ));
     if cfg.plugins.has_kotlin() {
         plugins_block.push_str(&format!(
             "    id 'org.jetbrains.kotlin.android' version '{kotlin_version}' apply false\n"
@@ -2364,7 +2704,15 @@ fn generate_app_build_gradle(
 ) -> Result<String> {
     if let Some(tpl) = &cfg.plugins.main_template_gradle {
         let content = fs::read_to_string(tpl)?;
-        return Ok(substitute_unity_template_tokens(&content, cfg));
+        // Unity's default `mainTemplate.gradle` targets the `com.android.library` `unityLibrary`
+        // module and contains Unity-internal macros (`**APPLY_PLUGINS**`, `**IL_CPP_BUILD_SETUP**`).
+        // Only use it verbatim when the project explicitly supplies a standalone `:app` template.
+        let is_standalone_app = content.contains("com.android.application")
+            && !content.contains("**APPLY_PLUGINS**")
+            && !content.contains("**IL_CPP_BUILD_SETUP**");
+        if is_standalone_app {
+            return Ok(substitute_unity_template_tokens(&content, cfg));
+        }
     }
 
     let kotlin_plugin = if cfg.plugins.has_kotlin() {
@@ -2411,8 +2759,9 @@ fn generate_app_build_gradle(
         ""
     };
 
-    let mut deps =
-        String::from("    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])\n");
+    let mut deps = String::from(
+        "    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])\n    implementation project(':unbound_compat')\n",
+    );
     for sub in subprojects {
         deps.push_str(&format!("    implementation project(':{sub}')\n"));
     }
@@ -2464,19 +2813,36 @@ android {{
         targetSdk {target_sdk}
         versionCode {version_code}
         versionName "{version_name}"
+        multiDexEnabled true
         ndk {{
             abiFilters {abi_filters}
         }}
     }}
 
     compileOptions {{
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }}
 
     packaging {{
         jniLibs {{
             useLegacyPackaging = true
+            pickFirsts += ['**/libc++_shared.so']
+        }}
+        resources {{
+            excludes += [
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE',
+                'META-INF/LICENSE.txt',
+                'META-INF/LICENSE.md',
+                'META-INF/NOTICE',
+                'META-INF/NOTICE.txt',
+                'META-INF/NOTICE.md',
+                'META-INF/AL2.0',
+                'META-INF/LGPL2.1',
+                'META-INF/*.kotlin_module',
+                'DebugProbesKt.bin',
+            ]
         }}
     }}
 {signing_block}
@@ -2526,14 +2892,40 @@ fn substitute_unity_template_tokens(template: &str, cfg: &GradleProjectConfig<'_
     template
         .replace("**APPLICATIONID**", cfg.package_name)
         .replace("**MINSDKVERSION**", &cfg.min_sdk.to_string())
+        .replace("**MINSDK**", &cfg.min_sdk.to_string())
         .replace("**TARGETSDKVERSION**", &cfg.target_sdk.to_string())
+        .replace("**TARGETSDK**", &cfg.target_sdk.to_string())
         .replace("**COMPILESDKVERSION**", &cfg.target_sdk.to_string())
         .replace("**VERSIONCODE**", &cfg.version_code.to_string())
         .replace("**VERSIONNAME**", cfg.version_name)
+        .replace("**JVM_HEAP_SIZE**", "4096")
+        .replace("**STREAMING_ASSETS**", "")
         .replace("**DEPS**", &deps_block)
         .replace("**REPOSITORIES**", &repos_block)
         .replace("**INCLUDES**", "")
         .replace("**ADDITIONAL_PROPERTIES**", "")
+}
+
+fn sanitize_gradle_properties(content: &str) -> String {
+    let mut lines: Vec<&str> = content
+        .lines()
+        .filter(|line| !line.contains("**"))
+        .collect();
+    if !lines
+        .iter()
+        .any(|l| l.trim().starts_with("android.useAndroidX"))
+    {
+        lines.push("android.useAndroidX=true");
+    }
+    if !lines
+        .iter()
+        .any(|l| l.trim().starts_with("android.enableJetifier"))
+    {
+        lines.push("android.enableJetifier=true");
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 /// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
@@ -2937,11 +3329,24 @@ fn find_tag_end(slice: &str) -> Option<usize> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    copy_dir_recursive_excluding(src, dst, &[])
+}
+
+fn copy_dir_recursive_excluding(src: &Path, dst: &Path, excluded_rel: &[&str]) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
     }
     for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+        if let Some(name) = entry.file_name().to_str()
+            && (name.ends_with(".meta") || name == ".DS_Store")
+        {
+            continue;
+        }
         let rel = entry.path().strip_prefix(src)?;
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        if excluded_rel.iter().any(|ex| *ex == rel_norm) {
+            continue;
+        }
         let target = dst.join(rel);
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
@@ -3254,5 +3659,138 @@ PluginImporter:
         assert_eq!(lib.native_libs.get("arm64-v8a").map(Vec::len), Some(1));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_dir_recursive_skips_unity_meta_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-copydir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src/values");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("strings.xml"), "<resources/>").unwrap();
+        fs::write(src.join("strings.xml.meta"), "guid: 1234").unwrap();
+        fs::write(src.join(".DS_Store"), "junk").unwrap();
+
+        copy_dir_recursive(&dir.join("src"), &dst).unwrap();
+        assert!(dst.join("values/strings.xml").is_file());
+        assert!(!dst.join("values/strings.xml.meta").exists());
+        assert!(!dst.join("values/.DS_Store").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_local_maven_repositories_converts_srcaar_to_aar() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-srcaar-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let m2 = dir.join("m2repository/com/example/sdk/1.0.0");
+        fs::create_dir_all(&m2).unwrap();
+        fs::write(m2.join("sdk-1.0.0.srcaar"), b"PK\x03\x04dummy").unwrap();
+        fs::write(m2.join("sdk-1.0.0.srcaar.meta"), "guid: abcd").unwrap();
+        fs::write(
+            m2.join("sdk-1.0.0.pom"),
+            "\u{feff}<?xml version=\"1.0\"?><project><packaging>srcaar</packaging></project>",
+        )
+        .unwrap();
+
+        let gradle_out = dir.join("gradle");
+        fs::create_dir_all(&gradle_out).unwrap();
+        let mut repos = BTreeSet::new();
+        repos.insert(format!(
+            "file://{}",
+            dir.join("m2repository").to_string_lossy()
+        ));
+        repos.insert("https://maven.google.com".to_string());
+
+        let ordered = stage_local_maven_repositories(&gradle_out, &repos).unwrap();
+        assert_eq!(ordered.len(), 2);
+        assert!(ordered[0].contains("local-m2repository"));
+        assert_eq!(ordered[1], "https://maven.google.com");
+
+        let staged_aar = gradle_out.join("local-m2repository/com/example/sdk/1.0.0/sdk-1.0.0.aar");
+        let staged_pom = gradle_out.join("local-m2repository/com/example/sdk/1.0.0/sdk-1.0.0.pom");
+        assert!(staged_aar.is_file());
+        assert!(
+            !gradle_out
+                .join("local-m2repository/com/example/sdk/1.0.0/sdk-1.0.0.srcaar.meta")
+                .exists()
+        );
+        let pom_text = fs::read_to_string(staged_pom).unwrap();
+        assert!(pom_text.contains("<packaging>aar</packaging>"));
+        assert!(!pom_text.starts_with('\u{feff}'));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_merger_preserves_property_and_adds_exported_on_launcher() {
+        let project_manifest = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" xmlns:tools=\"http://schemas.android.com/tools\">
+  <uses-permission android:name=\"android.permission.INTERNET\" />
+  <application>
+    <activity android:name=\"com.unity3d.player.UnityPlayerActivity\">
+      <intent-filter>
+        <action android:name=\"android.intent.action.MAIN\" />
+        <category android:name=\"android.intent.category.LAUNCHER\" />
+      </intent-filter>
+    </activity>
+    <property android:name=\"android.adservices.AD_SERVICES_CONFIG\" android:resource=\"@xml/ga_ad_services_config\" tools:replace=\"android:resource\" />
+  </application>
+</manifest>";
+        let opts = ManifestMergeOptions {
+            package_name: "com.example.game",
+            version_name: "1.0",
+            version_code: 1,
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            for_gradle_agp8: true,
+            plugin_manifests: &[],
+        };
+        let merged = merge_manifest_strings(&opts, &[project_manifest.to_string()]).unwrap();
+        assert!(merged.contains("android.permission.INTERNET"));
+        assert!(merged.contains("android:exported=\"true\""));
+        assert!(merged.contains("android.app.lib_name"));
+        assert!(merged.contains("android.adservices.AD_SERVICES_CONFIG"));
+        assert!(merged.contains("tools:replace=\"android:resource\""));
+    }
+
+    #[test]
+    fn legacy_plugin_importer_v2_platform_data_detects_android_enabled() {
+        let meta = r#"fileFormatVersion: 2
+guid: 44f4150f398dc4f22b230f8c74866383
+PluginImporter:
+  serializedVersion: 2
+  platformData:
+    data:
+      first:
+        '': Any
+      second:
+        enabled: 0
+        settings: {}
+    data:
+      first:
+        Android: Android
+      second:
+        enabled: 1
+        settings:
+          CPU: ARM64
+    data:
+      first:
+        iPhone: iOS
+      second:
+        enabled: 0
+        settings: {}
+"#;
+        assert_eq!(
+            parse_legacy_plugin_platform_enabled(meta, "Android"),
+            Some(true)
+        );
     }
 }

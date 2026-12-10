@@ -119,4 +119,8 @@ public sealed class DiagnosticInfo
     public string? File { get; set; }
     public int Line { get; set; }
     public int Column { get; set; }
+
+    public override string ToString() => string.IsNullOrEmpty(File)
+        ? $"{Id}: {Message}"
+        : $"{File}({Line},{Column}): {Id}: {Message}";
 }

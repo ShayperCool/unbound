@@ -424,8 +424,20 @@ namespace UnityEditor.Build
             var invoked = new List<string>(entries.Count);
             foreach (var entry in entries)
             {
-                entry.Invoke();
-                invoked.Add(entry.Name);
+                try
+                {
+                    entry.Invoke();
+                    invoked.Add(entry.Name);
+                }
+                catch (Exception ex)
+                {
+                    var root = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                    if (root.GetType().FullName == "UnityEditor.Build.BuildFailedException")
+                    {
+                        throw root;
+                    }
+                    Console.Error.WriteLine($"Warning: build callback '{entry.Name}' threw {root.GetType().Name}: {root.Message}");
+                }
             }
             return invoked;
         }
