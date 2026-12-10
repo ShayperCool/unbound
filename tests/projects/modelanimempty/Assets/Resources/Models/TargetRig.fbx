@@ -1,0 +1,238 @@
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+	Creator: "Unbound modelanimempty probe"
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "OriginalUpAxis", "int", "Integer", "",1
+		P: "OriginalUpAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",1
+		P: "OriginalUnitScaleFactor", "double", "Number", "",1
+		P: "TimeMode", "enum", "", "",6
+		P: "TimeSpanStart", "KTime", "Time", "",0
+		P: "TimeSpanStop", "KTime", "Time", "",46186158000
+		P: "CustomFrameRate", "double", "Number", "",-1
+	}
+}
+Definitions:  {
+	Version: 100
+	Count: 24
+	ObjectType: "Model" {
+		Count: 12
+	}
+	ObjectType: "NodeAttribute" {
+		Count: 12
+	}
+}
+Objects:  {
+	Model: 1000, "Model::Rig", "Null" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1001, "NodeAttribute::", "Null" {
+		TypeFlags: "Null"
+	}
+	Model: 1002, "Model::Driver", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",200,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1003, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1004, "Model::EmptyMatch", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",210,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1005, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1006, "Model::EmptyDiffer", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",220,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1007, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1008, "Model::ZeroKeyCurves", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",230,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1009, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1010, "Model::OutOfSpan", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",240,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1011, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1012, "Model::SingleAxisConst", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",250,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1013, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1014, "Model::SingleAxisVary", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",260,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1015, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1016, "Model::SingleAxisScale", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",270,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1017, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1018, "Model::ConstMatch", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",280,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1019, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1020, "Model::ConstDiffer", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",290,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1021, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1022, "Model::Unanimated", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",300,300,400
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,35,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1.5,1.5,1.5
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1023, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+}
+Connections:  {
+	C: "OO",1000,0
+	C: "OO",1001,1000
+	C: "OO",1002,1000
+	C: "OO",1003,1002
+	C: "OO",1004,1000
+	C: "OO",1005,1004
+	C: "OO",1006,1000
+	C: "OO",1007,1006
+	C: "OO",1008,1000
+	C: "OO",1009,1008
+	C: "OO",1010,1000
+	C: "OO",1011,1010
+	C: "OO",1012,1000
+	C: "OO",1013,1012
+	C: "OO",1014,1000
+	C: "OO",1015,1014
+	C: "OO",1016,1000
+	C: "OO",1017,1016
+	C: "OO",1018,1000
+	C: "OO",1019,1018
+	C: "OO",1020,1000
+	C: "OO",1021,1020
+	C: "OO",1022,1000
+	C: "OO",1023,1022
+}
+Takes:  {
+	Current: "Take 001"
+	Take: "Take 001" {
+		FileName: "Take_001.tak"
+		LocalTime: 0,46186158000
+		ReferenceTime: 0,46186158000
+	}
+}

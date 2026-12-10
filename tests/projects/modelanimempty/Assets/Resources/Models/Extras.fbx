@@ -1,0 +1,389 @@
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+	Creator: "Unbound modelanimempty probe"
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "OriginalUpAxis", "int", "Integer", "",1
+		P: "OriginalUpAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",1
+		P: "OriginalUnitScaleFactor", "double", "Number", "",1
+		P: "TimeMode", "enum", "", "",6
+		P: "TimeSpanStart", "KTime", "Time", "",0
+		P: "TimeSpanStop", "KTime", "Time", "",46186158000
+		P: "CustomFrameRate", "double", "Number", "",-1
+	}
+}
+Definitions:  {
+	Version: 100
+	Count: 29
+	ObjectType: "AnimationStack" {
+		Count: 1
+	}
+	ObjectType: "AnimationLayer" {
+		Count: 1
+	}
+	ObjectType: "Model" {
+		Count: 3
+	}
+	ObjectType: "NodeAttribute" {
+		Count: 2
+	}
+	ObjectType: "AnimationCurveNode" {
+		Count: 7
+	}
+	ObjectType: "AnimationCurve" {
+		Count: 7
+	}
+	ObjectType: "Geometry" {
+		Count: 4
+	}
+	ObjectType: "Deformer" {
+		Count: 4
+	}
+}
+Objects:  {
+	AnimationStack: 1000, "AnimStack::Take 001", "" {
+		Properties70:  {
+			P: "LocalStart", "KTime", "Time", "",0
+			P: "LocalStop", "KTime", "Time", "",46186158000
+			P: "ReferenceStart", "KTime", "Time", "",0
+			P: "ReferenceStop", "KTime", "Time", "",46186158000
+		}
+	}
+	AnimationLayer: 1001, "AnimLayer::BaseLayer", "" {
+	}
+	Model: 1002, "Model::Rig", "Null" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1003, "NodeAttribute::", "Null" {
+		TypeFlags: "Null"
+	}
+	Model: 1004, "Model::Driver", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+			P: "UserEmpty", "Number", "", "A+U",1
+			P: "UserZeroKey", "Number", "", "A+U",2
+			P: "UserKeyed", "Number", "", "A+U",3
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1005, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	AnimationCurveNode: 1006, "AnimCurveNode::Lcl Translation", "" {
+		Properties70:  {
+			P: "d|X", "Number", "", "A",0
+			P: "d|Y", "Number", "", "A",0
+			P: "d|Z", "Number", "", "A",0
+		}
+	}
+	AnimationCurve: 1007, "AnimCurve::", "" {
+		Default: 0
+		KeyVer: 4009
+		KeyTime: *2 {
+			a: 0,46186158000
+		}
+		KeyValueFloat: *2 {
+			a: 0,100
+		}
+		KeyAttrFlags: *1 {
+			a: 8456
+		}
+		KeyAttrDataFloat: *4 {
+			a: 0,0,218434821,0
+		}
+		KeyAttrRefCount: *1 {
+			a: 2
+		}
+	}
+	AnimationCurve: 1008, "AnimCurve::", "" {
+		Default: 0
+		KeyVer: 4009
+		KeyTime: *2 {
+			a: 0,46186158000
+		}
+		KeyValueFloat: *2 {
+			a: 0,0
+		}
+		KeyAttrFlags: *1 {
+			a: 8456
+		}
+		KeyAttrDataFloat: *4 {
+			a: 0,0,218434821,0
+		}
+		KeyAttrRefCount: *1 {
+			a: 2
+		}
+	}
+	AnimationCurve: 1009, "AnimCurve::", "" {
+		Default: 0
+		KeyVer: 4009
+		KeyTime: *2 {
+			a: 0,46186158000
+		}
+		KeyValueFloat: *2 {
+			a: 0,0
+		}
+		KeyAttrFlags: *1 {
+			a: 8456
+		}
+		KeyAttrDataFloat: *4 {
+			a: 0,0,218434821,0
+		}
+		KeyAttrRefCount: *1 {
+			a: 2
+		}
+	}
+	AnimationCurveNode: 1010, "AnimCurveNode::UserEmpty", "" {
+		Properties70:  {
+			P: "d|UserEmpty", "Number", "", "A",1
+		}
+	}
+	AnimationCurveNode: 1011, "AnimCurveNode::UserZeroKey", "" {
+		Properties70:  {
+			P: "d|UserZeroKey", "Number", "", "A",2
+		}
+	}
+	AnimationCurve: 1012, "AnimCurve::", "" {
+		Default: 2
+		KeyVer: 4009
+		KeyTime: *0 {
+			a: 
+		}
+		KeyValueFloat: *0 {
+			a: 
+		}
+		KeyAttrFlags: *0 {
+			a: 
+		}
+		KeyAttrDataFloat: *0 {
+			a: 
+		}
+		KeyAttrRefCount: *0 {
+			a: 
+		}
+	}
+	AnimationCurveNode: 1013, "AnimCurveNode::UserKeyed", "" {
+		Properties70:  {
+			P: "d|UserKeyed", "Number", "", "A",3
+		}
+	}
+	AnimationCurve: 1014, "AnimCurve::", "" {
+		Default: 3
+		KeyVer: 4009
+		KeyTime: *2 {
+			a: 0,46186158000
+		}
+		KeyValueFloat: *2 {
+			a: 3,9
+		}
+		KeyAttrFlags: *1 {
+			a: 8456
+		}
+		KeyAttrDataFloat: *4 {
+			a: 0,0,218434821,0
+		}
+		KeyAttrRefCount: *1 {
+			a: 2
+		}
+	}
+	Model: 1015, "Model::MorphMesh", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	Geometry: 1016, "Geometry::MorphMesh", "Mesh" {
+		Vertices: *9 {
+			a: 0,0,0,100,0,0,0,100,0
+		}
+		PolygonVertexIndex: *3 {
+			a: 0,1,-3
+		}
+		GeometryVersion: 124
+	}
+	Deformer: 1017, "Deformer::BlendShape", "BlendShape" {
+		Version: 100
+	}
+	Deformer: 1018, "SubDeformer::ShapeEmpty", "BlendShapeChannel" {
+		Version: 100
+		DeformPercent: 0
+		FullWeights: *1 {
+			a: 100
+		}
+	}
+	Geometry: 1019, "Geometry::ShapeEmpty", "Shape" {
+		Version: 100
+		Indexes: *1 {
+			a: 0
+		}
+		Vertices: *3 {
+			a: 0,10,0
+		}
+		Normals: *3 {
+			a: 0,0,0
+		}
+	}
+	AnimationCurveNode: 1020, "AnimCurveNode::DeformPercent", "" {
+		Properties70:  {
+			P: "d|DeformPercent", "Number", "", "A",0
+		}
+	}
+	Deformer: 1021, "SubDeformer::ShapeZeroKey", "BlendShapeChannel" {
+		Version: 100
+		DeformPercent: 0
+		FullWeights: *1 {
+			a: 100
+		}
+	}
+	Geometry: 1022, "Geometry::ShapeZeroKey", "Shape" {
+		Version: 100
+		Indexes: *1 {
+			a: 0
+		}
+		Vertices: *3 {
+			a: 0,10,0
+		}
+		Normals: *3 {
+			a: 0,0,0
+		}
+	}
+	AnimationCurveNode: 1023, "AnimCurveNode::DeformPercent", "" {
+		Properties70:  {
+			P: "d|DeformPercent", "Number", "", "A",0
+		}
+	}
+	AnimationCurve: 1024, "AnimCurve::", "" {
+		Default: 0
+		KeyVer: 4009
+		KeyTime: *0 {
+			a: 
+		}
+		KeyValueFloat: *0 {
+			a: 
+		}
+		KeyAttrFlags: *0 {
+			a: 
+		}
+		KeyAttrDataFloat: *0 {
+			a: 
+		}
+		KeyAttrRefCount: *0 {
+			a: 
+		}
+	}
+	Deformer: 1025, "SubDeformer::ShapeKeyed", "BlendShapeChannel" {
+		Version: 100
+		DeformPercent: 0
+		FullWeights: *1 {
+			a: 100
+		}
+	}
+	Geometry: 1026, "Geometry::ShapeKeyed", "Shape" {
+		Version: 100
+		Indexes: *1 {
+			a: 0
+		}
+		Vertices: *3 {
+			a: 0,10,0
+		}
+		Normals: *3 {
+			a: 0,0,0
+		}
+	}
+	AnimationCurveNode: 1027, "AnimCurveNode::DeformPercent", "" {
+		Properties70:  {
+			P: "d|DeformPercent", "Number", "", "A",0
+		}
+	}
+	AnimationCurve: 1028, "AnimCurve::", "" {
+		Default: 0
+		KeyVer: 4009
+		KeyTime: *2 {
+			a: 0,46186158000
+		}
+		KeyValueFloat: *2 {
+			a: 0,100
+		}
+		KeyAttrFlags: *1 {
+			a: 8456
+		}
+		KeyAttrDataFloat: *4 {
+			a: 0,0,218434821,0
+		}
+		KeyAttrRefCount: *1 {
+			a: 2
+		}
+	}
+}
+Connections:  {
+	C: "OO",1001,1000
+	C: "OO",1002,0
+	C: "OO",1003,1002
+	C: "OO",1004,1002
+	C: "OO",1005,1004
+	C: "OO",1006,1001
+	C: "OP",1006,1004, "Lcl Translation"
+	C: "OP",1007,1006, "d|X"
+	C: "OP",1008,1006, "d|Y"
+	C: "OP",1009,1006, "d|Z"
+	C: "OO",1010,1001
+	C: "OP",1010,1004, "UserEmpty"
+	C: "OO",1011,1001
+	C: "OP",1011,1004, "UserZeroKey"
+	C: "OP",1012,1011, "d|UserZeroKey"
+	C: "OO",1013,1001
+	C: "OP",1013,1004, "UserKeyed"
+	C: "OP",1014,1013, "d|UserKeyed"
+	C: "OO",1015,1002
+	C: "OO",1016,1015
+	C: "OO",1017,1016
+	C: "OO",1018,1017
+	C: "OO",1019,1018
+	C: "OO",1020,1001
+	C: "OP",1020,1018, "DeformPercent"
+	C: "OO",1021,1017
+	C: "OO",1022,1021
+	C: "OO",1023,1001
+	C: "OP",1023,1021, "DeformPercent"
+	C: "OP",1024,1023, "d|DeformPercent"
+	C: "OO",1025,1017
+	C: "OO",1026,1025
+	C: "OO",1027,1001
+	C: "OP",1027,1025, "DeformPercent"
+	C: "OP",1028,1027, "d|DeformPercent"
+}
+Takes:  {
+	Current: "Take 001"
+	Take: "Take 001" {
+		FileName: "Take_001.tak"
+		LocalTime: 0,46186158000
+		ReferenceTime: 0,46186158000
+	}
+}
