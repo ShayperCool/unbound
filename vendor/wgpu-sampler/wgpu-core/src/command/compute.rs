@@ -1,31 +1,31 @@
 use parking_lot::Mutex;
 use thiserror::Error;
 use wgt::{
-    error::{ErrorType, WebGpuError},
     BufferAddress, DynamicOffset,
+    error::{ErrorType, WebGpuError},
 };
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
 use core::{convert::Infallible, fmt, str};
 
 use crate::{
-    api_log,
+    Label, api_log,
     binding_model::{BindError, ImmediateUploadError, LateMinBufferBindingSizeMismatch},
     command::{
+        ArcCommand, ArcPassTimestampWrites, BasePass, BindGroupStateChange, CommandEncoder,
+        CommandEncoderError, DebugGroupError, EncoderStateError, InnerCommandEncoder, MapPassErr,
+        PassErrorScope, PassStateError, PassTimestampWrites, QueryUseError, StateChange,
+        TimestampWritesError, TransitionResourcesError,
         bind::{Binder, BinderError},
         compute_command::ArcComputeCommand,
         encoder::EncodingState,
-        memory_init::{fixup_discarded_surfaces, SurfacesInDiscardState},
+        memory_init::{SurfacesInDiscardState, fixup_discarded_surfaces},
         pass::{self, flush_bindings_helper},
         pass_base, pass_try,
         query::{
             end_pipeline_statistics_query, record_pass_timestamp_writes,
             validate_and_begin_pipeline_statistics_query,
         },
-        ArcCommand, ArcPassTimestampWrites, BasePass, BindGroupStateChange, CommandEncoder,
-        CommandEncoderError, DebugGroupError, EncoderStateError, InnerCommandEncoder, MapPassErr,
-        PassErrorScope, PassStateError, PassTimestampWrites, QueryUseError, StateChange,
-        TimestampWritesError, TransitionResourcesError,
     },
     device::{Device, DeviceError, MissingDownlevelFlags, MissingFeatures},
     global::Global,
@@ -37,7 +37,6 @@ use crate::{
         MissingBufferUsageError, ParentDevice, RawResourceAccess, TextureView, Trackable,
     },
     track::{ResourceUsageCompatibilityError, TextureViewBindGroupState, Tracker},
-    Label,
 };
 
 pub type ComputeBasePass = BasePass<ArcComputeCommand, ComputePassError>;
@@ -140,7 +139,9 @@ pub enum DispatchError {
     InvalidGroupSize { current: [u32; 3], limit: u32 },
     #[error(transparent)]
     BindingSizeTooSmall(#[from] LateMinBufferBindingSizeMismatch),
-    #[error("Not all immediate data required by the pipeline has been set via set_immediates (missing byte ranges: {missing})")]
+    #[error(
+        "Not all immediate data required by the pipeline has been set via set_immediates (missing byte ranges: {missing})"
+    )]
     MissingImmediateData {
         missing: naga::valid::ImmediateSlots,
     },
@@ -169,7 +170,9 @@ pub enum ComputePassErrorInner {
     DestroyedResource(#[from] DestroyedResourceError),
     #[error("Indirect buffer offset {0:?} is not a multiple of 4")]
     UnalignedIndirectBufferOffset(BufferAddress),
-    #[error("Indirect buffer of {args_size} bytes starting at offset {offset} would overrun buffer of size {buffer_size}")]
+    #[error(
+        "Indirect buffer of {args_size} bytes starting at offset {offset} would overrun buffer of size {buffer_size}"
+    )]
     IndirectBufferOverrun {
         args_size: u64,
         offset: u64,
@@ -276,6 +279,10 @@ struct State<'scope, 'snatch_guard, 'cmd_enc, 'intermediate> {
     immediate_slots_set: naga::valid::ImmediateSlots,
 
     intermediate_trackers: &'intermediate mut Tracker,
+
+    /// On Vulkan when reusing the open command buffer, transition resources directly against
+    /// `pass.base.tracker` instead of `intermediate_trackers` so no Pre Pass CB is needed.
+    direct_tracker: bool,
 }
 
 impl<'scope, 'snatch_guard, 'cmd_enc, 'intermediate>
@@ -363,32 +370,64 @@ impl<'scope, 'snatch_guard, 'cmd_enc, 'intermediate>
         // dropping `UsageScope`s is significant (even with the pool), we
         // add and then remove usage from a single usage scope.
 
-        for bind_group in self.pass.binder.list_active() {
-            self.intermediate_trackers
-                .set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
-        }
+        if self.direct_tracker {
+            for bind_group in self.pass.binder.list_active() {
+                self.pass
+                    .base
+                    .tracker
+                    .set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
+            }
+            if track_indirect_buffer {
+                self.pass
+                    .base
+                    .tracker
+                    .buffers
+                    .set_and_remove_from_usage_scope_sparse(
+                        &mut self.pass.scope.buffers,
+                        indirect_buffer.map(|buf| buf.tracker_index()),
+                    );
+            } else if let Some(buffer) = indirect_buffer {
+                self.pass
+                    .scope
+                    .buffers
+                    .remove_usage(buffer, wgt::BufferUses::INDIRECT);
+            }
+        } else {
+            for bind_group in self.pass.binder.list_active() {
+                self.intermediate_trackers
+                    .set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
+            }
 
-        if track_indirect_buffer {
-            self.intermediate_trackers
-                .buffers
-                .set_and_remove_from_usage_scope_sparse(
-                    &mut self.pass.scope.buffers,
-                    indirect_buffer.map(|buf| buf.tracker_index()),
-                );
-        } else if let Some(buffer) = indirect_buffer {
-            self.pass
-                .scope
-                .buffers
-                .remove_usage(buffer, wgt::BufferUses::INDIRECT);
+            if track_indirect_buffer {
+                self.intermediate_trackers
+                    .buffers
+                    .set_and_remove_from_usage_scope_sparse(
+                        &mut self.pass.scope.buffers,
+                        indirect_buffer.map(|buf| buf.tracker_index()),
+                    );
+            } else if let Some(buffer) = indirect_buffer {
+                self.pass
+                    .scope
+                    .buffers
+                    .remove_usage(buffer, wgt::BufferUses::INDIRECT);
+            }
         }
 
         flush_bindings_helper(&mut self.pass)?;
 
         if self.pass.base.device.backend() == wgt::Backend::Metal {
-            self.intermediate_trackers.buffers.clear_pending_transitions();
+            self.intermediate_trackers
+                .buffers
+                .clear_pending_transitions();
             self.intermediate_trackers
                 .textures
                 .clear_pending_transitions();
+        } else if self.direct_tracker {
+            CommandEncoder::drain_barriers(
+                self.pass.base.raw_encoder,
+                self.pass.base.tracker,
+                self.pass.base.snatch_guard,
+            );
         } else {
             CommandEncoder::drain_barriers(
                 self.pass.base.raw_encoder,
@@ -428,10 +467,19 @@ fn transition_resources(
         buffer_ids.push(buffer_transition.buffer.tracker_index());
     }
 
-    state
-        .intermediate_trackers
-        .buffers
-        .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.buffers, buffer_ids);
+    if state.direct_tracker {
+        state
+            .pass
+            .base
+            .tracker
+            .buffers
+            .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.buffers, buffer_ids);
+    } else {
+        state
+            .intermediate_trackers
+            .buffers
+            .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.buffers, buffer_ids);
+    }
 
     // Process texture transitions
     for texture_transition in texture_transitions {
@@ -450,10 +498,19 @@ fn transition_resources(
         textures.insert_single(texture_transition.texture, texture_transition.state);
     }
 
-    state
-        .intermediate_trackers
-        .textures
-        .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
+    if state.direct_tracker {
+        state
+            .pass
+            .base
+            .tracker
+            .textures
+            .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
+    } else {
+        state
+            .intermediate_trackers
+            .textures
+            .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
+    }
 
     // Record any needed barriers based on tracker data
     if state.pass.base.device.backend() == wgt::Backend::Metal {
@@ -465,6 +522,12 @@ fn transition_resources(
             .intermediate_trackers
             .textures
             .clear_pending_transitions();
+    } else if state.direct_tracker {
+        CommandEncoder::drain_barriers(
+            state.pass.base.raw_encoder,
+            state.pass.base.tracker,
+            state.pass.base.snatch_guard,
+        );
     } else {
         CommandEncoder::drain_barriers(
             state.pass.base.raw_encoder,
@@ -700,17 +763,19 @@ pub(super) fn encode_compute_pass(
 
     let device = parent_state.device;
     let is_metal = device.backend() == wgt::Backend::Metal;
+    let is_vulkan = device.backend() == wgt::Backend::Vulkan;
 
-    intermediate_trackers.clear_stateful_preserving_size();
-
-    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer
-    // and its HAL `transition_buffers`/`transition_textures`/`reset_queries` are no-ops.
-    // When no discarded-surface fixup can be triggered before this pass, we can encode
-    // directly into the currently open HAL command buffer without closing/reopening it
-    // or emitting a separate `(wgpu internal) Pre Pass` command buffer.
-    let can_reuse_open_encoder = is_metal
-        && *parent_state.debug_scope_depth == 0
+    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer; Vulkan
+    // allows pipeline barriers directly inside a compute pass (`vkCmdPipelineBarrier` between
+    // dispatches), so we can transition directly against `parent_state.tracker` on the open CB.
+    let no_discards = *parent_state.debug_scope_depth == 0
         && !compute_pass_overlaps_discards(&base.commands, parent_state.texture_memory_actions);
+    let can_reuse_open_encoder = (is_metal || is_vulkan) && no_discards;
+    let direct_tracker = is_vulkan && can_reuse_open_encoder;
+
+    if !direct_tracker {
+        intermediate_trackers.clear_stateful_preserving_size();
+    }
 
     let raw_encoder = if can_reuse_open_encoder {
         parent_state
@@ -752,7 +817,6 @@ pub(super) fn encode_compute_pass(
                 deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
             },
             binder: Binder::new(),
-            temp_offsets: Vec::new(),
             dynamic_offset_count: 0,
             pending_discard_init_fixups: SurfacesInDiscardState::new(),
             scope: device.new_usage_scope(),
@@ -765,6 +829,7 @@ pub(super) fn encode_compute_pass(
         immediate_slots_set: Default::default(),
 
         intermediate_trackers,
+        direct_tracker,
     };
 
     let indices = &device.tracker_indices;
@@ -978,17 +1043,19 @@ pub(super) fn encode_compute_pass(
 
     if can_reuse_open_encoder {
         debug_assert!(pending_discard_init_fixups.is_empty());
-        parent_state
-            .tracker
-            .buffers
-            .set_from_tracker(&intermediate_trackers.buffers);
-        parent_state
-            .tracker
-            .textures
-            .set_from_tracker(&intermediate_trackers.textures);
-        parent_state.tracker.buffers.clear_pending_transitions();
-        parent_state.tracker.textures.clear_pending_transitions();
-        intermediate_trackers.clear_stateful_preserving_size();
+        if !direct_tracker {
+            parent_state
+                .tracker
+                .buffers
+                .set_from_tracker(&intermediate_trackers.buffers);
+            parent_state
+                .tracker
+                .textures
+                .set_from_tracker(&intermediate_trackers.textures);
+            parent_state.tracker.buffers.clear_pending_transitions();
+            parent_state.tracker.textures.clear_pending_transitions();
+            intermediate_trackers.clear_stateful_preserving_size();
+        }
         return Ok(());
     }
 
@@ -1238,10 +1305,19 @@ fn dispatch_workgroups_indirect(
             );
         }
 
-        let src_transition = state
-            .intermediate_trackers
-            .buffers
-            .set_single(&buffer, wgt::BufferUses::STORAGE_READ_ONLY);
+        let src_transition = if state.direct_tracker {
+            state
+                .pass
+                .base
+                .tracker
+                .buffers
+                .set_single(&buffer, wgt::BufferUses::STORAGE_READ_ONLY)
+        } else {
+            state
+                .intermediate_trackers
+                .buffers
+                .set_single(&buffer, wgt::BufferUses::STORAGE_READ_ONLY)
+        };
         let src_barrier = src_transition
             .map(|transition| transition.into_hal(&buffer, state.pass.base.snatch_guard));
         unsafe {

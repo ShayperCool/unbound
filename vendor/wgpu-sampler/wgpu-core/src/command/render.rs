@@ -6,30 +6,30 @@ use smallvec::SmallVec;
 use arrayvec::ArrayVec;
 use thiserror::Error;
 use wgt::{
-    error::{ErrorType, WebGpuError},
     BufferAddress, BufferSize, BufferUsages, Color, DynamicOffset, IndexFormat, InstanceFlags,
     TextureSelector, TextureUsages, TextureViewDimension, VertexStepMode,
+    error::{ErrorType, WebGpuError},
 };
 
 use crate::{
-    api_log,
+    Label, api_log,
     binding_model::{BindError, ImmediateUploadError},
     command::{
-        bind::Binder,
-        memory_init::{fixup_discarded_surfaces, SurfacesInDiscardState, TextureSurfaceDiscard},
-        pass::{self, flush_bindings_helper},
-        pass_base, pass_try,
-        query::{
-            end_occlusion_query, end_pipeline_statistics_query, record_pass_timestamp_writes,
-            validate_and_begin_occlusion_query, validate_and_begin_pipeline_statistics_query,
-            QueryResetMap, QuerySetWrites,
-        },
-        render_command::ArcRenderCommand,
         ArcCommand, ArcPassTimestampWrites, BasePass, BindGroupStateChange,
         CommandBufferTextureMemoryActions, CommandEncoder, CommandEncoderError, DebugGroupError,
         DrawCommandFamily, DrawError, DrawKind, EncoderStateError, EncodingState, ExecutionError,
         InnerCommandEncoder, MapPassErr, PassErrorScope, PassStateError, PassTimestampWrites,
         QueryUseError, Rect, RenderCommandError, StateChange, TimestampWritesError,
+        bind::Binder,
+        memory_init::{SurfacesInDiscardState, TextureSurfaceDiscard, fixup_discarded_surfaces},
+        pass::{self, flush_bindings_helper},
+        pass_base, pass_try,
+        query::{
+            QueryResetMap, QuerySetWrites, end_occlusion_query, end_pipeline_statistics_query,
+            record_pass_timestamp_writes, validate_and_begin_occlusion_query,
+            validate_and_begin_pipeline_statistics_query,
+        },
+        render_command::ArcRenderCommand,
     },
     device::{
         AttachmentData, Device, DeviceError, MissingDownlevelFlags, MissingFeatures,
@@ -48,7 +48,6 @@ use crate::{
     snatch::SnatchGuard,
     track::{ResourceUsageCompatibilityError, Tracker, UsageScope},
     validation::{self, WorkgroupSizeCheck},
-    Label,
 };
 
 #[cfg(feature = "serde")]
@@ -570,6 +569,8 @@ pub(crate) struct VertexSlot {
 #[derive(Debug, Default)]
 pub(crate) struct VertexState {
     slots: [Option<VertexSlot>; hal::MAX_VERTEX_BUFFERS],
+    dirty_mask: u32,
+    limits_dirty: bool,
     pub(crate) limits: VertexLimits,
 }
 
@@ -586,11 +587,19 @@ impl VertexState {
             range,
             is_dirty: true,
         });
+        self.dirty_mask |= 1u32 << slot;
+        self.limits_dirty = true;
     }
 
     /// Clear a vertex buffer slot.
     pub(crate) fn clear_buffer(&mut self, slot: usize) {
         self.slots[slot] = None;
+        self.dirty_mask &= !(1u32 << slot);
+        self.limits_dirty = true;
+    }
+
+    pub(crate) fn mark_limits_dirty(&mut self) {
+        self.limits_dirty = true;
     }
 
     /// Recompute the cached vertex and instance limits based on the current slots and pipeline.
@@ -601,6 +610,14 @@ impl VertexState {
                 .map(|s| s.as_ref().map(|s| s.range.end - s.range.start)),
             pipeline_steps,
         );
+        self.limits_dirty = false;
+    }
+
+    #[inline]
+    pub(crate) fn ensure_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
+        if self.limits_dirty {
+            self.update_limits(pipeline_steps);
+        }
     }
 
     fn last_assigned_index(&self) -> Option<usize> {
@@ -653,11 +670,17 @@ impl VertexState {
     where
         F: FnMut(u32, &Arc<Buffer>, BufferAddress, Option<BufferSize>),
     {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let Some(slot) = slot.as_mut() else { continue };
-            if !slot.is_dirty {
+        let mut mask = self.dirty_mask;
+        if mask == 0 {
+            return;
+        }
+        self.dirty_mask = 0;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(slot) = self.slots[i].as_mut() else {
                 continue;
-            }
+            };
             slot.is_dirty = false;
             let size = slot.range.end - slot.range.start;
             f(
@@ -686,12 +709,29 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     /// Checked against the pipeline's required slots before each draw call.
     immediate_slots_set: naga::valid::ImmediateSlots,
 
+    /// Bitmask of `DrawCommandFamily` values already validated for the current
+    /// `(pipeline, bind_groups, vertex, index, blend_constant, immediates)` state.
+    ready_mask: u8,
+
     active_occlusion_query: Option<(Arc<QuerySet>, u32)>,
     active_pipeline_statistics_query: Option<(Arc<QuerySet>, u32)>,
 }
 
 impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
-    fn is_ready(&self, family: DrawCommandFamily) -> Result<(), DrawError> {
+    #[inline]
+    fn family_bit(family: DrawCommandFamily) -> u8 {
+        match family {
+            DrawCommandFamily::Draw => 1,
+            DrawCommandFamily::DrawIndexed => 2,
+            DrawCommandFamily::DrawMeshTasks => 4,
+        }
+    }
+
+    fn is_ready(&mut self, family: DrawCommandFamily) -> Result<(), DrawError> {
+        let bit = Self::family_bit(family);
+        if (self.ready_mask & bit) != 0 {
+            return Ok(());
+        }
         if let Some(pipeline) = self.pipeline.as_ref() {
             self.pass.binder.check_compatibility(pipeline.as_ref())?;
             self.pass.binder.check_late_buffer_bindings()?;
@@ -735,6 +775,7 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
                         .difference(self.immediate_slots_set),
                 });
             }
+            self.ready_mask |= bit;
             Ok(())
         } else {
             Err(DrawError::MissingPipeline(pass::MissingPipeline))
@@ -757,11 +798,18 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         self.index.reset();
         self.vertex = Default::default();
         self.immediate_slots_set = Default::default();
+        self.ready_mask = 0;
     }
 
     /// Flush dirty vertex buffer slots to the HAL encoder in preparation for a draw call.
     fn flush_vertex_buffers(&mut self) -> Result<(), RenderPassErrorInner> {
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            self.vertex.ensure_limits(&pipeline.vertex_steps);
+        }
         let vertex = &mut self.vertex;
+        if vertex.dirty_mask == 0 {
+            return Ok(());
+        }
         let raw_encoder: &mut dyn hal::DynCommandEncoder = self.pass.base.raw_encoder;
         let snatch_guard = self.pass.base.snatch_guard;
         let mut result = Ok(());
@@ -819,7 +867,9 @@ pub enum ColorAttachmentError {
     InvalidFormat(wgt::TextureFormat),
     #[error("The number of color attachments {given} exceeds the limit {limit}")]
     TooMany { given: usize, limit: usize },
-    #[error("The total number of bytes per sample in color attachments {total} exceeds the limit {limit}")]
+    #[error(
+        "The total number of bytes per sample in color attachments {total} exceeds the limit {limit}"
+    )]
     TooManyBytesPerSample { total: u32, limit: u32 },
     #[error("Depth slice must be less than {limit} but is {given}")]
     DepthSliceLimit { given: u32, limit: u32 },
@@ -827,7 +877,9 @@ pub enum ColorAttachmentError {
     MissingDepthSlice,
     #[error("Depth slice was provided but the color attachment's view is not 3D")]
     UnneededDepthSlice,
-    #[error("{view}'s subresource at mip {mip_level} and depth/array layer {depth_or_array_layer} is already attached to this render pass")]
+    #[error(
+        "{view}'s subresource at mip {mip_level} and depth/array layer {depth_or_array_layer} is already attached to this render pass"
+    )]
     SubresourceOverlap {
         view: ResourceErrorIdent,
         mip_level: u32,
@@ -838,7 +890,9 @@ pub enum ColorAttachmentError {
         `LoadOp::Clear` or `LoadOp::DontCare` (if it is available) and  `StoreOp::Discard`. Operations `{0:?}` were provided"
     )]
     InvalidTransientAttachmentOp((LoadOp<Color>, StoreOp)),
-    #[error("Color attachment's load op is `LoadOp::DontCare` but `InstanceFlags::STRICT_WEBGPU_COMPLIANCE` is set")]
+    #[error(
+        "Color attachment's load op is `LoadOp::DontCare` but `InstanceFlags::STRICT_WEBGPU_COMPLIANCE` is set"
+    )]
     LoadOpDontCareUnderStrictWebgpuCompliance,
 }
 
@@ -871,12 +925,16 @@ pub enum AttachmentError {
     ReadOnlyWithLoad,
     #[error("StoreOp must be None for read-only attachments")]
     ReadOnlyWithStore,
-    #[error("Depth `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without depth aspect")]
+    #[error(
+        "Depth `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without depth aspect"
+    )]
     DepthOpsWithoutAspect {
         format: wgt::TextureFormat,
         ops: (Option<LoadOp<Option<f32>>>, Option<StoreOp>),
     },
-    #[error("Stencil `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without stencil aspect")]
+    #[error(
+        "Stencil `LoadOp` and `StoreOp` (`{ops:?}`) must be `None` for attachments (`{format:?}`) without stencil aspect"
+    )]
     StencilOpsWithoutAspect {
         format: wgt::TextureFormat,
         ops: (Option<LoadOp<Option<u32>>>, Option<StoreOp>),
@@ -921,7 +979,9 @@ pub enum RenderPassErrorInner {
     },
     #[error("The {location} is not valid, because the texture has `TRANSIENT_ATTACHMENT` usage")]
     InvalidTransientResolveTarget { location: AttachmentErrorLocation },
-    #[error("No color attachments or depth attachments were provided, at least one attachment of any kind must be provided")]
+    #[error(
+        "No color attachments or depth attachments were provided, at least one attachment of any kind must be provided"
+    )]
     MissingAttachments,
     #[error("The {location} is not renderable:")]
     TextureViewIsNotRenderable {
@@ -929,21 +989,27 @@ pub enum RenderPassErrorInner {
         #[source]
         reason: TextureViewNotRenderableReason,
     },
-    #[error("Attachments have differing sizes: the {expected_location} has extent {expected_extent:?} but is followed by the {actual_location} which has {actual_extent:?}")]
+    #[error(
+        "Attachments have differing sizes: the {expected_location} has extent {expected_extent:?} but is followed by the {actual_location} which has {actual_extent:?}"
+    )]
     AttachmentsDimensionMismatch {
         expected_location: AttachmentErrorLocation,
         expected_extent: wgt::Extent3d,
         actual_location: AttachmentErrorLocation,
         actual_extent: wgt::Extent3d,
     },
-    #[error("Attachments have differing sample counts: the {expected_location} has count {expected_samples:?} but is followed by the {actual_location} which has count {actual_samples:?}")]
+    #[error(
+        "Attachments have differing sample counts: the {expected_location} has count {expected_samples:?} but is followed by the {actual_location} which has count {actual_samples:?}"
+    )]
     AttachmentSampleCountMismatch {
         expected_location: AttachmentErrorLocation,
         expected_samples: u32,
         actual_location: AttachmentErrorLocation,
         actual_samples: u32,
     },
-    #[error("The resolve source, {location}, must be multi-sampled (has {src} samples) while the resolve destination must not be multisampled (has {dst} samples)")]
+    #[error(
+        "The resolve source, {location}, must be multi-sampled (has {src} samples) while the resolve destination must not be multisampled (has {dst} samples)"
+    )]
     InvalidResolveSampleCounts {
         location: AttachmentErrorLocation,
         src: u32,
@@ -969,14 +1035,18 @@ pub enum RenderPassErrorInner {
     MissingDownlevelFlags(#[from] MissingDownlevelFlags),
     #[error("Indirect buffer offset {0:?} is not a multiple of 4")]
     UnalignedIndirectBufferOffset(BufferAddress),
-    #[error("Indirect draw arguments of {args_size} bytes (count = {count}) starting at {offset} would overrun buffer size of {buffer_size}")]
+    #[error(
+        "Indirect draw arguments of {args_size} bytes (count = {count}) starting at {offset} would overrun buffer size of {buffer_size}"
+    )]
     IndirectBufferOverrun {
         count: u32,
         offset: u64,
         args_size: u64,
         buffer_size: u64,
     },
-    #[error("Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}")]
+    #[error(
+        "Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}"
+    )]
     IndirectCountBufferOverrun {
         count_bytes: u64,
         begin_count_offset: u64,
@@ -1204,6 +1274,7 @@ impl RenderPassInfo {
         snatch_guard: &SnatchGuard<'_>,
         query_set_writes: &mut QuerySetWrites,
         multiview_mask: Option<NonZeroU32>,
+        pre_pass_scope: Option<&mut UsageScope<'_>>,
     ) -> Result<Self, RenderPassErrorInner> {
         profiling::scope!("RenderPassInfo::start");
 
@@ -1708,6 +1779,20 @@ impl RenderPassInfo {
             None
         };
 
+        if let Some(scope) = pre_pass_scope {
+            for ra in &render_attachments {
+                let texture = &ra.texture;
+                texture.check_usage(TextureUsages::RENDER_ATTACHMENT)?;
+                unsafe {
+                    scope
+                        .textures
+                        .merge_single(texture, Some(ra.selector.clone()), ra.usage)?;
+                }
+            }
+            pending_query_resets.reset_queries(encoder, snatch_guard)?;
+            CommandEncoder::insert_barriers_from_scope(encoder, trackers, scope, snatch_guard);
+        }
+
         let hal_desc = hal::RenderPassDescriptor {
             label: hal_label,
             extent,
@@ -1760,22 +1845,25 @@ impl RenderPassInfo {
         snatch_guard: &SnatchGuard,
         scope: &mut UsageScope<'_>,
         instance_flags: InstanceFlags,
+        pre_merged_attachments: bool,
     ) -> Result<(), RenderPassErrorInner> {
         profiling::scope!("RenderPassInfo::finish");
         unsafe {
             raw.end_render_pass();
         }
 
-        for ra in self.render_attachments {
-            let texture = &ra.texture;
-            texture.check_usage(TextureUsages::RENDER_ATTACHMENT)?;
+        if !pre_merged_attachments {
+            for ra in self.render_attachments {
+                let texture = &ra.texture;
+                texture.check_usage(TextureUsages::RENDER_ATTACHMENT)?;
 
-            // the tracker set of the pass is always in "extend" mode
-            unsafe {
-                scope
-                    .textures
-                    .merge_single(texture, Some(ra.selector.clone()), ra.usage)?
-            };
+                // the tracker set of the pass is always in "extend" mode
+                unsafe {
+                    scope
+                        .textures
+                        .merge_single(texture, Some(ra.selector.clone()), ra.usage)?
+                };
+            }
         }
 
         // If either only stencil or depth was discarded, we put in a special
@@ -1962,7 +2050,7 @@ impl CommandEncoder {
                             } => {
                                 return Err(RenderPassErrorInner::InvalidAttachment(
                                     AttachmentError::ReadOnlyTransientDepthAttachment,
-                                ))
+                                ));
                             }
                             _ => {}
                         }
@@ -1988,7 +2076,7 @@ impl CommandEncoder {
                             } => {
                                 return Err(RenderPassErrorInner::InvalidAttachment(
                                     AttachmentError::ReadOnlyTransientStencilAttachment,
-                                ))
+                                ));
                             }
                             _ => {}
                         }
@@ -2359,6 +2447,150 @@ fn render_pass_has_indirect_or_bundle(commands: &[ArcRenderCommand]) -> bool {
     })
 }
 
+/// Pre-scans `commands` into `scope` for Vulkan single-CB coalescing. Returns `false` if any
+/// command requires deferred pre-pass fixups/validation or fails a precondition check, in which
+/// case the caller falls back cleanly to the uncoalesced path so all error reporting is identical.
+fn try_prescan_vulkan_render_pass(
+    device: &Arc<Device>,
+    commands: &[ArcRenderCommand],
+    snatch_guard: &SnatchGuard,
+    scope: &mut UsageScope<'_>,
+) -> bool {
+    let max_bind_groups = device.limits.max_bind_groups;
+    let max_vertex_buffers = device.limits.max_vertex_buffers;
+    let has_indirect_validation = device.indirect_validation.is_some();
+    let mut last_bgs: [Option<*const crate::binding_model::BindGroup>; 8] = [None; 8];
+    let mut last_ib: Option<*const Buffer> = None;
+    let mut last_vbs: [Option<*const Buffer>; 8] = [None; 8];
+
+    for cmd in commands {
+        match cmd {
+            ArcRenderCommand::SetBindGroup {
+                index,
+                bind_group: Some(bg),
+                ..
+            } => {
+                if *index >= max_bind_groups {
+                    return false;
+                }
+                let ptr = Arc::as_ptr(bg);
+                let slot = *index as usize;
+                if slot < last_bgs.len() && last_bgs[slot] == Some(ptr) {
+                    continue;
+                }
+                if bg.same_device(device).is_err() || bg.try_raw(snatch_guard).is_err() {
+                    return false;
+                }
+                if unsafe { scope.merge_bind_group(&bg.used) }.is_err() {
+                    return false;
+                }
+                if slot < last_bgs.len() {
+                    last_bgs[slot] = Some(ptr);
+                }
+            }
+            ArcRenderCommand::SetBindGroup {
+                index,
+                bind_group: None,
+                ..
+            } => {
+                if *index >= max_bind_groups {
+                    return false;
+                }
+                let slot = *index as usize;
+                if slot < last_bgs.len() {
+                    last_bgs[slot] = None;
+                }
+            }
+            ArcRenderCommand::SetIndexBuffer { buffer, .. } => {
+                let ptr = Arc::as_ptr(buffer);
+                if last_ib == Some(ptr) {
+                    continue;
+                }
+                if buffer.same_device(device).is_err()
+                    || buffer.check_usage(BufferUsages::INDEX).is_err()
+                    || buffer.try_raw(snatch_guard).is_err()
+                {
+                    return false;
+                }
+                if scope
+                    .buffers
+                    .merge_single(buffer, wgt::BufferUses::INDEX)
+                    .is_err()
+                {
+                    return false;
+                }
+                last_ib = Some(ptr);
+            }
+            ArcRenderCommand::SetVertexBuffer {
+                slot,
+                buffer: Some(buffer),
+                ..
+            } => {
+                if *slot >= max_vertex_buffers {
+                    return false;
+                }
+                let ptr = Arc::as_ptr(buffer);
+                let s = *slot as usize;
+                if s < last_vbs.len() && last_vbs[s] == Some(ptr) {
+                    continue;
+                }
+                if buffer.same_device(device).is_err()
+                    || buffer.check_usage(BufferUsages::VERTEX).is_err()
+                    || buffer.try_raw(snatch_guard).is_err()
+                {
+                    return false;
+                }
+                if scope
+                    .buffers
+                    .merge_single(buffer, wgt::BufferUses::VERTEX)
+                    .is_err()
+                {
+                    return false;
+                }
+                if s < last_vbs.len() {
+                    last_vbs[s] = Some(ptr);
+                }
+            }
+            ArcRenderCommand::SetVertexBuffer {
+                slot, buffer: None, ..
+            } => {
+                if *slot >= max_vertex_buffers {
+                    return false;
+                }
+                let s = *slot as usize;
+                if s < last_vbs.len() {
+                    last_vbs[s] = None;
+                }
+            }
+            ArcRenderCommand::DrawIndirect { buffer, .. } => {
+                if has_indirect_validation
+                    || buffer.same_device(device).is_err()
+                    || buffer.check_usage(BufferUsages::INDIRECT).is_err()
+                    || buffer.try_raw(snatch_guard).is_err()
+                {
+                    return false;
+                }
+                if scope
+                    .buffers
+                    .merge_single(buffer, wgt::BufferUses::INDIRECT)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            ArcRenderCommand::MultiDrawIndirectCount { .. }
+            | ArcRenderCommand::ExecuteBundle(_)
+            | ArcRenderCommand::WriteTimestamp { .. }
+            | ArcRenderCommand::BeginOcclusionQuery { .. }
+            | ArcRenderCommand::BeginPipelineStatisticsQuery { .. } => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub(super) fn encode_render_pass(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
     mut base: BasePass<ArcRenderCommand, Infallible>,
@@ -2374,23 +2606,48 @@ pub(super) fn encode_render_pass(
 
     let device = parent_state.device;
     let is_metal = device.backend() == wgt::Backend::Metal;
+    let is_vulkan = device.backend() == wgt::Backend::Vulkan;
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer
-    // and its HAL `transition_buffers`/`transition_textures`/`reset_queries` are no-ops.
-    // When neither discard fixups nor indirect draw validation can be injected before
-    // this pass, encode directly into the currently open HAL command buffer.
-    let can_reuse_open_encoder = is_metal
-        && *parent_state.debug_scope_depth == 0
+    let no_discards = *parent_state.debug_scope_depth == 0
         && !render_pass_overlaps_discards(
             &color_attachments,
             depth_stencil_attachment.as_ref(),
             &base.commands,
             parent_state.texture_memory_actions,
-        )
+        );
+
+    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer
+    // and its HAL `transition_buffers`/`transition_textures`/`reset_queries` are no-ops.
+    // When neither discard fixups nor indirect draw validation can be injected before
+    // this pass, encode directly into the currently open HAL command buffer.
+    let can_reuse_metal = is_metal
+        && no_discards
         && !(device.indirect_validation.is_some()
             && render_pass_has_indirect_or_bundle(&base.commands));
+
+    // On Vulkan, pre-scanning the pass's resource usages lets us emit query resets and
+    // pipeline barriers directly into the currently open VkCommandBuffer before
+    // `vkCmdBeginRenderPass`, avoiding a separate Pass CB + Pre Pass CB per render pass.
+    let mut pre_scanned_scope = if is_vulkan && no_discards && occlusion_query_set.is_none() {
+        let mut scope = device.new_usage_scope();
+        if try_prescan_vulkan_render_pass(
+            device,
+            &base.commands,
+            parent_state.snatch_guard,
+            &mut scope,
+        ) {
+            Some(scope)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let vulkan_prescanned = pre_scanned_scope.is_some();
+    let can_reuse_open_encoder = can_reuse_metal || vulkan_prescanned;
 
     let raw_encoder = if can_reuse_open_encoder {
         parent_state
@@ -2415,6 +2672,16 @@ pub(super) fn encode_render_pass(
         let mut pending_query_resets = QueryResetMap::new();
         let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
 
+        let indices = &device.tracker_indices;
+        parent_state
+            .tracker
+            .buffers
+            .set_size(indices.buffers.size());
+        parent_state
+            .tracker
+            .textures
+            .set_size(indices.textures.size());
+
         let info = RenderPassInfo::start(
             device,
             hal_label(base.label.as_deref(), device.instance_flags),
@@ -2432,18 +2699,9 @@ pub(super) fn encode_render_pass(
             parent_state.snatch_guard,
             parent_state.query_set_writes,
             multiview_mask,
+            pre_scanned_scope.as_mut(),
         )
         .map_pass_err(pass_scope)?;
-
-        let indices = &device.tracker_indices;
-        parent_state
-            .tracker
-            .buffers
-            .set_size(indices.buffers.size());
-        parent_state
-            .tracker
-            .textures
-            .set_size(indices.textures.size());
 
         let mut debug_scope_depth = 0;
 
@@ -2474,16 +2732,16 @@ pub(super) fn encode_render_pass(
                     deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
                 },
                 pending_discard_init_fixups,
-                scope: device.new_usage_scope(),
+                scope: pre_scanned_scope.unwrap_or_else(|| device.new_usage_scope()),
                 binder: Binder::new(),
 
-                temp_offsets: Vec::new(),
                 dynamic_offset_count: 0,
 
                 string_offset: 0,
             },
 
             immediate_slots_set: Default::default(),
+            ready_mask: 0,
 
             active_occlusion_query: None,
             active_pipeline_statistics_query: None,
@@ -2497,16 +2755,19 @@ pub(super) fn encode_render_pass(
                     bind_group,
                 } => {
                     let scope = PassErrorScope::SetBindGroup;
-                    pass::set_bind_group::<RenderPassErrorInner>(
+                    let same_group = pass::set_bind_group::<RenderPassErrorInner>(
                         &mut state.pass,
                         device,
                         &base.dynamic_offsets,
                         index,
                         num_dynamic_offsets,
                         bind_group,
-                        true,
+                        !vulkan_prescanned,
                     )
                     .map_pass_err(scope)?;
+                    if !same_group {
+                        state.ready_mask = 0;
+                    }
                 }
                 ArcRenderCommand::SetPipeline(pipeline) => {
                     let scope = PassErrorScope::SetPipelineRender;
@@ -2519,8 +2780,16 @@ pub(super) fn encode_render_pass(
                     size,
                 } => {
                     let scope = PassErrorScope::SetIndexBuffer;
-                    set_index_buffer(&mut state, device, buffer, index_format, offset, size)
-                        .map_pass_err(scope)?;
+                    set_index_buffer(
+                        &mut state,
+                        device,
+                        buffer,
+                        index_format,
+                        offset,
+                        size,
+                        !vulkan_prescanned,
+                    )
+                    .map_pass_err(scope)?;
                 }
                 ArcRenderCommand::SetVertexBuffer {
                     slot,
@@ -2529,8 +2798,16 @@ pub(super) fn encode_render_pass(
                     size,
                 } => {
                     let scope = PassErrorScope::SetVertexBuffer;
-                    set_vertex_buffer(&mut state, device, slot, buffer, offset, size)
-                        .map_pass_err(scope)?;
+                    set_vertex_buffer(
+                        &mut state,
+                        device,
+                        slot,
+                        buffer,
+                        offset,
+                        size,
+                        !vulkan_prescanned,
+                    )
+                    .map_pass_err(scope)?;
                 }
                 ArcRenderCommand::SetBlendConstant(ref color) => {
                     set_blend_constant(&mut state, color);
@@ -2563,6 +2840,7 @@ pub(super) fn encode_render_pass(
                     .map_pass_err(scope)?;
                     state.immediate_slots_set |=
                         naga::valid::ImmediateSlots::from_range(offset, size_bytes);
+                    state.ready_mask = 0;
                 }
                 ArcRenderCommand::SetScissor(rect) => {
                     let scope = PassErrorScope::SetScissorRect;
@@ -2803,6 +3081,7 @@ pub(super) fn encode_render_pass(
                 state.pass.base.snatch_guard,
                 &mut state.pass.scope,
                 device.instance_flags,
+                vulkan_prescanned,
             )
             .map_pass_err(pass_scope)?;
 
@@ -2822,13 +3101,15 @@ pub(super) fn encode_render_pass(
     if can_reuse_open_encoder {
         debug_assert!(pending_discard_init_fixups.is_empty());
         debug_assert!(indirect_draw_validation_batcher.is_empty());
-        pending_query_resets
-            .validate_not_destroyed(parent_state.snatch_guard)
-            .map_pass_err(pass_scope)?;
-        tracker.buffers.set_from_usage_scope(&scope.buffers);
-        tracker.textures.set_from_usage_scope(&scope.textures);
-        tracker.buffers.clear_pending_transitions();
-        tracker.textures.clear_pending_transitions();
+        if !vulkan_prescanned {
+            pending_query_resets
+                .validate_not_destroyed(parent_state.snatch_guard)
+                .map_pass_err(pass_scope)?;
+            tracker.buffers.set_from_usage_scope(&scope.buffers);
+            tracker.textures.set_from_usage_scope(&scope.textures);
+            tracker.buffers.clear_pending_transitions();
+            tracker.textures.clear_pending_transitions();
+        }
         return Ok(());
     }
 
@@ -2983,8 +3264,9 @@ fn set_pipeline(
         || {},
     )?;
 
-    // Update vertex buffer limits.
-    state.vertex.update_limits(&pipeline.vertex_steps);
+    // Update vertex buffer limits lazily on next draw.
+    state.vertex.mark_limits_dirty();
+    state.ready_mask = 0;
     Ok(())
 }
 
@@ -2996,14 +3278,17 @@ fn set_index_buffer(
     index_format: IndexFormat,
     offset: u64,
     size: Option<BufferSize>,
+    merge_scope: bool,
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::set_index_buffer {}", buffer.error_ident());
 
-    state
-        .pass
-        .scope
-        .buffers
-        .merge_single(&buffer, wgt::BufferUses::INDEX)?;
+    if merge_scope {
+        state
+            .pass
+            .scope
+            .buffers
+            .merge_single(&buffer, wgt::BufferUses::INDEX)?;
+    }
 
     buffer.same_device(device)?;
 
@@ -3021,11 +3306,11 @@ fn set_index_buffer(
         .map_err(RenderCommandError::from)?;
     let end = offset + resolved_size;
     state.index.update_buffer(offset..end, index_format);
+    state.ready_mask = 0;
 
-    if let Some(action) = buffer.create_init_action(
-        offset..end,
-        MemoryInitKind::NeedsInitializedMemory,
-    ) {
+    if let Some(action) =
+        buffer.create_init_action(offset..end, MemoryInitKind::NeedsInitializedMemory)
+    {
         state.pass.base.buffer_memory_init_actions.push(action);
     }
 
@@ -3047,6 +3332,7 @@ fn set_vertex_buffer(
     buffer: Option<Arc<Buffer>>,
     offset: u64,
     size: Option<BufferSize>,
+    merge_scope: bool,
 ) -> Result<(), RenderPassErrorInner> {
     if let Some(ref buffer) = buffer {
         api_log!(
@@ -3078,25 +3364,21 @@ fn set_vertex_buffer(
             .map_err(RenderCommandError::from)?;
         let buffer_range = offset..(offset + binding_size);
 
-        state
-            .pass
-            .scope
-            .buffers
-            .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
+        if merge_scope {
+            state
+                .pass
+                .scope
+                .buffers
+                .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
+        }
 
-        if let Some(action) = buffer.create_init_action(
-            buffer_range.clone(),
-            MemoryInitKind::NeedsInitializedMemory,
-        ) {
+        if let Some(action) =
+            buffer.create_init_action(buffer_range.clone(), MemoryInitKind::NeedsInitializedMemory)
+        {
             state.pass.base.buffer_memory_init_actions.push(action);
         }
 
-        state
-            .vertex
-            .set_buffer(slot as usize, buffer, buffer_range.clone());
-        if let Some(pipeline) = state.pipeline.as_ref() {
-            state.vertex.update_limits(&pipeline.vertex_steps);
-        }
+        state.vertex.set_buffer(slot as usize, buffer, buffer_range);
     } else {
         if offset != 0 {
             return Err(RenderCommandError::from(
@@ -3118,10 +3400,8 @@ fn set_vertex_buffer(
         }
 
         state.vertex.clear_buffer(slot as usize);
-        if let Some(pipeline) = state.pipeline.as_ref() {
-            state.vertex.update_limits(&pipeline.vertex_steps);
-        }
     }
+    state.ready_mask = 0;
 
     Ok(())
 }
@@ -3130,6 +3410,7 @@ fn set_blend_constant(state: &mut State, color: &Color) {
     api_log!("RenderPass::set_blend_constant");
 
     state.blend_constant = OptionalState::Set;
+    state.ready_mask = 0;
     let array = [
         color.r as f32,
         color.g as f32,
@@ -3295,7 +3576,9 @@ fn draw_indexed(
     base_vertex: i32,
     first_instance: u32,
 ) -> Result<(), RenderPassErrorInner> {
-    api_log!("RenderPass::draw_indexed {index_count} {instance_count} {first_index} {base_vertex} {first_instance}");
+    api_log!(
+        "RenderPass::draw_indexed {index_count} {instance_count} {first_index} {base_vertex} {first_instance}"
+    );
 
     state.is_ready(DrawCommandFamily::DrawIndexed)?;
     state.flush_vertex_buffers()?;

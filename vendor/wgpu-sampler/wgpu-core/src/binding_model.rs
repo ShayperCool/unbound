@@ -1380,6 +1380,18 @@ impl BindGroup {
             .ok_or_else(|| DestroyedResourceError(self.error_ident()))
     }
 
+    /// Returns the raw HAL bind group without re-scanning referenced buffers/textures.
+    /// Callers must have already validated `try_raw` under the same `SnatchGuard`.
+    pub(crate) fn raw_unchecked<'a>(
+        &'a self,
+        guard: &'a SnatchGuard,
+    ) -> Result<&'a dyn hal::DynBindGroup, DestroyedResourceError> {
+        self.raw
+            .get(guard)
+            .map(|raw| raw.as_ref())
+            .ok_or_else(|| DestroyedResourceError(self.error_ident()))
+    }
+
     pub(crate) fn validate_dynamic_bindings(
         &self,
         bind_group_index: u32,

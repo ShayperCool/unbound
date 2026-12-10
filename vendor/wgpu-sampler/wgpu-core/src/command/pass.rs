@@ -3,8 +3,8 @@
 use crate::binding_model::{BindError, BindGroup, ImmediateUploadError};
 use crate::command::encoder::EncodingState;
 use crate::command::{
-    bind::Binder, memory_init::SurfacesInDiscardState, query::QueryResetMap, DebugGroupError,
-    QueryUseError,
+    DebugGroupError, QueryUseError, bind::Binder, memory_init::SurfacesInDiscardState,
+    query::QueryResetMap,
 };
 use crate::device::{Device, DeviceError, MissingFeatures};
 use crate::pipeline::LateSizedBufferGroup;
@@ -12,11 +12,10 @@ use crate::resource::{DestroyedResourceError, Labeled, ParentDevice, QuerySet};
 use crate::track::{ResourceUsageCompatibilityError, UsageScope};
 use crate::{api_log, binding_model};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::str;
 use thiserror::Error;
-use wgt::error::{ErrorType, WebGpuError};
 use wgt::DynamicOffset;
+use wgt::error::{ErrorType, WebGpuError};
 
 #[derive(Clone, Debug, Error)]
 #[error(
@@ -52,8 +51,6 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
 
     pub(crate) binder: Binder,
 
-    pub(crate) temp_offsets: Vec<u32>,
-
     pub(crate) dynamic_offset_count: usize,
 
     pub(crate) string_offset: usize,
@@ -67,7 +64,7 @@ pub(crate) fn set_bind_group<E>(
     num_dynamic_offsets: usize,
     bind_group: Option<Arc<BindGroup>>,
     merge_bind_groups: bool,
-) -> Result<(), E>
+) -> Result<bool, E>
 where
     E: From<DeviceError>
         + From<BindGroupIndexOutOfRange>
@@ -90,20 +87,15 @@ where
         .into());
     }
 
-    state.temp_offsets.clear();
-    state.temp_offsets.extend_from_slice(
-        &dynamic_offsets
-            [state.dynamic_offset_count..state.dynamic_offset_count + num_dynamic_offsets],
-    );
+    let offsets = &dynamic_offsets
+        [state.dynamic_offset_count..state.dynamic_offset_count + num_dynamic_offsets];
     state.dynamic_offset_count += num_dynamic_offsets;
 
     if let Some(bind_group) = bind_group {
         if state.binder.is_same_group(index as usize, &bind_group) {
-            bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
-            state
-                .binder
-                .update_dynamic_offsets(index as usize, &state.temp_offsets);
-            return Ok(());
+            bind_group.validate_dynamic_bindings(index, offsets)?;
+            state.binder.update_dynamic_offsets(index as usize, offsets);
+            return Ok(true);
         }
         // Add the bind group to the tracker. This is done for both compute and
         // render passes, and is used to fail submission of the command buffer if
@@ -113,7 +105,7 @@ where
 
         bind_group.same_device(device)?;
 
-        bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
+        bind_group.validate_dynamic_bindings(index, offsets)?;
 
         if merge_bind_groups {
             // Merge the bind group's resources into the tracker. We only do this
@@ -128,12 +120,12 @@ where
 
         state
             .binder
-            .assign_group(index as usize, bind_group, &state.temp_offsets);
+            .assign_group(index as usize, bind_group, offsets);
     } else {
-        if !state.temp_offsets.is_empty() {
+        if !offsets.is_empty() {
             return Err(BindError::DynamicOffsetCountNotZero {
                 group: index,
-                actual: state.temp_offsets.len(),
+                actual: offsets.len(),
             }
             .into());
         }
@@ -141,7 +133,7 @@ where
         state.binder.clear_group(index as usize);
     };
 
-    Ok(())
+    Ok(false)
 }
 
 /// Implementation of `flush_bindings` for both compute and render passes.
@@ -163,7 +155,7 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
 
     for (i, bind_group, dynamic_offsets) in entries {
         let bit = 1u32 << i;
-        if (init_checked & bit) == 0 {
+        let raw_bg = if (init_checked & bit) == 0 {
             for action in bind_group.buffer_init_actions.iter() {
                 if let Some(pending) = action.buffer.check_init_action(action) {
                     state.base.buffer_memory_init_actions.push(pending);
@@ -186,9 +178,11 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
                 state.base.as_actions.extend(used_resource);
             }
             newly_checked |= bit;
-        }
-
-        let raw_bg = bind_group.try_raw(state.base.snatch_guard)?;
+            bind_group.try_raw(state.base.snatch_guard)?
+        } else {
+            // Already validated `try_raw` under this same `SnatchGuard` when first bound.
+            bind_group.raw_unchecked(state.base.snatch_guard)?
+        };
         unsafe {
             state
                 .base

@@ -1763,23 +1763,34 @@ fn texture_dimension(texture: &super::super::resources::GpuTexture) -> TextureDi
     }
 }
 
-/// Encodes a planned dispatch.
-pub(super) fn encode(
+/// Encodes a contiguous run of planned dispatches into a single compute pass, skipping redundant
+/// pipeline and bind-group switches while preserving wgpu's per-dispatch resource barriers.
+pub(super) fn encode_batch<'a>(
     encoder: &mut wgpu::CommandEncoder,
-    d: &DispatchOp,
+    dispatches: impl IntoIterator<Item = &'a DispatchOp>,
     timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
 ) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("unbound dispatch"),
         timestamp_writes,
     });
-    pass.set_pipeline(&d.pipeline);
-    pass.set_bind_group(0, &d.bind_group, &[]);
-    match &d.indirect {
-        Some((buffer, offset)) => pass.dispatch_workgroups_indirect(buffer, *offset),
-        None => {
-            let [x, y, z] = d.groups;
-            pass.dispatch_workgroups(x, y, z);
+    let mut current_pipeline: Option<&wgpu::ComputePipeline> = None;
+    let mut current_group: Option<&wgpu::BindGroup> = None;
+    for d in dispatches {
+        if current_pipeline != Some(&d.pipeline) {
+            pass.set_pipeline(&d.pipeline);
+            current_pipeline = Some(&d.pipeline);
+        }
+        if current_group != Some(&d.bind_group) {
+            pass.set_bind_group(0, &d.bind_group, &[]);
+            current_group = Some(&d.bind_group);
+        }
+        match &d.indirect {
+            Some((buffer, offset)) => pass.dispatch_workgroups_indirect(buffer, *offset),
+            None => {
+                let [x, y, z] = d.groups;
+                pass.dispatch_workgroups(x, y, z);
+            }
         }
     }
 }

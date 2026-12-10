@@ -67,5 +67,7 @@ PATCHES.append('native-metal-prepass-cb-coalesce.patch')
 PATCHES.append('native-metal-present-pacing.patch')
 # Metal HAL binding/pipeline state caches, `set*BufferOffset_atIndex`, concurrent compute encoders with per-resource memory barriers, and wgpu-core same-group dynamic-offset fast path.
 PATCHES.append('native-metal-perf.patch')
+# Vulkan single-CB pre-scan coalescing for render and compute passes, zero-copy dynamic-offset bind-group slice, lazy vertex limits/dirty-mask flush, and draw readiness caching.
+PATCHES.append('native-vulkan-cb-coalesce.patch')
 
 if __name__ == '__main__': main()

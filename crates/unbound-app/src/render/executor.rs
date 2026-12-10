@@ -10432,7 +10432,29 @@ impl UnityRenderer {
             }
         }
         let mut submitted_readbacks = Vec::new();
-        for op in &mut passes {
+        let mut op_idx = 0usize;
+        while op_idx < passes.len() {
+            if matches!(passes[op_idx], Op::Dispatch(_)) {
+                let start = op_idx;
+                while op_idx < passes.len() && matches!(passes[op_idx], Op::Dispatch(_)) {
+                    op_idx += 1;
+                }
+                let timestamp_writes = self
+                    .vulkan_timing
+                    .as_mut()
+                    .and_then(|t| t.compute_pass_timestamp_writes());
+                compute::encode_batch(
+                    &mut encoder,
+                    passes[start..op_idx].iter().filter_map(|op| match op {
+                        Op::Dispatch(d) => Some(d),
+                        _ => None,
+                    }),
+                    timestamp_writes,
+                );
+                continue;
+            }
+            let op = &mut passes[op_idx];
+            op_idx += 1;
             let pass = match op {
                 Op::Pass(pass) => pass,
                 Op::StageCopy(copy) => {
@@ -10456,14 +10478,7 @@ impl UnityRenderer {
                     }
                     continue;
                 }
-                Op::Dispatch(d) => {
-                    let timestamp_writes = self
-                        .vulkan_timing
-                        .as_mut()
-                        .and_then(|t| t.compute_pass_timestamp_writes());
-                    compute::encode(&mut encoder, d, timestamp_writes);
-                    continue;
-                }
+                Op::Dispatch(_) => unreachable!(),
                 Op::IndirectArgs(copy) => {
                     copy.encode(&mut encoder);
                     continue;

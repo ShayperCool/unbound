@@ -532,3 +532,38 @@ compute dispatches on Apple Silicon GPUs without changing observable WebGPU or U
 Verified by `crates/unbound-app/src/render/metal_cb_tests.rs` (including concurrent RAW/WAW/WAR,
 indirect dispatch, dynamic-offset render, and `stage_in`/unaligned vertex fetch tests), `wgpu-core`
 tests, and macOS Metal parity probes.
+
+## Vulkan single-CB coalescing and wgpu-core draw-pass fast path (`native-vulkan-cb-coalesce.patch`)
+
+Eliminates per-pass Vulkan command-buffer splitting and redundant per-draw validation work in
+`wgpu-core` without altering WebGPU validation or cross-backend barrier semantics.
+
+- **Vulkan render-pass pre-scan and single-CB coalescing (`wgpu-core/src/command/render.rs`):**
+  - On `wgt::Backend::Vulkan`, when `*debug_scope_depth == 0`, `occlusion_query_set` is `None`,
+    and no attachment/bound texture overlaps `texture_memory_actions.discards`, pre-scans
+    `base.commands` (`try_prescan_vulkan_render_pass`) to populate the pass `UsageScope` before
+    opening the render pass. Any indirect-validation, bundle, in-pass query, or precondition
+    failure falls back cleanly to the uncoalesced path so all error reporting remains identical.
+  - Merges attachment usages, resets `timestamp_writes` queries, and emits pipeline barriers
+    directly into the already-open `VkCommandBuffer` inside `RenderPassInfo::start`, skips
+    redundant scope merges during the pass command loop and `RenderPassInfo::finish`, and keeps
+    the command buffer open across passes.
+- **Vulkan compute-pass direct-tracker single-CB coalescing (`wgpu-core/src/command/compute.rs`):**
+  - On `wgt::Backend::Vulkan` when `*debug_scope_depth == 0` and no discard overlaps exist,
+    encodes compute passes into the already-open `VkCommandBuffer` and transitions resources
+    directly against `parent_state.tracker` in `flush_bindings`, `transition_resources`, and
+    `dispatch_workgroups_indirect` instead of closing and inserting a `(wgpu internal) Pre Pass`
+    command buffer per dispatch pass.
+- **Per-draw `wgpu-core` hot-path cleanup (`wgpu-core/src/binding_model.rs`, `command/{mod.rs,pass.rs,render.rs}`):**
+  - Removes `temp_offsets` vector copy in `pass::set_bind_group`, reading `&dynamic_offsets[..]`
+    directly.
+  - Adds `BindGroup::raw_unchecked` for bind groups already validated via `try_raw` under the same
+    `SnatchGuard` (`init_checked_mask`).
+  - Tracks dirty vertex slots via `VertexState::dirty_mask` and computes `VertexLimits` lazily
+    before draws (`limits_dirty`).
+  - Caches validated draw-family readiness (`State::ready_mask`), invalidated on pipeline,
+    non-same-group bind-group, vertex, index, blend-constant, immediate, or bundle changes while
+    remaining valid across same-group dynamic-offset updates.
+  - Skips empty `transition_buffers` / `transition_textures` HAL calls in `drain_barriers`.
+
+Verified by `wgpu-core` unit tests and Linux Vulkan/OpenGL rendering probes.

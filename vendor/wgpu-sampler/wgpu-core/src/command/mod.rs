@@ -1063,8 +1063,12 @@ impl CommandEncoder {
             .collect::<Vec<_>>();
 
         unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
+            if !buffer_barriers.is_empty() {
+                raw.transition_buffers(&buffer_barriers);
+            }
+            if !texture_barriers.is_empty() {
+                raw.transition_textures(&texture_barriers);
+            }
         }
     }
 
