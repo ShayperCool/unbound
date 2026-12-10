@@ -233,6 +233,7 @@ impl EditSession {
             } => {
                 remaining = remaining.saturating_sub(1);
                 if remaining == 0 {
+                    self.sync_status_from_managed();
                     let _ = reply.send(ToolOutput::Json(summary));
                 } else {
                     self.pending = Some(PendingOp::InputFrames {
@@ -406,11 +407,14 @@ impl EditSession {
                         | "scene_save_all"
                         | "editor_camera_set"
                         | "editor_camera_focus"
+                        | "editor_selection_set"
+                        | "editor_tool_set"
                         | "undo"
                         | "redo"
                         | "gameobject_create"
                         | "gameobject_delete"
                         | "gameobject_duplicate"
+                        | "gameobject_modify"
                 ) {
                     self.sync_status_from_managed();
                 }
@@ -949,6 +953,29 @@ impl EditSession {
             .get("editorCamera")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let selected_ids: Vec<String> = val
+            .get("selectedIds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_selection_id = val
+            .get("activeSelectionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let editor_tool = val
+            .get("editorTool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("move")
+            .to_string();
+        let pivot_space = val
+            .get("pivotSpace")
+            .and_then(|v| v.as_str())
+            .unwrap_or("local")
+            .to_string();
 
         let next_phase = if self.should_quit {
             SessionPhase::ShuttingDown
@@ -976,6 +1003,10 @@ impl EditSession {
             snap.open_scenes = open_scenes;
             snap.undo = undo;
             snap.editor_camera = editor_camera;
+            snap.selected_ids = selected_ids;
+            snap.active_selection_id = active_selection_id;
+            snap.editor_tool = editor_tool;
+            snap.pivot_space = pivot_space;
         });
     }
 

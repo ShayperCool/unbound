@@ -161,6 +161,15 @@ namespace Unbound.Runtime
                 ["latestRedo"] = redoNames.Count > 0 ? redoNames[redoNames.Count - 1] : null,
             };
 
+            var selectedIds = new JsonArray();
+            var rawSel = Selection.CurrentIdsSpan;
+            for (int i = 0; i < rawSel.Length; i++)
+            {
+                if (ObjectRegistry.FindById(rawSel[i]) is GameObject selGo && !selGo.m_Destroyed)
+                    selectedIds.Add(MakeHandle(selGo));
+            }
+            var activeSel = Selection.activeGameObject;
+
             return new JsonObject
             {
                 ["phase"] = CurrentPhaseName(),
@@ -170,6 +179,10 @@ namespace Unbound.Runtime
                 ["openScenes"] = scenes,
                 ["undo"] = undoObj,
                 ["editorCamera"] = BuildEditorCameraNode(),
+                ["selectedIds"] = selectedIds,
+                ["activeSelectionId"] = (activeSel != null && !activeSel.m_Destroyed) ? MakeHandle(activeSel) : null,
+                ["editorTool"] = EditModeView.CurrentToolName(),
+                ["pivotSpace"] = EditModeView.CurrentPivotSpaceName(),
                 ["openPrefabStages"] = s_PrefabEditSessions.Count,
             };
         }
@@ -241,10 +254,13 @@ namespace Unbound.Runtime
             "project_settings_get" => HandleProjectSettingsGet(args),
             "project_settings_set" => HandleProjectSettingsSet(args),
 
-            // Section 7 & 8 — Camera, Menus, Editor Invoke, Wait Probe
+            // Section 7 & 8 — Camera, Selection, Tool, Menus, Editor Invoke, Wait Probe
             "editor_camera_get" => HandleEditorCameraGet(args),
             "editor_camera_set" => HandleEditorCameraSet(args),
             "editor_camera_focus" => HandleEditorCameraFocus(args),
+            "editor_selection_get" => HandleEditorSelectionGet(args),
+            "editor_selection_set" => HandleEditorSelectionSet(args),
+            "editor_tool_set" => HandleEditorToolSet(args),
             "menu_list" => HandleMenuList(args),
             "menu_execute" => HandleMenuExecute(args),
             "editor_invoke" => HandleEditorInvoke(args),
