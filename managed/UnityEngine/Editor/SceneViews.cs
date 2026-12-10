@@ -1396,6 +1396,9 @@ namespace UnityEditor
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Game", useTypeNameAsIconName = true)] internal partial class GameView : PlayModeView
     {
         const int kSizeGroupCount = 10;
+        const float kDefaultToolbarHeight = 21f;
+        const float kDefaultMinScale = 1f;
+        const float kDefaultMaxScale = 5f;
 
         enum SizeGroupKey
         {
@@ -1405,15 +1408,21 @@ namespace UnityEditor
             HMD = 9,
         }
 
+        [SerializeField] ZoomableArea m_ZoomArea;
+        [SerializeField] float m_defaultScale = -1f;
+        [SerializeField] bool m_showToolbar = true;
+
         public GameView()
         {
             if (Compat.DefaultConstructorStateMeasured)
                 autoRepaintOnSceneChange = true;
+            InitializeZoomArea();
         }
 
         [Unbound.ImplementedIn("6000.0")]
         public void OnEnable()
         {
+            EnsureZoomArea();
             if (!Compat.DefaultConstructorStateMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.GameView.OnEnable");
@@ -1421,6 +1430,64 @@ namespace UnityEditor
             }
             wantsLessLayoutEvents = true;
             titleContent = GetLocalizedTitleContent();
+        }
+
+        float minScale => Mathf.Min(kDefaultMinScale, m_defaultScale > 0f ? m_defaultScale : kDefaultMinScale);
+        float maxScale => Mathf.Max(kDefaultMaxScale, minScale);
+        bool showToolbar { get => m_showToolbar; set => m_showToolbar = value; }
+        Rect viewInWindow => m_showToolbar
+            ? new Rect(0f, kDefaultToolbarHeight, position.width, position.height - kDefaultToolbarHeight)
+            : new Rect(0f, 0f, position.width, position.height);
+        internal Vector2 zoomAreaScale => EnsureZoomArea().scale;
+
+        ZoomableArea EnsureZoomArea()
+        {
+            if (m_ZoomArea == null)
+                InitializeZoomArea();
+            return m_ZoomArea;
+        }
+
+        void InitializeZoomArea()
+        {
+            m_ZoomArea = new ZoomableArea(true, false)
+            {
+                uniformScale = true,
+                upDirection = ZoomableArea.YDirection.Negative,
+                hSlider = true,
+                vSlider = true,
+                scaleWithWindow = false,
+            };
+            ConfigureZoomArea();
+        }
+
+        void ConfigureZoomArea()
+        {
+            if (m_ZoomArea == null)
+                return;
+            Rect view = viewInWindow;
+            m_defaultScale = kDefaultMinScale;
+            m_ZoomArea.hScaleMin = minScale;
+            m_ZoomArea.hScaleMax = maxScale;
+            m_ZoomArea.vScaleMin = minScale;
+            m_ZoomArea.vScaleMax = maxScale;
+            m_ZoomArea.hBaseRangeMin = -view.width * 0.5f;
+            m_ZoomArea.hBaseRangeMax = view.width * 0.5f;
+            m_ZoomArea.vBaseRangeMin = -view.height * 0.5f;
+            m_ZoomArea.vBaseRangeMax = view.height * 0.5f;
+            m_ZoomArea.rect = view;
+        }
+
+        void UpdateZoomAreaAndParent()
+        {
+            EnsureZoomArea();
+            ConfigureZoomArea();
+        }
+
+        void SnapZoom(float newZoom)
+        {
+            var area = EnsureZoomArea();
+            float clamped = Mathf.Clamp(newZoom, area.hScaleMin, area.hScaleMax);
+            area.SetTransform(area.translation, new Vector2(clamped, clamped));
         }
         internal bool m_Gizmos;
         [SerializeField] bool[] m_LowResolutionForAspectRatios = Array.Empty<bool>();
