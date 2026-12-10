@@ -179,15 +179,54 @@ impl EdmIosResolution {
 
 /// Scans `Assets/` and `Packages/` (including `Editor/` folders) for EDM4U `*Dependencies.xml`
 /// files containing `<iosPods>` declarations.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scan_edm4u_ios_pods(project_root: &Path) -> Result<EdmIosResolution> {
+    scan_edm4u_ios_pods_with_packages(project_root, &[])
+}
+
+/// Scans `Assets/`, `Packages/`, and resolved UPM packages (including `Library/PackageCache`
+/// packages via `Project::packages`) for EDM4U `*Dependencies.xml` files containing `<iosPods>`.
+pub fn scan_edm4u_ios_pods_with_packages(
+    project_root: &Path,
+    packages: &[unbound_project::packages::Package],
+) -> Result<EdmIosResolution> {
     let mut resolution = EdmIosResolution::default();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
     for root_name in ["Assets", "Packages"] {
         let dir = project_root.join(root_name);
-        if !dir.is_dir() {
-            continue;
+        if dir.is_dir() {
+            let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if seen_roots.insert(canon) {
+                roots.push(dir);
+            }
         }
-        let mut xml_files = Vec::new();
-        for entry in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
+    }
+    for pkg in packages {
+        if pkg.root.is_dir() {
+            let canon = fs::canonicalize(&pkg.root).unwrap_or_else(|_| pkg.root.clone());
+            // Skip packages already located inside `Packages/` (embedded packages).
+            let already_covered = seen_roots.iter().any(|r| canon.starts_with(r));
+            if !already_covered && seen_roots.insert(canon) {
+                roots.push(pkg.root.clone());
+            }
+        }
+    }
+
+    let mut xml_files = Vec::new();
+    for dir in roots {
+        let mut iter = WalkDir::new(&dir).into_iter();
+        while let Some(Ok(entry)) = iter.next() {
+            if entry.file_type().is_dir()
+                && entry.path() != dir
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with('~') || n.starts_with('.'))
+            {
+                iter.skip_current_dir();
+                continue;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -198,17 +237,18 @@ pub fn scan_edm4u_ios_pods(project_root: &Path) -> Result<EdmIosResolution> {
                 xml_files.push(entry.path().to_path_buf());
             }
         }
-        xml_files.sort();
-        for path in xml_files {
-            let Ok(xml) = fs::read_to_string(&path) else {
-                continue;
-            };
-            if !xml.contains("<iosPods") && !xml.contains("<iosPod") {
-                continue;
-            }
-            parse_edm4u_ios_xml_into(&xml, &mut resolution)?;
-            resolution.source_files.push(path);
+    }
+    xml_files.sort();
+    xml_files.dedup();
+    for path in xml_files {
+        let Ok(xml) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !xml.contains("<iosPods") && !xml.contains("<iosPod") {
+            continue;
         }
+        parse_edm4u_ios_xml_into(&xml, &mut resolution)?;
+        resolution.source_files.push(path);
     }
     Ok(resolution)
 }
@@ -504,17 +544,65 @@ pub struct IosPluginEntry {
 /// Scans `Assets/` and `Packages/` for iOS native plugins respecting `.meta` `PluginImporter`
 /// settings (`iOS` enabled, `SDK` DeviceSDK/SimulatorSDK, `AddToEmbeddedBinaries`, `CompileFlags`,
 /// `FrameworkDependencies`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scan_ios_plugins(project_root: &Path, sdk: IosSdk) -> Result<Vec<IosPluginEntry>> {
+    scan_ios_plugins_with_packages(project_root, &[], sdk)
+}
+
+/// Scans `Assets/`, `Packages/`, and resolved UPM packages for iOS native plugins.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn scan_ios_plugins_with_packages(
+    project_root: &Path,
+    packages: &[unbound_project::packages::Package],
+    sdk: IosSdk,
+) -> Result<Vec<IosPluginEntry>> {
+    Ok(scan_ios_plugins_with_skipped(project_root, packages, sdk)?.0)
+}
+
+/// Scans `Assets/`, `Packages/`, and resolved UPM packages for iOS native plugins, also returning
+/// any device-only `.a` archives skipped when targeting `iphonesimulator` (`arm64`).
+fn scan_ios_plugins_with_skipped(
+    project_root: &Path,
+    packages: &[unbound_project::packages::Package],
+    sdk: IosSdk,
+) -> Result<(Vec<IosPluginEntry>, Vec<PathBuf>)> {
     let mut entries = Vec::new();
+    let mut skipped_sim_archives = Vec::new();
+    let mut scan_roots: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
     for root_name in ["Assets", "Packages"] {
         let dir = project_root.join(root_name);
-        if !dir.is_dir() {
-            continue;
+        if dir.is_dir() {
+            let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if seen_roots.insert(canon) {
+                scan_roots.push((dir, None));
+            }
         }
+    }
+    for pkg in packages {
+        if pkg.root.is_dir() {
+            let canon = fs::canonicalize(&pkg.root).unwrap_or_else(|_| pkg.root.clone());
+            let already_covered = seen_roots.iter().any(|r| canon.starts_with(r));
+            if !already_covered && seen_roots.insert(canon) {
+                scan_roots.push((pkg.root.clone(), Some(pkg.name.clone())));
+            }
+        }
+    }
+
+    for (dir, pkg_name) in scan_roots {
         let mut iter = WalkDir::new(&dir).into_iter();
         while let Some(Ok(entry)) = iter.next() {
             let path = entry.path();
             if path == dir {
+                continue;
+            }
+            if entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with('~') || n.starts_with('.'))
+            {
+                iter.skip_current_dir();
                 continue;
             }
             let Some(ext) = path
@@ -544,14 +632,24 @@ pub fn scan_ios_plugins(project_root: &Path, sdk: IosSdk) -> Result<Vec<IosPlugi
                 iter.skip_current_dir();
             }
 
-            let Ok(rel) = path.strip_prefix(project_root) else {
-                continue;
+            let asset_path = if let Some(pkg) = &pkg_name {
+                let Ok(rel) = path.strip_prefix(&dir) else {
+                    continue;
+                };
+                format!(
+                    "Packages/{pkg}/{}",
+                    rel.to_string_lossy().replace('\\', "/")
+                )
+            } else {
+                let Ok(rel) = path.strip_prefix(project_root) else {
+                    continue;
+                };
+                rel.to_string_lossy().replace('\\', "/")
             };
-            let asset_path = rel.to_string_lossy().replace('\\', "/");
-            // Skip Editor folders.
+            // Skip Editor and Tests folders.
             if asset_path
                 .split('/')
-                .any(|seg| seg.eq_ignore_ascii_case("Editor"))
+                .any(|seg| seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests"))
             {
                 continue;
             }
@@ -591,13 +689,37 @@ pub fn scan_ios_plugins(project_root: &Path, sdk: IosSdk) -> Result<Vec<IosPlugi
                 }
             }
 
+            // On Apple Silicon Simulator (`iphonesimulator`, `arm64`), legacy fat archives often
+            // ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) without an `arm64` Simulator
+            // slice. Skip device-only binaries cleanly so Simulator builds can link.
+            if sdk == IosSdk::Simulator
+                && matches!(
+                    kind,
+                    IosPluginKind::StaticLib
+                        | IosPluginKind::DynamicLib
+                        | IosPluginKind::Framework
+                        | IosPluginKind::XcFramework
+                )
+                && !binary_supports_ios_simulator_arm64(path, kind)
+            {
+                println!(
+                    "Skipping iOS binary plugin '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
+                    asset_path
+                );
+                if kind == IosPluginKind::StaticLib {
+                    skipped_sim_archives.push(path.to_path_buf());
+                }
+                continue;
+            }
+
             let embed = plugin
                 .ios_setting("AddToEmbeddedBinaries")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-                .unwrap_or(matches!(
-                    kind,
-                    IosPluginKind::Framework | IosPluginKind::DynamicLib
-                ));
+                .unwrap_or_else(|| match kind {
+                    IosPluginKind::Framework | IosPluginKind::DynamicLib => true,
+                    IosPluginKind::XcFramework => xcframework_is_dynamic(path),
+                    _ => false,
+                });
 
             let compile_flags = plugin
                 .ios_setting("CompileFlags")
@@ -625,7 +747,174 @@ pub fn scan_ios_plugins(project_root: &Path, sdk: IosSdk) -> Result<Vec<IosPlugi
         }
     }
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Ok(entries)
+    Ok((entries, skipped_sim_archives))
+}
+
+/// On Apple Silicon Simulator (`iphonesimulator`, `arm64`), generates weak C no-op stubs solely
+/// for `[DllImport("__Internal")]` extern C entry points referenced by `libunbound_managed.a`
+/// that were defined in legacy device-only `.a` archives skipped during scanning. Never called
+/// for `--device` builds.
+fn generate_sim_skipped_archive_stubs(
+    xcode_dir: &Path,
+    managed_lib: &Path,
+    skipped_archives: &[PathBuf],
+) -> Result<Option<StagedPlugin>> {
+    if skipped_archives.is_empty() || !managed_lib.is_file() {
+        return Ok(None);
+    }
+    let undef_out = Command::new("nm").args(["-u"]).arg(managed_lib).output()?;
+    if !undef_out.status.success() {
+        return Ok(None);
+    }
+    let mut needed: BTreeSet<String> = BTreeSet::new();
+    for line in String::from_utf8_lossy(&undef_out.stdout).lines() {
+        let sym = line.trim();
+        if let Some(c_name) = sym.strip_prefix('_')
+            && !c_name.is_empty()
+            && !c_name.starts_with("_Z")
+            && !c_name.starts_with("OBJC_")
+            && c_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            needed.insert(c_name.to_string());
+        }
+    }
+    if needed.is_empty() {
+        return Ok(None);
+    }
+
+    let mut stub_syms: BTreeSet<String> = BTreeSet::new();
+    for archive in skipped_archives {
+        let Ok(def_out) = Command::new("nm")
+            .args(["-gUj", "-arch", "arm64"])
+            .arg(archive)
+            .output()
+        else {
+            continue;
+        };
+        if !def_out.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&def_out.stdout).lines() {
+            let sym = line.trim();
+            if let Some(c_name) = sym.strip_prefix('_')
+                && needed.contains(c_name)
+            {
+                stub_syms.insert(c_name.to_string());
+            }
+        }
+    }
+    if stub_syms.is_empty() {
+        return Ok(None);
+    }
+
+    let plugins_dir = xcode_dir.join("Libraries/Plugins");
+    fs::create_dir_all(&plugins_dir)?;
+    let stub_path = plugins_dir.join("UnboundSimSkippedStubs.c");
+    let mut src = String::from(
+        "// Auto-generated weak Simulator stubs for device-only .a plugins without arm64-simulator slices.\n#include <stdint.h>\n\n",
+    );
+    for sym in &stub_syms {
+        src.push_str(&format!(
+            "__attribute__((weak)) intptr_t {sym}(void) {{ return 0; }}\n"
+        ));
+    }
+    fs::write(&stub_path, src)?;
+    println!(
+        "Generated {} weak Simulator stub(s) for {} skipped device-only .a plugin(s)",
+        stub_syms.len(),
+        skipped_archives.len()
+    );
+    Ok(Some(StagedPlugin {
+        xcode_rel_path: "Libraries/Plugins/UnboundSimSkippedStubs.c".to_string(),
+        name: "UnboundSimSkippedStubs.c".to_string(),
+        kind: IosPluginKind::CSource,
+        embed: false,
+        compile_flags: None,
+        framework_dependencies: Vec::new(),
+    }))
+}
+
+/// Returns `true` if an `.xcframework` contains a dynamically linked `.framework` binary
+/// (which iOS requires to be copied into `App.app/Frameworks/` at runtime).
+fn xcframework_is_dynamic(xcframework_dir: &Path) -> bool {
+    for entry in WalkDir::new(xcframework_dir)
+        .max_depth(3)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_dir()
+            && entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("framework"))
+            && let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str())
+        {
+            let bin = entry.path().join(stem);
+            if bin.is_file()
+                && let Ok(out) = Command::new("file").arg(&bin).output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.contains("dynamically linked shared library") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a prebuilt native iOS binary plugin (`.a`, `.dylib`, `.framework`,
+/// `.xcframework`) contains an `arm64` slice built for `iOS-simulator` (`platform 7` /
+/// `IOSSIMULATOR`). Legacy universal `.a` archives often combine `x86_64` (Intel Simulator) with
+/// `arm64` (Device iOS), which Apple's linker rejects for `iphonesimulator` `arm64` targets.
+fn binary_supports_ios_simulator_arm64(path: &Path, kind: IosPluginKind) -> bool {
+    if kind == IosPluginKind::XcFramework {
+        let info = path.join("Info.plist");
+        if let Ok(text) = fs::read_to_string(&info) {
+            return text.contains("simulator");
+        }
+        return true;
+    }
+    let bin_path = if kind == IosPluginKind::Framework {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let inner = path.join(stem);
+        if inner.is_file() {
+            inner
+        } else {
+            return true;
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    let Ok(out) = Command::new("otool")
+        .args(["-l", "-arch", "arm64"])
+        .arg(&bin_path)
+        .output()
+    else {
+        return true;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() || stderr.contains("does not contain architecture") {
+        return false;
+    }
+    let has_sim = stdout.contains("platform 7")
+        || stdout.contains("platform IOSSIMULATOR")
+        || stdout.contains("LC_VERSION_MIN_IPHONESIMULATOR");
+    let has_device = stdout.contains("platform 2")
+        || stdout.contains("platform IOS\n")
+        || stdout.contains("LC_VERSION_MIN_IPHONEOS");
+    if has_sim {
+        return true;
+    }
+    !has_device
 }
 
 // =============================================================================
@@ -661,6 +950,47 @@ pub fn find_google_service_info_plist(project_root: &Path) -> Option<PathBuf> {
     }
     found.sort();
     found.into_iter().next()
+}
+
+/// Searches `Assets/` for standard AdMob / AppLovin MAX iOS settings assets defining
+/// `adMobIosAppId` or `googleMobileAdsIOSAppId` (e.g. `ca-app-pub-...~...`).
+fn find_admob_ios_app_id(project_root: &Path) -> Option<String> {
+    let assets_dir = project_root.join("Assets");
+    if !assets_dir.is_dir() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for entry in WalkDir::new(&assets_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("AppLovinSettings.asset")
+            || name.eq_ignore_ascii_case("GoogleMobileAdsSettings.asset")
+        {
+            candidates.push(entry.path().to_path_buf());
+        }
+    }
+    candidates.sort();
+    for path in candidates {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            for key in ["adMobIosAppId:", "googleMobileAdsIOSAppId:"] {
+                if let Some(rest) = trimmed.strip_prefix(key) {
+                    let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Generates the app's `Info.plist`, merging any overrides from `Assets/Plugins/iOS/Info.plist`.
@@ -735,6 +1065,18 @@ pub fn generate_merged_info_plist(
         for (k, v) in parse_plist_top_level_dict(&override_xml) {
             entries.insert(k, v);
         }
+    }
+
+    // If Google Mobile Ads / AppLovin MAX settings declare an iOS AdMob App ID and Info.plist
+    // does not already set `GADApplicationIdentifier`, merge it automatically so the Google Mobile
+    // Ads SDK does not abort launch with `GADInvalidInitializationException`.
+    if !entries.contains_key("GADApplicationIdentifier")
+        && let Some(app_id) = find_admob_ios_app_id(project_root)
+    {
+        entries.insert(
+            "GADApplicationIdentifier".into(),
+            format!("<string>{}</string>", xml_escape(&app_id)),
+        );
     }
 
     let mut out = String::new();
@@ -950,10 +1292,11 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         println!("Ran {} iOS preprocess callback(s)", invoked.len());
     }
 
-    // 2. Scan EDM4U `<iosPods>`, `Assets/Plugins/iOS/`, and `GoogleService-Info.plist`.
-    let edm_ios = scan_edm4u_ios_pods(&project_root)?;
+    // 2. Scan EDM4U `<iosPods>`, `Assets/Plugins/iOS/` + UPM native plugins, and `GoogleService-Info.plist`.
+    let edm_ios = scan_edm4u_ios_pods_with_packages(&project_root, &project.packages)?;
     let deployment_target = edm_ios.effective_deployment_target(&base_deployment_target);
-    let ios_plugins = scan_ios_plugins(&project_root, sdk)?;
+    let (ios_plugins, skipped_sim_archives) =
+        scan_ios_plugins_with_skipped(&project_root, &project.packages, sdk)?;
     let google_service_plist = find_google_service_info_plist(&project_root);
 
     if !edm_ios.is_empty() {
@@ -970,18 +1313,28 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         println!("Firebase config: {}", gs.display());
     }
 
-    // 3. Pack Data/unbound/ (scenes, managed scripts, manifest).
+    // 3. Pack Data/unbound/ (scenes, assets, shaders, manifest). Compiled managed `.dll`s are
+    //    staged outside `Data/` (`out_dir/ManagedBuild`) because NativeAOT compiles them into
+    //    `libunbound_managed.a` and iOS never loads IL assemblies from disk.
     let data_dir = xcode_dir.join("Data");
     let unbound_data_dir = data_dir.join("unbound");
     let scenes_out_dir = unbound_data_dir.join("scenes");
-    let managed_out_dir = unbound_data_dir.join("managed");
+    let managed_out_dir = out_dir.join("ManagedBuild");
     if data_dir.exists() {
         fs::remove_dir_all(&data_dir)?;
+    }
+    if managed_out_dir.exists() {
+        fs::remove_dir_all(&managed_out_dir)?;
     }
     fs::create_dir_all(&scenes_out_dir)?;
 
     let (packed_scenes, packed_scene_descriptors, clear_color) =
         pack_ios_scenes(&project, &scenes_out_dir)?;
+    let streaming_src = project_root.join("Assets/StreamingAssets");
+    if streaming_src.is_dir() {
+        let raw_dst = data_dir.join("Raw");
+        copy_dir_skip_meta(&streaming_src, &raw_dst)?;
+    }
     let asset_summary =
         crate::build_ios_assets::pack_ios_assets_and_shaders(&project, &unbound_data_dir, sdk)?;
     println!(
@@ -999,7 +1352,12 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     let compiled_managed = if args.skip_scripts {
         IosCompiledManaged::default()
     } else {
-        compile_ios_scripts(&project, &managed_out_dir, &mut managed_runtime)?
+        compile_ios_scripts(
+            &project,
+            &managed_out_dir,
+            &scenes_out_dir,
+            &mut managed_runtime,
+        )?
     };
 
     let manifest = IosRuntimeManifest {
@@ -1013,7 +1371,11 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         scenes: packed_scenes,
         packed_scene_descriptors,
         managed_assemblies: compiled_managed.packed_paths.clone(),
-        root_assemblies: compiled_managed.root_assembly_names.clone(),
+        root_assemblies: if compiled_managed.initializer_assemblies.is_empty() {
+            compiled_managed.root_assembly_names.clone()
+        } else {
+            compiled_managed.initializer_assemblies.clone()
+        },
         script_map: compiled_managed.script_map.clone(),
         native_plugins: ios_plugins.iter().map(|p| p.rel_path.clone()).collect(),
         asset_index: "assets/index.json".to_string(),
@@ -1091,7 +1453,17 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         fs::write(&podfile_path, podfile_contents)?;
     }
 
-    let staged_plugins = stage_ios_plugins(&xcode_dir, &ios_plugins)?;
+    let mut staged_plugins = stage_ios_plugins(&xcode_dir, &ios_plugins)?;
+    if sdk == IosSdk::Simulator
+        && has_managed_aot
+        && let Some(sim_stub) = generate_sim_skipped_archive_stubs(
+            &xcode_dir,
+            &libs_dir.join("libunbound_managed.a"),
+            &skipped_sim_archives,
+        )?
+    {
+        staged_plugins.push(sim_stub);
+    }
     write_unity_ios_runtime_sources(&xcode_dir)?;
     generate_xcode_project(
         &xcode_dir,
@@ -1136,23 +1508,45 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
                 pod_bin.display(),
                 xcode_dir.display()
             );
-            let mut pod_cmd = Command::new(pod_bin);
-            pod_cmd
-                .arg("install")
-                .current_dir(&xcode_dir)
-                .env("LANG", "en_US.UTF-8")
-                .env("LC_ALL", "en_US.UTF-8");
-            if let Some(pod_dir) = pod_bin.parent() {
-                let current_path = std::env::var_os("PATH").unwrap_or_default();
-                let mut paths: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-                if !paths.iter().any(|p| p == pod_dir) {
-                    paths.insert(0, pod_dir.to_path_buf());
-                    if let Ok(joined) = std::env::join_paths(&paths) {
-                        pod_cmd.env("PATH", joined);
+            let mut last_output = None;
+            for attempt in 1..=3 {
+                let mut pod_cmd = Command::new(pod_bin);
+                pod_cmd
+                    .arg("install")
+                    .current_dir(&xcode_dir)
+                    .env("LANG", "en_US.UTF-8")
+                    .env("LC_ALL", "en_US.UTF-8");
+                if let Some(pod_dir) = pod_bin.parent() {
+                    let current_path = std::env::var_os("PATH").unwrap_or_default();
+                    let mut paths: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
+                    if !paths.iter().any(|p| p == pod_dir) {
+                        paths.insert(0, pod_dir.to_path_buf());
+                        if let Ok(joined) = std::env::join_paths(&paths) {
+                            pod_cmd.env("PATH", joined);
+                        }
                     }
                 }
+                let output = pod_cmd.output().context("running `pod install`")?;
+                if output.status.success() {
+                    last_output = Some(output);
+                    break;
+                }
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let transient_net =
+                    combined.contains("curl: (18)") || combined.contains("curl: (56)");
+                last_output = Some(output);
+                if !transient_net || attempt == 3 {
+                    break;
+                }
+                println!(
+                    "`pod install` hit transient network transfer drop (attempt {attempt}/3); retrying..."
+                );
             }
-            let output = pod_cmd.output().context("running `pod install`")?;
+            let output = last_output.expect("pod install ran at least once");
             if !output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1202,7 +1596,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         .arg(format!("SYMROOT={}", build_products_root.display()))
         .arg(format!("OBJROOT={}", obj_root.display()))
         .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
-        if sdk == IosSdk::Simulator || team_id.is_none() {
+        if sdk == IosSdk::Simulator || args.team_id.is_none() {
             cmd.args([
                 "CODE_SIGNING_ALLOWED=NO",
                 "CODE_SIGNING_REQUIRED=NO",
@@ -1245,7 +1639,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         ])
         .arg(out_dir.join("DerivedData"))
         .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
-        if sdk == IosSdk::Simulator || team_id.is_none() {
+        if sdk == IosSdk::Simulator || args.team_id.is_none() {
             cmd.args([
                 "CODE_SIGNING_ALLOWED=NO",
                 "CODE_SIGNING_REQUIRED=NO",
@@ -1443,6 +1837,12 @@ struct IosCompiledManaged {
     packed_paths: Vec<String>,
     dll_paths: Vec<PathBuf>,
     root_assembly_names: Vec<String>,
+    /// Specific `(assembly, full_type_name)` entries to preserve in `GameTrimRoots.xml`
+    /// (scene/Resources `MonoBehaviour`s and `[RuntimeInitializeOnLoadMethod]` types) without
+    /// rooting entire third-party/package assemblies.
+    root_types: BTreeMap<String, BTreeSet<String>>,
+    /// Assemblies to scan for `[RuntimeInitializeOnLoadMethod]` at runtime.
+    initializer_assemblies: Vec<String>,
     facade_dir: Option<PathBuf>,
     script_map: BTreeMap<String, IosScriptEntry>,
 }
@@ -1546,6 +1946,27 @@ fn build_managed_ios_aot(
             xml_escape(root_asm)
         ));
     }
+
+    if !compiled.root_types.is_empty() {
+        let mut roots_xml = String::from("<linker>\n");
+        for (asm, types) in &compiled.root_types {
+            roots_xml.push_str(&format!("  <assembly fullname=\"{}\">\n", xml_escape(asm)));
+            for ty in types {
+                roots_xml.push_str(&format!(
+                    "    <type fullname=\"{}\" preserve=\"all\" />\n",
+                    xml_escape(ty)
+                ));
+            }
+            roots_xml.push_str("  </assembly>\n");
+        }
+        roots_xml.push_str("</linker>\n");
+        let roots_path = aot_work_dir.join("GameTrimRoots.xml");
+        fs::write(&roots_path, &roots_xml)?;
+        props.push_str(&format!(
+            "    <TrimmerRootDescriptor Include=\"{}\" />\n",
+            xml_escape(&roots_path.to_string_lossy())
+        ));
+    }
     props.push_str("  </ItemGroup>\n</Project>\n");
 
     let props_path = aot_work_dir.join("ios_game.props");
@@ -1553,18 +1974,39 @@ fn build_managed_ios_aot(
 
     let config = if release { "Release" } else { "Debug" };
     let rid = sdk.dotnet_rid();
+    let rooted_type_count: usize = compiled.root_types.values().map(BTreeSet::len).sum();
     println!(
-        "Compiling Zero-JIT .NET NativeAOT managed host ({rid}, {config}, {} rooted assembly/ies)...",
-        compiled.root_assembly_names.len()
+        "Compiling Zero-JIT .NET NativeAOT managed host ({rid}, {config}, {} rooted assembly/ies, {} rooted type(s))...",
+        compiled.root_assembly_names.len(),
+        rooted_type_count
     );
 
-    let output = Command::new(dotnet)
-        .arg("publish")
-        .arg(&host_csproj)
-        .args(["-r", rid, "-c", config, "-v", "minimal"])
-        .arg(format!("-p:UnboundIosPropsFile={}", props_path.display()))
-        .output()
-        .with_context(|| format!("running dotnet publish for {rid}"))?;
+    let run_publish = |disable_scanner: bool| -> Result<std::process::Output> {
+        let mut cmd = Command::new(dotnet);
+        cmd.arg("publish")
+            .arg(&host_csproj)
+            .args(["-r", rid, "-c", config, "-v", "minimal"])
+            .arg(format!("-p:UnboundIosPropsFile={}", props_path.display()));
+        if disable_scanner {
+            cmd.arg("-p:UnboundIosDisableScanner=true");
+        }
+        cmd.output()
+            .with_context(|| format!("running dotnet publish for {rid}"))
+    };
+
+    let mut output = run_publish(false)?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let is_scanner_bug = stdout.contains("ScannerFailedException")
+            || stderr.contains("ScannerFailedException")
+            || stdout.contains("not computed by the IL scanner")
+            || stderr.contains("not computed by the IL scanner");
+        if is_scanner_bug {
+            println!("NativeAOT IL scanner hit generic-vtable limit; retrying with --noscan...");
+            output = run_publish(true)?;
+        }
+    }
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2363,14 +2805,107 @@ fn invoke_ios_build_callbacks(
     Ok(resp.invoked)
 }
 
+fn is_test_or_editor_assembly(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "unityengine.testrunner"
+        || lower == "unityeditor.testrunner"
+        || lower == "nunit.framework"
+        || lower.starts_with("unityeditor.")
+        || lower.ends_with(".editor")
+        || lower.ends_with(".tests")
+        || lower.ends_with(".test")
+}
+
+fn collect_referenced_script_guids(project_root: &Path, scenes_out_dir: &Path) -> BTreeSet<String> {
+    let mut guids = BTreeSet::new();
+    let mut scan_yaml = |text: &str| {
+        let bytes = text.as_bytes();
+        let needle = b"guid:";
+        let mut i = 0;
+        while i + needle.len() < bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let mut j = i + needle.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                if j - start == 32
+                    && let Ok(s) = std::str::from_utf8(&bytes[start..j])
+                {
+                    guids.insert(s.to_ascii_lowercase());
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    // 1. Scan packed build scenes (`.unity` copied into `scenes_out_dir`).
+    if scenes_out_dir.is_dir() {
+        for entry in WalkDir::new(scenes_out_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("unity"))
+                && let Ok(text) = fs::read_to_string(entry.path())
+            {
+                scan_yaml(&text);
+            }
+        }
+    }
+
+    // 2. Scan prefabs & ScriptableObject `.asset` files in `Resources/` folders (outside `Editor/`).
+    let assets_dir = project_root.join("Assets");
+    if assets_dir.is_dir() {
+        for entry in WalkDir::new(&assets_dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(project_root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let segs: Vec<&str> = rel_str.split('/').collect();
+            if segs.iter().any(|s| s.eq_ignore_ascii_case("Editor"))
+                || !segs.iter().any(|s| s.eq_ignore_ascii_case("Resources"))
+            {
+                continue;
+            }
+            if entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    e.eq_ignore_ascii_case("prefab") || e.eq_ignore_ascii_case("asset")
+                })
+                && let Ok(text) = fs::read_to_string(entry.path())
+            {
+                scan_yaml(&text);
+            }
+        }
+    }
+    guids
+}
+
 fn compile_ios_scripts(
     project: &Project,
     out_dir: &Path,
+    scenes_out_dir: &Path,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
 ) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "iOS", &plugins)?;
     let mut result = IosCompiledManaged::default();
+    let mut initializer_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     // Build script GUID -> (assembly, namespace, class_name, execution_order) table from sources + .meta.
     for asm in &graph.assemblies {
@@ -2396,13 +2931,29 @@ fn compile_ios_scripts(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0) as i32;
             let stem = src.file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let (namespace, class_name) = fs::read_to_string(&src.file)
-                .ok()
-                .and_then(|text| unbound_project::script_class::script_class(&text, stem))
+            let source_text = fs::read_to_string(&src.file).ok();
+            let (namespace, class_name) = source_text
+                .as_deref()
+                .and_then(|text| unbound_project::script_class::script_class(text, stem))
                 .unwrap_or_else(|| (String::new(), stem.to_string()));
             if !class_name.is_empty() {
+                if source_text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("RuntimeInitializeOnLoadMethod"))
+                    && !is_test_or_editor_assembly(&asm.name)
+                {
+                    let full_name = if namespace.is_empty() {
+                        class_name.clone()
+                    } else {
+                        format!("{namespace}.{class_name}")
+                    };
+                    initializer_types
+                        .entry(asm.name.clone())
+                        .or_default()
+                        .insert(full_name);
+                }
                 result.script_map.insert(
-                    guid.to_string(),
+                    guid.to_ascii_lowercase(),
                     IosScriptEntry {
                         assembly: asm.name.clone(),
                         namespace,
@@ -2421,6 +2972,7 @@ fn compile_ios_scripts(
         unbound_project::CodeOptimization::Release,
     );
 
+    let mut compiled_assemblies: Vec<String> = Vec::new();
     if !request.assemblies.is_empty() {
         println!(
             "Compiling {} managed script assemblies for iOS...",
@@ -2464,32 +3016,97 @@ fn compile_ios_scripts(
                 && dll.is_file()
             {
                 let asm_simple = asm.name.strip_suffix(".dll").unwrap_or(&asm.name);
+                if is_test_or_editor_assembly(asm_simple) {
+                    continue;
+                }
                 let file_name = format!("{asm_simple}.dll");
                 let dest = out_dir.join(&file_name);
                 fs::copy(dll, &dest)?;
                 result.packed_paths.push(format!("managed/{file_name}"));
                 result.dll_paths.push(dest);
-                if !result.root_assembly_names.iter().any(|n| n == asm_simple) {
-                    result.root_assembly_names.push(asm_simple.to_string());
+                if !compiled_assemblies.iter().any(|n| n == asm_simple) {
+                    compiled_assemblies.push(asm_simple.to_string());
                 }
             }
         }
     }
 
+    // Copy runtime-compatible managed plugin DLLs as NativeAOT `<Reference>`s (trimmed unless
+    // reachable from game code), excluding analyzers, Editor-folder DLLs, and test frameworks.
     for plugin in &plugins {
-        if plugin.compatible_with("iOS") && plugin.file.is_file() {
-            let file_name = plugin.file_name();
-            if !file_name.is_empty() && !out_dir.join(file_name).exists() {
-                fs::create_dir_all(out_dir)?;
-                let dest = out_dir.join(file_name);
-                fs::copy(&plugin.file, &dest)?;
-                result.packed_paths.push(format!("managed/{file_name}"));
-                result.dll_paths.push(dest);
-                let simple = file_name.strip_suffix(".dll").unwrap_or(file_name);
-                if !result.root_assembly_names.iter().any(|n| n == simple) {
-                    result.root_assembly_names.push(simple.to_string());
+        if plugin.analyzer || !plugin.compatible_with("iOS") || !plugin.file.is_file() {
+            continue;
+        }
+        if plugin
+            .path
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests"))
+        {
+            continue;
+        }
+        let file_name = plugin.file_name();
+        let simple = file_name.strip_suffix(".dll").unwrap_or(file_name);
+        if file_name.is_empty() || is_test_or_editor_assembly(simple) {
+            continue;
+        }
+        if !out_dir.join(file_name).exists() {
+            fs::create_dir_all(out_dir)?;
+            let dest = out_dir.join(file_name);
+            fs::copy(&plugin.file, &dest)?;
+            result.packed_paths.push(format!("managed/{file_name}"));
+            result.dll_paths.push(dest);
+        }
+    }
+
+    // Choose NativeAOT trim roots:
+    // - Small projects (<= 8 compiled player assemblies): root all compiled assemblies directly.
+    // - Larger production projects: root `Assembly-CSharp*` directly and preserve specific
+    //   scene/Resources `MonoBehaviour` types + `[RuntimeInitializeOnLoadMethod]` types via
+    //   `GameTrimRoots.xml` so unused code in UPM/third-party packages is aggressively trimmed.
+    if compiled_assemblies.len() <= 8 {
+        result.root_assembly_names = compiled_assemblies.clone();
+        result.initializer_assemblies = compiled_assemblies;
+    } else {
+        let compiled_set: BTreeSet<&str> = compiled_assemblies.iter().map(String::as_str).collect();
+        let mut init_asms: BTreeSet<String> = BTreeSet::new();
+        for asm_name in &compiled_assemblies {
+            if asm_name == "Assembly-CSharp" || asm_name == "Assembly-CSharp-firstpass" {
+                result.root_assembly_names.push(asm_name.clone());
+                init_asms.insert(asm_name.clone());
+            }
+        }
+        let referenced_guids = collect_referenced_script_guids(&project.root, scenes_out_dir);
+        for guid in &referenced_guids {
+            if let Some(entry) = result.script_map.get(guid)
+                && compiled_set.contains(entry.assembly.as_str())
+                && !result.root_assembly_names.contains(&entry.assembly)
+            {
+                let full_name = if entry.namespace.is_empty() {
+                    entry.class_name.clone()
+                } else {
+                    format!("{}.{}", entry.namespace, entry.class_name)
+                };
+                result
+                    .root_types
+                    .entry(entry.assembly.clone())
+                    .or_default()
+                    .insert(full_name);
+                init_asms.insert(entry.assembly.clone());
+            }
+        }
+        for (asm_name, types) in initializer_types {
+            if compiled_set.contains(asm_name.as_str()) {
+                init_asms.insert(asm_name.clone());
+                if !result.root_assembly_names.contains(&asm_name) {
+                    result.root_types.entry(asm_name).or_default().extend(types);
                 }
             }
+        }
+        if result.root_assembly_names.is_empty() && result.root_types.is_empty() {
+            result.root_assembly_names = compiled_assemblies.clone();
+            result.initializer_assemblies = compiled_assemblies;
+        } else {
+            result.initializer_assemblies = init_asms.into_iter().collect();
         }
     }
     Ok(result)
@@ -2654,8 +3271,10 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 
     let mut has_swift = false;
     let mut header_dirs: BTreeSet<String> = [
+        "$(SRCROOT)".to_string(),
         "$(SRCROOT)/Classes".to_string(),
         "$(SRCROOT)/Classes/PluginBase".to_string(),
+        "$(SRCROOT)/Classes/PluginBase/Unity".to_string(),
         "$(SRCROOT)/Libraries/Plugins".to_string(),
     ]
     .into_iter()
@@ -2898,7 +3517,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         .map(|t| format!("\t\t\t\tDEVELOPMENT_TEAM = {};\n", pbx_quote(t)))
         .unwrap_or_default();
     let swift_settings = if has_swift {
-        "\t\t\t\tSWIFT_VERSION = 5.0;\n\t\t\t\tALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;\n"
+        "\t\t\t\tSWIFT_VERSION = 5.0;\n"
     } else {
         ""
     };
@@ -3113,6 +3732,8 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 			buildSettings = {{
 				CURRENT_PROJECT_VERSION = {build_number_q};
 {team_setting}{managed_preproc_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
+				GCC_PRECOMPILE_PREFIX_HEADER = YES;
+				GCC_PREFIX_HEADER = Classes/Prefix.pch;
 				HEADER_SEARCH_PATHS = {header_paths_pbx};
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3133,6 +3754,8 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 				CURRENT_PROJECT_VERSION = {build_number_q};
 				DEAD_CODE_STRIPPING = YES;
 {team_setting}{managed_preproc_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
+				GCC_PRECOMPILE_PREFIX_HEADER = YES;
+				GCC_PREFIX_HEADER = Classes/Prefix.pch;
 				HEADER_SEARCH_PATHS = {header_paths_pbx};
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3223,9 +3846,25 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 
 fn write_unity_ios_runtime_sources(xcode_dir: &Path) -> Result<()> {
     let classes_dir = xcode_dir.join("Classes");
-    let unity_headers_dir = classes_dir.join("PluginBase/Unity");
+    let plugin_base_dir = classes_dir.join("PluginBase");
+    let unity_headers_dir = plugin_base_dir.join("Unity");
+    let unity_fw_headers_dir = classes_dir.join("UnityFramework");
     fs::create_dir_all(&unity_headers_dir)?;
+    fs::create_dir_all(&unity_fw_headers_dir)?;
 
+    fs::write(classes_dir.join("Prefix.pch"), PREFIX_PCH)?;
+    fs::write(
+        plugin_base_dir.join("AppDelegateListener.h"),
+        APP_DELEGATE_LISTENER_H,
+    )?;
+    fs::write(
+        plugin_base_dir.join("LifeCycleListener.h"),
+        LIFE_CYCLE_LISTENER_H,
+    )?;
+    fs::write(
+        unity_fw_headers_dir.join("UnityFramework.h"),
+        UNITY_FRAMEWORK_H,
+    )?;
     fs::write(
         unity_headers_dir.join("IUnityInterface.h"),
         IUNITY_INTERFACE_H,
@@ -3249,6 +3888,93 @@ fn write_unity_ios_runtime_sources(xcode_dir: &Path) -> Result<()> {
     fs::write(classes_dir.join("main.mm"), MAIN_MM)?;
     Ok(())
 }
+
+const PREFIX_PCH: &str = r#"#ifndef UNBOUND_IOS_PREFIX_PCH
+#define UNBOUND_IOS_PREFIX_PCH
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
+
+typedef id<MTLDevice> MTLDeviceObject;
+typedef id<MTLCommandQueue> MTLCommandQueueObject;
+typedef id<MTLTexture> MTLTextureObject;
+#endif
+
+#endif
+"#;
+
+const APP_DELEGATE_LISTENER_H: &str = r#"#pragma once
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+extern NSString* const kUnityDidReceiveLocalNotification;
+extern NSString* const kUnityDidReceiveRemoteNotification;
+extern NSString* const kUnityDidRegisterForRemoteNotificationsWithDeviceToken;
+extern NSString* const kUnityDidFailToRegisterForRemoteNotificationsWithError;
+extern NSString* const kUnityOnOpenURL;
+extern NSString* const kUnityWillFinishLaunchingWithOptions;
+extern NSString* const kUnityDidFinishLaunchingWithOptions;
+
+@protocol AppDelegateListener <NSObject>
+@optional
+- (void)didReceiveLocalNotification:(NSNotification*)notification;
+- (void)didReceiveRemoteNotification:(NSNotification*)notification;
+- (void)didRegisterForRemoteNotificationsWithDeviceToken:(NSNotification*)notification;
+- (void)didFailToRegisterForRemoteNotificationsWithError:(NSNotification*)notification;
+- (void)onOpenURL:(NSNotification*)notification;
+- (void)applicationWillFinishLaunchingWithOptions:(NSNotification*)notification;
+- (void)applicationDidFinishLaunchingWithOptions:(NSNotification*)notification;
+@end
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void UnityRegisterAppDelegateListener(id<AppDelegateListener> obj);
+void UnityUnregisterAppDelegateListener(id<AppDelegateListener> obj);
+#ifdef __cplusplus
+}
+#endif
+"#;
+
+const LIFE_CYCLE_LISTENER_H: &str = r#"#pragma once
+#import <Foundation/Foundation.h>
+
+@protocol LifeCycleListener <NSObject>
+@optional
+- (void)didFinishLaunching:(NSNotification*)notification;
+- (void)didBecomeActive:(NSNotification*)notification;
+- (void)willResignActive:(NSNotification*)notification;
+- (void)didEnterBackground:(NSNotification*)notification;
+- (void)willEnterForeground:(NSNotification*)notification;
+- (void)willTerminate:(NSNotification*)notification;
+@end
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void UnityRegisterLifeCycleListener(id<LifeCycleListener> obj);
+void UnityUnregisterLifeCycleListener(id<LifeCycleListener> obj);
+#ifdef __cplusplus
+}
+#endif
+"#;
+
+const UNITY_FRAMEWORK_H: &str = r#"#pragma once
+#import <Foundation/Foundation.h>
+#import "../UnityAppController.h"
+
+@interface UnityFramework : NSObject
++ (instancetype)getInstance;
+- (UnityAppController*)appController;
+@end
+"#;
 
 const IUNITY_INTERFACE_H: &str = r#"#pragma once
 #include <stdint.h>
@@ -3397,8 +4123,11 @@ typedef struct IUnityGraphicsMetalV2 {
 const UNITY_APP_CONTROLLER_H: &str = r#"#pragma once
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
 #include "PluginBase/Unity/IUnityInterface.h"
 #include "PluginBase/Unity/IUnityGraphics.h"
+#import "PluginBase/AppDelegateListener.h"
+#import "PluginBase/LifeCycleListener.h"
 
 extern NSString* const kUnityDidFinishLaunchingNotification;
 extern NSString* const kUnityOnOpenURLNotification;
@@ -3430,6 +4159,14 @@ UNITY_INTERFACE_EXPORT UnityAppController* UnityGetAppDelegate(void);
 UNITY_INTERFACE_EXPORT UIWindow* UnityGetMainWindow(void);
 UNITY_INTERFACE_EXPORT UIViewController* UnityGetGLViewController(void);
 UNITY_INTERFACE_EXPORT UIView* UnityGetGLView(void);
+UNITY_INTERFACE_EXPORT id<MTLDevice> UnityGetMetalDevice(void);
+UNITY_INTERFACE_EXPORT int UnityIsPaused(void);
+UNITY_INTERFACE_EXPORT void UnityPause(int pause);
+extern BOOL _didResignActive;
+
+static inline UnityAppController* GetAppController(void) {
+    return UnityGetAppDelegate();
+}
 
 UNITY_INTERFACE_EXPORT void UnitySendMessage(const char* obj, const char* method, const char* msg);
 UNITY_INTERFACE_EXPORT void UnityRegisterRenderingPlugin(UnityPluginLoadFunc loadPlugin, UnityPluginUnloadFunc unloadPlugin);
@@ -3539,6 +4276,7 @@ UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
 "#;
 
 const UNITY_APP_CONTROLLER_MM: &str = r#"#import "UnityAppController.h"
+#import "UnityFramework/UnityFramework.h"
 #import <Metal/Metal.h>
 #import <TargetConditionals.h>
 #import <os/log.h>
@@ -3558,10 +4296,73 @@ void unbound_ios_managed_shutdown(void);
 NSString* const kUnityDidFinishLaunchingNotification = @"kUnityDidFinishLaunchingNotification";
 NSString* const kUnityOnOpenURLNotification = @"kUnityOnOpenURLNotification";
 NSString* const kUnityOnContinueUserActivityNotification = @"kUnityOnContinueUserActivityNotification";
+NSString* const kUnityDidReceiveLocalNotification = @"kUnityDidReceiveLocalNotification";
+NSString* const kUnityDidReceiveRemoteNotification = @"kUnityDidReceiveRemoteNotification";
+NSString* const kUnityDidRegisterForRemoteNotificationsWithDeviceToken = @"kUnityDidRegisterForRemoteNotificationsWithDeviceToken";
+NSString* const kUnityDidFailToRegisterForRemoteNotificationsWithError = @"kUnityDidFailToRegisterForRemoteNotificationsWithError";
+NSString* const kUnityOnOpenURL = @"kUnityOnOpenURL";
+NSString* const kUnityWillFinishLaunchingWithOptions = @"kUnityWillFinishLaunchingWithOptions";
+NSString* const kUnityDidFinishLaunchingWithOptions = @"kUnityDidFinishLaunchingWithOptions";
 
 static Class s_appControllerClass = nil;
 static __weak UnityAppController* s_appController = nil;
+static id<MTLDevice> s_metalDevice = nil;
+static int s_unityPaused = 0;
 static os_log_t s_unboundLog = nil;
+BOOL _didResignActive = NO;
+
+@implementation UnityFramework
++ (instancetype)getInstance {
+    static UnityFramework* shared = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        shared = [[UnityFramework alloc] init];
+    });
+    return shared;
+}
+- (UnityAppController*)appController {
+    return UnityGetAppDelegate();
+}
+@end
+
+static void UnboundRegisterNotificationSelector(id obj, NSString* name, SEL sel) {
+    if (obj != nil && [obj respondsToSelector:sel]) {
+        [[NSNotificationCenter defaultCenter] addObserver:obj selector:sel name:name object:nil];
+    }
+}
+
+extern "C" void UnityRegisterAppDelegateListener(id<AppDelegateListener> obj) {
+    if (obj == nil) return;
+    UnboundRegisterNotificationSelector(obj, kUnityDidReceiveLocalNotification, @selector(didReceiveLocalNotification:));
+    UnboundRegisterNotificationSelector(obj, kUnityDidReceiveRemoteNotification, @selector(didReceiveRemoteNotification:));
+    UnboundRegisterNotificationSelector(obj, kUnityDidRegisterForRemoteNotificationsWithDeviceToken, @selector(didRegisterForRemoteNotificationsWithDeviceToken:));
+    UnboundRegisterNotificationSelector(obj, kUnityDidFailToRegisterForRemoteNotificationsWithError, @selector(didFailToRegisterForRemoteNotificationsWithError:));
+    UnboundRegisterNotificationSelector(obj, kUnityOnOpenURL, @selector(onOpenURL:));
+    UnboundRegisterNotificationSelector(obj, kUnityWillFinishLaunchingWithOptions, @selector(applicationWillFinishLaunchingWithOptions:));
+    UnboundRegisterNotificationSelector(obj, kUnityDidFinishLaunchingWithOptions, @selector(applicationDidFinishLaunchingWithOptions:));
+}
+
+extern "C" void UnityUnregisterAppDelegateListener(id<AppDelegateListener> obj) {
+    if (obj != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:obj];
+    }
+}
+
+extern "C" void UnityRegisterLifeCycleListener(id<LifeCycleListener> obj) {
+    if (obj == nil) return;
+    UnboundRegisterNotificationSelector(obj, UIApplicationDidFinishLaunchingNotification, @selector(didFinishLaunching:));
+    UnboundRegisterNotificationSelector(obj, UIApplicationDidBecomeActiveNotification, @selector(didBecomeActive:));
+    UnboundRegisterNotificationSelector(obj, UIApplicationWillResignActiveNotification, @selector(willResignActive:));
+    UnboundRegisterNotificationSelector(obj, UIApplicationDidEnterBackgroundNotification, @selector(didEnterBackground:));
+    UnboundRegisterNotificationSelector(obj, UIApplicationWillEnterForegroundNotification, @selector(willEnterForeground:));
+    UnboundRegisterNotificationSelector(obj, UIApplicationWillTerminateNotification, @selector(willTerminate:));
+}
+
+extern "C" void UnityUnregisterLifeCycleListener(id<LifeCycleListener> obj) {
+    if (obj != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:obj];
+    }
+}
 
 static void UnboundNativeOsLogSink(int32_t level, const char* msg) {
     if (msg == NULL) {
@@ -3717,6 +4518,30 @@ extern "C" UIView* UnityGetGLView(void) {
     return UnityGetAppDelegate().unityView;
 }
 
+extern "C" id<MTLDevice> UnityGetMetalDevice(void) {
+    if (s_metalDevice == nil) {
+        s_metalDevice = MTLCreateSystemDefaultDevice();
+    }
+    return s_metalDevice;
+}
+
+extern "C" int UnityIsPaused(void) {
+    return s_unityPaused;
+}
+
+extern "C" void UnityPause(int pause) {
+    s_unityPaused = pause ? 1 : 0;
+    if (s_unityPaused) {
+        unbound_ios_pause();
+    } else {
+        unbound_ios_resume();
+    }
+    UnityAppController* ctrl = UnityGetAppDelegate();
+    if (ctrl != nil && [ctrl respondsToSelector:@selector(setPaused:)]) {
+        [(id)ctrl setPaused:s_unityPaused != 0];
+    }
+}
+
 @implementation UnityMetalView
 
 + (Class)layerClass {
@@ -3849,10 +4674,25 @@ extern "C" UIView* UnityGetGLView(void) {
 @implementation UnityAppController
 
 - (BOOL)application:(UIApplication*)application
+    willFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id>*)launchOptions {
+    (void)application;
+    s_appController = self;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:kUnityWillFinishLaunchingWithOptions
+                      object:self
+                    userInfo:launchOptions];
+    return YES;
+}
+
+- (BOOL)application:(UIApplication*)application
     didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id>*)launchOptions {
     s_appController = self;
     (void)s_retainedUnityAbiSymbols;
     unbound_ios_set_native_log_sink(&UnboundNativeOsLogSink);
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:kUnityDidFinishLaunchingWithOptions
+                      object:self
+                    userInfo:launchOptions];
 
 #if defined(UNBOUND_IOS_HAS_MANAGED) && UNBOUND_IOS_HAS_MANAGED
     UnboundIosManagedHooks managedHooks;
@@ -3968,15 +4808,23 @@ extern "C" UIView* UnityGetGLView(void) {
     }
 }
 
+- (void)setPaused:(BOOL)paused {
+    self.displayLink.paused = paused;
+}
+
 - (void)applicationDidBecomeActive:(UIApplication*)application {
     (void)application;
+    _didResignActive = NO;
     unbound_ios_lifecycle_event(UNBOUND_LIFECYCLE_DID_BECOME_ACTIVE, NULL);
-    unbound_ios_resume();
-    self.displayLink.paused = NO;
+    if (!s_unityPaused) {
+        unbound_ios_resume();
+        self.displayLink.paused = NO;
+    }
 }
 
 - (void)applicationWillResignActive:(UIApplication*)application {
     (void)application;
+    _didResignActive = YES;
     unbound_ios_lifecycle_event(UNBOUND_LIFECYCLE_WILL_RESIGN_ACTIVE, NULL);
     self.displayLink.paused = YES;
     unbound_ios_pause();
@@ -4131,6 +4979,29 @@ fn package_ipa(app_dir: &Path, ipa_path: &Path) -> Result<()> {
         }
     }
     zip.finish()?;
+    Ok(())
+}
+
+fn copy_dir_skip_meta(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| n.ends_with(".meta") || n == ".DS_Store")
+        {
+            continue;
+        }
+        let dst_path = dst.join(name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_skip_meta(&src_path, &dst_path)?;
+        } else if ft.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
     Ok(())
 }
 
@@ -4624,5 +5495,86 @@ SpriteRenderer:
         let umesh = crate::build_ios_assets::encode_umesh(&verts, &[0, 1, 2]);
         assert_eq!(&umesh[..4], b"UMSH");
         assert_eq!(umesh.len(), 16 + 3 * 48 + 3 * 4);
+    }
+
+    #[test]
+    fn scans_upm_packages_for_edm4u_pods_and_native_plugins() {
+        let dir = std::env::temp_dir().join(format!("unbound-ios-upm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pkg_root = dir.join("Library/PackageCache/com.example.sdk@1.0.0");
+        fs::create_dir_all(pkg_root.join("Editor")).unwrap();
+        fs::create_dir_all(pkg_root.join("Runtime/Plugins/iOS")).unwrap();
+        fs::create_dir_all(pkg_root.join("Tests/iOS")).unwrap();
+
+        fs::write(
+            pkg_root.join("Editor/SdkDependencies.xml"),
+            r#"<dependencies><iosPods><iosPod name="ExampleSdkPod" version="2.3.0" minTargetSdk="14.0" /></iosPods></dependencies>"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Runtime/Plugins/iOS/ExampleBridge.mm"),
+            "extern \"C\" void example_bridge(void) {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Tests/iOS/IgnoredTestBridge.mm"),
+            "extern \"C\" void ignored_test(void) {}\n",
+        )
+        .unwrap();
+
+        let pkg = unbound_project::packages::Package {
+            name: "com.example.sdk".into(),
+            version: "1.0.0".into(),
+            source: unbound_project::packages::PackageSource::Registry,
+            root: pkg_root,
+            testable: false,
+        };
+
+        let edm = scan_edm4u_ios_pods_with_packages(&dir, std::slice::from_ref(&pkg)).unwrap();
+        assert!(edm.pods.contains_key("ExampleSdkPod"));
+        assert_eq!(edm.pods["ExampleSdkPod"].version.as_deref(), Some("2.3.0"));
+        assert_eq!(edm.effective_deployment_target("13.0"), "14.0");
+
+        let plugins =
+            scan_ios_plugins_with_packages(&dir, std::slice::from_ref(&pkg), IosSdk::Device)
+                .unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(
+            plugins[0].rel_path,
+            "Packages/com.example.sdk/Runtime/Plugins/iOS/ExampleBridge.mm"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_sources_include_unity_plugin_headers_and_pause_abi() {
+        let dir = std::env::temp_dir().join(format!("unbound-ios-hdrs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_unity_ios_runtime_sources(&dir).unwrap();
+
+        assert!(dir.join("Classes/Prefix.pch").is_file());
+        assert!(
+            dir.join("Classes/PluginBase/AppDelegateListener.h")
+                .is_file()
+        );
+        assert!(dir.join("Classes/PluginBase/LifeCycleListener.h").is_file());
+        assert!(
+            dir.join("Classes/UnityFramework/UnityFramework.h")
+                .is_file()
+        );
+
+        let header = fs::read_to_string(dir.join("Classes/UnityAppController.h")).unwrap();
+        assert!(header.contains("UnityPause"));
+        assert!(header.contains("UnityIsPaused"));
+        assert!(header.contains("_didResignActive"));
+        assert!(header.contains("UnityGetMetalDevice"));
+        assert!(header.contains("GetAppController"));
+
+        assert!(is_test_or_editor_assembly("UnityEngine.TestRunner"));
+        assert!(is_test_or_editor_assembly("nunit.framework"));
+        assert!(is_test_or_editor_assembly("Example.Editor"));
+        assert!(!is_test_or_editor_assembly("Assembly-CSharp"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
