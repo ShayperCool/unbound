@@ -1185,12 +1185,51 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     // 8. Compile & link the iOS `.app` bundle via `xcodebuild`.
     let build_products_root = out_dir.join("BuildProducts");
     let obj_root = out_dir.join("BuildIntermediates");
-    let mut cmd = Command::new("xcodebuild");
+    let mut products_dir = build_products_root.join(sdk.build_products_subdir(config_name));
+
+    let run_target_build = |proj_rel: &str, target_name: &str| -> Result<()> {
+        let mut cmd = Command::new("xcodebuild");
+        cmd.args([
+            "-project",
+            proj_rel,
+            "-target",
+            target_name,
+            "-sdk",
+            sdk.xcode_sdk_name(),
+            "-configuration",
+            config_name,
+        ])
+        .arg(format!("SYMROOT={}", build_products_root.display()))
+        .arg(format!("OBJROOT={}", obj_root.display()))
+        .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
+        if sdk == IosSdk::Simulator || team_id.is_none() {
+            cmd.args([
+                "CODE_SIGNING_ALLOWED=NO",
+                "CODE_SIGNING_REQUIRED=NO",
+                "CODE_SIGN_IDENTITY=",
+            ]);
+        }
+        cmd.arg("build").current_dir(&xcode_dir);
+        let output = cmd.output().context("running xcodebuild")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            bail!(
+                "xcodebuild ({proj_rel} / {target_name}) failed ({}):\n{}\n{}",
+                output.status,
+                tail_lines(&stdout, 60),
+                tail_lines(&stderr, 60)
+            );
+        }
+        Ok(())
+    };
+
     if use_workspace {
         let destination = match sdk {
             IosSdk::Simulator => "generic/platform=iOS Simulator",
             IosSdk::Device => "generic/platform=iOS",
         };
+        let mut cmd = Command::new("xcodebuild");
         cmd.args([
             "-workspace",
             "Unity-iPhone.xcworkspace",
@@ -1204,54 +1243,54 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             config_name,
             "-derivedDataPath",
         ])
-        .arg(out_dir.join("DerivedData"));
-    } else {
-        cmd.args([
-            "-project",
-            "Unity-iPhone.xcodeproj",
-            "-target",
-            "Unity-iPhone",
-            "-sdk",
-            sdk.xcode_sdk_name(),
-            "-configuration",
-            config_name,
-        ])
-        .arg(format!("SYMROOT={}", build_products_root.display()))
-        .arg(format!("OBJROOT={}", obj_root.display()));
-    }
-    cmd.args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
-    if sdk == IosSdk::Simulator || team_id.is_none() {
-        cmd.args([
-            "CODE_SIGNING_ALLOWED=NO",
-            "CODE_SIGNING_REQUIRED=NO",
-            "CODE_SIGN_IDENTITY=",
-        ]);
-    }
-    cmd.arg("build").current_dir(&xcode_dir);
+        .arg(out_dir.join("DerivedData"))
+        .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
+        if sdk == IosSdk::Simulator || team_id.is_none() {
+            cmd.args([
+                "CODE_SIGNING_ALLOWED=NO",
+                "CODE_SIGNING_REQUIRED=NO",
+                "CODE_SIGN_IDENTITY=",
+            ]);
+        }
+        cmd.arg("build").current_dir(&xcode_dir);
 
-    println!(
-        "Invoking xcodebuild ({}, {config_name})...",
-        sdk.xcode_sdk_name()
-    );
-    let output = cmd.output().context("running xcodebuild")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!(
-            "xcodebuild failed ({}):\n{}\n{}",
-            output.status,
-            tail_lines(&stdout, 60),
-            tail_lines(&stderr, 60)
+        println!(
+            "Invoking xcodebuild -workspace Unity-iPhone.xcworkspace ({}, {config_name})...",
+            sdk.xcode_sdk_name()
         );
-    }
-
-    let products_dir = if use_workspace {
-        out_dir
-            .join("DerivedData/Build/Products")
-            .join(sdk.build_products_subdir(config_name))
+        let output = cmd.output().context("running xcodebuild -workspace")?;
+        if output.status.success() {
+            products_dir = out_dir
+                .join("DerivedData/Build/Products")
+                .join(sdk.build_products_subdir(config_name));
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let missing_dest = output.status.code() == Some(70)
+                && (stderr.contains("Unable to find a destination")
+                    || stderr.contains("Found no destinations"));
+            if missing_dest && xcode_dir.join("Pods/Pods.xcodeproj").is_dir() {
+                println!(
+                    "Xcode scheme destination unavailable for this SDK runtime; building Pods-Unity-iPhone + Unity-iPhone targets directly..."
+                );
+                run_target_build("Pods/Pods.xcodeproj", "Pods-Unity-iPhone")?;
+                run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
+            } else {
+                bail!(
+                    "xcodebuild failed ({}):\n{}\n{}",
+                    output.status,
+                    tail_lines(&stdout, 60),
+                    tail_lines(&stderr, 60)
+                );
+            }
+        }
     } else {
-        build_products_root.join(sdk.build_products_subdir(config_name))
-    };
+        println!(
+            "Invoking xcodebuild ({}, {config_name})...",
+            sdk.xcode_sdk_name()
+        );
+        run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
+    }
     let built_app = products_dir.join(format!("{product_name}.app"));
     let built_app = if built_app.is_dir() {
         built_app

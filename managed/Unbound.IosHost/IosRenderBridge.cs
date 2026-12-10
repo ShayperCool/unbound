@@ -186,6 +186,7 @@ namespace Unbound.IosHost
         internal static void LoadAssetIndex(string dataDir)
         {
             Reset();
+            RegisterBuiltinIosShaders();
             EnsureSpriteQuadMesh();
 
             string indexPath = Path.Combine(dataDir, "unbound", "assets", "index.json");
@@ -281,6 +282,26 @@ namespace Unbound.IosHost
             }
         }
 
+        static void RegisterBuiltinIosShaders()
+        {
+            static void Ensure(string name, int queue)
+            {
+                if (Shader.Find(name) == null)
+                    Shader.Register(Shader.Create(name, queue));
+            }
+            Ensure("Standard", 2000);
+            Ensure("Unlit/Texture", 2000);
+            Ensure("Unlit/Color", 2000);
+            Ensure("Unlit/Transparent", 3000);
+            Ensure("Sprites/Default", 3000);
+            Ensure("UI/Default", 3000);
+            Ensure("Mobile/Diffuse", 2000);
+            Ensure("Legacy Shaders/Diffuse", 2000);
+            Ensure("Universal Render Pipeline/Lit", 2000);
+            Ensure("Universal Render Pipeline/Simple Lit", 2000);
+            Ensure("Universal Render Pipeline/Unlit", 2000);
+        }
+
         internal static Mesh ResolveMesh(string guid, long fileId)
         {
             // Unity built-in primitive meshes (unity default resources: 0000000000000000e000000000000000).
@@ -344,7 +365,9 @@ namespace Unbound.IosHost
                 return null;
             if (info.ManagedMaterial == null)
             {
-                var shader = Shader.Find(info.ShaderName) ?? Shader.Find("Standard");
+                var shader = Shader.Find(info.ShaderName)
+                    ?? Shader.Find("Standard")
+                    ?? Shader.Create(string.IsNullOrEmpty(info.ShaderName) ? "Standard" : info.ShaderName, info.AlphaBlend ? 3000 : 2000);
                 var mat = new Material(shader);
                 mat.name = info.Name;
                 mat.color = info.Color;
