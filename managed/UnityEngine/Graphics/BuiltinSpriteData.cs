@@ -29,8 +29,24 @@ namespace Unbound.Runtime
         /// Texture2D loader, with the sampler of its record (`m_TextureSettings`: filter mode,
         /// anisotropic level, mip bias, wrap modes). Null, with an error naming it, when its record
         /// or its pixels cannot be read or it is not the texture the profile's table names.</summary>
+        static Texture2D s_AndroidWhiteTexture;
+
+        static Texture2D AndroidWhiteTexture(string name)
+        {
+            if (s_AndroidWhiteTexture != null) return s_AndroidWhiteTexture;
+            var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false) { name = string.IsNullOrEmpty(name) ? "UnityWhite" : name };
+            var px = new Color32[16];
+            for (int i = 0; i < px.Length; i++) px[i] = new Color32(255, 255, 255, 255);
+            tex.SetPixels32(px);
+            tex.Apply(false, false);
+            tex.IsPersistentAsset = true;
+            s_AndroidWhiteTexture = tex;
+            return tex;
+        }
+
         internal static Texture2D LoadTexture(string guid, long fileId, string name)
         {
+            if (ProjectInfo.IsAndroidPlayer) return AndroidWhiteTexture(name);
             var identity = Identity("Texture2D", guid, fileId, name);
             if (!Native.IsReady)
             {
@@ -131,6 +147,20 @@ namespace Unbound.Runtime
         /// queue (none is guessed), malformed data, or no host.</summary>
         internal static Material LoadMaterial(string guid, long fileId, string name)
         {
+            if (ProjectInfo.IsAndroidPlayer)
+            {
+                string shaderName = name switch
+                {
+                    "Sprites-Default" => "Sprites/Default",
+                    "Sprites-Mask" => "Sprites/Mask",
+                    "Default-UI-Material" or "UI-Default" => "UI/Default",
+                    _ => "Standard",
+                };
+                var shader = Shader.Find(shaderName) ?? Shader.Find("UI/Default") ?? Shader.Find("Standard");
+                var mat = shader != null ? new Material(shader) { name = name } : new Material { name = name };
+                mat.IsPersistentAsset = true;
+                return mat;
+            }
             var identity = Identity("Material", guid, fileId, name);
             if (!Native.IsReady)
             {
@@ -181,6 +211,25 @@ namespace Unbound.Runtime
         /// error naming it, when the record cannot be read or is not supported.</summary>
         internal static Sprite LoadSprite(string guid, long fileId, string name)
         {
+            if (ProjectInfo.IsAndroidPlayer)
+            {
+                var tex = AndroidWhiteTexture("UISprite");
+                var sprite = Sprite.FromImport(
+                    tex,
+                    string.IsNullOrEmpty(name) ? "UISprite" : name,
+                    new Rect(0f, 0f, tex.width, tex.height),
+                    new Vector2(0.5f, 0.5f),
+                    Vector4.zero,
+                    100f,
+                    0,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null);
+                sprite.IsPersistentAsset = true;
+                return sprite;
+            }
             var identity = Identity("Sprite", guid, fileId, name);
             if (!Native.IsReady)
             {

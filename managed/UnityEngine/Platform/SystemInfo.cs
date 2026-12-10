@@ -214,11 +214,14 @@ namespace UnityEngine
         /// <summary>As the Editor words it: <c>Mac OS X 26.6.2</c> (NSProcessInfo on macOS,
         /// tests/projects/macsysinfo), <c>Linux 7.0 Ubuntu 26.04 64bit</c> (measured:
         /// tests/projects/appfacts).</summary>
-        public static string operatingSystem => Compat.MacSystemInfoMeasured
-            ? (Unbound.Runtime.MachineIdentity.MacHost?.OperatingSystem ?? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}")
-            : OperatingSystem.IsMacOS()
-                ? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}"
-                : Unbound.Runtime.MachineIdentity.LinuxOperatingSystem();
+        public static string operatingSystem =>
+            ProjectInfo.IsAndroidPlayer && !string.IsNullOrEmpty(Unbound.Runtime.MachineIdentity.AndroidOperatingSystem)
+                ? Unbound.Runtime.MachineIdentity.AndroidOperatingSystem
+                : Compat.MacSystemInfoMeasured
+                    ? (Unbound.Runtime.MachineIdentity.MacHost?.OperatingSystem ?? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}")
+                    : OperatingSystem.IsMacOS()
+                        ? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}"
+                        : Unbound.Runtime.MachineIdentity.LinuxOperatingSystem();
         public static OperatingSystemFamily operatingSystemFamily =>
             OperatingSystem.IsMacOS() ? OperatingSystemFamily.MacOSX :
             OperatingSystem.IsWindows() ? OperatingSystemFamily.Windows : OperatingSystemFamily.Linux;
@@ -299,6 +302,8 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("GetDeviceModel");
+                if (ProjectInfo.IsAndroidPlayer && !string.IsNullOrEmpty(Unbound.Runtime.MachineIdentity.AndroidDeviceModel))
+                    return Unbound.Runtime.MachineIdentity.AndroidDeviceModel;
                 return Compat.MacSystemInfoMeasured
                     ? (Unbound.Runtime.MachineIdentity.MacHost?.DeviceModel ?? "")
                     : s_DeviceModel.Value;
@@ -306,7 +311,7 @@ namespace UnityEngine
         }
         static readonly Lazy<string> s_DeviceModel = new Lazy<string>(() =>
             OperatingSystem.IsMacOS() ? Unbound.Runtime.MachineIdentity.MacSysctlString("hw.model") ?? "PC" : "PC");
-        public static DeviceType deviceType => DeviceType.Desktop;
+        public static DeviceType deviceType => ProjectInfo.IsAndroidPlayer ? DeviceType.Handheld : DeviceType.Desktop;
         [Unbound.EditorFaithful("measured: tests/projects/platform")]
         public static bool supportsAccelerometer => false;
         [Unbound.EditorFaithful("measured: tests/projects/platform")]

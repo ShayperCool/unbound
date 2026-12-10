@@ -1449,6 +1449,11 @@ namespace Unbound.Runtime
             if (file.Objects.TryGetValue(fileId, out var obj)) return Reloaded(obj);
             if (file.UnloadedObjects != null && file.UnloadedObjects.ContainsKey(fileId))
                 return Reloaded(ReloadUnloadedObject(file, fileId));
+            // On standalone Android player, ScriptedImporter assets (e.g. custom text/cert
+            // extensions) are packed without Editor ScriptedImporter fileIDs.
+            if (ProjectInfo.IsAndroidPlayer && file.MainObject != null
+                && (expected == null || expected.IsInstanceOfType(file.MainObject)))
+                return Reloaded(file.MainObject);
             return null;
         }
 

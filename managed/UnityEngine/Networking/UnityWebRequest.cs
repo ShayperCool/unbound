@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -51,6 +52,8 @@ namespace UnityEngine.Networking
         [global::System.NonSerialized] internal CertificateHandler m_CertificateHandler;
         int m_Timeout;
         int m_RedirectLimit = 32;
+        readonly ConcurrentQueue<Action> m_PendingMainThread = new ConcurrentQueue<Action>();
+        int m_IsDonePolls;
         bool m_UseHttpContinue = true;
         bool m_SuppressErrorsToConsole;
         bool m_Sent;
@@ -262,7 +265,15 @@ namespace UnityEngine.Networking
 
         // ------------------------------------------------------------------ state
 
-        public bool isDone => m_Done;
+        public bool isDone
+        {
+            get
+            {
+                if (!m_Done && m_Sent && PlayerLoopDriver.IsMainThread && ++m_IsDonePolls > 1)
+                    DrainMainThread();
+                return m_Done;
+            }
+        }
 
         public Result result => m_Result;
 
@@ -511,12 +522,25 @@ namespace UnityEngine.Networking
 
         sealed class DownloadRejectedException : Exception { }
 
+        void EnqueueMainThread(Action action)
+        {
+            m_PendingMainThread.Enqueue(action);
+            PlayerLoopDriver.RunOnMainThread(DrainMainThread);
+        }
+
+        internal void DrainMainThread()
+        {
+            if (!PlayerLoopDriver.IsMainThread) return;
+            while (m_PendingMainThread.TryDequeue(out var action))
+                action();
+        }
+
         // Await each main-thread delivery before reusing the read buffer. This also bounds memory
         // while the player loop is paused and prevents callbacks overtaking headers or completion.
         async Task OnMainThreadAsync(Action action, CancellationToken token)
         {
             var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            PlayerLoopDriver.RunOnMainThread(() =>
+            EnqueueMainThread(() =>
             {
                 try
                 {
@@ -569,7 +593,7 @@ namespace UnityEngine.Networking
         /// <summary>Complete handler processing before the operation's completion event.</summary>
         void Finish(Result result, string error)
         {
-            PlayerLoopDriver.RunOnMainThread(() =>
+            EnqueueMainThread(() =>
             {
                 // Abort can arrive after the worker queued success, but before this frame runs it.
                 if (m_Aborted)

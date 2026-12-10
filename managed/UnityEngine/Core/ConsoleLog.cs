@@ -101,6 +101,7 @@ namespace Unbound.Runtime
 
         static bool Read()
         {
+            if (UnityEngine.ProjectInfo.IsAndroidPlayer) return false;
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string file = OperatingSystem.IsMacOS()
                 ? System.IO.Path.Combine(home, "Library", "Unity", "licenses", "UnityEntitlementLicense.xml")

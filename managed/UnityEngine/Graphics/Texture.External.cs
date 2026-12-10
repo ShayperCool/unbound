@@ -56,6 +56,13 @@ namespace UnityEngine
                 ? m_ExternalTexture : NativePlugins.TexturePointer(handle, false);
         }
 
+        internal void ClearExternalTexture()
+        {
+            m_ExternalActive = false;
+            m_ExternalBound = false;
+            m_ExternalTexture = IntPtr.Zero;
+        }
+
         internal void CheckExternalCpu(string api, string type = null)
         {
             if (m_ExternalActive)

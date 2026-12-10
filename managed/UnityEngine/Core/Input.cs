@@ -674,6 +674,16 @@ namespace UnityEngine
         // "Horizontal" both drive it).
         static readonly Dictionary<string, List<AxisState>> s_Axes = new Dictionary<string, List<AxisState>>();
         static readonly List<Touch> s_Touches = new List<Touch>();
+        static readonly List<Touch> s_AndroidTouches = new List<Touch>();
+        static bool s_HasAndroidTouches;
+
+        /// <summary>Updates the frame's native Android touch list from `Unbound.AndroidHost`.</summary>
+        internal static void SetAndroidTouches(ReadOnlySpan<Touch> touches)
+        {
+            s_HasAndroidTouches = true;
+            s_AndroidTouches.Clear();
+            for (int i = 0; i < touches.Length; i++) s_AndroidTouches.Add(touches[i]);
+        }
         static Vector2 s_TouchStart;
         static bool s_SimulatedTouchDown;
 
@@ -892,6 +902,11 @@ namespace UnityEngine
         static void UpdateSimulatedTouch()
         {
             s_Touches.Clear();
+            if (s_HasAndroidTouches)
+            {
+                for (int i = 0; i < s_AndroidTouches.Count; i++) s_Touches.Add(s_AndroidTouches[i]);
+                return;
+            }
             if (!SimulateTouchWithMouse) return;
             // A touch begins with a press and ends with the next release: a click within a frame
             // begins it and the next frame ends it; a button released and pressed again within a
@@ -1100,7 +1115,7 @@ namespace UnityEngine
         [Unbound.EditorFaithful("measured: tests/projects/gamepad (the Editor always has a mouse)")]
         public static bool mousePresent => true;
         public static bool simulateMouseWithTouches { get; set; } = true;
-        public static bool touchSupported => SimulateTouchWithMouse;
+        public static bool touchSupported => ProjectInfo.IsAndroidPlayer || SimulateTouchWithMouse;
         public static bool multiTouchEnabled { get; set; } = true;
         [Unbound.EditorFaithful("measured: tests/projects/gamepad")]
         public static bool touchPressureSupported { get { if (Compat.MacPenMeasured) MainThreadCheck.Check("get_touchPressureSupported"); return false; } }

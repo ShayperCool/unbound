@@ -66,9 +66,10 @@ namespace Unbound.Runtime
             TextAsset asset;
             string name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
             long size = new System.IO.FileInfo(info.File).Length;
-            bool manifest = UnityEditor.AssetDatabase.ImporterOf(info.Path) == "PackageManifestImporter";
-            // Every import starts with OnPreprocessAsset.
-            UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "text", info.Guid);
+            bool manifest = !ProjectInfo.IsAndroidPlayer && UnityEditor.AssetDatabase.ImporterOf(info.Path) == "PackageManifestImporter";
+            // Every import starts with OnPreprocessAsset (Editor only).
+            if (!ProjectInfo.IsAndroidPlayer)
+                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "text", info.Guid);
             using (ObjectRegistry.AsAssets())
             {
                 asset = manifest ? new UnityEditorInternal.PackageManifest(info.File, name, size) : new TextAsset(info.File, name, size);
@@ -143,7 +144,7 @@ namespace Unbound.Runtime
         /// SubShader's declared tag is not known.</summary>
         static LoadedFile ImportShader(AssetDatabaseRuntime.AssetInfo info)
         {
-            if (Compat.AssetPostprocessorParityMeasured)
+            if (!ProjectInfo.IsAndroidPlayer && Compat.AssetPostprocessorParityMeasured)
                 UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "shader", info.Guid);
             Shader shader;
             using (ObjectRegistry.AsAssets())
@@ -310,7 +311,8 @@ namespace Unbound.Runtime
         static LoadedFile ImportTexture(AssetDatabaseRuntime.AssetInfo info)
         {
             var name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
-            UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "texture", info.Guid);
+            if (!ProjectInfo.IsAndroidPlayer)
+                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "texture", info.Guid);
             // Imported again in place: under the loaded texture's handle.
             ulong handle = AssetDatabaseRuntime.TextureImportHandle(info.Guid);
             if (!Native.ImportTexture(handle, info.Guid, out var imported))
@@ -370,7 +372,8 @@ namespace Unbound.Runtime
                     using (Unbound.Runtime.Log.PlayModeStep())
                         UnityEngine.U2D.SpriteAtlasPacking.Apply(sprite, info.Guid, fileId);
                 }
-            UnityEditor.AssetPostprocessing.PostprocessTexture(info.Path, texture, sprites.ToArray());
+            if (!ProjectInfo.IsAndroidPlayer)
+                UnityEditor.AssetPostprocessing.PostprocessTexture(info.Path, texture, sprites.ToArray());
             return file;
         }
 
