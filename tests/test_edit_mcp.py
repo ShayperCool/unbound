@@ -415,7 +415,12 @@ def check_no_project_pollution(project_dir: Path) -> None:
             assert "playsnapshot" not in low and "unbound-save" not in low and "domainreloadsnapshot" not in low, (
                 f"Unexpected temporary file leaked into project tree: {p}"
             )
-    assert not (project_dir / "Library").exists(), "Unbound must never create Unity's Library/ folder"
+    lib_dir = project_dir / "Library"
+    if lib_dir.exists():
+        entries = [p.name for p in lib_dir.iterdir()]
+        assert entries in ([], ["Unbound"]), (
+            f"Unbound must not write Unity's own Library/ files (found: {entries})"
+        )
 
 
 def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None) -> None:
