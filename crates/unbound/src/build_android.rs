@@ -490,6 +490,15 @@ struct PackManifest {
     native_plugins: Vec<String>,
     preloaded_plugins: Vec<String>,
     assets: Vec<String>,
+    asset_index: Vec<PackedAssetEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedAssetEntry {
+    guid: String,
+    unity_path: String,
+    pack_path: String,
+    kind: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -503,6 +512,8 @@ struct PackedScene {
 struct PackedAssembly {
     name: String,
     pack_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_guid: Option<String>,
     scripts: Vec<PackedScript>,
 }
 
@@ -595,7 +606,13 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
 
     // Shared CoreCLR host (started lazily at most once per process for callbacks + script compile).
     let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
-    let callbacks_state = prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?;
+    let mut _callback_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
+    let callbacks_state = prepare_editor_build_callbacks(
+        &project,
+        args,
+        &mut managed_runtime,
+        &mut _callback_native_api,
+    )?;
     if callbacks_state.has_preprocess() {
         let rt = ensure_managed_runtime(&mut managed_runtime)?;
         let invoked = invoke_build_callbacks(
@@ -660,6 +677,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     } else {
         compile_android_scripts_and_facades(
             &project,
+            args.release,
             &unbound_assets.join("game"),
             &unbound_assets.join("facades"),
             &mut managed_runtime,
@@ -693,7 +711,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     stage_ndk_cpp_shared_if_needed(&toolchain, &abis, &lib_stage, &plugins)?;
 
     // 4. Pack reachable build scenes + assets (never copying .meta or Editor/).
-    let (packed_scenes, packed_assets, clear_color) =
+    let (packed_scenes, packed_assets, asset_index, clear_color) =
         pack_reachable_scenes_and_assets(&project, &unbound_assets)?;
 
     let graphics_apis = resolve_android_graphics_apis(settings);
@@ -722,6 +740,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         native_plugins: plugin_so_names.into_iter().collect(),
         preloaded_plugins: plugins.preloaded_native_libs.iter().cloned().collect(),
         assets: packed_assets,
+        asset_index,
     };
     fs::write(
         unbound_assets.join("manifest.json"),
@@ -730,7 +749,8 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
 
     // 5. Stage base resources (`strings.xml`) and Java compatibility layer (`com.unity3d.player.*`
     //    + `com.unbound.android.UnboundProxyHandler` + project `.java` sources).
-    let screen_orientation = android_screen_orientation(settings.default_orientation);
+    let screen_orientation =
+        android_screen_orientation(settings.default_orientation, settings.autorotate);
     let res_stage = stage.join("res");
     fs::create_dir_all(res_stage.join("values"))?;
     fs::write(
@@ -1204,6 +1224,7 @@ fn prepare_editor_build_callbacks(
     project: &Project,
     args: &AndroidBuildArgs,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+    native_api_slot: &mut Option<Box<unbound_runtime::native_api::NativeApi>>,
 ) -> Result<BuildCallbacksState> {
     if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
         return Ok(BuildCallbacksState::default());
@@ -1235,6 +1256,23 @@ fn prepare_editor_build_callbacks(
         request.assemblies.len()
     );
     let runtime = ensure_managed_runtime(runtime_slot)?;
+    if native_api_slot.is_none() {
+        let _runtime_state = unbound_runtime::state::initialize(project)?;
+        let api = Box::new(unbound_runtime::native_api::api());
+        type InitNativeFn =
+            unsafe extern "C" fn(*const unbound_runtime::native_api::NativeApi) -> i32;
+        let init_fn: InitNativeFn = unsafe {
+            runtime.function(
+                "Unbound.Host.BuildCallbacksHost, Unbound.Host",
+                "InitializeNative",
+            )?
+        };
+        let rc = unsafe { init_fn(&*api) };
+        if rc != 0 {
+            bail!("BuildCallbacksHost.InitializeNative failed with code {rc}");
+        }
+        *native_api_slot = Some(api);
+    }
     let facade_dir = unbound_project::cache_root()
         .join("facades")
         .join(project.version.to_string());
@@ -1246,12 +1284,45 @@ fn prepare_editor_build_callbacks(
             "outputDir": facade_dir,
         }),
     )?;
+    let mut scripts_by_asm: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    for graph_asm in &graph.assemblies {
+        let mut entries = Vec::new();
+        for src in &graph_asm.sources {
+            let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
+            let Some(guid) = fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|t| parse_meta_guid(&t))
+            else {
+                continue;
+            };
+            let class = fs::read_to_string(&src.file)
+                .ok()
+                .and_then(|text| unbound_project::script_class::script_class(&text, stem));
+            let (namespace, class_name) = match class {
+                Some((ns, name)) => (Some(ns), name),
+                None => (None, stem.to_string()),
+            };
+            entries.push(json!({
+                "className": class_name,
+                "guid": guid.to_string(),
+                "namespace": namespace,
+                "fileName": stem,
+            }));
+        }
+        scripts_by_asm.insert(graph_asm.name.clone(), entries);
+    }
+
     let prep: BuildCallbacksPrepareResponse = runtime.call(
         "prepare-build-callbacks",
         &json!({
             "compilation": request,
             "release": project.version.to_string(),
             "facadeDir": facades["outputDir"],
+            "unboundDir": project.unbound_dir(),
+            "scripts": scripts_by_asm,
         }),
     )?;
     if prep.failed > 0 {
@@ -1451,6 +1522,7 @@ fn publish_android_managed_runtime(
 
 fn compile_android_scripts_and_facades(
     project: &Project,
+    is_release: bool,
     game_out_dir: &Path,
     facades_out_dir: &Path,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
@@ -1484,12 +1556,22 @@ fn compile_android_scripts_and_facades(
 
     let mut packed_assemblies = Vec::new();
     if !graph.assemblies.is_empty() {
-        let request = project.compile_request(
+        let mut request = project.compile_request(
             &graph,
             CompileMode::Player,
-            false,
-            unbound_project::CodeOptimization::Release,
+            !is_release,
+            if is_release {
+                unbound_project::CodeOptimization::Release
+            } else {
+                unbound_project::CodeOptimization::Debug
+            },
         );
+        if is_release {
+            // Unity Release Android builds do not define `DEVELOPMENT_BUILD`.
+            for asm in &mut request.assemblies {
+                asm.defines.retain(|d| d != "DEVELOPMENT_BUILD");
+            }
+        }
         if !request.assemblies.is_empty() {
             println!(
                 "Compiling {} managed script assemblies for Android...",
@@ -1553,6 +1635,7 @@ fn compile_android_scripts_and_facades(
                     packed_assemblies.push(PackedAssembly {
                         name: asm.name.clone(),
                         pack_path: format!("game/{file_name}"),
+                        plugin_guid: None,
                         scripts,
                     });
                 }
@@ -1560,9 +1643,10 @@ fn compile_android_scripts_and_facades(
         }
     }
 
-    // Also copy Android-compatible precompiled managed plugin DLLs.
+    // Also copy Android-compatible precompiled managed plugin DLLs (skipping Editor/test DLLs).
     for plugin in &plugins {
         if plugin.compatible_with("Android")
+            && !is_editor_path(&plugin.file)
             && plugin
                 .file
                 .extension()
@@ -1570,14 +1654,27 @@ fn compile_android_scripts_and_facades(
                 .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
             && let Some(name) = plugin.file.file_name()
         {
-            fs::create_dir_all(game_out_dir)?;
             let name_str = name.to_string_lossy().into_owned();
+            let lower = name_str.to_ascii_lowercase();
+            if lower == "nunit.framework.dll"
+                || lower.ends_with(".editor.dll")
+                || lower.starts_with("unityeditor")
+            {
+                continue;
+            }
+            fs::create_dir_all(game_out_dir)?;
             fs::copy(&plugin.file, game_out_dir.join(&name_str))?;
             let asm_name = name_str.trim_end_matches(".dll").to_string();
+            let plugin_meta = PathBuf::from(format!("{}.meta", plugin.file.display()));
+            let plugin_guid = fs::read_to_string(&plugin_meta)
+                .ok()
+                .and_then(|t| parse_meta_guid(&t))
+                .map(|g| g.to_string());
             if !packed_assemblies.iter().any(|a| a.name == asm_name) {
                 packed_assemblies.push(PackedAssembly {
                     name: asm_name,
                     pack_path: format!("game/{name_str}"),
+                    plugin_guid,
                     scripts: Vec::new(),
                 });
             }
@@ -1590,7 +1687,12 @@ fn compile_android_scripts_and_facades(
 fn pack_reachable_scenes_and_assets(
     project: &Project,
     unbound_assets: &Path,
-) -> Result<(Vec<PackedScene>, Vec<String>, [f32; 4])> {
+) -> Result<(
+    Vec<PackedScene>,
+    Vec<String>,
+    Vec<PackedAssetEntry>,
+    [f32; 4],
+)> {
     let mut scene_paths: Vec<String> = project
         .settings
         .build_scenes
@@ -1650,20 +1752,29 @@ fn pack_reachable_scenes_and_assets(
         });
     }
 
-    // Build GUID -> relative asset path map from Assets/ (skipping Editor/ and .meta).
+    // Build GUID <-> asset path maps from Assets/ and resolved non-built-in packages
+    // (skipping Editor/, Tests/, Samples/, and .meta).
     let mut guid_map: BTreeMap<Guid, PathBuf> = BTreeMap::new();
+    let mut path_to_guid: BTreeMap<PathBuf, Guid> = BTreeMap::new();
+    let mut path_to_unity: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut resources_files: Vec<PathBuf> = Vec::new();
+    let mut scan_roots: Vec<(PathBuf, String)> = Vec::new();
     let assets_root = project.root.join("Assets");
     if assets_root.is_dir() {
-        for entry in WalkDir::new(&assets_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        scan_roots.push((assets_root, "Assets".to_string()));
+    }
+    for pkg in &project.packages {
+        if pkg.source != unbound_project::packages::PackageSource::BuiltIn && pkg.root.is_dir() {
+            scan_roots.push((pkg.root.clone(), format!("Packages/{}", pkg.name)));
+        }
+    }
+    for (scan_root, unity_prefix) in &scan_roots {
+        for entry in WalkDir::new(scan_root).into_iter().filter_map(|e| e.ok()) {
             if !entry.file_type().is_file() {
                 continue;
             }
             let p = entry.path();
-            if is_editor_path(p) {
+            if is_editor_path(p) || is_test_or_sample_path(p) {
                 continue;
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1672,11 +1783,28 @@ fn pack_reachable_scenes_and_assets(
                     && let Some(guid) = parse_meta_guid(&meta_text)
                 {
                     let asset_path = PathBuf::from(p.to_string_lossy().trim_end_matches(".meta"));
-                    if asset_path.is_file() && !is_excluded_runtime_asset(&asset_path) {
-                        guid_map.insert(guid, asset_path);
+                    if asset_path.is_file()
+                        && !is_excluded_runtime_asset(&asset_path)
+                        && let Ok(rel) = asset_path.strip_prefix(scan_root)
+                    {
+                        let unity_path = format!(
+                            "{unity_prefix}/{}",
+                            rel.to_string_lossy().replace('\\', "/")
+                        );
+                        guid_map.insert(guid, asset_path.clone());
+                        path_to_guid.insert(asset_path.clone(), guid);
+                        path_to_unity.insert(asset_path, unity_path);
                     }
                 }
-            } else if is_resources_path(p) && !is_excluded_runtime_asset(p) {
+            } else if (is_resources_path(p) || is_streaming_assets_path(p))
+                && !is_excluded_runtime_asset(p)
+                && let Ok(rel) = p.strip_prefix(scan_root)
+            {
+                let unity_path = format!(
+                    "{unity_prefix}/{}",
+                    rel.to_string_lossy().replace('\\', "/")
+                );
+                path_to_unity.entry(p.to_path_buf()).or_insert(unity_path);
                 resources_files.push(p.to_path_buf());
             }
         }
@@ -1689,20 +1817,33 @@ fn pack_reachable_scenes_and_assets(
         .collect();
     let mut packed_set: BTreeSet<PathBuf> = BTreeSet::new();
     let mut packed_assets = Vec::new();
+    let mut asset_index = Vec::new();
 
     while let Some(asset_path) = queue.pop() {
         if !packed_set.insert(asset_path.clone()) {
             continue;
         }
-        let Ok(rel) = asset_path.strip_prefix(&project.root) else {
+        let unity_path = if let Some(u) = path_to_unity.get(&asset_path) {
+            u.clone()
+        } else if let Ok(rel) = asset_path.strip_prefix(&project.root) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
             continue;
         };
-        let pack_rel = format!("assets/{}", rel.to_string_lossy().replace('\\', "/"));
+        let pack_rel = format!("assets/{unity_path}");
         let dest = unbound_assets.join(&pack_rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::copy(&asset_path, &dest)?;
+        if let Some(guid) = path_to_guid.get(&asset_path) {
+            asset_index.push(PackedAssetEntry {
+                guid: guid.to_string(),
+                unity_path,
+                pack_path: pack_rel.clone(),
+                kind: packed_asset_kind(&asset_path).to_string(),
+            });
+        }
         packed_assets.push(pack_rel);
 
         // Follow transitive YAML references (prefabs, materials, scriptable objects).
@@ -1724,7 +1865,46 @@ fn pack_reachable_scenes_and_assets(
     }
 
     packed_assets.sort();
-    Ok((packed_scenes, packed_assets, clear_color))
+    asset_index.sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
+    Ok((packed_scenes, packed_assets, asset_index, clear_color))
+}
+
+fn is_streaming_assets_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("StreamingAssets"))
+    })
+}
+
+fn packed_asset_kind(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(
+            "prefab" | "mat" | "asset" | "unity" | "controller" | "anim" | "overridecontroller"
+            | "physicmaterial" | "physicsmaterial2d" | "mixer" | "spriteatlas" | "spriteatlasv2"
+            | "lighting" | "rendertexture" | "flare" | "guiskin" | "terrainlayer" | "playable"
+            | "signal" | "mask" | "brush" | "cubemap",
+        ) => "yaml",
+        Some(
+            "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "psd" | "tif" | "tiff" | "exr" | "hdr"
+            | "webp",
+        ) => "texture",
+        Some(
+            "txt" | "json" | "xml" | "bytes" | "yaml" | "yml" | "csv" | "html" | "htm" | "fnt"
+            | "md",
+        ) => "text",
+        Some("shader" | "cginc" | "hlsl" | "compute") => "shader",
+        Some("wav" | "ogg" | "mp3" | "aiff" | "aif" | "flac") => "audio",
+        Some("ttf" | "otf") => "font",
+        Some("fbx" | "obj" | "dae" | "3ds" | "blend" | "glb" | "gltf") => "model",
+        Some("cs") => "script",
+        _ => "other",
+    }
 }
 
 fn is_editor_path(path: &Path) -> bool {
@@ -1732,6 +1912,17 @@ fn is_editor_path(path: &Path) -> bool {
         c.as_os_str()
             .to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("Editor"))
+    })
+}
+
+fn is_test_or_sample_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str().to_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("Tests")
+                || s.eq_ignore_ascii_case("Samples")
+                || s.eq_ignore_ascii_case("Samples~")
+                || s.eq_ignore_ascii_case("Documentation~")
+        })
     })
 }
 
@@ -1846,13 +2037,38 @@ fn sanitize_package_name(raw: &str) -> String {
     segments.join(".")
 }
 
-fn android_screen_orientation(default_orientation: i64) -> &'static str {
+fn android_screen_orientation(default_orientation: i64, autorotate: [bool; 4]) -> &'static str {
     match default_orientation {
         0 => "portrait",
         1 => "reversePortrait",
         2 => "reverseLandscape",
         3 => "landscape",
-        _ => "fullSensor",
+        _ => {
+            let [portrait, upside_down, landscape_right, landscape_left] = autorotate;
+            let any_portrait = portrait || upside_down;
+            let any_landscape = landscape_right || landscape_left;
+            match (any_portrait, any_landscape) {
+                (false, true) => {
+                    if landscape_left && landscape_right {
+                        "sensorLandscape"
+                    } else if landscape_right {
+                        "reverseLandscape"
+                    } else {
+                        "landscape"
+                    }
+                }
+                (true, false) => {
+                    if portrait && upside_down {
+                        "sensorPortrait"
+                    } else if upside_down {
+                        "reversePortrait"
+                    } else {
+                        "portrait"
+                    }
+                }
+                _ => "fullSensor",
+            }
+        }
     }
 }
 
