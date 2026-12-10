@@ -1181,7 +1181,7 @@ namespace Unbound.Runtime
                     GfxStream.DrawSetup(new DrawSetup { Instances = 1, Args = command.indirectArgsBufferHandle.value, Offset = command.indirectArgsBufferOffset, Indexed = true });
                     Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                     if (srpSetPassKey != 0) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(srpSetPassKey);
-                    GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties);
+                    GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties, immutableProperties: ReferenceEquals(properties, item.Properties));
                     return;
                 }
                 case CommandKind.ProceduralIndirect:
@@ -1197,7 +1197,7 @@ namespace Unbound.Runtime
                     GfxStream.DrawSetup(setup);
                     Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                     if (srpSetPassKey != 0) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(srpSetPassKey);
-                    GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties);
+                    GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties, immutableProperties: ReferenceEquals(properties, item.Properties));
                     return;
                 }
                 case CommandKind.Procedural:
@@ -1247,7 +1247,7 @@ namespace Unbound.Runtime
                 Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(trisPerInstance * instances, vertsPerInstance * instances);
                 if (srpSetPassKey != 0) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(srpSetPassKey);
-                GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties);
+                GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties, immutableProperties: ReferenceEquals(properties, item.Properties));
             }
         }
     }

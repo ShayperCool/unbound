@@ -64,6 +64,46 @@ impl DotsLayout {
             || name.starts_with("UnityDOTSInstancing_")
     }
 
+    /// Whether a cbuffer is the `UnityInstancingDOTS_InstanceVisibility` visibility array block.
+    pub fn is_visibility_block(name: &str) -> bool {
+        name == VISIBILITY_BLOCK
+    }
+
+    /// Whether a cbuffer is a `UnityDOTSInstancing_*` metadata block.
+    pub fn is_metadata_block(name: &str) -> bool {
+        name.starts_with("UnityDOTSInstancing_")
+    }
+
+    /// Writes only the metadata uniforms belonging to the byte range
+    /// `[binding_offset .. binding_offset + binding_size)` into a zeroed binding slice `out`.
+    pub fn write_metadata_in_binding(
+        &self,
+        binding_offset: u32,
+        binding_size: u32,
+        overrides: &[(PropName, PropertyValue)],
+        out: &mut [u8],
+    ) {
+        if self.metadata.is_empty() {
+            return;
+        }
+        let end = binding_offset.saturating_add(binding_size);
+        for (name, value) in overrides {
+            if let PropertyValue::Int(v) = value
+                && let Some(offsets) = self.metadata_by_key.get(name)
+            {
+                let bytes = (*v as u32).to_le_bytes();
+                for &offset in offsets {
+                    if offset >= binding_offset && offset + 4 <= end {
+                        let local = (offset - binding_offset) as usize;
+                        if let Some(slot) = out.get_mut(local..local + 4) {
+                            slot.copy_from_slice(&bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a uniform name is written per draw by the DOTS metadata path (must stay per-draw).
     pub fn is_metadata_uniform(name: &str) -> bool {
         metadata_property(name).is_some()
@@ -234,19 +274,22 @@ pub fn write_mapped(
     out: &mut [u8],
     map: impl Fn(u32) -> Option<usize>,
 ) {
-    write_mapped_to(layout, draw, visible, overrides, out, map);
+    write_mapped_to(layout, draw, visible, overrides, false, out, map);
 }
 
 /// Like [`write_mapped`], writing into any [`ByteWriter`] (CPU slice or mapped GPU staging buffer).
+/// When `skip_metadata` is true, standalone metadata bindings were already written/cached during
+/// uniform packing and only visibility / instance-data blocks are written here.
 pub(crate) fn write_mapped_to<W: ByteWriter + ?Sized>(
     layout: &DotsLayout,
     draw: &DotsDraw,
     visible: &[u32],
     overrides: &[(PropName, PropertyValue)],
+    skip_metadata: bool,
     out: &mut W,
     map: impl Fn(u32) -> Option<usize>,
 ) {
-    if !layout.metadata.is_empty() {
+    if !skip_metadata && !layout.metadata.is_empty() {
         for (offset, _) in &layout.metadata {
             if let Some(at) = map(*offset) {
                 put(out, at, 0);

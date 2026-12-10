@@ -321,6 +321,7 @@ namespace UnityEngine.Rendering
             {
                 if (m_WithVisibility.TryGetValue(visible.value, out var kept) && kept.Version == Version) return kept.Properties;
                 var properties = kept.Properties ?? new Dictionary<int, object>();
+                if (kept.Properties != null) Unbound.Runtime.GfxStream.InvalidateDrawPropertyReuse();
                 properties.Clear();
                 foreach (var pair in Properties) properties[pair.Key] = pair.Value;
                 properties[Unbound.Runtime.BatchCulling.IndirectVisibilityId] = visible;
@@ -436,6 +437,7 @@ namespace UnityEngine.Rendering
             batch.Offset = offset;
             batch.Window = window;
             batch.Version++;
+            Unbound.Runtime.GfxStream.InvalidateDrawPropertyReuse();
             // The buffer by its handle, as unity_DOTSInstanceData (a byte address buffer, or the
             // constant buffer the window is read from).
             batch.Properties[Unbound.Runtime.BatchCulling.InstanceDataId] = handle;

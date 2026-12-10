@@ -33,6 +33,15 @@ struct BindingPlan {
     /// True if any uniform in this binding varies per draw (per-draw builtins, instanced
     /// properties, per-draw derived values, or DOTS instancing blocks).
     has_per_draw_builtin: bool,
+    /// True if this binding contains any DOTS instancing block or metadata uniform (must not
+    /// share slots through the generic identity-model binding cache).
+    is_dots_written: bool,
+    /// True if this binding holds solely `UnityInstancingDOTS_InstanceVisibility` and no other
+    /// uniforms, allowing compact per-draw allocation sized to the active visibility prefix.
+    is_standalone_dots_visibility: bool,
+    /// True if this binding holds solely a `UnityDOTSInstancing_*` metadata cbuffer and only
+    /// scalar DOTS metadata uniforms, allowing submission-scoped deduplication by property range.
+    is_standalone_dots_metadata: bool,
     /// True if any uniform in this binding depends on camera/projection/screen/time state.
     has_camera_builtin: bool,
     /// True if any uniform in this binding derives `_TexelSize` (depends on texture sizes).
@@ -94,6 +103,10 @@ struct ProgramBindings {
     override_bits: [u64; 8],
     /// Upper-bound byte allocation for one draw of this program (sum of aligned binding sizes).
     max_draw_bytes: usize,
+    /// True when every DOTS metadata uniform in this program resides in a binding with
+    /// `is_standalone_dots_metadata == true` (allowing `write_dots` to skip metadata writes
+    /// once `push_with_hints` has populated/reused those bindings).
+    all_dots_metadata_standalone: bool,
 }
 
 impl ProgramBindings {
@@ -109,6 +122,9 @@ impl ProgramBindings {
                     blocks: Vec::new(),
                     arrays: Vec::new(),
                     has_per_draw_builtin: false,
+                    is_dots_written: false,
+                    is_standalone_dots_visibility: false,
+                    is_standalone_dots_metadata: false,
                     has_camera_builtin: false,
                     has_texel_size: false,
                     has_main_tex_derived: false,
@@ -123,6 +139,9 @@ impl ProgramBindings {
                 blocks: Vec::new(),
                 arrays: Vec::new(),
                 has_per_draw_builtin: false,
+                is_dots_written: false,
+                is_standalone_dots_visibility: false,
+                is_standalone_dots_metadata: false,
                 has_camera_builtin: false,
                 has_texel_size: false,
                 has_main_tex_derived: false,
@@ -146,9 +165,10 @@ impl ProgramBindings {
         for (i, block) in program.blocks.iter().enumerate() {
             if let Some(k) = binding_for(&bindings, block.offset) {
                 bindings[k].blocks.push(i as u32);
-                if super::dots::DotsLayout::uses_block(&block.name)
-                    || GpuInstancingLayout::uses_block(&block.name)
-                {
+                if super::dots::DotsLayout::uses_block(&block.name) {
+                    bindings[k].has_per_draw_builtin = true;
+                    bindings[k].is_dots_written = true;
+                } else if GpuInstancingLayout::uses_block(&block.name) {
                     bindings[k].has_per_draw_builtin = true;
                 }
             }
@@ -253,11 +273,12 @@ impl ProgramBindings {
                         Source::Named => {}
                     }
                 }
-                if u.name == SPRITE_COLOR
-                    || program.instanced_properties.contains(&u.name)
-                    || super::dots::DotsLayout::is_metadata_uniform(&u.name)
-                {
+                if u.name == SPRITE_COLOR || program.instanced_properties.contains(&u.name) {
                     b.has_per_draw_builtin = true;
+                }
+                if super::dots::DotsLayout::is_metadata_uniform(&u.name) {
+                    b.has_per_draw_builtin = true;
+                    b.is_dots_written = true;
                 }
                 if let Some(base) = u
                     .name
@@ -323,6 +344,44 @@ impl ProgramBindings {
             override_dense.clear();
         }
 
+        for (k, b) in bindings.iter_mut().enumerate() {
+            if b.blocks.len() == 1 {
+                let bi = b.blocks[0] as usize;
+                let block = &program.blocks[bi];
+                if block.offset == b.offset && block.size == b.size {
+                    if super::dots::DotsLayout::is_visibility_block(&block.name)
+                        && program.uniforms.iter().enumerate().all(|(i, u)| {
+                            uniform_binding[i] as usize != k
+                                || u.name == "unity_DOTSVisibleInstances"
+                        })
+                    {
+                        b.is_standalone_dots_visibility = true;
+                    } else if super::dots::DotsLayout::is_metadata_block(&block.name)
+                        && program.uniforms.iter().enumerate().all(|(i, u)| {
+                            uniform_binding[i] as usize != k
+                                || (u.count == 1
+                                    && u.rows * u.columns == 1
+                                    && super::dots::DotsLayout::is_metadata_uniform(&u.name))
+                        })
+                    {
+                        b.is_standalone_dots_metadata = true;
+                    }
+                }
+            }
+        }
+        let all_dots_metadata_standalone = program.uniforms.iter().enumerate().all(|(i, u)| {
+            if u.count == 1
+                && u.rows * u.columns == 1
+                && super::dots::DotsLayout::is_metadata_uniform(&u.name)
+            {
+                bindings
+                    .get(uniform_binding[i] as usize)
+                    .is_some_and(|b| b.is_standalone_dots_metadata)
+            } else {
+                true
+            }
+        });
+
         let max_draw_bytes = bindings
             .iter()
             .map(|b| binding_alloc_size(b.size))
@@ -342,6 +401,7 @@ impl ProgramBindings {
             override_list: override_list.into_boxed_slice(),
             override_bits,
             max_draw_bytes,
+            all_dots_metadata_standalone,
         }
     }
 
@@ -1109,6 +1169,24 @@ struct UniformCaches {
     empty_slot: Option<u32>,
     /// Reusable per-draw scratch of `(override_index, OverrideTarget)` populated in one pass.
     override_scratch: Vec<(u32, OverrideTarget)>,
+    /// Extra tail bytes required on the GPU uniform buffer so compactly packed standalone DOTS
+    /// visibility bindings at the end of the buffer still satisfy `offset + binding_size <= size`.
+    max_tail_pad: u64,
+    /// Submission-scoped deduplication for standalone `UnityDOTSInstancing_*` metadata bindings
+    /// keyed by `(program_id, binding_index, props_start, props_len) -> byte offset`.
+    shared_dots_metadata: HashMap<(u32, u8, u32, u32), u32>,
+    last_dots_metadata: Option<((u32, u8, u32, u32), u32)>,
+}
+
+/// Optional per-draw hints for DOTS instancing uniform packing.
+#[derive(Clone, Copy, Debug)]
+pub struct DotsPushHint {
+    /// Active visibility prefix (`uint4` elements) read by this draw (`4` for indirect draws,
+    /// `visible.len().max(4)` for direct draws).
+    pub vis_elements: usize,
+    /// Submission-scoped `draw.properties` arena range `(start, len)` when the overrides slice
+    /// directly aliases that range, enabling standalone DOTS metadata binding deduplication.
+    pub props_range: Option<(u32, u32)>,
 }
 
 impl UniformCaches {
@@ -1141,6 +1219,9 @@ impl UniformCaches {
         self.last_binding_template = [None; MAX_UNIFORM_BINDINGS];
         self.template_data.clear();
         self.empty_slot = None;
+        self.max_tail_pad = 0;
+        self.shared_dots_metadata.clear();
+        self.last_dots_metadata = None;
     }
 }
 
@@ -2034,14 +2115,15 @@ impl CompiledPrograms {
         values: &DrawValues,
         block: Option<&MaterialBlock>,
     ) -> DrawOffsets {
-        self.push_with_hints(id, values, block, 0, true, false)
+        self.push_with_hints(id, values, block, 0, true, false, None)
     }
 
     /// Like [`Self::push`], using a non-zero `camera_revision` to skip redundant `CameraInput`
     /// comparisons, `has_constant_buffers` to skip cbuffer lookup callbacks when none are bound,
-    /// and `allow_identity_cache` to enable identity-model per-draw uniform deduplication when no
-    /// post-push in-place writer (`write_dots`, `write_instanced_batch`) will mutate the returned
-    /// dynamic offsets.
+    /// `allow_identity_cache` to enable identity-model per-draw uniform deduplication on bindings
+    /// that are not written post-push, and `dots_hint` for compact visibility allocation and
+    /// standalone DOTS metadata deduplication.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_with_hints(
         &mut self,
         id: u32,
@@ -2050,6 +2132,7 @@ impl CompiledPrograms {
         camera_revision: u64,
         has_constant_buffers: bool,
         allow_identity_cache: bool,
+        dots_hint: Option<DotsPushHint>,
     ) -> DrawOffsets {
         let idx = id as usize;
         if !self.used_mask[idx] {
@@ -2063,18 +2146,19 @@ impl CompiledPrograms {
             camera_revision,
         );
         let gpu = &self.programs[idx];
-        let allow_identity =
-            allow_identity_cache && !gpu.dots.instanced() && !gpu.has_instancing_keyword;
+        let allow_identity = allow_identity_cache && !gpu.has_instancing_keyword;
         push_program_uniforms_with_hints(
             id,
             &gpu.program,
             &gpu.plan,
             &gpu.bindings,
+            &gpu.dots,
             block,
             values,
             cam,
             has_constant_buffers,
             allow_identity,
+            dots_hint,
             &mut self.caches,
         )
     }
@@ -2236,6 +2320,7 @@ impl CompiledPrograms {
     /// `offsets` ([`super::dots::write_mapped`]). Returns the batch buffer's window to copy into
     /// the frame's uniform buffer, in uniform buffer mode ([`super::dots::window_mapped`]): the
     /// destination byte offset, the buffer's byte offset and the bytes.
+    #[allow(clippy::too_many_arguments)]
     pub fn write_dots(
         &mut self,
         id: u32,
@@ -2244,8 +2329,10 @@ impl CompiledPrograms {
         visible: &[u32],
         overrides: &[(PropName, PropertyValue)],
         buffer_size: u64,
+        metadata_prewritten: bool,
     ) -> Option<(u64, u64, u64)> {
         let gpu = &self.programs[id as usize];
+        let skip_metadata = metadata_prewritten && gpu.bindings.all_dots_metadata_standalone;
         if let Some(active) = self.caches.mapped_active.as_mut() {
             let base = active.dst_offset as usize;
             let mut slice = active.view.as_mut().expect("active mapped view").slice(..);
@@ -2254,6 +2341,7 @@ impl CompiledPrograms {
                 draw,
                 visible,
                 overrides,
+                skip_metadata,
                 &mut slice,
                 |logical| {
                     gpu.bindings
@@ -2263,11 +2351,12 @@ impl CompiledPrograms {
             );
         } else {
             let base = self.caches.fallback_dst_offset as usize;
-            super::dots::write_mapped(
+            super::dots::write_mapped_to(
                 &gpu.dots,
                 draw,
                 visible,
                 overrides,
+                skip_metadata,
                 &mut self.caches.data[..],
                 |logical| {
                     gpu.bindings
@@ -2364,7 +2453,11 @@ impl CompiledPrograms {
         if self.used_list.is_empty() {
             return None;
         }
-        let bytes = self.caches.total_len().max(DRAW_SLOT);
+        let bytes = self
+            .caches
+            .total_len()
+            .saturating_add(self.caches.max_tail_pad)
+            .max(DRAW_SLOT);
         let max_size = device.limits().max_buffer_size;
         let mut invalidated = draws_gen != self.last_draws_gen;
         let should_shrink = self.buffer.as_ref().is_some_and(|b| {
@@ -3911,11 +4004,13 @@ fn push_program_uniforms_with_hints(
     program: &Compiled,
     plan: &[Source],
     layout: &ProgramBindings,
+    dots: &super::dots::DotsLayout,
     block: Option<&MaterialBlock>,
     values: &DrawValues,
     cam: &CachedCamera,
     has_constant_buffers: bool,
     allow_identity_cache: bool,
+    dots_hint: Option<DotsPushHint>,
     caches: &mut UniformCaches,
 ) -> DrawOffsets {
     use std::hash::{Hash, Hasher};
@@ -4006,6 +4101,53 @@ fn push_program_uniforms_with_hints(
         };
         let alloc = binding_alloc_size(bp.size);
 
+        // Fast path 0a: standalone DOTS visibility array — allocate only the active prefix
+        // (`max(4, visible.len()) * 16` rounded to `DRAW_SLOT`) instead of zero-copying all 16 KB.
+        // The GPU uniform buffer reserves `max_tail_pad` bytes at the end so every binding's
+        // `dynamic_offset + bp.size <= buffer.size()` remains valid.
+        if bp.is_standalone_dots_visibility
+            && let Some(hint) = dots_hint
+        {
+            let used_bytes = hint.vis_elements.saturating_mul(16).min(bp.size as usize);
+            let compact_alloc = binding_alloc_size(used_bytes as u32).min(alloc);
+            offsets[k] = sink.append_zeroes(compact_alloc);
+            shared_mask |= bit;
+            caches.max_tail_pad = caches.max_tail_pad.max((alloc - compact_alloc) as u64);
+            continue;
+        }
+
+        // Fast path 0b: standalone DOTS metadata cbuffer — deduplicate per `(program, binding,
+        // draw.properties range)` across draws sharing immutable batch properties.
+        if bp.is_standalone_dots_metadata
+            && let Some(hint) = dots_hint
+            && let Some((p_start, p_len)) = hint.props_range
+        {
+            let mkey = (program_id, k as u8, p_start, p_len);
+            if let Some((last_k, cached_at)) = caches.last_dots_metadata
+                && last_k == mkey
+            {
+                offsets[k] = cached_at;
+                shared_mask |= bit;
+                continue;
+            }
+            if let Some(&cached_at) = caches.shared_dots_metadata.get(&mkey) {
+                caches.last_dots_metadata = Some((mkey, cached_at));
+                offsets[k] = cached_at;
+                shared_mask |= bit;
+                continue;
+            }
+            let at = sink.append_zeroes(alloc);
+            {
+                let out = sink.binding_mut(at, bp.size as usize);
+                dots.write_metadata_in_binding(bp.offset, bp.size, values.overrides, out);
+            }
+            caches.shared_dots_metadata.insert(mkey, at);
+            caches.last_dots_metadata = Some((mkey, at));
+            offsets[k] = at;
+            shared_mask |= bit;
+            continue;
+        }
+
         // Fast path 1: standalone bound constant buffer (shared across programs by buffer revision).
         if has_constant_buffers
             && (override_mask & bit) == 0
@@ -4078,7 +4220,11 @@ fn push_program_uniforms_with_hints(
             // Fast path 2b: identity-model per-draw binding dedup (e.g. rootless static batches
             // sharing identical camera, globals, and material state within a submission).
             let mut identity_cache_key: Option<SharedBindingKey> = None;
-            if bp.has_per_draw_builtin && (override_mask & bit) == 0 && is_identity_plain {
+            if bp.has_per_draw_builtin
+                && !bp.is_dots_written
+                && (override_mask & bit) == 0
+                && is_identity_plain
+            {
                 let id_key = SharedBindingKey {
                     camera_id: cam.id,
                     ..key

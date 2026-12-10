@@ -344,6 +344,7 @@ impl MaterialTexturePlan {
 
 /// Summary extracted from a single scan of a draw's per-draw `properties` (`MaterialPropertyBlock`,
 /// per-renderer overrides, or mesh-instancing limits).
+#[derive(Clone, Copy)]
 struct DrawPropertySummary {
     /// `Some(handle)` when `_MainTex` appeared in `properties` (last wins; `Some(0)` if the last
     /// entry was a non-texture or handle 0), `None` if `_MainTex` did not appear.
@@ -2140,6 +2141,9 @@ pub struct UnityRenderer {
     target_resolved_screen_slot: usize,
     target_resolved_screen_size: (u32, u32),
     target_resolved_stand_in: u64,
+    /// Per-batch 1-entry cache of `scan_draw_properties` keyed by `draw.properties` arena range
+    /// `(start, len)`, invalidated at the start of each `execute()` call.
+    last_prop_summary: Option<((u32, u32), DrawPropertySummary)>,
     /// Monotonic counter bumped on each `reset_pending_batch` for once-per-batch texture marking.
     batch_id: u64,
     generation: u64,
@@ -2369,6 +2373,7 @@ impl UnityRenderer {
             target_resolved_screen_slot: usize::MAX,
             target_resolved_screen_size: (0, 0),
             target_resolved_stand_in: u64::MAX,
+            last_prop_summary: None,
             batch_id: 1,
             generation: 1,
             draw_buffer: None,
@@ -6138,6 +6143,7 @@ impl UnityRenderer {
         const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
 
         let resuming = self.has_pending_work();
+        self.last_prop_summary = None;
         if !resuming {
             self.reset_pending_batch();
         }
@@ -7346,6 +7352,7 @@ impl UnityRenderer {
                             )
                         };
                         if gpu_batch_fallback && let Some(inst) = instanced_batch {
+                            self.last_prop_summary = None;
                             planned.clear();
                             self.depth_reads.clear();
                             self.pre_draw.clear();
@@ -7418,6 +7425,7 @@ impl UnityRenderer {
                                     added: 0,
                                     mirrored: false,
                                 });
+                                self.last_prop_summary = None;
                                 self.plan_draw(
                                     &draw,
                                     inst_overrides,
@@ -8461,7 +8469,12 @@ impl UnityRenderer {
                 .acquire(device, bytes, frame_number)
                 .map(staging::AcquiredChunk::into_parts)
         });
-        let allow_identity = draw_instancing_mode == InstancingMode::None;
+        let allow_identity = draw_instancing_mode != InstancingMode::GpuBatch
+            && draw_instancing_mode != InstancingMode::MeshReplay;
+        let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
+            vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
+            props_range: Some((draw.properties.start, draw.properties.len)),
+        });
         let program_offsets = self.compiled.push_with_hints(
             id,
             &values,
@@ -8469,6 +8482,7 @@ impl UnityRenderer {
             self.camera_revision,
             has_any_cb,
             allow_identity,
+            dots_hint,
         );
         if let Some((inst, inst_floats)) = instanced_batch {
             self.compiled
@@ -8492,6 +8506,7 @@ impl UnityRenderer {
                     visible,
                     overrides,
                     data_size,
+                    dots_hint.and_then(|h| h.props_range).is_some(),
                 )
                 .zip(data)
                 .map(|((offset, source_offset, size), b)| WindowCopy {
@@ -8564,7 +8579,18 @@ impl UnityRenderer {
         if scissor[2] == 0 || scissor[3] == 0 {
             return SimpleSrpResult::Skip;
         }
-        let prop_summary = scan_draw_properties(overrides);
+        let prop_key = (draw.properties.start, draw.properties.len);
+        let prop_summary = if let Some((k, summary)) = self.last_prop_summary
+            && k == prop_key
+        {
+            summary
+        } else {
+            let summary = scan_draw_properties(overrides);
+            if prop_key.1 > 0 {
+                self.last_prop_summary = Some((prop_key, summary));
+            }
+            summary
+        };
         let draw_instancing_mode = if dots.is_some() {
             InstancingMode::Dots
         } else if instanced_batch.is_some() {
@@ -8773,7 +8799,18 @@ impl UnityRenderer {
         };
         let top_down = self.conventions.top_down(target.screen_like);
         // Single scan of the draw's per-draw properties.
-        let prop_summary = scan_draw_properties(overrides);
+        let prop_key = (draw.properties.start, draw.properties.len);
+        let prop_summary = if let Some((k, summary)) = self.last_prop_summary
+            && k == prop_key
+        {
+            summary
+        } else {
+            let summary = scan_draw_properties(overrides);
+            if prop_key.1 > 0 {
+                self.last_prop_summary = Some((prop_key, summary));
+            }
+            summary
+        };
         let no_uav = self.uav_textures == [0; 8];
         let draw_instancing_mode = if dots.is_some() {
             InstancingMode::Dots
@@ -9552,13 +9589,20 @@ impl UnityRenderer {
                 .get(&draw.material)
                 .and_then(|m| m.blocks.get(&id))
                 .map(|b| &**b);
+            let allow_identity = draw_instancing_mode != InstancingMode::GpuBatch
+                && draw_instancing_mode != InstancingMode::MeshReplay;
+            let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
+                vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
+                props_range: Some((draw.properties.start, draw.properties.len)),
+            });
             let program_offsets = self.compiled.push_with_hints(
                 id,
                 &values,
                 block,
                 self.camera_revision,
                 has_any_cb,
-                dots.is_none() && instanced_batch.is_none(),
+                allow_identity,
+                dots_hint,
             );
             if let Some((inst, inst_floats)) = instanced_batch {
                 self.compiled.write_instanced_batch(
@@ -9583,7 +9627,15 @@ impl UnityRenderer {
                 let size = data.map_or(0, |b| b.size);
                 window = self
                     .compiled
-                    .write_dots(id, &program_offsets, dots, visible, overrides, size)
+                    .write_dots(
+                        id,
+                        &program_offsets,
+                        dots,
+                        visible,
+                        overrides,
+                        size,
+                        dots_hint.and_then(|h| h.props_range).is_some(),
+                    )
                     .zip(data)
                     .map(|((offset, source_offset, size), b)| WindowCopy {
                         source: b.buffer.clone(),
@@ -15007,10 +15059,15 @@ mod tests {
                     .acquire(&renderer.device, bytes, 1)
                     .map(|c| c.into_parts())
             });
-            let offs =
-                renderer
-                    .compiled
-                    .push_with_hints(pid, &values, Some(&block), 1, false, false);
+            let offs = renderer.compiled.push_with_hints(
+                pid,
+                &values,
+                Some(&block),
+                1,
+                false,
+                false,
+                None,
+            );
             if i == 0 || i == 1023 || i == 1024 || i == 1199 {
                 expected_samples.push((
                     offs.offsets[0] as u64,
@@ -15123,7 +15180,7 @@ mod tests {
             };
             renderer
                 .compiled
-                .push_with_hints(pid, &values, Some(&block), 1, false, false);
+                .push_with_hints(pid, &values, Some(&block), 1, false, false, None);
         }
         let peak_size = renderer
             .compiled
@@ -15169,7 +15226,7 @@ mod tests {
             };
             renderer
                 .compiled
-                .push_with_hints(pid, &values, Some(&block), 1, false, false);
+                .push_with_hints(pid, &values, Some(&block), 1, false, false, None);
             shrunk_size = renderer
                 .compiled
                 .prepare_buffers_and_groups(&renderer.device, &draws_buf, 1, 256)
