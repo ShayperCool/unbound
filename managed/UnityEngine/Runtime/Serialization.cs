@@ -731,6 +731,12 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static IList CreateListInstance(Type listType, int capacity)
+        {
+            try { return (IList)Activator.CreateInstance(listType, capacity); }
+            catch (MissingMethodException) { return (IList)Activator.CreateInstance(listType); }
+        }
+
         object ReadCollection(YNode node, Type collectionType, Type elementType, Shape elementShape, int depth)
         {
             IList items;
@@ -758,7 +764,7 @@ namespace Unbound.Runtime
             }
             IList result;
             if (collectionType.IsArray) result = Array.CreateInstance(elementType, count);
-            else result = (IList)Activator.CreateInstance(collectionType, count);
+            else result = CreateListInstance(collectionType, count);
             for (int i = 0; i < count; i++)
             {
                 object value;
@@ -923,7 +929,7 @@ namespace Unbound.Runtime
                 case Shape.List:
                 {
                     var source = (IList)value;
-                    IList result = type.IsArray ? Array.CreateInstance(elementType, source.Count) : (IList)Activator.CreateInstance(type, source.Count);
+                    IList result = type.IsArray ? Array.CreateInstance(elementType, source.Count) : YamlReader.CreateListInstance(type, source.Count);
                     for (int i = 0; i < source.Count; i++)
                     {
                         var item = source[i];

@@ -29,6 +29,7 @@
     <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
     <EnableAotAnalyzer>false</EnableAotAnalyzer>
     <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <IlcGenerateCompleteTypeMetadata>true</IlcGenerateCompleteTypeMetadata>
     <NoWarn>$(NoWarn);NU1903;IL2026;IL2057;IL2060;IL2062;IL2065;IL2070;IL2072;IL2075;IL3050</NoWarn>
   </PropertyGroup>
 
