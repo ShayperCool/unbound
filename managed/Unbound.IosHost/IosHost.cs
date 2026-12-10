@@ -595,7 +595,7 @@ namespace Unbound.IosHost
                 }
                 catch (Exception e)
                 {
-                    Debug.LogWarning($"Unbound iOS: packed .udoc scene load failed ({e.Message}); falling back to JSON scene descriptor.");
+                    Debug.LogWarning($"Unbound iOS: packed .udoc scene load failed ({e.InnerException ?? e}); falling back to JSON scene descriptor.");
                 }
             }
 

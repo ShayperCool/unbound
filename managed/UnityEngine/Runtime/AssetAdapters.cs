@@ -135,6 +135,9 @@ namespace Unbound.Runtime
             return false;
         }
 
+        internal static bool HasReader(Type type) =>
+            Find(s_Readers, type) != null || typeof(ISerializedAsset).IsAssignableFrom(type);
+
         internal static MethodInfo Reader(Type type)
         {
             var reader = Find(s_Readers, type);
