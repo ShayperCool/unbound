@@ -165,26 +165,76 @@ namespace Unbound.Runtime
             public bool FinishCaptureBuffer { get; set; }
         }
 
+        static SettingsJson DefaultStandaloneSettings() => new SettingsJson
+        {
+            Project = new ProjectAudioSettings(),
+            Configuration = new ConfigurationJson
+            {
+                SpeakerMode = (int)AudioSpeakerMode.Stereo,
+                DspBufferSize = 1024,
+                SampleRate = 48000,
+                NumRealVoices = 32,
+                NumVirtualVoices = 512,
+            },
+            DriverCapabilities = (int)AudioSpeakerMode.Stereo,
+            ActiveSpeakerMode = (int)AudioSpeakerMode.Stereo,
+        };
+
+        static SettingsJson ParseSettingsJson(string json)
+        {
+            var result = DefaultStandaloneSettings();
+            if (string.IsNullOrEmpty(json)) return result;
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("project", out var proj) && proj.ValueKind == JsonValueKind.Object)
+            {
+                var p = result.Project;
+                if (proj.TryGetProperty("volume", out var v) && v.TryGetSingle(out var vf)) p.Volume = vf;
+                if (proj.TryGetProperty("rolloffScale", out v) && v.TryGetSingle(out vf)) p.RolloffScale = vf;
+                if (proj.TryGetProperty("dopplerFactor", out v) && v.TryGetSingle(out vf)) p.DopplerFactor = vf;
+                if (proj.TryGetProperty("speakerMode", out v) && v.TryGetInt32(out var vi)) p.SpeakerMode = vi;
+                if (proj.TryGetProperty("sampleRate", out v) && v.TryGetInt32(out vi)) p.SampleRate = vi;
+                if (proj.TryGetProperty("dspBufferSize", out v) && v.TryGetInt32(out vi)) p.DspBufferSize = vi;
+                if (proj.TryGetProperty("virtualVoices", out v) && v.TryGetInt32(out vi)) p.VirtualVoices = vi;
+                if (proj.TryGetProperty("realVoices", out v) && v.TryGetInt32(out vi)) p.RealVoices = vi;
+                if (proj.TryGetProperty("disableAudio", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)) p.DisableAudio = v.GetBoolean();
+                if (proj.TryGetProperty("spatializerPlugin", out v) && v.ValueKind == JsonValueKind.String) p.SpatializerPlugin = v.GetString() ?? "";
+                if (proj.TryGetProperty("ambisonicDecoderPlugin", out v) && v.ValueKind == JsonValueKind.String) p.AmbisonicDecoderPlugin = v.GetString() ?? "";
+            }
+            if (root.TryGetProperty("configuration", out var cfg) && cfg.ValueKind == JsonValueKind.Object)
+            {
+                var c = result.Configuration;
+                if (cfg.TryGetProperty("speakerMode", out var v) && v.TryGetInt32(out var vi)) c.SpeakerMode = vi;
+                if (cfg.TryGetProperty("dspBufferSize", out v) && v.TryGetInt32(out vi)) c.DspBufferSize = vi;
+                if (cfg.TryGetProperty("sampleRate", out v) && v.TryGetInt32(out vi)) c.SampleRate = vi;
+                if (cfg.TryGetProperty("numRealVoices", out v) && v.TryGetInt32(out vi)) c.NumRealVoices = vi;
+                if (cfg.TryGetProperty("numVirtualVoices", out v) && v.TryGetInt32(out vi)) c.NumVirtualVoices = vi;
+            }
+            if (root.TryGetProperty("device", out var dv) && (dv.ValueKind == JsonValueKind.True || dv.ValueKind == JsonValueKind.False))
+                result.Device = dv.GetBoolean();
+            if (root.TryGetProperty("driverCapabilities", out var dc) && dc.TryGetInt32(out var dci))
+                result.DriverCapabilities = dci;
+            if (root.TryGetProperty("activeSpeakerMode", out var sm) && sm.TryGetInt32(out var smi))
+                result.ActiveSpeakerMode = smi;
+            return result;
+        }
+
         SettingsJson Query()
         {
             if (!Native.IsReady)
             {
-                return new SettingsJson
+                if (Native.CallOverride == null)
+                    return DefaultStandaloneSettings();
+                try
                 {
-                    Project = new ProjectAudioSettings(),
-                    Configuration = new ConfigurationJson
-                    {
-                        SpeakerMode = (int)AudioSpeakerMode.Stereo,
-                        DspBufferSize = 1024,
-                        SampleRate = 48000,
-                        NumRealVoices = 32,
-                        NumVirtualVoices = 512,
-                    },
-                    DriverCapabilities = (int)AudioSpeakerMode.Stereo,
-                    ActiveSpeakerMode = (int)AudioSpeakerMode.Stereo,
-                };
+                    return ParseSettingsJson(Native.Call("audio-settings", "{}"));
+                }
+                catch
+                {
+                    return DefaultStandaloneSettings();
+                }
             }
-            return JsonSerializer.Deserialize<SettingsJson>(Native.Call("audio-settings", "{}"), s_Json);
+            return ParseSettingsJson(Native.Call("audio-settings", "{}"));
         }
 
         internal override bool ImportClip(ulong handle, string guid, out AudioClipInfo info)
@@ -201,7 +251,7 @@ namespace Unbound.Runtime
         internal override bool LoadClipData(ulong handle)
         {
             if (handle == 0) return false;
-            if (!Native.IsReady) return Native.HasAudioApi;
+            if (!Native.IsReady && Native.CallOverride == null) return Native.HasAudioApi;
             try
             {
                 var json = Native.Call("audio-load-clip", "{\"handle\":" + handle + "}");
@@ -217,7 +267,7 @@ namespace Unbound.Runtime
 
         internal override bool UnloadClipData(ulong handle)
         {
-            if (handle == 0 || !Native.IsReady) return false;
+            if (handle == 0 || (!Native.IsReady && Native.CallOverride == null)) return false;
             try
             {
                 var json = Native.Call("audio-unload-clip", "{\"handle\":" + handle + "}");
@@ -369,16 +419,12 @@ namespace Unbound.Runtime
 
         internal override bool Reset(AudioConfiguration configuration)
         {
-            if (!Native.IsReady) return false;
-            var request = JsonSerializer.Serialize(new ConfigurationJson
-            {
-                SpeakerMode = (int)configuration.speakerMode,
-                DspBufferSize = configuration.dspBufferSize,
-                SampleRate = configuration.sampleRate,
-                NumRealVoices = configuration.numRealVoices,
-                NumVirtualVoices = configuration.numVirtualVoices,
-                FinishCaptureBuffer = Compat.AudioResetCaptureTailMeasured,
-            }, s_Json);
+            if (!Native.IsReady && Native.CallOverride == null) return false;
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            string finishTail = Compat.AudioResetCaptureTailMeasured ? "true" : "false";
+            string request = string.Create(
+                inv,
+                $"{{\"speakerMode\":{(int)configuration.speakerMode},\"dspBufferSize\":{configuration.dspBufferSize},\"sampleRate\":{configuration.sampleRate},\"numRealVoices\":{configuration.numRealVoices},\"numVirtualVoices\":{configuration.numVirtualVoices},\"finishCaptureBuffer\":{finishTail}}}");
             using var doc = JsonDocument.Parse(Native.Call("audio-reset", request));
             return doc.RootElement.GetProperty("ok").GetBoolean();
         }
@@ -394,11 +440,20 @@ namespace Unbound.Runtime
 
         internal override bool MicrophoneSupported => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
 
-        internal override string[] MicrophoneDevices() =>
-            JsonSerializer.Deserialize<string[]>(Native.Call("audio-mic-devices", "{}"), s_Json) ?? Array.Empty<string>();
+        internal override string[] MicrophoneDevices()
+        {
+            if (!Native.IsReady) return Array.Empty<string>();
+            return JsonSerializer.Deserialize<string[]>(Native.Call("audio-mic-devices", "{}"), s_Json) ?? Array.Empty<string>();
+        }
 
         internal override void MicrophoneGetDeviceCaps(string deviceName, out int minFreq, out int maxFreq)
         {
+            if (!Native.IsReady)
+            {
+                minFreq = 0;
+                maxFreq = 0;
+                return;
+            }
             var req = JsonSerializer.Serialize(new { deviceName }, s_Json);
             using var doc = JsonDocument.Parse(Native.Call("audio-mic-caps", req));
             minFreq = doc.RootElement.GetProperty("minFreq").GetInt32();
@@ -407,6 +462,13 @@ namespace Unbound.Runtime
 
         internal override bool MicrophoneStart(string deviceName, bool loop, int lengthSec, int frequency, ulong clipHandle, out int channels, out int frames, out string error)
         {
+            if (!Native.IsReady)
+            {
+                channels = 0;
+                frames = 0;
+                error = "Microphone recording is not available on this standalone host";
+                return false;
+            }
             var req = JsonSerializer.Serialize(new { deviceName, loop, lengthSec, frequency, clipHandle }, s_Json);
             using var doc = JsonDocument.Parse(Native.Call("audio-mic-start", req));
             var root = doc.RootElement;
@@ -423,8 +485,11 @@ namespace Unbound.Runtime
             return false;
         }
 
-        internal override void MicrophoneEnd(string deviceName) =>
+        internal override void MicrophoneEnd(string deviceName)
+        {
+            if (!Native.IsReady) return;
             Native.Call("audio-mic-end", JsonSerializer.Serialize(new { deviceName }, s_Json));
+        }
 
         static int CallWithUtf8Device(string deviceName, delegate* unmanaged<byte*, int, int> fn)
         {
@@ -456,14 +521,21 @@ namespace Unbound.Runtime
         internal override int MicrophoneGetPosition(string deviceName) =>
             CallWithUtf8Device(deviceName, Native.Api.AudioMicPosition);
 
-        internal override string[] SpatializerPluginNames() =>
-            JsonSerializer.Deserialize<string[]>(Native.Call("audio-spatializer-names", "{}"), s_Json) ?? Array.Empty<string>();
+        internal override string[] SpatializerPluginNames()
+        {
+            if (!Native.IsReady) return Array.Empty<string>();
+            return JsonSerializer.Deserialize<string[]>(Native.Call("audio-spatializer-names", "{}"), s_Json) ?? Array.Empty<string>();
+        }
 
-        internal override string SpatializerPluginName() =>
-            JsonSerializer.Deserialize<string>(Native.Call("audio-spatializer-name", "{}"), s_Json) ?? "";
+        internal override string SpatializerPluginName()
+        {
+            if (!Native.IsReady) return "";
+            return JsonSerializer.Deserialize<string>(Native.Call("audio-spatializer-name", "{}"), s_Json) ?? "";
+        }
 
         internal override bool SetSpatializerPluginName(string name)
         {
+            if (!Native.IsReady) return false;
             using var doc = JsonDocument.Parse(Native.Call("audio-spatializer-set", JsonSerializer.Serialize(new { name }, s_Json)));
             return doc.RootElement.GetProperty("ok").GetBoolean();
         }

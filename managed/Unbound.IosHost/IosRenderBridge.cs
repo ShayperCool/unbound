@@ -263,6 +263,7 @@ namespace Unbound.IosHost
         static byte[] s_PixelScratch = new byte[256];
         static Camera[] s_CameraScratch = new Camera[8];
         static readonly List<Renderer> s_ActiveRenderers = new(256);
+        static readonly List<Mesh> s_DirtyMeshesThisFrame = new(64);
         static readonly List<DrawEntry> s_OpaqueDraws = new(64);
         static readonly List<DrawEntry> s_TransparentDraws = new(256);
         static readonly List<SortingGroup> s_GroupWalkScratch = new(8);
@@ -728,7 +729,7 @@ namespace Unbound.IosHost
                         CameraClearFlags.Depth => ClearDepthOnly,
                         _ => ClearColorAndDepth,
                     };
-                    if (ci == 0 && clearFlags == ClearNone)
+                    if (ci == 0 && (clearFlags == ClearNone || clearFlags == ClearDepthOnly))
                         clearFlags = ClearColorAndDepth;
 
                     var bg = cam.backgroundColor;
@@ -755,6 +756,10 @@ namespace Unbound.IosHost
                 string firstName = camCount > 0 ? (s_CameraScratch[0]?.name ?? "") : "none";
                 Debug.Log($"[IosRenderBridge] Multi-pass frame: cams={camCount} first='{firstName}' world={worldDraws} overlay={overlayDraws} total={totalDraws}");
             }
+
+            for (int i = 0; i < s_DirtyMeshesThisFrame.Count; i++)
+                s_DirtyMeshesThisFrame[i].m_Dirty = false;
+            s_DirtyMeshesThisFrame.Clear();
 
             unbound_ios_gfx_finish_frame();
         }
@@ -1233,6 +1238,9 @@ namespace Unbound.IosHost
                 c = distB.CompareTo(distA); // Back-to-front
                 if (c != 0) return c;
 
+                if (groupA && groupB && gA.Id != gB.Id)
+                    return gA.Id.CompareTo(gB.Id);
+
                 break;
             }
             int qc = a.Queue.CompareTo(b.Queue);
@@ -1365,8 +1373,8 @@ namespace Unbound.IosHost
                 0f, 0f, 0f, 0f);
 
             int iid = mesh.GetInstanceID();
-            if (!s_PackedMeshPathsByInstanceId.ContainsKey(iid))
-                mesh.m_Dirty = false;
+            if (mesh.m_Dirty && !s_PackedMeshPathsByInstanceId.ContainsKey(iid))
+                s_DirtyMeshesThisFrame.Add(mesh);
         }
 
         static void EmitParticleDraw(ParticleSystemRenderer.Geometry geom, Material mat, ref int drawCount)
@@ -1817,12 +1825,12 @@ namespace Unbound.IosHost
 
             // 2. Resolve blend mode from parsed ShaderLab pass state, material properties, or shader family.
             ulong blendMode;
-            if (ps.Parsed && ps.HasBlend)
+            if (ps.Parsed && ps.HasBlend
+                && (!ps.BlendFromProps || (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))))
             {
-                if (ps.BlendFromProps && mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
-                    blendMode = MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"));
-                else
-                    blendMode = ps.BlendMode;
+                blendMode = ps.BlendFromProps
+                    ? MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"))
+                    : ps.BlendMode;
             }
             else if (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
             {
@@ -2304,8 +2312,16 @@ namespace Unbound.IosHost
             var norms = mesh.m_Normals;
             var uvs = mesh.m_UVs[0];
             var cols = mesh.m_Colors;
-            int vcount = verts.Length;
-            int icount = tris.Length;
+            int vcount = mesh.m_StreamVertexCount >= 0
+                ? Math.Min(mesh.m_StreamVertexCount, verts.Length)
+                : verts.Length;
+            int icount = mesh.m_StreamIndexCount >= 0 && subMeshIndex == 0
+                ? Math.Min(mesh.m_StreamIndexCount, tris.Length)
+                : (mesh.m_StreamVertexCount >= 0 && sub.StreamIndexCount >= 0
+                    ? Math.Min(sub.StreamIndexCount, tris.Length)
+                    : tris.Length);
+            if (vcount <= 0 || icount <= 0)
+                return 0;
 
             if (s_VertScratch.Length < vcount) s_VertScratch = new IosVertex[vcount];
             if (s_IdxScratch.Length < icount) s_IdxScratch = new uint[icount];

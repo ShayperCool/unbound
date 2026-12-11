@@ -313,10 +313,15 @@ namespace UnityEngine.Tests
                         public int Length;
                     }
 
-                    public static class NativeInteropSample
+                    file struct FileLocalPayload
+                    {
+                        public int Value;
+                    }
+
+                    public static partial class NativeInteropSample
                     {
                         [DllImport("__Internal")]
-                        private static extern void _InitLoader(Action<IntPtr, IntPtr> onSuccess, Action<IntPtr> onError);
+                        private static extern void _InitLoader(Action<IntPtr, IntPtr> @event, Action<IntPtr> @params);
 
                         public static void Register(Action<IntPtr, IntPtr> ok, Action<IntPtr> err)
                         {
@@ -330,6 +335,7 @@ namespace UnityEngine.Tests
 
                         public static int PayloadSize()
                         {
+                            _ = typeof(FileLocalPayload);
                             return Marshal.SizeOf(typeof(NativePayload));
                         }
 
@@ -338,10 +344,32 @@ namespace UnityEngine.Tests
                             return value.GetHashCode();
                         }
 
+                        public static int? HashKeyNullable(string value)
+                        {
+                            return value?.GetHashCode();
+                        }
+
                         public static Type LoadFacadeType(string asmName, string typeName)
                         {
                             var asm = System.Reflection.Assembly.Load(asmName);
                             return asm?.GetType(typeName);
+                        }
+                    }
+                    """);
+
+                string srcPath2 = Path.Combine(tmpDir, "SamplePart2.cs");
+                File.WriteAllText(srcPath2, """
+                    using System;
+                    using System.Runtime.InteropServices;
+
+                    public static partial class NativeInteropSample
+                    {
+                        [DllImport("__Internal")]
+                        private static extern void _InitLoader(Action<IntPtr> singleCallback);
+
+                        public static void RegisterSingle(Action<IntPtr> cb)
+                        {
+                            _InitLoader(cb);
                         }
                     }
                     """);
@@ -369,7 +397,7 @@ namespace UnityEngine.Tests
                         new Unbound.Compiler.AssemblySpec
                         {
                             Name = "TestNativeInteropGen",
-                            Sources = new List<string> { srcPath },
+                            Sources = new List<string> { srcPath, srcPath2 },
                             NoEngineReferences = true,
                         },
                     },
@@ -387,28 +415,39 @@ namespace UnityEngine.Tests
                 Assert.NotNull(asm.GetType("__UnboundIos.__Del_0"));
                 Assert.NotNull(asm.GetType("__UnboundIos.__Pin")!.GetMethod("__Wrap_0", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static));
 
-                // 2. Original generic-delegate [DllImport] became a managed wrapper forwarding to a non-generic extern.
-                var wrapper = sampleType.GetMethod("_InitLoader", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-                Assert.Equal(0, (int)(wrapper.Attributes & System.Reflection.MethodAttributes.PinvokeImpl));
-                var externMethod = sampleType.GetMethod("__UnboundExtern__InitLoader_0", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
-                Assert.NotNull(externMethod);
-                Assert.NotEqual(0, (int)(externMethod!.Attributes & System.Reflection.MethodAttributes.PinvokeImpl));
+                // 2. Original generic-delegate [DllImport] overloads across partial files became managed wrappers
+                //    forwarding to uniquely named non-generic externs (no per-file counter collision).
+                var wrappers = sampleType.GetMethods(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                Assert.Contains(wrappers, m => m.Name == "_InitLoader" && (m.Attributes & System.Reflection.MethodAttributes.PinvokeImpl) == 0);
+                var extern0 = sampleType.GetMethod("__UnboundExtern__InitLoader_0", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                var extern1 = sampleType.GetMethod("__UnboundExtern__InitLoader_1", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                Assert.NotNull(extern0);
+                Assert.NotNull(extern1);
+                Assert.NotEqual(0, (int)(extern0!.Attributes & System.Reflection.MethodAttributes.PinvokeImpl));
+                Assert.NotEqual(0, (int)(extern1!.Attributes & System.Reflection.MethodAttributes.PinvokeImpl));
 
-                // 3. Marshal.GetFunctionPointerForDelegate(Action<IntPtr>) succeeds without ArgumentException.
+                // 3. Marshal.GetFunctionPointerForDelegate(Action<IntPtr>) succeeds and deduplicates equal callbacks.
                 var getPtr = sampleType.GetMethod("GetCallbackPtr")!;
-                IntPtr fp = (IntPtr)getPtr.Invoke(null, new object[] { new Action<IntPtr>(_ => { }) })!;
-                Assert.NotEqual(IntPtr.Zero, fp);
+                Action<IntPtr> sharedCb = _ => { };
+                IntPtr fp1 = (IntPtr)getPtr.Invoke(null, new object[] { sharedCb })!;
+                IntPtr fp2 = (IntPtr)getPtr.Invoke(null, new object[] { sharedCb })!;
+                Assert.NotEqual(IntPtr.Zero, fp1);
+                Assert.Equal(fp1, fp2);
 
-                // 4. Marshal.SizeOf(typeof(NativePayload)) succeeds via StructType<NativePayload>().
+                // 4. Marshal.SizeOf(typeof(NativePayload)) succeeds via StructType<NativePayload>(), and
+                //    file-local structs do not cause rewriter rollback.
                 var sizeMethod = sampleType.GetMethod("PayloadSize")!;
                 int sz = (int)sizeMethod.Invoke(null, null)!;
                 Assert.True(sz >= 8);
 
-                // 5. string.GetHashCode() redirected to deterministic inline __UnboundIos.__Pin.StringHash
-                //    even without referencing UnityEngine (matching Addressables catalog.bin).
+                // 5. string.GetHashCode() and null-conditional s?.GetHashCode() redirect to deterministic inline
+                //    __UnboundIos.__Pin.StringHash / StringHashNullable (matching Addressables catalog.bin).
                 var hashMethod = sampleType.GetMethod("HashKey")!;
                 int h = (int)hashMethod.Invoke(null, new object[] { "ContentCatalogData" })!;
                 Assert.Equal(233015618, h);
+                var hashNullableMethod = sampleType.GetMethod("HashKeyNullable")!;
+                Assert.Equal(233015618, (int?)hashNullableMethod.Invoke(null, new object[] { "ContentCatalogData" }));
+                Assert.Null((int?)hashNullableMethod.Invoke(null, new object?[] { null }));
 
                 // 6. Assembly.Load(string) resolves Mono/facade assembly names cleanly.
                 var loadFacade = sampleType.GetMethod("LoadFacadeType")!;
@@ -418,6 +457,67 @@ namespace UnityEngine.Tests
             finally
             {
                 try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public unsafe void StandaloneNativeAudioBackendGuardsUnimplementedRpcPathsAndRoutesAudioRpcs()
+        {
+            var prevOverride = Native.CallOverride;
+            var prevBackend = AudioBackend.Current;
+            var calls = new List<(string Method, string Request)>();
+            try
+            {
+                Native.CallOverride = (method, req) =>
+                {
+                    calls.Add((method, req));
+                    return method switch
+                    {
+                        "audio-settings" => "{\"project\":{\"volume\":1.0,\"rolloffScale\":1.0,\"dopplerFactor\":1.0,\"speakerMode\":2,\"sampleRate\":0,\"dspBufferSize\":512,\"virtualVoices\":512,\"realVoices\":32,\"disableAudio\":false,\"spatializerPlugin\":\"\",\"ambisonicDecoderPlugin\":\"\"},\"configuration\":{\"speakerMode\":2,\"dspBufferSize\":512,\"sampleRate\":48000,\"numRealVoices\":32,\"numVirtualVoices\":512},\"device\":true,\"driverCapabilities\":2,\"activeSpeakerMode\":2}",
+                        "audio-load-clip" => "{\"ok\":true}",
+                        "audio-unload-clip" => "{\"unloaded\":true}",
+                        "audio-reset" => "{\"ok\":true}",
+                        _ => null,
+                    };
+                };
+
+                var backend = new NativeAudioBackend();
+
+                // Desktop-only RPC paths must return safe defaults instead of calling Native.Call / reflection JSON.
+                Assert.Empty(backend.MicrophoneDevices());
+                backend.MicrophoneGetDeviceCaps("", out int minFreq, out int maxFreq);
+                Assert.Equal(0, minFreq);
+                Assert.Equal(0, maxFreq);
+                Assert.False(backend.MicrophoneStart("", false, 1, 44100, 1, out int ch, out int fr, out string err));
+                Assert.Equal(0, ch);
+                Assert.Equal(0, fr);
+                Assert.False(string.IsNullOrEmpty(err));
+                backend.MicrophoneEnd("");
+                Assert.Empty(backend.SpatializerPluginNames());
+                Assert.Equal("", backend.SpatializerPluginName());
+                Assert.False(backend.SetSpatializerPluginName("Test"));
+                Assert.Empty(backend.MixerEffectNames());
+                Assert.Null(backend.MixerEffectParams("Echo"));
+                Assert.False(backend.MixerEffectCanBeSidechainTarget("Echo"));
+                Assert.Empty(calls);
+
+                // Standalone audio RPCs use reflection-free JSON over Native.CallOverride.
+                var cfg = backend.Configuration;
+                Assert.Equal(512, cfg.dspBufferSize);
+                Assert.Equal(48000, cfg.sampleRate);
+                Assert.True(backend.LoadClipData(42));
+                Assert.True(backend.UnloadClipData(42));
+                Assert.True(backend.Reset(cfg));
+                Assert.Equal(4, calls.Count);
+                Assert.Equal("audio-settings", calls[0].Method);
+                Assert.Equal("audio-load-clip", calls[1].Method);
+                Assert.Equal("audio-unload-clip", calls[2].Method);
+                Assert.Equal("audio-reset", calls[3].Method);
+            }
+            finally
+            {
+                Native.CallOverride = prevOverride;
+                AudioBackend.Use(prevBackend);
             }
         }
     }
