@@ -334,6 +334,30 @@ fn choice(ui: &mut Ui, t: &Theme, label: &str, value: &mut usize, options: &[&st
     });
 }
 
+fn scene_error(raw: &serde_json::Value) -> Option<&'static str> {
+    let mut enabled = false;
+    if let Some(scenes) = raw["scenes"].as_array() {
+        for entry in scenes.iter().filter(|e| e["enabled"] == true) {
+            if entry["exists"] != true {
+                return Some("Remove or disable missing scenes before building.");
+            }
+            enabled = true;
+        }
+    }
+    (!enabled).then_some("Enable at least one saved scene.")
+}
+
+#[test]
+fn all_enabled_scenes_must_exist() {
+    let mut list =
+        json!({"scenes":[{"enabled":true,"exists":true},{"enabled":true,"exists":false}]});
+    assert!(scene_error(&list).is_some());
+    list["scenes"][1]["enabled"] = json!(false);
+    assert!(scene_error(&list).is_none());
+    list["scenes"][0]["enabled"] = json!(false);
+    assert!(scene_error(&list).is_some());
+}
+
 fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState) {
     let o = &mut s.build_options;
     let platform = s.build_selected_platform.as_str();
@@ -379,15 +403,8 @@ fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState) {
         Some("A build is already running.")
     } else if platform == "iOS" && !cfg!(target_os = "macos") {
         Some("iOS builds require macOS and Xcode.")
-    } else if !s.build_settings_raw["scenes"]
-        .as_array()
-        .is_some_and(|scenes| {
-            scenes
-                .iter()
-                .any(|e| e["enabled"] == true && e["exists"] == true)
-        })
-    {
-        Some("Enable at least one saved scene.")
+    } else if let Some(reason) = scene_error(&s.build_settings_raw) {
+        Some(reason)
     } else if s.scenes.iter().any(|scene| scene.is_dirty) {
         Some("Save your open scenes before building.")
     } else {

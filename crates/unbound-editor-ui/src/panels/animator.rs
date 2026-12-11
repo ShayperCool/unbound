@@ -583,6 +583,7 @@ impl Panel {
             writable: !state.status.is_playing,
         };
         if !self.graph.matches(layer) {
+            self.transition = Transition::default();
             self.graph = Graph::new(layer);
             self.transition = Transition::default();
             self.drag = None;
@@ -1241,7 +1242,7 @@ impl Panel {
 struct Transition {
     open: bool,
     to: Option<Node>,
-    param: Option<usize>,
+    param: Option<String>,
     mode: usize,
     threshold: f32,
 }
@@ -1277,18 +1278,24 @@ impl Transition {
                         }
                     }
                 });
-            let param = self.param.and_then(|i| params.get(i));
+            let param = self
+                .param
+                .as_deref()
+                .and_then(|selected| params.iter().find(|p| name(p) == selected));
             egui::ComboBox::from_id_salt("condition")
                 .width(ui.available_width())
                 .truncate()
                 .selected_text(param.map(name).unwrap_or("No condition"))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.param, None, "No condition");
-                    for (i, p) in params.iter().enumerate() {
-                        ui.selectable_value(&mut self.param, Some(i), name(p));
+                    for p in params {
+                        ui.selectable_value(&mut self.param, Some(name(p).to_owned()), name(p));
                     }
                 });
-            let param = self.param.and_then(|i| params.get(i));
+            let param = self
+                .param
+                .as_deref()
+                .and_then(|selected| params.iter().find(|p| name(p) == selected));
             let modes: &[&str] = match param.and_then(|p| p["type"].as_str()) {
                 Some("Int") => &["Greater", "Less", "Equals", "NotEqual"],
                 Some("Float") => &["Greater", "Less"],
@@ -1313,7 +1320,11 @@ impl Transition {
             if node == Node::Any && param.is_none() {
                 ui.small("Choose a condition for Any State.");
             }
-            let valid = to.is_some() && (param.is_some() || node != Node::Any);
+            let missing = self.param.is_some() && param.is_none();
+            if missing {
+                ui.small("Parameter removed. Choose a condition again.");
+            }
+            let valid = !missing && to.is_some() && (param.is_some() || node != Node::Any);
             if ui.add_enabled(valid, egui::Button::new("Create")).clicked() {
                 let mut args = json!({"op":"add_transition","from":from,"to":to});
                 if let Some(p) = param {

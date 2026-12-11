@@ -1810,7 +1810,11 @@ pub(super) fn commit_text_row(
         let resp = ui.add(widgets::field_edit(&mut buf).id(id));
         focused = resp.has_focus();
         let enter = focused && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (resp.lost_focus() || enter) && buf != server_val {
+        if ui.is_enabled()
+            && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && (resp.lost_focus() || enter)
+            && buf != server_val
+        {
             committed = Some(buf.clone());
         }
     });

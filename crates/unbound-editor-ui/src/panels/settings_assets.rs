@@ -170,6 +170,8 @@ impl Fields<'_> {
                 if let Some(raw) = commit_text_row(ui, self.t, path, label, &text) {
                     let next = if value.is_string() {
                         Some(json!(raw))
+                    } else if path.starts_with("m_EditorMemorySettings.") {
+                        raw.trim().parse::<i64>().ok().map(|n| json!(n))
                     } else if value.is_i64() && !path.contains(".Array.data[") {
                         raw.trim().parse::<i32>().ok().map(|n| json!(n))
                     } else {
