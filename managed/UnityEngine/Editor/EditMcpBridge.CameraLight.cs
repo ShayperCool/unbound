@@ -102,7 +102,10 @@ namespace Unbound.Runtime
             if (hasWrites)
             {
                 var before = CaptureLightSnapshot(light);
-                int undoGroup = BeginToolUndo(args, $"Configure Light {light.gameObject?.name}");
+                int undoGroup = 0;
+                if (!EditorSession.IsPlaying)
+                    undoGroup = BeginToolUndo(args, $"Configure Light {light.gameObject?.name}");
+
                 if (enabled.HasValue) light.enabled = enabled.Value;
                 if (type.HasValue) light.type = type.Value;
                 if (color.HasValue) light.color = color.Value;
@@ -115,18 +118,18 @@ namespace Unbound.Runtime
                 if (cullingMask.HasValue) light.cullingMask = cullingMask.Value;
                 if (bakeType.HasValue) light.lightmapBakeType = bakeType.Value;
 
-                var after = CaptureLightSnapshot(light);
                 if (!EditorSession.IsPlaying)
                 {
+                    var after = CaptureLightSnapshot(light);
                     string opName = EffectiveUndoName(args, $"Configure Light {light.gameObject?.name}");
                     Undo.RegisterOperation(
                         opName,
                         () => RestoreLightSnapshot(light, before),
                         () => RestoreLightSnapshot(light, after));
+                    EndToolUndo(undoGroup);
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(light);
+                    MarkObjectSceneDirty(light);
                 }
-                EndToolUndo(undoGroup);
-                PrefabUtility.RecordPrefabInstancePropertyModifications(light);
-                MarkObjectSceneDirty(light);
             }
 
             var result = SerializeLight(light);
@@ -177,7 +180,10 @@ namespace Unbound.Runtime
             if (hasWrites)
             {
                 var before = CaptureCameraSnapshot(cam);
-                int undoGroup = BeginToolUndo(args, $"Configure Camera {cam.gameObject?.name}");
+                int undoGroup = 0;
+                if (!EditorSession.IsPlaying)
+                    undoGroup = BeginToolUndo(args, $"Configure Camera {cam.gameObject?.name}");
+
                 if (enabled.HasValue) cam.enabled = enabled.Value;
                 if (clearFlags.HasValue) cam.clearFlags = clearFlags.Value;
                 if (backgroundColor.HasValue) cam.backgroundColor = backgroundColor.Value;
@@ -192,18 +198,18 @@ namespace Unbound.Runtime
                 if (allowHDR.HasValue) cam.allowHDR = allowHDR.Value;
                 if (allowMSAA.HasValue) cam.allowMSAA = allowMSAA.Value;
 
-                var after = CaptureCameraSnapshot(cam);
                 if (!EditorSession.IsPlaying)
                 {
+                    var after = CaptureCameraSnapshot(cam);
                     string opName = EffectiveUndoName(args, $"Configure Camera {cam.gameObject?.name}");
                     Undo.RegisterOperation(
                         opName,
                         () => RestoreCameraSnapshot(cam, before),
                         () => RestoreCameraSnapshot(cam, after));
+                    EndToolUndo(undoGroup);
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(cam);
+                    MarkObjectSceneDirty(cam);
                 }
-                EndToolUndo(undoGroup);
-                PrefabUtility.RecordPrefabInstancePropertyModifications(cam);
-                MarkObjectSceneDirty(cam);
             }
 
             var result = SerializeCamera(cam);

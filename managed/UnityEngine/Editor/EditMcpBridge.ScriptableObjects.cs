@@ -51,6 +51,8 @@ namespace Unbound.Runtime
                     so.Update();
                     foreach (var kv in fieldsEl.EnumerateObject())
                     {
+                        if (IsProtectedScriptableObjectField(kv.Name))
+                            throw new McpError("invalid_argument", $"Field '{kv.Name}' cannot be modified via scriptable_object_create.");
                         var prop = so.FindProperty(kv.Name);
                         if (prop == null)
                             throw new McpError("not_found", $"Serialized field '{kv.Name}' was not found on ScriptableObject '{type.FullName}'.");
@@ -60,9 +62,6 @@ namespace Unbound.Runtime
                 }
 
                 EnsureParentFolderExists(path);
-                if (overwrite && AssetDatabase.AssetPathExists(path))
-                    AssetDatabase.DeleteAsset(path);
-
                 inst.name = Path.GetFileNameWithoutExtension(path);
                 AssetDatabase.CreateAsset(inst, path);
                 AssetDatabase.SaveAssets();
@@ -124,6 +123,7 @@ namespace Unbound.Runtime
             RequireWritableProject("scriptable_object_set");
 
             var (soAsset, assetPath, _) = ResolveScriptableObjectAsset(args);
+            EnsureMutableProjectAssetPath(assetPath, "scriptable_object_set");
             if (!TryProp(args, "fields", out var fieldsEl) || fieldsEl.ValueKind != JsonValueKind.Object)
                 throw new McpError("invalid_argument", "Missing required object parameter 'fields'.");
 
@@ -136,6 +136,8 @@ namespace Unbound.Runtime
                 // Validate and stage all fields before ApplyModifiedProperties so errors cause zero partial writes.
                 foreach (var kv in fieldsEl.EnumerateObject())
                 {
+                    if (IsProtectedScriptableObjectField(kv.Name))
+                        throw new McpError("invalid_argument", $"Field '{kv.Name}' cannot be modified via scriptable_object_set.");
                     var prop = so.FindProperty(kv.Name);
                     if (prop == null)
                         throw new McpError("not_found", $"Serialized field '{kv.Name}' was not found on ScriptableObject '{soAsset.GetType().FullName}' at '{assetPath}'.");
@@ -192,6 +194,23 @@ namespace Unbound.Runtime
             return (soAsset, path, guid);
         }
 
+        static bool IsProtectedScriptableObjectField(string fieldPath) =>
+            string.Equals(fieldPath, "m_Script", StringComparison.Ordinal)
+            || fieldPath.StartsWith("m_Script.", StringComparison.Ordinal);
+
+        internal static void EnsureMutableProjectAssetPath(string assetPath, string toolName)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return;
+            string norm = assetPath.Replace('\\', '/');
+            if (norm.StartsWith("Resources/", StringComparison.OrdinalIgnoreCase)
+                || norm.StartsWith("Library/", StringComparison.OrdinalIgnoreCase)
+                || AssetDatabase.IsImmutablePackagePath(norm)
+                || (!norm.StartsWith("Assets/", StringComparison.Ordinal) && !norm.StartsWith("Packages/", StringComparison.Ordinal)))
+            {
+                throw new McpError("invalid_operation", $"'{toolName}' cannot modify immutable or built-in asset '{assetPath}'.");
+            }
+        }
+
         static JsonObject SerializeScriptableObjectAsset(ScriptableObject soAsset, string assetPath, bool includeHidden)
         {
             var fieldsObj = new JsonObject();
@@ -202,7 +221,7 @@ namespace Unbound.Runtime
                 so.Update();
                 var it = so.GetIterator();
                 bool enterChildren = true;
-                while (it.NextVisible(enterChildren))
+                while (includeHidden ? it.Next(enterChildren) : it.NextVisible(enterChildren))
                 {
                     enterChildren = false;
                     if (!includeHidden && (it.name == "m_Script" || IsInternalSkippedProperty(it.name)))

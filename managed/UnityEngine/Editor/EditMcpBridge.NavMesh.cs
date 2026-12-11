@@ -35,7 +35,8 @@ namespace Unbound.Runtime
             int layerMask = GetInt(args, "layerMask") ?? -1;
             bool clearExisting = GetBool(args, "clearExisting") ?? true;
 
-            if (!Enum.TryParse<NavMeshCollectGeometry>(geometryStr, ignoreCase: true, out var collectGeometry))
+            if (!Enum.TryParse<NavMeshCollectGeometry>(geometryStr, ignoreCase: true, out var collectGeometry)
+                || !Enum.IsDefined(typeof(NavMeshCollectGeometry), collectGeometry))
                 throw new McpError("invalid_argument", $"Unknown collectGeometry '{geometryStr}'. Expected 'RenderMeshes' or 'PhysicsColliders'.");
 
             SceneData targetScene = ResolveScene(sceneArg, requireLoaded: true);
@@ -256,11 +257,41 @@ namespace Unbound.Runtime
                 RequireWritableProject("navmesh_clear");
             }
 
-            int beforeCount = NavWorld.Data.Count;
             SceneData targetScene = !string.IsNullOrEmpty(sceneArg)
                 ? ResolveScene(sceneArg, requireLoaded: true)
                 : SceneRegistry.Active;
 
+            // Validate delete target upfront before clearing any live NavMesh state so invalid paths are atomic.
+            string deleteCandidate = null;
+            if (deleteAsset)
+            {
+                deleteCandidate = !string.IsNullOrEmpty(explicitAssetPath)
+                    ? ValidateProjectAssetPath(explicitAssetPath, "assetPath")
+                    : DefaultSceneNavMeshAssetPath(targetScene);
+                if (!string.IsNullOrEmpty(deleteCandidate))
+                {
+                    if (!deleteCandidate.StartsWith("Assets/", StringComparison.Ordinal)
+                        || !deleteCandidate.EndsWith(".asset", StringComparison.OrdinalIgnoreCase)
+                        || AssetDatabase.IsValidFolder(deleteCandidate))
+                        throw new McpError("invalid_argument", $"NavMesh asset path '{deleteCandidate}' must be an '.asset' file under 'Assets/'.");
+
+                    var existingType = AssetDatabase.GetMainAssetTypeAtPath(deleteCandidate);
+                    if (existingType != null && existingType != typeof(NavMeshData))
+                        throw new McpError("type_mismatch", $"Asset '{deleteCandidate}' is a {existingType.Name}, not a NavMeshData asset.");
+                    if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                    {
+                        string fullCandidate = Path.Combine(ProjectInfo.ProjectPath, deleteCandidate);
+                        if (File.Exists(fullCandidate))
+                        {
+                            var head = File.ReadAllText(fullCandidate);
+                            if (head.StartsWith("%YAML", StringComparison.Ordinal) && !head.Contains("NavMeshData:", StringComparison.Ordinal))
+                                throw new McpError("type_mismatch", $"Asset '{deleteCandidate}' is not a NavMeshData asset.");
+                        }
+                    }
+                }
+            }
+
+            int beforeCount = NavWorld.Data.Count;
             if (clearAll)
             {
                 ClearTrackedMcpNavMeshInstances();
@@ -276,15 +307,23 @@ namespace Unbound.Runtime
 
             bool deletedAsset = false;
             string deletedPath = null;
-            if (deleteAsset)
+            if (deleteAsset && !string.IsNullOrEmpty(deleteCandidate))
             {
-                string candidate = !string.IsNullOrEmpty(explicitAssetPath)
-                    ? ValidateProjectAssetPath(explicitAssetPath, "assetPath")
-                    : DefaultSceneNavMeshAssetPath(targetScene);
-                if (!string.IsNullOrEmpty(candidate) && AssetDatabase.AssetPathExists(candidate))
+                if (AssetDatabase.AssetPathExists(deleteCandidate))
                 {
-                    deletedAsset = AssetDatabase.DeleteAsset(candidate);
-                    if (deletedAsset) deletedPath = candidate;
+                    deletedAsset = AssetDatabase.DeleteAsset(deleteCandidate);
+                    if (deletedAsset) deletedPath = deleteCandidate;
+                }
+                else if (!Native.IsReady && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                {
+                    string fullCandidate = Path.Combine(ProjectInfo.ProjectPath, deleteCandidate);
+                    if (File.Exists(fullCandidate))
+                    {
+                        File.Delete(fullCandidate);
+                        if (File.Exists(fullCandidate + ".meta")) File.Delete(fullCandidate + ".meta");
+                        deletedAsset = true;
+                        deletedPath = deleteCandidate;
+                    }
                 }
             }
 
@@ -372,35 +411,45 @@ namespace Unbound.Runtime
                         throw new McpError("type_mismatch", "Each agent entry must be an object.");
 
                     int? idArg = GetInt(item, "agentTypeID");
-                    string nameArg = GetString(item, "name");
+                    bool hasName = TryProp(item, "name", out var namePropEl) && namePropEl.ValueKind != JsonValueKind.Null;
+                    string nameArg = hasName ? GetString(item, "name") : null;
                     bool createFlag = GetBool(item, "create") ?? false;
 
-                    int existingIdx = -1;
-                    if (idArg.HasValue)
-                        existingIdx = stagedAgents.FindIndex(a => a.Settings.agentTypeID == idArg.Value);
-                    else if (!string.IsNullOrEmpty(nameArg) && !createFlag)
-                        existingIdx = stagedAgents.FindIndex(a => string.Equals(a.Name, nameArg, StringComparison.OrdinalIgnoreCase));
-
-                    if (existingIdx < 0)
+                    if (createFlag)
                     {
-                        if (!createFlag && idArg.HasValue)
-                            throw new McpError("not_found", $"Agent type ID {idArg.Value} was not found. Pass create: true to add a new agent type.");
                         if (string.IsNullOrWhiteSpace(nameArg))
                             throw new McpError("invalid_argument", "Creating a new agent type requires a non-empty 'name'.");
+                        if (idArg.HasValue && stagedAgents.Exists(a => a.Settings.agentTypeID == idArg.Value))
+                            throw new McpError("already_exists", $"Agent type ID {idArg.Value} already exists.");
+                        if (!idArg.HasValue && stagedAgents.Exists(a => string.Equals(a.Name, nameArg, StringComparison.OrdinalIgnoreCase)))
+                            throw new McpError("already_exists", $"Agent type '{nameArg}' already exists.");
 
                         int newId = idArg ?? AllocateNextAgentTypeId(stagedAgents, ref stagedLastId);
-                        if (stagedAgents.Exists(a => a.Settings.agentTypeID == newId))
-                            throw new McpError("already_exists", $"Agent type ID {newId} already exists.");
-
                         var s = NavMeshBuildSettings.Default;
                         s.agentTypeID = newId;
                         ApplyAgentSettingsPatch(item, ref s);
-                        stagedAgents.Add((nameArg, s));
+                        stagedAgents.Add((nameArg.Trim(), s));
                     }
                     else
                     {
+                        if (!idArg.HasValue && string.IsNullOrWhiteSpace(nameArg))
+                            throw new McpError("invalid_argument", "Updating an agent type requires 'agentTypeID' or 'name'. Pass create: true to add a new agent type.");
+
+                        int existingIdx = idArg.HasValue
+                            ? stagedAgents.FindIndex(a => a.Settings.agentTypeID == idArg.Value)
+                            : stagedAgents.FindIndex(a => string.Equals(a.Name, nameArg, StringComparison.OrdinalIgnoreCase));
+
+                        if (existingIdx < 0)
+                        {
+                            string desc = idArg.HasValue ? $"ID {idArg.Value}" : $"'{nameArg}'";
+                            throw new McpError("not_found", $"Agent type {desc} was not found. Pass create: true to add a new agent type.");
+                        }
+
+                        if (hasName && string.IsNullOrWhiteSpace(nameArg))
+                            throw new McpError("invalid_argument", "Agent type 'name' must not be empty or whitespace.");
+
                         var cur = stagedAgents[existingIdx];
-                        string nextName = nameArg ?? cur.Name;
+                        string nextName = hasName ? nameArg.Trim() : cur.Name;
                         var nextSettings = cur.Settings;
                         ApplyAgentSettingsPatch(item, ref nextSettings);
                         stagedAgents[existingIdx] = (nextName, nextSettings);
@@ -868,7 +917,8 @@ namespace Unbound.Runtime
 
             try { AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate); }
             catch { }
-            return AssetDatabase.AssetPathToGUID(assetPath) ?? guid;
+            string dbGuid = AssetDatabase.AssetPathToGUID(assetPath);
+            return !string.IsNullOrEmpty(dbGuid) ? dbGuid : guid;
         }
 
         static string FormatNavMeshDataYaml(NavMeshData data)
@@ -1213,14 +1263,16 @@ namespace Unbound.Runtime
             {
                 if (vs <= 0f) throw new McpError("invalid_argument", $"voxelSize must be > 0, got {vs}.");
                 s.voxelSize = vs;
-                if (!HasProp(item, "overrideVoxelSize")) s.overrideVoxelSize = true;
+                if (!(TryProp(item, "overrideVoxelSize", out var ovsEl) && ovsEl.ValueKind != JsonValueKind.Null))
+                    s.overrideVoxelSize = true;
             }
             if (GetBool(item, "overrideTileSize") is bool ots) s.overrideTileSize = ots;
             if (GetInt(item, "tileSize") is int ts)
             {
                 if (ts < 16) throw new McpError("invalid_argument", $"tileSize must be >= 16, got {ts}.");
                 s.tileSize = ts;
-                if (!HasProp(item, "overrideTileSize")) s.overrideTileSize = true;
+                if (!(TryProp(item, "overrideTileSize", out var otsEl) && otsEl.ValueKind != JsonValueKind.Null))
+                    s.overrideTileSize = true;
             }
             if (GetBool(item, "buildHeightMesh") is bool bhm) s.buildHeightMesh = bhm;
             if (GetInt(item, "maxJobWorkers") is int workers)
