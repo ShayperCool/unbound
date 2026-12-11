@@ -2847,14 +2847,23 @@ fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
     const MH_MAGIC_64: u32 = 0xfeed_facf;
     const LC_SYMTAB: u32 = 0x02;
     const LC_SEGMENT_64: u32 = 0x19;
+    const ARM64_RELOC_UNSIGNED: u32 = 0;
     const ARM64_RELOC_SUBTRACTOR: u32 = 1;
     const N_STAB: u8 = 0xe0;
     const N_TYPE: u8 = 0x0e;
     const N_SECT: u8 = 0x0e;
+    const N_WEAK_DEF: u16 = 0x0080;
 
     if data.len() < 32 {
         return Ok(0);
     }
+    let read_u16 = |buf: &[u8], o: usize| -> Result<u16> {
+        let slice: [u8; 2] = buf
+            .get(o..o + 2)
+            .ok_or_else(|| anyhow::anyhow!("Mach-O truncated at {o}"))?
+            .try_into()?;
+        Ok(u16::from_le_bytes(slice))
+    };
     let read_u32 = |buf: &[u8], o: usize| -> Result<u32> {
         let slice: [u8; 4] = buf
             .get(o..o + 4)
@@ -2895,12 +2904,12 @@ fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
     let mut nsyms: usize = 0;
     let mut off = 32usize;
     for _ in 0..ncmds {
-        if off + 8 > data.len() {
+        if off.checked_add(8).is_none_or(|end| end > data.len()) {
             break;
         }
         let cmd = read_u32(data, off)?;
         let cmdsize = read_u32(data, off + 4)? as usize;
-        if cmdsize < 8 || off + cmdsize > data.len() {
+        if cmdsize < 8 || off.checked_add(cmdsize).is_none_or(|end| end > data.len()) {
             break;
         }
         if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
@@ -2931,7 +2940,10 @@ fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
         off += cmdsize;
     }
 
-    if nsyms == 0 || sections.is_empty() || symoff + nsyms * 16 > data.len() {
+    let Some(symtab_end) = nsyms.checked_mul(16).and_then(|sz| symoff.checked_add(sz)) else {
+        return Ok(0);
+    };
+    if nsyms == 0 || sections.is_empty() || symtab_end > data.len() {
         return Ok(0);
     }
 
@@ -2941,10 +2953,12 @@ fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
         let base = symoff + idx * 16;
         let n_type = data[base + 4];
         let n_sect = data[base + 5];
+        let n_desc = read_u16(data, base + 6)?;
         let n_value = read_u64(data, base + 8)?;
         nlist_meta.push((n_sect, n_value));
         if (n_type & N_STAB) == 0
             && (n_type & N_TYPE) == N_SECT
+            && (n_desc & N_WEAK_DEF) == 0
             && n_sect > 0
             && (n_sect as usize) <= sections.len()
         {
@@ -2962,10 +2976,17 @@ fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
     for (sidx_zero, sec) in sections.iter().enumerate() {
         let sidx = sidx_zero + 1;
         let anchors = &sec_anchors[sidx];
-        if anchors.len() < 2 || sec.nreloc == 0 {
+        if anchors.len() < 2 || sec.nreloc < 2 {
             continue;
         }
-        if sec.reloff + sec.nreloc * 8 > data.len() {
+        let Some(reltab_end) = sec
+            .nreloc
+            .checked_mul(8)
+            .and_then(|sz| sec.reloff.checked_add(sz))
+        else {
+            continue;
+        };
+        if reltab_end > data.len() {
             continue;
         }
         for r_i in 0..sec.nreloc {
@@ -2978,8 +2999,19 @@ fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
             if r_type != ARM64_RELOC_SUBTRACTOR || r_extern != 1 || r_len != 2 || r_addr < 0 {
                 continue;
             }
+            if r_i + 1 >= sec.nreloc {
+                continue;
+            }
+            let next_off = entry_off + 8;
+            let next_addr = read_i32(data, next_off)?;
+            let next_info = read_u32(data, next_off + 4)?;
+            let next_type = (next_info >> 28) & 0x0f;
+            let next_len = (next_info >> 25) & 0x03;
+            if next_addr != r_addr || next_type != ARM64_RELOC_UNSIGNED || next_len != 2 {
+                continue;
+            }
             let r_addr_u = r_addr as u64;
-            if r_addr_u + 4 > sec.size {
+            if r_addr_u.checked_add(4).is_none_or(|end| end > sec.size) {
                 continue;
             }
             let old_idx = (r_info & 0x00ff_ffff) as usize;
@@ -2990,20 +3022,27 @@ fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
                 continue;
             }
             let old_off = old_val - sec.addr;
+            // Only rewrite subtractors anchored at the section base (offset 0) so independent
+            // subsection atoms at non-zero offsets are never re-anchored across atom boundaries.
+            if old_off != 0 {
+                continue;
+            }
             let pos = anchors.partition_point(|&(off_in_sec, _)| off_in_sec <= r_addr_u);
             if pos == 0 {
                 continue;
             }
             let (new_off, new_idx) = anchors[pos - 1];
-            if new_idx as usize == old_idx || new_off <= old_off {
+            if new_idx as usize == old_idx || new_off == 0 {
                 continue;
             }
-            let patch_off = sec.fileoff + r_addr as usize;
-            if patch_off + 4 > data.len() {
+            let Some(patch_off) = sec.fileoff.checked_add(r_addr as usize) else {
+                continue;
+            };
+            if patch_off.checked_add(4).is_none_or(|end| end > data.len()) {
                 continue;
             }
             let old_addend = read_i32(data, patch_off)? as i64;
-            let delta = (new_off - old_off) as i64;
+            let delta = new_off as i64;
             let new_addend = old_addend + delta;
             if new_addend < i32::MIN as i64 || new_addend > i32::MAX as i64 {
                 continue;
@@ -7814,16 +7853,25 @@ SpriteRenderer:
     #[test]
     fn reanchors_macho_arm64_subtractor_relocs_to_nearest_section_anchor() {
         // Build a minimal 64-bit Mach-O relocatable object with 1 section (__TEXT,__const),
-        // 2 defined nlist entries at offsets 0 and 0x20000, and 1 ARM64_RELOC_SUBTRACTOR
-        // relocation at r_addr=0x20010 initially anchored at entry 0 with addend -0x20010.
+        // 4 defined nlist entries:
+        //   #0 at offset 0 (strong base)
+        //   #1 at offset 0x20000 (strong anchor)
+        //   #2 at offset 0x20008 (N_WEAK_DEF - must be skipped as an anchor)
+        //   #3 at offset 0x10000 (strong non-zero base)
+        // And 5 relocation entries:
+        //   [0..1] paired SUBTRACTOR(idx=0) + UNSIGNED at r_addr=0x20010 -> re-anchored to #1
+        //   [2..3] paired SUBTRACTOR(idx=3, non-zero base) + UNSIGNED at r_addr=0x20014 -> untouched
+        //   [4]    unpaired SUBTRACTOR(idx=0) at r_addr=0x20018 -> untouched
         let header_size = 32usize;
         let seg_cmd_size = 72 + 80; // LC_SEGMENT_64 + 1 section_64
         let symtab_cmd_size = 24; // LC_SYMTAB
         let sec_fileoff = header_size + seg_cmd_size + symtab_cmd_size;
         let sec_size = 0x20020usize;
+        let nreloc = 5usize;
+        let nsyms = 4usize;
         let reloff = sec_fileoff + sec_size;
-        let symoff = reloff + 8;
-        let stroff = symoff + 32;
+        let symoff = reloff + nreloc * 8;
+        let stroff = symoff + nsyms * 16;
         let mut buf = vec![0u8; stroff + 16];
 
         // mach_header_64
@@ -7845,45 +7893,77 @@ SpriteRenderer:
         buf[s + 40..s + 48].copy_from_slice(&(sec_size as u64).to_le_bytes()); // size
         buf[s + 48..s + 52].copy_from_slice(&(sec_fileoff as u32).to_le_bytes()); // fileoff
         buf[s + 56..s + 60].copy_from_slice(&(reloff as u32).to_le_bytes()); // reloff
-        buf[s + 60..s + 64].copy_from_slice(&1u32.to_le_bytes()); // nreloc = 1
+        buf[s + 60..s + 64].copy_from_slice(&(nreloc as u32).to_le_bytes()); // nreloc = 5
 
         // LC_SYMTAB
         let st = seg + seg_cmd_size;
         buf[st..st + 4].copy_from_slice(&0x02u32.to_le_bytes());
         buf[st + 4..st + 8].copy_from_slice(&(symtab_cmd_size as u32).to_le_bytes());
         buf[st + 8..st + 12].copy_from_slice(&(symoff as u32).to_le_bytes());
-        buf[st + 12..st + 16].copy_from_slice(&2u32.to_le_bytes()); // nsyms = 2
+        buf[st + 12..st + 16].copy_from_slice(&(nsyms as u32).to_le_bytes());
         buf[st + 16..st + 20].copy_from_slice(&(stroff as u32).to_le_bytes());
         buf[st + 20..st + 24].copy_from_slice(&16u32.to_le_bytes());
 
-        // Initial in-section addend at r_addr = 0x20010: -0x20010
-        let r_addr = 0x20010i32;
-        buf[sec_fileoff + r_addr as usize..sec_fileoff + r_addr as usize + 4]
-            .copy_from_slice(&(-r_addr).to_le_bytes());
+        // Initial in-section addends
+        let r_addr0 = 0x20010i32;
+        let r_addr1 = 0x20014i32;
+        let r_addr2 = 0x20018i32;
+        buf[sec_fileoff + r_addr0 as usize..sec_fileoff + r_addr0 as usize + 4]
+            .copy_from_slice(&(-r_addr0).to_le_bytes());
+        buf[sec_fileoff + r_addr1 as usize..sec_fileoff + r_addr1 as usize + 4]
+            .copy_from_slice(&(-0x10014i32).to_le_bytes());
+        buf[sec_fileoff + r_addr2 as usize..sec_fileoff + r_addr2 as usize + 4]
+            .copy_from_slice(&(-r_addr2).to_le_bytes());
 
-        // Relocation entry: ARM64_RELOC_SUBTRACTOR (1), r_extern=1, r_length=2, idx=0
-        let r_info: u32 = (1 << 28) | (1 << 27) | (2 << 25) | 0;
-        buf[reloff..reloff + 4].copy_from_slice(&r_addr.to_le_bytes());
-        buf[reloff + 4..reloff + 8].copy_from_slice(&r_info.to_le_bytes());
+        // Reloc [0..1]: paired SUBTRACTOR(idx=0) + UNSIGNED(idx=1) at r_addr0
+        let sub0: u32 = (1 << 28) | (1 << 27) | (2 << 25) | 0;
+        let uns0: u32 = (0 << 28) | (1 << 27) | (2 << 25) | 1;
+        buf[reloff..reloff + 4].copy_from_slice(&r_addr0.to_le_bytes());
+        buf[reloff + 4..reloff + 8].copy_from_slice(&sub0.to_le_bytes());
+        buf[reloff + 8..reloff + 12].copy_from_slice(&r_addr0.to_le_bytes());
+        buf[reloff + 12..reloff + 16].copy_from_slice(&uns0.to_le_bytes());
 
-        // nlist_64 #0 at sec_addr + 0, #1 at sec_addr + 0x20000
-        buf[symoff + 4] = 0x0e; // N_SECT
-        buf[symoff + 5] = 1; // n_sect = 1
-        buf[symoff + 8..symoff + 16].copy_from_slice(&0x1000u64.to_le_bytes());
-        buf[symoff + 16 + 4] = 0x0e;
-        buf[symoff + 16 + 5] = 1;
-        buf[symoff + 16 + 8..symoff + 16 + 16].copy_from_slice(&0x21000u64.to_le_bytes());
+        // Reloc [2..3]: paired SUBTRACTOR(idx=3, non-zero base) + UNSIGNED(idx=1) at r_addr1
+        let sub1: u32 = (1 << 28) | (1 << 27) | (2 << 25) | 3;
+        buf[reloff + 16..reloff + 20].copy_from_slice(&r_addr1.to_le_bytes());
+        buf[reloff + 20..reloff + 24].copy_from_slice(&sub1.to_le_bytes());
+        buf[reloff + 24..reloff + 28].copy_from_slice(&r_addr1.to_le_bytes());
+        buf[reloff + 28..reloff + 32].copy_from_slice(&uns0.to_le_bytes());
+
+        // Reloc [4]: unpaired SUBTRACTOR(idx=0) at r_addr2
+        buf[reloff + 32..reloff + 36].copy_from_slice(&r_addr2.to_le_bytes());
+        buf[reloff + 36..reloff + 40].copy_from_slice(&sub0.to_le_bytes());
+
+        // nlist_64 entries
+        let write_nlist = |b: &mut [u8], i: usize, n_desc: u16, addr: u64| {
+            let o = symoff + i * 16;
+            b[o + 4] = 0x0e; // N_SECT
+            b[o + 5] = 1; // n_sect = 1
+            b[o + 6..o + 8].copy_from_slice(&n_desc.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&addr.to_le_bytes());
+        };
+        write_nlist(&mut buf, 0, 0, 0x1000);
+        write_nlist(&mut buf, 1, 0, 0x21000);
+        write_nlist(&mut buf, 2, 0x0080, 0x21008); // N_WEAK_DEF
+        write_nlist(&mut buf, 3, 0, 0x11000);
 
         let count = reanchor_macho_arm64_subtractor_relocs(&mut buf).unwrap();
         assert_eq!(count, 1);
 
+        // Reloc 0 re-anchored to #1 (skipping closer weak #2)
         let patched_info = u32::from_le_bytes(buf[reloff + 4..reloff + 8].try_into().unwrap());
         assert_eq!(patched_info & 0x00ff_ffff, 1);
         let patched_addend = i32::from_le_bytes(
-            buf[sec_fileoff + r_addr as usize..sec_fileoff + r_addr as usize + 4]
+            buf[sec_fileoff + r_addr0 as usize..sec_fileoff + r_addr0 as usize + 4]
                 .try_into()
                 .unwrap(),
         );
         assert_eq!(patched_addend, -0x10);
+
+        // Reloc 2 (non-zero base) and Reloc 4 (unpaired) remained untouched
+        let untouched1 = u32::from_le_bytes(buf[reloff + 20..reloff + 24].try_into().unwrap());
+        assert_eq!(untouched1 & 0x00ff_ffff, 3);
+        let untouched2 = u32::from_le_bytes(buf[reloff + 36..reloff + 40].try_into().unwrap());
+        assert_eq!(untouched2 & 0x00ff_ffff, 0);
     }
 }

@@ -775,7 +775,7 @@ impl IosMetalRenderer {
                 for d in &pass_cmd.draws {
                     let mut flags = d.state_flags;
                     if (flags & draw_state::DOUBLE_SIDED) == 0 && model_has_negative_det(&d.model) {
-                        flags |= draw_state::DOUBLE_SIDED;
+                        flags |= draw_state::FRONT_FACE_CCW;
                     }
                     let key = draw_state::pipeline_key(flags);
                     self.pipelines.entry(key).or_insert_with(|| {
@@ -839,7 +839,7 @@ impl IosMetalRenderer {
                         a: f64::from(a),
                     }
                 };
-                let color_load = if pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH {
+                let color_load = if pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH || pi == 0 {
                     wgpu::LoadOp::Clear(clear_color)
                 } else {
                     wgpu::LoadOp::Load
@@ -900,7 +900,7 @@ impl IosMetalRenderer {
                         if (flags & draw_state::DOUBLE_SIDED) == 0
                             && model_has_negative_det(&d.model)
                         {
-                            flags |= draw_state::DOUBLE_SIDED;
+                            flags |= draw_state::FRONT_FACE_CCW;
                         }
                         let key = draw_state::pipeline_key(flags);
                         if key != last_key {
@@ -1075,6 +1075,11 @@ fn create_pipeline_for_state(
     );
     let color_write_off = (key & draw_state::COLOR_WRITE_OFF) != 0;
     let double_sided = (key & draw_state::DOUBLE_SIDED) != 0;
+    let front_face = if (key & draw_state::FRONT_FACE_CCW) != 0 {
+        wgpu::FrontFace::Ccw
+    } else {
+        wgpu::FrontFace::Cw
+    };
     let cull_mode = if double_sided {
         None
     } else {
@@ -1162,8 +1167,9 @@ fn create_pipeline_for_state(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            // Unity's meshes wind clockwise as seen from outside the front face.
-            front_face: wgpu::FrontFace::Cw,
+            // Unity's meshes wind clockwise as seen from outside the front face; mirrored
+            // transforms (negative determinant) flip front-face winding to counter-clockwise.
+            front_face,
             cull_mode,
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,

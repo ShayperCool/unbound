@@ -654,7 +654,7 @@ namespace Unbound.IosHost
         {
             if (method != "bundle-open" && method != "bundle-close" && method != "bundle-cache-form"
                 && method != "audio-settings" && method != "audio-load-clip" && method != "audio-unload-clip"
-                && method != "audio-reset" && method != "audio-mixer-group")
+                && method != "audio-reset")
                 return null;
 
             byte[] mBytes = Encoding.UTF8.GetBytes(method);

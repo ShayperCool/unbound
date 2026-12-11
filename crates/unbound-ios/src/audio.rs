@@ -1370,7 +1370,6 @@ pub fn handle_audio_call(method: &str, request: &str) -> Option<Result<String>> 
             Some(Ok(format!(r#"{{"unloaded":{unloaded}}}"#)))
         }
         "audio-reset" => Some(Ok(handle_audio_reset(request))),
-        "audio-mixer-group" => Some(Ok("{}".to_string())),
         _ => None,
     }
 }
@@ -1493,10 +1492,11 @@ pub unsafe extern "C" fn unbound_ios_audio_import_clip(
             Err(_) => return -1,
         };
     let ambisonic = key.ends_with("#ambisonic");
-    let decoded = if key.starts_with("bundle:") {
+    let clean_key = key.strip_suffix("#ambisonic").unwrap_or(key);
+    let decoded = if clean_key.starts_with("bundle:") {
         probe_bundle_clip(key)
     } else {
-        decode_project_clip_by_guid(key)
+        decode_project_clip_by_guid(clean_key)
     };
     match decoded {
         Ok(clip) => {
@@ -1830,10 +1830,11 @@ pub unsafe extern "C" fn unbound_ios_audio_source_command(
             1
         }
         command::SEEK => {
+            let seek_time = if c.time.is_finite() { c.time } else { 0.0 };
             let clamped = if clip_frames > 0 {
-                c.time.clamp(0.0, (clip_frames - 1) as f64)
+                seek_time.clamp(0.0, (clip_frames - 1) as f64)
             } else {
-                c.time.max(0.0)
+                seek_time.max(0.0)
             };
             entry.main_pos = clamped;
             if entry.main_state == voice_state::NONE {
@@ -2277,5 +2278,38 @@ mod tests {
         s.main_state = voice_state::PLAYING;
         mixer.render_interleaved(&mut out, 2, &dsp);
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn seek_sanitizes_nan_and_infinity_without_terminating_playback() {
+        let clip_handle = 801;
+        let src_handle = 802;
+        unsafe {
+            unbound_ios_audio_create_clip(clip_handle, 256, 1, 48_000, 0);
+            let mut pkt: AudioSourcePacket = std::mem::zeroed();
+            pkt.clip = clip_handle;
+            pkt.volume = 1.0;
+            pkt.pitch = 1.0;
+            unbound_ios_audio_update_source(src_handle, &pkt);
+
+            let play = AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            };
+            let seek_nan = AudioSourceCommand {
+                kind: command::SEEK,
+                time: f64::NAN,
+                ..Default::default()
+            };
+            unbound_ios_audio_source_command(src_handle, &play);
+            unbound_ios_audio_source_command(src_handle, &seek_nan);
+            let mut st = AudioSourceState::default();
+            unbound_ios_audio_source_state(src_handle, &mut st);
+            assert_eq!(st.main, voice_state::PLAYING);
+            assert_eq!(st.position, 0.0);
+
+            unbound_ios_audio_release_source(src_handle);
+            unbound_ios_audio_release_clip(clip_handle);
+        }
     }
 }

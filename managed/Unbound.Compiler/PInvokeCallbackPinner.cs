@@ -77,20 +77,27 @@ internal static class PInvokeCallbackPinner
 
         // Safety fallback: validate only the helper tree and modified trees so we avoid full-compilation
         // diagnostic scans while guaranteeing the rewrite never introduces compile errors.
-        bool hasNewErrors = updated.GetSemanticModel(helperTree).GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error);
-        if (!hasNewErrors)
+        Diagnostic? firstNewError = updated.GetSemanticModel(helperTree).GetDiagnostics()
+            .FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error);
+        if (firstNewError == null)
         {
             foreach (var (oldTree, newTree) in replacements)
             {
-                bool newTreeErrors = updated.GetSemanticModel(newTree).GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error);
-                if (newTreeErrors && !compilation.GetSemanticModel(oldTree).GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
+                var err = updated.GetSemanticModel(newTree).GetDiagnostics()
+                    .FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error);
+                if (err != null && !compilation.GetSemanticModel(oldTree).GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 {
-                    hasNewErrors = true;
+                    firstNewError = err;
                     break;
                 }
             }
         }
-        return hasNewErrors ? compilation : updated;
+        if (firstNewError != null)
+        {
+            Console.Error.WriteLine($"[Unbound.Compiler] Warning: iOS P/Invoke rewriter rolled back for '{compilation.AssemblyName}': {firstNewError}");
+            return compilation;
+        }
+        return updated;
     }
 
     sealed class DelegateSynthesizer
@@ -99,6 +106,9 @@ internal static class PInvokeCallbackPinner
         readonly Dictionary<string, (string WrapName, string Decl)> _wrappers = new(StringComparer.Ordinal);
         int _nextDelId;
         int _nextWrapId;
+        int _nextExternId;
+
+        internal int NextExternId() => _nextExternId++;
 
         internal bool TryGetOrCreateWrapper(INamedTypeSymbol genericDelegate, out string delTypeFullName, out string wrapMethodName)
         {
@@ -165,7 +175,15 @@ internal static class PInvokeCallbackPinner
                     $"            internal {(hasPtr ? "unsafe " : "")}static {delTypeFullName} {wName}({origType} cb)\n" +
                     $"            {{\n" +
                     $"                if (cb == null) return null;\n" +
-                    $"                return Keep<{delTypeFullName}>({bodyCall});\n" +
+                    $"                lock (s_Pinned)\n" +
+                    $"                {{\n" +
+                    $"                    var key = new WrapKey(cb, typeof({delTypeFullName}));\n" +
+                    $"                    if (s_Wrapped.TryGetValue(key, out var existing)) return ({delTypeFullName})existing;\n" +
+                    $"                    {delTypeFullName} wrapped = {bodyCall};\n" +
+                    $"                    s_Wrapped[key] = wrapped;\n" +
+                    $"                    s_Pinned.Add(wrapped);\n" +
+                    $"                    return wrapped;\n" +
+                    $"                }}\n" +
                     $"            }}";
                 wrapEntry = (wName, decl);
                 _wrappers[wrapKey] = wrapEntry;
@@ -183,8 +201,19 @@ internal static class PInvokeCallbackPinner
                 sb.AppendLine(entry.Decl);
             sb.AppendLine("    internal static class __Pin");
             sb.AppendLine("    {");
+            sb.AppendLine("        private readonly struct WrapKey : global::System.IEquatable<WrapKey>");
+            sb.AppendLine("        {");
+            sb.AppendLine("            private readonly global::System.Delegate _cb;");
+            sb.AppendLine("            private readonly global::System.Type _delType;");
+            sb.AppendLine("            internal WrapKey(global::System.Delegate cb, global::System.Type delType) { _cb = cb; _delType = delType; }");
+            sb.AppendLine("            public bool Equals(WrapKey other) => object.Equals(_cb, other._cb) && _delType == other._delType;");
+            sb.AppendLine("            public override bool Equals(object obj) => obj is WrapKey other && Equals(other);");
+            sb.AppendLine("            public override int GetHashCode() => (_cb != null ? _cb.GetHashCode() : 0) * 397 ^ (_delType != null ? _delType.GetHashCode() : 0);");
+            sb.AppendLine("        }");
             sb.AppendLine("        private static readonly global::System.Collections.Generic.HashSet<global::System.Delegate> s_Pinned =");
             sb.AppendLine("            new global::System.Collections.Generic.HashSet<global::System.Delegate>();");
+            sb.AppendLine("        private static readonly global::System.Collections.Generic.Dictionary<WrapKey, global::System.Delegate> s_Wrapped =");
+            sb.AppendLine("            new global::System.Collections.Generic.Dictionary<WrapKey, global::System.Delegate>();");
             sb.AppendLine("        internal static volatile bool Never;");
             sb.AppendLine();
             sb.AppendLine("        internal static T Keep<T>(T callback) where T : global::System.Delegate");
@@ -222,6 +251,8 @@ internal static class PInvokeCallbackPinner
             sb.AppendLine("                return hash1 + (hash2 * 1566083941);");
             sb.AppendLine("            }");
             sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        internal static int? StringHashNullable(string value) => value == null ? (int?)null : StringHash(value);");
             sb.AppendLine();
             sb.AppendLine("        internal static global::System.Reflection.Assembly LoadAssembly(string assemblyName)");
             sb.AppendLine("        {");
@@ -261,7 +292,6 @@ internal static class PInvokeCallbackPinner
         readonly SemanticModel _model;
         readonly DelegateSynthesizer _synth;
         readonly bool _hasInteropContext;
-        int _externCounter;
         internal bool Changed { get; private set; }
 
         internal Rewriter(SemanticModel model, DelegateSynthesizer synth, bool hasInteropContext)
@@ -343,7 +373,7 @@ internal static class PInvokeCallbackPinner
                 return false;
 
             string origName = methodDecl.Identifier.ValueText;
-            string externName = $"__UnboundExtern_{origName}_{_externCounter++}";
+            string externName = $"__UnboundExtern_{origName}_{_synth.NextExternId()}";
 
             // Build rewritten extern method with non-generic delegate types and explicit EntryPoint.
             var newExternParams = new List<ParameterSyntax>(methodDecl.ParameterList.Parameters.Count);
@@ -352,7 +382,7 @@ internal static class PInvokeCallbackPinner
             {
                 var ps = methodDecl.ParameterList.Parameters[i];
                 var pSym = methodSym.Parameters[i];
-                string pName = ps.Identifier.ValueText;
+                string pName = ps.Identifier.Text;
                 if (paramWraps[i].IsGenericDel)
                 {
                     var newType = SyntaxFactory.ParseTypeName(paramWraps[i].DelType).WithTriviaFrom(ps.Type!);
@@ -690,6 +720,57 @@ internal static class PInvokeCallbackPinner
             }
             return false;
         }
+
+        public override SyntaxNode? VisitConditionalAccessExpression(ConditionalAccessExpressionSyntax node)
+        {
+            if (!StartsWithMemberBinding(node.Expression)
+                && node.WhenNotNull is InvocationExpressionSyntax inv
+                && inv.Expression is MemberBindingExpressionSyntax mb
+                && mb.Name.Identifier.ValueText == "GetHashCode"
+                && inv.ArgumentList.Arguments.Count == 0)
+            {
+                var target = (_model.GetOperation(inv) as IInvocationOperation)?.TargetMethod;
+                if (target != null
+                    && target.Name == "GetHashCode"
+                    && target.Parameters.Length == 0
+                    && target.ContainingType?.SpecialType == SpecialType.System_String)
+                {
+                    var visitedReceiver = (ExpressionSyntax)Visit(node.Expression)!;
+                    Changed = true;
+                    return SyntaxFactory.ParseExpression(
+                            $"global::__UnboundIos.__Pin.StringHashNullable({visitedReceiver.WithoutTrivia().ToFullString()})")
+                        .WithTriviaFrom(node);
+                }
+            }
+            return base.VisitConditionalAccessExpression(node);
+        }
+
+        static bool StartsWithMemberBinding(ExpressionSyntax expr)
+        {
+            while (true)
+            {
+                switch (expr)
+                {
+                    case MemberBindingExpressionSyntax:
+                    case ElementBindingExpressionSyntax:
+                        return true;
+                    case MemberAccessExpressionSyntax ma:
+                        expr = ma.Expression;
+                        break;
+                    case ElementAccessExpressionSyntax ea:
+                        expr = ea.Expression;
+                        break;
+                    case InvocationExpressionSyntax inv:
+                        expr = inv.Expression;
+                        break;
+                    case ConditionalAccessExpressionSyntax ca:
+                        expr = ca.Expression;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+        }
     }
 
     static bool IsAccessibleFromAssemblyRoot(ITypeSymbol type)
@@ -699,6 +780,8 @@ internal static class PInvokeCallbackPinner
         if (type is not INamedTypeSymbol named) return true;
         for (INamedTypeSymbol? cur = named; cur != null; cur = cur.ContainingType)
         {
+            if (cur.IsFileLocal)
+                return false;
             if (cur.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal))
                 return false;
         }
