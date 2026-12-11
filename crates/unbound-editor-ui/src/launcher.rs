@@ -1470,7 +1470,7 @@ impl LauncherState {
 
         // Top Header Bar
         egui::Panel::top("hub_header")
-            .exact_size(48.0)
+            .exact_size(52.0)
             .frame(
                 egui::Frame::NONE
                     .fill(theme.chrome)
@@ -1497,6 +1497,7 @@ impl LauncherState {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().button_padding = vec2(15., 8.);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -1534,13 +1535,13 @@ impl LauncherState {
 
         // Left Sidebar
         egui::Panel::left("hub_sidebar")
-            .exact_size(196.0)
+            .exact_size((root_ui.available_width() * 0.19).clamp(176., 250.))
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.panel_alt)
+                    .fill(theme.panel)
                     .stroke(Stroke::new(1.0, theme.border))
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(18)),
             )
             .show(root_ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -1560,7 +1561,7 @@ impl LauncherState {
                     let resp = egui::Frame::NONE
                         .fill(fill)
                         .corner_radius(theme.small_radius())
-                        .inner_margin(Margin::symmetric(10, 8))
+                        .inner_margin(Margin::symmetric(12, 11))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -1585,8 +1586,15 @@ impl LauncherState {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.panel)
-                    .inner_margin(Margin::same(22)),
+                    .fill(theme.chrome)
+                    .inner_margin(Margin::same(
+                        if self.section == HubSection::Projects && root_ui.available_width() > 720.
+                        {
+                            40
+                        } else {
+                            22
+                        },
+                    )),
             )
             .show(root_ui, |ui| {
                 if let Some(msg) = self.status_banner.clone() {
@@ -1631,15 +1639,11 @@ impl LauncherState {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Projects")
-                    .size(18.0)
+                    .size(24.0)
                     .strong()
                     .color(theme.text),
             );
-            ui.add_space(14.0);
             let search_w = (avail_w - 300.0).clamp(140.0, 280.0);
-            ui.allocate_ui(vec2(search_w, 26.0), |ui| {
-                widgets::search_field(ui, theme, &mut self.search_query, "Search projects...");
-            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("hub_sort")
                     .selected_text(match self.sort_mode {
@@ -1664,9 +1668,17 @@ impl LauncherState {
                             self.store.sort_by_name();
                         }
                     });
+                ui.add_space(8.);
+                ui.allocate_ui_with_layout(
+                    vec2(search_w, 28.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        widgets::search_field(ui, theme, &mut self.search_query, "Search projects");
+                    },
+                );
             });
         });
-        ui.add_space(14.0);
+        ui.add_space(24.0);
 
         let needle = self.search_query.trim().to_ascii_lowercase();
         let entries: Vec<ProjectEntry> = self
@@ -1727,7 +1739,7 @@ impl LauncherState {
             .show(ui, |ui| {
                 let list_w = ui.available_width().max(240.0);
                 ui.set_max_width(list_w);
-                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.spacing_mut().item_spacing.y = 0.;
                 for proj in &entries {
                     let exists = *self
                         .exists_cache
@@ -1735,10 +1747,7 @@ impl LauncherState {
                         .or_insert_with(|| proj.exists_on_disk());
                     let card_inner_w = (list_w - 28.0).max(200.0);
                     let card = egui::Frame::NONE
-                        .fill(theme.panel_alt)
-                        .stroke(Stroke::new(1.0, theme.border))
-                        .corner_radius(theme.corner_radius())
-                        .inner_margin(Margin::symmetric(14, 12))
+                        .inner_margin(Margin::symmetric(14, 16))
                         .show(ui, |ui| {
                             ui.set_min_width(card_inner_w);
                             ui.set_max_width(card_inner_w);
@@ -1765,7 +1774,7 @@ impl LauncherState {
                                     );
                                 }
                                 let info_w =
-                                    (card_inner_w - if wide { 405. } else { 220. }).max(100.);
+                                    (card_inner_w - if wide { 340. } else { 150. }).max(100.);
                                 ui.vertical(|ui| {
                                     ui.set_min_width(info_w);
                                     ui.set_max_width(info_w);
@@ -1775,7 +1784,7 @@ impl LauncherState {
                                         let title_resp = ui.add(
                                             egui::Label::new(
                                                 RichText::new(&proj.name)
-                                                    .size(13.0)
+                                                    .size(14.0)
                                                     .strong()
                                                     .color(if exists {
                                                         theme.text
@@ -1848,10 +1857,11 @@ impl LauncherState {
                                                 exists,
                                                 egui::Button::new(
                                                     RichText::new("Open")
-                                                        .size(12.0)
+                                                        .size(13.0)
                                                         .strong()
                                                         .color(theme.text),
                                                 )
+                                                .min_size(vec2(68., 30.))
                                                 .fill(theme.elevated)
                                                 .stroke(Stroke::new(1.0, theme.border_strong))
                                                 .corner_radius(theme.small_radius()),
@@ -1860,38 +1870,32 @@ impl LauncherState {
                                         {
                                             open_target = Some(proj.path.clone());
                                         }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Reveal")
-                                                        .size(11.5)
-                                                        .color(theme.text_2),
-                                                )
-                                                .fill(Color32::TRANSPARENT)
-                                                .stroke(Stroke::new(1.0, theme.border))
-                                                .corner_radius(theme.small_radius()),
-                                            )
-                                            .clicked()
-                                        {
-                                            reveal_target = Some(proj.path.clone());
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Remove")
-                                                        .size(11.5)
-                                                        .color(theme.text_3),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .clicked()
-                                        {
-                                            remove_target = Some(proj.path.clone());
-                                        }
+                                        widgets::icon_menu(
+                                            ui,
+                                            theme,
+                                            IconKind::DotsVertical,
+                                            "Project options",
+                                            false,
+                                            |ui| {
+                                                if ui.button("Reveal").clicked() {
+                                                    reveal_target = Some(proj.path.clone());
+                                                    ui.close();
+                                                }
+                                                if ui.button("Remove from list").clicked() {
+                                                    remove_target = Some(proj.path.clone());
+                                                    ui.close();
+                                                }
+                                            },
+                                        );
                                     },
                                 );
                             });
                         });
+                    let rect = card.response.rect;
+                    ui.painter().line_segment(
+                        [rect.left_bottom(), rect.right_bottom()],
+                        Stroke::new(1., theme.border),
+                    );
                     if card.response.hovered() {
                         ui.painter().rect_stroke(
                             card.response.rect,
