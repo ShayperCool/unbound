@@ -1096,6 +1096,38 @@ namespace Unbound.Runtime
         internal static void EndCameraRendering() => s_CameraRenderings--;
 
         static readonly List<Camera> s_EditSingleCamera = new List<Camera>(1);
+        static RenderTexture s_SrpSceneViewRT;
+
+        static RenderTexture EnsureSrpSceneViewTarget(int width, int height)
+        {
+            width = Math.Max(1, width);
+            height = Math.Max(1, height);
+            if (s_SrpSceneViewRT != null && !s_SrpSceneViewRT.m_Destroyed
+                && s_SrpSceneViewRT.width == width && s_SrpSceneViewRT.height == height)
+                return s_SrpSceneViewRT;
+            if (s_SrpSceneViewRT != null && !s_SrpSceneViewRT.m_Destroyed)
+            {
+                s_SrpSceneViewRT.Release();
+                UnityEngine.Object.DestroyImmediate(s_SrpSceneViewRT);
+            }
+            s_SrpSceneViewRT = new RenderTexture(width, height, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
+            {
+                name = "__UnboundSceneViewRT",
+                hideFlags = HideFlags.HideAndDontSave,
+            };
+            s_SrpSceneViewRT.Create();
+            return s_SrpSceneViewRT;
+        }
+
+        internal static void ReleaseSrpSceneViewTarget()
+        {
+            if (s_SrpSceneViewRT != null && !s_SrpSceneViewRT.m_Destroyed)
+            {
+                s_SrpSceneViewRT.Release();
+                UnityEngine.Object.DestroyImmediate(s_SrpSceneViewRT);
+            }
+            s_SrpSceneViewRT = null;
+        }
 
         /// <summary>Renders a single Edit-mode frame to the live screen using the Editor Scene Camera
         /// (plus optional world-space grid and gizmos), without running Play-mode gameplay loops.</summary>
@@ -1108,32 +1140,75 @@ namespace Unbound.Runtime
             s_DrawDescriptions.Clear();
             s_CameraCount = s_DrawCount = 0;
             Screen.BeginRendering();
-            GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
-            GfxStream.SyncDefaultRenderingLayer();
-            EmitLightingGlobals();
-            EmitFrameGlobals();
-            ReflectionProbe.UpdateRealtime();
-
-            s_EditSingleCamera.Clear();
-            s_EditSingleCamera.Add(editCamera);
-            bool srp = RenderPipelineCameras(s_EditSingleCamera);
-            if (srp) s_CameraCount += 1;
-            else
+            GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace, isSceneView: true);
+            bool prevWireframe = GL.wireframe;
+            RenderTexture prevTarget = editCamera.targetTexture;
+            RenderTexture srpTarget = null;
+            try
             {
-                PlanScreenStacks(s_EditSingleCamera);
-                RenderCamera(editCamera, true);
-                s_StackNeeds.Clear();
-                s_SingleSampleStacks.Clear();
+                GfxStream.SyncDefaultRenderingLayer();
+                EmitLightingGlobals();
+                EmitFrameGlobals();
+                ReflectionProbe.UpdateRealtime();
+
+                if (EditModeView.ShadingMode == 1)
+                    GL.wireframe = true;
+
+                // URP/HDRP SceneView cameras (CameraType.SceneView) expect a non-null targetTexture
+                // (mirroring the Unity Editor's offscreen SceneView RenderTexture).
+                if (GraphicsSettings.currentRenderPipeline != null)
+                {
+                    srpTarget = EnsureSrpSceneViewTarget(Screen.width, Screen.height);
+                    editCamera.targetTexture = srpTarget;
+                }
+
+                s_EditSingleCamera.Clear();
+                s_EditSingleCamera.Add(editCamera);
+                bool srp = RenderPipelineCameras(s_EditSingleCamera);
+                if (srp)
+                {
+                    s_CameraCount += 1;
+                    GL.wireframe = prevWireframe;
+                    // Draw Editor Scene View grid, selection highlights, collider wireframes, and
+                    // interactive transform gizmos directly onto the SRP SceneView target so they
+                    // depth-test cleanly against URP geometry before blitting to screen.
+                    var savedGizmoState = GfxStream.Current;
+                    GfxStream.SetTarget(srpTarget != null ? TextureHandles.Of(srpTarget) : 0);
+                    GfxStream.Camera(editCamera.worldToCameraMatrix, editCamera.projectionMatrix, Camera.CubeFaceInvertFlag(editCamera, editCamera.worldToCameraMatrix));
+                    GfxStream.Viewport(new Rect(0f, 0f, srpTarget != null ? srpTarget.width : Screen.width, srpTarget != null ? srpTarget.height : Screen.height));
+                    EditModeView.DrawOverlay(editCamera);
+                    GfxStream.Restore(savedGizmoState);
+                    if (srpTarget != null)
+                    {
+                        editCamera.targetTexture = prevTarget;
+                        GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
+                        Graphics.Blit(srpTarget, (RenderTexture)null);
+                    }
+                }
+                else
+                {
+                    if (srpTarget != null)
+                        editCamera.targetTexture = prevTarget;
+                    PlanScreenStacks(s_EditSingleCamera);
+                    RenderCamera(editCamera, true);
+                    s_StackNeeds.Clear();
+                    s_SingleSampleStacks.Clear();
+                }
+                s_EditSingleCamera.Clear();
+                EndScreenStack();
+                EndFrameMotion();
+                GraphicsFences.MarkSubmitted(synchronous: false);
             }
-            s_EditSingleCamera.Clear();
-            EndScreenStack();
-            EndFrameMotion();
-            GraphicsFences.MarkSubmitted(synchronous: false);
-            GfxStream.EndFrame();
-            Immediate.Queued.Clear();
-            Culling.EndFrame();
-            RenderTexture.CollectTemporaries();
-            InDrawingFrame = false;
+            finally
+            {
+                editCamera.targetTexture = prevTarget;
+                GL.wireframe = prevWireframe;
+                GfxStream.EndFrame();
+                Immediate.Queued.Clear();
+                Culling.EndFrame();
+                RenderTexture.CollectTemporaries();
+                InDrawingFrame = false;
+            }
         }
 
         static readonly Comparison<Camera> s_CompareGameCameras = (a, b) =>
@@ -1160,11 +1235,12 @@ namespace Unbound.Runtime
                 EmitFrameGlobals();
                 ReflectionProbe.UpdateRealtime();
 
+                int targetDisplay = EditModeView.GameViewDisplay;
                 var cameras = Camera.CollectActive();
                 for (int i = cameras.Count - 1; i >= 0; i--)
                 {
                     var c = cameras[i];
-                    if (c == null || (!c.RendersOffscreen && c.targetDisplay != 0))
+                    if (c == null || (!c.RendersOffscreen && c.targetDisplay != targetDisplay))
                         cameras.RemoveAt(i);
                 }
                 cameras.Sort(s_CompareGameCameras);
@@ -1242,7 +1318,20 @@ namespace Unbound.Runtime
                     else
                     {
                         bool srp = RenderPipelineCameras(cameras);
-                        if (!srp)
+                        if (srp)
+                        {
+                            if (cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]))
+                            {
+                                var editCam = cameras[0];
+                                var savedGizmoState = GfxStream.Current;
+                                GfxStream.SetTarget(TextureHandles.Of(target));
+                                GfxStream.Camera(editCam.worldToCameraMatrix, editCam.projectionMatrix, Camera.CubeFaceInvertFlag(editCam, editCam.worldToCameraMatrix));
+                                GfxStream.Viewport(new Rect(0f, 0f, target.width, target.height));
+                                EditModeView.DrawOverlay(editCam);
+                                GfxStream.Restore(savedGizmoState);
+                            }
+                        }
+                        else
                         {
                             for (int i = 0; i < cameras.Count; i++)
                                 RenderCamera(cameras[i], automatic: false, restoreActive: true);
@@ -1293,10 +1382,11 @@ namespace Unbound.Runtime
             EmitFrameGlobals();
             ReflectionProbe.UpdateRealtime();
 
+            int gameDisplay = EditorSession.InteractiveEditMode ? EditModeView.GameViewDisplay : 0;
             var cameras = Camera.CollectActive();
-            // The Editor's Game view shows Display 1: screen cameras of other displays do not
-            // render at all (measured: tests/projects/display, no OnPreRender either).
-            cameras.RemoveAll(c => !c.RendersOffscreen && c.targetDisplay != 0);
+            // The Editor's Game view shows Display 1 (or the selected Game View display): screen
+            // cameras of other displays do not render at all (measured: tests/projects/display, no OnPreRender either).
+            cameras.RemoveAll(c => !c.RendersOffscreen && c.targetDisplay != gameDisplay);
             if (!screen)
             {
                 cameras.RemoveAll(c => !c.RendersOffscreen);
@@ -6096,7 +6186,12 @@ namespace Unbound.Runtime
                     GfxStream.Camera(context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
                     GfxStream.Viewport(viewport);
                     if (EditModeView.IsRenderingEditorCamera(camera))
-                        EditModeView.DrawOverlay(camera);
+                    {
+                        bool prevOverlayWire = GL.wireframe;
+                        GL.wireframe = false;
+                        try { EditModeView.DrawOverlay(camera); }
+                        finally { GL.wireframe = prevOverlayWire; }
+                    }
                     else
                         Gizmos.Render(camera);
                     GfxStream.Restore(savedGizmoState);

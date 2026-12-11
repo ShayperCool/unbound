@@ -544,6 +544,7 @@ namespace Unbound.Runtime
             ReflectionProbe.ClearDomainState();
             Halos.ClearDomainState();
             StaticBatchingUtility.ResetDomainState();
+            ReleaseSrpSceneViewTarget();
             ClearShadowSlotCache();
             Immediate.Queued.Clear();
             GraphicsTexture.ClearActiveStandalone();

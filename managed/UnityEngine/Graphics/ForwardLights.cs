@@ -207,7 +207,7 @@ namespace Unbound.Runtime
             int mask = camera != null ? camera.cullingMask : -1;
             foreach (var l in Light.s_Enabled)
             {
-                if (l == null || !l.isActiveAndEnabled || l == s_Main || l.IsFullyBaked) continue;
+                if (l == null || l.m_Destroyed || !l.isActiveAndEnabled || l == s_Main || l.IsFullyBaked) continue;
                 if (l.type != LightType.Point && l.type != LightType.Spot && l.type != LightType.Directional) continue;
                 // As the scriptable pipelines' culling (Culling.CollectVisibleLights).
                 if (l.intensity < LightImportance.MinimumVisibleIntensity || (l.cullingMask & mask) == 0) continue;

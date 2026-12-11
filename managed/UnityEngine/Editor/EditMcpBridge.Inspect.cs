@@ -891,6 +891,19 @@ namespace Unbound.Runtime
                 ["gcGen2Collections"] = GC.CollectionCount(2),
                 ["screenWidth"] = Screen.width,
                 ["screenHeight"] = Screen.height,
+                ["rendering"] = new JsonObject
+                {
+                    ["drawCalls"] = Unbound.Runtime.Profiling.RenderStats.LastDraws,
+                    ["batches"] = Unbound.Runtime.Profiling.RenderStats.LastDraws,
+                    ["setPassCalls"] = Unbound.Runtime.Profiling.RenderStats.LastSetPasses,
+                    ["triangles"] = Unbound.Runtime.Profiling.RenderStats.LastTriangles,
+                    ["vertices"] = Unbound.Runtime.Profiling.RenderStats.LastVertices,
+                },
+                ["memory"] = new JsonObject
+                {
+                    ["totalAllocatedMb"] = managedHeapMb,
+                    ["managedHeapMb"] = managedHeapMb,
+                },
             };
         }
 
