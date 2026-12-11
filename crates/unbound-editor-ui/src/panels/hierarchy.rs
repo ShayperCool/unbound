@@ -518,7 +518,7 @@ fn draw_nodes(
             }
 
             // Label or inline rename editor
-            let text_left = icon_rect.right() + 5.0;
+            let text_left = icon_rect.right() + 6.;
             let text_rect = Rect::from_min_max(
                 pos2(text_left, row_rect.top() + 1.0),
                 pos2(right_edge.max(text_left + 20.0), row_rect.bottom() - 1.0),
@@ -1489,15 +1489,22 @@ fn node_icon_and_color(node: &GameObjectNode, theme: &Theme) -> (IconKind, Color
     if node.is_prefab_instance {
         return (IconKind::Prefab, theme.sem_prefab);
     }
+    let mut audio = false;
+    let mut other = false;
     for comp in &node.components {
         match comp.short_name.as_str() {
             "Camera" => return (IconKind::Camera, theme.text_2),
             "Light" => return (IconKind::Light, theme.sem_warn),
-            "AudioSource" => return (IconKind::Audio, theme.text_2),
-            _ => {}
+            "AudioSource" => audio = true,
+            "Transform" => {}
+            _ => other = true,
         }
     }
-    (IconKind::Cube, theme.text_2)
+    if audio && !other {
+        (IconKind::Audio, theme.text_2)
+    } else {
+        (IconKind::Cube, theme.text_2)
+    }
 }
 
 fn dim_color(c: Color32) -> Color32 {

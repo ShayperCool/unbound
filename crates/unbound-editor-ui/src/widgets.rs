@@ -153,7 +153,7 @@ pub fn toolbar_icon_btn(
             ) {
                 42.
             } else {
-                31.
+                32.
             },
             25.,
         ),
@@ -305,7 +305,7 @@ pub fn toolbar_label(
         FontId::proportional(LABEL_FONT),
         if active { theme.text } else { theme.text_2 },
     );
-    let extra = if icon.is_some() { 21. } else { 0. };
+    let extra = if icon.is_some() { 22. } else { 0. };
     let desired = vec2(galley.size().x + 16.0 + extra, 25.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -387,13 +387,13 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
     let center = rect.center().y;
     paint_icon(
         ui.painter(),
-        Rect::from_center_size(pos2(rect.left() + 13., center), vec2(14., 14.)),
+        Rect::from_center_size(pos2(rect.left() + 15., center), vec2(14., 14.)),
         IconKind::Search,
         theme.text_3,
     );
     let clear = !text.is_empty() && rect.width() > 65.;
     let edit = Rect::from_min_max(
-        rect.min + vec2(25., 1.),
+        rect.min + vec2(28., 1.),
         rect.max - vec2(if clear { 23. } else { 5. }, 1.),
     );
     let mut field = ui.new_child(
@@ -983,10 +983,11 @@ pub fn property_row(
 ) {
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
-    let gap = 6.;
-    let label_w = (avail_w * 0.32)
+    // Share the value edge, but let long names use the gutter up to the control.
+    let gap = 2.;
+    let label_w = (avail_w * 0.32 + 4.)
         .round()
-        .clamp(80.0, 145.0)
+        .clamp(82.0, 149.0)
         .min((avail_w - 68.0).max(40.0));
     let val_w = (avail_w - label_w - gap).max(60.0);
 
@@ -1345,7 +1346,6 @@ mod tests {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(scale);
                 theme.apply_to_egui(&ctx);
-                let mut fields = Vec::new();
                 let mut value = false;
                 let mut hit = false;
                 let mut check = Rect::NOTHING;
@@ -1380,7 +1380,7 @@ mod tests {
                         });
                     });
                     output.textures_delta.clear();
-                    fields = output
+                    let fields: Vec<_> = output
                         .shapes
                         .iter()
                         .filter_map(|shape| match &shape.shape {

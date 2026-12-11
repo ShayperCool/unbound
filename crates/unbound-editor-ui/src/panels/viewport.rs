@@ -20,7 +20,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     // 1. Official Unity 6000.0 Scene View Control Bar
     egui::Frame::NONE
         .fill(theme.panel_alt)
-        .inner_margin(Margin::symmetric(8, 4))
+        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {
@@ -60,7 +60,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     );
                 }
 
-                ui.separator();
+                ui.add(egui::Separator::default().spacing(12.));
 
                 // 2D mode toggle
                 if widgets::toolbar_text_btn(
@@ -153,7 +153,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .response
                 .on_hover_text("Toggle Skybox, Fog, Flares, and Always Refresh");
 
-                ui.separator();
+                ui.add(egui::Separator::default().spacing(14.));
 
                 // Grid visibility toggle + Grid/Snap settings popover
                 if widgets::toolbar_icon_btn(
@@ -522,7 +522,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     // 1. Official Unity 6000.0 Game View Control Bar
     egui::Frame::NONE
         .fill(theme.panel_alt)
-        .inner_margin(Margin::symmetric(8, 4))
+        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {

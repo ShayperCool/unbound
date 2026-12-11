@@ -519,7 +519,7 @@ impl Theme {
             ..Margin::ZERO
         };
         let tab_r = CornerRadius::ZERO;
-        s.tab.spacing = 1.0;
+        s.tab.spacing = 5.;
         s.tab.active.bg_fill = self.panel_alt;
         s.tab.active.text_color = self.text;
         s.tab.active.outline_color = Color32::TRANSPARENT;

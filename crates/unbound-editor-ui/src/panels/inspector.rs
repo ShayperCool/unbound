@@ -180,9 +180,19 @@ fn show_gameobject_inspector(
 
     // 1. GameObject Header
     let card_avail_w = ui.available_width().max(120.0);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(
+            ui.cursor().min,
+            vec2(card_avail_w, crate::theme::BAR_HEIGHT),
+        ),
+        0.,
+        theme.panel_alt,
+    );
     egui::Frame::NONE
-        .fill(theme.panel_alt)
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin {
+            bottom: 4,
+            ..Margin::symmetric(10, 6)
+        })
         .show(ui, |ui| {
             let inner_w = (card_avail_w - 20.0).max(100.0);
             ui.set_min_width(inner_w);
@@ -282,10 +292,18 @@ fn show_gameobject_inspector(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let layer_w = ui
                     .painter()
-                    .layout_no_wrap("Layer".into(), FontId::proportional(12.), theme.text_2)
+                    .layout_no_wrap(
+                        "Layer".into(),
+                        FontId::proportional(crate::theme::LABEL_FONT),
+                        theme.text_2,
+                    )
                     .size()
                     .x;
-                ui.label(RichText::new("Tag").size(12.).color(theme.text_2));
+                ui.label(
+                    RichText::new("Tag")
+                        .size(crate::theme::LABEL_FONT)
+                        .color(theme.text),
+                );
                 let combo_w = ((ui.available_width() - layer_w - 12.) * 0.5)
                     .floor()
                     .max(48.);
@@ -311,7 +329,11 @@ fn show_gameobject_inspector(
                         }
                     });
 
-                ui.label(RichText::new("Layer").size(12.0).color(theme.text_2));
+                ui.label(
+                    RichText::new("Layer")
+                        .size(crate::theme::LABEL_FONT)
+                        .color(theme.text),
+                );
                 egui::ComboBox::from_id_salt(("insp_layer", &go_id))
                     .icon(widgets::combo_arrow)
                     .selected_text(crate::theme::field_text(&cur_layer_name, theme))
@@ -391,7 +413,7 @@ fn show_gameobject_inspector(
     }
 
     // 5. Add Component Button & Searchable Categorized Popup
-    ui.add_space(14.0);
+    ui.add_space(16.);
     let add_btn_w = (ui.available_width() - 16.0).clamp(100.0, 206.0);
     ui.vertical_centered(|ui| {
         if ui
@@ -399,12 +421,11 @@ fn show_gameobject_inspector(
                 vec2(add_btn_w, 30.0),
                 egui::Button::new(
                     RichText::new("Add Component")
-                        .size(12.0)
-                        .strong()
+                        .size(crate::theme::LABEL_FONT)
                         .color(theme.text),
                 )
-                .fill(theme.elevated)
-                .stroke(Stroke::new(1.0, theme.border_strong))
+                .fill(theme.elevated.lerp_to_gamma(theme.text, 0.045))
+                .stroke(Stroke::NONE)
                 .corner_radius(theme.small_radius()),
             )
             .clicked()
@@ -807,7 +828,7 @@ fn show_component_card(
                 ui.set_min_width(hdr_w);
                 ui.set_max_width(hdr_w);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.spacing_mut().item_spacing.x = 7.;
                     let chev = if collapsed {
                         IconKind::ChevronRight
                     } else {

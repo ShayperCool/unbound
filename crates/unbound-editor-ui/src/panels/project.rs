@@ -1861,11 +1861,7 @@ fn draw_sidebar_folder_tree_node(
     let is_selected = current_folder == folder_path;
     let is_drop_target = active_drag.is_some_and(|src| can_move_asset_into(src, folder_path));
     let label = folder_path.rsplit('/').next().unwrap_or(folder_path);
-    let icon = if is_expanded || is_selected {
-        ProjectIconKind::FolderOpen
-    } else {
-        ProjectIconKind::Folder
-    };
+    let icon = ProjectIconKind::Folder;
 
     let (row_rect, resp) = paint_sidebar_row_with_rect(
         ui,
@@ -2001,7 +1997,8 @@ fn paint_sidebar_row_with_rect(
     label: &str,
 ) -> (Rect, Response) {
     let avail_w = ui.available_width().max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 22.0), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(avail_w, crate::theme::FIELD_HEIGHT), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if is_selected {
@@ -3113,7 +3110,9 @@ fn paint_asset_icon(painter: &egui::Painter, rect: Rect, kind: ProjectIconKind, 
     let (icon, tint) = match kind {
         P::Folder => (
             I::Folder,
-            if theme.dark_mode {
+            if theme.dark_mode && rect.width() <= 16. {
+                Color32::from_rgb(0xab, 0xba, 0xcf)
+            } else if theme.dark_mode {
                 Color32::from_rgb(0x96, 0xa9, 0xc0)
             } else {
                 theme.text_2

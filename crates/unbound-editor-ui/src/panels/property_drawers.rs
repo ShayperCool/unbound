@@ -198,7 +198,7 @@ pub fn draw_transform_card(
                 ui.set_min_width(hdr_w);
                 ui.set_max_width(hdr_w);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.spacing_mut().item_spacing.x = 7.;
                     let chev = if collapsed {
                         IconKind::ChevronRight
                     } else {
