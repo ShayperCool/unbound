@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace Unbound.Runtime
 {
@@ -243,7 +246,7 @@ namespace Unbound.Runtime
             // 3. Edit-mode keyboard shortcuts (only when RMB is NOT held and no gizmo drag is active).
             if (s_DragMode != ViewportDragMode.Gizmo)
             {
-                if (cmdOrCtrl)
+                if (cmdOrCtrl && !alt)
                 {
                     if (Input.GetKeyDown(KeyCode.Z))
                     {
@@ -254,8 +257,25 @@ namespace Unbound.Runtime
                     {
                         Undo.PerformRedo();
                     }
+                    else if (!shift && Input.GetKeyDown(KeyCode.S))
+                    {
+                        SaveOpenScenesShortcut();
+                    }
+                    else if (!shift && Input.GetKeyDown(KeyCode.D))
+                    {
+                        DuplicateSelectionShortcut();
+                    }
+                    else if (!shift && Input.GetKeyDown(KeyCode.P))
+                    {
+                        TogglePlayModeShortcut();
+                        return;
+                    }
+                    else if (!shift && Input.GetKeyDown(KeyCode.Backspace))
+                    {
+                        DeleteSelectionShortcut();
+                    }
                 }
-                else if (!alt)
+                else if (!cmdOrCtrl && !alt)
                 {
                     if (Input.GetKeyDown(KeyCode.Q)) Tools.current = Tool.View;
                     else if (Input.GetKeyDown(KeyCode.W)) Tools.current = Tool.Move;
@@ -265,6 +285,8 @@ namespace Unbound.Runtime
                         Tools.pivotRotation = Tools.pivotRotation == PivotRotation.Local ? PivotRotation.Global : PivotRotation.Local;
                     else if (Input.GetKeyDown(KeyCode.F) && Selection.activeGameObject != null)
                         Focus(Selection.activeGameObject, null, null, null);
+                    else if (!shift && (Input.GetKeyDown(KeyCode.Delete) || Input.GetKeyDown(KeyCode.Backspace)))
+                        DeleteSelectionShortcut();
                 }
             }
 
@@ -371,6 +393,190 @@ namespace Unbound.Runtime
                     // Live hover highlight for transform gizmo handles.
                     s_HoverHandle = HitTestGizmo(cam, mousePos);
                     break;
+            }
+        }
+
+        // ── Edit-Mode Productivity Shortcuts (Cmd/Ctrl+S, Cmd/Ctrl+D, Delete/Backspace, Cmd/Ctrl+P) ─
+
+        static readonly List<GameObject> s_ShortcutSelectionScratch = new List<GameObject>(16);
+        static readonly List<Object> s_ShortcutClonesScratch = new List<Object>(16);
+
+        /// <summary>Returns true when Cmd/Ctrl+P (without Shift or Alt, so Ctrl+Shift+P pause stays
+        /// independent) was pressed on this frame's raw <see cref="FrameInput"/>.</summary>
+        internal static unsafe bool IsPlayToggleShortcut(FrameInput* input)
+        {
+            if (input == null || input->Keys == null || input->KeyEvents == null) return false;
+            bool Held(KeyCode key)
+            {
+                int k = (int)key;
+                return (input->Keys[k >> 3] & (1 << (k & 7))) != 0;
+            }
+
+            bool cmdOrCtrl = Held(KeyCode.LeftControl) || Held(KeyCode.RightControl)
+                || Held(KeyCode.LeftCommand) || Held(KeyCode.RightCommand);
+            if (!cmdOrCtrl) return false;
+            if (Held(KeyCode.LeftShift) || Held(KeyCode.RightShift)
+                || Held(KeyCode.LeftAlt) || Held(KeyCode.RightAlt))
+                return false;
+
+            const int keyP = (int)KeyCode.P;
+            for (int i = 0; i < input->KeyEventCount; i++)
+            {
+                if (input->KeyEvents[i].Key == keyP && input->KeyEvents[i].Pressed != 0)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>Cmd/Ctrl+S: saves all loaded open scenes with paths and dirty assets.</summary>
+        internal static bool SaveOpenScenesShortcut()
+        {
+            if (EditorSession.IsPlaying) return false;
+            bool hasUntitledDirty = false;
+            bool hasSavedPathScene = false;
+            var loaded = SceneRegistry.Loaded;
+            for (int i = 0; i < loaded.Count; i++)
+            {
+                var s = loaded[i];
+                if (s == null || !s.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(s)) continue;
+                if (string.IsNullOrEmpty(s.Path))
+                {
+                    if (s.IsDirty) hasUntitledDirty = true;
+                }
+                else
+                {
+                    hasSavedPathScene = true;
+                }
+            }
+
+            bool ok = true;
+            if (hasSavedPathScene)
+            {
+                ok = EditorSceneManager.SaveOpenScenes();
+                if (!ok && !string.IsNullOrEmpty(SceneFiles.LastWriteError))
+                    Debug.LogError($"Save Open Scenes failed: {SceneFiles.LastWriteError}");
+            }
+            AssetDatabase.SaveAssets();
+            if (hasUntitledDirty)
+                Debug.LogWarning("Cannot save untitled scene with Cmd/Ctrl+S; save it with a path first.");
+            return ok && !hasUntitledDirty;
+        }
+
+        static void CollectTopLevelSelectedGameObjects(List<GameObject> output)
+        {
+            output.Clear();
+            var ids = Selection.CurrentIdsSpan;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (ObjectRegistry.FindById(ids[i]) is GameObject go && !go.m_Destroyed)
+                    output.Add(go);
+            }
+            if (output.Count == 0 && Selection.activeGameObject is GameObject active && !active.m_Destroyed)
+                output.Add(active);
+
+            if (output.Count <= 1) return;
+            // Remove any GameObject whose ancestor is also selected so duplicate/delete runs once per subtree.
+            for (int i = output.Count - 1; i >= 0; i--)
+            {
+                var candidate = output[i].transform;
+                for (int j = 0; j < output.Count; j++)
+                {
+                    if (i == j) continue;
+                    if (candidate.IsChildOf(output[j].transform))
+                    {
+                        output.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+        }
+
+        /// <summary>Cmd/Ctrl+D: duplicates selected top-level GameObject(s) in a single grouped Undo step
+        /// and selects the duplicates.</summary>
+        internal static int DuplicateSelectionShortcut()
+        {
+            if (EditorSession.IsPlaying) return 0;
+            CollectTopLevelSelectedGameObjects(s_ShortcutSelectionScratch);
+            if (s_ShortcutSelectionScratch.Count == 0) return 0;
+
+            s_ShortcutClonesScratch.Clear();
+            Undo.IncrementCurrentGroup();
+            int group = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Duplicate");
+
+            for (int i = 0; i < s_ShortcutSelectionScratch.Count; i++)
+            {
+                var src = s_ShortcutSelectionScratch[i];
+                if (src == null || src.m_Destroyed) continue;
+                var parent = src.transform.parent;
+                var clone = Object.Instantiate(src, parent);
+                clone.name = src.name;
+                if (parent == null && SceneRegistry.Get(src.m_Scene) is SceneData srcScene && clone.m_Scene != srcScene.Handle)
+                    SceneRegistry.MoveToScene(clone, srcScene);
+                Undo.RegisterCreatedObjectUndo(clone, "Duplicate");
+                if (SceneRegistry.Get(clone.m_Scene) is SceneData dstScene && !dstScene.IsPreview)
+                    EditorSceneManager.Dirty(dstScene);
+                s_ShortcutClonesScratch.Add(clone);
+            }
+
+            Undo.CollapseUndoOperations(group);
+            if (s_ShortcutClonesScratch.Count > 0)
+            {
+                Selection.objects = s_ShortcutClonesScratch.ToArray();
+                UpdatePivotFromSelection();
+            }
+            return s_ShortcutClonesScratch.Count;
+        }
+
+        /// <summary>Delete / Backspace: deletes selected top-level GameObject(s) in a single grouped Undo step.</summary>
+        internal static int DeleteSelectionShortcut()
+        {
+            if (EditorSession.IsPlaying) return 0;
+            CollectTopLevelSelectedGameObjects(s_ShortcutSelectionScratch);
+            if (s_ShortcutSelectionScratch.Count == 0) return 0;
+
+            Undo.IncrementCurrentGroup();
+            int group = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Delete Selection");
+
+            int deleted = 0;
+            for (int i = 0; i < s_ShortcutSelectionScratch.Count; i++)
+            {
+                var go = s_ShortcutSelectionScratch[i];
+                if (go == null || go.m_Destroyed) continue;
+                var scene = SceneRegistry.Get(go.m_Scene);
+                Undo.DestroyObjectImmediate(go);
+                if (scene != null && !scene.IsPreview)
+                    EditorSceneManager.Dirty(scene);
+                deleted++;
+            }
+
+            Undo.CollapseUndoOperations(group);
+            Selection.objects = Array.Empty<Object>();
+            return deleted;
+        }
+
+        /// <summary>Cmd/Ctrl+P: cleanly toggles between Edit mode and Play mode.</summary>
+        internal static bool TogglePlayModeShortcut()
+        {
+            if (EditorSession.IsPlaying)
+            {
+                EditorApplication.ExitPlaymode();
+                EditorSession.ApplyRequest();
+                return true;
+            }
+
+            CancelInteraction();
+            try
+            {
+                EditorApplication.EnterPlaymode();
+                EditorSession.ApplyRequest();
+                return EditorSession.IsPlaying;
+            }
+            catch (InvalidOperationException ex)
+            {
+                Debug.LogError($"Could not enter Play mode via Cmd/Ctrl+P: {ex.Message}");
+                return false;
             }
         }
     }
