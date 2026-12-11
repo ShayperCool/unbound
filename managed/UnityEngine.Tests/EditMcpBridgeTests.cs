@@ -19,6 +19,17 @@ namespace UnityEngine.Tests
             return JsonDocument.Parse(raw);
         }
 
+        static void CleanupOpenScenes()
+        {
+            foreach (var scene in SceneRegistry.Loaded.ToArray())
+            {
+                if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                foreach (var root in scene.Roots.ToArray())
+                    if (root != null && !root.m_Destroyed) UnityEngine.Object.DestroyImmediate(root);
+            }
+            Selection.objects = Array.Empty<UnityEngine.Object>();
+        }
+
         [Fact]
         public void HandlesDetectGenerationBumpAndDestruction()
         {
@@ -57,6 +68,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                CleanupOpenScenes();
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
                 Undo.ClearAll();
@@ -108,6 +120,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                CleanupOpenScenes();
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
                 Undo.ClearAll();
@@ -150,8 +163,131 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                CleanupOpenScenes();
                 EditModeView.ShowGrid = true;
                 EditModeView.ShowGizmos = true;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void PrimitiveMeshesAndCanvasComponentsSerializeCleanlyWithBuiltinReferences()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                cube.name = "PrimCube";
+                var sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                sphere.name = "PrimSphere";
+
+                var uiRoot = new GameObject("HudCanvas");
+                var canvas = uiRoot.AddComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                canvas.sortingOrder = 12;
+                var group = uiRoot.AddComponent<CanvasGroup>();
+                group.alpha = 0.75f;
+                var cr = uiRoot.AddComponent<CanvasRenderer>();
+                cr.cullTransparentMesh = false;
+
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    string yaml = SceneFiles.Write(SceneRegistry.Active);
+                    Assert.NotNull(yaml);
+                    Assert.Null(SceneFiles.LastWriteError);
+                    // Built-in Cube (10202) and Sphere (10207) serialize with DefaultGuid, never {fileID: 0}.
+                    Assert.Contains("fileID: 10202, guid: 0000000000000000e000000000000000, type: 0", yaml);
+                    Assert.Contains("fileID: 10207, guid: 0000000000000000e000000000000000, type: 0", yaml);
+                    // Canvas, CanvasGroup, and CanvasRenderer fields are persisted.
+                    Assert.Contains("m_SortingOrder: 12", yaml);
+                    Assert.Contains("m_Alpha: 0.75", yaml);
+                    Assert.Contains("m_CullTransparentMesh: 0", yaml);
+                }
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void BuiltinComponentsExposeCoreSerializedPropertiesViaMcp()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+
+                // RectTransform + Canvas
+                var uiGo = new GameObject("UiNode");
+                var rt = uiGo.AddComponent<RectTransform>();
+                var canvas = uiGo.AddComponent<Canvas>();
+                string rtId = EditMcpBridge.MakeHandle(rt);
+                string canvasId = EditMcpBridge.MakeHandle(canvas);
+
+                using var setPos = Exec("property_set", new { targetId = rtId, propertyPath = "m_AnchoredPosition", value = new[] { 24f, -18f } });
+                Assert.True(setPos.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(24f, rt.anchoredPosition.x, 3);
+                Assert.Equal(-18f, rt.anchoredPosition.y, 3);
+
+                using var setOrder = Exec("property_set", new { targetId = canvasId, propertyPath = "m_SortingOrder", value = 7 });
+                Assert.True(setOrder.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(7, canvas.sortingOrder);
+
+                // Rigidbody + SphereCollider + MeshFilter + MeshRenderer
+                var sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                var rb = sphere.AddComponent<Rigidbody>();
+                var sc = sphere.GetComponent<SphereCollider>();
+                var mf = sphere.GetComponent<MeshFilter>();
+                var mr = sphere.GetComponent<MeshRenderer>();
+
+                using var setMass = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(rb), propertyPath = "m_Mass", value = 3.5f });
+                Assert.True(setMass.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(3.5f, rb.mass, 3);
+
+                using var setGrav = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(rb), propertyPath = "m_UseGravity", value = false });
+                Assert.True(setGrav.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(rb.useGravity);
+
+                using var setRad = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(sc), propertyPath = "m_Radius", value = 1.25f });
+                Assert.True(setRad.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1.25f, sc.radius, 3);
+
+                using var getMesh = Exec("property_get", new { targetId = EditMcpBridge.MakeHandle(mf), propertyPath = "m_Mesh" });
+                Assert.True(getMesh.RootElement.GetProperty("ok").GetBoolean());
+
+                using var setRecv = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(mr), propertyPath = "m_ReceiveShadows", value = false });
+                Assert.True(setRecv.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(mr.receiveShadows);
+
+                // Camera + Light
+                var camGo = new GameObject("Cam");
+                var cam = camGo.AddComponent<Camera>();
+                using var setFov = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(cam), propertyPath = "field of view", value = 48f });
+                Assert.True(setFov.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(48f, cam.fieldOfView, 3);
+
+                var lightGo = new GameObject("Sun");
+                var light = lightGo.AddComponent<Light>();
+                using var setInt = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(light), propertyPath = "m_Intensity", value = 2.2f });
+                Assert.True(setInt.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(2.2f, light.intensity, 3);
+            }
+            finally
+            {
+                CleanupOpenScenes();
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
                 Undo.ClearAll();

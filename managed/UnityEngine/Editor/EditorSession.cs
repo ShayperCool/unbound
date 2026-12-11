@@ -67,33 +67,45 @@ namespace Unbound.Runtime
             Directory.CreateDirectory(dir);
             var set = new EditSceneSnapshotSet { Directory = dir };
             int idx = 0;
-            foreach (var scene in SceneRegistry.Loaded.ToArray())
+            try
             {
-                if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
-                string snapshotFile = null;
-                if (scene.IsLoaded)
+                foreach (var scene in SceneRegistry.Loaded.ToArray())
                 {
-                    var yaml = SceneFiles.Write(scene);
-                    if (yaml != null)
+                    if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                    string snapshotFile = null;
+                    if (scene.IsLoaded)
                     {
+                        var yaml = SceneFiles.Write(scene);
+                        if (yaml == null)
+                        {
+                            var reason = SceneFiles.LastWriteError ?? $"Failed to serialize open scene '{scene.Name}'.";
+                            throw new InvalidOperationException(reason);
+                        }
                         snapshotFile = Path.Combine(dir, $"scene_{idx}.unity");
                         File.WriteAllText(snapshotFile, yaml);
                     }
+                    set.Entries.Add(new EditSceneSnapshotEntry
+                    {
+                        Name = scene.Name ?? "",
+                        Path = scene.Path ?? "",
+                        BuildIndex = scene.BuildIndex,
+                        IsLoaded = scene.IsLoaded,
+                        IsDirty = scene.IsDirty,
+                        DirtyID = scene.DirtyID,
+                        IsActive = ReferenceEquals(scene, SceneRegistry.Active),
+                        SnapshotFile = snapshotFile,
+                    });
+                    idx++;
                 }
-                set.Entries.Add(new EditSceneSnapshotEntry
-                {
-                    Name = scene.Name ?? "",
-                    Path = scene.Path ?? "",
-                    BuildIndex = scene.BuildIndex,
-                    IsLoaded = scene.IsLoaded,
-                    IsDirty = scene.IsDirty,
-                    DirtyID = scene.DirtyID,
-                    IsActive = ReferenceEquals(scene, SceneRegistry.Active),
-                    SnapshotFile = snapshotFile,
-                });
-                idx++;
+                return set;
             }
-            return set;
+            catch
+            {
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                throw;
+            }
         }
 
         internal static Dictionary<SceneData, IReadOnlyList<GameObject>> RestoreOpenScenesSnapshot(
@@ -142,8 +154,11 @@ namespace Unbound.Runtime
                         scene.IsLoaded = true;
                         if (!string.IsNullOrEmpty(entry.SnapshotFile) && File.Exists(entry.SnapshotFile))
                         {
-                            var yaml = File.ReadAllText(entry.SnapshotFile);
-                            var docs = EditStartupDomainReload.ParseYamlDocuments(yaml);
+                            // Use Native.LoadDocuments when available so PrefabInstance documents
+                            // and their property overrides are expanded identically to scene_open.
+                            List<YDocument> docs = Native.IsReady
+                                ? Native.LoadDocuments(entry.SnapshotFile)
+                                : EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(entry.SnapshotFile));
                             var file = SceneLoader.BuildPrepared(scene, docs, firstOverride: loadedIndex == 0);
                             builtRoots[scene] = file.Roots;
                             if (playModeEntry)
@@ -166,6 +181,13 @@ namespace Unbound.Runtime
                     if (entry.IsActive) activeScene = scene;
                 }
                 SceneRegistry.Active = activeScene ?? firstLoaded ?? SceneRegistry.EnsureActive();
+                // In Edit mode, activate restored roots so Cameras, Lights, Renderers, Canvases,
+                // and [ExecuteAlways] scripts are registered and live (matching SceneLoader.LoadPrepared).
+                if (!playModeEntry)
+                {
+                    foreach (var roots in builtRoots.Values)
+                        SceneLoader.ActivateRoots(roots);
+                }
                 return builtRoots;
             }
             finally
