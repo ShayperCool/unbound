@@ -1320,7 +1320,12 @@ namespace UnityEngine
             if (body.Bool("m_FixedAngle")) m_Constraints |= RigidbodyConstraints2D.FreezeRotation;
             // Before 5.5, isKinematic was the body type.
             if (body.Get("m_BodyType") == null && body.Bool("m_IsKinematic")) m_BodyType = RigidbodyType2D.Kinematic;
-            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
+            if (m_Registered)
+            {
+                m_MassDirty = true;
+                Changed();
+                ApplyBodySettings();
+            }
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)

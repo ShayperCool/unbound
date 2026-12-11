@@ -1624,7 +1624,7 @@ namespace UnityEngine.Tilemaps
                 for (int i = 0; i < serializedCells.Count; i++)
                 {
                     var c = serializedCells[i];
-                    w.Item("first", $"{{x: {c.Pos.x}, y: {c.Pos.y}, z: {c.Pos.z}}}", 1);
+                    w.Item("first", FormattableString.Invariant($"{{x: {c.Pos.x}, y: {c.Pos.y}, z: {c.Pos.z}}}"), 1);
                     w.Key("second", 2);
                     w.Int("serializedVersion", 2, 3);
                     w.Int("m_TileIndex", c.TileI, 3);
@@ -1647,7 +1647,7 @@ namespace UnityEngine.Tilemaps
                 for (int i = 0; i < animatedCells.Count; i++)
                 {
                     var (pos, cell) = animatedCells[i];
-                    w.Item("first", $"{{x: {pos.x}, y: {pos.y}, z: {pos.z}}}", 1);
+                    w.Item("first", FormattableString.Invariant($"{{x: {pos.x}, y: {pos.y}, z: {pos.z}}}"), 1);
                     w.Key("second", 2);
                     w.RefList("m_AnimatedSprites", cell.Frames, 3);
                     w.Float("m_AnimationSpeed", cell.AnimationSpeed, 3);
@@ -1707,6 +1707,96 @@ namespace UnityEngine.Tilemaps
             w.Vector3("m_TileAnchor", m_TileAnchor);
             w.Int("m_TileOrientation", (int)m_Orientation);
             w.Matrix("m_TileOrientationMatrix", m_OrientationMatrix);
+        }
+
+        internal sealed class UndoSnapshot
+        {
+            internal readonly List<(Vector3Int Pos, Cell Cell)> Cells = new List<(Vector3Int, Cell)>();
+            internal Vector3Int Origin, Size;
+            internal int LocalZMin, LocalZMax;
+            internal Color Color;
+            internal Vector3 TileAnchor;
+            internal Orientation Orientation;
+            internal Matrix4x4 OrientationMatrix;
+            internal float AnimationFrameRate;
+
+            internal bool SameAs(UndoSnapshot other)
+            {
+                if (other == null) return false;
+                if (Origin != other.Origin || Size != other.Size
+                    || LocalZMin != other.LocalZMin || LocalZMax != other.LocalZMax
+                    || Color != other.Color || TileAnchor != other.TileAnchor
+                    || Orientation != other.Orientation || OrientationMatrix != other.OrientationMatrix
+                    || AnimationFrameRate != other.AnimationFrameRate
+                    || Cells.Count != other.Cells.Count)
+                    return false;
+                for (int i = 0; i < Cells.Count; i++)
+                {
+                    var a = Cells[i];
+                    var b = other.Cells[i];
+                    if (a.Pos != b.Pos
+                        || !ReferenceEquals(a.Cell.Tile, b.Cell.Tile)
+                        || !ReferenceEquals(a.Cell.Sprite, b.Cell.Sprite)
+                        || a.Cell.Color != b.Cell.Color
+                        || a.Cell.Transform != b.Cell.Transform
+                        || !ReferenceEquals(a.Cell.ObjectToInstantiate, b.Cell.ObjectToInstantiate)
+                        || a.Cell.Flags != b.Cell.Flags
+                        || a.Cell.Collider != b.Cell.Collider)
+                        return false;
+                }
+                return true;
+            }
+        }
+
+        internal UndoSnapshot CaptureUndoSnapshot()
+        {
+            var snap = new UndoSnapshot
+            {
+                Origin = m_Origin,
+                Size = m_Size,
+                LocalZMin = m_LocalZMin,
+                LocalZMax = m_LocalZMax,
+                Color = m_Color,
+                TileAnchor = m_TileAnchor,
+                Orientation = m_Orientation,
+                OrientationMatrix = m_OrientationMatrix,
+                AnimationFrameRate = m_AnimationFrameRate,
+            };
+            foreach (var pair in m_Cells)
+            {
+                var copy = pair.Value.Copy();
+                copy.Instantiated = null;
+                snap.Cells.Add((pair.Key, copy));
+            }
+            return snap;
+        }
+
+        internal void RestoreUndoSnapshot(UndoSnapshot snap)
+        {
+            if (snap == null) return;
+            var changed = new HashSet<Vector3Int>(m_Cells.Keys);
+            m_Cells.Clear();
+            foreach (var (pos, cell) in snap.Cells)
+            {
+                var copy = cell.Copy();
+                copy.Instantiated = null;
+                m_Cells[pos] = copy;
+                changed.Add(pos);
+            }
+            m_Origin = snap.Origin;
+            m_Size = snap.Size;
+            m_LocalZMin = snap.LocalZMin;
+            m_LocalZMax = snap.LocalZMax;
+            m_Color = snap.Color;
+            m_TileAnchor = snap.TileAnchor;
+            m_Orientation = snap.Orientation;
+            m_OrientationMatrix = snap.OrientationMatrix;
+            m_AnimationFrameRate = snap.AnimationFrameRate;
+            m_AnimatedDirty = true;
+            foreach (var p in changed) m_ShapeChanges.Add(p);
+            m_RenderVersion++;
+            m_ShapeVersion++;
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         internal static Matrix4x4 ReadMatrix(YNode n)

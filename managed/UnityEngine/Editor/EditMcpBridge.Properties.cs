@@ -589,10 +589,6 @@ namespace Unbound.Runtime
             {
                 var typed = AssetDatabase.LoadAssetAtPath(normalized, expectedType);
                 if (typed != null) return typed;
-                var all = AssetDatabase.LoadAllAssetsAtPath(normalized);
-                foreach (var obj in all)
-                    if (obj != null && !obj.m_Destroyed && expectedType.IsInstanceOfType(obj))
-                        return obj;
             }
 
             var main = AssetDatabase.LoadMainAssetAtPath(normalized);

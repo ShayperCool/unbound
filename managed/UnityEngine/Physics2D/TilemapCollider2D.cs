@@ -399,7 +399,11 @@ namespace UnityEngine.Tilemaps
             m_MaximumTileChangeCount = (uint)body.Long("m_MaximumTileChangeCount", 1000);
             m_ExtrusionFactor = body.Float("m_ExtrusionFactor");
             m_UseDelaunayMesh = body.Bool("m_UseDelaunayMesh");
-            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
+            if (m_Registered)
+            {
+                SyncAfterReadSerialized();
+                GeometrySettingChanged();
+            }
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)

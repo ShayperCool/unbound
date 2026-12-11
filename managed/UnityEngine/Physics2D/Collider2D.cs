@@ -697,7 +697,19 @@ namespace UnityEngine
             w.Vector2("m_Offset", m_Offset);
         }
 
-        internal override void ReadSerialized(YNode body, IReferenceResolver resolver) => ReadColliderData(body, resolver);
+        internal void SyncAfterReadSerialized()
+        {
+            if (!m_Registered) return;
+            ShapeChanged();
+            W.Refilter(this);
+            CompositeMembershipChanged();
+        }
+
+        internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
+        {
+            ReadColliderData(body, resolver);
+            SyncAfterReadSerialized();
+        }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap) => CopyColliderData((Collider2D)source);
 
@@ -766,7 +778,7 @@ namespace UnityEngine
         {
             ReadColliderData(body, resolver);
             m_Radius = body.Float("m_Radius", 0.5f);
-            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
+            SyncAfterReadSerialized();
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)
@@ -872,7 +884,7 @@ namespace UnityEngine
             m_Size = body.Get("m_Size") != null ? body.Vector2("m_Size") : Vector2.one;
             m_EdgeRadius = body.Float("m_EdgeRadius");
             m_AutoTiling = body.Bool("m_AutoTiling");
-            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
+            SyncAfterReadSerialized();
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)
@@ -1008,7 +1020,7 @@ namespace UnityEngine
             ReadColliderData(body, resolver);
             m_Size = body.Get("m_Size") != null ? body.Vector2("m_Size") : new Vector2(0.5f, 1f);
             m_Direction = (CapsuleDirection2D)body.Int("m_Direction");
-            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
+            SyncAfterReadSerialized();
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)

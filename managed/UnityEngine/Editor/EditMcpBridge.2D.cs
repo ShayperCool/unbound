@@ -17,17 +17,18 @@ namespace Unbound.Runtime
 
         internal static void SplitAssetAndSubAssetSpec(string raw, out string assetPath, out string subAssetName)
         {
-            assetPath = (raw ?? "").Replace('\\', '/');
+            string normalized = (raw ?? "").Replace('\\', '/');
+            assetPath = normalized;
             subAssetName = null;
-            int colon = assetPath.LastIndexOf(':');
+            int colon = normalized.LastIndexOf(':');
             // Avoid splitting Windows drive letters (e.g., C:/) and only split when the prefix has a file extension.
-            if (colon > 1 && colon < assetPath.Length - 1)
+            if (colon > 1 && colon < normalized.Length - 1)
             {
-                string prefix = assetPath.Substring(0, colon);
+                string prefix = normalized.Substring(0, colon);
                 if (Path.HasExtension(prefix))
                 {
                     assetPath = prefix;
-                    subAssetName = assetPath.Length < raw.Length ? raw.Substring(colon + 1) : null;
+                    subAssetName = normalized.Substring(colon + 1);
                 }
             }
         }
@@ -118,12 +119,6 @@ namespace Unbound.Runtime
         {
             RequireEditMode("sprite_slice_set");
             string path = ValidateProjectAssetPath(RequireString(args, "path"));
-            if (!AssetDatabase.AssetPathExists(path))
-                throw new McpError("not_found", $"Texture asset '{path}' does not exist.");
-
-            var importer = AssetImporter.GetAtPath(path) as TextureImporter;
-            if (importer == null)
-                throw new McpError("type_mismatch", $"Asset '{path}' does not use a TextureImporter.");
 
             bool hasGrid = TryProp(args, "grid", out var gridEl) && gridEl.ValueKind != JsonValueKind.Null;
             bool hasSprites = TryProp(args, "sprites", out var spritesEl) && spritesEl.ValueKind != JsonValueKind.Null;
@@ -150,6 +145,27 @@ namespace Unbound.Runtime
                 throw new McpError("invalid_argument", "'grid' and 'sprites' require mode 'Multiple'.");
             if (targetMode == SpriteImportMode.Multiple && !hasGrid && !hasSprites)
                 throw new McpError("invalid_argument", "Multiple sprite mode requires either 'grid' or 'sprites'.");
+
+            if (!Compat.AssetDbTextureRestMeasured && targetMode == SpriteImportMode.Multiple)
+            {
+                throw new McpError(
+                    "unsupported_release",
+                    "Multiple sprite sheet slicing is only supported on measured Unity 6000.0 releases.");
+            }
+
+            if (!AssetDatabase.AssetPathExists(path))
+                throw new McpError("not_found", $"Texture asset '{path}' does not exist.");
+
+            var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+            if (importer == null)
+                throw new McpError("type_mismatch", $"Asset '{path}' does not use a TextureImporter.");
+
+            if (!Compat.AssetDbTextureRestMeasured && importer.spriteImportMode == SpriteImportMode.Multiple)
+            {
+                throw new McpError(
+                    "unsupported_release",
+                    "Multiple sprite sheet slicing is only supported on measured Unity 6000.0 releases.");
+            }
 
             float? pixelsPerUnit = GetFloat(args, "pixelsPerUnit");
             if (pixelsPerUnit.HasValue && pixelsPerUnit.Value <= 0f)
@@ -209,7 +225,7 @@ namespace Unbound.Runtime
                     if (skipEmpty)
                     {
                         var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
-                        if (tex != null && tex.isReadable)
+                        if (tex != null && tex.isReadable && tex.width == texWidth && tex.height == texHeight)
                         {
                             pixels = tex.GetPixels32();
                             pixelW = tex.width;
@@ -295,7 +311,10 @@ namespace Unbound.Runtime
                         }
                         Vector2 piv = GetVector2(item, "pivot") ?? defaultPivot ?? new Vector2(0.5f, 0.5f);
                         Vector4 bor = GetVector4(item, "border") ?? defaultBorder ?? Vector4.zero;
-                        int align = GetInt(item, "alignment") ?? PivotToAlignment(piv);
+                        int? explicitAlign = GetInt(item, "alignment");
+                        if (explicitAlign.HasValue && (explicitAlign.Value < 0 || explicitAlign.Value > 9))
+                            throw new McpError("invalid_argument", $"Sprite '{spName}' alignment {explicitAlign.Value} must be between 0 and 9.");
+                        int align = explicitAlign ?? PivotToAlignment(piv);
                         slices[i] = new SpriteMetaData
                         {
                             name = spName,
@@ -466,7 +485,7 @@ namespace Unbound.Runtime
                 grid = existingGrid;
                 gridGo = existingGrid.gameObject;
                 if (hasCellSize || hasCellGap || cellLayout.HasValue || cellSwizzle.HasValue)
-                    Undo.RecordObject(grid, "Configure Grid");
+                    Undo.RecordObject(grid, EffectiveUndoName(args, "Configure Grid"));
             }
             else
             {
@@ -555,7 +574,8 @@ namespace Unbound.Runtime
             List<string> createdAssets)
         {
             string tilePath;
-            if (!string.IsNullOrEmpty(explicitTileAssetPath))
+            bool isExplicit = !string.IsNullOrEmpty(explicitTileAssetPath);
+            if (isExplicit)
             {
                 tilePath = ValidateProjectAssetPath(explicitTileAssetPath, "tileAssetPath");
                 if (!tilePath.EndsWith(".asset", StringComparison.OrdinalIgnoreCase))
@@ -570,7 +590,9 @@ namespace Unbound.Runtime
                 if (!baseDir.StartsWith("Assets", StringComparison.OrdinalIgnoreCase))
                     baseDir = "Assets";
                 string tilesDir = baseDir.TrimEnd('/') + "/Tiles";
-                tilePath = $"{tilesDir}/{SanitizeAssetFileName(sprite.name)}.asset";
+                string baseName = SanitizeAssetFileName(sprite.name);
+                string suffix = colliderType == Tile.ColliderType.Sprite ? "" : $"_{colliderType}";
+                tilePath = $"{tilesDir}/{baseName}{suffix}.asset";
             }
 
             if (AssetDatabase.AssetPathExists(tilePath))
@@ -578,6 +600,20 @@ namespace Unbound.Runtime
                 var existing = AssetDatabase.LoadAssetAtPath<Tile>(tilePath);
                 if (existing != null && ReferenceEquals(existing.sprite, sprite) && existing.colliderType == colliderType)
                     return existing;
+                if (isExplicit)
+                {
+                    throw new McpError(
+                        "already_exists",
+                        $"Asset '{tilePath}' already exists and is not a matching Tile for sprite '{sprite.name}' (colliderType={colliderType}). Pass a different 'tileAssetPath' or reference the existing asset with 'tilePath'.");
+                }
+                tilePath = AssetDatabase.GenerateUniqueAssetPath(tilePath);
+            }
+
+            if (EditorSession.IsPlaying)
+            {
+                throw new McpError(
+                    "invalid_mode",
+                    "Creating new persistent Tile assets from 'spritePath' is only allowed in Edit mode. Pass an existing 'tilePath' during Play mode.");
             }
 
             EnsureParentFolderExists(tilePath);
@@ -699,26 +735,23 @@ namespace Unbound.Runtime
                 }
             }
 
+            // Resolve/create any Tile assets up front so asset creation failures never leave partial tilemap mutations.
             var createdTileAssets = new List<string>();
             var spriteTileCache = new Dictionary<(Sprite, string, Tile.ColliderType), Tile>();
-
-            int undoGroup = BeginToolUndo(args, "Paint Tilemap");
-            Undo.RecordObject(tilemap, "Paint Tilemap");
-
-            if (clearAll)
-                tilemap.ClearAllTiles();
-
+            var batchPositions = new Vector3Int[ops.Count];
+            var batchTiles = new TileBase[ops.Count];
             int paintedCount = 0;
             int clearedCount = 0;
-            foreach (var op in ops)
+            for (int i = 0; i < ops.Count; i++)
             {
+                var op = ops[i];
+                batchPositions[i] = op.Position;
                 if (op.Clear)
                 {
-                    tilemap.SetTile(op.Position, null);
+                    batchTiles[i] = null;
                     clearedCount++;
                     continue;
                 }
-
                 TileBase tileToPlace = op.TileAsset;
                 if (tileToPlace == null)
                 {
@@ -730,24 +763,36 @@ namespace Unbound.Runtime
                     }
                     tileToPlace = cachedTile;
                 }
-
-                tilemap.SetTile(op.Position, tileToPlace);
-                if (op.CellColor.HasValue || op.HasTransformOverride)
-                {
-                    var flags = tilemap.GetTileFlags(op.Position);
-                    if (op.CellColor.HasValue) flags &= ~TileFlags.LockColor;
-                    if (op.HasTransformOverride) flags &= ~TileFlags.LockTransform;
-                    tilemap.SetTileFlags(op.Position, flags);
-                    if (op.CellColor.HasValue)
-                        tilemap.SetColor(op.Position, op.CellColor.Value);
-                    if (op.HasTransformOverride)
-                    {
-                        var rot = Quaternion.Euler(0f, 0f, op.RotationZ ?? 0f);
-                        var scale = new Vector3(op.FlipX ? -1f : 1f, op.FlipY ? -1f : 1f, 1f);
-                        tilemap.SetTransformMatrix(op.Position, Matrix4x4.TRS(Vector3.zero, rot, scale));
-                    }
-                }
+                batchTiles[i] = tileToPlace;
                 paintedCount++;
+            }
+
+            int undoGroup = BeginToolUndo(args, "Paint Tilemap");
+            Undo.RecordObject(tilemap, EffectiveUndoName(args, "Paint Tilemap"));
+
+            if (clearAll)
+                tilemap.ClearAllTiles();
+
+            if (batchPositions.Length > 0)
+                tilemap.SetTiles(batchPositions, batchTiles);
+
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var op = ops[i];
+                if (op.Clear || (!op.CellColor.HasValue && !op.HasTransformOverride))
+                    continue;
+                var flags = tilemap.GetTileFlags(op.Position);
+                if (op.CellColor.HasValue) flags &= ~TileFlags.LockColor;
+                if (op.HasTransformOverride) flags &= ~TileFlags.LockTransform;
+                tilemap.SetTileFlags(op.Position, flags);
+                if (op.CellColor.HasValue)
+                    tilemap.SetColor(op.Position, op.CellColor.Value);
+                if (op.HasTransformOverride)
+                {
+                    var rot = Quaternion.Euler(0f, 0f, op.RotationZ ?? 0f);
+                    var scale = new Vector3(op.FlipX ? -1f : 1f, op.FlipY ? -1f : 1f, 1f);
+                    tilemap.SetTransformMatrix(op.Position, Matrix4x4.TRS(Vector3.zero, rot, scale));
+                }
             }
 
             if (compressBounds)
