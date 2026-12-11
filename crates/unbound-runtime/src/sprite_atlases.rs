@@ -40,8 +40,11 @@ const MAX_PACK_CONCURRENCY: usize = 2;
 #[derive(Debug, Default)]
 pub struct AtlasSet {
     pub atlases: Vec<(Guid, PackedAtlas)>,
-    /// The Editor's error when a sprite larger than its atlas's page cancelled all packing.
+    /// The Editor's error when a sprite larger than a V1 atlas's page cancelled V1 packing.
     pub cancelled: Option<String>,
+    /// Atlases whose pack attempt failed (import error or V2 oversize), recorded so lazy callers
+    /// do not re-attempt them on every sprite load until invalidated.
+    pub failed: HashSet<Guid>,
 }
 
 impl AtlasSet {
@@ -52,7 +55,11 @@ impl AtlasSet {
             return;
         }
         self.cancelled = None;
+        for &guid in &other.failed {
+            self.failed.insert(guid);
+        }
         for (guid, atlas) in &other.atlases {
+            self.failed.remove(guid);
             if let Some(existing) = self.atlases.iter_mut().find(|(g, _)| g == guid) {
                 existing.1 = atlas.clone();
             } else {
@@ -61,8 +68,8 @@ impl AtlasSet {
         }
     }
 
-    /// Merges lazily packed Play-mode atlases into this set. An oversize cancellation cancels all
-    /// Play-mode packing, matching Unity's Editor behaviour.
+    /// Merges lazily packed Play-mode atlases into this set. An oversize V1 cancellation cancels
+    /// V1 Play-mode packing, matching Unity's Editor behaviour.
     pub fn merge_play_mode(&mut self, other: AtlasSet) {
         if self.cancelled.is_some() {
             return;
@@ -70,9 +77,14 @@ impl AtlasSet {
         if let Some(reason) = other.cancelled {
             self.cancelled = Some(reason);
             self.atlases.clear();
+            self.failed.clear();
             return;
         }
+        for guid in other.failed {
+            self.failed.insert(guid);
+        }
         for (guid, atlas) in other.atlases {
+            self.failed.remove(&guid);
             if let Some(existing) = self.atlases.iter_mut().find(|(g, _)| *g == guid) {
                 existing.1 = atlas;
             } else {
@@ -83,6 +95,11 @@ impl AtlasSet {
 
     pub fn contains(&self, guid: Guid) -> bool {
         self.atlases.iter().any(|(g, _)| *g == guid)
+    }
+
+    /// Whether `guid` has already been resolved (either packed or failed on an earlier attempt).
+    pub fn is_resolved(&self, guid: Guid) -> bool {
+        self.contains(guid) || self.failed.contains(&guid)
     }
 }
 
@@ -204,7 +221,6 @@ fn resolve_packable_texture_guids(db: &AssetDb, packables: &[(Guid, i64)]) -> Ve
 /// definitions (no image decoding or texture compression).
 pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
     let mut index = AtlasIndex::default();
-    let mut raw_entries: Vec<(IndexedAtlas, Vec<(Guid, i64)>)> = Vec::with_capacity(paths.len());
     for path in paths {
         let Some(asset) = db.by_path(path) else {
             continue;
@@ -224,7 +240,7 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
             };
             definition(&asset.file, &bytes, &meta).ok()
         });
-        let (master, textures, packables) = match parsed {
+        let (master, textures) = match parsed {
             Some(def) => {
                 let master = def.variant.map(|(m, _)| m);
                 let textures = if master.is_some() || def.variant_without_master {
@@ -232,29 +248,28 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
                 } else {
                     resolve_packable_texture_guids(db, &def.packables)
                 };
-                (master, textures, def.packables)
+                (master, textures)
             }
-            None => (None, Vec::new(), Vec::new()),
+            None => (None, Vec::new()),
         };
         let idx = index.atlases.len();
         index.by_guid.insert(asset.guid, idx);
         if is_v1 {
             index.v1_guids.push(asset.guid);
         }
-        let entry = IndexedAtlas {
+        index.atlases.push(IndexedAtlas {
             guid: asset.guid,
             path: path.clone(),
             is_v1,
             master,
             textures,
-        };
-        index.atlases.push(entry.clone());
-        raw_entries.push((entry, packables));
+        });
     }
     // Variants inherit their master's member textures so loading a sprite from the master's
     // textures discovers and packs the variant as well.
     let mut resolved_variant_textures: Vec<(usize, Vec<Guid>)> = Vec::new();
-    for (idx, (entry, _)) in raw_entries.iter().enumerate() {
+    for idx in 0..index.atlases.len() {
+        let entry = &index.atlases[idx];
         let Some(master_guid) = entry.master else {
             continue;
         };
@@ -332,9 +347,28 @@ fn pack_concurrency(atlas_count: usize) -> usize {
         .min(atlas_count)
 }
 
+fn atlas_pack_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(MAX_PACK_CONCURRENCY)
+            .thread_name(|i| format!("unbound-atlas-pack-{i}"))
+            .build()
+        {
+            Ok(pool) => Some(pool),
+            Err(e) => {
+                tracing::warn!("Unbound: falling back to sequential sprite atlas packing: {e}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 /// Packs the atlases at `paths` (asset paths) with bounded concurrency, through the import cache.
-/// Atlases that fail to read or import are reported and left out; a sprite larger than its atlas's
-/// page cancels the packing of every atlas, with the Editor's error.
+/// Atlases that fail to read or import are reported and left out; a sprite larger than a V1
+/// atlas's page cancels V1 packing with the Editor's error, while an oversize V2 atlas logs the
+/// same error and fails individually without discarding already-packed V2 atlases.
 pub fn pack_all(
     paths: &[String],
     db: &AssetDb,
@@ -342,54 +376,77 @@ pub fn pack_all(
     cache: &AssetCache,
 ) -> AtlasSet {
     use rayon::prelude::*;
+    enum PackOutcome {
+        Packed(Guid, bool, PackedAtlas),
+        Failed(Guid),
+    }
     let importer = AtlasImporter {
         db,
         textures,
         cache,
     };
-    let pack_one = |path: &String| -> Option<(Guid, PackedAtlas)> {
+    let pack_one = |path: &String| -> Option<PackOutcome> {
         let asset = db.by_path(path)?;
+        let is_v1 = !asset
+            .file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
         match cache.get_or_import(&importer, &asset.file, &meta_path(&asset.file)) {
-            Ok(atlas) => Some((
+            Ok(atlas) => Some(PackOutcome::Packed(
                 asset.guid,
+                is_v1,
                 std::sync::Arc::try_unwrap(atlas).unwrap_or_else(|shared| (*shared).clone()),
             )),
             Err(e) => {
                 tracing::error!("Unbound: sprite atlas {path} is not packed: {e:#}");
-                None
+                Some(PackOutcome::Failed(asset.guid))
             }
         }
     };
-    let workers = pack_concurrency(paths.len());
-    let packed: Vec<_> = if workers <= 1 {
+    let outcomes: Vec<_> = if pack_concurrency(paths.len()) <= 1 {
         paths.iter().filter_map(pack_one).collect()
+    } else if let Some(pool) = atlas_pack_pool() {
+        pool.install(|| paths.par_iter().filter_map(pack_one).collect())
     } else {
-        match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
-            Ok(pool) => pool.install(|| paths.par_iter().filter_map(pack_one).collect()),
-            Err(e) => {
-                tracing::warn!("Unbound: falling back to sequential sprite atlas packing: {e}");
-                paths.iter().filter_map(pack_one).collect()
-            }
-        }
+        paths.iter().filter_map(pack_one).collect()
     };
     if let Err(e) = cache.save() {
         tracing::warn!("cannot save the import cache index: {e:#}");
     }
     let mut set = AtlasSet::default();
-    for (_, atlas) in &packed {
-        for warning in &atlas.warnings {
-            tracing::warn!("Unbound: {warning}");
-        }
-        if let (Some(needed), None) = (atlas.oversize, &set.cancelled) {
-            set.cancelled = Some(format!(
-                "Packing Error: Sprite Atlas ({}) contain sprite(s) larger than its max texture \
-                 size. It needs at least {needed}.",
-                atlas.name
-            ));
+    let mut packed = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        match outcome {
+            PackOutcome::Failed(guid) => {
+                set.failed.insert(guid);
+            }
+            PackOutcome::Packed(guid, is_v1, atlas) => {
+                for warning in &atlas.warnings {
+                    tracing::warn!("Unbound: {warning}");
+                }
+                if let Some(needed) = atlas.oversize {
+                    let error = format!(
+                        "Packing Error: Sprite Atlas ({}) contain sprite(s) larger than its max texture \
+                         size. It needs at least {needed}.",
+                        atlas.name
+                    );
+                    if is_v1 {
+                        if set.cancelled.is_none() {
+                            set.cancelled = Some(error);
+                        }
+                    } else {
+                        tracing::error!("{error}");
+                        set.failed.insert(guid);
+                    }
+                    continue;
+                }
+                packed.push((guid, atlas));
+            }
         }
     }
     if let Some(error) = &set.cancelled {
         tracing::error!("{error}");
+        set.failed.clear();
         return set;
     }
     set.atlases = packed;
@@ -970,19 +1027,13 @@ impl Importer for AtlasImporter<'_> {
                     .cache
                     .get_or_import_shallow(self.textures, file, &meta_path(file))
                     .with_context(|| format!("importing {}", file.display()))?;
-                let mut imported =
-                    std::sync::Arc::try_unwrap(imported).unwrap_or_else(|shared| (*shared).clone());
                 let mip0 = if imported.format == unbound_assets::texture::TextureFormat::Rgba8
                     && !imported.sprites.is_empty()
                 {
                     imported
-                        .ensure_mip0(self.cache)
-                        .with_context(|| format!("decoding mip 0 of {}", file.display()))?;
-                    imported
-                        .mips
-                        .into_iter()
-                        .next()
-                        .map(|m| m.data)
+                        .decode_mip0(self.cache)
+                        .with_context(|| format!("decoding mip 0 of {}", file.display()))?
+                        .map(std::borrow::Cow::into_owned)
                         .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -990,11 +1041,11 @@ impl Importer for AtlasImporter<'_> {
                 Ok((
                     *guid,
                     std::sync::Arc::new(PackSourceTexture {
-                        name: imported.name,
+                        name: imported.name.clone(),
                         width: imported.width,
                         height: imported.height,
                         format: imported.format,
-                        sprites: imported.sprites,
+                        sprites: imported.sprites.clone(),
                         mip0,
                     }),
                 ))
@@ -1443,6 +1494,7 @@ mod tests {
         let json = to_json(&AtlasSet {
             atlases: Vec::new(),
             cancelled: Some("Packing Error".into()),
+            failed: HashSet::new(),
         });
         assert_eq!(json["cancelled"], "Packing Error");
         let _ = std::fs::remove_dir_all(&root);
@@ -1602,10 +1654,12 @@ mod tests {
         let mut set = AtlasSet {
             atlases: vec![(g1, make("A")), (g2, make("B"))],
             cancelled: None,
+            failed: HashSet::new(),
         };
         let update = AtlasSet {
             atlases: vec![(g2, make("B-updated")), (g3, make("C"))],
             cancelled: None,
+            failed: HashSet::new(),
         };
         set.merge(&update);
         assert_eq!(set.atlases.len(), 3);
@@ -1617,6 +1671,7 @@ mod tests {
         let cancelled = AtlasSet {
             atlases: vec![(g1, make("A-bad"))],
             cancelled: Some("oversize".into()),
+            failed: HashSet::new(),
         };
         set.merge(&cancelled);
         assert_eq!(set.atlases[0].1.name, "A");
@@ -1769,6 +1824,7 @@ mod tests {
         let set = AtlasSet {
             atlases: vec![(Guid::parse(g_atlas).unwrap(), packed)],
             cancelled: None,
+            failed: HashSet::new(),
         };
         let main_tex = page(&set, &cache, &format!("{g_atlas}:0")).unwrap();
         assert_eq!(main_tex.width, set.atlases[0].1.pages[0].width);
@@ -2124,10 +2180,58 @@ mod tests {
         assert!(set.contains(Guid::parse(g_v2_var).unwrap()));
         assert!(!set.contains(Guid::parse(g_v2_unused).unwrap()));
 
-        // Oversize cancellation clears all previously merged Play-mode atlases.
+        // Packing an invalid V2 atlas (corrupt texture) records it as failed so lazy callers do
+        // not re-attempt it, while leaving already-packed V2 atlases intact.
+        let unused_guid = Guid::parse(g_v2_unused).unwrap();
+        let unused_paths = index.expand_paths([unused_guid], |g| set.is_resolved(g));
+        set.merge_play_mode(pack_all(&unused_paths, &db, &textures, &cache));
+        assert!(set.cancelled.is_none());
+        assert!(set.is_resolved(unused_guid));
+        assert!(!set.contains(unused_guid));
+        assert!(set.contains(Guid::parse(g_v2_used).unwrap()));
+        assert!(
+            index
+                .expand_paths([unused_guid], |g| set.is_resolved(g))
+                .is_empty()
+        );
+
+        // A V2 atlas with an oversize sprite fails individually without wiping already-packed V2 atlases.
+        let g_v2_over = "66666666666666666666666666666666";
+        std::fs::write(
+            assets.join("OverV2.spriteatlasv2"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_Name: OverV2\n  m_ImporterData:\n    packables:\n    - {{fileID: 2800000, guid: {t2}, type: 3}}\n  m_MasterAtlas: {{fileID: 0}}\n  m_IsVariant: 0\n"
+            ),
+        )
+        .unwrap();
+        let over_v2_meta = "SpriteAtlasImporter:\n  textureSettings:\n    maxTextureSize: 8\n    readable: 1\n    textureCompression: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 8\n    textureCompression: 0\n  packingSettings:\n    padding: 2\n    enableRotation: 0\n    enableTightPacking: 0\n  bindAsDefault: 1\n";
+        meta(
+            &assets.join("OverV2.spriteatlasv2"),
+            g_v2_over,
+            over_v2_meta,
+        );
+        let db2 = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        set.merge_play_mode(pack_all(
+            &["Assets/OverV2.spriteatlasv2".to_string()],
+            &db2,
+            &textures,
+            &cache,
+        ));
+        let over_guid = Guid::parse(g_v2_over).unwrap();
+        assert!(set.cancelled.is_none());
+        assert!(set.is_resolved(over_guid));
+        assert!(!set.contains(over_guid));
+        assert!(set.contains(Guid::parse(g_v2_used).unwrap()));
+        assert!(set.contains(Guid::parse(g_v2_var).unwrap()));
+
+        // V1 oversize cancellation clears previously merged Play-mode atlases.
         set.merge_play_mode(AtlasSet {
             atlases: Vec::new(),
             cancelled: Some("Packing Error: oversize".into()),
+            failed: HashSet::new(),
         });
         assert!(set.cancelled.is_some());
         assert!(set.atlases.is_empty());

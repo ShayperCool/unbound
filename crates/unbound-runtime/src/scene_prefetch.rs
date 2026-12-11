@@ -79,6 +79,8 @@ pub(crate) struct PrefetchedDocs {
 pub(crate) struct ScenePrefetchCache {
     next_generation: AtomicU64,
     cleared_through: AtomicU64,
+    in_flight: HashSet<u64>,
+    cancelled: HashSet<u64>,
     documents: HashMap<(PathBuf, [u8; 32]), (u64, PrefetchedDocs)>,
     document_bytes: usize,
     textures: HashMap<String, (u64, ImportedTexture)>,
@@ -90,14 +92,24 @@ pub(crate) struct ScenePrefetchCache {
 }
 
 impl ScenePrefetchCache {
-    /// Allocates a new prefetch generation id.
-    pub(crate) fn begin_generation(&self) -> u64 {
-        self.next_generation.fetch_add(1, Ordering::SeqCst) + 1
+    /// Allocates a new prefetch generation id and marks it in-flight until
+    /// [`Self::finish_generation`] is called.
+    pub(crate) fn begin_generation(&mut self) -> u64 {
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.in_flight.insert(generation);
+        generation
+    }
+
+    /// Marks a prefetch generation's background work complete, releasing its cancellation tracking.
+    pub(crate) fn finish_generation(&mut self, generation: u64) {
+        self.in_flight.remove(&generation);
+        self.cancelled.remove(&generation);
     }
 
     /// Returns whether `generation` has already been cancelled or cleared.
     pub(crate) fn is_cancelled(&self, generation: u64) -> bool {
         generation <= self.cleared_through.load(Ordering::SeqCst)
+            || self.cancelled.contains(&generation)
     }
 
     /// Inserts pre-encoded `YBinary` documents for `(file, root_hash)` if still active and within
@@ -247,12 +259,13 @@ impl ScenePrefetchCache {
         Some(pcm)
     }
 
-    /// Drops entries up through `generation` (or all entries when `generation == 0`, also
-    /// cancelling any in-flight prefetch batch so it cannot repopulate stale entries).
+    /// Drops entries belonging to `generation` (or all entries when `generation == 0`, also
+    /// cancelling every in-flight prefetch batch so none can repopulate stale entries).
     pub(crate) fn clear(&mut self, generation: u64) {
         if generation == 0 {
             let current = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
             self.cleared_through.store(current, Ordering::SeqCst);
+            self.cancelled.clear();
             self.documents.clear();
             self.document_bytes = 0;
             self.textures.clear();
@@ -263,22 +276,24 @@ impl ScenePrefetchCache {
             self.audio_pcm_bytes = 0;
             return;
         }
-        self.cleared_through.fetch_max(generation, Ordering::SeqCst);
-        self.documents.retain(|_, (g, _)| *g > generation);
+        if self.in_flight.contains(&generation) {
+            self.cancelled.insert(generation);
+        }
+        self.documents.retain(|_, (g, _)| *g != generation);
         self.document_bytes = self.documents.values().map(|(_, d)| d.bytes.len()).sum();
-        self.textures.retain(|_, (g, _)| *g > generation);
+        self.textures.retain(|_, (g, _)| *g != generation);
         self.texture_bytes = self
             .textures
             .values()
             .map(|(_, t)| estimate_texture_bytes(t))
             .sum();
-        self.atlas_pages.retain(|_, (g, _)| *g > generation);
+        self.atlas_pages.retain(|_, (g, _)| *g != generation);
         self.atlas_page_bytes = self
             .atlas_pages
             .values()
             .map(|(_, t)| estimate_texture_bytes(t))
             .sum();
-        self.audio_pcm.retain(|_, (g, _)| *g > generation);
+        self.audio_pcm.retain(|_, (g, _)| *g != generation);
         self.audio_pcm_bytes = self
             .audio_pcm
             .values()
@@ -564,6 +579,29 @@ mod tests {
         assert!(cache.is_cancelled(g2));
         assert!(cache.take_audio_pcm("k3").is_none());
         assert_eq!(cache.audio_pcm_bytes, 0);
+    }
+
+    #[test]
+    fn clearing_newer_generation_preserves_older_concurrent_generation() {
+        let mut cache = ScenePrefetchCache::default();
+        let g1 = cache.begin_generation();
+        let g2 = cache.begin_generation();
+        cache.insert_audio_pcm(g1, "scene".into(), PreparedClipPcm::I16(vec![1, 2]));
+        cache.insert_audio_pcm(g2, "resources".into(), PreparedClipPcm::I16(vec![3, 4]));
+
+        // Clearing the newer Resources.Load generation must not evict or cancel the older
+        // in-flight LoadSceneAsync generation.
+        cache.clear(g2);
+        assert!(cache.is_cancelled(g2));
+        assert!(!cache.is_cancelled(g1));
+        assert!(cache.take_audio_pcm("resources").is_none());
+        assert!(cache.take_audio_pcm("scene").is_some());
+
+        // Finishing releases cancellation tracking cleanly without unbounded set growth.
+        cache.finish_generation(g2);
+        cache.finish_generation(g1);
+        assert!(cache.in_flight.is_empty());
+        assert!(cache.cancelled.is_empty());
     }
 
     #[test]

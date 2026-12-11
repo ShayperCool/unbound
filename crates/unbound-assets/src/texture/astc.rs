@@ -491,16 +491,7 @@ thread_local! {
 }
 
 fn with_decoder<R>(format: BlockFormat, f: impl FnOnce(&Context) -> R) -> R {
-    let side = format.footprint() as usize;
-    let index = match side {
-        4 => 0,
-        5 => 1,
-        6 => 2,
-        8 => 3,
-        10 => 4,
-        12 => 5,
-        _ => unreachable!(),
-    } + usize::from(format.is_astc_hdr()) * 6;
+    let index = footprint_index(format) + usize::from(format.is_astc_hdr()) * 6;
     DECODERS.with(|cache| {
         let mut cache = cache.borrow_mut();
         f(cache[index].get_or_insert_with(|| Context::new(format, 0.0, true, 1)))
@@ -887,5 +878,110 @@ mod tests {
         });
         assert_eq!(status, 0);
         assert_eq!(mt, st, "HDR ASTC diverged");
+    }
+
+    #[test]
+    fn multithreaded_astc_edge_cases_and_contention_match_single_threaded() {
+        // Non-multiple-of-footprint dimensions (97x83) across channel modes (0, 1, 2) and footprints.
+        let (w, h) = (97u32, 83u32);
+        let ldr: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let x = i % w;
+                let y = i / w;
+                [
+                    ((x * 17 + y * 11) & 0xff) as u8,
+                    ((x * 3 ^ y * 23) & 0xff) as u8,
+                    ((x * 31 + y * 5) & 0xff) as u8,
+                    ((x + y * 7) & 0xff) as u8,
+                ]
+            })
+            .collect();
+        for (format, channel) in [
+            (BlockFormat::Astc4x4, 0),
+            (BlockFormat::Astc5x5, 1),
+            (BlockFormat::Astc6x6, 2),
+            (BlockFormat::Astc8x8, 0),
+            (BlockFormat::Astc10x10, 1),
+            (BlockFormat::Astc12x12, 2),
+        ] {
+            let enc = Encoder::new(format, 50, channel);
+            let mt = enc.compress(&ldr, w, h);
+            let mut st = vec![0u8; format.level_size(w, h)];
+            let status = with_single_thread_encoder(format, enc.effort_idx, |ctx| unsafe {
+                unbound_astc_encode(
+                    ctx.0.as_ptr(),
+                    ldr.as_ptr().cast(),
+                    false,
+                    w,
+                    h,
+                    channel,
+                    false,
+                    st.as_mut_ptr(),
+                    st.len(),
+                )
+            });
+            assert_eq!(status, 0);
+            assert_eq!(
+                mt, st,
+                "Arm ASTC {format:?} ch={channel} ({w}x{h}) diverged"
+            );
+        }
+
+        // HDR edge values: NaN, +Inf, -Inf, negative finite values on non-multiple dimensions.
+        let hdr: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let f = match i % 7 {
+                    0 => [f32::NAN, -1.5, 0.25, 1.0],
+                    1 => [f32::INFINITY, f32::NEG_INFINITY, 0.0, 0.5],
+                    2 => [-10.0, 42.0, -0.0, f32::NAN],
+                    _ => [
+                        (i % w) as f32 * 0.05,
+                        (i / w) as f32 * 0.04,
+                        ((i % 13) as f32) * 0.15,
+                        0.8,
+                    ],
+                };
+                f.into_iter().flat_map(f32::to_le_bytes)
+            })
+            .collect();
+        let hdr_format = BlockFormat::AstcHdr6x6;
+        let hdr_enc = Encoder::new(hdr_format, 50, 0);
+        let hdr_mt = hdr_enc.compress(&hdr, w, h);
+        let half: Vec<u16> = hdr
+            .chunks_exact(4)
+            .map(|p| crate::texture::bcn::f32_to_f16(f32::from_le_bytes(p.try_into().unwrap())))
+            .collect();
+        let mut hdr_st = vec![0u8; hdr_format.level_size(w, h)];
+        let status = with_single_thread_encoder(hdr_format, hdr_enc.effort_idx, |ctx| unsafe {
+            unbound_astc_encode(
+                ctx.0.as_ptr(),
+                half.as_ptr().cast(),
+                true,
+                w,
+                h,
+                0,
+                false,
+                hdr_st.as_mut_ptr(),
+                hdr_st.len(),
+            )
+        });
+        assert_eq!(status, 0);
+        assert_eq!(hdr_mt, hdr_st, "HDR edge-value ASTC diverged");
+
+        // Concurrent multi-threaded callers exercising AstcMtPool contention fallback to ENCODERS_1T.
+        let expected = Encoder::new(BlockFormat::Astc6x6, 50, 0).compress(&ldr, w, h);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let pixels = &ldr;
+                    s.spawn(move || {
+                        Encoder::new(BlockFormat::Astc6x6, 50, 0).compress(pixels, w, h)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), expected);
+            }
+        });
     }
 }

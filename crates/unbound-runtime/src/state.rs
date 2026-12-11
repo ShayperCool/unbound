@@ -586,6 +586,7 @@ impl RuntimeState {
         }
         if had_entries {
             self.scene_prefetch.lock().unwrap().clear(0);
+            *self.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
         }
         found
     }
@@ -841,9 +842,6 @@ impl RuntimeState {
             })
             .collect();
         let results = self.import_paths(&requests);
-        if !requests.is_empty() {
-            *self.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
-        }
         requests
             .iter()
             .zip(results)
@@ -896,9 +894,6 @@ impl RuntimeState {
             })
             .collect();
         let results = self.import_paths(&requests);
-        if !requests.is_empty() {
-            *self.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
-        }
         let gone: HashMap<&str, Guid> = gone
             .iter()
             .map(|asset| (asset.path.as_str(), asset.guid))
@@ -1237,11 +1232,15 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
     match method {
         "scene-prefetch" => {
             #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
             struct Request {
                 key: String,
+                #[serde(default)]
+                pack_atlases: bool,
             }
             let r: Request = serde_json::from_str(request)?;
-            let (generation, guids, warm_prefabs) = prefetch_scene_assets(s, &r.key)?;
+            let (generation, guids, warm_prefabs) =
+                prefetch_scene_assets(s, &r.key, r.pack_atlases)?;
             Ok(json!({ "generation": generation, "guids": guids, "warmPrefabs": warm_prefabs })
                 .to_string())
         }
@@ -2256,37 +2255,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         "sprite-atlases-index" => Ok(with_atlas_index(s, crate::sprite_atlases::index_to_json).to_string()),
         "sprite-atlases-ensure" => {
             #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
             struct Request {
                 #[serde(default)]
                 guids: Vec<String>,
-                #[serde(default)]
-                v1_only: bool,
             }
             let r: Request = serde_json::from_str(request)?;
-            let target_guids: Vec<Guid> = if r.v1_only {
-                with_atlas_index(s, |idx| idx.v1_guids.clone())
-            } else {
-                r.guids.iter().filter_map(|g| Guid::parse(g)).collect()
-            };
-            let expanded: HashSet<Guid> = with_atlas_index(s, |idx| {
-                let mut wanted = HashSet::new();
-                for &g in &target_guids {
-                    if let Some(&i) = idx.by_guid.get(&g) {
-                        if let Some(m) = idx.atlases[i].master
-                            && idx.by_guid.contains_key(&m)
-                        {
-                            wanted.insert(m);
-                        }
-                        wanted.insert(g);
-                    }
-                }
-                wanted
-            });
+            let target_guids: Vec<Guid> = r.guids.iter().filter_map(|g| Guid::parse(g)).collect();
+            let requested: HashSet<Guid> = target_guids.iter().copied().collect();
             ensure_play_mode_atlases(s, &target_guids);
             let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
             let json = match guard.as_ref() {
-                Some(set) => crate::sprite_atlases::to_json_subset(set, &expanded),
+                Some(set) => crate::sprite_atlases::to_json_subset(set, &requested),
                 None => crate::sprite_atlases::to_json(&crate::sprite_atlases::AtlasSet::default()),
             };
             Ok(json.to_string())
@@ -2300,6 +2279,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             if r.paths.iter().any(|p| s.db().by_path(p).is_none()) {
                 let _ = s.refresh_assets();
             }
+            let _pack_guard = s.atlas_pack_lock.lock().unwrap_or_else(|e| e.into_inner());
             let packed = crate::sprite_atlases::pack_all(
                 &r.paths,
                 &s.db(),
@@ -2312,6 +2292,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .get_or_insert_with(crate::sprite_atlases::AtlasSet::default)
                 .merge(&packed);
             drop(guard);
+            *s.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+            drop(_pack_guard);
             if packed.cancelled.is_none() {
                 let mut recent = s.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((key, _)) = recent.as_ref()
@@ -3677,8 +3659,11 @@ fn prefetch_audio_clip(
 ///   (excluding scene-only `PrefabInstance` prefabs that are expanded inline by `unbound-scene`).
 /// - `warm_prefabs`: uncached `m_SourcePrefab` GUIDs requiring a main-thread callback before the
 ///   scene can be expanded off the main thread.
-fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String>, Vec<String>)> {
-    use rayon::prelude::*;
+fn prefetch_scene_assets(
+    s: &RuntimeState,
+    key: &str,
+    pack_atlases: bool,
+) -> Result<(u64, Vec<String>, Vec<String>)> {
     if key.starts_with("meta:") || key.starts_with("bundle:") || key.starts_with("raw:") {
         return Ok((0, Vec::new(), Vec::new()));
     }
@@ -3784,8 +3769,16 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
     let warm_prefabs: Vec<String> = warm_prefab_entries.into_iter().map(|(_, g)| g).collect();
 
     let discovered_set: HashSet<Guid> = discovered.all.iter().copied().collect();
-    let referenced_atlases: Vec<Guid> =
-        with_atlas_index(s, |idx| idx.referenced_by(&discovered_set));
+    let referenced_atlases: Vec<Guid> = if pack_atlases
+        || s.atlases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    {
+        with_atlas_index(s, |idx| idx.referenced_by(&discovered_set))
+    } else {
+        Vec::new()
+    };
 
     prefetch_discovered_batch(
         s,
@@ -3796,6 +3789,7 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
         &audio_assets,
         &referenced_atlases,
         &discovered_set,
+        pack_atlases,
     );
     Ok((generation, preload_guids, warm_prefabs))
 }
@@ -3818,16 +3812,13 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
     let mut yaml_roots: Vec<PathBuf> = Vec::new();
     let mut all_guids: HashSet<Guid> = HashSet::new();
 
-    for raw in raw_guids {
-        let Some(guid) = Guid::parse(raw) else {
-            continue;
-        };
+    let mut classify = |guid: Guid, mut collect_yaml_roots: Option<&mut Vec<PathBuf>>| {
         all_guids.insert(guid);
         let Some(asset) = db.by_guid(guid) else {
-            continue;
+            return;
         };
         if !asset.file.is_file() {
-            continue;
+            return;
         }
         let kind = asset_kind(&asset.path);
         let is_scripted = effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
@@ -3845,10 +3836,18 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
                 }
             }
             _ => {
-                if crate::scene_prefetch::is_scannable_yaml_extension(&asset.file) {
-                    yaml_roots.push(asset.file.clone());
+                if let Some(roots) = collect_yaml_roots.as_deref_mut()
+                    && crate::scene_prefetch::is_scannable_yaml_extension(&asset.file)
+                {
+                    roots.push(asset.file.clone());
                 }
             }
+        }
+    };
+
+    for raw in raw_guids {
+        if let Some(guid) = Guid::parse(raw) {
+            classify(guid, Some(&mut yaml_roots));
         }
     }
 
@@ -3857,33 +3856,8 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
             crate::scene_prefetch::discover_referenced_guids_from_roots(&yaml_roots, |g| {
                 db.by_guid(g).map(|a| a.file.clone())
             });
-        for &guid in &discovered.all {
-            all_guids.insert(guid);
-            let Some(asset) = db.by_guid(guid) else {
-                continue;
-            };
-            if !asset.file.is_file() {
-                continue;
-            }
-            let kind = asset_kind(&asset.path);
-            let is_scripted =
-                effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
-            match kind {
-                "texture" => {
-                    if !loaded_textures.contains(&guid) && !is_scripted && seen_assets.insert(guid)
-                    {
-                        let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-                        texture_assets.push((asset.file.clone(), meta));
-                    }
-                }
-                "audio" => {
-                    if !loaded_audio.contains(&guid) && seen_assets.insert(guid) {
-                        let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-                        audio_assets.push((asset.file.clone(), meta));
-                    }
-                }
-                _ => {}
-            }
+        for guid in discovered.all {
+            classify(guid, None);
         }
     }
 
@@ -3896,7 +3870,7 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
         !cancelled
             && referenced_atlases
                 .iter()
-                .any(|g| !guard.as_ref().is_some_and(|set| set.contains(*g)))
+                .any(|g| !guard.as_ref().is_some_and(|set| set.is_resolved(*g)))
     };
 
     if texture_assets.len() <= 1 && audio_assets.len() <= 1 && !has_unpacked_atlas {
@@ -3913,6 +3887,7 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
         &audio_assets,
         &referenced_atlases,
         &all_guids,
+        true,
     );
     Ok(generation)
 }
@@ -3928,8 +3903,27 @@ fn prefetch_discovered_batch(
     audio_assets: &[(PathBuf, PathBuf)],
     referenced_atlases: &[Guid],
     discovered_set: &HashSet<Guid>,
+    pack_atlases: bool,
 ) {
     use rayon::prelude::*;
+    struct FinishGuard<'a> {
+        state: &'a RuntimeState,
+        generation: u64,
+    }
+    impl Drop for FinishGuard<'_> {
+        fn drop(&mut self) {
+            self.state
+                .scene_prefetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish_generation(self.generation);
+        }
+    }
+    let _finish_guard = FinishGuard {
+        state: s,
+        generation,
+    };
+
     let tex_importer = texture_importer(s);
     let aud_importer = s.audio_importer.read().unwrap().clone();
     let gpu_bc = GPU_BC.load(std::sync::atomic::Ordering::Relaxed);
@@ -3960,9 +3954,11 @@ fn prefetch_discovered_batch(
                     if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
                         return;
                     }
-                    ensure_play_mode_atlases(s, referenced_atlases);
-                    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
-                        return;
+                    if pack_atlases {
+                        ensure_play_mode_atlases(s, referenced_atlases);
+                        if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                            return;
+                        }
                     }
                     let mut atlas_page_blobs = Vec::new();
                     {
@@ -6250,7 +6246,7 @@ fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
                 return;
             }
             let needs_any = with_atlas_index(s, |idx| {
-                !idx.expand_paths(guids.iter().copied(), |g| set.contains(g))
+                !idx.expand_paths(guids.iter().copied(), |g| set.is_resolved(g))
                     .is_empty()
             });
             if !needs_any {
@@ -6268,7 +6264,7 @@ fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
         }
         with_atlas_index(s, |idx| {
             idx.expand_paths(guids.iter().copied(), |g| {
-                guard.as_ref().is_some_and(|set| set.contains(g))
+                guard.as_ref().is_some_and(|set| set.is_resolved(g))
             })
         })
     };

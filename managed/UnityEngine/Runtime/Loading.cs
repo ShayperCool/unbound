@@ -1162,7 +1162,7 @@ namespace Unbound.Runtime
                 && !key.StartsWith("meta:", StringComparison.Ordinal)
                 && !key.StartsWith("raw:", StringComparison.Ordinal))
             {
-                prefetchGen = Native.PrefetchSceneAssets(key).Generation;
+                prefetchGen = Native.PrefetchSceneAssets(key, packAtlases: Application.isPlaying).Generation;
             }
             AssetDatabaseRuntime.EnterPrefetchScope();
             bool inScope = true;
@@ -1188,7 +1188,16 @@ namespace Unbound.Runtime
         internal static void LoadPrepared(SceneData scene, List<YDocument> documents, Action beforeAwake = null, Action onBuilt = null)
         {
             if (documents == null) return;
-            var file = BuildPrepared(scene, documents);
+            LoadedFile file;
+            AssetDatabaseRuntime.EnterPrefetchScope();
+            try
+            {
+                file = BuildPrepared(scene, documents);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.ExitPrefetchScope(0);
+            }
             onBuilt?.Invoke();
 
             // 6000.0 RuntimeInitializeOnLoadMethod: the initial scene is loaded before

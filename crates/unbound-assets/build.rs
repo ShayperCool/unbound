@@ -188,8 +188,7 @@ mod full_build {
             .split_whitespace()
             .chain(windows_only.iter().copied())
             .filter_map(|word| word.strip_suffix(".o"))
-            // MSVC: Crunch's own Win32 platform layer (the adapter asks for no helper threads, so the
-            // threading layer does not change what is compressed).
+            // MSVC: Crunch's own Win32 platform layer.
             .map(|name| match name {
                 "crn_threading_pthreads" if msvc => "crn_threading_win32",
                 name => name,

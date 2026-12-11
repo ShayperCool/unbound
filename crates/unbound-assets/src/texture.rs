@@ -1516,11 +1516,14 @@ impl ImportedTexture {
         Ok(())
     }
 
-    /// Loads or decodes only mip 0 of layer 0, avoiding decoding lower mip levels when a caller
-    /// (such as sprite atlas packing) only needs top-level RGBA8 texels.
-    pub fn ensure_mip0(&mut self, cache: &crate::AssetCache) -> Result<()> {
-        if !self.mips.is_empty() {
-            return Ok(());
+    /// Returns layer 0, mip 0 RGBA8 bytes without mutating `self.mips`, decoding only mip 0 from
+    /// stored GPU blocks when `self.mips` is empty and no separate `mips_blob` is required.
+    pub fn decode_mip0(
+        &self,
+        cache: &crate::AssetCache,
+    ) -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
+        if let Some(level0) = self.mips.first() {
+            return Ok(Some(std::borrow::Cow::Borrowed(&level0.data)));
         }
         if self.mips_blob.is_none()
             && self.can_decode_mips_from_blocks()
@@ -1529,15 +1532,22 @@ impl ImportedTexture {
         {
             let w = self.width.max(1);
             let h = self.height.max(1);
-            let data = decode_block_level(blocks.format, level0, w, h, self.blocks_top_down);
-            self.mips.push(MipLevel {
-                width: w,
-                height: h,
-                data,
-            });
-            return Ok(());
+            return Ok(Some(std::borrow::Cow::Owned(decode_block_level(
+                blocks.format,
+                level0,
+                w,
+                h,
+                self.blocks_top_down,
+            ))));
         }
-        self.ensure_mips(cache)
+        if let Some(key) = self.mips_blob.as_deref() {
+            let mips: Vec<MipLevel> = cache.get_blob(TEXTURE_MIPS_BLOB_KIND, key)?;
+            return Ok(mips
+                .into_iter()
+                .next()
+                .map(|m| std::borrow::Cow::Owned(m.data)));
+        }
+        Ok(None)
     }
 
     /// The mip `mip` of image `layer` (a Texture3D's level holds every depth slice; its only

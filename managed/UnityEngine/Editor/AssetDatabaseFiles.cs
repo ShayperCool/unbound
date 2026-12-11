@@ -126,7 +126,11 @@ namespace UnityEditor
                 if (asset?.NewMeta == true && !list[i].Baked) newMetas.Add(list[i].Path);
             }
             if (!relist) Invalidate();
-            if (list.Count > 0) UnityEditor.Presets.Preset.ResetDefaultsCache();
+            if (list.Count > 0)
+            {
+                UnityEditor.Presets.Preset.ResetDefaultsCache();
+                UnityEngine.U2D.SpriteAtlasPacking.InvalidateIndex();
+            }
             WriteOwnSections(assets);
             return guids;
         }
@@ -560,7 +564,11 @@ namespace UnityEditor
                 if (changes.Length <= RelistLimit) Relist(change.Path, change);
             }
             if (changes.Length > RelistLimit) Invalidate();
-            if (changes.Length > 0) UnityEditor.Presets.Preset.ResetDefaultsCache();
+            if (changes.Length > 0)
+            {
+                UnityEditor.Presets.Preset.ResetDefaultsCache();
+                UnityEngine.U2D.SpriteAtlasPacking.InvalidateIndex();
+            }
             WriteOwnSections(changes);
             foreach (var change in changes)
             {

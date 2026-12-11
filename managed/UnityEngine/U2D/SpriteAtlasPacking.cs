@@ -65,7 +65,9 @@ namespace UnityEngine.U2D
         static Dictionary<string, bool> s_IndexedAtlases;
         static Dictionary<string, string> s_IndexedMasters;
         static Dictionary<string, List<string>> s_IndexedByTexture;
+        static Dictionary<string, List<string>> s_IndexedTexturesByAtlas;
         static List<string> s_IndexedV1Guids;
+        static readonly HashSet<string> s_FailedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, List<Atlas>> s_RegisteredByTag = new Dictionary<string, List<Atlas>>(StringComparer.Ordinal);
         /// <summary>The build target each atlas in <see cref="s_Atlases"/> was last packed for.</summary>
         static readonly Dictionary<string, UnityEditor.BuildTarget> s_PackedTargets = new Dictionary<string, UnityEditor.BuildTarget>(StringComparer.OrdinalIgnoreCase);
@@ -162,6 +164,19 @@ namespace UnityEngine.U2D
         /// <summary>Whether sprites bind to packed atlases now: in Play mode, with the native side up.</summary>
         static bool Active => Application.isPlaying && Native.IsReady;
 
+        /// <summary>Invalidates the cached YAML/meta atlas membership index so subsequent lazy
+        /// packing queries pick up newly imported, edited, or refreshed atlases and folders.</summary>
+        internal static void InvalidateIndex()
+        {
+            s_IndexLoaded = false;
+            s_IndexedAtlases = null;
+            s_IndexedMasters = null;
+            s_IndexedByTexture = null;
+            s_IndexedTexturesByAtlas = null;
+            s_IndexedV1Guids = null;
+            s_FailedGuids.Clear();
+        }
+
         /// <summary>Loads the lightweight YAML/meta atlas membership index from the native side
         /// without packing any atlas pages.</summary>
         static void EnsureIndex()
@@ -174,6 +189,7 @@ namespace UnityEngine.U2D
             s_IndexedAtlases = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             s_IndexedMasters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             s_IndexedByTexture = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedTexturesByAtlas = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             s_IndexedV1Guids = new List<string>();
             var index = JsonSerializer.Deserialize<IndexJson>(Native.Call("sprite-atlases-index", "{}"), s_Options);
             if (index?.Atlases == null) return;
@@ -184,6 +200,7 @@ namespace UnityEngine.U2D
                 if (!string.IsNullOrEmpty(a.Master)) s_IndexedMasters[a.Guid] = a.Master;
                 if (a.IsV1) s_IndexedV1Guids.Add(a.Guid);
                 if (a.Textures == null) continue;
+                s_IndexedTexturesByAtlas[a.Guid] = a.Textures;
                 for (int i = 0; i < a.Textures.Count; i++)
                 {
                     var tex = a.Textures[i];
@@ -209,12 +226,13 @@ namespace UnityEngine.U2D
                 if (string.IsNullOrEmpty(g) || !s_IndexedAtlases.ContainsKey(g)) continue;
                 if (s_IndexedMasters.TryGetValue(g, out var master)
                     && s_IndexedAtlases.ContainsKey(master)
-                    && !s_Atlases.ContainsKey(master))
+                    && !s_Atlases.ContainsKey(master)
+                    && !s_FailedGuids.Contains(master))
                 {
                     queued ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     if (queued.Add(master)) (missing ??= new List<string>(2)).Add(master);
                 }
-                if (!s_Atlases.ContainsKey(g))
+                if (!s_Atlases.ContainsKey(g) && !s_FailedGuids.Contains(g))
                 {
                     queued ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     if (queued.Add(g)) (missing ??= new List<string>(2)).Add(g);
@@ -231,16 +249,26 @@ namespace UnityEngine.U2D
                 s_ExcludedBySprite.Clear();
                 return;
             }
-            if (json?.Atlases == null || json.Atlases.Count == 0) return;
+            bool addedAny = false;
             var activeTarget = UnityEditor.EditorUserBuildSettings.activeBuildTarget;
-            foreach (var a in json.Atlases)
+            if (json?.Atlases != null)
             {
-                var atlas = BuildAtlas(a);
-                s_Atlases[a.Guid] = atlas;
-                s_PackedTargets[a.Guid] = activeTarget;
-                s_PlayModePacked.Add(a.Guid);
+                foreach (var a in json.Atlases)
+                {
+                    if (string.IsNullOrEmpty(a.Guid)) continue;
+                    s_FailedGuids.Remove(a.Guid);
+                    if (s_Atlases.ContainsKey(a.Guid)) continue;
+                    var atlas = BuildAtlas(a);
+                    s_Atlases[a.Guid] = atlas;
+                    s_PackedTargets[a.Guid] = activeTarget;
+                    s_PlayModePacked.Add(a.Guid);
+                    addedAny = true;
+                }
             }
-            RebuildSpriteTables();
+            for (int i = 0; i < missing.Count; i++)
+                if (!s_Atlases.ContainsKey(missing[i]))
+                    s_FailedGuids.Add(missing[i]);
+            if (addedAny) RebuildSpriteTables();
         }
 
         static void EnsureAtlasPacked(SpriteAtlas spriteAtlas)
@@ -249,7 +277,7 @@ namespace UnityEngine.U2D
             if (s_Cancelled || spriteAtlas == null) return;
             if (!AssetDatabaseRuntime.TryGetLocation(spriteAtlas, out var guid, out _) || string.IsNullOrEmpty(guid))
                 return;
-            if (s_IndexedAtlases.ContainsKey(guid) && !s_Atlases.ContainsKey(guid))
+            if (s_IndexedAtlases.ContainsKey(guid) && !s_Atlases.ContainsKey(guid) && !s_FailedGuids.Contains(guid))
                 EnsurePacked(new[] { guid });
         }
 
@@ -530,9 +558,25 @@ namespace UnityEngine.U2D
             if (UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive)
             {
                 var toEnsure = new List<string>(requestedOrder.Count);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < requestedOrder.Count; i++)
-                    if (requestedOrder[i] != null && AssetDatabaseRuntime.TryGetLocation(requestedOrder[i], out var g, out _) && s_IndexedAtlases.ContainsKey(g))
-                        toEnsure.Add(g);
+                {
+                    if (requestedOrder[i] != null
+                        && AssetDatabaseRuntime.TryGetLocation(requestedOrder[i], out var g, out _)
+                        && s_IndexedAtlases.ContainsKey(g))
+                    {
+                        if (seen.Add(g)) toEnsure.Add(g);
+                        // Also ensure any other indexed Play-mode atlases sharing textures with
+                        // this atlas so duplicate built-in atlas warnings see all overlapping atlases.
+                        if (s_IndexedTexturesByAtlas != null && s_IndexedTexturesByAtlas.TryGetValue(g, out var texList))
+                        {
+                            for (int t = 0; t < texList.Count; t++)
+                                if (s_IndexedByTexture.TryGetValue(texList[t], out var peers))
+                                    for (int p = 0; p < peers.Count; p++)
+                                        if (seen.Add(peers[p])) toEnsure.Add(peers[p]);
+                        }
+                    }
+                }
                 if (toEnsure.Count > 0) EnsurePacked(toEnsure);
             }
 
@@ -608,6 +652,7 @@ namespace UnityEngine.U2D
             {
                 var atlas = BuildAtlas(a);
                 s_Atlases[a.Guid] = atlas;
+                s_FailedGuids.Remove(a.Guid);
                 s_PackedTargets[a.Guid] = target;
                 if (!entriesByGuid.TryGetValue(a.Guid, out var entry)) continue;
                 if (!StorablePack(atlas)) continue;
@@ -631,6 +676,7 @@ namespace UnityEngine.U2D
                 }
                 entry.Atlas.InvalidateCachedSprites();
             }
+            InvalidateIndex();
             RebuildSpriteTables();
         }
 
@@ -695,7 +741,7 @@ namespace UnityEngine.U2D
         {
             if (!UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive || !Native.IsReady) return;
             // The V1 atlases an earlier pack holds (in mode 5 V2 atlases stay unpacked until used).
-            int? earlierV1 = !s_PlayModeV1Packed && s_Atlases == null
+            int? earlierV1 = !s_PlayModeV1Packed && (s_Atlases == null || s_Atlases.Count == 0)
                 ? null
                 : s_Atlases.Values.Count(a =>
                     UnityEditor.AssetDatabase.GUIDToAssetPath(a.Guid).EndsWith(".spriteatlas", StringComparison.OrdinalIgnoreCase));

@@ -266,12 +266,12 @@ namespace Unbound.Runtime
         /// <see cref="ClearScenePrefetch"/> once the scene load finishes, or 0 when skipped), a
         /// leaf-first list of referenced asset GUIDs for main-thread preload, and any uncached
         /// scripted/postprocessed source prefabs to warm before off-thread scene expansion.</summary>
-        internal static ScenePrefetchResult PrefetchSceneAssets(string pathOrGuid)
+        internal static ScenePrefetchResult PrefetchSceneAssets(string pathOrGuid, bool packAtlases = false)
         {
             if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(pathOrGuid)) return default;
             try
             {
-                var payload = System.Text.Json.JsonSerializer.Serialize(new { key = pathOrGuid });
+                var payload = System.Text.Json.JsonSerializer.Serialize(new { key = pathOrGuid, packAtlases });
                 var json = Call("scene-prefetch", payload);
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
                 ulong generation = doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;

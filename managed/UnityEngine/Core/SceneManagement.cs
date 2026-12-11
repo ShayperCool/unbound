@@ -609,6 +609,7 @@ namespace UnityEngine.SceneManagement
             System.Threading.Tasks.Task<List<YDocument>> bgDocsTask = null;
             int prefetchStarted = 0;
             int prefetchEpoch = System.Threading.Volatile.Read(ref s_PrefetchEpoch);
+            bool packAtlases = Application.isPlaying;
             string prefetchKey = data.LoadKey ?? data.Path;
             bool canPrefetch = Unbound.Runtime.Native.IsReady
                 && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
@@ -620,7 +621,7 @@ namespace UnityEngine.SceneManagement
             {
                 if (!canPrefetch || System.Threading.Interlocked.Exchange(ref prefetchStarted, 1) != 0) return;
                 if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch) return;
-                var result = Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey);
+                var result = Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey, packAtlases: packAtlases);
                 System.Threading.Volatile.Write(ref preloadGuids, result.Guids);
                 System.Threading.Volatile.Write(ref warmPrefabs, result.WarmPrefabs);
                 System.Threading.Volatile.Write(ref prefetchGen, result.Generation);
@@ -686,22 +687,30 @@ namespace UnityEngine.SceneManagement
                     if (guids != null && preloadIndex < guids.Length)
                     {
                         int loadedThisStep = 0;
-                        while (preloadIndex < guids.Length)
+                        AssetDatabaseRuntime.EnterPrefetchScope();
+                        try
                         {
-                            string guid = guids[preloadIndex++];
-                            if (string.IsNullOrEmpty(guid) || AssetDatabaseRuntime.IsFileLoaded(guid)) continue;
-                            try
+                            while (preloadIndex < guids.Length)
                             {
-                                var loaded = AssetDatabaseRuntime.LoadFile(guid);
-                                if (loaded != null) (pinnedAssets ??= new List<LoadedFile>()).Add(loaded);
+                                string guid = guids[preloadIndex++];
+                                if (string.IsNullOrEmpty(guid) || AssetDatabaseRuntime.IsFileLoaded(guid)) continue;
+                                try
+                                {
+                                    var loaded = AssetDatabaseRuntime.LoadFile(guid);
+                                    if (loaded != null) (pinnedAssets ??= new List<LoadedFile>()).Add(loaded);
+                                }
+                                catch (Exception e)
+                                {
+                                    Debug.LogException(e);
+                                }
+                                loadedThisStep++;
+                                if (loadedThisStep > 0 && preloadIndex < guids.Length && (clock() - start) >= budgetMs)
+                                    return 0.15f + 0.70f * ((float)preloadIndex / guids.Length);
                             }
-                            catch (Exception e)
-                            {
-                                Debug.LogException(e);
-                            }
-                            loadedThisStep++;
-                            if (loadedThisStep > 0 && preloadIndex < guids.Length && (clock() - start) >= budgetMs)
-                                return 0.15f + 0.70f * ((float)preloadIndex / guids.Length);
+                        }
+                        finally
+                        {
+                            AssetDatabaseRuntime.ExitPrefetchScope(0);
                         }
                     }
                     if (bgDocsTask != null)
