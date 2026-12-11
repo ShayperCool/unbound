@@ -3422,6 +3422,9 @@ mod tests {
 
     #[test]
     fn android_render_target_upload_pass_and_release_roundtrip() {
+        let _guard = SCENE_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Clear any leftover frame state before testing.
         if let Ok(mut s) = scene_state().lock() {
             s.pending_render_targets.clear();
