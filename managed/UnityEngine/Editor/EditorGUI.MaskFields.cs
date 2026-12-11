@@ -105,6 +105,13 @@ namespace UnityEditor
 
         internal static string TagFieldInternal(Rect position, GUIContent label, string tag, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                string[] tags = InternalEditorUtility.tags;
+                int idx = Array.IndexOf(tags, tag);
+                int next = EditorGuiStream.RecordPopup(label, idx >= 0 ? idx : 0, tags, isEnum: false);
+                return (next >= 0 && next < tags.Length) ? tags[next] : tag;
+            }
             int id = GUIUtility.GetControlID(s_TagFieldHash, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);
             Event evt = Event.current;
@@ -142,6 +149,24 @@ namespace UnityEditor
         /// and "Add Layer..."; the menu's choice is the n-th named layer.</summary>
         internal static int LayerFieldInternal(Rect position, GUIContent label, int layer, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                var names = new List<string>(32);
+                var ids = new List<int>(32);
+                int curIdx = 0;
+                for (int i = 0; i < 32; i++)
+                {
+                    string n = InternalEditorUtility.GetLayerName(i);
+                    if (n.Length != 0)
+                    {
+                        if (i == layer) curIdx = names.Count;
+                        names.Add($"{i}: {n}");
+                        ids.Add(i);
+                    }
+                }
+                int next = EditorGuiStream.RecordPopup(label, curIdx, names.ToArray(), isEnum: false);
+                return (next >= 0 && next < ids.Count) ? ids[next] : layer;
+            }
             int id = GUIUtility.GetControlID(s_TagFieldHash, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);
             Event evt = Event.current;
@@ -226,6 +251,8 @@ namespace UnityEditor
 
         internal static int MaskFieldInternal(Rect position, GUIContent label, int mask, string[] displayedOptions, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordMask(label, mask, displayedOptions);
             var id = GUIUtility.GetControlID(s_MaskField, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);
             return MaskFieldGUI.DoMaskField(position, id, mask, displayedOptions, style);
@@ -233,6 +260,8 @@ namespace UnityEditor
 
         internal static int MaskFieldInternal(Rect position, int mask, string[] displayedOptions, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordMask(null, mask, displayedOptions);
             var id = GUIUtility.GetControlID(s_MaskField, FocusType.Keyboard, position);
             return MaskFieldGUI.DoMaskField(IndentedRect(position), id, mask, displayedOptions, style);
         }
@@ -285,6 +314,9 @@ namespace UnityEditor
             var enumData = EnumDataUtility.GetCachedEnumData(enumType, !includeObsolete);
             if (!enumData.serializable)
                 throw new NotSupportedException(string.Format("Unsupported enum base type for {0}", enumType.Name));
+
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordMask(label, enumValue, enumData.displayNames);
 
             var id = GUIUtility.GetControlID(s_EnumFlagsField, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);
@@ -359,6 +391,8 @@ namespace UnityEditor
 
         static int EnumPopupIndex(Rect position, GUIContent label, int selected, GUIContent[] options, Func<int, bool> checkEnabled, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordPopup(label, selected, options, isEnum: true);
             int id = GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position);
             if (label != null) position = PrefixLabel(position, id, label);
             return DoPopup(position, id, selected, options, checkEnabled, style);
@@ -433,6 +467,7 @@ namespace UnityEditor
 
         public static bool DropdownButton(Rect position, GUIContent content, FocusType focusType, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordButton(content);
             if (!PickerFieldsMeasured("DropdownButton")) return false;
             int id = GUIUtility.GetControlID(s_DropdownButtonHash, focusType, position);
             return DropdownButton(id, position, content, style);

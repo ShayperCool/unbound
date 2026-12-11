@@ -11,6 +11,12 @@ namespace UnityEditor
     {
         public static void HelpBox(Rect position, string message, MessageType type)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordHelpBox(message, type);
+                return;
+            }
             if (Unmeasured("UnityEditor.EditorGUI.HelpBox")) return;
             RequireGUI();
             HelpBox(position, EditorGUIUtility.TempHelpContent(message, EditorGUIUtility.GetHelpIcon(type)));
@@ -18,6 +24,12 @@ namespace UnityEditor
 
         public static void HelpBox(Rect position, GUIContent content)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordHelpBox(content?.text ?? "", MessageType.Info);
+                return;
+            }
             if (Unmeasured("UnityEditor.EditorGUI.HelpBox")) return;
             RequireGUI();
             GUI.Label(position, content, EditorStyles.helpBox);
@@ -30,6 +42,12 @@ namespace UnityEditor
 
         public static void HelpBox(string message, MessageType type, bool wide)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGUI.RequireGUI();
+                EditorGuiStream.RecordHelpBox(message, type);
+                return;
+            }
             if (EditorGUI.Unmeasured("UnityEditor.EditorGUILayout.HelpBox")) return;
             EditorGUI.RequireGUI();
             HelpBox(EditorGUIUtility.TempHelpContent(message, EditorGUIUtility.GetHelpIcon(type)), wide);
@@ -37,6 +55,12 @@ namespace UnityEditor
 
         public static void HelpBox(GUIContent content, bool wide = true)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGUI.RequireGUI();
+                EditorGuiStream.RecordHelpBox(content?.text ?? "", MessageType.Info);
+                return;
+            }
             if (EditorGUI.Unmeasured("UnityEditor.EditorGUILayout.HelpBox")) return;
             EditorGUI.RequireGUI();
             LabelField(wide ? GUIContent.none : EditorGUIUtility.blankContent, content, EditorStyles.helpBox);

@@ -29,6 +29,12 @@ namespace UnityEditor
 
         public static void ProgressBar(Rect position, float value, string text)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordLabel("", string.IsNullOrEmpty(text) ? $"{Mathf.Clamp01(value) * 100f:0}%" : text);
+                return;
+            }
             if (!MiscMeasured("UnityEditor.EditorGUI.ProgressBar")) return;
             ProgressBar(position, value, GUIContent.Temp(text), false, EditorStyles.progressBarBack, EditorStyles.progressBarBar, EditorStyles.progressBarText);
         }
@@ -212,6 +218,11 @@ namespace UnityEditor
         /// a header inside another shows an error box instead and answers false.</summary>
         public static bool BeginFoldoutHeaderGroup(Rect position, bool foldout, GUIContent content, GUIStyle style = null, Action<Rect> menuAction = null, GUIStyle menuIcon = null)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                return EditorGuiStream.RecordFoldout(content, foldout, isHeaderGroup: true);
+            }
             if (!MiscMeasured("UnityEditor.EditorGUI.BeginFoldoutHeaderGroup")) return foldout;
             // Without the inspector's default margins.
             if (EditorGUIUtility.hierarchyMode)
@@ -267,6 +278,11 @@ namespace UnityEditor
 
         public static void EndFoldoutHeaderGroup()
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordEndFoldoutHeaderGroup();
+                return;
+            }
             if (!MiscMeasured("UnityEditor.EditorGUI.EndFoldoutHeaderGroup")) return;
             s_FoldoutHeaderGroupActive--;
         }
@@ -276,10 +292,14 @@ namespace UnityEditor
         {
             s_EnabledStack.Push(GUI.enabled);
             GUI.enabled &= !disabled;
+            if (EditorGuiStream.IsRecording)
+                EditorGuiStream.RecordBeginDisabled(disabled);
         }
 
         internal static void EndDisabled()
         {
+            if (EditorGuiStream.IsRecording)
+                EditorGuiStream.RecordEndDisabled();
             // The stack may have been cleared.
             if (s_EnabledStack.Count > 0)
                 GUI.enabled = s_EnabledStack.Pop();

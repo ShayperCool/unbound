@@ -379,6 +379,12 @@ namespace Unbound.Runtime
             "sprite_atlas_create" => HandleSpriteAtlasCreate(args),
             "sprite_atlas_configure" => HandleSpriteAtlasConfigure(args),
 
+            // Native Editor Custom GUI Streaming
+            "_editor_gui_inspector" => HandleEditorGuiInspector(args),
+            "_editor_gui_windows" => HandleEditorGuiWindows(args),
+            "_editor_gui_window_render" => HandleEditorGuiWindowRender(args),
+            "_editor_gui_window_close" => HandleEditorGuiWindowClose(args),
+
             _ => throw new McpError("unknown_tool", $"Unknown managed MCP tool '{tool}'."),
         };
 

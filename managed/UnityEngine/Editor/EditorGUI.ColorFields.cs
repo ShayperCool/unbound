@@ -58,6 +58,7 @@ namespace UnityEditor
 
         public static Color ColorField(Rect position, Color value)
         {
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordColor(null, value);
             if (!PickerFieldsMeasured("ColorField")) return value;
             int id = GUIUtility.GetControlID(s_ColorHash, FocusType.Keyboard, position);
             return DoColorField(IndentedRect(position), id, value, true, true, false);
@@ -81,6 +82,7 @@ namespace UnityEditor
 
         public static Color ColorField(Rect position, GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr)
         {
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordColor(label, value);
             if (!PickerFieldsMeasured("ColorField")) return value;
             int id = GUIUtility.GetControlID(s_ColorHash, FocusType.Keyboard, position);
             return DoColorField(PrefixLabel(position, id, label), id, value, showEyedropper, showAlpha, hdr);
