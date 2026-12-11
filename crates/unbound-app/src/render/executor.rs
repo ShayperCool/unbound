@@ -158,6 +158,7 @@ fn default_texture_tag(default: &str) -> u8 {
         "linearGray" => 5,
         "bump" => 6,
         "red" => 7,
+        "unity_NHxRoughness" => 8,
         _ => 0,
     }
 }
@@ -13576,6 +13577,7 @@ mod tests {
             "linearGray",
             "bump",
             "red",
+            "unity_NHxRoughness",
         ];
         let mut tags = std::collections::HashSet::new();
         for name in distinct {

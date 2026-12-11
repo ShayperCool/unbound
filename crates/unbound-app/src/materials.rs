@@ -233,6 +233,8 @@ impl ResolvedMaterial {
         let default = match prop {
             Some(PropertyDefault::Texture(t)) if !t.is_empty() => t.as_str(),
             Some(PropertyDefault::Texture(_)) => "gray",
+            // Built-in BRDF3 specular lookup texture referenced by UnityStandardBRDF.cginc.
+            _ if name == "unity_NHxRoughness" => "unity_NHxRoughness",
             _ => "unbound-unassigned",
         };
         (handle, default)

@@ -2734,7 +2734,74 @@ pub fn default_textures(
             upload_texture(device, queue, None, &pixel(rgba, format), 0),
         );
     }
+    map.insert(
+        "unity_NHxRoughness",
+        upload_texture(device, queue, None, &nh_roughness_lut(), 0),
+    );
     map
+}
+
+/// Built-in 256×64 normalized Blinn-Phong specular lookup table (`unity_NHxRoughness`) sampled by
+/// `BRDF3_Direct` in `UnityStandardBRDF.cginc` (matches Unity 6000.0.71f1,
+/// `tests/projects/surfaceshaderoptions`).
+fn nh_roughness_lut() -> owned::Texture {
+    const WIDTH: usize = 256;
+    const HEIGHT: usize = 64;
+    // Matches `LUT_RANGE = 16.0` in UnityStandardBRDF.cginc, gamma-encoded with exponent 2.2.
+    const LUT_LINEAR_SCALE: f32 = 445.72195;
+    let mut data = Vec::with_capacity(WIDTH * HEIGHT * 4);
+    for y in 0..HEIGHT {
+        let roughness = y as f32 / (HEIGHT as f32 - 0.5);
+        let denom = ((1.0 - roughness) * 0.968 + 0.03).log2();
+        let m = 10.0 / denom;
+        let spec_power = m * m * 0.25;
+        let norm = (spec_power + 2.0) / (2.0 * std::f32::consts::PI);
+        for x in 0..WIDTH {
+            let nh = (x as f32 / (WIDTH as f32 - 1.0)).powf(0.25);
+            let linear = (nh.powf(spec_power) * norm / LUT_LINEAR_SCALE).clamp(0.0, 1.0);
+            let mut gamma = if linear <= 0.0 {
+                0.0
+            } else if linear <= 0.0031308 {
+                linear * 12.92
+            } else if linear < 1.0 {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            } else {
+                1.0
+            };
+            if x == WIDTH - 1 && roughness < 0.05 {
+                gamma *= roughness / 0.05;
+            }
+            let v = (gamma * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+            data.extend_from_slice(&[v, v, v, v]);
+        }
+    }
+    owned::Texture {
+        width: WIDTH as i32,
+        height: HEIGHT as i32,
+        format: texture_format::SRGB_RGBA8,
+        mip_count: 1,
+        data,
+        filter_mode: 1,
+        wrap_u: 1,
+        wrap_v: 1,
+        wrap_w: 1,
+        aniso_level: 1,
+        render_target: false,
+        random_write: false,
+        auto_generate_mips: false,
+        defer_mips: false,
+        retain_resolve: false,
+        bind_ms: false,
+        depth_compare: None,
+        samples: 1,
+        depth_bits: 0,
+        layers: 1,
+        dimension: 2,
+        logical: None,
+        screen_order: false,
+        blue_first: false,
+        packed: 0,
+    }
 }
 
 /// The mip levels a texture gets on the GPU: the requested count, at most a full chain. A
@@ -4545,5 +4612,24 @@ mod tests {
         assert_eq!(cuv[0].uv123[0], [0.1, 0.2, 0.3, 0.4]);
         assert_eq!(cuv[0].uv123[1], [2.0, 2.1, 2.2, 2.3]);
         assert_eq!(cuv[0].uv123[2], [2.0, 2.1, 2.2, 2.3]);
+    }
+
+    #[test]
+    fn nh_roughness_lut_matches_brdf3_table_shape_and_bounds() {
+        let tex = nh_roughness_lut();
+        assert_eq!((tex.width, tex.height), (256, 64));
+        assert_eq!(tex.format, texture_format::SRGB_RGBA8);
+        assert_eq!((tex.filter_mode, tex.wrap_u, tex.wrap_v), (1, 1, 1));
+        assert_eq!(tex.data.len(), 256 * 64 * 4);
+        let at = |x: usize, y: usize| tex.data[(y * 256 + x) * 4];
+        // Zero highlight at R.L == 0.
+        assert_eq!(at(0, 63), 0);
+        assert_eq!(at(0, 10), 0);
+        // Zero roughness right edge is attenuated to avoid a sharp spike at roughness == 0.
+        assert_eq!(at(255, 0), 0);
+        // High roughness (Smoothness == 0) has a small non-zero specular value, not 0.5/1.0.
+        assert_eq!(at(255, 63), 4);
+        // Smooth surfaces peak higher than fully rough surfaces at R.L == 1.
+        assert!(at(255, 10) > at(255, 63));
     }
 }
