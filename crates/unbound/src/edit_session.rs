@@ -6,16 +6,16 @@
 //! script recompilation, and in-process domain reloads.
 
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     process::Command,
-    sync::{mpsc::SyncSender, Arc},
+    sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 use unbound_mcp::{
-    parse_nunit_xml, CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer,
-    SessionPhase, ToolOutput,
+    CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
+    parse_nunit_xml,
 };
 use unbound_runtime::{FrameInput, Game};
 
@@ -1063,15 +1063,45 @@ impl EditSession {
             details: None,
         };
 
-        let mut target_path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.replace('\\', "/"));
-        let mut target_guid = args
-            .get("guid")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+        let mut target_path = match args.get("path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let norm = s.replace('\\', "/").trim_end_matches('/').to_string();
+                if norm.is_empty() { None } else { Some(norm) }
+            }
+            Some(_) => {
+                return make_err(
+                    "invalid_argument",
+                    "Parameter 'path' must be a string.".into(),
+                );
+            }
+        };
+        let mut target_guid = match args.get("guid") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            Some(_) => {
+                return make_err(
+                    "invalid_argument",
+                    "Parameter 'guid' must be a string.".into(),
+                );
+            }
+        };
+
+        if let Some(ref g) = target_guid {
+            if !is_hex32(g) {
+                return make_err(
+                    "invalid_argument",
+                    format!("guid must be a 32-character hex string, got '{g}'."),
+                );
+            }
+        }
 
         if let Some(ref p) = target_path {
             if p.is_empty()
@@ -1084,18 +1114,28 @@ impl EditSession {
                     format!("Asset path '{p}' must be a relative path under Assets/ or Packages/."),
                 );
             }
+            let from_meta = read_meta_guid(&self.project_root.join(format!("{p}.meta")));
+            if let (Some(g), Some(mg)) = (&target_guid, &from_meta) {
+                if !g.eq_ignore_ascii_case(mg) {
+                    return make_err(
+                        "invalid_argument",
+                        format!("Conflicting 'path' ('{p}', GUID '{mg}') and 'guid' ('{g}')."),
+                    );
+                }
+            }
             if target_guid.is_none() {
-                target_guid = read_meta_guid(&self.project_root.join(format!("{p}.meta")));
+                target_guid = from_meta;
             }
         } else if let Some(ref g) = target_guid {
-            if !is_hex32(g) {
-                return make_err(
-                    "invalid_argument",
-                    format!("guid must be a 32-character hex string, got '{g}'."),
-                );
-            }
             target_path =
-                find_asset_path_by_guid(&self.project_root.join("Assets"), &self.project_root, g);
+                find_asset_path_by_guid(&self.project_root.join("Assets"), &self.project_root, g)
+                    .or_else(|| {
+                        find_asset_path_by_guid(
+                            &self.project_root.join("Packages"),
+                            &self.project_root,
+                            g,
+                        )
+                    });
         } else {
             return make_err(
                 "invalid_argument",
@@ -1113,13 +1153,16 @@ impl EditSession {
             );
         };
 
-        let folder = args
-            .get("folder")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Assets")
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string();
+        let folder = match args.get("folder") {
+            None | Some(Value::Null) => "Assets".to_string(),
+            Some(Value::String(s)) => s.replace('\\', "/").trim_end_matches('/').to_string(),
+            Some(_) => {
+                return make_err(
+                    "invalid_argument",
+                    "Parameter 'folder' must be a string.".into(),
+                );
+            }
+        };
         if (folder != "Assets" && !folder.starts_with("Assets/")) || folder.contains("..") {
             return make_err(
                 "invalid_argument",
@@ -1129,29 +1172,63 @@ impl EditSession {
             );
         }
 
-        let include_meta = args
-            .get("includeMeta")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let max_results = match args.get("maxResults").and_then(|v| v.as_i64()) {
-            Some(n) if !(1..=5000).contains(&n) => {
+        let include_meta = match args.get("includeMeta") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
                 return make_err(
                     "invalid_argument",
-                    format!("maxResults must be in [1, 5000], got {n}."),
+                    "Parameter 'includeMeta' must be a boolean.".into(),
                 );
             }
-            Some(n) => n as usize,
-            None => 500,
         };
-        let max_scan_files = match args.get("maxScanFiles").and_then(|v| v.as_i64()) {
-            Some(n) if !(1..=100_000).contains(&n) => {
+        let max_results = match args.get("maxResults") {
+            None | Some(Value::Null) => 500,
+            Some(Value::Number(num)) => match num.as_i64() {
+                Some(n) if (1..=5000).contains(&n) => n as usize,
+                Some(n) => {
+                    return make_err(
+                        "invalid_argument",
+                        format!("maxResults must be in [1, 5000], got {n}."),
+                    );
+                }
+                None => {
+                    return make_err(
+                        "invalid_argument",
+                        "Parameter 'maxResults' must be an integer.".into(),
+                    );
+                }
+            },
+            Some(_) => {
                 return make_err(
                     "invalid_argument",
-                    format!("maxScanFiles must be in [1, 100000], got {n}."),
+                    "Parameter 'maxResults' must be an integer.".into(),
                 );
             }
-            Some(n) => n as usize,
-            None => 50_000,
+        };
+        let max_scan_files = match args.get("maxScanFiles") {
+            None | Some(Value::Null) => 50_000,
+            Some(Value::Number(num)) => match num.as_i64() {
+                Some(n) if (1..=100_000).contains(&n) => n as usize,
+                Some(n) => {
+                    return make_err(
+                        "invalid_argument",
+                        format!("maxScanFiles must be in [1, 100000], got {n}."),
+                    );
+                }
+                None => {
+                    return make_err(
+                        "invalid_argument",
+                        "Parameter 'maxScanFiles' must be an integer.".into(),
+                    );
+                }
+            },
+            Some(_) => {
+                return make_err(
+                    "invalid_argument",
+                    "Parameter 'maxScanFiles' must be an integer.".into(),
+                );
+            }
         };
 
         let custom_exts: Option<Vec<String>> = if let Some(ext_val) = args.get("extensions") {
@@ -1676,46 +1753,50 @@ fn count_guid_refs_in_file(
     target_guid_lower: &[u8],
     is_meta: bool,
 ) -> usize {
+    if target_guid_lower.len() != 32 {
+        return 0;
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return 0;
     };
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     if !is_meta {
         let is_inputactions = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("inputactions"));
-        if !is_inputactions && !bytes.starts_with(b"%YAML") {
+        if !is_inputactions && !slice.starts_with(b"%YAML") {
             return 0;
         }
     }
-    if bytes.len() < 37 {
+    if slice.len() < 37 {
         return 0;
     }
 
     // Fast single-pass ASCII scan for `guid:\s*<32-hex>` matching target_guid_lower.
     let mut count = 0usize;
     let mut i = 0usize;
-    let len = bytes.len();
+    let len = slice.len();
     while i + 5 <= len {
-        if (bytes[i] == b'g' || bytes[i] == b'G')
-            && (bytes[i + 1] == b'u' || bytes[i + 1] == b'U')
-            && (bytes[i + 2] == b'i' || bytes[i + 2] == b'I')
-            && (bytes[i + 3] == b'd' || bytes[i + 3] == b'D')
-            && bytes[i + 4] == b':'
+        if (slice[i] == b'g' || slice[i] == b'G')
+            && (slice[i + 1] == b'u' || slice[i + 1] == b'U')
+            && (slice[i + 2] == b'i' || slice[i + 2] == b'I')
+            && (slice[i + 3] == b'd' || slice[i + 3] == b'D')
+            && slice[i + 4] == b':'
         {
-            let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+            let at_line_start = i == 0 || slice[i - 1] == b'\n';
             let prev_is_word =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                i > 0 && (slice[i - 1].is_ascii_alphanumeric() || slice[i - 1] == b'_');
             if !prev_is_word && !(is_meta && at_line_start) {
                 let mut j = i + 5;
-                while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                while j < len && (slice[j] == b' ' || slice[j] == b'\t') {
                     j += 1;
                 }
                 if j + 32 <= len {
                     let after_ok = j + 32 == len
-                        || !(bytes[j + 32].is_ascii_alphanumeric() || bytes[j + 32] == b'_');
+                        || !(slice[j + 32].is_ascii_alphanumeric() || slice[j + 32] == b'_');
                     if after_ok
-                        && bytes[j..j + 32]
+                        && slice[j..j + 32]
                             .iter()
                             .zip(target_guid_lower.iter())
                             .all(|(a, b)| a.to_ascii_lowercase() == *b)

@@ -72,11 +72,6 @@ namespace Unbound.Runtime
             string templateRaw = GetString(args, "template", "MonoBehaviour");
             string template = NormalizeScriptTemplate(templateRaw);
 
-            string className = GetString(args, "className");
-            if (string.IsNullOrEmpty(className))
-                className = Path.GetFileNameWithoutExtension(path);
-            ValidateCSharpIdentifier(className, "className");
-
             string ns = GetString(args, "namespace");
             if (!string.IsNullOrEmpty(ns))
                 ValidateCSharpNamespace(ns);
@@ -86,10 +81,26 @@ namespace Unbound.Runtime
                 ValidateCSharpNamespace(targetType, "targetType");
 
             string menuName = GetString(args, "menuName");
+            if (menuName != null && (menuName.IndexOf('\n') >= 0 || menuName.IndexOf('\r') >= 0))
+                throw new McpError("invalid_argument", "'menuName' must not contain newline characters.");
             string body = GetString(args, "body");
             string explicitContents = GetString(args, "contents");
             if (body != null && explicitContents != null)
                 throw new McpError("invalid_argument", "Specify either 'body' or 'contents', not both.");
+
+            string explicitClassName = GetString(args, "className");
+            string className;
+            if (!string.IsNullOrEmpty(explicitClassName))
+            {
+                className = explicitClassName;
+                ValidateCSharpIdentifier(className, "className");
+            }
+            else
+            {
+                className = Path.GetFileNameWithoutExtension(path);
+                if (explicitContents == null)
+                    ValidateCSharpIdentifier(className, "className");
+            }
 
             bool overwrite = GetBool(args, "overwrite") ?? false;
             string fullPath = ResolveProjectFullPath(path);
@@ -139,6 +150,7 @@ namespace Unbound.Runtime
             string dbGuid = AssetDatabase.AssetPathToGUID(path);
             if (!string.IsNullOrEmpty(dbGuid)) guid = dbGuid;
 
+            int lineCount = CountSourceLines(source);
             return new JsonObject
             {
                 ["created"] = true,
@@ -147,10 +159,19 @@ namespace Unbound.Runtime
                 ["className"] = className,
                 ["namespace"] = string.IsNullOrEmpty(ns) ? null : ns,
                 ["template"] = template,
-                ["lineCount"] = source.Split('\n').Length,
+                ["lineCount"] = lineCount,
                 ["compiled"] = false,
                 ["compile"] = null,
             };
+        }
+
+        static int CountSourceLines(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return 0;
+            int count = 1;
+            for (int i = 0; i < source.Length; i++)
+                if (source[i] == '\n' && i < source.Length - 1) count++;
+            return count;
         }
 
         static string NormalizeScriptTemplate(string raw) => (raw ?? "MonoBehaviour").Trim().ToLowerInvariant() switch
@@ -329,9 +350,23 @@ namespace Unbound.Runtime
                 bool enterChildren = true;
                 while (it.Next(enterChildren))
                 {
-                    enterChildren = false;
                     if (excluded.Contains(it.name) || excluded.Contains(it.propertyPath))
+                    {
+                        enterChildren = false;
                         continue;
+                    }
+
+                    // If a descendant path of this compound property is excluded, recurse into its children
+                    // instead of copying the entire parent subtree wholesale.
+                    if (it.hasChildren
+                        && it.propertyType != SerializedPropertyType.String
+                        && HasExcludedDescendant(excluded, it.propertyPath))
+                    {
+                        enterChildren = true;
+                        continue;
+                    }
+
+                    enterChildren = false;
                     if (dstSo.FindProperty(it.propertyPath) == null)
                         continue;
 
@@ -339,18 +374,24 @@ namespace Unbound.Runtime
                     copiedFields.Add(it.propertyPath);
                 }
 
-                if (!EditorSession.IsPlaying)
+                if (copiedFields.Count > 0)
                 {
-                    int undoGroup = BeginToolUndo(args, $"Copy {source.GetType().Name} Values");
-                    applied = dstSo.ApplyModifiedProperties();
-                    Undo.FlushUndoRecordObjects();
-                    EndToolUndo(undoGroup);
-                    PrefabUtility.RecordPrefabInstancePropertyModifications(target);
-                    MarkObjectSceneDirty(target);
-                }
-                else
-                {
-                    applied = dstSo.ApplyModifiedPropertiesWithoutUndo();
+                    if (!EditorSession.IsPlaying)
+                    {
+                        int undoGroup = BeginToolUndo(args, $"Copy {source.GetType().Name} Values");
+                        applied = dstSo.ApplyModifiedProperties();
+                        Undo.FlushUndoRecordObjects();
+                        EndToolUndo(undoGroup);
+                        if (applied)
+                        {
+                            PrefabUtility.RecordPrefabInstancePropertyModifications(target);
+                            MarkObjectSceneDirty(target);
+                        }
+                    }
+                    else
+                    {
+                        applied = dstSo.ApplyModifiedPropertiesWithoutUndo();
+                    }
                 }
             }
 
@@ -364,6 +405,18 @@ namespace Unbound.Runtime
                 ["copiedCount"] = copiedFields.Count,
                 ["copiedFields"] = copiedFields,
             };
+        }
+
+        static bool HasExcludedDescendant(HashSet<string> excluded, string parentPath)
+        {
+            if (string.IsNullOrEmpty(parentPath)) return false;
+            string prefix = parentPath + ".";
+            foreach (var ex in excluded)
+            {
+                if (ex.StartsWith(prefix, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
         }
 
         static Component ResolveCopyComponent(string handle, string compTypeName, string paramName)
@@ -571,6 +624,7 @@ namespace Unbound.Runtime
             }
 
             // Compute new state.
+            bool packablesChanged = replacePackables != null || addPackables != null || removePackables != null;
             var nextPackables = new List<Object>();
             if (replacePackables != null)
             {
@@ -582,7 +636,7 @@ namespace Unbound.Runtime
                 if (addPackables != null)
                 {
                     foreach (var p in addPackables)
-                        if (p != null && !nextPackables.Contains(p))
+                        if (p != null && !nextPackables.Exists(x => SameAssetObject(x, p)))
                             nextPackables.Add(p);
                 }
                 if (removePackables != null)
@@ -607,14 +661,22 @@ namespace Unbound.Runtime
                 IncludeInBuild = nextIncludeInBuild,
             };
 
+            string fullPath = !string.IsNullOrEmpty(ProjectInfo.ProjectPath) ? ResolveProjectFullPath(path) : null;
+            string metaPath = !string.IsNullOrEmpty(fullPath) ? fullPath + ".meta" : null;
+            byte[] beforeFileBytes = (!string.IsNullOrEmpty(fullPath) && File.Exists(fullPath)) ? File.ReadAllBytes(fullPath) : null;
+            byte[] beforeMetaBytes = (!string.IsNullOrEmpty(metaPath) && File.Exists(metaPath)) ? File.ReadAllBytes(metaPath) : null;
+
             int undoGroup = BeginToolUndo(args, $"Configure SpriteAtlas {Path.GetFileNameWithoutExtension(path)}");
-            WriteSpriteAtlasSnapshot(path, isV2, after);
+            WriteSpriteAtlasSnapshot(path, isV2, after, packablesChanged, update.HasPacking, update.HasTexture, update.IncludeInBuild.HasValue);
+
+            byte[] afterFileBytes = (!string.IsNullOrEmpty(fullPath) && File.Exists(fullPath)) ? File.ReadAllBytes(fullPath) : null;
+            byte[] afterMetaBytes = (!string.IsNullOrEmpty(metaPath) && File.Exists(metaPath)) ? File.ReadAllBytes(metaPath) : null;
 
             string opName = EffectiveUndoName(args, $"Configure SpriteAtlas {Path.GetFileNameWithoutExtension(path)}");
             Undo.RegisterOperation(
                 opName,
-                () => WriteSpriteAtlasSnapshot(path, isV2, before),
-                () => WriteSpriteAtlasSnapshot(path, isV2, after));
+                () => RestoreSpriteAtlasRawFiles(path, fullPath, metaPath, isV2, beforeFileBytes, beforeMetaBytes),
+                () => RestoreSpriteAtlasRawFiles(path, fullPath, metaPath, isV2, afterFileBytes, afterMetaBytes));
             EndToolUndo(undoGroup);
 
             var res = SerializeSpriteAtlasState(path, guid, isV2, nextPackables, nextPacking, nextTexture, nextIncludeInBuild);
@@ -812,78 +874,304 @@ namespace Unbound.Runtime
                 snap.Texture = loadedAtlas.GetTextureSettings();
                 snap.IncludeInBuild = loadedAtlas.IncludeInBuild;
             }
-
-            if (isV2 && AssetImporter.GetAtPath(path) is SpriteAtlasImporter imp)
+            else if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
             {
-                snap.Packing = imp.packingSettings;
-                snap.Texture = imp.textureSettings;
-                snap.IncludeInBuild = imp.includeInBuild;
+                // Fallback for unimported or managed-only environments: parse YAML directly so existing packables/settings are never lost.
+                string fullPath = ResolveProjectFullPath(path);
+                if (File.Exists(fullPath))
+                {
+                    try
+                    {
+                        var docs = UnityYamlText.Parse(File.ReadAllText(fullPath));
+                        if (docs.Count > 0)
+                        {
+                            var body = docs[0].Body;
+                            var container = isV2 ? body?.Get("m_ImporterData") : body?.Get("m_EditorData");
+                            if (container != null)
+                            {
+                                var packSeq = container.Get("packables");
+                                if (packSeq != null && packSeq.Items != null && packSeq.Items.Count > 0)
+                                {
+                                    var resolved = new List<Object>();
+                                    foreach (var item in packSeq.Items)
+                                    {
+                                        var r = ParseYamlObjectRef(item.Text ?? "");
+                                        if (!string.IsNullOrEmpty(r.Guid))
+                                        {
+                                            string rp = AssetDatabase.GUIDToAssetPath(r.Guid);
+                                            if (!string.IsNullOrEmpty(rp))
+                                            {
+                                                var o = AssetDatabase.LoadMainAssetAtPath(rp);
+                                                if (o != null) resolved.Add(o);
+                                            }
+                                        }
+                                    }
+                                    snap.Packables = resolved.ToArray();
+                                }
+                                if (!isV2)
+                                {
+                                    snap.Packing = ReadPackingFromYText(container.Get("packingSettings"));
+                                    snap.Texture = ReadTextureFromYText(container.Get("textureSettings"));
+                                    snap.IncludeInBuild = YTextBool(container, "bindAsDefault", true);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            if (isV2)
+            {
+                if (AssetImporter.GetAtPath(path) is SpriteAtlasImporter imp)
+                {
+                    snap.Packing = imp.packingSettings;
+                    snap.Texture = imp.textureSettings;
+                    snap.IncludeInBuild = imp.includeInBuild;
+                }
+                else if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                {
+                    string metaPath = ResolveProjectFullPath(path) + ".meta";
+                    if (File.Exists(metaPath))
+                    {
+                        try
+                        {
+                            var metaDocs = UnityYamlText.Parse("--- !u!1 &1\nMeta:\n" + IndentMetaLines(File.ReadAllText(metaPath)));
+                            var impNode = metaDocs.Count > 0 ? metaDocs[0].Body?.Get("SpriteAtlasImporter") : null;
+                            if (impNode != null)
+                            {
+                                snap.Packing = ReadPackingFromYText(impNode.Get("packingSettings"));
+                                snap.Texture = ReadTextureFromYText(impNode.Get("textureSettings"));
+                                snap.IncludeInBuild = YTextBool(impNode, "bindAsDefault", true);
+                            }
+                        }
+                        catch { }
+                    }
+                }
             }
 
             return snap;
         }
 
-        static void WriteSpriteAtlasSnapshot(string path, bool isV2, SpriteAtlasUndoSnapshot snap)
+        static string IndentMetaLines(string text)
         {
+            var sb = new StringBuilder(text.Length + 128);
+            foreach (var rawLine in text.Replace("\r\n", "\n").Split('\n'))
+                sb.Append("  ").Append(rawLine).Append('\n');
+            return sb.ToString();
+        }
+
+        static int YTextInt(YText map, string key, int fallback)
+        {
+            var s = map?.Get(key)?.Text?.Trim();
+            return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : fallback;
+        }
+
+        static bool YTextBool(YText map, string key, bool fallback)
+        {
+            var s = map?.Get(key)?.Text?.Trim();
+            if (s == "1" || string.Equals(s, "true", StringComparison.OrdinalIgnoreCase)) return true;
+            if (s == "0" || string.Equals(s, "false", StringComparison.OrdinalIgnoreCase)) return false;
+            return fallback;
+        }
+
+        static SpriteAtlasPackingSettings ReadPackingFromYText(YText map)
+        {
+            var s = SpriteAtlasPackingSettings.Default;
+            if (map == null) return s;
+            s.padding = YTextInt(map, "padding", s.padding);
+            s.blockOffset = YTextInt(map, "blockOffset", s.blockOffset);
+            s.enableRotation = YTextBool(map, "enableRotation", s.enableRotation);
+            s.enableTightPacking = YTextBool(map, "enableTightPacking", s.enableTightPacking);
+            s.enableAlphaDilation = YTextBool(map, "enableAlphaDilation", s.enableAlphaDilation);
+            return s;
+        }
+
+        static SpriteAtlasTextureSettings ReadTextureFromYText(YText map)
+        {
+            var s = SpriteAtlasTextureSettings.Default;
+            if (map == null) return s;
+            s.anisoLevel = YTextInt(map, "anisoLevel", s.anisoLevel);
+            s.filterMode = (FilterMode)YTextInt(map, "filterMode", (int)s.filterMode);
+            s.generateMipMaps = YTextBool(map, "generateMipMaps", s.generateMipMaps);
+            s.readable = YTextBool(map, "readable", s.readable);
+            s.sRGB = YTextBool(map, "sRGB", s.sRGB);
+            return s;
+        }
+
+        static (long FileId, string Guid) ParseYamlObjectRef(string text)
+        {
+            long fid = 0;
+            string guid = null;
+            var fm = Regex.Match(text, @"fileID:\s*(-?\d+)");
+            if (fm.Success) long.TryParse(fm.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out fid);
+            var gm = Regex.Match(text, @"guid:\s*([0-9a-fA-F]{32})");
+            if (gm.Success) guid = gm.Groups[1].Value;
+            return (fid, guid);
+        }
+
+        static void RestoreSpriteAtlasRawFiles(string path, string fullPath, string metaPath, bool isV2, byte[] fileBytes, byte[] metaBytes)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(fullPath) && fileBytes != null)
+                    File.WriteAllBytes(fullPath, fileBytes);
+                if (!string.IsNullOrEmpty(metaPath) && metaBytes != null)
+                    File.WriteAllBytes(metaPath, metaBytes);
+                AssetImporter.Evict(path);
+                string guid = AssetDatabase.AssetPathToGUID(path);
+                if (isV2)
+                {
+                    try { AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate); }
+                    catch { }
+                }
+                else if (!string.IsNullOrEmpty(guid))
+                {
+                    AssetDatabaseRuntime.Invalidate(guid);
+                    if (Native.IsReady) AssetDatabaseRuntime.LoadFile(guid);
+                }
+            }
+            catch { }
+        }
+
+        static void WriteSpriteAtlasSnapshot(
+            string path,
+            bool isV2,
+            SpriteAtlasUndoSnapshot snap,
+            bool packablesChanged,
+            bool packingChanged,
+            bool textureChanged,
+            bool includeInBuildChanged)
+        {
+            string fullPath = !string.IsNullOrEmpty(ProjectInfo.ProjectPath) ? ResolveProjectFullPath(path) : null;
             if (isV2)
             {
-                var atlasAsset = SpriteAtlasAsset.Load(path) ?? new SpriteAtlasAsset { name = Path.GetFileNameWithoutExtension(path) };
-                try
+                // Only touch the .spriteatlasv2 source file when packables changed; overlay only m_ImporterData.packables
+                // so m_MasterAtlas, m_IsVariant, m_ScriptablePacker, and any other fields stay intact!
+                if (packablesChanged)
                 {
-                    // Replace packables cleanly by writing a fresh SpriteAtlasAsset with the exact list.
-                    var fresh = new SpriteAtlasAsset { name = Path.GetFileNameWithoutExtension(path) };
-                    try
+                    bool overlaid = false;
+                    if (!string.IsNullOrEmpty(fullPath) && File.Exists(fullPath))
                     {
-                        fresh.SetIsVariant(atlasAsset.isVariant);
-                        var master = atlasAsset.GetMasterAtlas();
-                        if (master != null) fresh.SetMasterAtlas(master);
-                        if (snap.Packables != null && snap.Packables.Length > 0)
-                            fresh.Add(snap.Packables);
-                        SpriteAtlasAsset.Save(fresh, path);
+                        try
+                        {
+                            string existing = File.ReadAllText(fullPath);
+                            var docs = UnityYamlText.Parse(existing);
+                            var doc = docs.Find(d => d.ClassName == "SpriteAtlasAsset");
+                            if (doc?.Body != null)
+                            {
+                                var impData = doc.Body.Get("m_ImporterData");
+                                if (impData == null)
+                                {
+                                    impData = YText.Map();
+                                    doc.Body.Set("m_ImporterData", impData);
+                                }
+                                impData.Set("packables", BuildPackablesYText(snap.Packables));
+                                File.WriteAllText(fullPath, UnityYamlText.Write(docs), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                                overlaid = true;
+                            }
+                        }
+                        catch { }
                     }
-                    finally
+                    if (!overlaid)
                     {
-                        Object.DestroyImmediate(fresh);
+                        var atlasAsset = SpriteAtlasAsset.Load(path) ?? new SpriteAtlasAsset { name = Path.GetFileNameWithoutExtension(path) };
+                        try
+                        {
+                            var fresh = new SpriteAtlasAsset { name = Path.GetFileNameWithoutExtension(path) };
+                            try
+                            {
+                                fresh.SetIsVariant(atlasAsset.isVariant);
+                                var master = atlasAsset.GetMasterAtlas();
+                                if (master != null) fresh.SetMasterAtlas(master);
+                                var packer = atlasAsset.GetPacker();
+                                if (packer != null) fresh.SetPacker(packer);
+                                if (snap.Packables != null && snap.Packables.Length > 0)
+                                    fresh.Add(snap.Packables);
+                                SpriteAtlasAsset.Save(fresh, path);
+                            }
+                            finally { Object.DestroyImmediate(fresh); }
+                        }
+                        finally { Object.DestroyImmediate(atlasAsset); }
                     }
-                }
-                finally
-                {
-                    Object.DestroyImmediate(atlasAsset);
                 }
 
                 var imp = AssetImporter.GetAtPath(path) as SpriteAtlasImporter;
                 if (imp != null)
                 {
-                    imp.packingSettings = snap.Packing;
-                    imp.textureSettings = snap.Texture;
-                    imp.includeInBuild = snap.IncludeInBuild;
+                    if (packingChanged) imp.packingSettings = snap.Packing;
+                    if (textureChanged) imp.textureSettings = snap.Texture;
+                    if (includeInBuildChanged) imp.includeInBuild = snap.IncludeInBuild;
                     imp.SaveAndReimport();
                 }
                 else if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
                 {
-                    WriteSpriteAtlasV2MetaFallback(path, snap.Packing, snap.Texture, snap.IncludeInBuild);
+                    if (packingChanged || textureChanged || includeInBuildChanged)
+                        WriteSpriteAtlasV2MetaFallback(path, snap.Packing, snap.Texture, snap.IncludeInBuild);
                     try { AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate); }
                     catch { }
                 }
             }
             else
             {
-                string fullPath = ResolveProjectFullPath(path);
-                string yaml = FormatSpriteAtlasV1Yaml(
-                    Path.GetFileNameWithoutExtension(path),
-                    snap.Packables ?? Array.Empty<Object>(),
-                    snap.Packing,
-                    snap.Texture,
-                    snap.IncludeInBuild);
-                File.WriteAllText(fullPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                EnsureNativeFormatMetaAndImport(path, fullPath, k_SpriteAtlasV1MainFileId);
+                // Lossless V1 .spriteatlas overlay: preserve platformSettings, secondaryTextureSettings,
+                // variantMultiplier, m_MasterAtlas, m_IsVariant, m_Tag, m_PackedSprites, and m_RenderDataMap!
+                bool overlaid = false;
+                if (!string.IsNullOrEmpty(fullPath) && File.Exists(fullPath))
+                {
+                    try
+                    {
+                        string existing = File.ReadAllText(fullPath);
+                        var docs = UnityYamlText.Parse(existing);
+                        var doc = docs.Find(d => d.ClassName == "SpriteAtlas");
+                        var editorData = doc?.Body?.Get("m_EditorData");
+                        if (editorData != null)
+                        {
+                            if (packingChanged) editorData.Set("packingSettings", snap.Packing.ToYText());
+                            if (textureChanged) editorData.Set("textureSettings", snap.Texture.ToYText());
+                            if (includeInBuildChanged) editorData.Set("bindAsDefault", YText.Scalar(snap.IncludeInBuild ? "1" : "0"));
+                            if (packablesChanged) editorData.Set("packables", BuildPackablesYText(snap.Packables));
+                            File.WriteAllText(fullPath, UnityYamlText.Write(docs), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                            overlaid = true;
+                        }
+                    }
+                    catch { }
+                }
+                if (!overlaid && !string.IsNullOrEmpty(fullPath))
+                {
+                    string yaml = FormatSpriteAtlasV1Yaml(
+                        Path.GetFileNameWithoutExtension(path),
+                        snap.Packables ?? Array.Empty<Object>(),
+                        snap.Packing,
+                        snap.Texture,
+                        snap.IncludeInBuild);
+                    File.WriteAllText(fullPath, yaml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                }
+                if (!string.IsNullOrEmpty(fullPath))
+                    EnsureNativeFormatMetaAndImport(path, fullPath, k_SpriteAtlasV1MainFileId);
                 string guid = AssetDatabase.AssetPathToGUID(path);
                 if (!string.IsNullOrEmpty(guid))
                 {
                     AssetDatabaseRuntime.Invalidate(guid);
-                    AssetDatabaseRuntime.LoadFile(guid);
+                    if (Native.IsReady) AssetDatabaseRuntime.LoadFile(guid);
                 }
             }
+        }
+
+        static YText BuildPackablesYText(IReadOnlyList<Object> packables)
+        {
+            bool empty = packables == null || packables.Count == 0;
+            var seq = YText.Seq(flow: empty);
+            if (!empty)
+            {
+                for (int i = 0; i < packables.Count; i++)
+                {
+                    if (packables[i] == null) continue;
+                    seq.Items.Add(YText.Scalar(FormatPackableRef(packables[i])));
+                }
+                seq.Flow = seq.Items.Count == 0;
+            }
+            return seq;
         }
 
         static void WriteSpriteAtlasV2MetaFallback(string path, SpriteAtlasPackingSettings packing, SpriteAtlasTextureSettings texture, bool includeInBuild)

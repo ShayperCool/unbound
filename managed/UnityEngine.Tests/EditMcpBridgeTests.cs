@@ -3457,9 +3457,159 @@ namespace UnityEngine.Tests
                 string v1YamlUndone = File.ReadAllText(Path.Combine(tempDir, "Assets/Atlases/LegacyAtlas.spriteatlas"));
                 Assert.Contains("padding: 4", v1YamlUndone);
                 Assert.Contains("sRGB: 1", v1YamlUndone);
+
+                // ── 5. Review Regression Controls (P1/P2/P3) ──────────────────────────────────
+                // (a) Terrain.WriteSerialized emits m_Enabled & TerrainCollider omits m_IsTrigger.
+                Assert.Contains("m_Enabled: 1", savedSceneYaml);
+                int tcIdx = savedSceneYaml.IndexOf("TerrainCollider:", StringComparison.Ordinal);
+                Assert.True(tcIdx >= 0);
+                int nextDocIdx = savedSceneYaml.IndexOf("--- !u!", tcIdx + 1, StringComparison.Ordinal);
+                string tcBlock = nextDocIdx > tcIdx ? savedSceneYaml.Substring(tcIdx, nextDocIdx - tcIdx) : savedSceneYaml.Substring(tcIdx);
+                Assert.DoesNotContain("m_IsTrigger:", tcBlock);
+
+                // (b) terrain_heights_set brushOp='set' honors 'value' (not default strength 0.1).
+                using var hBrushSet = Exec("terrain_heights_set", new
+                {
+                    id = terrainGoId,
+                    mode = "brush",
+                    brushOp = "set",
+                    center = new[] { 0.5f, 0.5f },
+                    radius = 0.25f,
+                    value = 0.75f,
+                    falloff = "hard",
+                });
+                Assert.True(hBrushSet.RootElement.GetProperty("ok").GetBoolean(), hBrushSet.RootElement.ToString());
+                Assert.True(hBrushSet.RootElement.GetProperty("result").GetProperty("max").GetSingle() > 0.72f);
+
+                // (c) terrain_heights_set refuses save=true when TerrainData has holes, but allows save=false.
+                terrainObj.terrainData.SetHoles(0, 0, new[,] { { false } });
+                using var holesBlocked = Exec("terrain_heights_set", new { id = terrainGoId, mode = "flat", value = 0.1f, save = true });
+                Assert.False(holesBlocked.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_operation", holesBlocked.RootElement.GetProperty("error").GetProperty("code").GetString());
+                using var holesMemOnly = Exec("terrain_heights_set", new { id = terrainGoId, mode = "flat", value = 0.1f, save = false });
+                Assert.True(holesMemOnly.RootElement.GetProperty("ok").GetBoolean());
+                terrainObj.terrainData.SetHoles(0, 0, new[,] { { true } });
+                EditorUtility.ClearDirty(terrainObj.terrainData);
+
+                // (d) MeshCollider convex+trigger -> concave+non-trigger transition & invalid numeric primitive name rejected.
+                using var mcConvexOn = Exec("collider_configure", new { id = propGoId, colliderType = "MeshCollider", convex = true, isTrigger = true });
+                Assert.True(mcConvexOn.RootElement.GetProperty("ok").GetBoolean(), mcConvexOn.RootElement.ToString());
+                Assert.True(mcConvexOn.RootElement.GetProperty("result").GetProperty("convex").GetBoolean());
+                Assert.True(mcConvexOn.RootElement.GetProperty("result").GetProperty("isTrigger").GetBoolean());
+                using var mcConcaveOff = Exec("collider_configure", new { id = propGoId, colliderType = "MeshCollider", convex = false, isTrigger = false });
+                Assert.True(mcConcaveOff.RootElement.GetProperty("ok").GetBoolean(), mcConcaveOff.RootElement.ToString());
+                Assert.False(mcConcaveOff.RootElement.GetProperty("result").GetProperty("convex").GetBoolean());
+                Assert.False(mcConcaveOff.RootElement.GetProperty("result").GetProperty("isTrigger").GetBoolean());
+
+                using var badNumMesh = Exec("collider_configure", new { id = propGoId, colliderType = "MeshCollider", sharedMesh = "999" });
+                Assert.False(badNumMesh.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("stale_object_handle", badNumMesh.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // (e) rigidbody_configure accepts explicit JSON null for opposite-dimension fields.
+                using var rbNullField = Exec("rigidbody_configure", new { id = propGoId, gravityScale = (float?)null, mass = 6.0f });
+                Assert.True(rbNullField.RootElement.GetProperty("ok").GetBoolean(), rbNullField.RootElement.ToString());
+                Assert.Equal(6.0f, rbNullField.RootElement.GetProperty("result").GetProperty("mass").GetSingle(), 3);
+
+                // (f) asset_references_find rejects invalid guid even with path, and supports UTF-8 BOM YAML.
+                using var badBoth = Exec("asset_references_find", new { path = "Assets/Physics/Bouncy.physicMaterial", guid = "0" });
+                Assert.False(badBoth.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badBoth.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                string bomGuid = "cafebabecafebabecafebabecafebabe";
+                File.WriteAllText(Path.Combine(tempDir, "Assets/Scenes/BomScene.unity"),
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: " + bomGuid + ", type: 3}\n",
+                    new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+                using var bomRefs = Exec("asset_references_find", new { guid = bomGuid });
+                Assert.True(bomRefs.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, bomRefs.RootElement.GetProperty("result").GetProperty("count").GetInt32());
+
+                // (g) script_create: compile=true disallowed in batch_execute; dotted filename allowed with explicit contents; newline in menuName rejected.
+                using var batchCompile = Exec("batch_execute", new
+                {
+                    operations = new object[]
+                    {
+                        new { tool = "script_create", arguments = new { path = "Assets/Scripts/InBatch.cs", compile = true } },
+                    },
+                });
+                Assert.True(batchCompile.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, batchCompile.RootElement.GetProperty("result").GetProperty("failed").GetInt32());
+                Assert.Equal("disallowed_in_batch", batchCompile.RootElement.GetProperty("result").GetProperty("results")[0].GetProperty("error").GetProperty("code").GetString());
+
+                using var dottedScript = Exec("script_create", new
+                {
+                    path = "Assets/Scripts/Foo.Partial.cs",
+                    contents = "public partial class Foo { }\n",
+                });
+                Assert.True(dottedScript.RootElement.GetProperty("ok").GetBoolean(), dottedScript.RootElement.ToString());
+                Assert.Equal(1, dottedScript.RootElement.GetProperty("result").GetProperty("lineCount").GetInt32());
+
+                using var newlineMenu = Exec("script_create", new { path = "Assets/Scripts/BadMenu.cs", template = "EditorWindow", menuName = "Tools/Bad\nMenu" });
+                Assert.False(newlineMenu.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", newlineMenu.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // (h) component_copy_values respects nested excludeFields (m_Color.r on Light).
+                Exec("light_configure", new { id = srcLId, color = new[] { 0.2f, 0.8f, 0.6f, 1.0f }, intensity = 5.5f }).Dispose();
+                Exec("light_configure", new { id = dstLId, color = new[] { 0.9f, 0.1f, 0.1f, 1.0f }, intensity = 1.0f }).Dispose();
+                using var nestedCopy = Exec("component_copy_values", new
+                {
+                    sourceId = srcLId,
+                    targetId = dstLId,
+                    componentType = "Light",
+                    excludeFields = new[] { "m_Color.r" },
+                });
+                Assert.True(nestedCopy.RootElement.GetProperty("ok").GetBoolean(), nestedCopy.RootElement.ToString());
+                using var dstNested = Exec("light_configure", new { id = dstLId });
+                Assert.Equal(0.9f, dstNested.RootElement.GetProperty("result").GetProperty("color")[0].GetSingle(), 2);
+                Assert.Equal(0.8f, dstNested.RootElement.GetProperty("result").GetProperty("color")[1].GetSingle(), 2);
+                Assert.Equal(0.6f, dstNested.RootElement.GetProperty("result").GetProperty("color")[2].GetSingle(), 2);
+                Assert.Equal(5.5f, dstNested.RootElement.GetProperty("result").GetProperty("intensity").GetSingle(), 2);
+
+                // (i) V1 SpriteAtlas lossless overlay preserves custom m_Tag and platformSettings!
+                string customV1Path = Path.Combine(tempDir, "Assets/Atlases/PreservedV1.spriteatlas");
+                File.WriteAllText(customV1Path,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &4343727234628468602\nSpriteAtlas:\n" +
+                    "  m_ObjectHideFlags: 0\n  m_Name: PreservedV1\n  m_EditorData:\n    serializedVersion: 2\n" +
+                    "    textureSettings:\n      serializedVersion: 2\n      anisoLevel: 1\n      compressionQuality: 50\n      maxTextureSize: 2048\n      textureCompression: 0\n      filterMode: 1\n      generateMipMaps: 0\n      readable: 0\n      crunchedCompression: 0\n      sRGB: 1\n" +
+                    "    platformSettings:\n    - serializedVersion: 4\n      m_BuildTarget: Android\n      m_MaxTextureSize: 1024\n      m_Overridden: 1\n" +
+                    "    packingSettings:\n      serializedVersion: 2\n      padding: 4\n      blockOffset: 1\n      allowAlphaSplitting: 0\n      enableRotation: 1\n      enableTightPacking: 1\n      enableAlphaDilation: 0\n" +
+                    "    secondaryTextureSettings: {}\n    variantMultiplier: 1\n    packables: []\n    bindAsDefault: 1\n    isAtlasV2: 0\n" +
+                    "  m_MasterAtlas: {fileID: 0}\n  m_Tag: CustomPreservedTag\n  m_IsVariant: 0\n");
+                using var cfgPreserved = Exec("sprite_atlas_configure", new { path = "Assets/Atlases/PreservedV1.spriteatlas", padding = 8 });
+                Assert.True(cfgPreserved.RootElement.GetProperty("ok").GetBoolean(), cfgPreserved.RootElement.ToString());
+                string preservedAfter = File.ReadAllText(customV1Path);
+                Assert.Contains("padding: 8", preservedAfter);
+                Assert.Contains("m_BuildTarget: Android", preservedAfter);
+                Assert.Contains("m_Tag: CustomPreservedTag", preservedAfter);
+
+                // (j) Play-mode and ReadOnly guards reject asset/disk-mutating Wave 6 tools.
+                EditorSession.IsPlaying = true;
+                try
+                {
+                    Assert.Equal("invalid_phase", Exec("terrain_create", new { name = "Blocked" }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_phase", Exec("physics_material_create", new { path = "Assets/Physics/Blocked.physicMaterial" }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_phase", Exec("script_create", new { path = "Assets/Scripts/Blocked.cs" }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_phase", Exec("sprite_atlas_create", new { path = "Assets/Atlases/Blocked.spriteatlasv2" }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                }
+                finally { EditorSession.IsPlaying = false; }
+
+                ProjectInfo.ReadOnly = true;
+                try
+                {
+                    Assert.Equal("invalid_operation", Exec("script_create", new { path = "Assets/Scripts/RO.cs" }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_operation", Exec("physics_material_create", new { path = "Assets/Physics/RO.physicMaterial" }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                }
+                finally { ProjectInfo.ReadOnly = false; }
             }
             finally
             {
+                foreach (var td in ObjectRegistry.All(typeof(TerrainData)).ToArray())
+                {
+                    if (td != null) { EditorUtility.ClearDirty(td); Object.DestroyImmediate(td); }
+                }
+                foreach (var tl in ObjectRegistry.All(typeof(TerrainLayer)).ToArray())
+                {
+                    if (tl != null) { EditorUtility.ClearDirty(tl); Object.DestroyImmediate(tl); }
+                }
                 CleanupOpenScenes();
                 ProjectInfo.ProjectPath = prevProjectPath;
                 ProjectInfo.ReadOnly = prevReadOnly;

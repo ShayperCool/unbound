@@ -229,9 +229,11 @@ namespace Unbound.Runtime
                     if (c3 is MeshCollider mc)
                     {
                         if (hasSharedMesh) mc.sharedMesh = resolvedMesh;
-                        // Set convex before isTrigger so convex=true + isTrigger=true succeeds atomically.
+                        // Clear isTrigger before setting convex=false, and set convex before isTrigger=true,
+                        // so both transitions succeed atomically without concave-trigger rejection.
+                        if (isTrigger == false) mc.isTrigger = false;
                         if (convex.HasValue) mc.convex = convex.Value;
-                        if (isTrigger.HasValue) mc.isTrigger = isTrigger.Value;
+                        if (isTrigger == true) mc.isTrigger = true;
                     }
                     else
                     {
@@ -350,7 +352,7 @@ namespace Unbound.Runtime
 
             if (rbComp is Rigidbody rb3)
             {
-                if (HasProp(args, "gravityScale") || HasProp(args, "bodyType") || HasProp(args, "simulated"))
+                if (HasNonNullProp(args, "gravityScale") || HasNonNullProp(args, "bodyType") || HasNonNullProp(args, "simulated"))
                     throw new McpError("invalid_argument", "'gravityScale', 'bodyType', and 'simulated' are 2D Rigidbody2D properties, not supported on 3D Rigidbody.");
 
                 bool? useGravity = GetBool(args, "useGravity");
@@ -399,7 +401,7 @@ namespace Unbound.Runtime
             }
             else if (rbComp is Rigidbody2D rb2)
             {
-                if (HasProp(args, "useGravity"))
+                if (HasNonNullProp(args, "useGravity"))
                     throw new McpError("invalid_argument", "'useGravity' is a 3D Rigidbody property; use 'gravityScale' on Rigidbody2D.");
 
                 float? gravityScale = GetFloat(args, "gravityScale");
@@ -573,16 +575,25 @@ namespace Unbound.Runtime
 
                 File.WriteAllText(fullPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
                 string guid = EnsureNativeFormatMetaAndImport(path, fullPath, k_PhysicsMaterial2DMainFileId);
-                if (!Native.IsReady && !string.IsNullOrEmpty(guid))
+                if (!string.IsNullOrEmpty(guid))
                 {
-                    var pm2 = new PhysicsMaterial2D(name)
+                    if (Native.IsReady)
                     {
-                        friction = friction,
-                        bounciness = bounciness,
-                        frictionCombine = frictionCombine,
-                        bounceCombine = bounceCombine,
-                    };
-                    AssetDatabaseRuntime.Adopt(guid, path, pm2, k_PhysicsMaterial2DMainFileId);
+                        AssetDatabaseRuntime.Invalidate(guid);
+                    }
+                    else
+                    {
+                        AssetDatabaseRuntime.Invalidate(guid);
+                        var pm2 = new PhysicsMaterial2D(name)
+                        {
+                            friction = friction,
+                            bounciness = bounciness,
+                            frictionCombine = frictionCombine,
+                            bounceCombine = bounceCombine,
+                        };
+                        AssetDatabaseRuntime.Adopt(guid, path, pm2, k_PhysicsMaterial2DMainFileId);
+                        EditorUtility.ClearDirty(pm2);
+                    }
                 }
 
                 return new JsonObject
@@ -733,7 +744,9 @@ namespace Unbound.Runtime
             {
                 string s = el.GetString();
                 if (string.IsNullOrWhiteSpace(s)) return null;
-                if (Enum.TryParse<PrimitiveType>(s, ignoreCase: true, out var prim))
+                if (!int.TryParse(s, out _)
+                    && Enum.TryParse<PrimitiveType>(s, ignoreCase: true, out var prim)
+                    && Enum.IsDefined(typeof(PrimitiveType), prim))
                     return Resources.GetBuiltinResource<Mesh>(prim + ".fbx") ?? CreateBuiltinPrimitiveMesh(prim);
                 var obj = ResolveObjectReferenceValue(el, paramName);
                 if (obj is Mesh m) return m;
@@ -1078,6 +1091,9 @@ namespace Unbound.Runtime
             PrefabUtility.RecordPrefabInstancePropertyModifications(rb);
             MarkObjectSceneDirty(rb);
         }
+
+        static bool HasNonNullProp(JsonElement obj, string name) =>
+            TryProp(obj, name, out var el) && el.ValueKind != JsonValueKind.Null;
 
         static JsonObject SerializeRigidbody3D(Rigidbody rb) => new JsonObject
         {

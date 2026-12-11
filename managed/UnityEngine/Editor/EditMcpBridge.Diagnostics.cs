@@ -156,8 +156,11 @@ namespace Unbound.Runtime
             }
 
             // 2) For saved scene files on disk, also scan YAML GUIDs to catch serialized references & dangling GUIDs.
+            // Skip disk scanning when the live scene is dirty so unsaved edits don't surface stale disk refs.
             bool scannedDiskFile = false;
-            if (!string.IsNullOrEmpty(scenePath) && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            if ((liveScene == null || !liveScene.IsDirty)
+                && !string.IsNullOrEmpty(scenePath)
+                && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
             {
                 string fullPath = ResolveProjectFullPath(scenePath);
                 if (File.Exists(fullPath))
@@ -165,59 +168,55 @@ namespace Unbound.Runtime
                     scannedDiskFile = true;
                     CollectDirectDependenciesForAsset(scenePath, sceneGuid, ResolveGuidToPath, ResolvePathToGuid, directByKey);
 
-                    // Only scan disk YAML for broken/missing diagnostics if standalone (not loaded) or scene is clean.
-                    if (liveScene == null || !liveScene.IsDirty)
+                    var diagCollector = new ValidationCollector(maxResults);
+                    ScanYamlFileForDiagnostics(
+                        fullPath,
+                        scenePath,
+                        isStandaloneAsset: liveScene == null,
+                        liveMissingScriptPaths,
+                        liveMissingPrefabPaths,
+                        GuidAssetExists,
+                        ResolveGuidToPath,
+                        diagCollector);
+
+                    foreach (var issueNode in diagCollector.Issues)
                     {
-                        var diagCollector = new ValidationCollector(maxResults);
-                        ScanYamlFileForDiagnostics(
-                            fullPath,
-                            scenePath,
-                            isStandaloneAsset: liveScene == null,
-                            liveMissingScriptPaths,
-                            liveMissingPrefabPaths,
-                            GuidAssetExists,
-                            ResolveGuidToPath,
-                            diagCollector);
+                        if (issueNode is not JsonObject io) continue;
+                        string code = io["code"]?.GetValue<string>() ?? "";
+                        string ownerPath = io["gameObjectPath"]?.GetValue<string>() ?? "";
+                        string comp = io["component"]?.GetValue<string>() ?? "";
+                        string field = io["field"]?.GetValue<string>() ?? "";
+                        string msg = io["message"]?.GetValue<string>() ?? "";
 
-                        foreach (var issueNode in diagCollector.Issues)
+                        if (code == "missing_script")
                         {
-                            if (issueNode is not JsonObject io) continue;
-                            string code = io["code"]?.GetValue<string>() ?? "";
-                            string ownerPath = io["gameObjectPath"]?.GetValue<string>() ?? "";
-                            string comp = io["component"]?.GetValue<string>() ?? "";
-                            string field = io["field"]?.GetValue<string>() ?? "";
-                            string msg = io["message"]?.GetValue<string>() ?? "";
-
-                            if (code == "missing_script")
+                            string k = $"ms|{ownerPath}|{msg}";
+                            if (brokenDedup.Add(k))
                             {
-                                string k = $"ms|{ownerPath}|{msg}";
-                                if (brokenDedup.Add(k))
+                                missingScripts.Add(new JsonObject
                                 {
-                                    missingScripts.Add(new JsonObject
-                                    {
-                                        ["gameObjectPath"] = ownerPath,
-                                        ["message"] = msg,
-                                    });
-                                }
+                                    ["gameObjectPath"] = ownerPath,
+                                    ["message"] = msg,
+                                });
                             }
-                            else if (code == "missing_asset_reference" || code == "missing_prefab_asset")
+                        }
+                        else if (code == "missing_asset_reference" || code == "missing_prefab_asset")
+                        {
+                            string extractedGuid = "";
+                            var m = Regex.Match(msg, @"GUID '([0-9a-fA-F]{32})'");
+                            if (m.Success) extractedGuid = m.Groups[1].Value;
+                            string k = $"br|{code}|{ownerPath}|{comp}|{field}|{extractedGuid}";
+                            if (brokenDedup.Add(k))
                             {
-                                string extractedGuid = "";
-                                var m = Regex.Match(msg, @"GUID '([0-9a-fA-F]{32})'");
-                                if (m.Success) extractedGuid = m.Groups[1].Value;
-                                string k = $"br|{code}|{ownerPath}|{comp}|{field}|{extractedGuid}";
-                                if (brokenDedup.Add(k))
+                                brokenRefs.Add(new JsonObject
                                 {
-                                    brokenRefs.Add(new JsonObject
-                                    {
-                                        ["kind"] = code,
-                                        ["guid"] = extractedGuid,
-                                        ["ownerPath"] = ownerPath,
-                                        ["component"] = comp,
-                                        ["field"] = field,
-                                        ["message"] = msg,
-                                    });
-                                }
+                                    ["kind"] = code,
+                                    ["guid"] = extractedGuid,
+                                    ["ownerPath"] = ownerPath,
+                                    ["component"] = comp,
+                                    ["field"] = field,
+                                    ["message"] = msg,
+                                });
                             }
                         }
                     }
@@ -416,8 +415,19 @@ namespace Unbound.Runtime
                 }
                 else if (c is Renderer rend)
                 {
+                    if (rend is SpriteRenderer sr && sr.sprite != null)
+                        RecordLiveAssetDependency(sr.sprite, sceneGuid, resolvePathToGuid, directDeps);
                     foreach (var mat in rend.sharedMaterials)
                         if (mat != null) RecordLiveAssetDependency(mat, sceneGuid, resolvePathToGuid, directDeps);
+                }
+                else if (c is Light l)
+                {
+                    if (l.cookie != null) RecordLiveAssetDependency(l.cookie, sceneGuid, resolvePathToGuid, directDeps);
+                    if (l.flare != null) RecordLiveAssetDependency(l.flare, sceneGuid, resolvePathToGuid, directDeps);
+                }
+                else if (c is Camera cam)
+                {
+                    if (cam.targetTexture != null) RecordLiveAssetDependency(cam.targetTexture, sceneGuid, resolvePathToGuid, directDeps);
                 }
                 else if (c is AudioSource src && src.clip != null)
                     RecordLiveAssetDependency(src.clip, sceneGuid, resolvePathToGuid, directDeps);
@@ -508,16 +518,24 @@ namespace Unbound.Runtime
             string targetPath = GetString(args, "path")?.Replace('\\', '/');
             string targetGuid = GetString(args, "guid")?.Trim();
 
+            if (!string.IsNullOrEmpty(targetGuid) && !IsHex32(targetGuid))
+                throw new McpError("invalid_argument", $"guid must be a 32-character hex string, got '{targetGuid}'.");
+
             if (!string.IsNullOrEmpty(targetPath))
             {
                 targetPath = ValidateProjectAssetPath(targetPath, "path");
+                string resolvedFromPath = ResolveAssetGuidOrDiskMeta(targetPath);
+                if (!string.IsNullOrEmpty(targetGuid)
+                    && !string.IsNullOrEmpty(resolvedFromPath)
+                    && !string.Equals(targetGuid, resolvedFromPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new McpError("invalid_argument", $"Conflicting 'path' ('{targetPath}', GUID '{resolvedFromPath}') and 'guid' ('{targetGuid}').");
+                }
                 if (string.IsNullOrEmpty(targetGuid))
-                    targetGuid = ResolveAssetGuidOrDiskMeta(targetPath);
+                    targetGuid = resolvedFromPath;
             }
             else if (!string.IsNullOrEmpty(targetGuid))
             {
-                if (targetGuid.Length != 32 || !IsHex32(targetGuid))
-                    throw new McpError("invalid_argument", $"guid must be a 32-character hex string, got '{targetGuid}'.");
                 if (Native.IsReady)
                     targetPath = AssetDatabase.GUIDToAssetPath(targetGuid);
                 if (string.IsNullOrEmpty(targetPath))
@@ -634,14 +652,31 @@ namespace Unbound.Runtime
             return true;
         }
 
+        static bool IsYamlHeaderOrBomFile(string fullPath)
+        {
+            try
+            {
+                using var fs = File.OpenRead(fullPath);
+                Span<byte> head = stackalloc byte[8];
+                int n = fs.Read(head);
+                int offset = (n >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) ? 3 : 0;
+                return n - offset >= 5 && head.Slice(offset, 5).SequenceEqual("%YAML"u8);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         static int CountGuidReferencesInFile(string filePath, string targetGuid)
         {
             try
             {
+                if (!IsHex32(targetGuid)) return 0;
                 string ext = Path.GetExtension(filePath) ?? "";
                 bool isMetaOrJson = ext.Equals(".meta", StringComparison.OrdinalIgnoreCase)
                     || ext.Equals(".inputactions", StringComparison.OrdinalIgnoreCase);
-                if (!isMetaOrJson && !IsYamlHeaderFile(filePath))
+                if (!isMetaOrJson && !IsYamlHeaderOrBomFile(filePath))
                     return 0;
 
                 string text = File.ReadAllText(filePath);

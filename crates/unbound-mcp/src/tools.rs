@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::OnceLock;
 
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
@@ -92,6 +92,25 @@ fn strict_vec2_schema() -> Value {
                 "properties": {
                     "x": { "type": "number" },
                     "y": { "type": "number" }
+                },
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn strict_vec2_or_3_schema() -> Value {
+    json!({
+        "description": "[x, y], [x, y, z], or {x, y, z?} object.",
+        "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+            { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" }
                 },
                 "additionalProperties": false
             }
@@ -3002,12 +3021,12 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             json!({
                 "id": { "type": "string", "description": "GameObject or Terrain component handle." },
                 "mode": { "type": "string", "enum": ["flat", "brush", "patch"], "description": "Sculpt mode (inferred from parameters when omitted)." },
-                "value": { "type": "number", "description": "Target height for mode='flat'." },
+                "value": { "type": "number", "description": "Target height for mode='flat' or mode='brush' with brushOp='set'." },
                 "brushOp": { "type": "string", "enum": ["raise", "lower", "smooth", "set"], "default": "raise" },
                 "coordSpace": { "type": "string", "enum": ["normalized", "samples", "world"], "default": "normalized" },
                 "center": strict_vec2_schema(),
                 "radius": { "type": "number", "exclusiveMinimum": 0 },
-                "strength": { "type": "number", "minimum": 0 },
+                "strength": { "type": "number", "minimum": 0, "description": "Delta height (raise/lower), blend factor (smooth), or opacity [0..1] when value is set (brushOp='set')." },
                 "falloff": { "type": "string", "enum": ["smooth", "linear", "hard"], "default": "smooth" },
                 "x": { "type": "integer", "minimum": 0, "default": 0 },
                 "y": { "type": "integer", "minimum": 0, "default": 0 },
@@ -3099,9 +3118,9 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "index": { "type": "integer", "minimum": 0, "description": "Collider index when multiple matching colliders exist on a GameObject." },
                 "enabled": { "type": "boolean" },
                 "isTrigger": { "type": "boolean" },
-                "center": { "oneOf": [strict_vec3_schema(), strict_vec2_schema()] },
+                "center": strict_vec2_or_3_schema(),
                 "offset": strict_vec2_schema(),
-                "size": { "oneOf": [strict_vec3_schema(), strict_vec2_schema()] },
+                "size": strict_vec2_or_3_schema(),
                 "radius": { "type": "number", "exclusiveMinimum": 0 },
                 "height": { "type": "number", "minimum": 0 },
                 "direction": { "oneOf": [{ "type": "string", "enum": ["X", "Y", "Z", "Vertical", "Horizontal"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
