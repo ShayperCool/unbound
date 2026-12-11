@@ -595,6 +595,7 @@ pub struct EditorState {
     pub console_selected_seq: Option<u64>,
 
     // Quick Search (Cmd/Ctrl+K)
+    pub(crate) search_cache: Option<crate::panels::search::SearchCache>,
     pub quick_search_open: bool,
     pub quick_search_query: String,
     pub quick_search_selected_idx: usize,
@@ -792,6 +793,7 @@ impl EditorState {
             console_show_err: true,
             console_search: String::new(),
             console_selected_seq: None,
+            search_cache: None,
             quick_search_open: false,
             quick_search_query: String::new(),
             quick_search_selected_idx: 0,
@@ -894,6 +896,7 @@ impl EditorState {
     }
 
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.search_cache = None;
         self.theme = Theme::from_preset(preset);
         self.theme_dirty = true;
     }

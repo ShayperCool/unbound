@@ -566,6 +566,7 @@ impl EditorApp {
         match resp.tag {
             RequestTag::Hierarchy => {
                 let was_empty = self.state.scenes.is_empty();
+                self.state.search_cache = None;
                 self.state.scenes = parse_scenes(&val);
                 if was_empty {
                     // Start with the scene roots. Selection reveals only the ancestors it needs.
@@ -632,6 +633,7 @@ impl EditorApp {
                 self.state.inspected_prefab_overrides = Some(parse_prefab_overrides(go_id, &val));
             }
             RequestTag::AssetList => {
+                self.state.search_cache = None;
                 self.state.assets = parse_assets(&val);
                 self.state.project_folder_children =
                     build_project_folder_children(&self.state.assets);
@@ -769,6 +771,7 @@ impl EditorApp {
                 }
             }
             RequestTag::DynamicMenus => {
+                self.state.search_cache = None;
                 self.state.dynamic_menus = parse_dynamic_menus(&val);
                 self.state.dynamic_menus_by_root =
                     group_dynamic_menus_by_root(&self.state.dynamic_menus);

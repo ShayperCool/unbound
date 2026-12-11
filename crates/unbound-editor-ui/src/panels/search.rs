@@ -15,7 +15,7 @@ use egui::{
 };
 use serde_json::json;
 
-const FILTER_CHIPS: &[&str] = &["All", "Hierarchy", "Assets", "Menus", "Windows"];
+const FILTER_CHIPS: &[&str] = &["All", "Hierarchy", "Assets", "Files", "Menus", "Windows"];
 const MAX_RESULTS: usize = 100;
 const RESULT_ROW_H: f32 = 34.0;
 
@@ -48,11 +48,17 @@ struct SearchResult {
     target: SearchTarget,
 }
 
+pub(crate) struct SearchCache {
+    filter: String,
+    query: String,
+    rows: std::sync::Arc<Vec<SearchResult>>,
+}
+
 /// Dockable `Search` panel tab.
 pub fn show_panel(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
     let input_id = ui.scope_id().with("search_panel_input");
-    let allow_kb = ui.memory(|m| m.has_focus(input_id)) || ui.rect_contains_pointer(ui.max_rect());
+    let allow_kb = !state.quick_search_open && ui.memory(|m| m.has_focus(input_id));
 
     egui::Frame::NONE
         .fill(theme.panel)
@@ -132,63 +138,40 @@ fn render_search_body(
 ) -> bool {
     let mut should_close = false;
 
-    // 1. Search Input Bar
-    egui::Frame::NONE
-        .fill(theme.input)
-        .stroke(Stroke::new(1.0, theme.border_strong))
-        .corner_radius(theme.small_radius())
-        .inner_margin(Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                widgets::icon_widget(ui, 14.0, IconKind::Search, theme.text_2);
-                let te_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.quick_search_query)
-                        .id(input_id)
-                        .hint_text(
-                            egui::RichText::new(
-                                "Search GameObjects, Assets, Menu Commands, Windows...",
-                            )
-                            .color(theme.text_3)
-                            .size(12.0),
-                        )
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::proportional(12.5))
-                        .desired_width(f32::INFINITY),
-                );
-                if is_modal && !te_resp.has_focus() {
-                    te_resp.request_focus();
-                }
-                if te_resp.changed() {
-                    state.quick_search_selected_idx = 0;
-                }
-                if !state.quick_search_query.is_empty()
-                    && ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("x").size(11.0).color(theme.text_3),
-                            )
-                            .frame(false),
-                        )
-                        .clicked()
-                {
-                    state.quick_search_query.clear();
-                    state.quick_search_selected_idx = 0;
-                }
-                if is_modal {
-                    ui.label(
-                        egui::RichText::new("ESC")
-                            .font(FontId::monospace(9.5))
-                            .color(theme.text_3),
-                    );
-                }
-            });
-        });
+    let field = widgets::search_input(
+        ui,
+        theme,
+        &mut state.quick_search_query,
+        "Search objects, assets, commands and windows",
+        input_id,
+    );
+    if is_modal && !field.has_focus() {
+        field.request_focus();
+    }
+    if field.changed() {
+        state.quick_search_selected_idx = 0;
+    }
 
     ui.add_space(6.0);
 
     // 2. Filter Chips (`All`, `Hierarchy`, `Assets`, `Menus`, `Windows`)
-    let results = build_results(state, theme);
+    let results = match &state.search_cache {
+        Some(cache)
+            if cache.filter == state.quick_search_filter
+                && cache.query == state.quick_search_query =>
+        {
+            cache.rows.clone()
+        }
+        _ => {
+            let rows = std::sync::Arc::new(build_results(state, theme));
+            state.search_cache = Some(SearchCache {
+                filter: state.quick_search_filter.clone(),
+                query: state.quick_search_query.clone(),
+                rows: rows.clone(),
+            });
+            rows
+        }
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for &chip in FILTER_CHIPS {
@@ -451,7 +434,7 @@ fn paint_result_row(
 }
 
 fn build_results(state: &EditorState, theme: &Theme) -> Vec<SearchResult> {
-    let query = state.quick_search_query.trim().to_ascii_lowercase();
+    let query = state.quick_search_query.trim().to_lowercase();
     let filter = if state.quick_search_filter.is_empty() {
         "All"
     } else {
@@ -459,7 +442,7 @@ fn build_results(state: &EditorState, theme: &Theme) -> Vec<SearchResult> {
     };
 
     let want_hierarchy = filter == "All" || filter == "Hierarchy";
-    let want_assets = filter == "All" || filter == "Assets";
+    let want_assets = matches!(filter, "All" | "Assets" | "Files");
     let want_menus = filter == "All" || filter == "Menus";
     let want_windows = filter == "All" || filter == "Windows";
 
@@ -491,7 +474,7 @@ fn build_results(state: &EditorState, theme: &Theme) -> Vec<SearchResult> {
 
     if want_assets {
         for asset in &state.assets {
-            if asset.is_folder && query.is_empty() {
+            if asset.is_folder && (query.is_empty() || filter == "Files") {
                 continue;
             }
             if let Some(score) = score_match(&query, &asset.name, &asset.path, 3) {
@@ -575,7 +558,7 @@ fn score_match(query: &str, title: &str, subtitle: &str, base_priority: i32) -> 
     if query.is_empty() {
         return Some(base_priority * 10);
     }
-    let tl = title.to_ascii_lowercase();
+    let tl = title.to_lowercase();
     if tl == query {
         return Some(1000 + base_priority);
     }
@@ -585,7 +568,7 @@ fn score_match(query: &str, title: &str, subtitle: &str, base_priority: i32) -> 
     if let Some(pos) = tl.find(query) {
         return Some(600 + base_priority - (pos.min(60) as i32));
     }
-    let sl = subtitle.to_ascii_lowercase();
+    let sl = subtitle.to_lowercase();
     if let Some(pos) = sl.find(query) {
         return Some(400 + base_priority - (pos.min(80) as i32));
     }

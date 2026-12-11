@@ -407,6 +407,16 @@ pub fn small_action(
 
 /// Align the editing baseline, placeholder, magnifier and clear action to one centerline.
 pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -> bool {
+    search_input(ui, theme, text, hint, ui.auto_id_with("search_edit")).changed()
+}
+
+pub fn search_input(
+    ui: &mut Ui,
+    theme: &Theme,
+    text: &mut String,
+    hint: &str,
+    id: egui::Id,
+) -> Response {
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width().max(42.), FIELD_HEIGHT),
         Sense::hover(),
@@ -436,8 +446,9 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     field.set_clip_rect(edit.intersect(ui.clip_rect()));
-    let resp = field.add(
+    let mut resp = field.add(
         egui::TextEdit::singleline(text)
+            .id(id)
             .font(FontId::proportional(FIELD_FONT))
             .margin(egui::Margin::ZERO)
             .align(Align2::LEFT_CENTER)
@@ -471,10 +482,10 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
         if r.clicked() {
             text.clear();
             resp.request_focus();
-            return true;
+            resp.mark_changed();
         }
     }
-    resp.changed()
+    resp
 }
 
 /// W-axis purple accent matching the editor palette (`#8B5CF6`).

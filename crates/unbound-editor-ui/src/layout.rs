@@ -157,9 +157,64 @@ impl EditorDockLayout {
         }
         if let Some(path) = self.dock_state.find_tab(&tab) {
             let _ = self.dock_state.set_active_tab(path);
+            self.dock_state
+                .set_focused_node_and_surface(path.node_path());
             return;
         }
+        // Wide editors need a canvas. Keep existing and restored dock choices intact.
+        if matches!(
+            tab,
+            EditorTab::ProjectSettings
+                | EditorTab::BuildSettings
+                | EditorTab::Progress
+                | EditorTab::Animator
+                | EditorTab::Animation
+                | EditorTab::Profiler
+                | EditorTab::PackageManager
+                | EditorTab::ThemePreferences
+                | EditorTab::Search
+                | EditorTab::FrameDebugger
+                | EditorTab::AudioMixer
+                | EditorTab::LightExplorer
+                | EditorTab::Lighting
+        ) && let Some(anchor) = self
+            .dock_state
+            .find_tab(&EditorTab::Scene)
+            .or_else(|| self.dock_state.find_tab(&EditorTab::Game))
+        {
+            self.dock_state
+                .set_focused_node_and_surface(anchor.node_path());
+        }
         self.dock_state.push_to_focused_leaf(tab);
+    }
+
+    pub fn cycle_window(&mut self, previous: bool) {
+        let maximized = self.maximized_tab.clone();
+        self.restore_from_maximize();
+        let focused = maximized.clone().or_else(|| {
+            self.dock_state
+                .find_active_focused()
+                .map(|(_, tab)| tab.clone())
+        });
+        let tabs: Vec<_> = self
+            .dock_state
+            .iter_all_tabs()
+            .map(|(_, tab)| tab)
+            .collect();
+        if tabs.is_empty() {
+            return;
+        }
+        let i = tabs.iter().position(|t| Some(*t) == focused.as_ref());
+        let next = if previous {
+            (i.unwrap_or(0) + tabs.len() - 1) % tabs.len()
+        } else {
+            i.map_or(0, |i| (i + 1) % tabs.len())
+        };
+        let tab = tabs[next].clone();
+        self.focus_or_open(tab.clone());
+        if maximized.is_some() {
+            self.toggle_maximize_tab(tab);
+        }
     }
 
     /// Closes any `CustomWindow` tab matching `window_id`.
@@ -395,6 +450,20 @@ pub fn build_preset(preset: LayoutPreset) -> DockState<EditorTab> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_previous_window_preserve_maximized_dock() {
+        let mut layout = EditorDockLayout::new();
+        layout.apply_preset(LayoutPreset::Default);
+        let n = layout.dock_state.iter_all_tabs().count();
+        layout.toggle_maximize_tab(EditorTab::Game);
+        layout.cycle_window(false);
+        assert_ne!(layout.maximized_tab, Some(EditorTab::Game));
+        layout.cycle_window(true);
+        assert_eq!(layout.maximized_tab, Some(EditorTab::Game));
+        layout.restore_from_maximize();
+        assert_eq!(layout.dock_state.iter_all_tabs().count(), n);
+    }
 
     #[test]
     fn all_layout_presets_serialize_and_maximize_restores() {

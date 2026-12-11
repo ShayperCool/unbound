@@ -561,6 +561,22 @@ pub fn show_menu_bar(
                             }
                         }
                     });
+                    ui.menu_button("Search", |ui| {
+                        for (text, scope) in [
+                            ("New Window", "All"),
+                            ("Asset Database", "Assets"),
+                            ("Scene", "Hierarchy"),
+                            ("Find Files", "Files"),
+                        ] {
+                            if ui.button(text).clicked() {
+                                state.quick_search_filter = scope.into();
+                                state.quick_search_query.clear();
+                                state.quick_search_selected_idx = 0;
+                                layout.focus_or_open(EditorTab::Search);
+                                ui.close();
+                            }
+                        }
+                    });
                     ui.menu_button("Rendering", |ui| {
                         for tab in [
                             EditorTab::Lighting,
@@ -640,6 +656,13 @@ pub fn show_menu_bar(
                             ui.close();
                         }
                     });
+                    ui.separator();
+                    for (name, prev) in [("Next Window", false), ("Previous Window", true)] {
+                        if ui.button(name).clicked() {
+                            layout.cycle_window(prev);
+                            ui.close();
+                        }
+                    }
                     append_dynamic_subtree(ui, &dynamic_by_root, "Window", bridge);
                 });
 
