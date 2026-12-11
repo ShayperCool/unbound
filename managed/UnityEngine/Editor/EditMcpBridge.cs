@@ -266,6 +266,20 @@ namespace Unbound.Runtime
             "editor_invoke" => HandleEditorInvoke(args),
             "_wait_for_probe" => HandleWaitForProbe(args),
 
+            // Section 9 — Introspection, Spatial Reasoning & Runtime Telemetry
+            "type_inspect" => HandleTypeInspect(args),
+            "shader_properties_list" => HandleShaderPropertiesList(args),
+            "bounds_get" => HandleBoundsGet(args),
+            "scene_raycast" => HandleSceneRaycast(args),
+            "runtime_stats" => HandleRuntimeStats(args),
+
+            // Section 10 — AnimationClip & AnimatorController Authoring
+            "animation_clip_get" => HandleAnimationClipGet(args),
+            "animation_clip_set_curve" => HandleAnimationClipSetCurve(args),
+            "animator_controller_create" => HandleAnimatorControllerCreate(args),
+            "animator_controller_inspect" => HandleAnimatorControllerInspect(args),
+            "animator_controller_edit" => HandleAnimatorControllerEdit(args),
+
             _ => throw new McpError("unknown_tool", $"Unknown managed MCP tool '{tool}'."),
         };
 

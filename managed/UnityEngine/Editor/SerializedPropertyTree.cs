@@ -1294,6 +1294,105 @@ namespace Unbound.Runtime
                     };
                 }
             }
+            else if (target is Animator)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_Avatar", Type = typeof(Avatar), Shape = Shape.UnityObject, TypeName = "PPtr<Avatar>",
+                    Get = o => ((Animator)o).avatar, Set = (o, v) => ((Animator)o).avatar = (Avatar)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Controller", Type = typeof(RuntimeAnimatorController), Shape = Shape.UnityObject, TypeName = "PPtr<RuntimeAnimatorController>",
+                    Get = o => ((Animator)o).runtimeAnimatorController,
+                    Set = (o, v) => ((Animator)o).runtimeAnimatorController = (RuntimeAnimatorController)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_CullingMode", Type = typeof(AnimatorCullingMode), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => ((Animator)o).cullingMode,
+                    Set = (o, v) => ((Animator)o).cullingMode = v is AnimatorCullingMode e ? e : (AnimatorCullingMode)Convert.ToInt32(v),
+                };
+                yield return new NativeField
+                {
+                    Name = "m_UpdateMode", Type = typeof(AnimatorUpdateMode), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => ((Animator)o).updateMode,
+                    Set = (o, v) => ((Animator)o).updateMode = v is AnimatorUpdateMode e ? e : (AnimatorUpdateMode)Convert.ToInt32(v),
+                };
+                yield return new NativeField
+                {
+                    Name = "m_ApplyRootMotion", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Animator)o).applyRootMotion, Set = (o, v) => ((Animator)o).applyRootMotion = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_AnimatePhysics", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Animator)o).animatePhysics, Set = (o, v) => ((Animator)o).animatePhysics = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_KeepAnimatorStateOnDisable", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Animator)o).keepAnimatorStateOnDisable, Set = (o, v) => ((Animator)o).keepAnimatorStateOnDisable = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_WriteDefaultValuesOnDisable", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Animator)o).writeDefaultValuesOnDisable, Set = (o, v) => ((Animator)o).writeDefaultValuesOnDisable = (bool)v,
+                };
+            }
+            else if (target is AudioSource)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_audioClip", Type = typeof(AudioClip), Shape = Shape.UnityObject, TypeName = "PPtr<AudioClip>",
+                    Get = o => ((AudioSource)o).clip, Set = (o, v) => ((AudioSource)o).clip = (AudioClip)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_PlayOnAwake", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((AudioSource)o).playOnAwake, Set = (o, v) => ((AudioSource)o).playOnAwake = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Volume", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((AudioSource)o).volume, Set = (o, v) => ((AudioSource)o).volume = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Pitch", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((AudioSource)o).pitch, Set = (o, v) => ((AudioSource)o).pitch = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "Loop", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((AudioSource)o).loop, Set = (o, v) => ((AudioSource)o).loop = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "Mute", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((AudioSource)o).mute, Set = (o, v) => ((AudioSource)o).mute = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "Priority", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => ((AudioSource)o).priority, Set = (o, v) => ((AudioSource)o).priority = (int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "SpatialBlend", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((AudioSource)o).spatialBlend, Set = (o, v) => ((AudioSource)o).spatialBlend = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "MinDistance", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((AudioSource)o).minDistance, Set = (o, v) => ((AudioSource)o).minDistance = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "MaxDistance", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((AudioSource)o).maxDistance, Set = (o, v) => ((AudioSource)o).maxDistance = (float)v,
+                };
+            }
             else if (target is PlayerSettings)
             {
                 yield return NameField(hidden: false);

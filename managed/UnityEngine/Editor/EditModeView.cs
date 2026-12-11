@@ -321,12 +321,25 @@ namespace Unbound.Runtime
             return mesh;
         }
 
-        internal static bool TryComputeBounds(GameObject root, out Bounds bounds)
+        internal static bool TryComputeBounds(GameObject root, out Bounds bounds) =>
+            TryComputeBounds(root, includeChildren: true, includeRenderers: true, includeColliders: true,
+                includeInactive: true, out bounds, out _);
+
+        internal static bool TryComputeBounds(
+            GameObject root,
+            bool includeChildren,
+            bool includeRenderers,
+            bool includeColliders,
+            bool includeInactive,
+            out Bounds bounds,
+            out int sourceCount)
         {
             bounds = default;
+            sourceCount = 0;
             if (root == null || root.m_Destroyed) return false;
             bool hasBounds = false;
-            AccumulateBounds(root.m_Transform, ref bounds, ref hasBounds);
+            AccumulateBounds(root.m_Transform, includeChildren, includeRenderers, includeColliders, includeInactive,
+                ref bounds, ref hasBounds, ref sourceCount);
             return hasBounds;
         }
 
@@ -346,23 +359,53 @@ namespace Unbound.Runtime
             return new Bounds(center, extents * 2f);
         }
 
-        static void AccumulateBounds(Transform t, ref Bounds bounds, ref bool hasBounds)
+        static void AccumulateBounds(
+            Transform t,
+            bool includeChildren,
+            bool includeRenderers,
+            bool includeColliders,
+            bool includeInactive,
+            ref Bounds bounds,
+            ref bool hasBounds,
+            ref int sourceCount)
         {
             var go = t.m_GameObject;
             if (go == null || go.m_Destroyed) return;
+            if (!includeInactive && !go.m_IsActive) return;
+
             for (int i = 0; i < go.m_Components.Count; i++)
             {
                 var c = go.m_Components[i];
                 if (c == null || c.m_Destroyed) continue;
                 Bounds b;
-                if (c is Renderer r) b = r.bounds;
-                else if (c is Collider col) b = ComputeColliderBounds(col);
-                else continue;
+                if (includeRenderers && c is Renderer r && (includeInactive || r.enabled))
+                {
+                    b = r.bounds;
+                }
+                else if (includeColliders && c is Collider col && (includeInactive || col.enabled))
+                {
+                    b = ComputeColliderBounds(col);
+                }
+                else if (includeColliders && c is Collider2D col2d && (includeInactive || col2d.enabled))
+                {
+                    b = col2d.bounds;
+                }
+                else
+                {
+                    continue;
+                }
+                if (!IsFinite(b.center) || !IsFinite(b.size)) continue;
                 if (!hasBounds) { bounds = b; hasBounds = true; }
                 else bounds.Encapsulate(b);
+                sourceCount++;
             }
-            for (int i = 0; i < t.m_Children.Count; i++)
-                AccumulateBounds(t.m_Children[i], ref bounds, ref hasBounds);
+
+            if (includeChildren)
+            {
+                for (int i = 0; i < t.m_Children.Count; i++)
+                    AccumulateBounds(t.m_Children[i], includeChildren, includeRenderers, includeColliders, includeInactive,
+                        ref bounds, ref hasBounds, ref sourceCount);
+            }
         }
 
         internal static void Focus(GameObject target, Vector3? point, float? distance, Vector3? eulerAngles)
