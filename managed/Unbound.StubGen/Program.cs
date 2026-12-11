@@ -110,16 +110,19 @@ static class Program
         psi.ArgumentList.Add($"-p:UnboundStubFamily={family}");
         if (!string.IsNullOrWhiteSpace(unboundTarget))
         {
-            var normalized = unboundTarget.EndsWith('/') || unboundTarget.EndsWith('\\')
-                ? unboundTarget
-                : unboundTarget + Path.DirectorySeparatorChar;
+            var fullTarget = Path.GetFullPath(unboundTarget);
+            var normalized = fullTarget.EndsWith(Path.DirectorySeparatorChar) || fullTarget.EndsWith(Path.AltDirectorySeparatorChar)
+                ? fullTarget
+                : fullTarget + Path.DirectorySeparatorChar;
             psi.ArgumentList.Add($"-p:UnboundTarget={normalized}");
         }
         psi.ArgumentList.Add(implProject);
 
-        // Clear MSBuild/Cargo vars that should not leak into the nested no-stubs build.
+        // Clear MSBuild/Cargo/MSVC vars that should not leak into the nested no-stubs build
+        // (vcvarsall.bat sets Platform=x64, which redirects MSBuild OutputPath under x64/).
         psi.Environment.Remove("MSBUILD_EXE_PATH");
         psi.Environment.Remove("MSBuildSDKsPath");
+        psi.Environment.Remove("Platform");
 
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start '{dotnetExe}'.");
@@ -138,12 +141,13 @@ static class Program
             throw new InvalidOperationException(
                 $"Building {implProject} without stubs (-p:UnboundNoStubs=true) failed (exit {process.ExitCode}).{suffix}");
         }
-        if (!File.Exists(expectedDll))
+        var resolvedDll = Path.GetFullPath(expectedDll);
+        if (!File.Exists(resolvedDll))
         {
             throw new FileNotFoundException(
-                $"No-stubs build succeeded but did not produce '{expectedDll}'.", expectedDll);
+                $"No-stubs build succeeded but did not produce '{resolvedDll}'.", resolvedDll);
         }
-        return expectedDll;
+        return resolvedDll;
     }
 
     static bool IsTruthy(string? value) =>

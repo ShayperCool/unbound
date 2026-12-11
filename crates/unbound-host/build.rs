@@ -47,6 +47,9 @@ fn main() {
 fn build(dotnet: &PathBuf, target: &Path, managed: &Path) -> bool {
     let started = Instant::now();
     let mut command = Command::new(dotnet);
+    // Visual Studio's vcvarsall.bat sets Platform=x64, which redirects MSBuild's OutputPath under
+    // x64/ and breaks the AnyCPU managed output layout expected by Unbound.StubGen and packaging.
+    command.env_remove("Platform");
     command.args([
         "build",
         "-c",

@@ -887,29 +887,31 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
             .map(PathBuf::from),
     )?;
     let no_stubs = target.join("managed-nostubs");
-    let output = std::process::Command::new(unbound_host::dotnet_sdk_root()?.join("dotnet"))
-        .args([
-            "build",
-            "-c",
-            "Debug",
-            "-v",
-            "q",
-            "-nologo",
-            "-clp:ErrorsOnly",
-        ])
-        .arg("-p:UnboundNoStubs=true")
-        .arg("-p:UnboundNoStubsDirName=UnityEngine-nostubs-cli")
-        .arg(format!("-p:UnboundStubFamily={family}"))
-        // Its own managed-build target + obj dir so the normal build and Unbound.StubGen stay isolated.
-        .arg(format!(
-            "-p:UnboundTarget={}/",
-            target.join("managed-build").display()
-        ))
-        .arg("-o")
-        .arg(&no_stubs)
-        .arg(source.join("UnityEngine.csproj"))
-        .output()
-        .context("running dotnet build")?;
+    let output =
+        std::process::Command::new(unbound_host::dotnet_sdk_root()?.join(unbound_host::DOTNET_EXE))
+            .env_remove("Platform")
+            .args([
+                "build",
+                "-c",
+                "Debug",
+                "-v",
+                "q",
+                "-nologo",
+                "-clp:ErrorsOnly",
+            ])
+            .arg("-p:UnboundNoStubs=true")
+            .arg("-p:UnboundNoStubsDirName=UnityEngine-nostubs-cli")
+            .arg(format!("-p:UnboundStubFamily={family}"))
+            // Its own managed-build target + obj dir so the normal build and Unbound.StubGen stay isolated.
+            .arg(format!(
+                "-p:UnboundTarget={}/",
+                target.join("managed-build").display()
+            ))
+            .arg("-o")
+            .arg(&no_stubs)
+            .arg(source.join("UnityEngine.csproj"))
+            .output()
+            .context("running dotnet build")?;
     eprint!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
