@@ -58,14 +58,22 @@ namespace Unbound.Runtime
             if (patch3d != null)
             {
                 Physics.EnsureSettings();
-                EnsureDynamicsManagerExists();
+                if (EnsureDynamicsManagerExists())
+                {
+                    var body = SettingsAssets.ReadBody("DynamicsManager")?.ToNode();
+                    if (body != null) Physics.ReadSettings(body);
+                }
                 ApplyPhysics3DPatch(patch3d);
             }
 
             if (patch2d != null)
             {
                 Physics2D.EnsureSettings();
-                EnsurePhysics2DSettingsExists();
+                if (EnsurePhysics2DSettingsExists())
+                {
+                    var body = SettingsAssets.ReadBody("Physics2DSettings")?.ToNode();
+                    if (body != null) Physics2D.ReadSettings(body);
+                }
                 ApplyPhysics2DPatch(patch2d);
             }
 
@@ -459,12 +467,12 @@ namespace Unbound.Runtime
             return m;
         }
 
-        static void EnsureDynamicsManagerExists()
+        static bool EnsureDynamicsManagerExists()
         {
-            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return false;
             var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
             var path = Path.Combine(dir, "DynamicsManager.asset");
-            if (File.Exists(path)) return;
+            if (File.Exists(path)) return false;
             Directory.CreateDirectory(dir);
             const string defaultMatrix =
                 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
@@ -513,14 +521,15 @@ namespace Unbound.Runtime
             sb.Append("  m_LogVerbosity: 3\n");
             sb.Append("  m_IncrementalStaticBroadphase: 1\n");
             File.WriteAllText(path, sb.ToString());
+            return true;
         }
 
-        static void EnsurePhysics2DSettingsExists()
+        static bool EnsurePhysics2DSettingsExists()
         {
-            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return false;
             var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
             var path = Path.Combine(dir, "Physics2DSettings.asset");
-            if (File.Exists(path)) return;
+            if (File.Exists(path)) return false;
             Directory.CreateDirectory(dir);
             const string defaultMatrix =
                 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
@@ -561,6 +570,7 @@ namespace Unbound.Runtime
             sb.Append("  m_GizmoOptions: 10\n");
             sb.Append("  m_LayerCollisionMatrix: ").Append(defaultMatrix).Append('\n');
             File.WriteAllText(path, sb.ToString());
+            return true;
         }
     }
 }

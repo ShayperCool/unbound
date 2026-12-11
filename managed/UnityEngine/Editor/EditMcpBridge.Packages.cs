@@ -30,6 +30,10 @@ namespace Unbound.Runtime
             string search = GetString(args, "search");
 
             string packagesDir = Path.Combine(ProjectInfo.ProjectPath, "Packages");
+            string realProjectRoot = !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath)
+                ? ProjectInfo.ProjectRootPath
+                : ProjectInfo.ProjectPath;
+            string realPackagesDir = Path.Combine(realProjectRoot, "Packages");
             string manifestFile = Path.Combine(packagesDir, "manifest.json");
             string lockFile = Path.Combine(packagesDir, "packages-lock.json");
 
@@ -113,11 +117,12 @@ namespace Unbound.Runtime
                 }
             }
 
-            // Detect embedded packages under Packages/<dir>/package.json.
+            // Detect genuinely embedded packages under the real project root's Packages/<dir>/package.json
+            // (not ProjectView's symlinked built-in/registry package mounts).
             var embedded = new Dictionary<string, (string Version, string Folder)>(StringComparer.Ordinal);
-            if (Directory.Exists(packagesDir))
+            if (Directory.Exists(realPackagesDir))
             {
-                foreach (var dir in Directory.GetDirectories(packagesDir))
+                foreach (var dir in Directory.GetDirectories(realPackagesDir))
                 {
                     var pkgJson = Path.Combine(dir, "package.json");
                     if (!File.Exists(pkgJson)) continue;

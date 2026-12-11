@@ -1406,6 +1406,11 @@ namespace UnityEngine.Tests
                 Assert.True(r.GetProperty("sizeOverLifetime").GetProperty("enabled").GetBoolean());
                 Assert.Equal(5, r.GetProperty("renderer").GetProperty("sortingOrder").GetInt32());
 
+                // Verify constant burst count reports minCount == maxCount == 12.
+                var burst0 = r.GetProperty("emission").GetProperty("bursts")[0];
+                Assert.Equal(12, burst0.GetProperty("minCount").GetInt32());
+                Assert.Equal(12, burst0.GetProperty("maxCount").GetInt32());
+
                 // Verify Undo restores defaults and Redo re-applies all authored values.
                 using var undoPs = Exec("undo", new { });
                 Assert.True(undoPs.RootElement.GetProperty("ok").GetBoolean());
@@ -1425,6 +1430,18 @@ namespace UnityEngine.Tests
                 Assert.True(ps.sizeOverLifetime.enabled);
                 Assert.Equal(5, psr.sortingOrder);
 
+                // Verify playOnAwake: false stops Edit-mode playback when no preview particles exist.
+                var stoppedGo = new GameObject("NoAutoPlayVfx");
+                stoppedGo.AddComponent<ParticleSystem>();
+                using var stopSet = Exec("particle_system_set", new
+                {
+                    id = EditMcpBridge.MakeHandle(stoppedGo),
+                    main = new { playOnAwake = false },
+                });
+                Assert.True(stopSet.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(stopSet.RootElement.GetProperty("result").GetProperty("state").GetProperty("isPlaying").GetBoolean());
+                Object.DestroyImmediate(stoppedGo);
+
                 // Edit-mode preview simulates particles without Play mode, and clear=true resets them.
                 using var prevRes = Exec("particle_system_preview", new { id = psHandle, time = 0.4f, restart = true });
                 Assert.True(prevRes.RootElement.GetProperty("ok").GetBoolean());
@@ -1434,14 +1451,20 @@ namespace UnityEngine.Tests
                 using var clearRes = Exec("particle_system_preview", new { id = psHandle, clear = true });
                 Assert.True(clearRes.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(0, clearRes.RootElement.GetProperty("result").GetProperty("particleCount").GetInt32());
+                Assert.Equal(0f, clearRes.RootElement.GetProperty("result").GetProperty("time").GetSingle(), 3);
 
                 // Standard Unity scene YAML persistence round-trip for ParticleSystem & ParticleSystemRenderer.
-                string sceneYaml = SceneFiles.Write(SceneRegistry.Active);
+                string sceneYaml;
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    sceneYaml = SceneFiles.Write(SceneRegistry.Active);
+                }
                 Assert.NotNull(sceneYaml);
                 Assert.Contains("ParticleSystem:", sceneYaml);
                 Assert.Contains("lengthInSec: 2", sceneYaml);
                 Assert.Contains("maxNumParticles: 250", sceneYaml);
                 Assert.Contains("m_BurstCount: 1", sceneYaml);
+                Assert.Contains("minScalar: 12", sceneYaml);
                 Assert.Contains("ParticleSystemRenderer:", sceneYaml);
                 Assert.Contains("m_SortingOrder: 5", sceneYaml);
 
@@ -1536,6 +1559,31 @@ namespace UnityEngine.Tests
                 Assert.Equal(1, pkgsDirectNoBuiltin.RootElement.GetProperty("result").GetProperty("count").GetInt32());
                 Assert.Equal("com.unity.ugui", pkgsDirectNoBuiltin.RootElement.GetProperty("result").GetProperty("packages")[0].GetProperty("name").GetString());
 
+                // Regression: when ProjectRootPath has no embedded package directory but ProjectPath (ProjectView) does,
+                // packages_list must NOT mark built-in packages with embeddedPath!
+                string fakeViewDir = Path.Combine(tempDir, "_FakeProjectView");
+                Directory.CreateDirectory(Path.Combine(fakeViewDir, "Packages", "com.unity.ugui"));
+                File.Copy(Path.Combine(tempDir, "Packages", "manifest.json"), Path.Combine(fakeViewDir, "Packages", "manifest.json"));
+                File.Copy(Path.Combine(tempDir, "Packages", "packages-lock.json"), Path.Combine(fakeViewDir, "Packages", "packages-lock.json"));
+                File.WriteAllText(
+                    Path.Combine(fakeViewDir, "Packages", "com.unity.ugui", "package.json"),
+                    "{\"name\":\"com.unity.ugui\",\"version\":\"2.0.0\"}\n");
+                string prevRootPath = ProjectInfo.ProjectRootPath;
+                ProjectInfo.ProjectPath = fakeViewDir;
+                ProjectInfo.ProjectRootPath = tempDir;
+                try
+                {
+                    using var viewPkgs = Exec("packages_list", new { search = "ugui" });
+                    Assert.True(viewPkgs.RootElement.GetProperty("ok").GetBoolean());
+                    var uguiPkg = viewPkgs.RootElement.GetProperty("result").GetProperty("packages")[0];
+                    Assert.False(uguiPkg.TryGetProperty("embeddedPath", out _));
+                }
+                finally
+                {
+                    ProjectInfo.ProjectPath = tempDir;
+                    ProjectInfo.ProjectRootPath = prevRootPath;
+                }
+
                 // 2. asmdef_create + asmdef_list + validation guards.
                 using var badAsmdef = Exec("asmdef_create", new
                 {
@@ -1618,6 +1666,9 @@ namespace UnityEngine.Tests
                     },
                 });
                 Assert.True(physSet.RootElement.GetProperty("ok").GetBoolean(), physSet.RootElement.ToString());
+                // Regression: response reuseCollisionCallbacks matches newly created DynamicsManager.asset (0 = false).
+                Assert.False(physSet.RootElement.GetProperty("result").GetProperty("physics3d").GetProperty("reuseCollisionCallbacks").GetBoolean());
+                Assert.False(Physics.reuseCollisionCallbacks);
                 Assert.True(Physics.GetIgnoreLayerCollision(8, 9));
                 Assert.True(Physics.GetIgnoreLayerCollision(9, 8));
                 Assert.True(Physics2D.GetIgnoreLayerCollision(8, 9));

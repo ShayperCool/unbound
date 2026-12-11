@@ -132,6 +132,12 @@ namespace Unbound.Runtime
             if (clear)
             {
                 ps.Stop(withChildren, ParticleSystemStopBehavior.StopEmittingAndClear);
+                ps.time = 0f;
+                if (withChildren && ps.gameObject != null)
+                {
+                    foreach (var child in ps.gameObject.GetComponentsInChildren<ParticleSystem>(includeInactive: true))
+                        if (child != null && !child.m_Destroyed) child.time = 0f;
+                }
             }
             else
             {
@@ -186,11 +192,13 @@ namespace Unbound.Runtime
                 for (int i = 0; i < bursts.Length; i++)
                 {
                     var b = bursts[i];
+                    var bCount = b.count;
+                    short minC = bCount.mode == ParticleSystemCurveMode.Constant ? b.maxCount : b.minCount;
                     burstsArr.Add(new JsonObject
                     {
                         ["time"] = SafeFiniteFloat(b.time),
-                        ["count"] = MinMaxCurveToJson(b.count),
-                        ["minCount"] = b.minCount,
+                        ["count"] = MinMaxCurveToJson(bCount),
+                        ["minCount"] = minC,
                         ["maxCount"] = b.maxCount,
                         ["cycleCount"] = b.cycleCount,
                         ["repeatInterval"] = SafeFiniteFloat(b.repeatInterval),
@@ -1112,7 +1120,15 @@ namespace Unbound.Runtime
                 if (mainPatch.SimulationSpace.HasValue) main.simulationSpace = mainPatch.SimulationSpace.Value;
                 if (mainPatch.SimulationSpeed.HasValue) main.simulationSpeed = mainPatch.SimulationSpeed.Value;
                 if (mainPatch.ScalingMode.HasValue) main.scalingMode = mainPatch.ScalingMode.Value;
-                if (mainPatch.PlayOnAwake.HasValue) main.playOnAwake = mainPatch.PlayOnAwake.Value;
+                if (mainPatch.PlayOnAwake.HasValue)
+                {
+                    main.playOnAwake = mainPatch.PlayOnAwake.Value;
+                    if (!EditorSession.IsPlaying && !mainPatch.PlayOnAwake.Value && ps.m_Count == 0)
+                    {
+                        ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                        ps.time = 0f;
+                    }
+                }
                 if (mainPatch.StopAction.HasValue) main.stopAction = mainPatch.StopAction.Value;
             }
 

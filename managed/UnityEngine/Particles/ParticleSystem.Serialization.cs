@@ -732,6 +732,8 @@ namespace UnityEngine
                     w.Float("time", b.m_Time, 3);
                     var countCurve = ModuleCurve.Constant(30f, CurveRange.NonNegative);
                     countCurve.Set(b.m_Count);
+                    if (countCurve.mode == ParticleSystemCurveMode.Constant)
+                        countCurve.minScalar = countCurve.scalar;
                     WriteModuleCurve(w, "countCurve", in countCurve, 3);
                     w.Int("cycleCount", b.cycleCount, 3);
                     w.Float("repeatInterval", b.repeatInterval, 3);
