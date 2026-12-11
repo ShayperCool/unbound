@@ -2880,6 +2880,7 @@ mod tests {
         }
     }
     use std::mem::{offset_of, size_of};
+    use unbound_runtime::plugin_api::vulkan::UnityVulkanMemory;
 
     /// The structs are laid out as IUnityGraphicsVulkan.h's on LP64 (x86-64, arm64).
     #[test]
