@@ -6,16 +6,16 @@
 //! script recompilation, and in-process domain reloads.
 
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     process::Command,
-    sync::{Arc, mpsc::SyncSender},
+    sync::{mpsc::SyncSender, Arc},
     time::{Duration, Instant},
 };
 use unbound_mcp::{
-    CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
-    parse_nunit_xml,
+    parse_nunit_xml, CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer,
+    SessionPhase, ToolOutput,
 };
 use unbound_runtime::{FrameInput, Game};
 
@@ -432,6 +432,15 @@ impl EditSession {
                         | "particle_system_set"
                         | "physics_settings_set"
                         | "asmdef_create"
+                        | "tags_layers_set"
+                        | "build_settings_set"
+                        | "quality_settings_set"
+                        | "player_settings_set"
+                        | "audio_source_set"
+                        | "audio_import_set"
+                        | "prefab_override_apply"
+                        | "prefab_override_revert"
+                        | "prefab_unpack"
                 ) || (matches!(
                     self.mcp.shared().phase(),
                     SessionPhase::Play | SessionPhase::Paused
