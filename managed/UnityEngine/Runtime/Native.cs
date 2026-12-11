@@ -302,6 +302,42 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Pre-warms transitively referenced textures, audio clips, and sprite atlases
+        /// for one or more root asset GUIDs on the native worker pool.</summary>
+        internal static ulong PrefetchAssets(System.Collections.Generic.IReadOnlyList<string> guids)
+        {
+            if (!s_Ready || s_Api.Call == null || guids == null || guids.Count == 0) return 0;
+            try
+            {
+                var payload = System.Text.Json.JsonSerializer.Serialize(new { guids });
+                var json = Call("assets-prefetch", payload);
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                return doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        /// <summary>Pre-warms transitively referenced textures, audio clips, and sprite atlases
+        /// for a single root asset GUID on the native worker pool.</summary>
+        internal static ulong PrefetchAsset(string guid)
+        {
+            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(guid)) return 0;
+            try
+            {
+                var payload = "{\"guids\":[" + System.Text.Json.JsonSerializer.Serialize(guid) + "]}";
+                var json = Call("assets-prefetch", payload);
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                return doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         /// <summary>Drops any unconsumed transient buffers from <see cref="PrefetchSceneAssets"/>
         /// up through <paramref name="generation"/> (0 cancels all active batches and clears the
         /// entire handoff cache).</summary>

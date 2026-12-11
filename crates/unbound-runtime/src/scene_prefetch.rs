@@ -453,13 +453,27 @@ pub(crate) fn discover_referenced_guids(
     root_file: &Path,
     locate: impl Fn(Guid) -> Option<PathBuf>,
 ) -> DiscoveredGuids {
+    discover_referenced_guids_from_roots(&[root_file.to_path_buf()], locate)
+}
+
+/// Discovers transitive external asset GUIDs reachable from one or more root YAML files via
+/// `guid:` links, deduplicating visited files and GUIDs across all roots.
+pub(crate) fn discover_referenced_guids_from_roots(
+    roots: &[PathBuf],
+    locate: impl Fn(Guid) -> Option<PathBuf>,
+) -> DiscoveredGuids {
     let mut seen_guids = HashSet::new();
+    let mut seen_files = HashSet::new();
     let mut discovered = Vec::new();
     let mut direct = HashSet::new();
     let mut source_prefabs = HashSet::new();
     let mut queue = VecDeque::new();
     let mut scanned_files = 0usize;
-    queue.push_back((root_file.to_path_buf(), 0usize));
+    for root in roots {
+        if seen_files.insert(root.clone()) {
+            queue.push_back((root.clone(), 0usize));
+        }
+    }
 
     let mut batch = Vec::new();
     while let Some((file, depth)) = queue.pop_front() {
@@ -492,6 +506,7 @@ pub(crate) fn discover_referenced_guids(
             if depth < MAX_SCAN_DEPTH
                 && let Some(dep_file) = locate(g)
                 && is_scannable_yaml_extension(&dep_file)
+                && seen_files.insert(dep_file.clone())
             {
                 queue.push_back((dep_file, depth + 1));
             }
@@ -760,6 +775,18 @@ mod tests {
         // Dual-referenced prefab appears in both source_prefabs and direct.
         assert!(found.source_prefabs.contains(&dual_prefab_g));
         assert!(found.direct.contains(&dual_prefab_g));
+
+        // Multi-root discovery deduplicates shared roots and dependencies cleanly.
+        let multi = discover_referenced_guids_from_roots(
+            &[
+                dir.join("Game.unity"),
+                dir.join("Game.unity"),
+                dir.join("Placed.prefab"),
+            ],
+            |g| map.get(&g).cloned(),
+        );
+        assert!(multi.all.contains(&inst_tex_g));
+        assert_eq!(multi.all.iter().filter(|&&g| g == inst_tex_g).count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

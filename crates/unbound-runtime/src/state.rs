@@ -1245,6 +1245,15 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             Ok(json!({ "generation": generation, "guids": guids, "warmPrefabs": warm_prefabs })
                 .to_string())
         }
+        "assets-prefetch" => {
+            #[derive(Deserialize)]
+            struct Request {
+                guids: Vec<String>,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let generation = prefetch_assets_by_guids(s, &r.guids)?;
+            Ok(json!({ "generation": generation }).to_string())
+        }
         "warm-prefab" => {
             #[derive(Deserialize)]
             struct Request {
@@ -3778,15 +3787,160 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
     let referenced_atlases: Vec<Guid> =
         with_atlas_index(s, |idx| idx.referenced_by(&discovered_set));
 
+    prefetch_discovered_batch(
+        s,
+        generation,
+        Some(&scene_file),
+        &large_yaml_files,
+        &texture_assets,
+        &audio_assets,
+        &referenced_atlases,
+        &discovered_set,
+    );
+    Ok((generation, preload_guids, warm_prefabs))
+}
+
+/// Pure-native parallel prefetch of transitively referenced textures, audio clips, and sprite
+/// atlases reachable from one or more root asset GUIDs (`Resources.Load`, `Resources.LoadAll`,
+/// or top-level prefab / ScriptableObject loads). Returns `0` immediately when fewer than two
+/// textures/audio assets and no unpacked atlases are discovered, avoiding thread-pool overhead on
+/// small or already-loaded assets.
+fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u64> {
+    if raw_guids.is_empty() {
+        return Ok(0);
+    }
+    let db = s.db();
+    let loaded_textures: HashSet<Guid> = s.textures.read().unwrap().keys().copied().collect();
+    let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock().unwrap().clone();
+    let mut texture_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut audio_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut seen_assets: HashSet<Guid> = HashSet::new();
+    let mut yaml_roots: Vec<PathBuf> = Vec::new();
+    let mut all_guids: HashSet<Guid> = HashSet::new();
+
+    for raw in raw_guids {
+        let Some(guid) = Guid::parse(raw) else {
+            continue;
+        };
+        all_guids.insert(guid);
+        let Some(asset) = db.by_guid(guid) else {
+            continue;
+        };
+        if !asset.file.is_file() {
+            continue;
+        }
+        let kind = asset_kind(&asset.path);
+        let is_scripted = effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
+        match kind {
+            "texture" => {
+                if !loaded_textures.contains(&guid) && !is_scripted && seen_assets.insert(guid) {
+                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    texture_assets.push((asset.file.clone(), meta));
+                }
+            }
+            "audio" => {
+                if !loaded_audio.contains(&guid) && seen_assets.insert(guid) {
+                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    audio_assets.push((asset.file.clone(), meta));
+                }
+            }
+            _ => {
+                if crate::scene_prefetch::is_scannable_yaml_extension(&asset.file) {
+                    yaml_roots.push(asset.file.clone());
+                }
+            }
+        }
+    }
+
+    if !yaml_roots.is_empty() {
+        let discovered =
+            crate::scene_prefetch::discover_referenced_guids_from_roots(&yaml_roots, |g| {
+                db.by_guid(g).map(|a| a.file.clone())
+            });
+        for &guid in &discovered.all {
+            all_guids.insert(guid);
+            let Some(asset) = db.by_guid(guid) else {
+                continue;
+            };
+            if !asset.file.is_file() {
+                continue;
+            }
+            let kind = asset_kind(&asset.path);
+            let is_scripted =
+                effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
+            match kind {
+                "texture" => {
+                    if !loaded_textures.contains(&guid) && !is_scripted && seen_assets.insert(guid)
+                    {
+                        let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                        texture_assets.push((asset.file.clone(), meta));
+                    }
+                }
+                "audio" => {
+                    if !loaded_audio.contains(&guid) && seen_assets.insert(guid) {
+                        let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                        audio_assets.push((asset.file.clone(), meta));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let referenced_atlases: Vec<Guid> = with_atlas_index(s, |idx| idx.referenced_by(&all_guids));
+    let has_unpacked_atlas = if referenced_atlases.is_empty() {
+        false
+    } else {
+        let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+        let cancelled = guard.as_ref().is_some_and(|set| set.cancelled.is_some());
+        !cancelled
+            && referenced_atlases
+                .iter()
+                .any(|g| !guard.as_ref().is_some_and(|set| set.contains(*g)))
+    };
+
+    if texture_assets.len() <= 1 && audio_assets.len() <= 1 && !has_unpacked_atlas {
+        return Ok(0);
+    }
+
+    let generation = s.scene_prefetch.lock().unwrap().begin_generation();
+    prefetch_discovered_batch(
+        s,
+        generation,
+        None,
+        &[],
+        &texture_assets,
+        &audio_assets,
+        &referenced_atlases,
+        &all_guids,
+    );
+    Ok(generation)
+}
+
+/// Runs parallel native pre-warming for a scene or asset load batch on `prefetch_pool()`.
+#[allow(clippy::too_many_arguments)]
+fn prefetch_discovered_batch(
+    s: &RuntimeState,
+    generation: u64,
+    scene_file: Option<&Path>,
+    large_yaml_files: &[PathBuf],
+    texture_assets: &[(PathBuf, PathBuf)],
+    audio_assets: &[(PathBuf, PathBuf)],
+    referenced_atlases: &[Guid],
+    discovered_set: &HashSet<Guid>,
+) {
+    use rayon::prelude::*;
     let tex_importer = texture_importer(s);
     let aud_importer = s.audio_importer.read().unwrap().clone();
     let gpu_bc = GPU_BC.load(std::sync::atomic::Ordering::Relaxed);
 
     crate::scene_prefetch::prefetch_pool().install(|| {
         rayon::scope(|scope| {
-            scope.spawn(|_| {
-                prefetch_yaml_document(s, generation, &scene_file);
-            });
+            if let Some(scene_file) = scene_file {
+                scope.spawn(|_| {
+                    prefetch_yaml_document(s, generation, scene_file);
+                });
+            }
             if !audio_assets.is_empty() {
                 scope.spawn(|_| {
                     audio_assets.par_iter().for_each(|(file, meta)| {
@@ -3806,7 +3960,7 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
                     if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
                         return;
                     }
-                    ensure_play_mode_atlases(s, &referenced_atlases);
+                    ensure_play_mode_atlases(s, referenced_atlases);
                     if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
                         return;
                     }
@@ -3815,7 +3969,7 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
                         let atlas_guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
                         if let Some(set) = atlas_guard.as_ref() {
                             let discovered_u128: HashSet<u128> =
-                                discovered.all.iter().map(|g| g.0).collect();
+                                discovered_set.iter().map(|g| g.0).collect();
                             let ref_set: HashSet<Guid> =
                                 referenced_atlases.iter().copied().collect();
                             let mut seen_blobs = HashSet::new();
@@ -3923,7 +4077,6 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
             tracing::warn!("cannot save the audio metadata cache after prefetch: {e:#}");
         }
     }
-    Ok((generation, preload_guids, warm_prefabs))
 }
 
 /// Whether `upload_imported` will require CPU mip pixel buffers (`ensure_mips`) for `texture`.

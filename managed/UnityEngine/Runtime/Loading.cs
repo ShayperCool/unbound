@@ -1164,17 +1164,32 @@ namespace Unbound.Runtime
             {
                 prefetchGen = Native.PrefetchSceneAssets(key).Generation;
             }
-            try { LoadPrepared(scene, ReadDocuments(scene), beforeAwake); }
+            AssetDatabaseRuntime.EnterPrefetchScope();
+            bool inScope = true;
+            try
+            {
+                var documents = ReadDocuments(scene);
+                LoadPrepared(scene, documents, beforeAwake, onBuilt: () =>
+                {
+                    if (inScope)
+                    {
+                        AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
+                        prefetchGen = 0;
+                        inScope = false;
+                    }
+                });
+            }
             finally
             {
-                if (prefetchGen != 0 && Native.IsReady) Native.ClearScenePrefetch(prefetchGen);
+                if (inScope) AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
             }
         }
 
-        internal static void LoadPrepared(SceneData scene, List<YDocument> documents, Action beforeAwake = null)
+        internal static void LoadPrepared(SceneData scene, List<YDocument> documents, Action beforeAwake = null, Action onBuilt = null)
         {
             if (documents == null) return;
             var file = BuildPrepared(scene, documents);
+            onBuilt?.Invoke();
 
             // 6000.0 RuntimeInitializeOnLoadMethod: the initial scene is loaded before
             // BeforeSceneLoad, but its scripts have not awakened. Runtime-created objects
@@ -1657,6 +1672,18 @@ namespace Unbound.Runtime
 
         internal static bool IsFileLoaded(string guid) => !string.IsNullOrEmpty(guid) && s_Files.ContainsKey(guid);
 
+        static int s_PrefetchDepth;
+
+        internal static int PrefetchDepth => s_PrefetchDepth;
+
+        internal static void EnterPrefetchScope() => s_PrefetchDepth++;
+
+        internal static void ExitPrefetchScope(ulong generation)
+        {
+            if (s_PrefetchDepth > 0) s_PrefetchDepth--;
+            if (generation != 0 && Native.IsReady) Native.ClearScenePrefetch(generation);
+        }
+
         internal static LoadedFile LoadFile(string guid)
         {
             if (ScriptedImporterArtifactCache.IsRecording && !string.IsNullOrEmpty(guid))
@@ -1675,6 +1702,8 @@ namespace Unbound.Runtime
                 return null;
             }
             bool read = false;
+            ulong assetPrefetchGen = 0;
+            bool enteredAssetPrefetch = false;
             try
             {
                 AssetInfo info;
@@ -1692,6 +1721,15 @@ namespace Unbound.Runtime
                 // extension's own importer imports it (ScriptedImports.ImportsAsset).
                 if (info.Kind == "scripted" && !ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
                     info.Kind = info.ListedKind;
+                if (Application.isPlaying
+                    && Native.IsReady
+                    && s_PrefetchDepth == 0
+                    && (info.Kind == "prefab" || info.Kind == "yaml"))
+                {
+                    assetPrefetchGen = Native.PrefetchAsset(guid);
+                    EnterPrefetchScope();
+                    enteredAssetPrefetch = true;
+                }
                 LoadedFile file = null;
                 // Published as soon as its objects exist, so cyclic references between assets
                 // resolve (to objects whose data is read right after).
@@ -1818,6 +1856,7 @@ namespace Unbound.Runtime
             }
             finally
             {
+                if (enteredAssetPrefetch) ExitPrefetchScope(assetPrefetchGen);
                 s_Loading.Remove(guid);
                 // What waited for the file runs once it is read whole (not after a failed read);
                 // one that fails does not keep the others from running.

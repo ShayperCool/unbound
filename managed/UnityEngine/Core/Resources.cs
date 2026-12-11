@@ -80,11 +80,40 @@ namespace UnityEngine
         {
             if (path == null) throw new ArgumentNullException(nameof(path));
             if (systemTypeInstance == null) throw new ArgumentNullException(nameof(systemTypeInstance));
-            var result = new List<Object>();
-            foreach (var entry in Find(path, folder: true))
-                foreach (var obj in AssetDatabaseRuntime.LoadAll(entry.Guid))
-                    if (systemTypeInstance.IsInstanceOfType(obj) && !(obj is Component) && !AssetDatabaseRuntime.IsTakePreview(obj)) result.Add(obj);
-            return result.ToArray();
+            var entries = Find(path, folder: true);
+            ulong prefetchGen = 0;
+            bool enteredPrefetch = false;
+            if (Application.isPlaying
+                && Native.IsReady
+                && AssetDatabaseRuntime.PrefetchDepth == 0
+                && entries.Count > 0)
+            {
+                List<string> unloaded = null;
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var guid = entries[i].Guid;
+                    if (!string.IsNullOrEmpty(guid) && !AssetDatabaseRuntime.IsFileLoaded(guid))
+                        (unloaded ??= new List<string>(entries.Count)).Add(guid);
+                }
+                if (unloaded != null && unloaded.Count > 0)
+                {
+                    prefetchGen = Native.PrefetchAssets(unloaded);
+                    AssetDatabaseRuntime.EnterPrefetchScope();
+                    enteredPrefetch = true;
+                }
+            }
+            try
+            {
+                var result = new List<Object>();
+                foreach (var entry in entries)
+                    foreach (var obj in AssetDatabaseRuntime.LoadAll(entry.Guid))
+                        if (systemTypeInstance.IsInstanceOfType(obj) && !(obj is Component) && !AssetDatabaseRuntime.IsTakePreview(obj)) result.Add(obj);
+                return result.ToArray();
+            }
+            finally
+            {
+                if (enteredPrefetch) AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
+            }
         }
 
         public static Object[] LoadAll(string path) => LoadAll(path, typeof(Object));
