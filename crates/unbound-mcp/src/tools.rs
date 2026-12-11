@@ -82,6 +82,73 @@ fn color_schema() -> Value {
     })
 }
 
+fn strict_vec3_schema() -> Value {
+    json!({
+        "description": "[x, y, z] array or {x, y, z} object.",
+        "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" }
+                },
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn strict_color_schema() -> Value {
+    json!({
+        "description": "Color as [r, g, b, a?], {r, g, b, a?}, or '#RRGGBB[AA]'.",
+        "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 4 },
+            {
+                "type": "object",
+                "properties": {
+                    "r": { "type": "number" },
+                    "g": { "type": "number" },
+                    "b": { "type": "number" },
+                    "a": { "type": "number" }
+                },
+                "additionalProperties": false
+            },
+            { "type": "string" }
+        ]
+    })
+}
+
+fn strict_rect_schema() -> Value {
+    json!({
+        "description": "Normalized viewport rect as {x, y, width, height} or [x, y, width, height].",
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "number", "exclusiveMinimum": 0 },
+                    "height": { "type": "number", "exclusiveMinimum": 0 }
+                },
+                "additionalProperties": false
+            },
+            { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+        ]
+    })
+}
+
+fn strict_culling_mask_schema() -> Value {
+    json!({
+        "description": "Layer bitmask integer (-1 = Everything, 0 = Nothing) or array of layer names/indices.",
+        "oneOf": [
+            { "type": "integer" },
+            { "type": "array", "items": layer_schema() }
+        ]
+    })
+}
+
 fn layer_schema() -> Value {
     json!({
         "description": "Layer index (0..31) or layer name string.",
@@ -2589,6 +2656,293 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             }),
             &["path"],
         ),
+        // ── Section 21: NavMesh & Navigation ──────────────────────────────────────────────────
+        main_tool(
+            "navmesh_bake",
+            "Bakes scene NavMesh using Unbound's Recast/NavMesh builder with optional agent radius/height/slope/stepHeight overrides, optionally persists NavMesh.asset, and returns tile/polygon/vertex/bounds stats.",
+            json!({
+                "scene": { "type": "string", "description": "Optional open scene selector (path, name, index, or 'handle:<id>'). Defaults to active scene." },
+                "rootId": { "type": "string", "description": "Optional GameObject handle to restrict source collection to a subtree." },
+                "collectGeometry": { "type": "string", "enum": ["RenderMeshes", "PhysicsColliders"], "default": "RenderMeshes" },
+                "staticOnly": { "type": "boolean", "default": false, "description": "If true, only include GameObjects marked NavigationStatic." },
+                "layerMask": { "type": "integer", "default": -1 },
+                "defaultArea": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 31 }, { "type": "string" }], "default": 0 },
+                "agentTypeID": { "type": "integer", "description": "Agent type ID from ProjectSettings/NavMeshAreas.asset (default 0)." },
+                "agentTypeName": { "type": "string", "description": "Agent type name from ProjectSettings/NavMeshAreas.asset." },
+                "agentRadius": { "type": "number", "exclusiveMinimum": 0 },
+                "agentHeight": { "type": "number", "exclusiveMinimum": 0 },
+                "agentSlope": { "type": "number", "minimum": 0, "maximum": 60 },
+                "agentClimb": { "type": "number", "minimum": 0 },
+                "stepHeight": { "type": "number", "minimum": 0, "description": "Alias for agentClimb." },
+                "minRegionArea": { "type": "number", "minimum": 0 },
+                "voxelSize": { "type": "number", "exclusiveMinimum": 0 },
+                "tileSize": { "type": "integer", "minimum": 16 },
+                "buildHeightMesh": { "type": "boolean" },
+                "bounds": {
+                    "type": "object",
+                    "properties": {
+                        "center": strict_vec3_schema(),
+                        "size": strict_vec3_schema()
+                    },
+                    "required": ["size"],
+                    "additionalProperties": false
+                },
+                "markups": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "rootId": { "type": "string" },
+                            "area": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 31 }, { "type": "string" }] },
+                            "ignoreFromBuild": { "type": "boolean" },
+                            "applyToChildren": { "type": "boolean", "default": true }
+                        },
+                        "required": ["rootId"],
+                        "additionalProperties": false
+                    }
+                },
+                "clearExisting": { "type": "boolean", "default": true },
+                "saveAsset": { "type": "boolean", "description": "Persist NavMeshData to <SceneDir>/<SceneName>/NavMesh.asset or 'assetPath' in Edit mode." },
+                "assetPath": { "type": "string", "description": "Optional explicit Assets/.../*.asset output path." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "navmesh_clear",
+            "Clears baked NavMesh data from the live NavMesh world (and optionally deletes the persisted NavMesh.asset file).",
+            json!({
+                "scene": { "type": "string", "description": "Optional open scene selector." },
+                "all": { "type": "boolean", "default": true, "description": "Clear all live NavMeshData instances across scenes." },
+                "deleteAsset": { "type": "boolean", "default": false, "description": "Also delete the scene's NavMesh.asset (or explicit assetPath)." },
+                "assetPath": { "type": "string", "description": "Optional explicit Assets/.../*.asset path to delete when deleteAsset is true." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "navmesh_settings_get",
+            "Reads ProjectSettings/NavMeshAreas.asset (NavMesh area names/costs and agent type bake settings).",
+            json!({
+                "includeUnnamedAreas": { "type": "boolean", "default": false }
+            }),
+            &[],
+        ),
+        main_tool(
+            "navmesh_settings_set",
+            "Updates ProjectSettings/NavMeshAreas.asset (area names/costs, agent type bake settings, and agent additions/removals) in Unity YAML format.",
+            json!({
+                "areas": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": { "type": "integer", "minimum": 0, "maximum": 31 },
+                            "name": { "type": "string" },
+                            "cost": { "type": "number", "exclusiveMinimum": 0 }
+                        },
+                        "required": ["index"],
+                        "additionalProperties": false
+                    }
+                },
+                "agents": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "agentTypeID": { "type": "integer" },
+                            "name": { "type": "string" },
+                            "create": { "type": "boolean", "default": false },
+                            "agentRadius": { "type": "number", "exclusiveMinimum": 0 },
+                            "agentHeight": { "type": "number", "exclusiveMinimum": 0 },
+                            "agentSlope": { "type": "number", "minimum": 0, "maximum": 60 },
+                            "agentClimb": { "type": "number", "minimum": 0 },
+                            "stepHeight": { "type": "number", "minimum": 0 },
+                            "ledgeDropHeight": { "type": "number", "minimum": 0 },
+                            "maxJumpAcrossDistance": { "type": "number", "minimum": 0 },
+                            "minRegionArea": { "type": "number", "minimum": 0 },
+                            "overrideVoxelSize": { "type": "boolean" },
+                            "voxelSize": { "type": "number", "exclusiveMinimum": 0 },
+                            "overrideTileSize": { "type": "boolean" },
+                            "tileSize": { "type": "integer", "minimum": 16 },
+                            "buildHeightMesh": { "type": "boolean" },
+                            "maxJobWorkers": { "type": "integer", "minimum": 0 },
+                            "preserveTilesOutsideBounds": { "type": "boolean" }
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "removeAgentTypeIDs": { "type": "array", "items": { "type": "integer" } },
+                "includeUnnamedAreas": { "type": "boolean", "default": false }
+            }),
+            &[],
+        ),
+        main_tool(
+            "navmesh_query",
+            "Queries the live NavMesh in Edit or Play Mode: 'sample_position' (NavMesh.SamplePosition), 'calculate_path' (NavMesh.CalculatePath returning status + corners), 'raycast', or 'find_closest_edge'.",
+            json!({
+                "operation": { "type": "string", "enum": ["sample_position", "calculate_path", "raycast", "find_closest_edge"] },
+                "position": strict_vec3_schema(),
+                "sourcePosition": strict_vec3_schema(),
+                "targetPosition": strict_vec3_schema(),
+                "maxDistance": { "type": "number", "exclusiveMinimum": 0, "default": 2.0 },
+                "areaMask": { "type": "integer", "default": -1 },
+                "agentTypeID": { "type": "integer" }
+            }),
+            &["operation"],
+        ),
+        // ── Section 22: ScriptableObject Asset CRUD ───────────────────────────────────────────
+        main_tool(
+            "scriptable_object_create",
+            "Instantiates any concrete ScriptableObject subclass (built-in or user-compiled script), optionally initializes serialized fields, saves Assets/.../*.asset in Unity YAML with .meta, and returns path + GUID.",
+            json!({
+                "typeName": { "type": "string", "description": "Full or short ScriptableObject C# type name." },
+                "path": { "type": "string", "description": "Destination asset path under Assets/ ending in '.asset'." },
+                "fields": { "type": "object", "description": "Optional map of serialized field names/paths to initial values." },
+                "overwrite": { "type": "boolean", "default": false }
+            }),
+            &["typeName", "path"],
+        ),
+        main_tool(
+            "scriptable_object_get",
+            "Inspects serialized fields (primitives, enums, vectors, colors, arrays/lists, nested [Serializable] structs/classes, object references) of a ScriptableObject .asset.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative asset path under Assets/." },
+                "guid": { "type": "string", "description": "32-char asset GUID (alternative to path)." },
+                "field": { "type": "string", "description": "Optional specific serialized field/propertyPath to inspect." },
+                "includeHidden": { "type": "boolean", "default": false }
+            }),
+            &[],
+        ),
+        main_tool(
+            "scriptable_object_set",
+            "Atomically patches serialized fields on a ScriptableObject .asset with Undo, EditorUtility.SetDirty, and AssetDatabase.SaveAssets.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative asset path under Assets/." },
+                "guid": { "type": "string", "description": "32-char asset GUID (alternative to path)." },
+                "fields": { "type": "object", "description": "Map of serialized field names/propertyPaths to new values." },
+                "save": { "type": "boolean", "default": true },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["fields"],
+        ),
+        // ── Section 23: Material & Shader Authoring ───────────────────────────────────────────
+        main_tool(
+            "material_create",
+            "Creates a new .mat asset under Assets/ using a named or project shader with optional initial properties, keywords, renderQueue, and instancing flags in Unity YAML + .meta.",
+            json!({
+                "path": { "type": "string", "description": "Destination path under Assets/ ending in '.mat'." },
+                "shader": { "type": "string", "default": "Standard", "description": "Shader name (e.g. 'Standard', 'Universal Render Pipeline/Lit', 'Sprites/Default', 'Unlit/Color') or Assets/.../*.shader path." },
+                "properties": { "type": "object", "description": "Optional map of shader property names to values (colors, floats, ints, vectors, or texture paths/GUIDs/{texture, scale?, offset?})." },
+                "keywords": { "type": "array", "items": { "type": "string" } },
+                "renderQueue": { "type": "integer", "minimum": -1, "maximum": 5000 },
+                "enableInstancing": { "type": "boolean" },
+                "doubleSidedGI": { "type": "boolean" },
+                "overwrite": { "type": "boolean", "default": false }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "material_get",
+            "Inspects a Material's shader, renderQueue, enableInstancing, doubleSidedGI, enabledKeywords, and all active shader properties (colors, floats/ranges, ints, vectors, textures + scale/offset).",
+            json!({
+                "path": { "type": "string", "description": "Material asset path under Assets/ or Packages/." },
+                "guid": { "type": "string", "description": "32-char Material asset GUID." },
+                "id": { "type": "string", "description": "Material, Renderer, or GameObject handle." },
+                "includeHidden": { "type": "boolean", "default": false }
+            }),
+            &[],
+        ),
+        main_tool(
+            "material_set",
+            "Atomically updates a Material's shader, shader properties (textures by path/GUID + scale/offset, colors, floats, ints, vectors), keywords, renderQueue, enableInstancing, and doubleSidedGI with Undo + YAML save.",
+            json!({
+                "path": { "type": "string", "description": "Material asset path under Assets/." },
+                "guid": { "type": "string", "description": "32-char Material asset GUID." },
+                "id": { "type": "string", "description": "Material, Renderer, or GameObject handle." },
+                "shader": { "type": "string", "description": "New shader name or Assets/.../*.shader path." },
+                "properties": { "type": "object", "description": "Map of shader property names to values." },
+                "keywords": { "type": "array", "items": { "type": "string" }, "description": "Full replacement keyword list (mutually exclusive with enableKeywords/disableKeywords)." },
+                "enableKeywords": { "type": "array", "items": { "type": "string" } },
+                "disableKeywords": { "type": "array", "items": { "type": "string" } },
+                "renderQueue": { "type": "integer", "minimum": -1, "maximum": 5000 },
+                "enableInstancing": { "type": "boolean" },
+                "doubleSidedGI": { "type": "boolean" },
+                "save": { "type": "boolean", "default": true },
+                "undoGroupName": { "type": "string" }
+            }),
+            &[],
+        ),
+        main_tool(
+            "shader_list",
+            "Lists available built-in and project shaders with optional substring filter.",
+            json!({
+                "filter": { "type": "string", "description": "Case-insensitive substring filter on shader name or asset path." },
+                "includeHidden": { "type": "boolean", "default": false },
+                "includeBuiltIn": { "type": "boolean", "default": true },
+                "includeProject": { "type": "boolean", "default": true },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 }
+            }),
+            &[],
+        ),
+        // ── Section 24: Camera & Light Inspection/Config + Undo/Redo Control ──────────────────
+        main_tool(
+            "light_configure",
+            "One-call read/write configuration for a Light component (type, color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias, cullingMask, lightmapBakeType) with Undo.",
+            json!({
+                "id": { "type": "string", "description": "GameObject or Light component handle." },
+                "type": { "oneOf": [{ "type": "string", "enum": ["Spot", "Directional", "Point", "Area", "Rectangle", "Disc", "Pyramid", "Box", "Tube"] }, { "type": "integer", "minimum": 0 }] },
+                "color": strict_color_schema(),
+                "intensity": { "type": "number", "minimum": 0 },
+                "range": { "type": "number", "minimum": 0 },
+                "spotAngle": { "type": "number", "minimum": 1, "maximum": 179 },
+                "shadows": { "oneOf": [{ "type": "string", "enum": ["None", "Hard", "Soft"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "shadowStrength": { "type": "number", "minimum": 0, "maximum": 1 },
+                "shadowBias": { "type": "number", "minimum": 0, "maximum": 2 },
+                "cullingMask": strict_culling_mask_schema(),
+                "lightmapBakeType": { "oneOf": [{ "type": "string", "enum": ["Realtime", "Baked", "Mixed"] }, { "type": "integer", "enum": [1, 2, 4] }] },
+                "enabled": { "type": "boolean" },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "camera_configure",
+            "One-call read/write configuration for a Camera component (clearFlags, backgroundColor, fieldOfView, orthographic, orthographicSize, nearClipPlane, farClipPlane, depth, cullingMask, rect, allowHDR, allowMSAA) with Undo.",
+            json!({
+                "id": { "type": "string", "description": "GameObject or Camera component handle." },
+                "clearFlags": { "oneOf": [{ "type": "string", "enum": ["Skybox", "Color", "SolidColor", "Depth", "Nothing"] }, { "type": "integer", "minimum": 1, "maximum": 4 }] },
+                "backgroundColor": strict_color_schema(),
+                "fieldOfView": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
+                "orthographic": { "type": "boolean" },
+                "orthographicSize": { "type": "number", "exclusiveMinimum": 0 },
+                "nearClipPlane": { "type": "number", "exclusiveMinimum": 0 },
+                "farClipPlane": { "type": "number", "exclusiveMinimum": 0 },
+                "depth": { "type": "number" },
+                "cullingMask": strict_culling_mask_schema(),
+                "rect": strict_rect_schema(),
+                "allowHDR": { "type": "boolean" },
+                "allowMSAA": { "type": "boolean" },
+                "enabled": { "type": "boolean" },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "undo_redo",
+            "Performs 'undo' or 'redo' for 1 or N steps and returns the updated Undo/Redo stack summary.",
+            json!({
+                "action": { "type": "string", "enum": ["undo", "redo"] },
+                "steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 1 }
+            }),
+            &["action"],
+        ),
+        main_tool(
+            "undo_history_get",
+            "Inspects current Undo and Redo group names, stack depths, and active explicit Undo group state.",
+            json!({
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+            }),
+            &[],
+        ),
     ]
 }
 
@@ -2612,9 +2966,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn tool_catalog_has_117_unique_valid_schemas() {
+    fn tool_catalog_has_133_unique_valid_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 117, "expected 117 MCP tools");
+        assert_eq!(tools.len(), 133, "expected 133 MCP tools");
 
         let mut seen = HashSet::new();
         for tool in tools {
@@ -2781,6 +3135,41 @@ mod tests {
             "prefab_unpack",
             "scene_validate",
             "asset_dependencies",
+        ];
+        for name in expected {
+            let def = all_tools()
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool definition '{name}'"));
+            assert_strict_object_schemas(name, &def.input_schema);
+            let serialized = serde_json::to_string(&def.input_schema).unwrap();
+            assert!(
+                serialized.len() < 8_000,
+                "tool '{name}' schema too large: {} bytes",
+                serialized.len()
+            );
+        }
+    }
+
+    #[test]
+    fn navmesh_so_materials_camera_light_undo_tools_have_strict_compact_schemas() {
+        let expected = [
+            "navmesh_bake",
+            "navmesh_clear",
+            "navmesh_settings_get",
+            "navmesh_settings_set",
+            "navmesh_query",
+            "scriptable_object_create",
+            "scriptable_object_get",
+            "scriptable_object_set",
+            "material_create",
+            "material_get",
+            "material_set",
+            "shader_list",
+            "light_configure",
+            "camera_configure",
+            "undo_redo",
+            "undo_history_get",
         ];
         for name in expected {
             let def = all_tools()

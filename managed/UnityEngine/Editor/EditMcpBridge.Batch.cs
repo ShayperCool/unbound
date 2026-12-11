@@ -41,6 +41,7 @@ namespace Unbound.Runtime
             "undo_end_group",
             "undo",
             "redo",
+            "undo_redo",
         };
 
         static JsonNode HandleBatchExecute(JsonElement args)

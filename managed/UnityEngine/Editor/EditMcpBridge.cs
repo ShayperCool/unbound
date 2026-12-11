@@ -332,6 +332,30 @@ namespace Unbound.Runtime
             "scene_validate" => HandleSceneValidate(args),
             "asset_dependencies" => HandleAssetDependencies(args),
 
+            // Section 21 — NavMesh & Navigation
+            "navmesh_bake" => HandleNavMeshBake(args),
+            "navmesh_clear" => HandleNavMeshClear(args),
+            "navmesh_settings_get" => HandleNavMeshSettingsGet(args),
+            "navmesh_settings_set" => HandleNavMeshSettingsSet(args),
+            "navmesh_query" => HandleNavMeshQuery(args),
+
+            // Section 22 — ScriptableObject Asset CRUD
+            "scriptable_object_create" => HandleScriptableObjectCreate(args),
+            "scriptable_object_get" => HandleScriptableObjectGet(args),
+            "scriptable_object_set" => HandleScriptableObjectSet(args),
+
+            // Section 23 — Material & Shader Authoring
+            "material_create" => HandleMaterialCreate(args),
+            "material_get" => HandleMaterialGet(args),
+            "material_set" => HandleMaterialSet(args),
+            "shader_list" => HandleShaderList(args),
+
+            // Section 24 — Camera & Light Inspection/Configuration + Undo/Redo Control
+            "light_configure" => HandleLightConfigure(args),
+            "camera_configure" => HandleCameraConfigure(args),
+            "undo_redo" => HandleUndoRedo(args),
+            "undo_history_get" => HandleUndoHistoryGet(args),
+
             _ => throw new McpError("unknown_tool", $"Unknown managed MCP tool '{tool}'."),
         };
 

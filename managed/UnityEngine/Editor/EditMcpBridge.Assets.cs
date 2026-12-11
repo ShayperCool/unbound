@@ -649,9 +649,15 @@ namespace Unbound.Runtime
             {
                 string next = current + "/" + parts[i];
                 if (!AssetDatabase.IsValidFolder(next))
+                {
                     guid = AssetDatabase.CreateFolder(current, parts[i]);
+                    if (string.IsNullOrEmpty(guid) && !Native.IsReady && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                        Directory.CreateDirectory(Path.Combine(ProjectInfo.ProjectPath, next));
+                }
                 else
+                {
                     guid = AssetDatabase.AssetPathToGUID(next);
+                }
                 current = next;
             }
             return guid;

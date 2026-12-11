@@ -2303,5 +2303,588 @@ namespace UnityEngine.Tests
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
+
+        public enum Wave5Difficulty
+        {
+            Easy = 0,
+            Normal = 1,
+            Hard = 2,
+        }
+
+        [Serializable]
+        public struct Wave5NestedStats
+        {
+            public float multiplier;
+            public int maxWave;
+        }
+
+        public sealed class McpWave5TestConfig : ScriptableObject
+        {
+            public string title = "DefaultTitle";
+            public int level = 1;
+            public bool hardcore = false;
+            public Wave5Difficulty difficulty = Wave5Difficulty.Normal;
+            public Vector3 spawnPoint = Vector3.zero;
+            public Color themeColor = Color.white;
+            public string[] tags = new[] { "alpha" };
+            public Wave5NestedStats nested = new Wave5NestedStats { multiplier = 1.0f, maxWave = 5 };
+            public Material themeMaterial;
+        }
+
+        [Fact]
+        public void NavMeshScriptableObjectsMaterialsCameraLightAndUndoToolsEndToEnd()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound_mcp_wave5_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "ProjectSettings"));
+
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool prevReadOnly = ProjectInfo.ReadOnly;
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+
+            NavMeshAreas.Ensure();
+            var prevAreaNames = (string[])NavMeshAreas.Names.Clone();
+            var prevAreaCosts = (float[])NavMeshAreas.Costs.Clone();
+            var prevAgents = new List<(string Name, UnityEngine.AI.NavMeshBuildSettings Settings)>(NavMeshAreas.Agents);
+
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.ReadOnly = false;
+                EditorSession.IsPlaying = false;
+                EditorSession.InteractiveEditMode = true;
+                AssetDatabase.Invalidate();
+                Undo.ClearAll();
+
+                // Seed a custom project shader file and register test shaders in standalone mode.
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets", "Shaders"));
+                const string wave5ShaderSrc = @"Shader ""Custom/Wave5Test"" {
+                    Properties {
+                        _MainTex (""Albedo (RGB)"", 2D) = ""white"" {}
+                        _Color (""Color"", Color) = (1, 1, 1, 1)
+                        _Metallic (""Metallic"", Range(0, 1)) = 0.0
+                        _Glossiness (""Smoothness"", Range(0, 1)) = 0.5
+                    }
+                    SubShader { Pass { } }
+                }";
+                const string wave5AltSrc = @"Shader ""Custom/Wave5Unlit"" {
+                    Properties { _Color (""Color"", Color) = (1, 1, 1, 1) }
+                    SubShader { Pass { } }
+                }";
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Shaders", "Wave5Custom.shader"), wave5ShaderSrc);
+                var wave5Shader = ShaderUtil.CreateShaderAsset(wave5ShaderSrc);
+                var wave5AltShader = ShaderUtil.CreateShaderAsset(wave5AltSrc);
+                AssetDatabase.ImportAsset("Assets/Shaders/Wave5Custom.shader", ImportAssetOptions.ForceUpdate);
+
+                // ── 1. navmesh_settings_get / navmesh_settings_set ────────────────────────────
+                using var nmGet0 = Exec("navmesh_settings_get", new { });
+                Assert.True(nmGet0.RootElement.GetProperty("ok").GetBoolean(), nmGet0.RootElement.ToString());
+                Assert.True(nmGet0.RootElement.GetProperty("result").GetProperty("agents").GetArrayLength() >= 1);
+
+                using var nmSet = Exec("navmesh_settings_set", new
+                {
+                    areas = new object[]
+                    {
+                        new { index = 3, name = "Mud", cost = 3.5f },
+                        new { index = 2, cost = 2.5f },
+                    },
+                    agents = new object[]
+                    {
+                        new { agentTypeID = 0, agentRadius = 0.5f, agentHeight = 2.0f, agentSlope = 45.0f, stepHeight = 0.4f },
+                        new { name = "Ogre", create = true, agentRadius = 1.2f, agentHeight = 3.0f, agentSlope = 35.0f, stepHeight = 0.9f },
+                    },
+                });
+                Assert.True(nmSet.RootElement.GetProperty("ok").GetBoolean(), nmSet.RootElement.ToString());
+                var nmSetRes = nmSet.RootElement.GetProperty("result");
+                Assert.True(nmSetRes.GetProperty("exists").GetBoolean());
+                Assert.Contains(nmSetRes.GetProperty("areas").EnumerateArray(),
+                    a => a.GetProperty("index").GetInt32() == 3
+                        && a.GetProperty("name").GetString() == "Mud"
+                        && MathF.Abs(a.GetProperty("cost").GetSingle() - 3.5f) < 1e-4f);
+                Assert.Contains(nmSetRes.GetProperty("agents").EnumerateArray(),
+                    ag => ag.GetProperty("name").GetString() == "Ogre"
+                        && MathF.Abs(ag.GetProperty("agentRadius").GetSingle() - 1.2f) < 1e-4f
+                        && MathF.Abs(ag.GetProperty("stepHeight").GetSingle() - 0.9f) < 1e-4f);
+                string navAreasYaml = File.ReadAllText(Path.Combine(tempDir, "ProjectSettings", "NavMeshAreas.asset"));
+                Assert.Contains("NavMeshProjectSettings:", navAreasYaml);
+                Assert.Contains("name: Mud", navAreasYaml);
+                Assert.Contains("- Ogre", navAreasYaml);
+
+                // Edge cases: cannot rename built-in area 0 or remove agentTypeID 0.
+                using var badRename = Exec("navmesh_settings_set", new { areas = new object[] { new { index = 0, name = "Renamed" } } });
+                Assert.False(badRename.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badRename.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var badRemove = Exec("navmesh_settings_set", new { removeAgentTypeIDs = new[] { 0 } });
+                Assert.False(badRemove.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badRemove.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // ── 2. navmesh_bake / navmesh_query / navmesh_clear ───────────────────────────
+                CleanupOpenScenes();
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+
+                using var floorRes = Exec("gameobject_create", new
+                {
+                    name = "WalkableFloor",
+                    primitive = "Plane",
+                    position = new[] { 0f, 0f, 0f },
+                    localScale = new[] { 2f, 1f, 2f }, // 20x20m walkable area (-10..10 on X & Z)
+                });
+                Assert.True(floorRes.RootElement.GetProperty("ok").GetBoolean());
+
+                using var wallRes = Exec("gameobject_create", new
+                {
+                    name = "CenterWall",
+                    primitive = "Cube",
+                    position = new[] { 0f, 1f, 0f },
+                    localScale = new[] { 1f, 2f, 10f }, // blocks straight line X=-5..5 at Z=0, open around |Z|>5
+                });
+                Assert.True(wallRes.RootElement.GetProperty("ok").GetBoolean());
+
+                using var bakeRes = Exec("navmesh_bake", new
+                {
+                    agentRadius = 0.5f,
+                    agentHeight = 2.0f,
+                    agentSlope = 45.0f,
+                    stepHeight = 0.4f,
+                    saveAsset = true,
+                    assetPath = "Assets/Nav/Wave5NavMesh.asset",
+                });
+                Assert.True(bakeRes.RootElement.GetProperty("ok").GetBoolean(), bakeRes.RootElement.ToString());
+                var br = bakeRes.RootElement.GetProperty("result");
+                Assert.True(br.GetProperty("baked").GetBoolean());
+                Assert.True(br.GetProperty("tileCount").GetInt32() >= 1);
+                Assert.True(br.GetProperty("polygonCount").GetInt32() > 0);
+                Assert.True(br.GetProperty("vertexCount").GetInt32() > 0);
+                Assert.True(br.GetProperty("saved").GetBoolean());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Nav", "Wave5NavMesh.asset")));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Nav", "Wave5NavMesh.asset.meta")));
+
+                // SamplePosition hit on walkable floor vs miss far off-mesh.
+                using var sampleHit = Exec("navmesh_query", new
+                {
+                    operation = "sample_position",
+                    position = new[] { -5f, 0.2f, 0f },
+                    maxDistance = 2.0f,
+                });
+                Assert.True(sampleHit.RootElement.GetProperty("ok").GetBoolean(), sampleHit.RootElement.ToString());
+                Assert.True(sampleHit.RootElement.GetProperty("result").GetProperty("hit").GetBoolean());
+
+                using var sampleMiss = Exec("navmesh_query", new
+                {
+                    operation = "sample_position",
+                    position = new[] { 50f, 0f, 50f },
+                    maxDistance = 1.0f,
+                });
+                Assert.True(sampleMiss.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(sampleMiss.RootElement.GetProperty("result").GetProperty("hit").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, sampleMiss.RootElement.GetProperty("result").GetProperty("position").ValueKind);
+
+                // CalculatePath detours around the center wall (straight distance = 10.0m, detour > 10.5m).
+                using var pathAround = Exec("navmesh_query", new
+                {
+                    operation = "calculate_path",
+                    sourcePosition = new[] { -5f, 0f, 0f },
+                    targetPosition = new[] { 5f, 0f, 0f },
+                });
+                Assert.True(pathAround.RootElement.GetProperty("ok").GetBoolean(), pathAround.RootElement.ToString());
+                var pa = pathAround.RootElement.GetProperty("result");
+                Assert.True(pa.GetProperty("found").GetBoolean());
+                Assert.Equal("PathComplete", pa.GetProperty("status").GetString());
+                Assert.True(pa.GetProperty("cornerCount").GetInt32() >= 3, pa.ToString());
+                Assert.True(pa.GetProperty("totalLength").GetSingle() > 10.5f, pa.ToString());
+
+                // Query must also work in Play mode!
+                EditorSession.IsPlaying = true;
+                try
+                {
+                    using var playQuery = Exec("navmesh_query", new
+                    {
+                        operation = "sample_position",
+                        position = new[] { -5f, 0f, 0f },
+                        maxDistance = 2.0f,
+                    });
+                    Assert.True(playQuery.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.True(playQuery.RootElement.GetProperty("result").GetProperty("hit").GetBoolean());
+                }
+                finally
+                {
+                    EditorSession.IsPlaying = false;
+                }
+
+                // Blocking wall across entire width -> unreachable side gives PathPartial/PathInvalid (not PathComplete).
+                using var fullWall = Exec("gameobject_create", new
+                {
+                    name = "FullWall",
+                    primitive = "Cube",
+                    position = new[] { 0f, 1f, 0f },
+                    localScale = new[] { 1f, 2f, 24f },
+                });
+                using var bakeBlocked = Exec("navmesh_bake", new { saveAsset = false });
+                Assert.True(bakeBlocked.RootElement.GetProperty("ok").GetBoolean());
+                using var blockedPath = Exec("navmesh_query", new
+                {
+                    operation = "calculate_path",
+                    sourcePosition = new[] { -5f, 0f, 0f },
+                    targetPosition = new[] { 5f, 0f, 0f },
+                });
+                Assert.True(blockedPath.RootElement.GetProperty("ok").GetBoolean());
+                Assert.NotEqual("PathComplete", blockedPath.RootElement.GetProperty("result").GetProperty("status").GetString());
+
+                // navmesh_clear clears live world & deletes asset.
+                using var clearRes = Exec("navmesh_clear", new
+                {
+                    all = true,
+                    deleteAsset = true,
+                    assetPath = "Assets/Nav/Wave5NavMesh.asset",
+                });
+                Assert.True(clearRes.RootElement.GetProperty("ok").GetBoolean(), clearRes.RootElement.ToString());
+                Assert.True(clearRes.RootElement.GetProperty("result").GetProperty("cleared").GetBoolean());
+                Assert.True(clearRes.RootElement.GetProperty("result").GetProperty("deletedAsset").GetBoolean());
+                Assert.False(File.Exists(Path.Combine(tempDir, "Assets", "Nav", "Wave5NavMesh.asset")));
+
+                using var sampleAfterClear = Exec("navmesh_query", new
+                {
+                    operation = "sample_position",
+                    position = new[] { -5f, 0f, 0f },
+                    maxDistance = 2.0f,
+                });
+                Assert.False(sampleAfterClear.RootElement.GetProperty("result").GetProperty("hit").GetBoolean());
+
+                // ── 3. shader_list / material_create / material_get / material_set + Undo ─────
+                using var shadersAll = Exec("shader_list", new { });
+                Assert.True(shadersAll.RootElement.GetProperty("ok").GetBoolean());
+                var shaderNames = shadersAll.RootElement.GetProperty("result").GetProperty("shaders")
+                    .EnumerateArray().Select(s => s.GetProperty("name").GetString()).ToHashSet();
+                Assert.Contains("Standard", shaderNames);
+                Assert.Contains("Unlit/Color", shaderNames);
+                Assert.Contains("Custom/Wave5Test", shaderNames);
+                Assert.DoesNotContain(shaderNames, n => n.StartsWith("Hidden/", StringComparison.OrdinalIgnoreCase));
+
+                using var shadersFiltered = Exec("shader_list", new { filter = "Wave5Test" });
+                Assert.Equal(1, shadersFiltered.RootElement.GetProperty("result").GetProperty("returned").GetInt32());
+
+                // Invalid shader fails cleanly without creating file.
+                using var badMat = Exec("material_create", new { path = "Assets/Materials/Bad.mat", shader = "No/Such/Shader" });
+                Assert.False(badMat.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("not_found", badMat.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.False(File.Exists(Path.Combine(tempDir, "Assets", "Materials", "Bad.mat")));
+
+                using var matCreate = Exec("material_create", new
+                {
+                    path = "Assets/Materials/Wave5Hero.mat",
+                    shader = "Custom/Wave5Test",
+                    properties = new Dictionary<string, object>
+                    {
+                        ["_Color"] = new[] { 0.2f, 0.4f, 0.8f, 1.0f },
+                        ["_Metallic"] = 0.75f,
+                        ["_Glossiness"] = 0.6f,
+                    },
+                    keywords = new[] { "_EMISSION" },
+                    renderQueue = 2500,
+                    enableInstancing = true,
+                    doubleSidedGI = true,
+                });
+                Assert.True(matCreate.RootElement.GetProperty("ok").GetBoolean(), matCreate.RootElement.ToString());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Materials", "Wave5Hero.mat")));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Materials", "Wave5Hero.mat.meta")));
+
+                // Duplicate without overwrite rejected.
+                using var dupMat = Exec("material_create", new { path = "Assets/Materials/Wave5Hero.mat", shader = "Custom/Wave5Test" });
+                Assert.False(dupMat.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("already_exists", dupMat.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var matGet = Exec("material_get", new { path = "Assets/Materials/Wave5Hero.mat" });
+                Assert.True(matGet.RootElement.GetProperty("ok").GetBoolean(), matGet.RootElement.ToString());
+                var mg = matGet.RootElement.GetProperty("result");
+                Assert.Equal("Custom/Wave5Test", mg.GetProperty("shader").GetProperty("name").GetString());
+                Assert.Equal(2500, mg.GetProperty("renderQueue").GetInt32());
+                Assert.True(mg.GetProperty("enableInstancing").GetBoolean());
+                Assert.True(mg.GetProperty("doubleSidedGI").GetBoolean());
+                Assert.Contains("_EMISSION", mg.GetProperty("enabledKeywords").EnumerateArray().Select(k => k.GetString()));
+                Assert.Equal(0.75f, mg.GetProperty("properties").GetProperty("_Metallic").GetProperty("value").GetSingle(), 3);
+
+                // material_set with shader switch, color, keywords, scale/offset + Undo rollback!
+                using var matSet = Exec("material_set", new
+                {
+                    path = "Assets/Materials/Wave5Hero.mat",
+                    properties = new Dictionary<string, object>
+                    {
+                        ["_Color"] = new[] { 0.9f, 0.1f, 0.1f, 1.0f },
+                        ["_Metallic"] = 0.25f,
+                        ["_MainTex"] = new { scale = new[] { 2f, 3f }, offset = new[] { 0.5f, 0.25f } },
+                    },
+                    enableKeywords = new[] { "_NORMALMAP" },
+                    disableKeywords = new[] { "_EMISSION" },
+                    renderQueue = 3000,
+                    enableInstancing = false,
+                    undoGroupName = "Edit Wave5Hero Material",
+                });
+                Assert.True(matSet.RootElement.GetProperty("ok").GetBoolean(), matSet.RootElement.ToString());
+                var ms = matSet.RootElement.GetProperty("result");
+                Assert.Equal(3000, ms.GetProperty("renderQueue").GetInt32());
+                Assert.False(ms.GetProperty("enableInstancing").GetBoolean());
+                Assert.Equal(0.25f, ms.GetProperty("properties").GetProperty("_Metallic").GetProperty("value").GetSingle(), 3);
+                Assert.Equal(2f, ms.GetProperty("properties").GetProperty("_MainTex").GetProperty("scale")[0].GetSingle(), 3);
+                Assert.Contains("_NORMALMAP", ms.GetProperty("enabledKeywords").EnumerateArray().Select(k => k.GetString()));
+                Assert.DoesNotContain("_EMISSION", ms.GetProperty("enabledKeywords").EnumerateArray().Select(k => k.GetString()));
+
+                // Undo material_set -> verifies full rollback!
+                using var undoMat = Exec("undo_redo", new { action = "undo", steps = 1 });
+                Assert.True(undoMat.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, undoMat.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+
+                using var matAfterUndo = Exec("material_get", new { path = "Assets/Materials/Wave5Hero.mat" });
+                var mau = matAfterUndo.RootElement.GetProperty("result");
+                Assert.Equal(2500, mau.GetProperty("renderQueue").GetInt32());
+                Assert.True(mau.GetProperty("enableInstancing").GetBoolean());
+                Assert.Equal(0.75f, mau.GetProperty("properties").GetProperty("_Metallic").GetProperty("value").GetSingle(), 3);
+                Assert.Contains("_EMISSION", mau.GetProperty("enabledKeywords").EnumerateArray().Select(k => k.GetString()));
+
+                // Redo material_set -> restores modified values!
+                using var redoMat = Exec("undo_redo", new { action = "redo", steps = 1 });
+                Assert.Equal(1, redoMat.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+                using var matAfterRedo = Exec("material_get", new { path = "Assets/Materials/Wave5Hero.mat" });
+                Assert.Equal(3000, matAfterRedo.RootElement.GetProperty("result").GetProperty("renderQueue").GetInt32());
+
+                // Shader switch + Undo rollback.
+                using var matSwitchShader = Exec("material_set", new
+                {
+                    path = "Assets/Materials/Wave5Hero.mat",
+                    shader = "Custom/Wave5Unlit",
+                    undoGroupName = "Switch Wave5 Shader",
+                });
+                Assert.True(matSwitchShader.RootElement.GetProperty("ok").GetBoolean(), matSwitchShader.RootElement.ToString());
+                Assert.Equal("Custom/Wave5Unlit", matSwitchShader.RootElement.GetProperty("result").GetProperty("shader").GetProperty("name").GetString());
+                using var undoShaderSwitch = Exec("undo_redo", new { action = "undo", steps = 1 });
+                Assert.Equal("Custom/Wave5Test", Exec("material_get", new { path = "Assets/Materials/Wave5Hero.mat" })
+                    .RootElement.GetProperty("result").GetProperty("shader").GetProperty("name").GetString());
+
+                // Clean up temporary test shaders at end via local references (also unregistered in finally).
+                Shader.Unregister(wave5AltShader);
+                Object.DestroyImmediate(wave5AltShader);
+
+                // ── 4. scriptable_object_create / get / set + Undo ────────────────────────────
+                using var badSoType = Exec("scriptable_object_create", new { typeName = "NonExistentSOType", path = "Assets/Configs/Bad.asset" });
+                Assert.False(badSoType.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("not_found", badSoType.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var soCreate = Exec("scriptable_object_create", new
+                {
+                    typeName = "McpWave5TestConfig",
+                    path = "Assets/Configs/Wave5Config.asset",
+                    fields = new Dictionary<string, object>
+                    {
+                        ["title"] = "Arena",
+                        ["level"] = 7,
+                        ["hardcore"] = true,
+                        ["difficulty"] = "Hard",
+                        ["spawnPoint"] = new[] { 1f, 2f, 3f },
+                        ["themeColor"] = new[] { 0.1f, 0.8f, 0.3f, 1.0f },
+                        ["tags"] = new[] { "boss", "pvp" },
+                        ["nested"] = new { multiplier = 2.5f, maxWave = 12 },
+                        ["themeMaterial"] = "Assets/Materials/Wave5Hero.mat",
+                    },
+                });
+                Assert.True(soCreate.RootElement.GetProperty("ok").GetBoolean(), soCreate.RootElement.ToString());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Configs", "Wave5Config.asset")));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Configs", "Wave5Config.asset.meta")));
+
+                using var soGet = Exec("scriptable_object_get", new { path = "Assets/Configs/Wave5Config.asset" });
+                Assert.True(soGet.RootElement.GetProperty("ok").GetBoolean(), soGet.RootElement.ToString());
+                var soFields = soGet.RootElement.GetProperty("result").GetProperty("fields");
+                Assert.Equal("Arena", soFields.GetProperty("title").GetString());
+                Assert.Equal(7, soFields.GetProperty("level").GetInt32());
+                Assert.True(soFields.GetProperty("hardcore").GetBoolean());
+                Assert.Equal("Hard", soFields.GetProperty("difficulty").GetProperty("name").GetString());
+                Assert.Equal(2.5f, soFields.GetProperty("nested").GetProperty("multiplier").GetSingle(), 3);
+                Assert.Equal(2, soFields.GetProperty("tags").GetArrayLength());
+                Assert.Equal("Assets/Materials/Wave5Hero.mat", soFields.GetProperty("themeMaterial").GetProperty("assetPath").GetString());
+
+                using var soSingleField = Exec("scriptable_object_get", new { path = "Assets/Configs/Wave5Config.asset", field = "nested.maxWave" });
+                Assert.True(soSingleField.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(12, soSingleField.RootElement.GetProperty("result").GetProperty("value").GetInt32());
+
+                // Atomic failure on bad field leaves existing values untouched.
+                using var soBadPatch = Exec("scriptable_object_set", new
+                {
+                    path = "Assets/Configs/Wave5Config.asset",
+                    fields = new Dictionary<string, object> { ["level"] = 99, ["doesNotExist"] = 1 },
+                });
+                Assert.False(soBadPatch.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("not_found", soBadPatch.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.Equal(7, Exec("scriptable_object_get", new { path = "Assets/Configs/Wave5Config.asset", field = "level" })
+                    .RootElement.GetProperty("result").GetProperty("value").GetInt32());
+
+                using var soSet = Exec("scriptable_object_set", new
+                {
+                    path = "Assets/Configs/Wave5Config.asset",
+                    fields = new Dictionary<string, object>
+                    {
+                        ["title"] = "Colosseum",
+                        ["level"] = 15,
+                        ["nested.multiplier"] = 4.0f,
+                    },
+                    undoGroupName = "Patch Wave5Config",
+                });
+                Assert.True(soSet.RootElement.GetProperty("ok").GetBoolean(), soSet.RootElement.ToString());
+                Assert.Equal(15, soSet.RootElement.GetProperty("result").GetProperty("fields").GetProperty("level").GetInt32());
+                Assert.Equal(4.0f, soSet.RootElement.GetProperty("result").GetProperty("fields").GetProperty("nested").GetProperty("multiplier").GetSingle(), 3);
+
+                // Undo ScriptableObject patch -> rolls back cleanly!
+                using var undoSo = Exec("undo_redo", new { action = "undo", steps = 1 });
+                Assert.Equal(1, undoSo.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+                Assert.Equal(7, Exec("scriptable_object_get", new { path = "Assets/Configs/Wave5Config.asset", field = "level" })
+                    .RootElement.GetProperty("result").GetProperty("value").GetInt32());
+                using var redoSo = Exec("undo_redo", new { action = "redo", steps = 1 });
+                Assert.Equal(1, redoSo.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+                Assert.Equal(15, Exec("scriptable_object_get", new { path = "Assets/Configs/Wave5Config.asset", field = "level" })
+                    .RootElement.GetProperty("result").GetProperty("value").GetInt32());
+
+                // ── 5. light_configure & camera_configure + undo_history_get + undo_redo ──────
+                Undo.ClearAll();
+                using var lightGo = Exec("gameobject_create", new { name = "KeyLight" });
+                string lightGoId = lightGo.RootElement.GetProperty("result").GetProperty("id").GetString();
+                using var addLight = Exec("component_add", new { gameObjectId = lightGoId, type = "Light" });
+                Assert.True(addLight.RootElement.GetProperty("ok").GetBoolean());
+
+                using var camGo = Exec("gameobject_create", new { name = "HeroCam" });
+                string camGoId = camGo.RootElement.GetProperty("result").GetProperty("id").GetString();
+                using var addCam = Exec("component_add", new { gameObjectId = camGoId, type = "Camera" });
+                Assert.True(addCam.RootElement.GetProperty("ok").GetBoolean());
+
+                // Read-only configure does not mutate or push Undo.
+                Undo.ClearAll();
+                using var lightRead = Exec("light_configure", new { id = lightGoId });
+                Assert.True(lightRead.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(lightRead.RootElement.GetProperty("result").GetProperty("modified").GetBoolean());
+                using var camRead = Exec("camera_configure", new { id = camGoId });
+                Assert.True(camRead.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(camRead.RootElement.GetProperty("result").GetProperty("modified").GetBoolean());
+                using var histEmpty = Exec("undo_history_get", new { });
+                Assert.Equal(0, histEmpty.RootElement.GetProperty("result").GetProperty("undoCount").GetInt32());
+
+                // Invalid clip planes rejected with zero mutation.
+                using var badCam = Exec("camera_configure", new { id = camGoId, nearClipPlane = 50f, farClipPlane = 10f });
+                Assert.False(badCam.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badCam.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var lightWrite = Exec("light_configure", new
+                {
+                    id = lightGoId,
+                    type = "Spot",
+                    color = new[] { 1f, 0.8f, 0.5f, 1f },
+                    intensity = 3.5f,
+                    range = 25f,
+                    spotAngle = 55f,
+                    shadows = "Soft",
+                    shadowStrength = 0.85f,
+                    shadowBias = 0.08f,
+                    cullingMask = new[] { "Default", "UI" },
+                    lightmapBakeType = "Mixed",
+                    undoGroupName = "Configure KeyLight",
+                });
+                Assert.True(lightWrite.RootElement.GetProperty("ok").GetBoolean(), lightWrite.RootElement.ToString());
+                var lw = lightWrite.RootElement.GetProperty("result");
+                Assert.True(lw.GetProperty("modified").GetBoolean());
+                Assert.Equal("Spot", lw.GetProperty("type").GetString());
+                Assert.Equal(3.5f, lw.GetProperty("intensity").GetSingle(), 3);
+                Assert.Equal(55f, lw.GetProperty("spotAngle").GetSingle(), 3);
+                Assert.Equal("Soft", lw.GetProperty("shadows").GetString());
+                Assert.Equal("Mixed", lw.GetProperty("lightmapBakeType").GetString());
+                Assert.Equal((1 << 0) | (1 << 5), lw.GetProperty("cullingMask").GetInt32());
+
+                using var camWrite = Exec("camera_configure", new
+                {
+                    id = camGoId,
+                    clearFlags = "SolidColor",
+                    backgroundColor = new[] { 0.05f, 0.1f, 0.2f, 1f },
+                    fieldOfView = 72f,
+                    orthographic = true,
+                    orthographicSize = 8.5f,
+                    nearClipPlane = 0.25f,
+                    farClipPlane = 500f,
+                    depth = 2f,
+                    cullingMask = -1,
+                    rect = new { x = 0.1f, y = 0.1f, width = 0.8f, height = 0.8f },
+                    allowHDR = false,
+                    allowMSAA = false,
+                    undoGroupName = "Configure HeroCam",
+                });
+                Assert.True(camWrite.RootElement.GetProperty("ok").GetBoolean(), camWrite.RootElement.ToString());
+                var cw = camWrite.RootElement.GetProperty("result");
+                Assert.True(cw.GetProperty("modified").GetBoolean());
+                Assert.Equal("SolidColor", cw.GetProperty("clearFlags").GetString());
+                Assert.Equal(72f, cw.GetProperty("fieldOfView").GetSingle(), 3);
+                Assert.True(cw.GetProperty("orthographic").GetBoolean());
+                Assert.Equal(8.5f, cw.GetProperty("orthographicSize").GetSingle(), 3);
+                Assert.Equal(500f, cw.GetProperty("farClipPlane").GetSingle(), 3);
+                Assert.False(cw.GetProperty("allowHDR").GetBoolean());
+                Assert.False(cw.GetProperty("allowMSAA").GetBoolean());
+
+                // Inspect undo history and perform 2-step undo + 2-step redo!
+                using var hist = Exec("undo_history_get", new { limit = 10 });
+                Assert.True(hist.RootElement.GetProperty("ok").GetBoolean());
+                var h = hist.RootElement.GetProperty("result");
+                Assert.True(h.GetProperty("canUndo").GetBoolean());
+                Assert.False(h.GetProperty("canRedo").GetBoolean());
+                Assert.True(h.GetProperty("undoCount").GetInt32() >= 2);
+                Assert.Equal("Configure HeroCam", h.GetProperty("latestUndo").GetString());
+
+                using var undoTwo = Exec("undo_redo", new { action = "undo", steps = 2 });
+                Assert.True(undoTwo.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(2, undoTwo.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+                Assert.True(undoTwo.RootElement.GetProperty("result").GetProperty("canRedo").GetBoolean());
+
+                // Verify both Camera and Light rolled back!
+                using var camRolledBack = Exec("camera_configure", new { id = camGoId });
+                Assert.False(camRolledBack.RootElement.GetProperty("result").GetProperty("orthographic").GetBoolean());
+                Assert.Equal(60f, camRolledBack.RootElement.GetProperty("result").GetProperty("fieldOfView").GetSingle(), 2);
+
+                using var lightRolledBack = Exec("light_configure", new { id = lightGoId });
+                Assert.NotEqual("Spot", lightRolledBack.RootElement.GetProperty("result").GetProperty("type").GetString());
+                Assert.Equal(1f, lightRolledBack.RootElement.GetProperty("result").GetProperty("intensity").GetSingle(), 2);
+
+                // Redo 2 steps -> restores both!
+                using var redoTwo = Exec("undo_redo", new { action = "redo", steps = 2 });
+                Assert.Equal(2, redoTwo.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+                Assert.Equal("Spot", Exec("light_configure", new { id = lightGoId }).RootElement.GetProperty("result").GetProperty("type").GetString());
+                Assert.True(Exec("camera_configure", new { id = camGoId }).RootElement.GetProperty("result").GetProperty("orthographic").GetBoolean());
+
+                // batch_execute with undoGroupName must reject undo_redo cleanly.
+                using var badBatchUndo = Exec("batch_execute", new
+                {
+                    undoGroupName = "Grouped",
+                    operations = new object[] { new { tool = "undo_redo", arguments = new { action = "undo" } } },
+                });
+                Assert.False(badBatchUndo.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("disallowed_in_batch", badBatchUndo.RootElement.GetProperty("error").GetProperty("code").GetString());
+            }
+            finally
+            {
+                Exec("navmesh_clear", new { all = true }).Dispose();
+                CleanupOpenScenes();
+                foreach (var s in Resources.FindObjectsOfTypeAll<Shader>())
+                {
+                    if (s != null && (s.name == "Custom/Wave5Test" || s.name == "Custom/Wave5Unlit"))
+                    {
+                        Shader.Unregister(s);
+                        Object.DestroyImmediate(s);
+                    }
+                }
+                Array.Copy(prevAreaNames, NavMeshAreas.Names, NavMeshAreas.Names.Length);
+                Array.Copy(prevAreaCosts, NavMeshAreas.Costs, NavMeshAreas.Costs.Length);
+                NavMeshAreas.Agents.Clear();
+                NavMeshAreas.Agents.AddRange(prevAgents);
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ReadOnly = prevReadOnly;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                AssetDatabase.Invalidate();
+                Undo.ClearAll();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }

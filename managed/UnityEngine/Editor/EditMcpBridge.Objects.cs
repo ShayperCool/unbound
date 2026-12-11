@@ -480,6 +480,86 @@ namespace Unbound.Runtime
             };
         }
 
+        static JsonNode HandleUndoRedo(JsonElement args)
+        {
+            string action = RequireString(args, "action").Trim().ToLowerInvariant();
+            if (action != "undo" && action != "redo")
+                throw new McpError("invalid_argument", $"Parameter 'action' must be 'undo' or 'redo', got '{action}'.");
+
+            int? stepsArg = GetInt(args, "steps");
+            if (stepsArg.HasValue && (stepsArg.Value < 1 || stepsArg.Value > 100))
+                throw new McpError("invalid_argument", $"Parameter 'steps' must be in 1..100, got {stepsArg.Value}.");
+            int steps = stepsArg ?? 1;
+
+            Undo.FlushUndoRecordObjects();
+            int performed = 0;
+            if (action == "undo")
+            {
+                for (int i = 0; i < steps && Undo.HasUndo(); i++)
+                {
+                    Undo.PerformUndo();
+                    performed++;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < steps && Undo.HasRedo(); i++)
+                {
+                    Undo.PerformRedo();
+                    performed++;
+                }
+            }
+
+            var summary = BuildUndoHistoryNode(limit: 20);
+            summary["action"] = action;
+            summary["requestedSteps"] = steps;
+            summary["performed"] = performed;
+            return summary;
+        }
+
+        static JsonNode HandleUndoHistoryGet(JsonElement args)
+        {
+            int? limitArg = GetInt(args, "limit");
+            if (limitArg.HasValue && (limitArg.Value < 1 || limitArg.Value > 500))
+                throw new McpError("invalid_argument", $"Parameter 'limit' must be in 1..500, got {limitArg.Value}.");
+            return BuildUndoHistoryNode(limitArg ?? 50);
+        }
+
+        static JsonObject BuildUndoHistoryNode(int limit)
+        {
+            var undoNames = new List<string>();
+            var redoNames = new List<string>();
+            Undo.GetRecords(undoNames, redoNames);
+
+            var undoArr = new JsonArray();
+            int undoStart = Math.Max(0, undoNames.Count - limit);
+            for (int i = undoStart; i < undoNames.Count; i++)
+                undoArr.Add(undoNames[i] ?? "");
+
+            var redoArr = new JsonArray();
+            int redoEnd = Math.Min(redoNames.Count, limit);
+            for (int i = 0; i < redoEnd; i++)
+                redoArr.Add(redoNames[i] ?? "");
+
+            return new JsonObject
+            {
+                ["canUndo"] = Undo.HasUndo(),
+                ["canRedo"] = Undo.HasRedo(),
+                ["currentGroup"] = Undo.GetCurrentGroup(),
+                ["currentGroupName"] = Undo.GetCurrentGroupName() ?? "",
+                ["explicitGroupOpen"] = s_ExplicitUndoGroup.HasValue,
+                ["explicitGroupName"] = s_ExplicitUndoGroupName,
+                ["undoCount"] = undoNames.Count,
+                ["redoCount"] = redoNames.Count,
+                ["latestUndo"] = undoNames.Count > 0 ? undoNames[undoNames.Count - 1] : null,
+                ["nextRedo"] = redoNames.Count > 0 ? redoNames[0] : null,
+                ["undoStack"] = undoArr,
+                ["redoStack"] = redoArr,
+                ["undoTruncated"] = undoNames.Count > limit,
+                ["redoTruncated"] = redoNames.Count > limit,
+            };
+        }
+
         static void ValidateTagExists(string tag)
         {
             if (string.IsNullOrEmpty(tag))
