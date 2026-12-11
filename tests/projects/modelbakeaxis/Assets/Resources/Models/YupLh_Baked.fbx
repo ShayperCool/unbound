@@ -1,0 +1,841 @@
+; FBX 7.4.0 project file
+FBXHeaderExtension: {
+ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}
+GlobalSettings: {
+ Version: 1000
+ Properties70: {
+  P: "UpAxis", "int", "Integer", "",1
+  P: "UpAxisSign", "int", "Integer", "",1
+  P: "FrontAxis", "int", "Integer", "",2
+  P: "FrontAxisSign", "int", "Integer", "",-1
+  P: "CoordAxis", "int", "Integer", "",0
+  P: "CoordAxisSign", "int", "Integer", "",1
+  P: "UnitScaleFactor", "double", "Number", "",1.0
+  P: "TimeMode", "enum", "", "",6
+ }
+}
+Definitions: {
+ Version: 100
+ Count: 50
+ ObjectType: "Geometry" {
+  Count: 3
+ }
+ ObjectType: "Model" {
+  Count: 5
+ }
+ ObjectType: "Deformer" {
+  Count: 6
+ }
+ ObjectType: "NodeAttribute" {
+  Count: 3
+ }
+ ObjectType: "Pose" {
+  Count: 1
+ }
+ ObjectType: "AnimationStack" {
+  Count: 1
+ }
+ ObjectType: "AnimationLayer" {
+  Count: 1
+ }
+ ObjectType: "AnimationCurveNode" {
+  Count: 8
+ }
+ ObjectType: "AnimationCurve" {
+  Count: 22
+ }
+}
+Objects: {
+Geometry: 100, "Geometry::Body", "Mesh" {
+ Vertices: *36 {
+  a: 0.7,0.0,0.5,0.6,0.1,-0.4,-0.5,0.0,-0.6,-0.6,-0.1,0.5,0.55,2.0,0.45,0.5,2.1,-0.35,-0.4,2.0,-0.5,-0.45,1.9,0.4,0.35,4.2,0.3,0.3,4.3,-0.25,-0.25,4.1,-0.35,-0.3,4.0,0.35
+ }
+ PolygonVertexIndex: *40 {
+  a: 0,1,5,-5,1,2,6,-6,2,3,7,-7,3,0,4,-8,4,5,9,-9,5,6,10,-10,6,7,11,-11,7,4,8,-12,0,3,2,-2,8,9,10,-12
+ }
+ GeometryVersion: 124
+ LayerElementNormal: 0 {
+  Version: 102
+  Name: ""
+  MappingInformationType: "ByPolygonVertex"
+  ReferenceInformationType: "Direct"
+  Normals: *120 {
+   a: 0.9921595,0.0718556,-0.102256,0.9921595,0.0718556,-0.102256,0.9921595,0.0718556,-0.102256,0.9921595,0.0718556,-0.102256,0.1758467,0.0333886,-0.9838512,0.1758467,0.0333886,-0.9838512,0.1758467,0.0333886,-0.9838512,0.1758467,0.0333886,-0.9838512,-0.9948699,0.0540201,-0.0855318,-0.9948699,0.0540201,-0.0855318,-0.9948699,0.0540201,-0.0855318,-0.9948699,0.0540201,-0.0855318,-0.0038636,0.0502263,0.9987304,-0.0038636,0.0502263,0.9987304,-0.0038636,0.0502263,0.9987304,-0.0038636,0.0502263,0.9987304,0.9948907,0.086946,-0.0513124,0.9948907,0.086946,-0.0513124,0.9948907,0.086946,-0.0513124,0.9948907,0.086946,-0.0513124,0.1577139,0.0591427,-0.9857122,0.1577139,0.0591427,-0.9857122,0.1577139,0.0591427,-0.9857122,0.1577139,0.0591427,-0.9857122,-0.9961091,0.0745121,-0.0470603,-0.9961091,0.0745121,-0.0470603,-0.9961091,0.0745121,-0.0470603,-0.9961091,0.0745121,-0.0470603,-0.0526646,0.0275292,0.9982327,-0.0526646,0.0275292,0.9982327,-0.0526646,0.0275292,0.9982327,-0.0526646,0.0275292,0.9982327,0.0761564,-0.9900334,-0.1184655,0.0761564,-0.9900334,-0.1184655,0.0761564,-0.9900334,-0.1184655,0.0761564,-0.9900334,-0.1184655,-0.2745626,0.9413574,0.1961161,-0.2745626,0.9413574,0.1961161,-0.2745626,0.9413574,0.1961161,-0.2745626,0.9413574,0.1961161
+  }
+ }
+ LayerElementTangent: 0 {
+  Version: 101
+  Name: ""
+  MappingInformationType: "ByPolygonVertex"
+  ReferenceInformationType: "Direct"
+  Tangents: *120 {
+   a: -0.1097643,0.1097643,-0.9878783,-0.1097643,0.1097643,-0.9878783,-0.1097643,0.1097643,-0.9878783,-0.1097643,0.1097643,-0.9878783,-0.9799579,-0.0890871,-0.1781742,-0.9799579,-0.0890871,-0.1781742,-0.9799579,-0.0890871,-0.1781742,-0.9799579,-0.0890871,-0.1781742,-0.090167,-0.090167,0.9918366,-0.090167,-0.090167,0.9918366,-0.090167,-0.090167,0.9918366,-0.090167,-0.090167,0.9918366,0.9970545,0.0766965,0.0,0.9970545,0.0766965,0.0,0.9970545,0.0766965,0.0,0.9970545,0.0766965,0.0,-0.0618984,0.1237969,-0.9903751,-0.0618984,0.1237969,-0.9903751,-0.0618984,0.1237969,-0.9903751,-0.0618984,0.1237969,-0.9903751,-0.9805225,-0.1089469,-0.1634204,-0.9805225,-0.1089469,-0.1634204,-0.9805225,-0.1089469,-0.1634204,-0.9805225,-0.1089469,-0.1634204,-0.0551318,-0.1102636,0.9923721,-0.0551318,-0.1102636,0.9923721,-0.0551318,-0.1102636,0.9923721,-0.0551318,-0.1102636,0.9923721,0.993808,0.0993808,0.0496904,0.993808,0.0993808,0.0496904,0.993808,0.0993808,0.0496904,0.993808,0.0993808,0.0496904,-0.9970545,-0.0766965,0.0,-0.9970545,-0.0766965,0.0,-0.9970545,-0.0766965,0.0,-0.9970545,-0.0766965,0.0,-0.0890871,0.1781742,-0.9799579,-0.0890871,0.1781742,-0.9799579,-0.0890871,0.1781742,-0.9799579,-0.0890871,0.1781742,-0.9799579
+  }
+ }
+ LayerElementBinormal: 0 {
+  Version: 101
+  Name: ""
+  MappingInformationType: "ByPolygonVertex"
+  ReferenceInformationType: "Direct"
+  Binormals: *120 {
+   a: -0.0597605,0.9913569,0.1167908,-0.0597605,0.9913569,0.1167908,-0.0597605,0.9913569,0.1167908,-0.0597605,0.9913569,0.1167908,0.0935974,-0.9954641,-0.0170538,0.0935974,-0.9954641,-0.0170538,0.0935974,-0.9954641,-0.0170538,0.0935974,-0.9954641,-0.0170538,0.045867,0.9944605,0.0945752,0.045867,0.9944605,0.0945752,0.045867,0.9944605,0.0945752,0.045867,0.9944605,0.0945752,0.0765991,-0.9957886,0.0503747,0.0765991,-0.9957886,0.0503747,0.0765991,-0.9957886,0.0503747,0.0765991,-0.9957886,0.0503747,-0.0797569,0.9884911,0.1285462,-0.0797569,0.9884911,0.1285462,-0.0797569,0.9884911,0.1285462,-0.0797569,0.9884911,0.1285462,0.1170555,-0.9922866,-0.0408083,0.1170555,-0.9922866,-0.0408083,0.1170555,-0.9922866,-0.0408083,0.1170555,-0.9922866,-0.0408083,0.0687547,0.9911054,0.1139425,0.0687547,0.9911054,0.1139425,0.0687547,0.9911054,0.1139425,0.0687547,0.9911054,0.1139425,0.0978372,-0.9946686,0.0325926,0.0978372,-0.9946686,0.0325926,0.0978372,-0.9946686,0.0325926,0.0978372,-0.9946686,0.0325926,-0.0090859,0.1181166,-0.9929582,-0.0090859,0.1181166,-0.9929582,-0.0090859,0.1181166,-0.9929582,-0.0090859,0.1181166,-0.9929582,0.9574335,0.2865312,-0.0349428,0.9574335,0.2865312,-0.0349428,0.9574335,0.2865312,-0.0349428,0.9574335,0.2865312,-0.0349428
+  }
+ }
+ LayerElementUV: 0 {
+  Version: 101
+  Name: "map1"
+  MappingInformationType: "ByPolygonVertex"
+  ReferenceInformationType: "Direct"
+  UV: *80 {
+   a: 0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0
+  }
+ }
+ Layer: 0 {
+  Version: 100
+  LayerElement: {
+   Type: "LayerElementNormal"
+   TypedIndex: 0
+  }
+  LayerElement: {
+   Type: "LayerElementTangent"
+   TypedIndex: 0
+  }
+  LayerElement: {
+   Type: "LayerElementBinormal"
+   TypedIndex: 0
+  }
+  LayerElement: {
+   Type: "LayerElementUV"
+   TypedIndex: 0
+  }
+ }
+}
+Model: 300, "Model::Body", "Mesh" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",0.4,-0.3,0.7
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",12.0,-18.0,25.0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1.0,1.0,1.0
+  P: "DefaultAttributeIndex", "int", "Integer", "",0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+Model: 301, "Model::Rig", "Null" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",0.5,0.25,-0.75
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",5.0,10.0,-15.0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1.0,1.0,1.0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+Deformer: 400, "Deformer::Skin", "Skin" {
+ Version: 101
+ Link_DeformAcuracy: 50
+}
+Model: 310, "Model::Hips", "LimbNode" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",0.2,0.8,-0.3
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",25.0,-35.0,15.0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1.0,1.0,1.0
+  P: "DefaultAttributeIndex", "int", "Integer", "",0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+NodeAttribute: 320, "NodeAttribute::Hips", "LimbNode" {
+ TypeFlags: "Skeleton"
+}
+Deformer: 410, "SubDeformer::Hips", "Cluster" {
+ Version: 100
+ Indexes: *8 {
+  a: 0,1,2,3,4,5,6,7
+ }
+ Weights: *8 {
+  a: 1.0,1.0,1.0,1.0,0.6,0.5,0.4,0.5
+ }
+ Transform: *16 {
+  a: 0.913426541,0.399815924,0.07615236,0.0,-0.39806981,0.916586845,-0.037536421,0.0,-0.08480791,0.003972808,0.996389399,0.0,-0.315041669,-0.666670863,2.073449374,1.0
+ }
+ TransformLink: *16 {
+  a: 0.990843143,0.051869723,0.12465712,0.0,-0.088391045,0.947112639,0.308487718,0.0,-0.102063162,-0.316681513,0.943024883,0.0,0.864851943,1.004376609,-1.010382393,1.0
+ }
+}
+Model: 311, "Model::Spine", "LimbNode" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",0.1,1.8,0.25
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",-20.0,35.0,18.0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1.0,1.0,1.0
+  P: "RotationActive", "bool", "", "",1
+  P: "RotationOrder", "enum", "", "",4
+  P: "PreRotation", "Vector3D", "Vector", "",20.0,-10.0,30.0
+  P: "RotationPivot", "Vector3D", "Vector", "",0.15,0.25,-0.1
+  P: "ScalingPivot", "Vector3D", "Vector", "",0.15,0.25,-0.1
+  P: "DefaultAttributeIndex", "int", "Integer", "",0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+NodeAttribute: 321, "NodeAttribute::Spine", "LimbNode" {
+ TypeFlags: "Skeleton"
+}
+Deformer: 411, "SubDeformer::Spine", "Cluster" {
+ Version: 100
+ Indexes: *8 {
+  a: 4,5,6,7,8,9,10,11
+ }
+ Weights: *8 {
+  a: 0.4,0.5,0.6,0.5,0.35,0.3,0.25,0.3
+ }
+ Transform: *16 {
+  a: 0.955943169,-0.068370044,0.285478887,0.0,0.108655759,0.985837985,-0.12773955,0.0,-0.272702372,0.153130676,0.949833887,0.0,-2.028403697,-1.655541502,1.638591118,1.0
+ }
+ TransformLink: *16 {
+  a: 0.823475495,0.56382078,0.063199984,0.0,-0.552358426,0.771283944,0.316261359,0.0,0.129569593,-0.295342522,0.946564586,0.0,0.943576855,2.604494368,-0.199253438,1.0
+ }
+}
+Model: 312, "Model::Tip", "LimbNode" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",-0.15,1.9,0.2
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",30.0,-20.0,40.0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",0.95,1.05,1.1
+  P: "DefaultAttributeIndex", "int", "Integer", "",0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+NodeAttribute: 322, "NodeAttribute::Tip", "LimbNode" {
+ TypeFlags: "Skeleton"
+}
+Deformer: 412, "SubDeformer::Tip", "Cluster" {
+ Version: 100
+ Indexes: *4 {
+  a: 8,9,10,11
+ }
+ Weights: *4 {
+  a: 0.65,0.7,0.75,0.7
+ }
+ Transform: *16 {
+  a: 0.912616061,0.403982456,0.237769509,0.0,-0.32190911,0.825972424,-0.35712227,0.0,-0.414173504,0.248187847,0.801483391,0.0,-0.341469896,-3.345714602,2.188137793,1.0
+ }
+ TransformLink: *16 {
+  a: 0.916501098,0.199569503,-0.150657728,0.0,-0.096477259,0.875057827,0.572246397,0.0,0.271319166,-0.562328167,0.905634,0.0,-0.203511559,3.92629224,0.581476063,1.0
+ }
+}
+Pose: 500, "Pose::BindPose", "BindPose" {
+ Type: "BindPose"
+ Version: 100
+ NbPoseNodes: 4
+ PoseNode: {
+  Node: 310
+  Matrix: *16 {
+   a: 0.990843143,0.051869723,0.12465712,0.0,-0.088391045,0.947112639,0.308487718,0.0,-0.102063162,-0.316681513,0.943024883,0.0,0.864851943,1.004376609,-1.010382393,1.0
+  }
+ }
+ PoseNode: {
+  Node: 311
+  Matrix: *16 {
+   a: 0.823475495,0.56382078,0.063199984,0.0,-0.552358426,0.771283944,0.316261359,0.0,0.129569593,-0.295342522,0.946564586,0.0,0.943576855,2.604494368,-0.199253438,1.0
+  }
+ }
+ PoseNode: {
+  Node: 312
+  Matrix: *16 {
+   a: 0.916501098,0.199569503,-0.150657728,0.0,-0.096477259,0.875057827,0.572246397,0.0,0.271319166,-0.562328167,0.905634,0.0,-0.203511559,3.92629224,0.581476063,1.0
+  }
+ }
+ PoseNode: {
+  Node: 300
+  Matrix: *16 {
+   a: 0.861949927,0.401933852,0.309016994,0.0,-0.471611724,0.859350305,0.197735768,0.0,-0.18607715,-0.316174369,0.93027365,0.0,0.4,-0.3,0.7,1.0
+  }
+ }
+}
+Deformer: 450, "Deformer::BlendShape", "BlendShape" {
+ Version: 100
+}
+Deformer: 451, "SubDeformer::Grow", "BlendShapeChannel" {
+ Version: 100
+ Properties70: {
+  P: "DeformPercent", "Number", "", "A",25
+ }
+ DeformPercent: 25
+ FullWeights: *2 {
+  a: 50.0,100.0
+ }
+}
+Geometry: 452, "Geometry::GrowHalf", "Shape" {
+ Version: 100
+ Indexes: *6 {
+  a: 4,5,8,9,10,11
+ }
+ Vertices: *18 {
+  a: 0.25,0.1,-0.15,-0.2,0.15,0.25,0.3,0.4,-0.2,-0.25,0.35,0.3,0.15,-0.2,0.4,-0.3,0.25,-0.15
+ }
+ Normals: *18 {
+  a: 0.1,-0.05,0.08,-0.06,0.09,-0.04,0.07,0.05,-0.09,-0.08,0.06,0.04,0.05,-0.07,0.06,-0.04,0.08,-0.05
+ }
+}
+Geometry: 453, "Geometry::GrowFull", "Shape" {
+ Version: 100
+ Indexes: *6 {
+  a: 4,5,8,9,10,11
+ }
+ Vertices: *18 {
+  a: 0.6,0.25,-0.35,-0.45,0.3,0.55,0.7,0.9,-0.5,-0.6,0.8,0.65,0.35,-0.45,0.85,-0.7,0.55,-0.35
+ }
+ Normals: *18 {
+  a: 0.2,-0.12,0.16,-0.14,0.18,-0.08,0.15,0.11,-0.18,-0.16,0.12,0.09,0.11,-0.15,0.13,-0.09,0.17,-0.11
+ }
+}
+AnimationStack: 600, "AnimStack::Move", "" {
+ Properties70: {
+  P: "LocalStart", "KTime", "Time", "",0
+  P: "LocalStop", "KTime", "Time", "",46186158000
+  P: "ReferenceStart", "KTime", "Time", "",0
+  P: "ReferenceStop", "KTime", "Time", "",46186158000
+ }
+}
+AnimationLayer: 601, "AnimLayer::BaseLayer", "" {
+}
+AnimationCurveNode: 610, "AnimCurveNode::T", "" {
+ Properties70: {
+  P: "d|X", "Number", "", "A",0.2
+  P: "d|Y", "Number", "", "A",0.8
+  P: "d|Z", "Number", "", "A",-0.3
+ }
+}
+AnimationCurve: 611, "AnimCurve::", "" {
+ Default: 0.2
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 0.2,1.4,-0.6
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 612, "AnimCurve::", "" {
+ Default: 0.8
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 0.8,1.5,0.4
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 613, "AnimCurve::", "" {
+ Default: -0.3
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: -0.3,0.9,1.2
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurveNode: 620, "AnimCurveNode::R", "" {
+ Properties70: {
+  P: "d|X", "Number", "", "A",25.0
+  P: "d|Y", "Number", "", "A",-35.0
+  P: "d|Z", "Number", "", "A",15.0
+ }
+}
+AnimationCurve: 621, "AnimCurve::", "" {
+ Default: 25.0
+ KeyVer: 4009
+ KeyTime: *4 {
+  a: 0,15395386000,30790772000,46186158000
+ }
+ KeyValueFloat: *4 {
+  a: 25.0,55.0,10.0,-20.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 4
+ }
+}
+AnimationCurve: 622, "AnimCurve::", "" {
+ Default: -35.0
+ KeyVer: 4009
+ KeyTime: *4 {
+  a: 0,15395386000,30790772000,46186158000
+ }
+ KeyValueFloat: *4 {
+  a: -35.0,80.0,195.0,235.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 4
+ }
+}
+AnimationCurve: 623, "AnimCurve::", "" {
+ Default: 15.0
+ KeyVer: 4009
+ KeyTime: *4 {
+  a: 0,15395386000,30790772000,46186158000
+ }
+ KeyValueFloat: *4 {
+  a: 15.0,-25.0,45.0,-10.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 4
+ }
+}
+AnimationCurveNode: 630, "AnimCurveNode::S", "" {
+ Properties70: {
+  P: "d|X", "Number", "", "A",1.0
+  P: "d|Y", "Number", "", "A",1.0
+  P: "d|Z", "Number", "", "A",1.0
+ }
+}
+AnimationCurve: 631, "AnimCurve::", "" {
+ Default: 1.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 1.0,1.4,0.8
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 632, "AnimCurve::", "" {
+ Default: 1.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 1.0,1.2,0.9
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 633, "AnimCurve::", "" {
+ Default: 1.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 1.0,0.7,1.3
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurveNode: 640, "AnimCurveNode::R", "" {
+ Properties70: {
+  P: "d|X", "Number", "", "A",-20.0
+  P: "d|Y", "Number", "", "A",35.0
+  P: "d|Z", "Number", "", "A",18.0
+ }
+}
+AnimationCurve: 641, "AnimCurve::", "" {
+ Default: -20.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: -20.0,45.0,-30.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 642, "AnimCurve::", "" {
+ Default: 35.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 35.0,-50.0,20.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 643, "AnimCurve::", "" {
+ Default: 18.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 18.0,70.0,-15.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurveNode: 650, "AnimCurveNode::T", "" {
+ Properties70: {
+  P: "d|X", "Number", "", "A",0.1
+  P: "d|Y", "Number", "", "A",1.8
+  P: "d|Z", "Number", "", "A",0.25
+ }
+}
+AnimationCurve: 651, "AnimCurve::", "" {
+ Default: 0.1
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 0.1,0.6,-0.2
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 652, "AnimCurve::", "" {
+ Default: 1.8
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 1.8,2.0,1.6
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 653, "AnimCurve::", "" {
+ Default: 0.25
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 0.25,0.5,-0.1
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurveNode: 660, "AnimCurveNode::R", "" {
+ Properties70: {
+  P: "d|X", "Number", "", "A",30.0
+  P: "d|Y", "Number", "", "A",-20.0
+  P: "d|Z", "Number", "", "A",40.0
+ }
+}
+AnimationCurve: 661, "AnimCurve::", "" {
+ Default: 30.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 30.0,-40.0,60.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 662, "AnimCurve::", "" {
+ Default: -20.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: -20.0,50.0,-10.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 663, "AnimCurve::", "" {
+ Default: 40.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 40.0,-30.0,25.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurveNode: 670, "AnimCurveNode::S", "" {
+ Properties70: {
+  P: "d|X", "Number", "", "A",0.95
+  P: "d|Y", "Number", "", "A",1.05
+  P: "d|Z", "Number", "", "A",1.1
+ }
+}
+AnimationCurve: 671, "AnimCurve::", "" {
+ Default: 0.95
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 0.95,0.95,0.95
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 672, "AnimCurve::", "" {
+ Default: 1.05
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 1.05,1.05,1.05
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurve: 673, "AnimCurve::", "" {
+ Default: 1.1
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 1.1,1.1,1.1
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+AnimationCurveNode: 680, "AnimCurveNode::DeformPercent", "" {
+ Properties70: {
+  P: "d|DeformPercent", "Number", "", "A",25
+ }
+}
+AnimationCurve: 681, "AnimCurve::", "" {
+ Default: 25.0
+ KeyVer: 4009
+ KeyTime: *3 {
+  a: 0,23093079000,46186158000
+ }
+ KeyValueFloat: *3 {
+  a: 25.0,100.0,10.0
+ }
+ KeyAttrFlags: *1 {
+  a: 4
+ }
+ KeyAttrDataFloat: *4 {
+  a: 0,0,0,0
+ }
+ KeyAttrRefCount: *1 {
+  a: 3
+ }
+}
+}
+Connections: {
+ C: "OO",301,0
+ C: "OO",300,0
+ C: "OO",100,300
+ C: "OO",400,100
+ C: "OO",320,310
+ C: "OO",310,301
+ C: "OO",410,400
+ C: "OO",310,410
+ C: "OO",321,311
+ C: "OO",311,310
+ C: "OO",411,400
+ C: "OO",311,411
+ C: "OO",322,312
+ C: "OO",312,311
+ C: "OO",412,400
+ C: "OO",312,412
+ C: "OO",450,100
+ C: "OO",451,450
+ C: "OO",452,451
+ C: "OO",453,451
+ C: "OO",601,600
+ C: "OO",610,601
+ C: "OP",610,310, "Lcl Translation"
+ C: "OP",611,610, "d|X"
+ C: "OP",612,610, "d|Y"
+ C: "OP",613,610, "d|Z"
+ C: "OO",620,601
+ C: "OP",620,310, "Lcl Rotation"
+ C: "OP",621,620, "d|X"
+ C: "OP",622,620, "d|Y"
+ C: "OP",623,620, "d|Z"
+ C: "OO",630,601
+ C: "OP",630,310, "Lcl Scaling"
+ C: "OP",631,630, "d|X"
+ C: "OP",632,630, "d|Y"
+ C: "OP",633,630, "d|Z"
+ C: "OO",640,601
+ C: "OP",640,311, "Lcl Rotation"
+ C: "OP",641,640, "d|X"
+ C: "OP",642,640, "d|Y"
+ C: "OP",643,640, "d|Z"
+ C: "OO",650,601
+ C: "OP",650,311, "Lcl Translation"
+ C: "OP",651,650, "d|X"
+ C: "OP",652,650, "d|Y"
+ C: "OP",653,650, "d|Z"
+ C: "OO",660,601
+ C: "OP",660,312, "Lcl Rotation"
+ C: "OP",661,660, "d|X"
+ C: "OP",662,660, "d|Y"
+ C: "OP",663,660, "d|Z"
+ C: "OO",670,601
+ C: "OP",670,312, "Lcl Scaling"
+ C: "OP",671,670, "d|X"
+ C: "OP",672,670, "d|Y"
+ C: "OP",673,670, "d|Z"
+ C: "OO",680,601
+ C: "OP",680,451, "DeformPercent"
+ C: "OP",681,680, "d|DeformPercent"
+}
