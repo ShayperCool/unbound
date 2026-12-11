@@ -174,7 +174,7 @@ namespace UnityEngine
 
         static Mesh Cube => s_Cube ??= BuiltinMeshes.Create("Cube");
         static Mesh Sphere => s_Sphere ??= BuiltinMeshes.Icosphere();
-        static Mesh EdgeCube
+        internal static Mesh EdgeCube
         {
             get
             {

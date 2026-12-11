@@ -190,13 +190,21 @@ namespace Unbound.Runtime
             bool cmdOrCtrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)
                 || Input.GetKey(KeyCode.LeftCommand) || Input.GetKey(KeyCode.RightCommand);
 
-            // 1. RMB Fly-look takes priority over tool hotkeys and scene picking.
+            // 1. RMB Fly-look (3D) or Pan (2D) takes priority over tool hotkeys and scene picking.
             if (rmbDown)
             {
                 if (s_DragMode == ViewportDragMode.Gizmo) EndGizmoDrag();
-                s_DragMode = ViewportDragMode.FlyLook;
                 s_HoverHandle = GizmoHandle.None;
-                ExtractYawPitch(camT.rotation, out s_Yaw, out s_Pitch);
+                if (s_Is2DMode)
+                {
+                    s_DragMode = ViewportDragMode.Pan;
+                    s_PanMouseButton = 1;
+                }
+                else
+                {
+                    s_DragMode = ViewportDragMode.FlyLook;
+                    ExtractYawPitch(camT.rotation, out s_Yaw, out s_Pitch);
+                }
             }
 
             if (s_DragMode == ViewportDragMode.FlyLook)
@@ -243,8 +251,9 @@ namespace Unbound.Runtime
                 }
             }
 
-            // 3. Edit-mode keyboard shortcuts (only when RMB is NOT held and no gizmo drag is active).
-            if (s_DragMode != ViewportDragMode.Gizmo)
+            // 3. Edit-mode keyboard shortcuts (only when RMB is NOT held, no gizmo drag is active,
+            // and the native Rust overlay does not already own shortcut dispatch).
+            if (s_DragMode != ViewportDragMode.Gizmo && !NativeOverlayOwnsShortcuts)
             {
                 if (cmdOrCtrl && !alt)
                 {
@@ -304,10 +313,18 @@ namespace Unbound.Runtime
             {
                 if (alt)
                 {
-                    s_DragMode = ViewportDragMode.Orbit;
                     s_HoverHandle = GizmoHandle.None;
-                    ExtractYawPitch(camT.rotation, out s_Yaw, out s_Pitch);
-                    s_PivotDistance = Mathf.Clamp(Vector3.Distance(camT.position, s_Pivot), 0.25f, 5000f);
+                    if (s_Is2DMode)
+                    {
+                        s_DragMode = ViewportDragMode.Pan;
+                        s_PanMouseButton = 0;
+                    }
+                    else
+                    {
+                        s_DragMode = ViewportDragMode.Orbit;
+                        ExtractYawPitch(camT.rotation, out s_Yaw, out s_Pitch);
+                        s_PivotDistance = Mathf.Clamp(Vector3.Distance(camT.position, s_Pivot), 0.25f, 5000f);
+                    }
                 }
                 else if (Tools.current == Tool.View)
                 {
@@ -351,8 +368,12 @@ namespace Unbound.Runtime
 
                 case ViewportDragMode.Pan:
                 {
-                    bool held = s_PanMouseButton == 2 ? (mmb && !mmbUp) : (lmb && !lmbUp);
-                    bool justPressed = s_PanMouseButton == 2 ? mmbDown : lmbDown;
+                    bool held = s_PanMouseButton == 2 ? (mmb && !mmbUp)
+                        : s_PanMouseButton == 1 ? (rmb && !rmbUp)
+                        : (lmb && !lmbUp);
+                    bool justPressed = s_PanMouseButton == 2 ? mmbDown
+                        : s_PanMouseButton == 1 ? rmbDown
+                        : lmbDown;
                     if (!held)
                     {
                         s_DragMode = ViewportDragMode.None;
