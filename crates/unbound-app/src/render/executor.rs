@@ -905,6 +905,10 @@ pub struct Presented {
     pub top_down: bool,
     /// Changes with every frame (bind groups compare it).
     pub frame: u64,
+    /// True when the frame was rendered by the Editor Scene View camera; false for Game View.
+    pub is_scene_view: bool,
+    /// Per-frame native renderer counters collected during command encoding.
+    pub stats: crate::overlay::RenderStats,
     /// Which target of the ring it is.
     pub slot: usize,
 }
@@ -2158,8 +2162,11 @@ pub struct UnityRenderer {
     /// Deduplicated non-white per-draw color uniform slots for compiled draws in the current batch.
     draw_color_uniforms: rustc_hash::FxHashMap<[u32; 4], u32>,
     /// The screen's ring of targets and the one this frame draws into.
-    screens: [Option<ScreenTarget>; 3],
+    screens: [Option<ScreenTarget>; 4],
     screen_slot: usize,
+    prev_screen_slot: Option<usize>,
+    last_scene_slot: Option<usize>,
+    last_game_slot: Option<usize>,
     screen_size: (u32, u32),
     /// The screen has been drawn into this frame.
     screen_touched: bool,
@@ -2210,7 +2217,12 @@ pub struct UnityRenderer {
     last_camera_time_bits: u32,
     state: State,
     presented: Arc<Mutex<Option<Presented>>>,
+    presented_scene: Option<Arc<Mutex<Option<Presented>>>>,
+    presented_game: Option<Arc<Mutex<Option<Presented>>>>,
     fixed_game_view: bool,
+    frame_is_scene_view: bool,
+    frame_stats: crate::overlay::RenderStats,
+    frame_started: Instant,
     started: Instant,
     warned: HashSet<String>,
     /// Whether the instances an instance multiplier adds to mesh instancing were warned of
@@ -2383,8 +2395,11 @@ impl UnityRenderer {
             uniforms: Vec::new(),
             white_draw_uniform: None,
             draw_color_uniforms: Default::default(),
-            screens: [None, None, None],
+            screens: [None, None, None, None],
             screen_slot: 0,
+            prev_screen_slot: None,
+            last_scene_slot: None,
+            last_game_slot: None,
             screen_size: (1, 1),
             screen_touched: false,
             screen_in_pending_batch: false,
@@ -2441,7 +2456,12 @@ impl UnityRenderer {
                 srp_batching: false,
             },
             presented,
+            presented_scene: None,
+            presented_game: None,
             fixed_game_view: false,
+            frame_is_scene_view: false,
+            frame_stats: crate::overlay::RenderStats::default(),
+            frame_started: Instant::now(),
             started: Instant::now(),
             warned: HashSet::default(),
             multiplied_instances_warned: false,
@@ -2455,6 +2475,17 @@ impl UnityRenderer {
                 && unbound_runtime::graphics_device::get()
                     == unbound_compat::GraphicsDevice::Vulkan,
         }
+    }
+
+    /// Attaches separate Scene View and Game View presented slots for multi-viewport editors.
+    pub fn with_viewport_slots(
+        mut self,
+        presented_scene: Arc<Mutex<Option<Presented>>>,
+        presented_game: Arc<Mutex<Option<Presented>>>,
+    ) -> Self {
+        self.presented_scene = Some(presented_scene);
+        self.presented_game = Some(presented_game);
+        self
     }
 
     /// A buffer of at least `size` zero bytes, for channels 4..7 of meshes without them.
@@ -6139,7 +6170,9 @@ impl UnityRenderer {
 
     /// The previous frame's screen texture, when it has the current screen's size.
     fn previous_screen(&self) -> Option<wgpu::Texture> {
-        let previous = (self.screen_slot + self.screens.len() - 1) % self.screens.len();
+        let previous = self
+            .prev_screen_slot
+            .unwrap_or_else(|| (self.screen_slot + self.screens.len() - 1) % self.screens.len());
         let (width, height) = self.screen_size;
         self.screens[previous]
             .as_ref()
@@ -6229,7 +6262,20 @@ impl UnityRenderer {
                             (screen_width.max(1) as u32, screen_height.max(1) as u32);
                         self.color_space = color_space.clamp(0, 1);
                         self.fixed_game_view = fixed_game_view;
-                        self.screen_slot = (self.screen_slot + 1) % self.screens.len();
+                        self.frame_is_scene_view = false;
+                        self.frame_stats = crate::overlay::RenderStats::default();
+                        self.frame_started = Instant::now();
+                        self.prev_screen_slot = Some(self.screen_slot);
+                        let mut next_slot = (self.screen_slot + 1) % self.screens.len();
+                        for _ in 0..self.screens.len() {
+                            if Some(next_slot) != self.last_scene_slot
+                                && Some(next_slot) != self.last_game_slot
+                            {
+                                break;
+                            }
+                            next_slot = (next_slot + 1) % self.screens.len();
+                        }
+                        self.screen_slot = next_slot;
                         self.screen_touched = false;
                         self.frame_number += 1;
                         self.readback.frame(self.frame_number);
@@ -6661,6 +6707,9 @@ impl UnityRenderer {
                     }
                     &Command::SrpBatching(enabled) => {
                         self.state.srp_batching = enabled;
+                    }
+                    &Command::ViewportTag(is_scene_view) => {
+                        self.frame_is_scene_view = is_scene_view;
                     }
                     &Command::Camera {
                         view,
@@ -8042,15 +8091,30 @@ impl UnityRenderer {
             let slot = self.screen_slot;
             let space = self.color_space;
             let screen = self.ensure_screen(slot).view(space).0.clone();
-            *self.presented.lock().unwrap() = Some(Presented {
+            self.frame_stats.render_thread_ms = self.frame_started.elapsed().as_secs_f32() * 1000.0;
+            let entry = Presented {
                 color: screen,
                 size: self.screen_size,
                 fixed_game_view: self.fixed_game_view,
                 color_space: self.color_space,
                 top_down: self.conventions.top_down(true),
                 frame: self.frame_number,
+                is_scene_view: self.frame_is_scene_view,
+                stats: self.frame_stats,
                 slot,
-            });
+            };
+            if self.frame_is_scene_view {
+                self.last_scene_slot = Some(slot);
+                if let Some(scene_slot) = self.presented_scene.as_ref() {
+                    *scene_slot.lock().unwrap() = Some(entry.clone());
+                }
+            } else {
+                self.last_game_slot = Some(slot);
+                if let Some(game_slot) = self.presented_game.as_ref() {
+                    *game_slot.lock().unwrap() = Some(entry.clone());
+                }
+            }
+            *self.presented.lock().unwrap() = Some(entry);
         }
     }
 
@@ -11613,6 +11677,11 @@ impl UnityRenderer {
                 } else {
                     &colors_overflow
                 };
+            let is_shadow_pass = pass.target.format.is_none() && pass.target.depth.is_some();
+            self.frame_stats.render_passes = self.frame_stats.render_passes.saturating_add(1);
+            if is_shadow_pass {
+                self.frame_stats.shadow_passes = self.frame_stats.shadow_passes.saturating_add(1);
+            }
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("unbound pass"),
                 color_attachments: colors,
@@ -11742,6 +11811,8 @@ impl UnityRenderer {
                                 if current_pipeline != Some(&bundle.pipeline) {
                                     rp.set_pipeline(&bundle.pipeline);
                                     current_pipeline = Some(&bundle.pipeline);
+                                    self.frame_stats.set_pass_calls =
+                                        self.frame_stats.set_pass_calls.saturating_add(1);
                                 }
                                 rp.set_bind_group(0, uniform_group, &offsets[..count]);
                                 if current_group1 != Some(&bundle.material) {
@@ -11772,6 +11843,8 @@ impl UnityRenderer {
                                 if current_pipeline != Some(pipeline) {
                                     rp.set_pipeline(pipeline);
                                     current_pipeline = Some(pipeline);
+                                    self.frame_stats.set_pass_calls =
+                                        self.frame_stats.set_pass_calls.saturating_add(1);
                                 }
                                 rp.set_bind_group(0, uniform_group, &offsets[..count]);
                                 if current_group1 != Some(material) {
@@ -11857,6 +11930,27 @@ impl UnityRenderer {
                                 d.base_vertex,
                                 d.first_instance..d.first_instance.saturating_add(d.instances),
                             ),
+                        }
+                        self.frame_stats.draw_calls = self.frame_stats.draw_calls.saturating_add(1);
+                        self.frame_stats.batches = self.frame_stats.batches.saturating_add(1);
+                        let instances = u64::from(d.instances.max(1));
+                        let idx_count = d.range.len() as u64;
+                        self.frame_stats.triangles = self
+                            .frame_stats
+                            .triangles
+                            .saturating_add((idx_count / 3).saturating_mul(instances));
+                        let vtx_count = if d.vertex_sections.vertices > 0 {
+                            u64::from(d.vertex_sections.vertices)
+                        } else {
+                            idx_count
+                        };
+                        self.frame_stats.vertices = self
+                            .frame_stats
+                            .vertices
+                            .saturating_add(vtx_count.saturating_mul(instances));
+                        if is_shadow_pass {
+                            self.frame_stats.shadow_caster_draws =
+                                self.frame_stats.shadow_caster_draws.saturating_add(1);
                         }
                     }
                 }

@@ -72,6 +72,10 @@ pub struct WindowCaptures {
     pending: Arc<Mutex<Vec<WindowCapture>>>,
     /// The latest complete frame (the executor's `Presented`).
     latest: Arc<Mutex<Option<Presented>>>,
+    /// Latest complete Editor Scene View frame (when running with an editor overlay).
+    latest_scene: Arc<Mutex<Option<Presented>>>,
+    /// Latest complete Game View frame (when running with an editor overlay).
+    latest_game: Arc<Mutex<Option<Presented>>>,
 }
 
 impl WindowCaptures {
@@ -80,6 +84,8 @@ impl WindowCaptures {
             backend,
             pending: Arc::new(Mutex::new(Vec::new())),
             latest: Arc::new(Mutex::new(None)),
+            latest_scene: Arc::new(Mutex::new(None)),
+            latest_game: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -148,18 +154,21 @@ pub fn install_renderer(
         resources.device.supports_metal_packed_formats(),
     );
     let rendering_measured = backend.rendering_measured();
-    backend.install(UnityRenderer::new(
-        resources.adapter.clone(),
-        resources.device.clone(),
-        resources.queue.clone(),
-        resolver,
-        compiled::CompiledPrograms::new(shader_compiler)
-            .with_pipeline_cache(resources.pipeline_cache.clone()),
-        captures.latest.clone(),
-        conventions,
-        rendering_measured,
-        resources.pipeline_cache.clone(),
-    ));
+    backend.install(
+        UnityRenderer::new(
+            resources.adapter.clone(),
+            resources.device.clone(),
+            resources.queue.clone(),
+            resolver,
+            compiled::CompiledPrograms::new(shader_compiler)
+                .with_pipeline_cache(resources.pipeline_cache.clone()),
+            captures.latest.clone(),
+            conventions,
+            rendering_measured,
+            resources.pipeline_cache.clone(),
+        )
+        .with_viewport_slots(captures.latest_scene.clone(), captures.latest_game.clone()),
+    );
     captures
 }
 
@@ -500,6 +509,8 @@ impl Presenter {
         minimized: bool,
         overlay: &mut dyn crate::overlay::EditorOverlay,
         capture_png: Option<&std::path::Path>,
+        main_thread_ms: f32,
+        cursor_locked: bool,
     ) {
         if !minimized && self.surface_dirty {
             self.surface.configure(&self.device, &self.config);
@@ -508,6 +519,12 @@ impl Presenter {
         }
         self.capture_window();
         let frame = self.captures.latest.lock().unwrap().clone();
+        let scene_frame = self.captures.latest_scene.lock().unwrap().clone();
+        let game_frame = self.captures.latest_game.lock().unwrap().clone();
+        let mut render_stats = frame.as_ref().map_or_default(|f| f.stats);
+        render_stats.main_thread_ms = main_thread_ms;
+        let mut game_render_stats = game_frame.as_ref().map_or(render_stats, |f| f.stats);
+        game_render_stats.main_thread_ms = main_thread_ms;
         let device = self.device.clone();
         let queue = self.queue.clone();
 
@@ -526,11 +543,23 @@ impl Presenter {
                 has_engine_frame: frame.is_some(),
                 engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
                 engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
+                engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
+                has_scene_frame: scene_frame.is_some(),
+                scene_frame_size: scene_frame.as_ref().map_or((0, 0), |f| f.size),
+                scene_frame_id: scene_frame.as_ref().map_or(0, |f| f.frame),
+                has_game_frame: game_frame.is_some(),
+                game_frame_size: game_frame.as_ref().map_or((0, 0), |f| f.size),
+                game_frame_id: game_frame.as_ref().map_or(0, |f| f.frame),
+                render_stats,
+                game_render_stats,
+                cursor_locked,
             };
             {
                 let mut blitter = PresenterViewportBlitter {
                     presenter: self,
                     frame: frame.as_ref(),
+                    scene_frame: scene_frame.as_ref(),
+                    game_frame: game_frame.as_ref(),
                 };
                 overlay.render(&ctx, &mut blitter);
             }
@@ -621,11 +650,23 @@ impl Presenter {
                     has_engine_frame: frame.is_some(),
                     engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
                     engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
+                    engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
+                    has_scene_frame: scene_frame.is_some(),
+                    scene_frame_size: scene_frame.as_ref().map_or((0, 0), |f| f.size),
+                    scene_frame_id: scene_frame.as_ref().map_or(0, |f| f.frame),
+                    has_game_frame: game_frame.is_some(),
+                    game_frame_size: game_frame.as_ref().map_or((0, 0), |f| f.size),
+                    game_frame_id: game_frame.as_ref().map_or(0, |f| f.frame),
+                    render_stats,
+                    game_render_stats,
+                    cursor_locked,
                 };
                 {
                     let mut blitter = PresenterViewportBlitter {
                         presenter: self,
                         frame: frame.as_ref(),
+                        scene_frame: scene_frame.as_ref(),
+                        game_frame: game_frame.as_ref(),
                     };
                     overlay.render(&ctx, &mut blitter);
                 }
@@ -822,6 +863,8 @@ impl Presenter {
 struct PresenterViewportBlitter<'a> {
     presenter: &'a mut Presenter,
     frame: Option<&'a Presented>,
+    scene_frame: Option<&'a Presented>,
+    game_frame: Option<&'a Presented>,
 }
 
 impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
@@ -833,6 +876,36 @@ impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
         target_format: wgpu::TextureFormat,
     ) -> bool {
         let Some(frame) = self.frame else {
+            return false;
+        };
+        self.presenter
+            .blit_presented_into(frame, encoder, target_view, target_size, target_format);
+        true
+    }
+
+    fn blit_scene_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        let Some(frame) = self.scene_frame else {
+            return false;
+        };
+        self.presenter
+            .blit_presented_into(frame, encoder, target_view, target_size, target_format);
+        true
+    }
+
+    fn blit_game_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        let Some(frame) = self.game_frame else {
             return false;
         };
         self.presenter

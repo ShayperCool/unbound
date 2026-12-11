@@ -402,6 +402,9 @@ pub enum Command {
     /// Mirrors `GraphicsSettings.useScriptableRenderPipelineBatching`: enables per-material state
     /// deduplication across consecutive draws sharing the same material and pass state.
     SrpBatching(bool),
+    /// Tags the active frame as Scene View (`true`) or Game View (`false`) for multi-viewport
+    /// editor overlays.
+    ViewportTag(bool),
     /// How the next `Draw` reads its indices (NativeApi 85): as `topology` (a `MeshTopology`
     /// value, [`DRAW_SHAPE_TRIANGLES`], [`DRAW_SHAPE_LINES`], [`DRAW_SHAPE_LINE_STRIP`] or
     /// [`DRAW_SHAPE_POINTS`];
@@ -972,6 +975,8 @@ mod op {
     pub const DRAW_INDEX_RANGE: u8 = 46;
     /// Toggles `GraphicsSettings.useScriptableRenderPipelineBatching` on the render executor.
     pub const SRP_BATCHING: u8 = 47;
+    /// Tags the current frame as Scene View (`1`) or Game View (`0`).
+    pub const VIEWPORT_TAG: u8 = 48;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -1392,6 +1397,7 @@ pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
                 base_vertex: r.i32()?,
             },
             op::SRP_BATCHING => Command::SrpBatching(r.u8()? != 0),
+            op::VIEWPORT_TAG => Command::ViewportTag(r.u8()? != 0),
             op::DRAW_INDICES if INDEXED_DRAWS => {
                 let buffer = r.u64()?;
                 let size = r.u8()?;
@@ -1976,6 +1982,10 @@ impl Writer {
             Command::SrpBatching(enabled) => {
                 self.bytes.push(op::SRP_BATCHING);
                 self.bytes.push(*enabled as u8);
+            }
+            Command::ViewportTag(is_scene_view) => {
+                self.bytes.push(op::VIEWPORT_TAG);
+                self.bytes.push(*is_scene_view as u8);
             }
             Command::DrawIndices {
                 buffer,
