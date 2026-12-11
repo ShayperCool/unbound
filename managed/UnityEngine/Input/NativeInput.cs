@@ -237,8 +237,14 @@ namespace Unbound.Runtime
         internal static void DynamicUpdate() => RunUpdate(NativeInputUpdateType.Dynamic);
         internal static void FixedUpdate() => RunUpdate(NativeInputUpdateType.Fixed);
         internal static void BeforeRenderUpdate() => RunUpdate(NativeInputUpdateType.BeforeRender);
-        /// <summary>The Editor's own input update, after each frame of Play mode.</summary>
-        internal static void EditorUpdate() => RunUpdate(NativeInputUpdateType.Editor);
+        /// <summary>The Editor's own input update, after each frame of Play mode.
+        /// Player builds compile the Input System package without <c>UNITY_EDITOR</c>, where
+        /// <see cref="NativeInputUpdateType.Editor"/> is not registered and throws.</summary>
+        internal static void EditorUpdate()
+        {
+            if (!Application.isEditor) return;
+            RunUpdate(NativeInputUpdateType.Editor);
+        }
 
         static void ReportDevices()
         {

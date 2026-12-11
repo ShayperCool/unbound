@@ -838,7 +838,7 @@ namespace Unbound.Runtime
                 }
             }
             // The Editor runs its own input update after each frame of Play mode.
-            NativeInput.EditorUpdate();
+            if (Application.isEditor) NativeInput.EditorUpdate();
             // Allocator.Temp memory lives until the end of the frame; recorders take their sample.
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
@@ -857,7 +857,7 @@ namespace Unbound.Runtime
             Time.HostFrameOutsidePlay(input->FixedStep);
             NativeInput.QueuePausedKeyboardConfiguration(input);
             // Input System runs an Editor update before each Editor tick, including during a pause.
-            NativeInput.EditorUpdate();
+            if (Application.isEditor) NativeInput.EditorUpdate();
             MainThreadContext.Instance.RunPending();
             UnityEditor.EditorApplication.RunEditorCallbacksNow();
             Jobs.JobSystem.Flush();
