@@ -23,6 +23,7 @@ namespace UnityEngine.Tests
             Time.s_DeltaTime = 0f;
             Time.s_UnscaledDeltaTime = 0f;
             Time.s_InFixedTimeStep = false;
+            PlayableSystem.ResetClockForTests();
         }
 
         public void Dispose()
@@ -30,6 +31,7 @@ namespace UnityEngine.Tests
             Time.s_DeltaTime = m_SavedDelta;
             Time.s_UnscaledDeltaTime = m_SavedUnscaledDelta;
             Time.s_InFixedTimeStep = m_SavedFixedStep;
+            PlayableSystem.ResetClockForTests();
         }
 
         static readonly List<string> s_Calls = new List<string>();

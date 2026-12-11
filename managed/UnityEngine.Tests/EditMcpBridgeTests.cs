@@ -1795,6 +1795,7 @@ namespace UnityEngine.Tests
                 ProjectInfo.ProjectPath = prevProjectPath;
                 ProjectInfo.ReadOnly = prevReadOnly;
                 SettingsAssets.Reset();
+                AssetDatabase.Invalidate();
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
