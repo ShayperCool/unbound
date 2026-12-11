@@ -472,5 +472,66 @@ namespace UnityEngine.Tests
             ShaderLab.Properties("shader \"BadBrace\" ( ) { }", out bool badBraceLayoutKnown);
             Assert.False(badBraceLayoutKnown);
         }
+
+        [Fact]
+        public void UppercaseColorPropertyWithoutSpacesWorksWithMaterialColor()
+        {
+            const string src = "\uFEFFShader \"Tests/CompactDiffuseColor\"\n"
+                + "{\n"
+                + "    Properties\n"
+                + "    {\n"
+                + "        _Color(\"Color\",COLOR)=(0.5,0.5,0.5,1.0)\n"
+                + "        _MainTex (\"Base (RGB)\", 2D) = \"white\" {}\n"
+                + "    }\n"
+                + "    SubShader\n"
+                + "    {\n"
+                + "        Tags { \"RenderType\"=\"Opaque\" }\n"
+                + "        LOD 150\n"
+                + "        CGPROGRAM\n"
+                + "        #pragma surface surf Lambert noforwardadd\n"
+                + "        ENDCG\n"
+                + "    }\n"
+                + "    Fallback \"Mobile/VertexLit\"\n"
+                + "}\n";
+
+            var props = ShaderLab.Properties(src, out bool layoutKnown);
+            Assert.True(layoutKnown);
+            Assert.Equal(2, props.Count);
+            Assert.Equal("_Color", props[0].Name);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Color, props[0].Type);
+            Assert.Equal(new Vector4(0.5f, 0.5f, 0.5f, 1f), props[0].DefaultValue);
+            Assert.Equal("_MainTex", props[1].Name);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Texture, props[1].Type);
+            Assert.Equal(UnityEngine.Rendering.TextureDimension.Tex2D, props[1].Dimension);
+            Assert.Equal("white", props[1].DefaultTexture);
+
+            var withColor = UnityEditor.ShaderUtil.CreateShaderAsset(src);
+            var withoutColor = UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/NoColorProp\" { Properties { _MainTex (\"Base (RGB)\", 2D) = \"white\" {} } SubShader { Pass {} } }");
+            var matWithColor = new Material(withColor) { name = "WithColorMat" };
+            var matWithoutColor = new Material(withoutColor) { name = "NoColorMat" };
+            var errors = new List<string>();
+            Application.LogCallback onLog = (msg, _, type) => { if (type == LogType.Error) errors.Add(msg); };
+            Application.logMessageReceived += onLog;
+            try
+            {
+                Assert.Equal(new Color(0.5f, 0.5f, 0.5f, 1f), matWithColor.color);
+                matWithColor.color = new Color(0.98f, 0.8f, 0.06f, 1f);
+                Assert.Equal(new Color(0.98f, 0.8f, 0.06f, 1f), matWithColor.color);
+                Assert.Empty(errors);
+
+                // Negative control: a shader without _Color still logs the missing color property error.
+                _ = matWithoutColor.color;
+                Assert.Contains(errors, e => e.Contains("doesn't have a color property '_Color'", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+                Object.DestroyImmediate(matWithColor);
+                Object.DestroyImmediate(matWithoutColor);
+                Object.DestroyImmediate(withColor);
+                Object.DestroyImmediate(withoutColor);
+            }
+        }
     }
 }
