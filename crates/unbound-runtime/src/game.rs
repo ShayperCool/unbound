@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Instant,
 };
@@ -45,6 +45,35 @@ static COMPILE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// or when `EditorApplication.UnlockReloadAssemblies` releases the last lock with a pending script
 /// reload request; tests/projects/scriptreload).
 static SCRIPT_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Bit 0 of [`play_state_flags`]: managed `EditorSession.IsPlaying` is true.
+pub const FRAME_STATUS_PLAYING: u8 = 1 << 0;
+/// Bit 1 of [`play_state_flags`]: managed `EditorApplication.isPaused` is true.
+pub const FRAME_STATUS_PAUSED: u8 = 1 << 1;
+/// Bit 2 of [`play_state_flags`]: managed `EditorSession.IsEnteringPlayMode` is true.
+pub const FRAME_STATUS_ENTERING_PLAY: u8 = 1 << 2;
+const FRAME_STATUS_MASK: i32 = 0x07;
+
+/// Latest zero-alloc Play/Pause/EnteringPlay bitmask returned by managed `Unbound.Host.Game.Frame`.
+static PLAY_STATE_FLAGS: AtomicU8 = AtomicU8::new(0);
+
+/// Returns the latest zero-alloc Play/Pause/EnteringPlay state bitmask reported by
+/// managed `Game.Frame` ([`FRAME_STATUS_PLAYING`], [`FRAME_STATUS_PAUSED`],
+/// [`FRAME_STATUS_ENTERING_PLAY`]).
+pub fn play_state_flags() -> u8 {
+    PLAY_STATE_FLAGS.load(Ordering::Acquire)
+}
+
+/// Decodes the integer returned by managed `Unbound.Host.Game.Frame`:
+/// - When bit 0 is set, returns `(true, exit_code, 0)`.
+/// - Otherwise returns `(false, 0, play_state_flags)` from bits 1..3.
+pub(crate) fn decode_frame_status(status: i32) -> (bool, i32, u8) {
+    if (status & 1) != 0 {
+        (true, status >> 8, 0)
+    } else {
+        (false, 0, ((status >> 1) & FRAME_STATUS_MASK) as u8)
+    }
+}
 
 /// The scripting defines scripts set in this run (`PlayerSettings.SetScriptingDefineSymbols`), by the
 /// key ProjectSettings stores them under. They replace the project's for the run's compilations
@@ -419,6 +448,7 @@ impl Game {
             bail!("the game failed to start (see the log above)");
         }
         tracing::info!("game started in {:.2?}", began.elapsed());
+        PLAY_STATE_FLAGS.store(0, Ordering::Release);
         state::save_import_cache();
         Ok(Self {
             runtime,
@@ -739,11 +769,14 @@ impl Game {
         scripted.text = text.as_ptr();
         scripted.text_length = text.len() as i32;
         let status = unsafe { (self.frame)(&mut scripted) };
-        if status != 0 {
+        let (quit, exit_code, play_flags) = decode_frame_status(status);
+        if quit {
             // Bit 0: quit; the exit code above it.
-            self.exit_code = Some(status >> 8);
+            self.exit_code = Some(exit_code);
+            return false;
         }
-        status == 0
+        PLAY_STATE_FLAGS.store(play_flags, Ordering::Release);
+        true
     }
 
     /// Number of frames executed so far.
@@ -959,6 +992,7 @@ impl Game {
                 }
             }
             unsafe { (self.shutdown)() };
+            PLAY_STATE_FLAGS.store(0, Ordering::Release);
             state::save_import_cache();
             crate::clipboard::release();
         }
@@ -1081,5 +1115,36 @@ mod tests {
             take_inherited_session_state_from(Some("1"), Some(path)),
             None
         );
+    }
+
+    #[test]
+    fn decode_frame_status_separates_quit_exit_codes_and_play_flags() {
+        use super::{
+            FRAME_STATUS_ENTERING_PLAY, FRAME_STATUS_PAUSED, FRAME_STATUS_PLAYING,
+            decode_frame_status,
+        };
+
+        // Edit mode (not quitting)
+        assert_eq!(decode_frame_status(0), (false, 0, 0));
+        // Play mode
+        assert_eq!(
+            decode_frame_status(i32::from(FRAME_STATUS_PLAYING) << 1),
+            (false, 0, FRAME_STATUS_PLAYING)
+        );
+        // Play + Paused
+        let play_paused = FRAME_STATUS_PLAYING | FRAME_STATUS_PAUSED;
+        assert_eq!(
+            decode_frame_status(i32::from(play_paused) << 1),
+            (false, 0, play_paused)
+        );
+        // Entering play
+        assert_eq!(
+            decode_frame_status(i32::from(FRAME_STATUS_ENTERING_PLAY) << 1),
+            (false, 0, FRAME_STATUS_ENTERING_PLAY)
+        );
+        // Quit with exit code 0, positive, and negative
+        assert_eq!(decode_frame_status(1), (true, 0, 0));
+        assert_eq!(decode_frame_status(1 | (42 << 8)), (true, 42, 0));
+        assert_eq!(decode_frame_status(1 | (-1 << 8)), (true, -1, 0));
     }
 }

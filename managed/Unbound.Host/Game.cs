@@ -612,7 +612,8 @@ public static unsafe class Game
             UnityEditor.SessionState.RestoreSnapshot(c.SessionState);
     }
 
-    /// <summary>Runs one frame. Returns 0 to go on, 1 when the game asked to quit.</summary>
+    /// <summary>Runs one frame. Returns bit 0 set (with exit code in bits 8..31) when the game
+    /// asked to quit; otherwise bits 1..3 carry live Play/Pause/EnteringPlay flags.</summary>
     [UnmanagedCallersOnly]
     public static int Frame(void* input)
     {
@@ -629,7 +630,14 @@ public static unsafe class Game
             Native.Log((int)LogType.Exception, $"Unbound frame failed: {e}");
         }
         // Bit 0: quit; the exit code above it.
-        return PlayerLoopDriver.QuitRequested ? 1 | (PlayerLoopDriver.ExitCode << 8) : 0;
+        if (PlayerLoopDriver.QuitRequested)
+            return 1 | (PlayerLoopDriver.ExitCode << 8);
+        // Bits 1..3: zero-alloc Play/Pause/EnteringPlay state for EditSession.
+        int flags = 0;
+        if (EditorSession.IsPlaying) flags |= 1 << 1;
+        if (UnityEditor.EditorApplication.isPaused) flags |= 1 << 2;
+        if (EditorSession.IsEnteringPlayMode) flags |= 1 << 3;
+        return flags;
     }
 
     /// <summary>The window is closing: OnApplicationQuit and the quitting events.</summary>

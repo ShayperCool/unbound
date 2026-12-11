@@ -56,7 +56,7 @@ pub struct EditSession {
     height: i32,
     pending: Option<PendingOp>,
     should_quit: bool,
-    last_status_sync: Instant,
+    last_play_state_flags: u8,
     _headless_renderer: Option<unbound_app::HeadlessRenderer>,
 }
 
@@ -84,7 +84,7 @@ impl EditSession {
             height,
             pending: None,
             should_quit: false,
-            last_status_sync: Instant::now() - Duration::from_secs(10),
+            last_play_state_flags: 0,
             _headless_renderer: headless_renderer,
         };
         session.sync_status_from_managed();
@@ -131,17 +131,7 @@ impl EditSession {
             }
 
             self.advance_pending_after_frame();
-            let sync_interval = if matches!(
-                self.mcp.shared().phase(),
-                SessionPhase::Play | SessionPhase::Paused
-            ) {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(250)
-            };
-            if self.last_status_sync.elapsed() >= sync_interval {
-                self.sync_status_from_managed();
-            }
+            self.sync_play_state_from_atomic();
         }
 
         self.finish_shutdown();
@@ -990,8 +980,22 @@ impl EditSession {
         }
     }
 
+    /// Zero-alloc per-frame check of the Play/Pause/EnteringPlay atomic bitmask reported by
+    /// managed `Game.Frame`. Only updates `SharedState` and performs a full `mcp-status`
+    /// snapshot refresh when a state transition actually occurred.
+    fn sync_play_state_from_atomic(&mut self) {
+        let current_flags = unbound_runtime::play_state_flags();
+        if apply_atomic_play_state_transition(
+            &mut self.last_play_state_flags,
+            current_flags,
+            self.should_quit,
+            self.mcp.shared(),
+        ) {
+            self.sync_status_from_managed();
+        }
+    }
+
     fn sync_status_from_managed(&mut self) {
-        self.last_status_sync = Instant::now();
         let Ok(raw) = self.game.call_managed_raw("mcp-status", b"{}") else {
             return;
         };
@@ -1055,6 +1059,18 @@ impl EditSession {
             SessionPhase::Edit
         };
 
+        let mut synced_flags = 0u8;
+        if is_playing {
+            synced_flags |= unbound_runtime::FRAME_STATUS_PLAYING;
+        }
+        if is_paused {
+            synced_flags |= unbound_runtime::FRAME_STATUS_PAUSED;
+        }
+        if val.get("phase").and_then(|v| v.as_str()) == Some("EnteringPlay") {
+            synced_flags |= unbound_runtime::FRAME_STATUS_ENTERING_PLAY;
+        }
+        self.last_play_state_flags = synced_flags;
+
         self.mcp.shared().set_phase(next_phase);
         self.mcp.shared().update_snapshot(|snap| {
             snap.phase = next_phase;
@@ -1100,17 +1116,7 @@ impl unbound_app::FrameDriver for EditSession {
             return false;
         }
         self.advance_pending_after_frame();
-        let sync_interval = if matches!(
-            self.mcp.shared().phase(),
-            SessionPhase::Play | SessionPhase::Paused
-        ) {
-            Duration::from_millis(16)
-        } else {
-            Duration::from_millis(250)
-        };
-        if self.last_status_sync.elapsed() >= sync_interval {
-            self.sync_status_from_managed();
-        }
+        self.sync_play_state_from_atomic();
         !self.should_quit && !self.mcp.shared().is_shutdown_requested()
     }
 
@@ -1248,10 +1254,144 @@ fn run_tests_subprocess(
     }
 }
 
+/// Maps the zero-alloc `Game.Frame` Play/Pause/EnteringPlay bitmask to a [`SessionPhase`].
+fn phase_from_play_state_flags(flags: u8, should_quit: bool) -> SessionPhase {
+    if should_quit {
+        SessionPhase::ShuttingDown
+    } else if (flags & unbound_runtime::FRAME_STATUS_ENTERING_PLAY) != 0 {
+        SessionPhase::EnteringPlay
+    } else if (flags & unbound_runtime::FRAME_STATUS_PLAYING) != 0 {
+        if (flags & unbound_runtime::FRAME_STATUS_PAUSED) != 0 {
+            SessionPhase::Paused
+        } else {
+            SessionPhase::Play
+        }
+    } else {
+        SessionPhase::Edit
+    }
+}
+
+/// Applies an atomic Play/Pause/EnteringPlay transition when `current_flags` differs from
+/// `last_flags`. Returns `true` only on actual state changes so steady-state frames perform
+/// zero JSON-FFI calls and zero allocations.
+fn apply_atomic_play_state_transition(
+    last_flags: &mut u8,
+    current_flags: u8,
+    should_quit: bool,
+    shared: &unbound_mcp::SharedState,
+) -> bool {
+    if current_flags == *last_flags {
+        return false;
+    }
+    *last_flags = current_flags;
+    shared.set_phase(phase_from_play_state_flags(current_flags, should_quit));
+    true
+}
+
 /// Installs the global log sink forwarding every Unity `Debug.Log*` message into the
 /// Rust-owned `ConsoleBuffer` inside `McpServer::shared()`.
 pub fn install_console_sink(shared: Arc<unbound_mcp::SharedState>) {
     unbound_runtime::set_log_sink(Some(Arc::new(move |level, text| {
         shared.push_log(level, text);
     })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unbound_mcp::SharedState;
+    use unbound_runtime::{FRAME_STATUS_ENTERING_PLAY, FRAME_STATUS_PAUSED, FRAME_STATUS_PLAYING};
+
+    #[test]
+    fn atomic_play_state_tracks_transitions_without_steady_state_polling() {
+        let shared = SharedState::new();
+        shared.set_phase(SessionPhase::Edit);
+        let mut last_flags = 0u8;
+        let mut full_sync_count = 0usize;
+
+        // 120 steady-state Edit frames -> 0 transitions, 0 JSON-FFI syncs
+        for _ in 0..120 {
+            if apply_atomic_play_state_transition(&mut last_flags, 0, false, &shared) {
+                full_sync_count += 1;
+            }
+        }
+        assert_eq!(full_sync_count, 0);
+        assert_eq!(shared.phase(), SessionPhase::Edit);
+
+        // Transition Edit -> EnteringPlay -> Play
+        assert!(apply_atomic_play_state_transition(
+            &mut last_flags,
+            FRAME_STATUS_ENTERING_PLAY,
+            false,
+            &shared
+        ));
+        full_sync_count += 1;
+        assert_eq!(shared.phase(), SessionPhase::EnteringPlay);
+
+        assert!(apply_atomic_play_state_transition(
+            &mut last_flags,
+            FRAME_STATUS_PLAYING,
+            false,
+            &shared
+        ));
+        full_sync_count += 1;
+        assert_eq!(shared.phase(), SessionPhase::Play);
+        assert!(shared.snapshot().is_playing);
+        assert!(!shared.snapshot().is_paused);
+
+        // 180 steady-state Play frames (3 seconds at 60 Hz) -> 0 transitions, 0 JSON-FFI syncs!
+        for _ in 0..180 {
+            if apply_atomic_play_state_transition(
+                &mut last_flags,
+                FRAME_STATUS_PLAYING,
+                false,
+                &shared,
+            ) {
+                full_sync_count += 1;
+            }
+        }
+        assert_eq!(full_sync_count, 2);
+
+        // Script or hotkey pauses Play mode -> 1 immediate transition
+        let paused_flags = FRAME_STATUS_PLAYING | FRAME_STATUS_PAUSED;
+        assert!(apply_atomic_play_state_transition(
+            &mut last_flags,
+            paused_flags,
+            false,
+            &shared
+        ));
+        full_sync_count += 1;
+        assert_eq!(shared.phase(), SessionPhase::Paused);
+        assert!(shared.snapshot().is_playing);
+        assert!(shared.snapshot().is_paused);
+
+        // 60 steady-state Paused frames -> 0 syncs
+        for _ in 0..60 {
+            assert!(!apply_atomic_play_state_transition(
+                &mut last_flags,
+                paused_flags,
+                false,
+                &shared
+            ));
+        }
+
+        // Script exits Play mode -> 1 immediate transition back to Edit
+        assert!(apply_atomic_play_state_transition(
+            &mut last_flags,
+            0,
+            false,
+            &shared
+        ));
+        full_sync_count += 1;
+        assert_eq!(shared.phase(), SessionPhase::Edit);
+        assert!(!shared.snapshot().is_playing);
+        assert!(!shared.snapshot().is_paused);
+        assert_eq!(full_sync_count, 4);
+
+        // Quitting forces ShuttingDown phase regardless of flags
+        assert_eq!(
+            phase_from_play_state_flags(FRAME_STATUS_PLAYING, true),
+            SessionPhase::ShuttingDown
+        );
+    }
 }
