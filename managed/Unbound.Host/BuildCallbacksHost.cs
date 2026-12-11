@@ -468,7 +468,7 @@ public static class BuildCallbacksHost
     /// <see cref="Component"/> subclasses so NativeAOT preserves their constructors and lifecycle
     /// methods for runtime <c>AddComponent&lt;T&gt;()</c> and <c>CreateInstance&lt;T&gt;()</c>.
     /// </summary>
-    public static ScanPluginTypesResponse ScanPluginTypes(ScanPluginTypesRequest request)
+    internal static ScanPluginTypesResponse ScanPluginTypes(ScanPluginTypesRequest request)
     {
         var response = new ScanPluginTypesResponse();
         var entries = new List<(string Assembly, string FullName, string SimpleName, bool Concrete, string? BaseFull, string? BaseSimple)>();
