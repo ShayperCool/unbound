@@ -867,7 +867,7 @@ namespace Unbound.IosHost
             {
                 s_LoggedSceneDraws = true;
                 string firstName = camCount > 0 ? (s_CameraScratch[0]?.name ?? "") : "none";
-                Debug.Log($"[IosRenderBridge] Multi-pass frame: cams={camCount} first='{firstName}' world={worldDraws} overlay={overlayDraws} total={totalDraws}");
+                Debug.Log($"[IosRenderBridge] Multi-pass frame: cams={camCount} first='{firstName}' activeR={s_ActiveRenderers.Count} opq={s_OpaqueDraws.Count} trn={s_TransparentDraws.Count} world={worldDraws} overlay={overlayDraws} total={totalDraws}");
             }
 
             for (int i = 0; i < s_DirtyMeshesThisFrame.Count; i++)
@@ -1073,7 +1073,8 @@ namespace Unbound.IosHost
                     var mesh = mf != null ? mf.sharedMesh : null;
                     if (mesh == null) continue;
                     if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
-                    EnqueueMeshRendererDraws(mr, mesh, mr.transform.localToWorldMatrix, mr.m_Materials, mr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    mr.ResolveStaticBatchDraw(mesh, out var drawModel, out int localSubCount, out bool usesCombined);
+                    EnqueueMeshRendererDraws(mr, mesh, drawModel, localSubCount, usesCombined, mr.m_Materials, mr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
                 }
                 else if (r is SkinnedMeshRenderer smr)
                 {
@@ -1082,7 +1083,7 @@ namespace Unbound.IosHost
                     if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
                     var drawMesh = smr.DrawGeometry(out var drawModel);
                     if (drawMesh == null) continue;
-                    EnqueueMeshRendererDraws(smr, drawMesh, drawModel, smr.m_Materials, smr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    EnqueueMeshRendererDraws(smr, drawMesh, drawModel, Math.Max(1, drawMesh.m_SubMeshes.Count), usesCombined: false, smr.m_Materials, smr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
                 }
                 else if (r is ParticleSystemRenderer psr)
                 {
@@ -1285,6 +1286,8 @@ namespace Unbound.IosHost
             Renderer renderer,
             Mesh mesh,
             Matrix4x4 model,
+            int localSubCount,
+            bool usesCombined,
             Material[] mats,
             Material fallbackMat,
             Camera cam,
@@ -1298,19 +1301,20 @@ namespace Unbound.IosHost
         {
             int iid = mesh.GetInstanceID();
             bool isPacked = s_PackedMeshPathsByInstanceId.ContainsKey(iid);
-            int subCount = isPacked ? 1 : Math.Max(1, mesh.m_SubMeshes.Count);
+            int subCount = isPacked ? 1 : Math.Max(1, localSubCount);
             float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
             int matLen = mats != null ? mats.Length : 0;
 
-            for (int sub = 0; sub < subCount; sub++)
+            for (int localSub = 0; localSub < subCount; localSub++)
             {
+                int sub = isPacked ? 0 : renderer.ResolveSubmeshIndex(mesh, localSub, usesCombined);
                 if (!isPacked)
                 {
                     if (sub >= mesh.m_SubMeshes.Count) continue;
                     var indices = mesh.m_SubMeshes[sub]?.Indices;
                     if (indices == null || indices.Length < 3) continue;
                 }
-                var mat = (matLen > 0 && sub < matLen && mats[sub] != null) ? mats[sub] : (matLen > 0 ? mats[matLen - 1] : fallbackMat);
+                var mat = (matLen > 0 && localSub < matLen && mats[localSub] != null) ? mats[localSub] : (matLen > 0 ? mats[matLen - 1] : fallbackMat);
                 int queue = mat != null ? mat.renderQueue : 2000;
                 var entry = new DrawEntry
                 {
@@ -2572,24 +2576,26 @@ namespace Unbound.IosHost
             if (vcount <= 0 || icount <= 0)
                 return 0;
 
-            if (s_VertScratch.Length < vcount) s_VertScratch = new IosVertex[vcount];
+            Renderer.ComputeSubmeshVertexSlice(mesh, subMeshIndex, vcount, icount, out int firstV, out int sliceV, out int idxOffset);
+            if (s_VertScratch.Length < sliceV) s_VertScratch = new IosVertex[sliceV];
             if (s_IdxScratch.Length < icount) s_IdxScratch = new uint[icount];
 
             var lut = s_SrgbByteToLinear;
-            for (int i = 0; i < vcount; i++)
+            for (int i = 0; i < sliceV; i++)
             {
-                var v = verts[i];
-                var n = (norms != null && i < norms.Length) ? norms[i] : Vector3.up;
+                int vi = firstV + i;
+                var v = verts[vi];
+                var n = (norms != null && vi < norms.Length) ? norms[vi] : Vector3.up;
                 float ux = 0f, uy = 0f;
-                if (uvs != null && i < uvs.Length)
+                if (uvs != null && vi < uvs.Length)
                 {
-                    ux = uvs[i].x;
-                    uy = uvs[i].y;
+                    ux = uvs[vi].x;
+                    uy = uvs[vi].y;
                 }
                 float crR = 1f, crG = 1f, crB = 1f, crA = 1f;
-                if (cols != null && i < cols.Length)
+                if (cols != null && vi < cols.Length)
                 {
-                    var c = cols[i];
+                    var c = cols[vi];
                     crR = lut[c.r];
                     crG = lut[c.g];
                     crB = lut[c.b];
@@ -2603,13 +2609,12 @@ namespace Unbound.IosHost
                     Cr = crR, Cg = crG, Cb = crB, Ca = crA,
                 };
             }
-            int baseV = sub.BaseVertex;
             for (int i = 0; i < icount; i++)
-                s_IdxScratch[i] = (uint)(tris[i] + baseV);
+                s_IdxScratch[i] = (uint)(tris[i] + idxOffset);
 
             fixed (IosVertex* vp = s_VertScratch)
             fixed (uint* ip = s_IdxScratch)
-                unbound_ios_gfx_upload_mesh(nativeId, vp, (uint)vcount, ip, (uint)icount);
+                unbound_ios_gfx_upload_mesh(nativeId, vp, (uint)sliceV, ip, (uint)icount);
             s_UploadedMeshes[key] = new UploadedMeshEntry
             {
                 NativeId = nativeId,
