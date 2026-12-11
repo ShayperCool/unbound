@@ -5028,6 +5028,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-mobile-runtime"
+version = "6.0.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tracing",
+ "unbound-bundle",
+ "unbound-scene",
+ "wgpu",
+]
+
+[[package]]
 name = "unbound-plugin-api"
 version = "6.0.1"
 dependencies = [

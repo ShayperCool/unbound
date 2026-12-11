@@ -39,6 +39,7 @@ unbound-jobs = { path = "crates/unbound-jobs" }
 unbound-world = { path = "crates/unbound-world" }
 unbound-source-identity = { path = "crates/unbound-source-identity" }
 unbound-mcp = { path = "crates/unbound-mcp" }
+unbound-mobile-runtime = { path = "crates/unbound-mobile-runtime" }
 unbound-plugin-api = { path = "crates/unbound-plugin-api" }
 
 [profile.dev]
