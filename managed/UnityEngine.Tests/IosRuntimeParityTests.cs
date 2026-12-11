@@ -23,6 +23,12 @@ namespace UnityEngine.Tests
             var savedTime = new Dictionary<System.Reflection.FieldInfo, object>();
             foreach (var field in typeof(Time).GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic))
                 if (!field.IsInitOnly && !field.IsLiteral && field.FieldType.IsPrimitive) savedTime[field] = field.GetValue(null);
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var enteredField = typeof(PlayerLoopDriver).GetField("s_EnteredPlayMode", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var animEntryField = typeof(AnimationSystem).GetField("s_PlayModeEntry", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var prevBooted = bootedField?.GetValue(null);
+            var prevEntered = enteredField?.GetValue(null);
+            var prevAnimEntry = animEntryField?.GetValue(null);
             try
             {
                 EditorSession.IsPlaying = true;
@@ -75,6 +81,9 @@ namespace UnityEngine.Tests
             finally
             {
                 foreach (var kv in savedTime) kv.Key.SetValue(null, kv.Value);
+                if (bootedField != null && prevBooted != null) bootedField.SetValue(null, prevBooted);
+                if (enteredField != null && prevEntered != null) enteredField.SetValue(null, prevEntered);
+                if (animEntryField != null && prevAnimEntry != null) animEntryField.SetValue(null, prevAnimEntry);
                 LowLevel.PlayerLoop.SetPlayerLoop(prevLoop);
                 EditorSession.IsPlaying = prevPlaying;
             }

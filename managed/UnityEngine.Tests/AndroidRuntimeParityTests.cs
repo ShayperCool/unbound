@@ -146,6 +146,11 @@ namespace UnityEngine.Tests
             finally
             {
                 Input.SetAndroidTouches(ReadOnlySpan<Touch>.Empty);
+                unsafe
+                {
+                    var empty = new FrameInput();
+                    Input.BeginFrame(&empty);
+                }
                 ProjectInfo.IsAndroidPlayer = prevAndroid;
             }
         }

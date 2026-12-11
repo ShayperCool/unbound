@@ -12,8 +12,26 @@ namespace UnityEngine.Tests
     /// <summary>The automatic Animator update in its two player-loop leaves and the state callback
     /// order of an update (Unity 6000.0.71f1, tests/projects/animcallbacks).</summary>
     [Collection("Animation")]
-    public sealed class AnimationPhaseTests
+    public sealed class AnimationPhaseTests : System.IDisposable
     {
+        readonly float m_SavedDelta = Time.s_DeltaTime;
+        readonly float m_SavedUnscaledDelta = Time.s_UnscaledDeltaTime;
+        readonly bool m_SavedFixedStep = Time.s_InFixedTimeStep;
+
+        public AnimationPhaseTests()
+        {
+            Time.s_DeltaTime = 0f;
+            Time.s_UnscaledDeltaTime = 0f;
+            Time.s_InFixedTimeStep = false;
+        }
+
+        public void Dispose()
+        {
+            Time.s_DeltaTime = m_SavedDelta;
+            Time.s_UnscaledDeltaTime = m_SavedUnscaledDelta;
+            Time.s_InFixedTimeStep = m_SavedFixedStep;
+        }
+
         static readonly List<string> s_Calls = new List<string>();
 
         public class SlotRecorder : StateMachineBehaviour
