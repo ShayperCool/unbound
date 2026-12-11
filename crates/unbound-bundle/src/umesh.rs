@@ -251,4 +251,27 @@ mod tests {
         huge[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_mesh_json(&huge, 0).is_err());
     }
+
+    #[test]
+    fn umesh_preserves_normals_bone_weights_and_bindposes() {
+        let docs = b"skinned-model-docs";
+        let payload = br#"{
+            "name": "HeroMesh",
+            "vertexCount": 2,
+            "positions": "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAA",
+            "normals": "AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAA",
+            "boneWeights": "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAACAPwAAAAAAAAAAAAAA",
+            "bindPoses": "AACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPw==",
+            "readable": false
+        }"#
+        .to_vec();
+        let encoded = encode(123456, docs, &[payload.clone()]).unwrap();
+        let decoded = read_mesh_json(&encoded, 0).unwrap();
+        assert_eq!(decoded, payload);
+        let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(parsed["name"], "HeroMesh");
+        assert!(!parsed["normals"].as_str().unwrap().is_empty());
+        assert!(!parsed["boneWeights"].as_str().unwrap().is_empty());
+        assert!(!parsed["bindPoses"].as_str().unwrap().is_empty());
+    }
 }
