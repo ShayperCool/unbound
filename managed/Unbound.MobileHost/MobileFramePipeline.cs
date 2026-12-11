@@ -1168,10 +1168,10 @@ namespace Unbound.MobileHost
                 if (colors != null && vi < colors.Length)
                 {
                     var c = colors[vi];
-                    s_VertexScratch[o + 8] = c.r;
-                    s_VertexScratch[o + 9] = c.g;
-                    s_VertexScratch[o + 10] = c.b;
-                    s_VertexScratch[o + 11] = c.a;
+                    s_VertexScratch[o + 8] = c.r * (1f / 255f);
+                    s_VertexScratch[o + 9] = c.g * (1f / 255f);
+                    s_VertexScratch[o + 10] = c.b * (1f / 255f);
+                    s_VertexScratch[o + 11] = c.a * (1f / 255f);
                 }
                 else
                 {
@@ -1185,7 +1185,7 @@ namespace Unbound.MobileHost
             EnsureIndexScratch(iLen);
             for (int i = 0; i < iLen; i++)
             {
-                int idx = indices[i] - idxOffset;
+                int idx = indices[i] + idxOffset;
                 s_IndexScratch[i] = (uint)((uint)idx < (uint)sliceV ? idx : 0);
             }
             vertCount = (uint)sliceV;

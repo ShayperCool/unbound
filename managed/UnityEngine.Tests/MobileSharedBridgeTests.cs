@@ -125,6 +125,51 @@ namespace UnityEngine.Tests
             Assert.Equal(0.4f, pbrOn.AlphaCutoff, 3);
         }
 
+        [Fact]
+        public void PackMeshVertices_RebasesNonZeroSubmeshAndNormalizesColor32()
+        {
+            var mesh = new Mesh();
+            mesh.vertices = new[]
+            {
+                new Vector3(0f, 0f, 0f),
+                new Vector3(1f, 0f, 0f),
+                new Vector3(0f, 1f, 0f),
+                new Vector3(10f, 0f, 0f),
+                new Vector3(11f, 0f, 0f),
+                new Vector3(10f, 1f, 0f),
+            };
+            mesh.colors32 = new[]
+            {
+                new Color32(255, 0, 0, 255),
+                new Color32(255, 0, 0, 255),
+                new Color32(255, 0, 0, 255),
+                new Color32(128, 255, 64, 255),
+                new Color32(128, 255, 64, 255),
+                new Color32(128, 255, 64, 255),
+            };
+            mesh.subMeshCount = 2;
+            mesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+            mesh.SetTriangles(new[] { 3, 4, 5 }, 1);
+
+            var sub1Indices = mesh.m_SubMeshes[1].Indices;
+            MobileFramePipeline.PackMeshVertices(mesh, 1, sub1Indices, out uint vCount, out uint iCount);
+
+            Assert.Equal(3u, vCount);
+            Assert.Equal(3u, iCount);
+            // Submesh 1 indices [3, 4, 5] must rebase to [0, 1, 2] within the sliced vertex buffer.
+            Assert.Equal(0u, MobileFramePipeline.IndexScratch[0]);
+            Assert.Equal(1u, MobileFramePipeline.IndexScratch[1]);
+            Assert.Equal(2u, MobileFramePipeline.IndexScratch[2]);
+            // Sliced vertex 0 must be original vertex 3 with normalized [0..1] Color32 channels.
+            Assert.Equal(10f, MobileFramePipeline.VertexScratch[0], 3);
+            Assert.InRange(MobileFramePipeline.VertexScratch[8], 0.49f, 0.51f);
+            Assert.InRange(MobileFramePipeline.VertexScratch[9], 0.99f, 1.01f);
+            Assert.InRange(MobileFramePipeline.VertexScratch[10], 0.24f, 0.26f);
+            Assert.InRange(MobileFramePipeline.VertexScratch[11], 0.99f, 1.01f);
+
+            UnityEngine.Object.DestroyImmediate(mesh);
+        }
+
         sealed class RecordingBackend : IMobileRenderBackend
         {
             public bool BeganFrame;

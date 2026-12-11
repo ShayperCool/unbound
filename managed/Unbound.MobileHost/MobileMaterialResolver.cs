@@ -281,7 +281,12 @@ namespace Unbound.MobileHost
                     else
                     {
                         mode = MobileDrawState.DrawModeUnlit2D;
-                        float cutoff = useUberLitPacking && mat != null && mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : 0f;
+                        bool unlitCutout = (queue >= 2400 && queue < 2600)
+                            || (mat != null && mat.IsKeywordEnabled("_ALPHATEST_ON"))
+                            || (meta != null && meta.AlphaTest);
+                        float cutoff = (useUberLitPacking && unlitCutout && mat != null && TryGetMaterialFloat(mat, PropCutoff, out float cf))
+                            ? cf
+                            : 0f;
                         float noAlphaDiscard = blendMode == MobileDrawState.BlendOpaque ? 1f : 0f;
                         res.ModeParams = new Vector4(0f, cutoff, noAlphaDiscard, 0f);
                     }

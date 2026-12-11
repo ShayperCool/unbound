@@ -333,6 +333,12 @@ fn fs_lit3d(in: VertexOut) -> @location(0) vec4<f32> {
         lo = lo + u_draw.outline_or_emission.rgb;
     }
 
+    // 4.5. Preserve exact SDR [0, 1] linear colors (matching Unity without a Tonemapping
+    // volume) while scaling HDR highlights > 1.0 hue-accurately before fog.
+    let clamped_lo = max(lo, vec3<f32>(0.0));
+    let peak = max(clamped_lo.r, max(clamped_lo.g, clamped_lo.b));
+    lo = select(clamped_lo, clamped_lo / peak, peak > 1.0);
+
     // 5. Distance fog (Unity RenderSettings.fog).
     let fog_mode = i32(u_pass.scene.fog_color.w + 0.5);
     if (fog_mode > 0) {
