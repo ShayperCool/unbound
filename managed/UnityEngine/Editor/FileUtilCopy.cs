@@ -80,8 +80,28 @@ namespace UnityEditor
         static void LinkInView(string viewEntry, string landing)
         {
             if (viewEntry == null || viewEntry == landing || EntryExists(viewEntry)) return;
-            if (Directory.Exists(landing)) Directory.CreateSymbolicLink(viewEntry, landing);
-            else File.CreateSymbolicLink(viewEntry, landing);
+            try
+            {
+                if (Directory.Exists(landing))
+                {
+                    Directory.CreateSymbolicLink(viewEntry, landing);
+                    if (!Directory.Exists(viewEntry))
+                        CopyDirectory(landing, viewEntry, new HashSet<string>(StringComparer.Ordinal));
+                }
+                else
+                {
+                    File.CreateSymbolicLink(viewEntry, landing);
+                    if (!File.Exists(viewEntry) && File.Exists(landing))
+                        File.Copy(landing, viewEntry, overwrite: true);
+                }
+            }
+            catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && OperatingSystem.IsWindows())
+            {
+                if (Directory.Exists(landing))
+                    CopyDirectory(landing, viewEntry, new HashSet<string>(StringComparer.Ordinal));
+                else if (File.Exists(landing))
+                    File.Copy(landing, viewEntry, overwrite: true);
+            }
         }
 
         // Whether a path is a directory or inside it, links resolved.

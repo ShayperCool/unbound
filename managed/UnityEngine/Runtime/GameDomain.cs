@@ -185,7 +185,10 @@ namespace Unbound.Runtime
         /// whose `Library/` is Unity's (a doctor run loads the game's code there); null then, and
         /// the assembly names the file it was loaded from. Null (with a warning) when the link
         /// cannot be made.</summary>
-        internal static string ShowScriptAssembly(string name, string loadedFrom)
+        internal static string ShowScriptAssembly(string name, string loadedFrom) =>
+            ShowScriptAssembly(name, loadedFrom, null);
+
+        internal static string ShowScriptAssembly(string name, string loadedFrom, Action<string, string> createSymlink)
         {
             if (string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return null;
             var library = Path.Combine(ProjectInfo.ProjectPath, "Library");
@@ -195,17 +198,41 @@ namespace Unbound.Runtime
             catch (IOException) { linked = null; }
             if (linked == null || !Path.GetFullPath(linked, ProjectInfo.ProjectPath).StartsWith(own, StringComparison.Ordinal)) return null;
             var shown = Path.Combine(library, "ScriptAssemblies", name + ".dll");
+            createSymlink ??= static (dst, src) => File.CreateSymbolicLink(dst, src);
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(shown));
                 var existing = new FileInfo(shown);
-                if (existing.LinkTarget == loadedFrom) return shown;
+                if (existing.LinkTarget == loadedFrom && File.Exists(shown)) return shown;
                 if (existing.Exists || existing.LinkTarget != null) existing.Delete();
-                File.CreateSymbolicLink(shown, loadedFrom);
+                createSymlink(shown, loadedFrom);
+                if (!File.Exists(shown))
+                {
+                    // Some environments return success from symlink creation without creating a
+                    // file; fall back to copying when on Windows, otherwise report failure.
+                    if (OperatingSystem.IsWindows() && File.Exists(loadedFrom))
+                    {
+                        File.Copy(loadedFrom, shown, overwrite: true);
+                        if (File.Exists(shown)) return shown;
+                    }
+                    Debug.LogWarning($"Unbound: {name}.dll names its file in Unbound's own directory: {shown} was not created after linking.");
+                    return null;
+                }
                 return shown;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
+                if (OperatingSystem.IsWindows() && File.Exists(loadedFrom))
+                {
+                    try
+                    {
+                        File.Copy(loadedFrom, shown, overwrite: true);
+                        if (File.Exists(shown)) return shown;
+                    }
+                    catch (Exception copyError) when (copyError is IOException || copyError is UnauthorizedAccessException)
+                    {
+                    }
+                }
                 Debug.LogWarning($"Unbound: {name}.dll names its file in Unbound's own directory: {shown} cannot be linked ({e.Message}).");
                 return null;
             }

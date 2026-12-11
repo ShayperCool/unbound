@@ -398,6 +398,45 @@ public static class StreamProbe
             }
         }
 
+        [Fact]
+        public void SilentStubSymlinksFallBackCleanlyForNamedViewAndScriptAssembly()
+        {
+            var directory = TempDirectory();
+            var before = ProjectInfo.ProjectPath;
+            try
+            {
+                // 1. ILPostProcessing.EnsureNamedLink: a no-op symlink stub must fall back to an atomic copy.
+                var srcDll = Path.Combine(directory, "compiled-hash.dll");
+                var namedLink = Path.Combine(directory, "named", "Assembly-CSharp.dll");
+                Directory.CreateDirectory(Path.GetDirectoryName(namedLink)!);
+                File.WriteAllText(srcDll, "compiled-image");
+                Unbound.Compiler.ILPostProcessing.EnsureNamedLink(srcDll, namedLink, (_, _) => { });
+                Assert.True(File.Exists(namedLink));
+                Assert.Equal("compiled-image", File.ReadAllText(namedLink));
+
+                // 2. GameDomain.ShowScriptAssembly: a no-op symlink stub must never return a missing path.
+                var (_, view, _) = Project(directory);
+                ProjectInfo.ProjectPath = view;
+                var shown = GameDomain.ShowScriptAssembly("Assembly-CSharp", srcDll, (_, _) => { });
+                if (OperatingSystem.IsWindows())
+                {
+                    Assert.Equal(Path.Combine(view, "Library", "ScriptAssemblies", "Assembly-CSharp.dll"), shown);
+                    Assert.True(File.Exists(shown));
+                    Assert.Equal("compiled-image", File.ReadAllText(shown));
+                }
+                else
+                {
+                    Assert.Null(shown);
+                    Assert.False(File.Exists(Path.Combine(view, "Library", "ScriptAssemblies", "Assembly-CSharp.dll")));
+                }
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = before;
+                Directory.Delete(directory, true);
+            }
+        }
+
         static object CallStream(Assembly assembly, string method)
         {
             try { return assembly.GetType("StreamProbe")!.GetMethod(method)!.Invoke(null, null)!; }

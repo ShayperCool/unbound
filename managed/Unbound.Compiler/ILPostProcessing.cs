@@ -342,30 +342,42 @@ public sealed class ILPostProcessing
         foreach (var (path, name) in map)
         {
             var link = Path.Combine(dir, name + ".dll");
-            if (!File.Exists(link))
-            {
-                try
-                {
-                    File.CreateSymbolicLink(link, path);
-                }
-                catch (IOException) when (File.Exists(link))
-                {
-                }
-                catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && OperatingSystem.IsWindows())
-                {
-                    // Windows without the symbolic-link privilege (no Developer Mode, not
-                    // elevated): a copy under the assembly's name.
-                    CopyAtomically(path, link);
-                }
-            }
-            else if (OperatingSystem.IsWindows() && new FileInfo(link).LinkTarget == null
-                     && File.GetLastWriteTimeUtc(path) > File.GetLastWriteTimeUtc(link))
-            {
-                CopyAtomically(path, link);
-            }
+            EnsureNamedLink(path, link);
             view[path] = link;
         }
         return view;
+    }
+
+    internal static void EnsureNamedLink(string path, string link, Action<string, string>? createSymlink = null)
+    {
+        createSymlink ??= static (dst, src) => File.CreateSymbolicLink(dst, src);
+        if (!File.Exists(link))
+        {
+            try
+            {
+                createSymlink(link, path);
+            }
+            catch (IOException) when (File.Exists(link))
+            {
+            }
+            catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && OperatingSystem.IsWindows())
+            {
+                // Windows without the symbolic-link privilege (no Developer Mode, not
+                // elevated): a copy under the assembly's name.
+                CopyAtomically(path, link);
+            }
+            // Some environments (e.g. stubbed symlink APIs or non-NTFS volumes) report success
+            // without creating any file; verify on disk and fall back to an atomic copy.
+            if (!File.Exists(link))
+            {
+                CopyAtomically(path, link);
+            }
+        }
+        else if (OperatingSystem.IsWindows() && new FileInfo(link).LinkTarget == null
+                 && File.GetLastWriteTimeUtc(path) > File.GetLastWriteTimeUtc(link))
+        {
+            CopyAtomically(path, link);
+        }
     }
 
     static string Named(string path, Dictionary<string, string> named) => named.TryGetValue(path, out var link) ? link : path;
