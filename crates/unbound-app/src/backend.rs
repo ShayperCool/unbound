@@ -3,12 +3,12 @@
 //! thread, tests/projects/nativegfx) owns [`UnityRenderer`] and executes uploads and command
 //! streams in strict FIFO order while the game thread builds the next frame (up to one frame in
 //! flight). Synchronous readbacks and queries flush in order on the render thread. Native plugin
-//! callbacks and native-texture interop borrow the renderer onto the game thread in FIFO order so
-//! plugin thread identity, OpenGL context ownership and log deferral are as before; once a native
-//! plugin works with the device, every upload and command batch runs that way (see
-//! [`GpuBackend`]). A panic on
-//! the render thread stops the process. Calls made before the renderer exists wait in order until
-//! [`GpuBackend::install`]; shader queries before then are answered by the backend's own resolver.
+//! callbacks and native-texture interop retire the render thread (outside `-force-gfx-mt`) and
+//! transfer ownership of [`UnityRenderer`] directly to a main-thread slot so plugin thread
+//! identity, OpenGL context ownership, and log deferral are preserved without per-call channel
+//! handoffs or thread wakeups (see [`GpuBackend`]). A panic on the render thread stops the
+//! process. Calls made before the renderer exists wait in order until [`GpuBackend::install`];
+//! shader queries before then are answered by the backend's own resolver.
 use crate::materials::Resolver;
 use crate::render::executor::{
     UnityRenderer, Upload,
@@ -152,12 +152,15 @@ enum RenderMsg<R> {
     FlushDeferred,
     Call(Box<dyn FnOnce(&mut R) + Send>),
     /// Temporarily lends `UnityRenderer` to the caller thread (in strict FIFO order after all
-    /// prior messages finish) so native plugin callbacks and GL interop calls run on the game
-    /// thread with Unity's exact thread identity and OpenGL context ownership.
+    /// prior messages finish) so native-texture interop in multithreaded mode runs on the caller
+    /// thread after draining prior work.
     Lend {
         take_tx: SyncSender<R>,
         return_rx: Receiver<R>,
     },
+    /// Permanently transfers `UnityRenderer` out of the render thread after draining all prior
+    /// messages, then exits the render thread.
+    Retire(SyncSender<Box<R>>),
     Flush(SyncSender<()>),
     Shutdown(SyncSender<()>),
 }
@@ -187,17 +190,17 @@ impl<R> RenderQueue<R> {
         })
     }
 
-    fn push(&self, msg: RenderMsg<R>) -> bool {
+    fn push(&self, msg: RenderMsg<R>) -> Result<(), RenderMsg<R>> {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
-            return false;
+            return Err(msg);
         }
         q.items.push_back(msg);
         self.has_work.notify_one();
-        true
+        Ok(())
     }
 
-    fn push_commands(&self, commands: CommandBatch, end_frames: usize) -> bool {
+    fn push_commands(&self, commands: CommandBatch, end_frames: usize) -> Result<(), CommandBatch> {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if end_frames > 0 {
             while q.in_flight_frames >= MAX_IN_FLIGHT_FRAMES && !q.closed {
@@ -205,7 +208,7 @@ impl<R> RenderQueue<R> {
             }
         }
         if q.closed {
-            return false;
+            return Err(commands);
         }
         q.in_flight_frames += end_frames;
         q.items.push_back(RenderMsg::Commands {
@@ -213,7 +216,7 @@ impl<R> RenderQueue<R> {
             end_frames,
         });
         self.has_work.notify_one();
-        true
+        Ok(())
     }
 
     fn push_raw_commands(&self, bytes: Vec<u8>, end_frames: usize) -> bool {
@@ -231,6 +234,20 @@ impl<R> RenderQueue<R> {
         q.items
             .push_back(RenderMsg::RawCommands { bytes, end_frames });
         self.has_work.notify_one();
+        true
+    }
+
+    /// Enqueues a retirement handoff and closes the queue to new pushes while letting the worker
+    /// drain every previously queued item in FIFO order before handing ownership back.
+    fn begin_retire(&self, reply: SyncSender<Box<R>>) -> bool {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return false;
+        }
+        q.items.push_back(RenderMsg::Retire(reply));
+        q.closed = true;
+        self.has_work.notify_all();
+        self.frame_slot.notify_all();
         true
     }
 
@@ -352,6 +369,11 @@ impl<R: Rendering> Worker<R> {
                         Err(_) => return,
                     }
                 }
+                RenderMsg::Retire(reply) => {
+                    renderer.flush_deferred();
+                    let _ = reply.send(Box::new(renderer));
+                    return;
+                }
                 RenderMsg::Flush(reply) => {
                     renderer.flush_deferred();
                     let _ = reply.send(());
@@ -368,14 +390,27 @@ impl<R: Rendering> Worker<R> {
         drop(renderer);
     }
 
-    fn call<T: Send + 'static>(&self, op: impl FnOnce(&mut R) -> T + Send + 'static) -> Option<T> {
+    fn call<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut R) -> T + Send + 'static,
+    ) -> Result<Option<T>, Box<dyn FnOnce(&mut R) -> T + Send + 'static>> {
         let (tx, rx) = mpsc::sync_channel(1);
-        if !self.queue.push(RenderMsg::Call(Box::new(move |r| {
-            let _ = tx.send(op(r));
-        }))) {
-            return None;
+        let op_slot = Arc::new(Mutex::new(Some(
+            Box::new(op) as Box<dyn FnOnce(&mut R) -> T + Send + 'static>
+        )));
+        let worker_slot = Arc::clone(&op_slot);
+        let msg = RenderMsg::Call(Box::new(move |r| {
+            if let Some(f) = worker_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = tx.send(f(r));
+            }
+        }));
+        if self.queue.push(msg).is_err() {
+            if let Some(f) = op_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(f);
+            }
+            return Ok(None);
         }
-        rx.recv().ok()
+        Ok(rx.recv().ok())
     }
 
     /// Runs `op` on the caller thread after every previously queued upload and command has
@@ -384,7 +419,11 @@ impl<R: Rendering> Worker<R> {
     fn with_renderer_on_caller<T>(&self, op: impl FnOnce(&mut R) -> T) -> Option<T> {
         let (take_tx, take_rx) = mpsc::sync_channel(1);
         let (return_tx, return_rx) = mpsc::sync_channel(1);
-        if !self.queue.push(RenderMsg::Lend { take_tx, return_rx }) {
+        if self
+            .queue
+            .push(RenderMsg::Lend { take_tx, return_rx })
+            .is_err()
+        {
             return None;
         }
         let renderer = take_rx.recv().ok()?;
@@ -406,11 +445,27 @@ impl<R: Rendering> Worker<R> {
         Some(op(guard.renderer.as_mut().unwrap()))
     }
 
-    fn flush(&self) {
+    fn flush(&self) -> bool {
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.queue.push(RenderMsg::Flush(tx)) {
+        if self.queue.push(RenderMsg::Flush(tx)).is_ok() {
             let _ = rx.recv();
+            return true;
         }
+        false
+    }
+
+    /// Drains all previously queued work, transfers ownership of the renderer back to the caller,
+    /// and joins the retired render thread.
+    fn retire(&self) -> Option<Box<R>> {
+        let handle = self.join.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let renderer = if self.queue.begin_retire(tx) {
+            rx.recv().ok()
+        } else {
+            None
+        };
+        let _ = handle.join();
+        renderer
     }
 
     fn shutdown(&self) {
@@ -419,7 +474,7 @@ impl<R: Rendering> Worker<R> {
             return;
         };
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.queue.push(RenderMsg::Shutdown(tx)) {
+        if self.queue.push(RenderMsg::Shutdown(tx)).is_ok() {
             let _ = rx.recv();
         } else {
             self.queue.close();
@@ -428,8 +483,15 @@ impl<R: Rendering> Worker<R> {
     }
 }
 
+enum BackendState<R> {
+    Pending,
+    Threaded(Arc<Worker<R>>),
+    Direct,
+    Stopped,
+}
+
 struct Inner<R = UnityRenderer> {
-    worker: Option<Arc<Worker<R>>>,
+    state: BackendState<R>,
     pending: Vec<Pending>,
     /// Where `.shader` files are, for the resolver.
     shader_roots: Vec<PathBuf>,
@@ -444,7 +506,7 @@ struct Inner<R = UnityRenderer> {
 impl<R> Default for Inner<R> {
     fn default() -> Self {
         Self {
-            worker: None,
+            state: BackendState::Pending,
             pending: Vec::new(),
             shader_roots: Vec::new(),
             shader_rules: Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
@@ -475,17 +537,25 @@ impl<R> Inner<R> {
 #[derive(Default)]
 pub struct GpuBackend(Backend<UnityRenderer>);
 
+/// Execution mode for [`Backend`]. Transitions are strictly monotonic:
+/// `MODE_THREADED -> MODE_DIRECT_PENDING -> MODE_DIRECT_ACTIVE` or
+/// `MODE_THREADED -> MODE_DIRECT_ACTIVE`.
+const MODE_THREADED: u8 = 0;
+const MODE_DIRECT_PENDING: u8 = 1;
+const MODE_DIRECT_ACTIVE: u8 = 2;
+
 /// Where uploads, command batches and calls to the renderer run (a stand-in renderer in tests).
 struct Backend<R: Rendering> {
     inner: Mutex<Inner<R>>,
-    /// A native plugin works with the device (it loaded, a plugin event was issued, or a native
-    /// texture pointer was handed out): from then on uploads and command batches run on the
-    /// calling game thread (the renderer lent to it, in order), as they did before the render
-    /// thread, so a plugin's own device work from scripts (OpenGL calls on its context, Vulkan
-    /// queue submits, Metal encoders outside callbacks) is ordered with Unity's rendering.
-    direct: std::sync::atomic::AtomicBool,
-    /// Held while the first switch to `direct` waits for the queue, so that every caller that
-    /// sees the switch starts after that wait.
+    /// Main-thread renderer slot populated once direct mode is active and the render worker has
+    /// been retired (or skipped on install). Never locked while holding `inner`.
+    direct_renderer: Mutex<Option<Box<R>>>,
+    /// Monotonic mode state (`MODE_THREADED`, `MODE_DIRECT_PENDING`, `MODE_DIRECT_ACTIVE`).
+    /// Once direct mode is enabled (a native plugin loaded, a plugin event was issued, or a native
+    /// texture pointer was handed out outside `-force-gfx-mt`), the render thread is retired and
+    /// uploads/command batches execute directly on `direct_renderer` without channel roundtrips.
+    mode: std::sync::atomic::AtomicU8,
+    /// Serializes the one-time transition into direct mode (and coordinates with `install`).
     going_direct: Mutex<()>,
     /// Multithreaded rendering (`SystemInfo.renderingThreadingMode` MultiThreaded: Vulkan with
     /// `-force-gfx-mt`): plugin callbacks run on the render thread in the order they were
@@ -511,7 +581,8 @@ impl<R: Rendering> Default for Backend<R> {
     fn default() -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
-            direct: Default::default(),
+            direct_renderer: Mutex::new(None),
+            mode: std::sync::atomic::AtomicU8::new(MODE_THREADED),
             going_direct: Mutex::new(()),
             multithreaded: std::sync::OnceLock::new(),
             submitted_gpu_frames: std::sync::atomic::AtomicU64::new(0),
@@ -526,14 +597,23 @@ impl<R: Rendering> Default for Backend<R> {
 
 impl<R: Rendering> Drop for Backend<R> {
     fn drop(&mut self) {
-        let worker = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .worker
-            .take();
-        if let Some(worker) = worker {
-            worker.shutdown();
+        let prev = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut inner.state, BackendState::Stopped)
+        };
+        match prev {
+            BackendState::Threaded(worker) => worker.shutdown(),
+            BackendState::Direct => {
+                if let Some(mut renderer) = self
+                    .direct_renderer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    renderer.flush_deferred();
+                }
+            }
+            BackendState::Pending | BackendState::Stopped => {}
         }
     }
 }
@@ -600,7 +680,8 @@ impl GpuBackend {
 }
 
 impl<R: Rendering> Backend<R> {
-    /// Runs what waited for the renderer, in order, then starts the render thread with it.
+    /// Runs what waited for the renderer, in order, then either starts the render thread or
+    /// installs the renderer directly into the main-thread slot if `go_direct()` already ran.
     fn install(&self, mut renderer: R) {
         #[cfg(target_os = "macos")]
         if let Some(ring) = renderer.metal_timing_ring() {
@@ -615,6 +696,7 @@ impl<R: Rendering> Backend<R> {
         if let Some(hub) = renderer.readback_hub() {
             let _ = self.readback_hub.set(hub);
         }
+        let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = self.inner.lock().unwrap();
         for pending in std::mem::take(&mut inner.pending) {
             match pending {
@@ -627,37 +709,107 @@ impl<R: Rendering> Backend<R> {
                 }
             }
         }
-        inner.worker = Some(Worker::spawn(renderer));
+        if self.is_direct() {
+            *self
+                .direct_renderer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(renderer));
+            inner.state = BackendState::Direct;
+            self.mode
+                .store(MODE_DIRECT_ACTIVE, std::sync::atomic::Ordering::Release);
+        } else {
+            inner.state = BackendState::Threaded(Worker::spawn(renderer));
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        self.mode.load(std::sync::atomic::Ordering::Acquire) != MODE_THREADED
+    }
+
+    fn is_direct_active(&self) -> bool {
+        self.mode.load(std::sync::atomic::Ordering::Acquire) == MODE_DIRECT_ACTIVE
+    }
+
+    fn with_direct<T>(&self, op: impl FnOnce(&mut R) -> T) -> Option<T> {
+        let mut guard = self
+            .direct_renderer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let renderer = guard.as_deref_mut()?;
+        Some(op(renderer))
+    }
+
+    /// Waits for any in-flight `go_direct()` transition to finish, then runs `op` on the direct
+    /// slot if direct mode is active.
+    fn fallback_direct_after_closed<T>(&self, op: impl FnOnce(&mut R) -> T) -> Option<T> {
+        let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_switching);
+        if self.is_direct_active() {
+            self.with_direct(op)
+        } else {
+            None
+        }
+    }
+
+    fn is_installed(&self) -> bool {
+        if self.is_direct_active() {
+            return true;
+        }
+        matches!(
+            self.inner.lock().unwrap().state,
+            BackendState::Threaded(_) | BackendState::Direct
+        )
     }
 
     fn worker(&self) -> Option<Arc<Worker<R>>> {
-        self.inner.lock().unwrap().worker.clone()
+        match &self.inner.lock().unwrap().state {
+            BackendState::Threaded(w) => Some(Arc::clone(w)),
+            _ => None,
+        }
     }
 
     fn flush(&self) {
+        if self.is_direct_active() {
+            let _ = self.with_direct(|r| r.flush_deferred());
+            return;
+        }
         if let Some(worker) = self.worker() {
-            worker.flush();
+            if !worker.flush() {
+                let _ = self.fallback_direct_after_closed(|r| r.flush_deferred());
+            }
+        } else if self.is_direct_active() {
+            let _ = self.with_direct(|r| r.flush_deferred());
         }
     }
 
     fn upload(&self, upload: Upload) {
-        let mut inner = self.inner.lock().unwrap();
-        match &inner.worker {
-            Some(worker) => {
-                let worker = Arc::clone(worker);
-                drop(inner);
-                if self.is_direct() {
-                    let _ = worker.with_renderer_on_caller(|r| r.apply(upload));
-                } else {
-                    worker.queue.push(RenderMsg::Upload(upload));
+        if self.is_direct_active() {
+            let _ = self.with_direct(|r| r.apply(upload));
+            return;
+        }
+        let worker = {
+            let mut inner = self.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Threaded(worker) => Arc::clone(worker),
+                BackendState::Direct => {
+                    drop(inner);
+                    let _ = self.with_direct(|r| r.apply(upload));
+                    return;
                 }
+                BackendState::Pending => {
+                    inner.pending.push(Pending::Upload(upload));
+                    return;
+                }
+                BackendState::Stopped => return,
             }
-            None => inner.pending.push(Pending::Upload(upload)),
+        };
+        if let Err(RenderMsg::Upload(upload)) = worker.queue.push(RenderMsg::Upload(upload)) {
+            let _ = self.fallback_direct_after_closed(|r| r.apply(upload));
         }
     }
 
-    /// A command batch: queued for the render thread, or run on the caller once direct (a batch
-    /// with a plugin event makes it direct first).
+    /// A command batch: queued for the render thread, or run directly on the caller once direct
+    /// (a batch with a plugin event retires the render thread first).
     fn submit(&self, commands: CommandBatch) {
         let end_frames = commands
             .iter()
@@ -672,22 +824,34 @@ impl<R: Rendering> Backend<R> {
         if !self.multithreaded() && commands.iter().any(|c| matches!(c, Command::Plugin(_))) {
             self.go_direct();
         }
+        if self.is_direct_active() {
+            unbound_runtime::plugin_api::while_rendering(|| {
+                let _ = self.with_direct(|r| r.execute(commands));
+            });
+            return;
+        }
         let worker = {
             let mut inner = self.inner.lock().unwrap();
-            match &inner.worker {
-                Some(w) => Arc::clone(w),
-                None => {
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    unbound_runtime::plugin_api::while_rendering(|| {
+                        let _ = self.with_direct(|r| r.execute(commands));
+                    });
+                    return;
+                }
+                BackendState::Pending => {
                     inner.pending.push(Pending::Commands(commands));
                     return;
                 }
+                BackendState::Stopped => return,
             }
         };
-        if self.is_direct() {
+        if let Err(commands) = worker.queue.push_commands(commands, end_frames) {
             unbound_runtime::plugin_api::while_rendering(|| {
-                let _ = worker.with_renderer_on_caller(|r| r.execute(commands));
+                let _ = self.fallback_direct_after_closed(|r| r.execute(commands));
             });
-        } else {
-            worker.queue.push_commands(commands, end_frames);
         }
     }
 
@@ -700,9 +864,9 @@ impl<R: Rendering> Backend<R> {
         }
         let worker = {
             let inner = self.inner.lock().unwrap();
-            match &inner.worker {
-                Some(w) => Arc::clone(w),
-                None => return false,
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                _ => return false,
             }
         };
         if end_frames > 0 {
@@ -721,15 +885,130 @@ impl<R: Rendering> Backend<R> {
         true
     }
 
+    /// Executes a synchronous closure on the renderer (directly on the main-thread slot once
+    /// direct, or queued onto the render thread otherwise). Returns `None` if the renderer is not
+    /// installed yet or has stopped.
+    fn call<T: Send + 'static>(&self, op: impl FnOnce(&mut R) -> T + Send + 'static) -> Option<T> {
+        if self.is_direct_active() {
+            return self.with_direct(op);
+        }
+        let worker = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    return self.with_direct(op);
+                }
+                BackendState::Pending | BackendState::Stopped => return None,
+            }
+        };
+        match worker.call(op) {
+            Ok(result) => result,
+            Err(op) => self.fallback_direct_after_closed(|r| op(r)),
+        }
+    }
+
+    /// Like [`Backend::call`], distinguishing not-yet-installed from stopped.
+    fn call_if_up<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut R) -> T + Send + 'static,
+    ) -> Result<T, String> {
+        if self.is_direct_active() {
+            return self
+                .with_direct(op)
+                .ok_or_else(|| "the renderer has stopped".to_string());
+        }
+        let worker = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    return self
+                        .with_direct(op)
+                        .ok_or_else(|| "the renderer has stopped".to_string());
+                }
+                BackendState::Pending => return Err("the renderer is not up yet".to_string()),
+                BackendState::Stopped => return Err("the renderer has stopped".to_string()),
+            }
+        };
+        match worker.call(op) {
+            Ok(result) => result.ok_or_else(|| "the renderer has stopped".to_string()),
+            Err(op) => self
+                .fallback_direct_after_closed(|r| op(r))
+                .ok_or_else(|| "the renderer has stopped".to_string()),
+        }
+    }
+
+    fn enqueue_async_readback(&self, req: AsyncReadbackRequest) -> bool {
+        if self.is_direct_active() {
+            return self
+                .with_direct(|r| r.enqueue_async_readback(req))
+                .is_some();
+        }
+        let worker = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    return self
+                        .with_direct(|r| r.enqueue_async_readback(req))
+                        .is_some();
+                }
+                BackendState::Pending | BackendState::Stopped => return false,
+            }
+        };
+        match worker.queue.push(RenderMsg::AsyncReadback(req)) {
+            Ok(()) => true,
+            Err(RenderMsg::AsyncReadback(req)) => self
+                .fallback_direct_after_closed(|r| r.enqueue_async_readback(req))
+                .is_some(),
+            Err(_) => unreachable!(),
+        }
+    }
+
+    fn flush_deferred_async(&self) {
+        if self.is_direct_active() {
+            let _ = self.with_direct(|r| r.flush_deferred());
+            return;
+        }
+        let worker = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    let _ = self.with_direct(|r| r.flush_deferred());
+                    return;
+                }
+                BackendState::Pending | BackendState::Stopped => return,
+            }
+        };
+        if worker.queue.push(RenderMsg::FlushDeferred).is_err() {
+            let _ = self.fallback_direct_after_closed(|r| r.flush_deferred());
+        }
+    }
+
     /// Native device work on the renderer (a native pointer handed to a plugin): on the caller,
-    /// direct from now on. None without a renderer or when it stopped.
+    /// direct from now on (outside `-force-gfx-mt`). None without a renderer or when it stopped.
     fn lend<T>(&self, op: impl FnOnce(&mut R) -> T) -> Option<T> {
-        let worker = self.worker()?;
+        if !self.is_installed() {
+            return None;
+        }
         // Multithreaded, a native pointer only waits for the render thread (Unity 6000.0
         // Texture.GetNativeTexturePtr: "will synchronize with the rendering thread").
         if !self.multithreaded() {
             self.go_direct();
         }
+        if self.is_direct_active() {
+            return self.with_direct(|r| {
+                r.flush_deferred();
+                op(r)
+            });
+        }
+        let worker = self.worker()?;
         worker.with_renderer_on_caller(|r| {
             r.flush_deferred();
             op(r)
@@ -763,10 +1042,6 @@ impl<R: Rendering> Backend<R> {
         }
     }
 
-    fn is_direct(&self) -> bool {
-        self.direct.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     fn multithreaded(&self) -> bool {
         *self.multithreaded.get_or_init(|| {
             unbound_runtime::graphics_device::forced_threading()
@@ -774,17 +1049,43 @@ impl<R: Rendering> Backend<R> {
         })
     }
 
-    /// Runs everything on the calling game thread from now on (see `direct`), once what was
-    /// queued before has finished.
+    /// Permanently moves rendering onto the calling game thread: drains every previously queued
+    /// item, retires and joins the render thread, and stores the renderer in `direct_renderer`.
     fn go_direct(&self) {
         if self.is_direct() {
             return;
         }
         let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_direct() {
-            self.flush();
-            self.direct
-                .store(true, std::sync::atomic::Ordering::Release);
+        if self.is_direct() {
+            return;
+        }
+        let worker = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Pending => {
+                    self.mode
+                        .store(MODE_DIRECT_PENDING, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                BackendState::Direct => {
+                    self.mode
+                        .store(MODE_DIRECT_ACTIVE, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                BackendState::Stopped => return,
+                BackendState::Threaded(w) => Arc::clone(w),
+            }
+        };
+        if let Some(renderer) = worker.retire() {
+            *self
+                .direct_renderer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+            self.inner.lock().unwrap().state = BackendState::Direct;
+            self.mode
+                .store(MODE_DIRECT_ACTIVE, std::sync::atomic::Ordering::Release);
+        } else {
+            self.inner.lock().unwrap().state = BackendState::Stopped;
         }
     }
 }
@@ -854,14 +1155,13 @@ impl RenderBackend for GpuBackend {
     }
 
     fn read_buffer(&self, buffer: u64, offset: u64, size: u64) -> Option<Vec<u8>> {
-        let worker = self.0.inner.lock().unwrap().worker.clone()?;
-        worker.call(move |r| r.read_buffer(buffer, offset, size))?
+        self.0.call(move |r| r.read_buffer(buffer, offset, size))?
     }
 
     fn read_buffer_async(&self, buffer: u64, offset: u64, size: u64) -> u64 {
-        let Some(worker) = self.0.worker() else {
+        if !self.0.is_installed() {
             return 0;
-        };
+        }
         let Some(hub) = self.0.readback_hub.get() else {
             return 0;
         };
@@ -872,14 +1172,7 @@ impl RenderBackend for GpuBackend {
             offset,
             size,
         };
-        let ok = if self.0.is_direct() {
-            worker
-                .with_renderer_on_caller(|r| r.enqueue_async_readback(req))
-                .is_some()
-        } else {
-            worker.queue.push(RenderMsg::AsyncReadback(req))
-        };
-        if !ok {
+        if !self.0.enqueue_async_readback(req) {
             hub.cancel(id);
             return 0;
         }
@@ -894,9 +1187,9 @@ impl RenderBackend for GpuBackend {
         rect: [i32; 4],
         options: TextureReadOptions,
     ) -> u64 {
-        let Some(worker) = self.0.worker() else {
+        if !self.0.is_installed() {
             return 0;
-        };
+        }
         let Some(hub) = self.0.readback_hub.get() else {
             return 0;
         };
@@ -909,14 +1202,7 @@ impl RenderBackend for GpuBackend {
             rect,
             options,
         };
-        let ok = if self.0.is_direct() {
-            worker
-                .with_renderer_on_caller(|r| r.enqueue_async_readback(req))
-                .is_some()
-        } else {
-            worker.queue.push(RenderMsg::AsyncReadback(req))
-        };
-        if !ok {
+        if !self.0.enqueue_async_readback(req) {
             hub.cancel(id);
             return 0;
         }
@@ -927,14 +1213,8 @@ impl RenderBackend for GpuBackend {
         let Some(hub) = self.0.readback_hub.get() else {
             return;
         };
-        if hub.has_queued()
-            && let Some(worker) = self.0.worker()
-        {
-            if self.0.is_direct() {
-                let _ = worker.with_renderer_on_caller(|r| r.flush_deferred());
-            } else {
-                worker.queue.push(RenderMsg::FlushDeferred);
-            }
+        if hub.has_queued() {
+            self.0.flush_deferred_async();
         }
         hub.poll_nonblocking();
     }
@@ -960,75 +1240,101 @@ impl RenderBackend for GpuBackend {
     }
 
     fn graphics_fence(&self, insert: bool) -> Result<u64, String> {
-        let worker = self
-            .0
-            .inner
-            .lock()
-            .unwrap()
-            .worker
-            .clone()
-            .ok_or_else(|| "the renderer is not up yet".to_string())?;
-        worker
-            .call(move |r| r.graphics_fence(insert))
-            .ok_or_else(|| "the renderer has stopped".to_string())?
+        self.0.call_if_up(move |r| r.graphics_fence(insert))?
     }
 
     fn shader_passes(&self, shader: &str) -> Result<String, String> {
+        if self.0.is_direct_active() {
+            return self
+                .0
+                .with_direct(|r| r.shader_passes(shader))
+                .ok_or_else(|| "the renderer has stopped".to_string());
+        }
         let worker = {
             let mut inner = self.0.inner.lock().unwrap();
-            if let Some(w) = &inner.worker {
-                Some(Arc::clone(w))
-            } else {
-                if inner.shader_roots.is_empty() {
-                    return Err("the renderer is not up yet".into());
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    return self
+                        .0
+                        .with_direct(|r| r.shader_passes(shader))
+                        .ok_or_else(|| "the renderer has stopped".to_string());
                 }
-                // The pipeline the waiting commands leave active, as the renderer will see it.
-                let tag = inner
-                    .pending
-                    .iter()
-                    .rev()
-                    .filter_map(|p| match p {
-                        Pending::Commands(commands) => {
-                            commands.iter().rev().find_map(|c| match c {
-                                Command::RenderPipeline(tag) => Some(tag.as_str()),
-                                _ => None,
-                            })
-                        }
-                        Pending::Upload(_) | Pending::Warmup(_) => None,
-                    })
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let resolver = inner.resolver();
-                resolver.set_pipeline(&tag);
-                return Ok(resolver.describe(shader));
+                BackendState::Stopped => return Err("the renderer has stopped".to_string()),
+                BackendState::Pending => {
+                    if inner.shader_roots.is_empty() {
+                        return Err("the renderer is not up yet".into());
+                    }
+                    // The pipeline the waiting commands leave active, as the renderer will see it.
+                    let tag = inner
+                        .pending
+                        .iter()
+                        .rev()
+                        .filter_map(|p| match p {
+                            Pending::Commands(commands) => {
+                                commands.iter().rev().find_map(|c| match c {
+                                    Command::RenderPipeline(tag) => Some(tag.as_str()),
+                                    _ => None,
+                                })
+                            }
+                            Pending::Upload(_) | Pending::Warmup(_) => None,
+                        })
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let resolver = inner.resolver();
+                    resolver.set_pipeline(&tag);
+                    return Ok(resolver.describe(shader));
+                }
             }
         };
         let shader = shader.to_string();
-        worker
-            .unwrap()
-            .call(move |r| r.shader_passes(&shader))
-            .ok_or_else(|| "the renderer has stopped".to_string())
+        match worker.call(move |r| r.shader_passes(&shader)) {
+            Ok(result) => result.ok_or_else(|| "the renderer has stopped".to_string()),
+            Err(op) => self
+                .0
+                .fallback_direct_after_closed(|r| op(r))
+                .ok_or_else(|| "the renderer has stopped".to_string()),
+        }
     }
 
     fn shader_warmup(&self, request: ShaderWarmupRequest) -> Result<String, String> {
+        if self.0.is_direct_active() {
+            return self
+                .0
+                .with_direct(|r| r.shader_warmup(request))
+                .ok_or_else(|| "the renderer has stopped".to_string())?;
+        }
         let worker = {
             let mut inner = self.0.inner.lock().unwrap();
-            if let Some(w) = &inner.worker {
-                Some(Arc::clone(w))
-            } else {
-                if request.stats {
-                    return Err("shader statistics require an active renderer".into());
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    return self
+                        .0
+                        .with_direct(|r| r.shader_warmup(request))
+                        .ok_or_else(|| "the renderer has stopped".to_string())?;
                 }
-                // Like uploads and draws, preparation waits for the device and keeps submission order.
-                inner.pending.push(Pending::Warmup(request));
-                return Ok("{}".into());
+                BackendState::Stopped => return Err("the renderer has stopped".to_string()),
+                BackendState::Pending => {
+                    if request.stats {
+                        return Err("shader statistics require an active renderer".into());
+                    }
+                    // Like uploads and draws, preparation waits for the device and keeps submission order.
+                    inner.pending.push(Pending::Warmup(request));
+                    return Ok("{}".into());
+                }
             }
         };
-        worker
-            .unwrap()
-            .call(move |r| r.shader_warmup(request))
-            .ok_or_else(|| "the renderer has stopped".to_string())?
+        match worker.call(move |r| r.shader_warmup(request)) {
+            Ok(result) => result.ok_or_else(|| "the renderer has stopped".to_string())?,
+            Err(op) => self
+                .0
+                .fallback_direct_after_closed(|r| op(r))
+                .ok_or_else(|| "the renderer has stopped".to_string())?,
+        }
     }
 
     fn kernel_threads(
@@ -1037,20 +1343,17 @@ impl RenderBackend for GpuBackend {
         kernel: &str,
         keywords: &[String],
     ) -> Result<[u32; 3], String> {
-        let worker = self
-            .0
-            .inner
-            .lock()
-            .unwrap()
-            .worker
-            .clone()
-            .ok_or_else(|| "the renderer is not up yet".to_string())?;
+        if self.0.is_direct_active() {
+            return self
+                .0
+                .with_direct(|r| r.kernel_threads(file, kernel, keywords))
+                .ok_or_else(|| "the renderer has stopped".to_string())?;
+        }
         let file = file.to_string();
         let kernel = kernel.to_string();
         let keywords = keywords.to_vec();
-        worker
-            .call(move |r| r.kernel_threads(&file, &kernel, &keywords))
-            .ok_or_else(|| "the renderer has stopped".to_string())?
+        self.0
+            .call_if_up(move |r| r.kernel_threads(&file, &kernel, &keywords))?
     }
 
     fn with_plugin_context(&self, work: &mut dyn FnMut()) {
@@ -1081,7 +1384,7 @@ impl RenderBackend for GpuBackend {
         native: u64,
         info: &unbound_runtime::render_protocol::ExternalTextureInfo,
     ) -> Result<(), String> {
-        if self.0.worker().is_none() {
+        if !self.0.is_installed() {
             return Err("the renderer is not up yet".to_string());
         }
         self.0
@@ -1090,8 +1393,7 @@ impl RenderBackend for GpuBackend {
     }
 
     fn read_pixels(&self, texture: u64, rect: [i32; 4], float: bool) -> Option<Vec<u8>> {
-        let worker = self.0.inner.lock().unwrap().worker.clone()?;
-        worker.call(move |r| r.read_pixels(texture, rect, float))?
+        self.0.call(move |r| r.read_pixels(texture, rect, float))?
     }
 
     fn read_texture(
@@ -1102,8 +1404,8 @@ impl RenderBackend for GpuBackend {
         rect: [i32; 4],
         options: TextureReadOptions,
     ) -> Option<Vec<u8>> {
-        let worker = self.0.inner.lock().unwrap().worker.clone()?;
-        worker.call(move |r| r.read_texture(texture, mip, layer, rect, options))?
+        self.0
+            .call(move |r| r.read_texture(texture, mip, layer, rect, options))?
     }
 
     fn gpu_submitted_frame_id(&self) -> u64 {
@@ -1219,14 +1521,22 @@ SubShader {
 
         let queue = RenderQueue::<UnityRenderer>::new();
         // Frame 1 Enqueues immediately (0 -> 1 in flight) and mid-frame chunks do not block.
-        assert!(queue.push_commands(vec![Command::ColorSpace(1)].into(), 0));
-        assert!(queue.push_commands(vec![Command::EndFrame].into(), 1));
+        assert!(
+            queue
+                .push_commands(vec![Command::ColorSpace(1)].into(), 0)
+                .is_ok()
+        );
+        assert!(
+            queue
+                .push_commands(vec![Command::EndFrame].into(), 1)
+                .is_ok()
+        );
 
         let pushed_second = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&pushed_second);
         let q2 = Arc::clone(&queue);
         let producer = std::thread::spawn(move || {
-            assert!(q2.push_commands(vec![Command::EndFrame].into(), 1));
+            assert!(q2.push_commands(vec![Command::EndFrame].into(), 1).is_ok());
             flag.store(true, Ordering::SeqCst);
         });
 
@@ -1261,12 +1571,16 @@ SubShader {
         // Queue a lend request and an in-flight frame, then close (simulating worker unwind).
         let (take_tx, take_rx) = mpsc::sync_channel(1);
         let (_return_tx, return_rx) = mpsc::sync_channel(1);
-        assert!(queue.push(RenderMsg::Lend { take_tx, return_rx }));
-        assert!(queue.push_commands(vec![Command::EndFrame].into(), 1));
+        assert!(queue.push(RenderMsg::Lend { take_tx, return_rx }).is_ok());
+        assert!(
+            queue
+                .push_commands(vec![Command::EndFrame].into(), 1)
+                .is_ok()
+        );
 
         let q2 = Arc::clone(&queue);
         let blocked_producer =
-            std::thread::spawn(move || q2.push_commands(vec![Command::EndFrame].into(), 1));
+            std::thread::spawn(move || q2.push_commands(vec![Command::EndFrame].into(), 1).is_ok());
 
         std::thread::sleep(Duration::from_millis(25));
         queue.close();
@@ -1276,10 +1590,14 @@ SubShader {
         assert!(!blocked_producer.join().unwrap());
         let (take_tx2, _take_rx2) = mpsc::sync_channel(1);
         let (_return_tx2, return_rx2) = mpsc::sync_channel(1);
-        assert!(!queue.push(RenderMsg::Lend {
-            take_tx: take_tx2,
-            return_rx: return_rx2,
-        }));
+        assert!(
+            queue
+                .push(RenderMsg::Lend {
+                    take_tx: take_tx2,
+                    return_rx: return_rx2,
+                })
+                .is_err()
+        );
     }
 
     /// A stand-in renderer: what ran, in order, and on which thread; `ColorSpace(99)` panics.
@@ -1527,11 +1845,17 @@ SubShader {
     fn a_lent_renderer_runs_on_the_caller_after_what_was_queued() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let worker = Worker::spawn(Recorder(Arc::clone(&log)));
-        assert!(worker.queue.push(RenderMsg::Upload(Upload::ReleaseMesh(1))));
+        assert!(
+            worker
+                .queue
+                .push(RenderMsg::Upload(Upload::ReleaseMesh(1)))
+                .is_ok()
+        );
         assert!(
             worker
                 .queue
                 .push_commands(vec![Command::ColorSpace(1)].into(), 0)
+                .is_ok()
         );
         let caller = std::thread::current().id();
         worker
@@ -1541,8 +1865,9 @@ SubShader {
             worker
                 .queue
                 .push_commands(vec![Command::ColorSpace(3)].into(), 0)
+                .is_ok()
         );
-        worker.flush();
+        assert!(worker.flush());
         let log = log.lock().unwrap().clone();
         let names: Vec<&str> = log.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["upload", "commands 1", "commands 2", "commands 3"]);
@@ -1552,6 +1877,77 @@ SubShader {
         worker.shutdown();
     }
 
+    /// `go_direct()` retires and joins the background render worker, moving renderer ownership
+    /// into `direct_renderer` so subsequent uploads, commands, calls, lends, and flushes execute
+    /// directly on the caller without a background worker thread.
+    #[test]
+    fn go_direct_retires_worker_and_executes_directly() {
+        let (backend, log) = recording();
+        assert!(backend.worker().is_some());
+        backend.upload(Upload::ReleaseMesh(1));
+        backend.submit(vec![Command::ColorSpace(1)].into());
+
+        backend.go_direct();
+        // Worker thread is retired and direct_renderer holds the owned renderer.
+        assert!(backend.is_direct_active());
+        assert!(backend.worker().is_none());
+        assert!(backend.direct_renderer.lock().unwrap().is_some());
+
+        // Subsequent operations execute directly on the calling thread in order.
+        backend.upload(Upload::ReleaseMesh(2));
+        backend.submit(vec![Command::ColorSpace(2)].into());
+        assert_eq!(
+            backend.call(|r| {
+                r.execute(vec![Command::ColorSpace(3)].into());
+                42
+            }),
+            Some(42)
+        );
+        assert_eq!(
+            backend.call_if_up(|r| r.shader_warmup(ShaderWarmupRequest::default())),
+            Ok(Ok("{}".to_string()))
+        );
+        assert_eq!(
+            backend.lend(|r| {
+                r.execute(vec![Command::ColorSpace(4)].into());
+                99
+            }),
+            Some(99)
+        );
+        backend.flush();
+
+        assert_eq!(
+            ran(&log),
+            on(&[
+                ("upload", false),
+                ("commands 1", false),
+                ("upload", true),
+                ("commands 2", true),
+                ("commands 3", true),
+                ("warmup", true),
+                ("commands 4", true),
+            ])
+        );
+    }
+
+    /// Calling `go_direct()` before `install()` skips spawning a worker thread altogether and
+    /// installs the renderer straight into `direct_renderer`.
+    #[test]
+    fn go_direct_before_install_skips_worker_spawn() {
+        let log = Log::default();
+        let backend = Backend::default();
+        backend.go_direct();
+        assert!(backend.is_direct());
+        assert!(!backend.is_direct_active());
+        backend.upload(Upload::ReleaseMesh(1));
+        backend.install(Recorder(Arc::clone(&log)));
+        assert!(backend.is_direct_active());
+        assert!(backend.worker().is_none());
+        assert!(backend.direct_renderer.lock().unwrap().is_some());
+        backend.submit(vec![Command::ColorSpace(1)].into());
+        assert_eq!(ran(&log), on(&[("upload", true), ("commands 1", true)]));
+    }
+
     /// A panic on the render thread stops the process (it would otherwise go on without
     /// rendering). Run as a child process that must die.
     #[test]
@@ -1559,7 +1955,7 @@ SubShader {
         const CHILD: &str = "UNBOUND_RENDER_PANIC_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let worker = Worker::spawn(Recorder(Arc::new(Mutex::new(Vec::new()))));
-            worker
+            let _ = worker
                 .queue
                 .push_commands(vec![Command::ColorSpace(99)].into(), 0);
             worker.flush();
