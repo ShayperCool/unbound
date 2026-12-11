@@ -8,10 +8,11 @@
 #![cfg(target_os = "ios")]
 
 use crate::gfx::{
-    self, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, IosLightData, IosVertex, PendingMeshUpload,
-    PendingTextureUpload, SubmittedFrame, UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM,
-    UTEX_FMT_ASTC_6X6_SRGB, UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB,
-    UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB, UTEX_FMT_RGBA8_UNORM, draw_state,
+    self, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, IosLightData, IosSceneLighting, IosVertex,
+    PendingMeshUpload, PendingTextureUpload, SubmittedFrame, UTEX_FMT_ASTC_4X4_SRGB,
+    UTEX_FMT_ASTC_4X4_UNORM, UTEX_FMT_ASTC_6X6_SRGB, UTEX_FMT_ASTC_6X6_UNORM,
+    UTEX_FMT_ASTC_8X8_SRGB, UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB, UTEX_FMT_RGBA8_UNORM,
+    draw_state,
 };
 use crate::manifest::IosPackManifest;
 use crate::{metal_plugin, plugins};
@@ -21,6 +22,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+const SHADOW_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SHADOW_DEPTH_FORMAT: wgpu::TextureFormat = DEPTH_STENCIL_FORMAT;
 const INITIAL_PASS_CAPACITY: usize = 8;
 const INITIAL_DRAW_CAPACITY: usize = 128;
 
@@ -63,6 +66,14 @@ struct FrameUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct PassLitUniforms {
+    view_proj: [f32; 16],
+    screen_info: [f32; 4],
+    scene: IosSceneLighting,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct DrawUniforms {
     model: [f32; 16],
     base_color: [f32; 4],
@@ -70,6 +81,7 @@ struct DrawUniforms {
     uv_st: [f32; 4],
     params: [f32; 4],
     clip_rect: [f32; 4],
+    pbr_extra: [f32; 4],
 }
 
 fn pod_bytes<T>(value: &T) -> &[u8] {
@@ -106,7 +118,16 @@ pub struct IosMetalRenderer {
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
     shader: wgpu::ShaderModule,
+    lit3d_shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
+    lit3d_pipeline_layout: wgpu::PipelineLayout,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_map_size: u32,
+    _shadow_color_texture: wgpu::Texture,
+    shadow_color_view: wgpu::TextureView,
+    _shadow_depth_texture: wgpu::Texture,
+    shadow_depth_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
     pipelines: HashMap<u64, wgpu::RenderPipeline>,
     frame_bind_group_layout: wgpu::BindGroupLayout,
     frame_stride: usize,
@@ -114,6 +135,14 @@ pub struct IosMetalRenderer {
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     frame_staging: Vec<u8>,
+    lit3d_pass_bind_group_layout: wgpu::BindGroupLayout,
+    shadow_pass_bind_group_layout: wgpu::BindGroupLayout,
+    pass_lit_stride: usize,
+    pass_lit_capacity: usize,
+    pass_lit_buffer: wgpu::Buffer,
+    lit3d_pass_bind_group: wgpu::BindGroup,
+    shadow_pass_bind_group: wgpu::BindGroup,
+    pass_lit_staging: Vec<u8>,
     draw_bind_group_layout: wgpu::BindGroupLayout,
     draw_stride: usize,
     draw_capacity: usize,
@@ -123,6 +152,7 @@ pub struct IosMetalRenderer {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     samplers: [wgpu::Sampler; 4],
     white_texture: GpuTexture,
+    flat_normal_texture: GpuTexture,
     meshes: HashMap<u32, GpuMesh>,
     textures: HashMap<u32, GpuTexture>,
     pending_meshes: Vec<PendingMeshUpload>,
@@ -239,6 +269,14 @@ impl IosMetalRenderer {
             label: Some("unbound-ios-mobile-uber"),
             source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
         });
+        let lit3d_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unbound-ios-mobile-lit3d"),
+            source: wgpu::ShaderSource::Wgsl(gfx::FALLBACK_MOBILE_LIT3D_WGSL.into()),
+        });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unbound-ios-mobile-shadow"),
+            source: wgpu::ShaderSource::Wgsl(gfx::FALLBACK_MOBILE_SHADOW_WGSL.into()),
+        });
 
         let min_align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
 
@@ -348,6 +386,120 @@ impl IosMetalRenderer {
             &[255, 255, 255, 255],
             "unbound-ios-white",
         );
+        let flat_normal_texture = create_rgba_texture(
+            &device,
+            &queue,
+            &texture_bind_group_layout,
+            &samplers[3],
+            1,
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &[128, 128, 255, 255],
+            "unbound-ios-flat-normal",
+        );
+
+        // 2048x2048 directional shadow map (Rgba8Unorm 24-bit depth packing + Depth24PlusStencil8).
+        let shadow_map_size = 2048u32
+            .min(adapter.limits().max_texture_dimension_2d)
+            .max(512);
+        let shadow_extent = wgpu::Extent3d {
+            width: shadow_map_size,
+            height: shadow_map_size,
+            depth_or_array_layers: 1,
+        };
+        let shadow_color_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unbound-ios-shadow-color"),
+            size: shadow_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_color_view =
+            shadow_color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unbound-ios-shadow-depth"),
+            size: shadow_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let shadow_depth_view =
+            shadow_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = create_sampler(
+            &device,
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::FilterMode::Nearest,
+        );
+
+        // Bind group 0 for Lit3D: dynamic PassLitUniforms + shadow map + shadow sampler.
+        let lit3d_pass_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("unbound-ios-lit3d-pass-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: wgpu::BufferSize::new(
+                                size_of::<PassLitUniforms>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                        count: None,
+                    },
+                ],
+            });
+        // Bind group 0 for shadow caster pass: dynamic PassLitUniforms only (no shadow_map read conflict).
+        let shadow_pass_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("unbound-ios-shadow-pass-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            size_of::<PassLitUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                }],
+            });
+        let pass_lit_stride = size_of::<PassLitUniforms>().next_multiple_of(min_align);
+        let pass_lit_capacity = INITIAL_PASS_CAPACITY;
+        let (pass_lit_buffer, lit3d_pass_bind_group, shadow_pass_bind_group) = create_pass_lit_ring(
+            &device,
+            &lit3d_pass_bind_group_layout,
+            &shadow_pass_bind_group_layout,
+            &shadow_color_view,
+            &shadow_sampler,
+            pass_lit_stride,
+            pass_lit_capacity,
+        );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unbound-ios-pipeline-layout"),
@@ -358,6 +510,29 @@ impl IosMetalRenderer {
             ],
             immediate_size: 0,
         });
+        let lit3d_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("unbound-ios-lit3d-pipeline-layout"),
+                bind_group_layouts: &[
+                    Some(&lit3d_pass_bind_group_layout),
+                    Some(&draw_bind_group_layout),
+                    Some(&texture_bind_group_layout),
+                    Some(&texture_bind_group_layout),
+                ],
+                immediate_size: 0,
+            });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("unbound-ios-shadow-pipeline-layout"),
+                bind_group_layouts: &[
+                    Some(&shadow_pass_bind_group_layout),
+                    Some(&draw_bind_group_layout),
+                    Some(&texture_bind_group_layout),
+                ],
+                immediate_size: 0,
+            });
+        let shadow_pipeline =
+            create_shadow_pipeline(&device, &shadow_pipeline_layout, &shadow_shader);
 
         let [r, g, b, a] = manifest.clear_color;
         Ok(Self {
@@ -377,7 +552,16 @@ impl IosMetalRenderer {
             depth_texture,
             depth_view,
             shader,
+            lit3d_shader,
             pipeline_layout,
+            lit3d_pipeline_layout,
+            shadow_pipeline,
+            shadow_map_size,
+            _shadow_color_texture: shadow_color_texture,
+            shadow_color_view,
+            _shadow_depth_texture: shadow_depth_texture,
+            shadow_depth_view,
+            shadow_sampler,
             pipelines: HashMap::with_capacity(24),
             frame_bind_group_layout,
             frame_stride,
@@ -385,6 +569,14 @@ impl IosMetalRenderer {
             frame_buffer,
             frame_bind_group,
             frame_staging: vec![0u8; frame_stride * frame_capacity],
+            lit3d_pass_bind_group_layout,
+            shadow_pass_bind_group_layout,
+            pass_lit_stride,
+            pass_lit_capacity,
+            pass_lit_buffer,
+            lit3d_pass_bind_group,
+            shadow_pass_bind_group,
+            pass_lit_staging: vec![0u8; pass_lit_stride * pass_lit_capacity],
             draw_bind_group_layout,
             draw_stride,
             draw_capacity,
@@ -394,6 +586,7 @@ impl IosMetalRenderer {
             texture_bind_group_layout,
             samplers,
             white_texture,
+            flat_normal_texture,
             meshes: HashMap::new(),
             textures: HashMap::new(),
             pending_meshes: Vec::new(),
@@ -670,6 +863,28 @@ impl IosMetalRenderer {
         self.frame_staging.resize(self.frame_stride * new_cap, 0);
     }
 
+    fn ensure_pass_lit_capacity(&mut self, needed: usize) {
+        if needed <= self.pass_lit_capacity {
+            return;
+        }
+        let new_cap = needed.next_power_of_two().max(INITIAL_PASS_CAPACITY);
+        let (buf, lit_bg, sh_bg) = create_pass_lit_ring(
+            &self.device,
+            &self.lit3d_pass_bind_group_layout,
+            &self.shadow_pass_bind_group_layout,
+            &self.shadow_color_view,
+            &self.shadow_sampler,
+            self.pass_lit_stride,
+            new_cap,
+        );
+        self.pass_lit_buffer = buf;
+        self.lit3d_pass_bind_group = lit_bg;
+        self.shadow_pass_bind_group = sh_bg;
+        self.pass_lit_capacity = new_cap;
+        self.pass_lit_staging
+            .resize(self.pass_lit_stride * new_cap, 0);
+    }
+
     fn ensure_draw_capacity(&mut self, needed: usize) {
         if needed <= self.draw_capacity {
             return;
@@ -720,7 +935,15 @@ impl IosMetalRenderer {
 
         if pass_count > 0 {
             self.ensure_frame_capacity(pass_count);
+            self.ensure_pass_lit_capacity(pass_count);
             let frame_size = size_of::<FrameUniforms>();
+            let pass_lit_size = size_of::<PassLitUniforms>();
+            let surface_is_srgb = if self.config.format.is_srgb() {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let inv_shadow_size = 1.0f32 / (self.shadow_map_size as f32);
             for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
                 let frame_ubo = FrameUniforms {
                     view_proj: pass_cmd.view_proj,
@@ -737,11 +960,32 @@ impl IosMetalRenderer {
                 let start = pi * self.frame_stride;
                 self.frame_staging[start..start + frame_size]
                     .copy_from_slice(pod_bytes(&frame_ubo));
+
+                let mut scene = pass_cmd.lighting;
+                scene.shadow_params[2] = inv_shadow_size;
+                let pass_lit_ubo = PassLitUniforms {
+                    view_proj: pass_cmd.view_proj,
+                    screen_info: [
+                        self.config.width as f32,
+                        self.config.height as f32,
+                        surface_is_srgb,
+                        (self.frame_index as f32) / 60.0,
+                    ],
+                    scene,
+                };
+                let lit_start = pi * self.pass_lit_stride;
+                self.pass_lit_staging[lit_start..lit_start + pass_lit_size]
+                    .copy_from_slice(pod_bytes(&pass_lit_ubo));
             }
             self.queue.write_buffer(
                 &self.frame_buffer,
                 0,
                 &self.frame_staging[..pass_count * self.frame_stride],
+            );
+            self.queue.write_buffer(
+                &self.pass_lit_buffer,
+                0,
+                &self.pass_lit_staging[..pass_count * self.pass_lit_stride],
             );
         }
 
@@ -758,6 +1002,7 @@ impl IosMetalRenderer {
                         uv_st: d.uv_st,
                         params: d.params,
                         clip_rect: d.clip_rect,
+                        pbr_extra: d.pbr_extra,
                     };
                     let start = slot * self.draw_stride;
                     self.draw_staging[start..start + draw_size].copy_from_slice(pod_bytes(&ubo));
@@ -779,10 +1024,21 @@ impl IosMetalRenderer {
                     }
                     let key = draw_state::pipeline_key(flags);
                     self.pipelines.entry(key).or_insert_with(|| {
+                        let is_lit = (key & draw_state::LIT_3D_PIPELINE) != 0;
+                        let layout = if is_lit {
+                            &self.lit3d_pipeline_layout
+                        } else {
+                            &self.pipeline_layout
+                        };
+                        let shader = if is_lit {
+                            &self.lit3d_shader
+                        } else {
+                            &self.shader
+                        };
                         create_pipeline_for_state(
                             &self.device,
-                            &self.pipeline_layout,
-                            &self.shader,
+                            layout,
+                            shader,
                             self.config.format,
                             key,
                         )
@@ -830,6 +1086,74 @@ impl IosMetalRenderer {
         } else {
             let mut slot = 0usize;
             for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
+                let pass_slot_start = slot;
+                let pass_lit_offset = (pi * self.pass_lit_stride) as u32;
+
+                // Directional 2048x2048 shadow caster pass before this 3D camera pass (skipped for
+                // 2D/UI/overlay passes or scenes without shadow casters).
+                if !pass_cmd.is_overlay && pass_cmd.lighting.shadow_params[3] > 0.5 {
+                    let has_casters = pass_cmd.draws.iter().any(|d| {
+                        (d.state_flags & draw_state::CAST_SHADOWS) != 0
+                            && self.meshes.contains_key(&d.mesh_id)
+                    });
+                    if has_casters {
+                        let mut sh_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("unbound-ios-shadow-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.shadow_color_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: 1.0,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: &self.shadow_depth_view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(1.0),
+                                        store: wgpu::StoreOp::Store,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        });
+                        sh_pass.set_pipeline(&self.shadow_pipeline);
+                        sh_pass.set_bind_group(0, &self.shadow_pass_bind_group, &[pass_lit_offset]);
+                        for (di, d) in pass_cmd.draws.iter().enumerate() {
+                            if (d.state_flags & draw_state::CAST_SHADOWS) == 0 {
+                                continue;
+                            }
+                            let Some(mesh) = self.meshes.get(&d.mesh_id) else {
+                                continue;
+                            };
+                            let tex_bg = self
+                                .textures
+                                .get(&d.texture_id)
+                                .map(|t| &t.bind_group)
+                                .unwrap_or(&self.white_texture.bind_group);
+                            let dyn_offset = ((pass_slot_start + di) * self.draw_stride) as u32;
+                            sh_pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
+                            sh_pass.set_bind_group(2, tex_bg, &[]);
+                            sh_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                            sh_pass.set_index_buffer(
+                                mesh.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            sh_pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        }
+                    }
+                }
+
                 let clear_color = {
                     let [r, g, b, a] = pass_cmd.clear_color;
                     wgpu::Color {
@@ -886,8 +1210,8 @@ impl IosMetalRenderer {
 
                 if !pass_cmd.draws.is_empty() {
                     let frame_offset = (pi * self.frame_stride) as u32;
-                    pass.set_bind_group(0, &self.frame_bind_group, &[frame_offset]);
                     let mut last_key = u64::MAX;
+                    let mut last_is_lit: Option<bool> = None;
                     let mut last_stencil_ref = u32::MAX;
 
                     for d in &pass_cmd.draws {
@@ -903,6 +1227,7 @@ impl IosMetalRenderer {
                             flags |= draw_state::FRONT_FACE_CCW;
                         }
                         let key = draw_state::pipeline_key(flags);
+                        let is_lit = (key & draw_state::LIT_3D_PIPELINE) != 0;
                         if key != last_key {
                             if let Some(pipeline) = self.pipelines.get(&key) {
                                 pass.set_pipeline(pipeline);
@@ -910,6 +1235,18 @@ impl IosMetalRenderer {
                             } else {
                                 continue;
                             }
+                        }
+                        if last_is_lit != Some(is_lit) {
+                            if is_lit {
+                                pass.set_bind_group(
+                                    0,
+                                    &self.lit3d_pass_bind_group,
+                                    &[pass_lit_offset],
+                                );
+                            } else {
+                                pass.set_bind_group(0, &self.frame_bind_group, &[frame_offset]);
+                            }
+                            last_is_lit = Some(is_lit);
                         }
                         if draw_state::has_stencil(flags) {
                             let sref = draw_state::stencil_ref(flags);
@@ -927,6 +1264,14 @@ impl IosMetalRenderer {
 
                         pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
                         pass.set_bind_group(2, tex_bg, &[]);
+                        if is_lit {
+                            let bump_bg = self
+                                .textures
+                                .get(&d.bump_texture_id)
+                                .map(|t| &t.bind_group)
+                                .unwrap_or(&self.flat_normal_texture.bind_group);
+                            pass.set_bind_group(3, bump_bg, &[]);
+                        }
                         pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                         pass.set_index_buffer(
                             mesh.index_buffer.slice(..),
@@ -1137,12 +1482,17 @@ fn create_pipeline_for_state(
             format: wgpu::VertexFormat::Float32x4,
         },
     ];
+    let is_lit = (key & draw_state::LIT_3D_PIPELINE) != 0;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("unbound-ios-cached-pipeline"),
+        label: Some(if is_lit {
+            "unbound-ios-lit3d-pipeline"
+        } else {
+            "unbound-ios-cached-pipeline"
+        }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(if is_lit { "vs_lit3d" } else { "vs_main" }),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<IosVertex>() as wgpu::BufferAddress,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -1152,7 +1502,7 @@ fn create_pipeline_for_state(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(if is_lit { "fs_lit3d" } else { "fs_main" }),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_format,
                 blend: blend_state_from_mode(blend_mode),
@@ -1186,6 +1536,131 @@ fn create_pipeline_for_state(
         multiview_mask: None,
         cache: None,
     })
+}
+
+fn create_shadow_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    let vertex_attrs = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 12,
+            shader_location: 1,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 24,
+            shader_location: 2,
+            format: wgpu::VertexFormat::Float32x2,
+        },
+        wgpu::VertexAttribute {
+            offset: 32,
+            shader_location: 3,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("unbound-ios-shadow-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_shadow"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<IosVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vertex_attrs,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_shadow"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: SHADOW_COLOR_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: SHADOW_DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_pass_lit_ring(
+    device: &wgpu::Device,
+    lit3d_layout: &wgpu::BindGroupLayout,
+    shadow_layout: &wgpu::BindGroupLayout,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    stride: usize,
+    capacity: usize,
+) -> (wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound-ios-pass-lit"),
+        size: (stride * capacity.max(1)) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let binding = wgpu::BufferBinding {
+        buffer: &buffer,
+        offset: 0,
+        size: wgpu::BufferSize::new(size_of::<PassLitUniforms>() as u64),
+    };
+    let lit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound-ios-lit3d-pass-bg"),
+        layout: lit3d_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(binding.clone()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+        ],
+    });
+    let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound-ios-shadow-pass-bg"),
+        layout: shadow_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(binding),
+        }],
+    });
+    (buffer, lit_bg, shadow_bg)
 }
 
 fn create_depth_stencil_target(

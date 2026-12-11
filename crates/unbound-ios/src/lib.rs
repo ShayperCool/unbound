@@ -644,6 +644,24 @@ pub unsafe extern "C" fn unbound_ios_gfx_begin_pass(
     gfx::begin_pass(clear_flags, clear_color, vp, camera_pos);
 }
 
+/// Configures 3D PBR lighting, ambient, fog, and directional shadow parameters for the active pass.
+///
+/// # Safety
+/// `lighting`, if non-null, must point to a valid `IosSceneLighting` struct.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_set_pass_lighting(lighting: *const gfx::IosSceneLighting) {
+    if lighting.is_null() {
+        return;
+    }
+    gfx::set_pass_lighting(unsafe { *lighting });
+}
+
+/// Marks the active render pass as a ScreenSpaceOverlay UI pass (excluded from 3D shadow passes).
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_gfx_mark_pass_overlay() {
+    gfx::mark_pass_overlay();
+}
+
 /// Appends draw items to the current render pass.
 ///
 /// # Safety

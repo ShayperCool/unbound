@@ -29,7 +29,7 @@ pub const UTEX_FMT_ASTC_8X8_UNORM: u32 = 7;
 
 /// Binary `.umesh` format constants shared with `crates/unbound-ios/src/gfx.rs`.
 pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-pub const UMESH_VERSION: u32 = 1;
+pub const UMESH_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackedIosAssetIndex {
@@ -60,6 +60,18 @@ pub struct PackedIosMeshMeta {
     pub pack_path: String,
     pub vertex_count: u32,
     pub index_count: u32,
+    #[serde(default = "default_one_u32")]
+    pub submesh_count: u32,
+    #[serde(default)]
+    pub has_bones: bool,
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_one_f32() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,10 +82,18 @@ pub struct PackedIosMaterialMeta {
     pub shader_kind: String,
     pub color: [f32; 4],
     pub emission: [f32; 3],
+    #[serde(default)]
+    pub emission_enabled: bool,
     pub metallic: f32,
     pub smoothness: f32,
     pub main_tex_guid: String,
     pub main_tex_st: [f32; 4],
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bump_tex_guid: String,
+    #[serde(default = "default_one_f32")]
+    pub bump_scale: f32,
+    #[serde(default)]
+    pub cutoff: f32,
     pub alpha_blend: bool,
 }
 
@@ -1451,11 +1471,8 @@ fn pack_single_model(
     let mtl = unbound_compat::MtlRules::of(unity_version);
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
     for (mesh_idx, mesh) in imported.meshes.iter().enumerate() {
-        let mut indices = Vec::new();
-        for sub in &mesh.submeshes {
-            indices.extend_from_slice(sub);
-        }
-        if mesh.positions.is_empty() || indices.is_empty() {
+        let total_indices: usize = mesh.submeshes.iter().map(Vec::len).sum();
+        if mesh.positions.is_empty() || total_indices == 0 {
             continue;
         }
         let uv0 = mesh.uvs.first();
@@ -1468,7 +1485,22 @@ fn pack_single_model(
             verts.push((pos, norm, uv, col));
         }
 
-        let umesh = encode_umesh(&verts, &indices);
+        let bone_weights: Vec<([f32; 4], [i32; 4])> = mesh
+            .bone_weights
+            .iter()
+            .map(|bw| {
+                (
+                    bw.weights,
+                    [
+                        i32::from(bw.bones[0]),
+                        i32::from(bw.bones[1]),
+                        i32::from(bw.bones[2]),
+                        i32::from(bw.bones[3]),
+                    ],
+                )
+            })
+            .collect();
+        let umesh = encode_umesh_v2(&verts, &mesh.submeshes, &bone_weights, &mesh.bind_poses);
         let file_id = mesh.file_id.id;
         let key = format!("{guid}:{file_id}");
         let file_name = format!("{guid}_{mesh_idx}.umesh");
@@ -1480,7 +1512,9 @@ fn pack_single_model(
                 name: mesh.name.clone(),
                 pack_path: format!("assets/meshes/{file_name}"),
                 vertex_count: verts.len() as u32,
-                index_count: indices.len() as u32,
+                index_count: total_indices as u32,
+                submesh_count: mesh.submeshes.len().max(1) as u32,
+                has_bones: !bone_weights.is_empty() && !mesh.bind_poses.is_empty(),
             },
         );
         index.mesh_by_guid.entry(guid.to_string()).or_insert(key);
@@ -1489,17 +1523,25 @@ fn pack_single_model(
     Ok(())
 }
 
-/// Encodes interleaved vertices (`pos3, normal3, uv2, color4` = 48 bytes/vertex) and `u32` indices
-/// into the compact binary `.umesh` container.
-pub fn encode_umesh(
+/// Encodes interleaved vertices (`pos3, normal3, uv2, color4` = 48 bytes/vertex), submesh index
+/// lists, `boneWeights` (`weights4 + bones4` = 32 bytes/vertex), and column-major `bindposes`
+/// (64 bytes/bone) into the binary `.umesh` v2 container.
+pub fn encode_umesh_v2(
     verts: &[([f32; 3], [f32; 3], [f32; 2], [f32; 4])],
-    indices: &[u32],
+    submeshes: &[Vec<u32>],
+    bone_weights: &[([f32; 4], [i32; 4])],
+    bindposes: &[[f32; 16]],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + verts.len() * 48 + indices.len() * 4);
+    let sub_bytes: usize = submeshes.iter().map(|s| 4 + s.len() * 4).sum();
+    let mut out = Vec::with_capacity(
+        24 + verts.len() * 48 + sub_bytes + bone_weights.len() * 32 + bindposes.len() * 64,
+    );
     out.extend_from_slice(UMESH_MAGIC);
     out.extend_from_slice(&UMESH_VERSION.to_le_bytes());
     out.extend_from_slice(&(verts.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(submeshes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(bone_weights.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(bindposes.len() as u32).to_le_bytes());
     for (p, n, uv, c) in verts {
         for v in p {
             out.extend_from_slice(&v.to_le_bytes());
@@ -1514,10 +1556,35 @@ pub fn encode_umesh(
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
-    for idx in indices {
-        out.extend_from_slice(&idx.to_le_bytes());
+    for sub in submeshes {
+        out.extend_from_slice(&(sub.len() as u32).to_le_bytes());
+        for idx in sub {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    for (ws, bs) in bone_weights {
+        for w in ws {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for b in bs {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+    }
+    for mat in bindposes {
+        for f in mat {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
     }
     out
+}
+
+/// Encodes interleaved vertices and flat `u32` indices into `.umesh` v2 (single submesh, no bones).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn encode_umesh(
+    verts: &[([f32; 3], [f32; 3], [f32; 2], [f32; 4])],
+    indices: &[u32],
+) -> Vec<u8> {
+    encode_umesh_v2(verts, &[indices.to_vec()], &[], &[])
 }
 
 /// Parses a Unity `.mat` YAML file (ClassID 21) into a compact mobile material descriptor.
@@ -1561,10 +1628,14 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
 
         let mut color = [1.0f32, 1.0, 1.0, 1.0];
         let mut emission = [0.0f32, 0.0, 0.0];
+        let emission_enabled = keywords.contains("_EMISSION");
         let mut metallic = 0.0f32;
         let mut smoothness = 0.5f32;
         let mut main_tex_guid = String::new();
         let mut main_tex_st = [1.0f32, 1.0, 0.0, 0.0];
+        let mut bump_tex_guid = String::new();
+        let mut bump_scale = 1.0f32;
+        let mut cutoff = 0.0f32;
         let mut alpha_blend = render_queue >= 3000
             || keywords.contains("_ALPHABLEND_ON")
             || keywords.contains("_SURFACE_TYPE_TRANSPARENT");
@@ -1592,6 +1663,8 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
                                 match k {
                                     "_Metallic" => metallic = fv as f32,
                                     "_Glossiness" | "_Smoothness" => smoothness = fv as f32,
+                                    "_BumpScale" => bump_scale = fv as f32,
+                                    "_Cutoff" => cutoff = fv as f32,
                                     "_Mode" if fv >= 2.0 => alpha_blend = true,
                                     "_Surface" if fv >= 1.0 => alpha_blend = true,
                                     _ => {}
@@ -1627,6 +1700,11 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
                                         offset.get("y").and_then(|c| c.as_f64()).unwrap_or(0.0)
                                             as f32;
                                 }
+                            } else if k == "_BumpMap"
+                                && let Some(r) = v.get("m_Texture").and_then(|t| t.as_ref())
+                                && !r.guid.is_zero()
+                            {
+                                bump_tex_guid = r.guid.to_string().to_ascii_lowercase();
                             }
                         }
                     }
@@ -1654,10 +1732,14 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
             shader_kind,
             color,
             emission,
+            emission_enabled,
             metallic,
             smoothness,
             main_tex_guid,
             main_tex_st,
+            bump_tex_guid,
+            bump_scale,
+            cutoff,
             alpha_blend,
         });
     }
@@ -1668,10 +1750,14 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
         shader_kind: "lit".to_string(),
         color: [1.0, 1.0, 1.0, 1.0],
         emission: [0.0, 0.0, 0.0],
+        emission_enabled: false,
         metallic: 0.0,
         smoothness: 0.5,
         main_tex_guid: String::new(),
         main_tex_st: [1.0, 1.0, 0.0, 0.0],
+        bump_tex_guid: String::new(),
+        bump_scale: 1.0,
+        cutoff: 0.0,
         alpha_blend: false,
     })
 }
@@ -1697,9 +1783,11 @@ fn read_mat_color(v: &unbound_yaml::Value, fallback: [f32; 4]) -> [f32; 4] {
 // Host-Side Precompiled WGSL / MSL Shader Pack
 // =============================================================================
 
-/// Core mobile 3D lit + unlit + 2D sprite/Spine/TMP/UI/VFX WGSL shader packed on host and loaded
+/// Core mobile 3D lit + unlit + 2D sprite/Spine/TMP/UI/VFX WGSL shaders packed on host and loaded
 /// directly by `crates/unbound-ios/src/renderer.rs`.
 pub const IOS_MOBILE_UBER_WGSL: &str = include_str!("../../unbound-ios/src/mobile_uber.wgsl");
+pub const IOS_MOBILE_LIT3D_WGSL: &str = include_str!("../../unbound-ios/src/mobile_lit3d.wgsl");
+pub const IOS_MOBILE_SHADOW_WGSL: &str = include_str!("../../unbound-ios/src/mobile_shadow.wgsl");
 
 /// Matching host-precompiled Metal Shading Language (MSL) shader compiled into `shaders.metallib`
 /// during `unbound build ios` to validate Metal syntax against the selected iOS SDK.
@@ -1835,6 +1923,11 @@ pub fn pack_ios_shaders(shaders_out: &Path, sdk: IosSdk) -> Result<PackedIosShad
     fs::create_dir_all(shaders_out)?;
     let wgsl_file = shaders_out.join("mobile_uber.wgsl");
     fs::write(&wgsl_file, IOS_MOBILE_UBER_WGSL)?;
+    fs::write(shaders_out.join("mobile_lit3d.wgsl"), IOS_MOBILE_LIT3D_WGSL)?;
+    fs::write(
+        shaders_out.join("mobile_shadow.wgsl"),
+        IOS_MOBILE_SHADOW_WGSL,
+    )?;
 
     let msl_file = shaders_out.join("mobile_uber.metal");
     fs::write(&msl_file, IOS_MOBILE_UBER_MSL)?;
@@ -1878,16 +1971,36 @@ pub fn pack_ios_shaders(shaders_out: &Path, sdk: IosSdk) -> Result<PackedIosShad
     let hash = blake3::hash(IOS_MOBILE_UBER_WGSL.as_bytes())
         .to_hex()
         .to_string();
+    let lit_hash = blake3::hash(IOS_MOBILE_LIT3D_WGSL.as_bytes())
+        .to_hex()
+        .to_string();
+    let shadow_hash = blake3::hash(IOS_MOBILE_SHADOW_WGSL.as_bytes())
+        .to_hex()
+        .to_string();
     let pack = PackedIosShaderPack {
-        version: 1,
+        version: 2,
         sdk: sdk.xcode_sdk_name().to_string(),
         metallib_path,
-        shaders: vec![PackedIosShaderEntry {
-            name: "mobile_uber".to_string(),
-            wgsl_path: "shaders/mobile_uber.wgsl".to_string(),
-            msl_path: Some("shaders/mobile_uber.metal".to_string()),
-            hash,
-        }],
+        shaders: vec![
+            PackedIosShaderEntry {
+                name: "mobile_uber".to_string(),
+                wgsl_path: "shaders/mobile_uber.wgsl".to_string(),
+                msl_path: Some("shaders/mobile_uber.metal".to_string()),
+                hash,
+            },
+            PackedIosShaderEntry {
+                name: "mobile_lit3d".to_string(),
+                wgsl_path: "shaders/mobile_lit3d.wgsl".to_string(),
+                msl_path: None,
+                hash: lit_hash,
+            },
+            PackedIosShaderEntry {
+                name: "mobile_shadow".to_string(),
+                wgsl_path: "shaders/mobile_shadow.wgsl".to_string(),
+                msl_path: None,
+                hash: shadow_hash,
+            },
+        ],
     };
     fs::write(
         shaders_out.join("shader_pack.json"),
@@ -1999,5 +2112,53 @@ mod tests {
         let sp_json = serde_json::to_string(&sp).unwrap();
         let sp_dec: PackedIosSpriteMeta = serde_json::from_str(&sp_json).unwrap();
         assert_eq!(sp_dec.border, [12.0, 10.0, 12.0, 10.0]);
+    }
+
+    #[test]
+    fn umesh_v2_preserves_normals_submeshes_bone_weights_and_bindposes() {
+        let verts = vec![
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            (
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            (
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+        ];
+        let submeshes = vec![vec![0, 1, 2], vec![2, 1, 0]];
+        let weights = vec![
+            ([1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]),
+            ([0.6, 0.4, 0.0, 0.0], [0, 1, 0, 0]),
+            ([0.0, 1.0, 0.0, 0.0], [1, 0, 0, 0]),
+        ];
+        let bindposes = vec![
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0,
+            ],
+        ];
+        let bytes = encode_umesh_v2(&verts, &submeshes, &weights, &bindposes);
+        assert_eq!(&bytes[0..4], UMESH_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            UMESH_VERSION
+        );
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 2);
     }
 }

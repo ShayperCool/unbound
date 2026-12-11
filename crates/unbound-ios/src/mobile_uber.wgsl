@@ -1,4 +1,4 @@
-// UNBOUND_MOBILE_UBER_WGSL_V2
+// UNBOUND_MOBILE_UBER_WGSL_V3
 struct LightData {
     pos_type: vec4<f32>,
     dir_range: vec4<f32>,
@@ -25,6 +25,8 @@ struct DrawUniforms {
     params: vec4<f32>,
     // [x_min, y_min, x_max, y_max] in Unity bottom-left screen pixels
     clip_rect: vec4<f32>,
+    // Reserved for Lit3D PBR pipeline (keeps shared DrawUniforms buffer layout identical)
+    pbr_extra: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u_frame: FrameUniforms;
 @group(1) @binding(0) var<uniform> u_draw: DrawUniforms;

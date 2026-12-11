@@ -240,7 +240,7 @@ namespace Unbound.Runtime
             return false;
         }
 
-        /// <summary>Classifies whether a shader should render through the Android lit 3D PBR/Blinn-Phong
+        /// <summary>Classifies whether a shader should render through the mobile lit 3D PBR/Blinn-Phong
         /// pipeline or the fast unlit 2D/UI/Sprite/Spine pipeline.</summary>
         internal static bool IsLit3DShader(string shaderName, ShaderPassState ps, bool isCanvas)
         {
