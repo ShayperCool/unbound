@@ -600,7 +600,7 @@ pub fn parse_umesh(bytes: &[u8]) -> Result<(Vec<IosVertex>, Vec<u32>)> {
 
 /// Version header line embedded at the top of `mobile_uber.wgsl` so stale packed shaders fall back
 /// cleanly to the runtime's matching WGSL source.
-pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V4";
+pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V5";
 
 /// Loads the host-precompiled WGSL shader from `Data/unbound/shaders/` (falling back to the
 /// built-in shader string if a standalone bundle does not include a shader pack or uses an older
@@ -867,12 +867,36 @@ mod tests {
         assert_eq!(frame.passes[0].target_height, 256);
         assert_eq!(frame.passes[1].target_texture_id, 0);
 
-        // Embedded shader header must match runtime constant and support skybox modes + ACES tonemapping.
+        // Embedded shader header must match runtime constant and support skybox modes + hue-preserving HDR clamp.
         assert!(FALLBACK_MOBILE_UBER_WGSL.starts_with(MOBILE_UBER_WGSL_HEADER));
         assert!(FALLBACK_MOBILE_UBER_WGSL.contains("mode == 6"));
         assert!(FALLBACK_MOBILE_UBER_WGSL.contains("mode == 7"));
         assert!(FALLBACK_MOBILE_UBER_WGSL.contains("mode == 8"));
-        assert!(FALLBACK_MOBILE_UBER_WGSL.contains("2.51 * hdr"));
+        assert!(
+            FALLBACK_MOBILE_UBER_WGSL.contains("let py = u_frame.screen_params.y - in.clip_pos.y;")
+        );
+        assert!(FALLBACK_MOBILE_UBER_WGSL.contains("select(hdr, hdr / peak, peak > 1.0)"));
+    }
+
+    #[test]
+    fn rect_mask_2d_clip_y_matches_both_onscreen_and_y_flipped_offscreen_passes() {
+        // Verify that for any NDC y (whether produced by a normal on-screen view_proj or a
+        // Y-flipped offscreen RenderTexture view_proj), the managed ProjectClipCorner formula
+        // sy = (y_ndc * 0.5 + 0.5) * h equals the fragment shader's py = h - frag_y where
+        // wgpu/Metal/Vulkan computes frag_y = (1 - y_ndc) * 0.5 * h.
+        let h = 1080.0f32;
+        for &y_world_ndc in &[-0.85f32, -0.25, 0.0, 0.35, 0.9] {
+            for &y_flip in &[1.0f32, -1.0f32] {
+                let y_ndc = y_world_ndc * y_flip;
+                let projected_sy = (y_ndc * 0.5 + 0.5) * h;
+                let frag_clip_y = (1.0 - y_ndc) * 0.5 * h;
+                let shader_py = h - frag_clip_y;
+                assert!(
+                    (shader_py - projected_sy).abs() < 1e-4,
+                    "mismatch for y_world_ndc={y_world_ndc}, y_flip={y_flip}: projected_sy={projected_sy}, shader_py={shader_py}"
+                );
+            }
+        }
     }
 
     #[test]

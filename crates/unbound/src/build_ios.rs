@@ -3909,10 +3909,9 @@ fn invoke_ios_build_callbacks(
 fn is_test_or_editor_assembly(name: &str) -> bool {
     let lower = name.trim_end_matches(".dll").to_ascii_lowercase();
     lower == "unityengine.testrunner"
-        || lower == "unityeditor.testrunner"
         || lower == "nunit.framework"
         || lower == "unity.performancetesting"
-        || lower.starts_with("unityeditor.")
+        || lower.starts_with("unityeditor")
         || lower.ends_with(".editor")
         || lower.ends_with(".tests")
         || lower.ends_with(".test")

@@ -129,10 +129,12 @@ fn vs_main(v: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // RectMask2D screen-space clip check (convert top-left frag coord to Unity bottom-left;
-    // offscreen RenderTexture passes flip Y in projection so clip_pos.y is already bottom-up).
+    // RectMask2D screen-space clip check: convert top-left frag coord to Unity bottom-left.
+    // ProjectClipCorner projects using the pass viewProj (including any offscreen Y-flip) into
+    // sy = (y_ndc * 0.5 + 0.5) * h, which equals screen_h - in.clip_pos.y for both on-screen
+    // and offscreen RenderTexture passes.
     let px = in.clip_pos.x;
-    let py = select(u.screen_info.y - in.clip_pos.y, in.clip_pos.y, u.screen_info.w > 0.5);
+    let py = u.screen_info.y - in.clip_pos.y;
     if (px < u.clip_rect.x || px > u.clip_rect.z || py < u.clip_rect.y || py > u.clip_rect.w) {
         discard;
     }
@@ -667,6 +669,13 @@ fn fs_lit3d(in: VsOut) -> @location(0) vec4<f32> {
         lo = lo + u.emission.rgb;
     }
 
+    // 4.5. Preserve exact SDR [0, 1] linear colors (matching Unity without a Tonemapping
+    // volume) while scaling HDR highlights > 1.0 hue-accurately before fog so distant fog
+    // blends seamlessly into the un-tonemapped skybox.
+    let clamped_lo = max(lo, vec3<f32>(0.0));
+    let peak = max(clamped_lo.r, max(clamped_lo.g, clamped_lo.b));
+    lo = select(clamped_lo, clamped_lo / peak, peak > 1.0);
+
     // 5. Distance fog (Unity RenderSettings.fog).
     let fog_mode = i32(scene.fog_color.w + 0.5);
     if (fog_mode > 0) {
@@ -683,12 +692,7 @@ fn fs_lit3d(in: VsOut) -> @location(0) vec4<f32> {
         lo = mix(scene.fog_color.rgb, lo, fog_factor);
     }
 
-    // ACES filmic tonemap keeps HDR lights (e.g. URP intensity > 1) detailed instead of clipping to flat white.
-    let tm = clamp(
-        (lo * (2.51 * lo + vec3<f32>(0.03))) / (lo * (2.43 * lo + vec3<f32>(0.59)) + vec3<f32>(0.14)),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
+    let tm = clamp(lo, vec3<f32>(0.0), vec3<f32>(1.0));
     let out_rgb = select(linear_to_srgb(tm), tm, u.screen_info.z > 0.5);
     return vec4<f32>(out_rgb, alpha);
 }
