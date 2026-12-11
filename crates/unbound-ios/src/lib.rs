@@ -552,29 +552,6 @@ pub unsafe extern "C" fn unbound_ios_gfx_upload_mesh(
     gfx::queue_mesh_upload(mesh_id, v, i);
 }
 
-/// Loads a host-packed binary `.umesh` directly from `Data/unbound/<rel_path>` into the GPU mesh
-/// cache. Returns `0` on success.
-///
-/// # Safety
-/// `rel_path_utf8` must be a valid NUL-terminated UTF-8 path string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_ios_gfx_load_packed_mesh(
-    mesh_id: u32,
-    rel_path_utf8: *const c_char,
-) -> i32 {
-    if mesh_id == 0 || rel_path_utf8.is_null() {
-        return -1;
-    }
-    let rel = unsafe { CStr::from_ptr(rel_path_utf8) }.to_string_lossy();
-    match gfx::queue_packed_mesh(mesh_id, rel.as_ref()) {
-        Ok(()) => 0,
-        Err(err) => {
-            ios_log_error(&format!("failed to load packed mesh '{}': {err:#}", rel));
-            -1
-        }
-    }
-}
-
 /// Uploads an uncompressed RGBA8 2D texture from managed code (`Texture2D`).
 ///
 /// # Safety
@@ -622,7 +599,7 @@ pub unsafe extern "C" fn unbound_ios_gfx_load_packed_texture(
     match gfx::queue_packed_texture(tex_id, rel.as_ref()) {
         Ok((w, h, fmt)) => {
             ios_log_info(&format!(
-                "Loaded packed iOS texture id={tex_id} '{rel}' ({w}x{h}, fmt={fmt})"
+                "Loaded packed iOS texture id={tex_id} '{rel}' ({w}x{h}, fmt={fmt:?})"
             ));
             0
         }

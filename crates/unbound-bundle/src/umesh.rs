@@ -274,4 +274,43 @@ mod tests {
         assert!(!parsed["boneWeights"].as_str().unwrap().is_empty());
         assert!(!parsed["bindPoses"].as_str().unwrap().is_empty());
     }
+
+    #[test]
+    fn umesh_preserves_tangents_uv0_to_uv7_blendshapes_and_submeshes() {
+        let docs = b"full-featured-model-docs";
+        let payload = br#"{
+            "name": "FullMesh",
+            "vertexCount": 3,
+            "positions": "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAgD8AAAAAAAAA",
+            "normals": "AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAA",
+            "tangents": "AACAPwAAAAAAAAAAAACAPwAAgD8AAAAAAAAAAAAAgD8AAIA/AAAAAAAAAAAAgD8=",
+            "uvs": [
+                "AAAAAAAAAACAPwAAAAAAAAAAAACAPwAA",
+                "AACAPwAAAAAAAAAAAAAAgD8AAAAAAAAA",
+                "AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAA",
+                "AACAPwAAgD8AAAAAAACAPwAAgD8AAAAA",
+                "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAA",
+                "AAAAAAAAAACAPwAAAAAAAAAAAAAAgD8A",
+                "AACAPwAAAAAAAAAAAACAPwAAAAAAAAAA",
+                "AAAAAAAAgD8AAAAAAACAPwAAgD8AAAAA"
+            ],
+            "submeshes": [[0, 1, 2], [2, 1, 0]],
+            "blendShapes": [
+                {
+                    "name": "Smile",
+                    "frames": [{"weight": 100.0, "deltaVertices": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]
+                }
+            ],
+            "readable": true
+        }"#
+        .to_vec();
+        let encoded = encode(4300000, docs, &[payload.clone()]).unwrap();
+        let decoded = read_mesh_json(&encoded, 0).unwrap();
+        assert_eq!(decoded, payload);
+        let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert!(!parsed["tangents"].as_str().unwrap().is_empty());
+        assert_eq!(parsed["uvs"].as_array().unwrap().len(), 8);
+        assert_eq!(parsed["submeshes"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["blendShapes"][0]["name"], "Smile");
+    }
 }

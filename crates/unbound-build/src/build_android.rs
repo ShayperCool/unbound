@@ -2887,7 +2887,7 @@ fn compress_android_textures(
     if mode == AndroidTextureCompression::None {
         return Ok(());
     }
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 3;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 4;
 
     struct TexJob {
         index: usize,
@@ -2961,7 +2961,7 @@ fn compress_android_textures(
                     (parsed.width as usize) * (parsed.height as usize) * 4,
                     Ordering::Relaxed,
                 );
-                total_compressed_bytes.fetch_add(parsed.blocks.len(), Ordering::Relaxed);
+                total_compressed_bytes.fetch_add(parsed.blocks().len(), Ordering::Relaxed);
                 hit
             } else {
                 let mut decoded = unbound_assets::image_io::decode(&source_bytes).ok()?;

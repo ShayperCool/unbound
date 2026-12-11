@@ -1,41 +1,23 @@
-//! Host-side iOS asset, ASTC texture, mesh, material, and precompiled shader packing for
+//! Host-side iOS asset, ASTC texture (`.utex`), model (`.umesh`), and material packing for
 //! `unbound build ios`.
 //!
-//! Produces compact binary assets under `Data/unbound/assets/` and precompiled shaders under
-//! `Data/unbound/shaders/` so `libunbound_ios.a` has zero ShaderLab/HLSL compiler or image
-//! decoder bloat on device.
+//! Produces canonical `unbound_bundle::utex` / `unbound_bundle::umesh` containers and `YBinary`
+//! `.udoc` descriptors under `Data/unbound/` with content-addressed host disk caching.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-use crate::build_ios::IosSdk;
-
-/// Binary `.utex` format codes shared with `crates/unbound-ios/src/gfx.rs`.
-pub const UTEX_MAGIC: &[u8; 4] = b"UTEX";
-pub const UTEX_VERSION: u32 = 1;
-pub const UTEX_FMT_RGBA8_SRGB: u32 = 0;
-pub const UTEX_FMT_RGBA8_UNORM: u32 = 1;
-pub const UTEX_FMT_ASTC_4X4_SRGB: u32 = 2;
-pub const UTEX_FMT_ASTC_4X4_UNORM: u32 = 3;
-pub const UTEX_FMT_ASTC_6X6_SRGB: u32 = 4;
-pub const UTEX_FMT_ASTC_6X6_UNORM: u32 = 5;
-pub const UTEX_FMT_ASTC_8X8_SRGB: u32 = 6;
-pub const UTEX_FMT_ASTC_8X8_UNORM: u32 = 7;
-
-/// Binary `.umesh` format constants shared with `crates/unbound-ios/src/gfx.rs`.
-pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-pub const UMESH_VERSION: u32 = 2;
+const IOS_UTEX_CACHE_VERSION: u32 = 1;
+const IOS_UMESH_CACHE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackedIosAssetIndex {
     pub textures: BTreeMap<String, PackedIosTextureMeta>,
-    pub meshes: BTreeMap<String, PackedIosMeshMeta>,
-    pub mesh_by_guid: BTreeMap<String, String>,
     pub materials: BTreeMap<String, PackedIosMaterialMeta>,
     pub sprites: BTreeMap<String, PackedIosSpriteMeta>,
 }
@@ -54,26 +36,6 @@ pub struct PackedIosTextureMeta {
     pub filter_mode: u32,
     pub raw_bytes: u64,
     pub packed_bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackedIosMeshMeta {
-    pub name: String,
-    pub pack_path: String,
-    pub vertex_count: u32,
-    pub index_count: u32,
-    #[serde(default = "default_one_u32")]
-    pub submesh_count: u32,
-    #[serde(default)]
-    pub has_bones: bool,
-    #[serde(default)]
-    pub bounds_min: [f32; 3],
-    #[serde(default)]
-    pub bounds_max: [f32; 3],
-}
-
-fn default_one_u32() -> u32 {
-    1
 }
 
 fn default_one_f32() -> f32 {
@@ -116,33 +78,17 @@ pub struct PackedIosSpriteMeta {
     pub border: [f32; 4],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackedIosShaderEntry {
-    pub name: String,
-    pub wgsl_path: String,
-    pub msl_path: Option<String>,
-    pub hash: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackedIosShaderPack {
-    pub version: u32,
-    pub sdk: String,
-    pub metallib_path: Option<String>,
-    pub shaders: Vec<PackedIosShaderEntry>,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct IosAssetPackSummary {
     pub texture_count: usize,
     pub astc_texture_count: usize,
-    pub mesh_count: usize,
+    pub texture_cache_hits: usize,
+    pub model_count: usize,
+    pub model_cache_hits: usize,
     pub material_count: usize,
     pub sprite_count: usize,
-    pub shader_count: usize,
     pub resource_count: usize,
     pub packed_doc_count: usize,
-    pub has_metallib: bool,
     pub texture_raw_bytes: u64,
     pub texture_packed_bytes: u64,
     /// All 32-hex GUIDs referenced transitively by enabled build scenes, `Resources/`, and
@@ -407,45 +353,42 @@ pub struct ScriptedIosAssetRequest {
 pub type ScriptedImporterFn<'a> =
     &'a mut dyn FnMut(&[ScriptedIosAssetRequest]) -> Result<BTreeMap<String, (i64, String)>>;
 
-/// Scans the Unity project (`Assets/` and resolved `Packages/`) and packs textures
-/// (ASTC-compressed for iOS Metal), meshes (`.obj`/`.fbx`), materials (`.mat`), sprites,
-/// reachable `Resources/**` prefabs/ScriptableObjects/TextAssets/Fonts/AudioClips, binary scene
-/// `.udoc` descriptors, and precompiled WGSL/MSL shaders into `Data/unbound/`.
-pub fn pack_ios_assets_and_shaders(
-    project: &Project,
-    unbound_data_dir: &Path,
-    sdk: IosSdk,
-) -> Result<IosAssetPackSummary> {
-    pack_ios_assets_and_shaders_with_scripted(project, unbound_data_dir, sdk, None)
+/// Scans the Unity project (`Assets/` and resolved `Packages/`) via `Project::asset_db()` and
+/// packs textures (canonical `unbound_bundle::utex` ASTC/RGBA8), models (canonical
+/// `unbound_bundle::umesh`), materials (`.mat`), sprites, reachable `Resources/**` assets, and
+/// binary scene `.udoc` descriptors into `Data/unbound/` with host disk caching.
+pub fn pack_ios_assets(project: &Project, unbound_data_dir: &Path) -> Result<IosAssetPackSummary> {
+    pack_ios_assets_with_scripted(project, unbound_data_dir, None)
 }
 
-pub fn pack_ios_assets_and_shaders_with_scripted(
+pub fn pack_ios_assets_with_scripted(
     project: &Project,
     unbound_data_dir: &Path,
-    sdk: IosSdk,
     scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
-    let mesh_out = assets_out.join("meshes");
     let models_out = assets_out.join("models");
     let docs_out = unbound_data_dir.join("docs");
     let raw_out = unbound_data_dir.join("raw");
     let fonts_out = unbound_data_dir.join("fonts");
     let audio_out = unbound_data_dir.join("audio");
     let scenes_out = unbound_data_dir.join("scenes");
-    let shaders_out = unbound_data_dir.join("shaders");
     fs::create_dir_all(&tex_out)?;
-    fs::create_dir_all(&mesh_out)?;
     fs::create_dir_all(&models_out)?;
     fs::create_dir_all(&docs_out)?;
     fs::create_dir_all(&raw_out)?;
     fs::create_dir_all(&fonts_out)?;
     fs::create_dir_all(&audio_out)?;
     fs::create_dir_all(&scenes_out)?;
-    fs::create_dir_all(&shaders_out)?;
+
+    let tex_cache_dir = project.unbound_dir().join("ios-texture-cache");
+    let model_cache_dir = project.unbound_dir().join("ios-model-cache");
+    fs::create_dir_all(&tex_cache_dir)?;
+    fs::create_dir_all(&model_cache_dir)?;
 
     let asset_db = project.asset_db();
+    let db_fingerprint = compute_asset_db_fingerprint(&asset_db);
 
     let mut index = PackedIosAssetIndex::default();
     let mut res_index = PackedIosResourcesIndex::default();
@@ -468,11 +411,11 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
             ext.as_str(),
             "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
         ) {
-            let umdl_path = models_dir_for_synth
-                .join(format!("{}.umdl", guid.to_string().to_ascii_lowercase()));
-            if umdl_path.is_file() {
+            let umesh_path = models_dir_for_synth
+                .join(format!("{}.umesh", guid.to_string().to_ascii_lowercase()));
+            if umesh_path.is_file() {
                 return Some(
-                    unbound_bundle::umesh::read_docs_blob_from_file(&umdl_path)
+                    unbound_bundle::umesh::read_docs_blob_from_file(&umesh_path)
                         .and_then(|blob| unbound_scene::decode_documents(&blob)),
                 );
             }
@@ -488,7 +431,7 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
 
     // Collect candidate files in deterministic order: all reachable files (across Assets/ and
     // Packages/) or all non-Editor files under Assets/ when no build scenes are configured.
-    // Models are packed before prefabs/scenes so `.umdl` containers exist when `doc_loader`
+    // Models are packed before prefabs/scenes so `.umesh` containers exist when `doc_loader`
     // flattens `PrefabInstance` references to `.fbx`/`.obj` assets.
     let mut files: Vec<PathBuf> = if let Some(ref allow) = walk.reachable {
         allow
@@ -600,9 +543,15 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
         }
 
         if unbound_assets::texture::EXTENSIONS.contains(&ext.as_str()) {
-            if let Err(err) =
-                pack_single_texture(path, &guid, &meta_val, &tex_out, &mut index, &mut summary)
-            {
+            if let Err(err) = pack_single_texture(
+                path,
+                &guid,
+                &meta_val,
+                &tex_out,
+                Some(&tex_cache_dir),
+                &mut index,
+                &mut summary,
+            ) {
                 tracing::warn!("skipping iOS texture {}: {err:#}", rel_str);
             } else {
                 packed_kind = Some("texture");
@@ -618,9 +567,9 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
                 &meta_val,
                 &project.version,
                 &asset_db,
-                &mesh_out,
+                &db_fingerprint,
                 &models_out,
-                &mut index,
+                Some(&model_cache_dir),
                 &mut summary,
             ) {
                 Err(err) => {
@@ -909,11 +858,6 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
         serde_json::to_string_pretty(&res_index)?,
     )?;
 
-    // Pack precompiled WGSL/MSL shaders on the host.
-    let shader_pack = pack_ios_shaders(&shaders_out, sdk)?;
-    summary.shader_count = shader_pack.shaders.len();
-    summary.has_metallib = shader_pack.metallib_path.is_some();
-
     Ok(summary)
 }
 
@@ -1151,15 +1095,94 @@ fn read_asset_guid_and_meta(path: &Path, rel_str: &str) -> (String, unbound_yaml
     (fallback_guid, unbound_yaml::Value::Null)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedIosTextureSidecar {
+    is_astc: bool,
+    meta: PackedIosTextureMeta,
+    sprites: Vec<(String, PackedIosSpriteMeta)>,
+}
+
+fn compute_asset_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
+    let mut entries: Vec<(&str, String)> = db
+        .iter()
+        .filter(|a| !a.is_folder)
+        .map(|a| (a.path.as_str(), a.guid.to_string()))
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut h = blake3::Hasher::new();
+    for (p, g) in entries {
+        h.update(p.as_bytes());
+        h.update(b"\0");
+        h.update(g.as_bytes());
+        h.update(b"\n");
+    }
+    *h.finalize().as_bytes()
+}
+
 fn pack_single_texture(
     path: &Path,
     guid: &str,
     meta_val: &unbound_yaml::Value,
     tex_out: &Path,
+    cache_dir: Option<&Path>,
     index: &mut PackedIosAssetIndex,
     summary: &mut IosAssetPackSummary,
 ) -> Result<()> {
     let bytes = fs::read(path)?;
+    let meta_bytes =
+        fs::read(PathBuf::from(format!("{}.meta", path.display()))).unwrap_or_default();
+    let file_name = format!("{guid}.utex");
+    let pack_path = format!("assets/textures/{file_name}");
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(guid)
+        .to_string();
+
+    let cache_key = cache_dir.map(|_| {
+        use unbound_assets::Importer as _;
+        let mut h = blake3::Hasher::new();
+        h.update(b"unbound-ios-utex\0");
+        h.update(&IOS_UTEX_CACHE_VERSION.to_le_bytes());
+        h.update(&UTEX_FORMAT_VERSION.to_le_bytes());
+        h.update(&unbound_assets::TextureImporter::VERSION.to_le_bytes());
+        h.update(guid.as_bytes());
+        h.update(b"\0");
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(&bytes);
+        h.update(b"\0");
+        h.update(&meta_bytes);
+        h.finalize().to_hex().to_string()
+    });
+
+    if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
+        let cached_utex = cdir.join(format!("{key}.utex"));
+        let cached_sidecar = cdir.join(format!("{key}.json"));
+        if let (Ok(utex_bytes), Ok(sidecar_text)) =
+            (fs::read(&cached_utex), fs::read_to_string(&cached_sidecar))
+            && unbound_bundle::utex::decode(&utex_bytes).is_ok()
+            && let Ok(sidecar) = serde_json::from_str::<CachedIosTextureSidecar>(&sidecar_text)
+        {
+            fs::write(tex_out.join(&file_name), &utex_bytes)?;
+            let raw_bytes = sidecar.meta.raw_bytes;
+            let packed_bytes = utex_bytes.len() as u64;
+            if sidecar.is_astc {
+                summary.astc_texture_count += 1;
+            }
+            summary.sprite_count += sidecar.sprites.len();
+            for (k, sp) in sidecar.sprites {
+                index.sprites.insert(k, sp);
+            }
+            index.textures.insert(guid.to_string(), sidecar.meta);
+            summary.texture_count += 1;
+            summary.texture_cache_hits += 1;
+            summary.texture_raw_bytes += raw_bytes;
+            summary.texture_packed_bytes += packed_bytes;
+            return Ok(());
+        }
+    }
+
     let mut settings = unbound_assets::texture::TextureSettings::read(meta_val, "iPhone");
     // iOS Metal mobile_lit3d.wgsl unpacks tangent-space XYZ directly (R=X, G=Y, B=Z),
     // matching Unity iOS UNITY_NO_DXT5nm and flat_normal_texture = [128, 128, 255, 255].
@@ -1197,7 +1220,7 @@ fn pack_single_texture(
         && imported.settings.alpha_is_transparency
         && imported.settings.format_alpha != Some(false);
 
-    let (utex_fmt, fmt_label, mip_payloads): (u32, &'static str, Vec<(u32, u32, Vec<u8>)>) =
+    let (utex_fmt, fmt_label, mip_payloads): (UtexFormat, &'static str, Vec<(u32, u32, Vec<u8>)>) =
         if use_astc {
             let quality = imported.settings.compression_quality.clamp(0, 100);
             let mut mips = Vec::with_capacity(imported.mips.len().max(1));
@@ -1230,16 +1253,16 @@ fn pack_single_texture(
                 .context("ASTC compression failed")?;
                 mips.push((mw, mh, blocks));
             }
-            let (code, label) = match (astc_block_side, srgb) {
-                (4, true) => (UTEX_FMT_ASTC_4X4_SRGB, "ASTC_4x4_sRGB"),
-                (4, false) => (UTEX_FMT_ASTC_4X4_UNORM, "ASTC_4x4"),
-                (6, true) => (UTEX_FMT_ASTC_6X6_SRGB, "ASTC_6x6_sRGB"),
-                (6, false) => (UTEX_FMT_ASTC_6X6_UNORM, "ASTC_6x6"),
-                (_, true) => (UTEX_FMT_ASTC_8X8_SRGB, "ASTC_8x8_sRGB"),
-                (_, false) => (UTEX_FMT_ASTC_8X8_UNORM, "ASTC_8x8"),
+            let (fmt, label) = match (astc_block_side, srgb) {
+                (4, true) => (UtexFormat::Astc4x4, "ASTC_4x4_sRGB"),
+                (4, false) => (UtexFormat::Astc4x4, "ASTC_4x4"),
+                (6, true) => (UtexFormat::Astc6x6, "ASTC_6x6_sRGB"),
+                (6, false) => (UtexFormat::Astc6x6, "ASTC_6x6"),
+                (_, true) => (UtexFormat::Astc8x8, "ASTC_8x8_sRGB"),
+                (_, false) => (UtexFormat::Astc8x8, "ASTC_8x8"),
             };
             summary.astc_texture_count += 1;
-            (code, label, mips)
+            (fmt, label, mips)
         } else {
             let mut mips = Vec::with_capacity(imported.mips.len().max(1));
             for (mip_idx, mip) in imported.mips.iter().enumerate() {
@@ -1266,56 +1289,45 @@ fn pack_single_texture(
                 }
                 mips.push((mw, mh, rgba));
             }
-            let (code, label) = if srgb {
-                (UTEX_FMT_RGBA8_SRGB, "RGBA8_sRGB")
-            } else {
-                (UTEX_FMT_RGBA8_UNORM, "RGBA8")
-            };
-            (code, label, mips)
+            let label = if srgb { "RGBA8_sRGB" } else { "RGBA8" };
+            (UtexFormat::Rgba8, label, mips)
         };
 
-    let utex_bytes = encode_utex(
+    let utex_bytes = unbound_bundle::utex::encode_mips(
+        utex_fmt,
+        srgb,
         width,
         height,
-        utex_fmt,
         wrap_mode,
         filter_mode,
         &mip_payloads,
-    );
-    let file_name = format!("{guid}.utex");
+    )?;
     fs::write(tex_out.join(&file_name), &utex_bytes)?;
 
     let raw_bytes = (top_mip.data.len() as u64).max((width as u64) * (height as u64) * 4);
     let packed_bytes = utex_bytes.len() as u64;
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(guid)
-        .to_string();
 
     let is_cubemap = meta_val
         .get("TextureImporter")
         .and_then(|imp| imp.get("textureShape"))
         .and_then(|v| v.as_i64())
         == Some(2);
-    index.textures.insert(
-        guid.to_string(),
-        PackedIosTextureMeta {
-            name: name.clone(),
-            pack_path: format!("assets/textures/{file_name}"),
-            width,
-            height,
-            format: fmt_label.to_string(),
-            srgb,
-            is_cubemap,
-            wrap_mode,
-            filter_mode,
-            raw_bytes,
-            packed_bytes,
-        },
-    );
+    let tex_meta = PackedIosTextureMeta {
+        name: name.clone(),
+        pack_path,
+        width,
+        height,
+        format: fmt_label.to_string(),
+        srgb,
+        is_cubemap,
+        wrap_mode,
+        filter_mode,
+        raw_bytes,
+        packed_bytes,
+    };
 
     // Register default single-sprite entry (fileID 21300000) and any sub-sprites from `.meta`.
+    let mut sprites_out: Vec<(String, PackedIosSpriteMeta)> = Vec::new();
     if imported.settings.texture_type == unbound_assets::texture::TextureType::Sprite
         || !imported.sprites.is_empty()
     {
@@ -1335,7 +1347,7 @@ fn pack_single_texture(
                 imported.settings.sprite.alignment,
                 imported.settings.sprite.pivot,
             );
-            index.sprites.insert(
+            sprites_out.push((
                 format!("{guid}:21300000"),
                 PackedIosSpriteMeta {
                     name,
@@ -1345,8 +1357,7 @@ fn pack_single_texture(
                     pixels_per_unit: ppu,
                     border: scale_border(imported.settings.sprite.border),
                 },
-            );
-            summary.sprite_count += 1;
+            ));
         } else {
             for sp in &imported.sprites {
                 let key = format!("{guid}:{}", sp.file_id);
@@ -1364,7 +1375,7 @@ fn pack_single_texture(
                 let ry = tr.y.clamp(0.0, height as f32);
                 let rw = tr.width.clamp(0.0, (width as f32 - rx).max(0.0));
                 let rh = tr.height.clamp(0.0, (height as f32 - ry).max(0.0));
-                index.sprites.insert(
+                sprites_out.push((
                     key,
                     PackedIosSpriteMeta {
                         name: sp.name.clone(),
@@ -1374,12 +1385,28 @@ fn pack_single_texture(
                         pixels_per_unit: imported.settings.sprite.pixels_per_unit.max(1.0),
                         border: scale_border(sp.border),
                     },
-                );
-                summary.sprite_count += 1;
+                ));
             }
         }
     }
 
+    if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
+        let sidecar = CachedIosTextureSidecar {
+            is_astc: use_astc,
+            meta: tex_meta.clone(),
+            sprites: sprites_out.clone(),
+        };
+        if let Ok(sidecar_json) = serde_json::to_string(&sidecar) {
+            let _ = fs::write(cdir.join(format!("{key}.utex")), &utex_bytes);
+            let _ = fs::write(cdir.join(format!("{key}.json")), sidecar_json);
+        }
+    }
+
+    summary.sprite_count += sprites_out.len();
+    for (k, sp) in sprites_out {
+        index.sprites.insert(k, sp);
+    }
+    index.textures.insert(guid.to_string(), tex_meta);
     summary.texture_count += 1;
     summary.texture_raw_bytes += raw_bytes;
     summary.texture_packed_bytes += packed_bytes;
@@ -1401,34 +1428,6 @@ fn single_sprite_alignment_pivot(alignment: i32, custom: [f32; 2]) -> [f32; 2] {
     }
 }
 
-/// Encodes mip payloads into the compact binary `.utex` container.
-pub fn encode_utex(
-    width: u32,
-    height: u32,
-    format: u32,
-    wrap_mode: u32,
-    filter_mode: u32,
-    mips: &[(u32, u32, Vec<u8>)],
-) -> Vec<u8> {
-    let payload_total: usize = mips.iter().map(|(_, _, b)| 12 + b.len()).sum();
-    let mut out = Vec::with_capacity(32 + payload_total);
-    out.extend_from_slice(UTEX_MAGIC);
-    out.extend_from_slice(&UTEX_VERSION.to_le_bytes());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&format.to_le_bytes());
-    out.extend_from_slice(&wrap_mode.to_le_bytes());
-    out.extend_from_slice(&filter_mode.to_le_bytes());
-    out.extend_from_slice(&(mips.len() as u32).to_le_bytes());
-    for (mw, mh, data) in mips {
-        out.extend_from_slice(&mw.to_le_bytes());
-        out.extend_from_slice(&mh.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(data);
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn pack_single_model(
     path: &Path,
@@ -1437,178 +1436,82 @@ fn pack_single_model(
     meta_val: &unbound_yaml::Value,
     unity_version: &unbound_compat::UnityVersion,
     asset_db: &unbound_project::AssetDb,
-    mesh_out: &Path,
+    db_fingerprint: &[u8; 32],
     models_out: &Path,
-    index: &mut PackedIosAssetIndex,
+    cache_dir: Option<&Path>,
     summary: &mut IosAssetPackSummary,
 ) -> Result<(i64, String)> {
+    use unbound_assets::Importer as _;
+
+    let Some(parsed_guid) = unbound_yaml::Guid::parse(guid) else {
+        return Ok((0, String::new()));
+    };
     let bytes = fs::read(path)?;
+    let meta_bytes =
+        fs::read(PathBuf::from(format!("{}.meta", path.display()))).unwrap_or_default();
+    let umesh_name = format!("{guid}.umesh");
+    let doc_rel = format!("assets/models/{umesh_name}");
+
+    let cache_key = cache_dir.map(|_| {
+        let mut h = blake3::Hasher::new();
+        h.update(b"unbound-ios-umesh\0");
+        h.update(&IOS_UMESH_CACHE_VERSION.to_le_bytes());
+        h.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
+        h.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
+        h.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+        h.update(unity_version.to_string().as_bytes());
+        h.update(db_fingerprint);
+        h.update(unity_rel_path.as_bytes());
+        h.update(b"\0");
+        h.update(guid.as_bytes());
+        h.update(b"\0");
+        h.update(&bytes);
+        h.update(b"\0");
+        h.update(&meta_bytes);
+        h.finalize().to_hex().to_string()
+    });
+
+    if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
+        let cached_umesh = cdir.join(format!("{key}.umesh"));
+        if let Ok(hit) = fs::read(&cached_umesh)
+            && let Ok(main_file_id) = unbound_bundle::umesh::read_main_file_id(&hit)
+            && unbound_bundle::umesh::read_docs_blob(&hit).is_ok()
+        {
+            fs::write(models_out.join(&umesh_name), &hit)?;
+            summary.model_count += 1;
+            summary.model_cache_hits += 1;
+            summary.packed_doc_count += 1;
+            return Ok((main_file_id, doc_rel));
+        }
+    }
+
     let mtl = unbound_compat::MtlRules::of(unity_version);
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
-    for (mesh_idx, mesh) in imported.meshes.iter().enumerate() {
-        let total_indices: usize = mesh.submeshes.iter().map(Vec::len).sum();
-        if mesh.positions.is_empty() || total_indices == 0 {
-            continue;
-        }
-        let uv0 = mesh.uvs.first();
-        let mut verts = Vec::with_capacity(mesh.positions.len());
-        let mut bounds_min = [f32::INFINITY; 3];
-        let mut bounds_max = [f32::NEG_INFINITY; 3];
-        for i in 0..mesh.positions.len() {
-            let pos = mesh.positions[i];
-            for c in 0..3 {
-                if pos[c].is_finite() {
-                    if pos[c] < bounds_min[c] {
-                        bounds_min[c] = pos[c];
-                    }
-                    if pos[c] > bounds_max[c] {
-                        bounds_max[c] = pos[c];
-                    }
-                }
-            }
-            let norm = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
-            let uv = uv0.and_then(|u| u.get(i).copied()).unwrap_or([0.0, 0.0]);
-            let col = mesh.colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            verts.push((pos, norm, uv, col));
-        }
-        if !bounds_min[0].is_finite() || !bounds_max[0].is_finite() {
-            bounds_min = [0.0; 3];
-            bounds_max = [0.0; 3];
-        }
-
-        let bone_weights: Vec<([f32; 4], [i32; 4])> = mesh
-            .bone_weights
-            .iter()
-            .map(|bw| {
-                (
-                    bw.weights,
-                    [
-                        i32::from(bw.bones[0]),
-                        i32::from(bw.bones[1]),
-                        i32::from(bw.bones[2]),
-                        i32::from(bw.bones[3]),
-                    ],
-                )
-            })
-            .collect();
-        let umesh = encode_umesh_v2(&verts, &mesh.submeshes, &bone_weights, &mesh.bind_poses);
-        let file_id = mesh.file_id.id;
-        let key = format!("{guid}:{file_id}");
-        let file_name = format!("{guid}_{mesh_idx}.umesh");
-        fs::write(mesh_out.join(&file_name), &umesh)?;
-
-        index.meshes.insert(
-            key.clone(),
-            PackedIosMeshMeta {
-                name: mesh.name.clone(),
-                pack_path: format!("assets/meshes/{file_name}"),
-                vertex_count: verts.len() as u32,
-                index_count: total_indices as u32,
-                submesh_count: mesh.submeshes.len().max(1) as u32,
-                has_bones: !bone_weights.is_empty() && !mesh.bind_poses.is_empty(),
-                bounds_min,
-                bounds_max,
-            },
-        );
-        index.mesh_by_guid.entry(guid.to_string()).or_insert(key);
-        summary.mesh_count += 1;
+    let docs = unbound_runtime::models::documents(parsed_guid, unity_rel_path, &imported, asset_db);
+    if docs.is_empty() {
+        return Ok((0, String::new()));
     }
-
-    // Also emit the full `unbound_bundle::umesh` (`.umdl`) container with FBX/OBJ prefab
-    // hierarchy, submeshes, skinning bone weights/bindposes, AnimationClips, and Avatars so
-    // `Unbound.IosHost` instantiates animated 3D models identically to Android and desktop.
-    let mut main_file_id = 0i64;
-    let mut doc_rel = String::new();
-    if let Some(parsed_guid) = unbound_yaml::Guid::parse(guid) {
-        let docs =
-            unbound_runtime::models::documents(parsed_guid, unity_rel_path, &imported, asset_db);
-        if !docs.is_empty() {
-            main_file_id = docs
-                .iter()
-                .find(|d| d.class_id == 1)
-                .or_else(|| docs.first())
-                .map(|d| d.file_id)
-                .unwrap_or(919132149155446097);
-            let docs_blob = unbound_scene::encode_documents(&docs);
-            let mut mesh_jsons = Vec::with_capacity(imported.meshes.len());
-            for mesh in &imported.meshes {
-                let mut j = unbound_runtime::models::mesh_json(mesh);
-                j["readable"] = serde_json::Value::Bool(imported.settings.is_readable);
-                mesh_jsons.push(serde_json::to_vec(&j)?);
-            }
-            let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_jsons)?;
-            let umdl_name = format!("{guid}.umdl");
-            fs::write(models_out.join(&umdl_name), encoded)?;
-            doc_rel = format!("assets/models/{umdl_name}");
-            summary.packed_doc_count += 1;
-        }
+    let main_file_id = docs
+        .iter()
+        .find(|d| d.class_id == 1)
+        .or_else(|| docs.first())
+        .map(|d| d.file_id)
+        .unwrap_or(919132149155446097);
+    let docs_blob = unbound_scene::encode_documents(&docs);
+    let mut mesh_jsons = Vec::with_capacity(imported.meshes.len());
+    for mesh in &imported.meshes {
+        let mut j = unbound_runtime::models::mesh_json(mesh);
+        j["readable"] = serde_json::Value::Bool(imported.settings.is_readable);
+        mesh_jsons.push(serde_json::to_vec(&j)?);
     }
-
+    let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_jsons)?;
+    fs::write(models_out.join(&umesh_name), &encoded)?;
+    if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
+        let _ = fs::write(cdir.join(format!("{key}.umesh")), &encoded);
+    }
+    summary.model_count += 1;
+    summary.packed_doc_count += 1;
     Ok((main_file_id, doc_rel))
-}
-
-/// Encodes interleaved vertices (`pos3, normal3, uv2, color4` = 48 bytes/vertex), submesh index
-/// lists, `boneWeights` (`weights4 + bones4` = 32 bytes/vertex), and column-major `bindposes`
-/// (64 bytes/bone) into the binary `.umesh` v2 container.
-pub fn encode_umesh_v2(
-    verts: &[([f32; 3], [f32; 3], [f32; 2], [f32; 4])],
-    submeshes: &[Vec<u32>],
-    bone_weights: &[([f32; 4], [i32; 4])],
-    bindposes: &[[f32; 16]],
-) -> Vec<u8> {
-    let sub_bytes: usize = submeshes.iter().map(|s| 4 + s.len() * 4).sum();
-    let mut out = Vec::with_capacity(
-        24 + verts.len() * 48 + sub_bytes + bone_weights.len() * 32 + bindposes.len() * 64,
-    );
-    out.extend_from_slice(UMESH_MAGIC);
-    out.extend_from_slice(&UMESH_VERSION.to_le_bytes());
-    out.extend_from_slice(&(verts.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(submeshes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(bone_weights.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(bindposes.len() as u32).to_le_bytes());
-    for (p, n, uv, c) in verts {
-        for v in p {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in n {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in uv {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in c {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    for sub in submeshes {
-        out.extend_from_slice(&(sub.len() as u32).to_le_bytes());
-        for idx in sub {
-            out.extend_from_slice(&idx.to_le_bytes());
-        }
-    }
-    for (ws, bs) in bone_weights {
-        for w in ws {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        for b in bs {
-            out.extend_from_slice(&b.to_le_bytes());
-        }
-    }
-    for mat in bindposes {
-        for f in mat {
-            out.extend_from_slice(&f.to_le_bytes());
-        }
-    }
-    out
-}
-
-/// Encodes interleaved vertices and flat `u32` indices into `.umesh` v2 (single submesh, no bones).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn encode_umesh(
-    verts: &[([f32; 3], [f32; 3], [f32; 2], [f32; 4])],
-    indices: &[u32],
-) -> Vec<u8> {
-    encode_umesh_v2(verts, &[indices.to_vec()], &[], &[])
 }
 
 /// Parses a Unity `.mat` YAML file (ClassID 21) into a compact mobile material descriptor.
@@ -1821,239 +1724,6 @@ fn read_mat_color(v: &unbound_yaml::Value, fallback: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-// =============================================================================
-// Host-Side Precompiled WGSL / MSL Shader Pack
-// =============================================================================
-
-/// Core mobile 3D lit + unlit + 2D sprite/Spine/TMP/UI/VFX WGSL shaders packed on host and loaded
-/// directly by `crates/unbound-ios/src/renderer.rs`.
-pub const IOS_MOBILE_UBER_WGSL: &str =
-    include_str!("../../unbound-mobile-runtime/src/mobile_uber.wgsl");
-pub const IOS_MOBILE_LIT3D_WGSL: &str =
-    include_str!("../../unbound-mobile-runtime/src/mobile_lit3d.wgsl");
-pub const IOS_MOBILE_SHADOW_WGSL: &str =
-    include_str!("../../unbound-mobile-runtime/src/mobile_shadow.wgsl");
-
-/// Matching host-precompiled Metal Shading Language (MSL) shader compiled into `shaders.metallib`
-/// during `unbound build ios` to validate Metal syntax against the selected iOS SDK.
-const IOS_MOBILE_UBER_MSL: &str = r#"#include <metal_stdlib>
-using namespace metal;
-
-struct LightData {
-    float4 pos_type;
-    float4 dir_range;
-    float4 color_intensity;
-};
-
-struct FrameUniforms {
-    float4x4 view_proj;
-    float4 camera_pos;
-    float4 ambient_color;
-    float4 screen_params;
-    LightData lights[8];
-};
-
-struct DrawUniforms {
-    float4x4 model;
-    float4 base_color;
-    float4 emission_metallic;
-    float4 uv_st;
-    float4 params;
-};
-
-struct VertexIn {
-    float3 position [[attribute(0)]];
-    float3 normal [[attribute(1)]];
-    float2 uv [[attribute(2)]];
-    float4 color [[attribute(3)]];
-};
-
-struct VertexOut {
-    float4 clip_pos [[position]];
-    float3 world_pos;
-    float3 world_normal;
-    float2 uv;
-    float4 color;
-};
-
-vertex VertexOut vs_main(
-    VertexIn in [[stage_in]],
-    constant FrameUniforms& u_frame [[buffer(0)]],
-    constant DrawUniforms& u_draw [[buffer(1)]])
-{
-    VertexOut out;
-    float4 world4 = u_draw.model * float4(in.position, 1.0);
-    if (u_draw.params.y > 2.5) {
-        float nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - world4.w;
-        float ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - world4.w;
-        out.clip_pos = float4(nx, ny, 0.0, world4.w);
-    } else {
-        out.clip_pos = u_frame.view_proj * world4;
-    }
-    out.world_pos = world4.xyz;
-    float3x3 nmat = float3x3(u_draw.model[0].xyz, u_draw.model[1].xyz, u_draw.model[2].xyz);
-    float3 n3 = nmat * in.normal;
-    float nlen = length(n3);
-    out.world_normal = (nlen > 1e-5) ? (n3 / nlen) : float3(0.0, 1.0, 0.0);
-    out.uv = in.uv * u_draw.uv_st.xy + u_draw.uv_st.zw;
-    out.color = in.color;
-    return out;
-}
-
-fragment float4 fs_main(
-    VertexOut in [[stage_in]],
-    constant FrameUniforms& u_frame [[buffer(0)]],
-    constant DrawUniforms& u_draw [[buffer(1)]],
-    texture2d<float> t_albedo [[texture(0)]],
-    sampler s_albedo [[sampler(0)]])
-{
-    float4 texel = t_albedo.sample(s_albedo, in.uv);
-    if (u_draw.params.w > 0.5) {
-        float sd = texel.a;
-        float threshold = clamp(u_draw.params.x, 0.05, 0.95);
-        float width = max(fwidth(sd), 0.025) + max(u_draw.params.z, 0.0);
-        float mask = smoothstep(threshold - width, threshold + width, sd);
-        float4 sdf_color = u_draw.base_color * in.color;
-        float final_a = sdf_color.a * mask;
-        if (final_a < 0.004) {
-            discard_fragment();
-        }
-        return float4(sdf_color.rgb + u_draw.emission_metallic.rgb, final_a);
-    }
-    float4 albedo = texel * u_draw.base_color * in.color;
-    if (u_draw.params.z > 0.0 && albedo.a < u_draw.params.z) {
-        discard_fragment();
-    }
-    if (u_draw.params.y > 0.5) {
-        return float4(albedo.rgb + u_draw.emission_metallic.rgb, albedo.a);
-    }
-    float3 N = normalize(in.world_normal);
-    float3 V = normalize(u_frame.camera_pos.xyz - in.world_pos);
-    float metallic = clamp(u_draw.emission_metallic.w, 0.0, 1.0);
-    float smoothness = clamp(u_draw.params.x, 0.05, 0.99);
-    float spec_power = mix(8.0, 128.0, smoothness * smoothness);
-    float3 spec_color = mix(float3(0.04), albedo.rgb, metallic);
-    float3 diff_albedo = albedo.rgb * (1.0 - metallic * 0.85);
-    float hemi = N.y * 0.5 + 0.5;
-    float3 lit = diff_albedo * mix(u_frame.ambient_color.rgb * 0.45, u_frame.ambient_color.rgb * 1.15, hemi);
-    uint light_count = min((uint)(u_frame.screen_params.z + 0.5), 8u);
-    for (uint i = 0; i < light_count; ++i) {
-        LightData light = u_frame.lights[i];
-        float3 L;
-        float atten = 1.0;
-        if (light.pos_type.w < 0.5) {
-            L = normalize(light.pos_type.xyz);
-        } else {
-            float3 to_light = light.pos_type.xyz - in.world_pos;
-            float dist = length(to_light);
-            L = to_light / max(dist, 1e-4);
-            float ratio = clamp(dist / max(light.dir_range.w, 0.01), 0.0, 1.0);
-            float sf = 1.0 - ratio * ratio;
-            atten = (sf * sf) / (1.0 + dist * dist * 0.08);
-        }
-        float ndl = max(dot(N, L), 0.0);
-        if (ndl > 0.0) {
-            float3 H = normalize(L + V);
-            float spec = pow(max(dot(N, H), 0.0), spec_power) * mix(0.25, 1.2, smoothness);
-            lit += (diff_albedo * ndl + spec_color * spec) * light.color_intensity.rgb * atten;
-        }
-    }
-    return float4(lit + u_draw.emission_metallic.rgb, albedo.a);
-}
-"#;
-
-/// Writes the precompiled WGSL/MSL shader pack and compiles `shaders.metallib` on the macOS host
-/// using `xcrun -sdk <sdk> metal` + `metallib`.
-pub fn pack_ios_shaders(shaders_out: &Path, sdk: IosSdk) -> Result<PackedIosShaderPack> {
-    fs::create_dir_all(shaders_out)?;
-    let wgsl_file = shaders_out.join("mobile_uber.wgsl");
-    fs::write(&wgsl_file, IOS_MOBILE_UBER_WGSL)?;
-    fs::write(shaders_out.join("mobile_lit3d.wgsl"), IOS_MOBILE_LIT3D_WGSL)?;
-    fs::write(
-        shaders_out.join("mobile_shadow.wgsl"),
-        IOS_MOBILE_SHADOW_WGSL,
-    )?;
-
-    let msl_file = shaders_out.join("mobile_uber.metal");
-    fs::write(&msl_file, IOS_MOBILE_UBER_MSL)?;
-
-    let air_file = shaders_out.join("mobile_uber.air");
-    let metallib_file = shaders_out.join("shaders.metallib");
-    let mut metallib_path = None;
-
-    // Precompile MSL -> Metal IR -> `.metallib` on the host using Apple's Metal toolchain.
-    let metal_ok = Command::new("xcrun")
-        .args([
-            "-sdk",
-            sdk.xcode_sdk_name(),
-            "metal",
-            "-c",
-            msl_file.to_str().unwrap_or(""),
-            "-o",
-            air_file.to_str().unwrap_or(""),
-        ])
-        .output()
-        .is_ok_and(|o| o.status.success());
-
-    if metal_ok {
-        let lib_ok = Command::new("xcrun")
-            .args([
-                "-sdk",
-                sdk.xcode_sdk_name(),
-                "metallib",
-                air_file.to_str().unwrap_or(""),
-                "-o",
-                metallib_file.to_str().unwrap_or(""),
-            ])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        let _ = fs::remove_file(&air_file);
-        if lib_ok && metallib_file.is_file() {
-            metallib_path = Some("shaders/shaders.metallib".to_string());
-        }
-    }
-
-    let hash = blake3::hash(IOS_MOBILE_UBER_WGSL.as_bytes())
-        .to_hex()
-        .to_string();
-    let lit_hash = blake3::hash(IOS_MOBILE_LIT3D_WGSL.as_bytes())
-        .to_hex()
-        .to_string();
-    let shadow_hash = blake3::hash(IOS_MOBILE_SHADOW_WGSL.as_bytes())
-        .to_hex()
-        .to_string();
-    let pack = PackedIosShaderPack {
-        version: 2,
-        sdk: sdk.xcode_sdk_name().to_string(),
-        metallib_path,
-        shaders: vec![
-            PackedIosShaderEntry {
-                name: "mobile_uber".to_string(),
-                wgsl_path: "shaders/mobile_uber.wgsl".to_string(),
-                msl_path: Some("shaders/mobile_uber.metal".to_string()),
-                hash,
-            },
-            PackedIosShaderEntry {
-                name: "mobile_lit3d".to_string(),
-                wgsl_path: "shaders/mobile_lit3d.wgsl".to_string(),
-                msl_path: None,
-                hash: lit_hash,
-            },
-            PackedIosShaderEntry {
-                name: "mobile_shadow".to_string(),
-                wgsl_path: "shaders/mobile_shadow.wgsl".to_string(),
-                msl_path: None,
-                hash: shadow_hash,
-            },
-        ],
-    };
-    fs::write(
-        shaders_out.join("shader_pack.json"),
-        serde_json::to_string_pretty(&pack)?,
-    )?;
-    Ok(pack)
-}
-
 /// Checks if every pod in `edm` is a local `:path` pod (allowing offline `pod install`).
 pub fn all_pods_are_local(pods: &BTreeMap<String, crate::build_ios::IosPodSpec>) -> bool {
     !pods.is_empty() && pods.values().all(|p| p.path.is_some())
@@ -2211,51 +1881,132 @@ mod tests {
     }
 
     #[test]
-    fn umesh_v2_preserves_normals_submeshes_bone_weights_and_bindposes() {
-        let verts = vec![
-            (
-                [0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0],
-                [1.0, 1.0, 1.0, 1.0],
-            ),
-            (
-                [1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0],
-                [1.0, 1.0, 1.0, 1.0],
-            ),
-            (
-                [0.0, 1.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0],
-                [1.0, 1.0, 1.0, 1.0],
-            ),
-        ];
-        let submeshes = vec![vec![0, 1, 2], vec![2, 1, 0]];
-        let weights = vec![
-            ([1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]),
-            ([0.6, 0.4, 0.0, 0.0], [0, 1, 0, 0]),
-            ([0.0, 1.0, 0.0, 0.0], [1, 0, 0, 0]),
-        ];
-        let bindposes = vec![
-            [
-                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-            ],
-            [
-                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0,
-            ],
-        ];
-        let bytes = encode_umesh_v2(&verts, &submeshes, &weights, &bindposes);
-        assert_eq!(&bytes[0..4], UMESH_MAGIC);
-        assert_eq!(
-            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            UMESH_VERSION
-        );
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 3);
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 3);
-        assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 2);
+    fn pack_single_texture_and_model_hit_disk_cache_on_repeat() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_asset_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let tex_out = dir.join("out_tex");
+        let model_out = dir.join("out_models");
+        let tex_cache = dir.join("tex_cache");
+        let model_cache = dir.join("model_cache");
+        fs::create_dir_all(&tex_out).unwrap();
+        fs::create_dir_all(&model_out).unwrap();
+        fs::create_dir_all(&tex_cache).unwrap();
+        fs::create_dir_all(&model_cache).unwrap();
+
+        // 8x8 RGBA TGA texture to trigger ASTC 4x4 compression and disk caching.
+        let tga_path = dir.join("albedo.tga");
+        let mut tga = vec![0u8; 18 + 8 * 8 * 4];
+        tga[2] = 2;
+        tga[12] = 8;
+        tga[14] = 8;
+        tga[16] = 32;
+        tga[17] = 8;
+        for px in tga[18..].chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 120, 40, 255]);
+        }
+        fs::write(&tga_path, &tga).unwrap();
+        let meta_yaml = "fileFormatVersion: 2\nguid: 11223344556677889900aabbccddeeff\nTextureImporter:\n  mipmapEnabled: 1\n";
+        fs::write(dir.join("albedo.tga.meta"), meta_yaml).unwrap();
+        let meta_val = unbound_yaml::parse_value(meta_yaml).unwrap();
+
+        let mut idx1 = PackedIosAssetIndex::default();
+        let mut sum1 = IosAssetPackSummary::default();
+        pack_single_texture(
+            &tga_path,
+            "11223344556677889900aabbccddeeff",
+            &meta_val,
+            &tex_out,
+            Some(&tex_cache),
+            &mut idx1,
+            &mut sum1,
+        )
+        .unwrap();
+        assert_eq!(sum1.texture_count, 1);
+        assert_eq!(sum1.astc_texture_count, 1);
+        assert_eq!(sum1.texture_cache_hits, 0);
+
+        let utex_bytes = fs::read(tex_out.join("11223344556677889900aabbccddeeff.utex")).unwrap();
+        let decoded = unbound_bundle::utex::decode(&utex_bytes).unwrap();
+        assert_eq!(decoded.format, UtexFormat::Astc4x4);
+        assert!(decoded.mips.len() >= 2);
+
+        let mut idx2 = PackedIosAssetIndex::default();
+        let mut sum2 = IosAssetPackSummary::default();
+        pack_single_texture(
+            &tga_path,
+            "11223344556677889900aabbccddeeff",
+            &meta_val,
+            &tex_out,
+            Some(&tex_cache),
+            &mut idx2,
+            &mut sum2,
+        )
+        .unwrap();
+        assert_eq!(sum2.texture_count, 1);
+        assert_eq!(sum2.astc_texture_count, 1);
+        assert_eq!(sum2.texture_cache_hits, 1);
+
+        // Simple OBJ model -> canonical unbound_bundle::umesh + disk cache hit on repeat.
+        let obj_path = dir.join("tri.obj");
+        fs::write(
+            &obj_path,
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1/1 2/2/1 3/3/1\n",
+        )
+        .unwrap();
+        let obj_meta = "fileFormatVersion: 2\nguid: aabbccdd00112233445566778899aabb\nModelImporter:\n  isReadable: 1\n";
+        fs::write(dir.join("tri.obj.meta"), obj_meta).unwrap();
+        let obj_meta_val = unbound_yaml::parse_value(obj_meta).unwrap();
+        let unity_ver = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let db = unbound_project::AssetDb::default();
+        let fp = [0u8; 32];
+
+        let mut msum1 = IosAssetPackSummary::default();
+        let (fid1, rel1) = pack_single_model(
+            &obj_path,
+            "aabbccdd00112233445566778899aabb",
+            "Assets/tri.obj",
+            &obj_meta_val,
+            &unity_ver,
+            &db,
+            &fp,
+            &model_out,
+            Some(&model_cache),
+            &mut msum1,
+        )
+        .unwrap();
+        assert_ne!(fid1, 0);
+        assert_eq!(rel1, "assets/models/aabbccdd00112233445566778899aabb.umesh");
+        assert_eq!(msum1.model_count, 1);
+        assert_eq!(msum1.model_cache_hits, 0);
+
+        let umesh_file = model_out.join("aabbccdd00112233445566778899aabb.umesh");
+        let mesh_json = unbound_bundle::umesh::read_mesh_json_from_file(&umesh_file, 0).unwrap();
+        let mesh_val: serde_json::Value = serde_json::from_slice(&mesh_json).unwrap();
+        assert_eq!(mesh_val["vertexCount"], 3);
+
+        let mut msum2 = IosAssetPackSummary::default();
+        let (fid2, rel2) = pack_single_model(
+            &obj_path,
+            "aabbccdd00112233445566778899aabb",
+            "Assets/tri.obj",
+            &obj_meta_val,
+            &unity_ver,
+            &db,
+            &fp,
+            &model_out,
+            Some(&model_cache),
+            &mut msum2,
+        )
+        .unwrap();
+        assert_eq!(fid2, fid1);
+        assert_eq!(rel2, rel1);
+        assert_eq!(msum2.model_count, 1);
+        assert_eq!(msum2.model_cache_hits, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2393,22 +2144,24 @@ TextureImporter:
             "11223344556677889900aabbccddeeff",
             &meta_val,
             &dir,
+            None,
             &mut index,
             &mut summary,
         )
         .unwrap();
 
         let utex_bytes = fs::read(dir.join("11223344556677889900aabbccddeeff.utex")).unwrap();
-        // Header is 32 bytes, followed by mip 0 (mw:4, mh:4, len:4 = 12 bytes), then RGBA pixels.
-        let px_offset = 32 + 12;
-        assert!(utex_bytes.len() >= px_offset + 4);
-        let r = utex_bytes[px_offset];
-        let g = utex_bytes[px_offset + 1];
-        let b = utex_bytes[px_offset + 2];
+        let decoded = unbound_bundle::utex::decode(&utex_bytes).unwrap();
+        assert_eq!(decoded.format, UtexFormat::Rgba8);
+        let rgba = decoded.blocks();
+        assert!(rgba.len() >= 4);
+        let r = rgba[0];
+        let g = rgba[1];
+        let b = rgba[2];
         assert!(
             r < 120,
             "expected XYZ tangent normal R (~64), not DXT5nm R=255 (got rgba=[{r},{g},{b},{}])",
-            utex_bytes[px_offset + 3]
+            rgba[3]
         );
         assert!(g > 150, "expected XYZ tangent normal G (~192), got {g}");
         assert!(b > 180, "expected XYZ tangent normal B (~240), got {b}");

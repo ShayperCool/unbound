@@ -1507,11 +1507,15 @@ impl AndroidRenderer {
                 }
                 TextureUploadData::Compressed { format, ref blocks } => {
                     use unbound_bundle::utex::UtexFormat;
-                    let aligned = upload.width % 4 == 0 && upload.height % 4 == 0;
+                    let bd = format.block_dim();
+                    let aligned = bd == 1 || (upload.width % bd == 0 && upload.height % bd == 0);
                     let gpu_supported = aligned
                         && match format {
                             UtexFormat::Etc2Rgb8 | UtexFormat::Etc2Rgba8 => self.supports_etc2,
-                            UtexFormat::Astc4x4 => self.supports_astc,
+                            UtexFormat::Astc4x4 | UtexFormat::Astc6x6 | UtexFormat::Astc8x8 => {
+                                self.supports_astc
+                            }
+                            UtexFormat::Rgba8 => false,
                         };
                     if gpu_supported
                         && blocks.len() == format.expected_byte_len(upload.width, upload.height)
@@ -1531,6 +1535,24 @@ impl AndroidRenderer {
                                 block: wgpu::AstcBlock::B4x4,
                                 channel: wgpu::AstcChannel::Unorm,
                             },
+                            (UtexFormat::Astc6x6, true) => wgpu::TextureFormat::Astc {
+                                block: wgpu::AstcBlock::B6x6,
+                                channel: wgpu::AstcChannel::UnormSrgb,
+                            },
+                            (UtexFormat::Astc6x6, false) => wgpu::TextureFormat::Astc {
+                                block: wgpu::AstcBlock::B6x6,
+                                channel: wgpu::AstcChannel::Unorm,
+                            },
+                            (UtexFormat::Astc8x8, true) => wgpu::TextureFormat::Astc {
+                                block: wgpu::AstcBlock::B8x8,
+                                channel: wgpu::AstcChannel::UnormSrgb,
+                            },
+                            (UtexFormat::Astc8x8, false) => wgpu::TextureFormat::Astc {
+                                block: wgpu::AstcBlock::B8x8,
+                                channel: wgpu::AstcChannel::Unorm,
+                            },
+                            (UtexFormat::Rgba8, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+                            (UtexFormat::Rgba8, false) => wgpu::TextureFormat::Rgba8Unorm,
                         };
                         create_gpu_texture_compressed(
                             &self.device,

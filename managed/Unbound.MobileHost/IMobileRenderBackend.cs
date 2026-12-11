@@ -50,12 +50,6 @@ namespace Unbound.MobileHost
         /// <summary>Submits per-camera lighting + directional shadow frustum natively in Rust.</summary>
         void SubmitPassLighting(in MobileSceneLightingInput input, MobileRawSceneLight* lights, int lightCount);
 
-        /// <summary>Ensures a deferred packed mesh is hydrated on CPU when needed (e.g. skinning on iOS).</summary>
-        void PrepareMeshForCpu(Mesh mesh);
-
-        /// <summary>Returns true when <paramref name="mesh"/> is a pre-packed native mesh (iOS `.umesh`).</summary>
-        bool IsPackedMesh(Mesh mesh);
-
         /// <summary>Returns optional pre-packed fallback material metadata (iOS); null on Android.</summary>
         MobilePackedMaterialMeta? GetPackedMaterialMeta(Material? mat);
 

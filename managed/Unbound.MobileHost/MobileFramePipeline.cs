@@ -367,7 +367,7 @@ namespace Unbound.MobileHost
             int entryCount = 0;
             s_SkinnedBatch.Clear();
 
-            // Pre-pass: hydrate deferred .umdl meshes and batch-skin visible SkinnedMeshRenderers.
+            // Pre-pass: hydrate deferred .umesh models and batch-skin visible SkinnedMeshRenderers.
             for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
             {
                 var r = s_ActiveRenderers[ri];
@@ -375,7 +375,6 @@ namespace Unbound.MobileHost
                 if ((mask & (1 << smr.m_GameObject.m_Layer)) == 0) continue;
                 var mesh = smr.sharedMesh;
                 if (mesh == null) continue;
-                backend.PrepareMeshForCpu(mesh);
                 if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
                 if (smr.NeedsSkinForCurrentPass)
                     s_SkinnedBatch.Add(smr);
@@ -429,12 +428,11 @@ namespace Unbound.MobileHost
                     var mesh = mf?.sharedMesh;
                     if (mesh == null) continue;
                     if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
-                    bool isPacked = backend.IsPackedMesh(mesh);
-                    if (!isPacked && (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0)) continue;
+                    if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
                     bool castShadows = trackShadows && mr.m_CastShadows != ShadowCastingMode.Off;
                     mr.ResolveStaticBatchDraw(mesh, out var drawModel, out int localSubCount, out bool usesCombined);
                     if (EnqueueMeshDraws(
-                        mr, mesh, drawModel, localSubCount, usesCombined, isPacked, isDynamic: false,
+                        mr, mesh, drawModel, localSubCount, usesCombined, isDynamic: false,
                         castShadows, mr.m_ReceiveShadows, mr.m_Materials, mr.GetSharedMaterial(),
                         cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref entryCount)
                         && trackShadows)
@@ -449,12 +447,11 @@ namespace Unbound.MobileHost
                     if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
                     var drawMesh = smr.DrawGeometry(out var drawModel);
                     if (drawMesh == null) continue;
-                    bool isPacked = backend.IsPackedMesh(drawMesh);
-                    if (!isPacked && (drawMesh.m_Vertices == null || drawMesh.m_Vertices.Length == 0)) continue;
+                    if (drawMesh.m_Vertices == null || drawMesh.m_Vertices.Length == 0) continue;
                     bool isDeformed = !ReferenceEquals(drawMesh, srcMesh);
                     bool castShadows = trackShadows && smr.m_CastShadows != ShadowCastingMode.Off;
                     if (EnqueueMeshDraws(
-                        smr, drawMesh, drawModel, Math.Max(1, drawMesh.m_SubMeshes.Count), usesCombined: false, isPacked, isDynamic: isDeformed,
+                        smr, drawMesh, drawModel, Math.Max(1, drawMesh.m_SubMeshes.Count), usesCombined: false, isDynamic: isDeformed,
                         castShadows, smr.m_ReceiveShadows, smr.m_Materials, smr.GetSharedMaterial(),
                         cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref entryCount)
                         && trackShadows)
@@ -702,7 +699,6 @@ namespace Unbound.MobileHost
             Matrix4x4 model,
             int localSubCount,
             bool usesCombined,
-            bool isPacked,
             bool isDynamic,
             bool castShadows,
             bool receiveShadows,
@@ -718,19 +714,16 @@ namespace Unbound.MobileHost
             ref int entryCount)
         {
             float dist = MobileMath.ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
-            int subCount = isPacked ? 1 : Math.Max(1, localSubCount);
+            int subCount = Math.Max(1, localSubCount);
             int matLen = mats != null ? mats.Length : 0;
             bool anyShadowCaster = false;
 
             for (int localSub = 0; localSub < subCount; localSub++)
             {
-                int sub = isPacked ? 0 : renderer.ResolveSubmeshIndex(mesh, localSub, usesCombined);
-                if (!isPacked)
-                {
-                    if (sub >= mesh.m_SubMeshes.Count) continue;
-                    var indices = mesh.m_SubMeshes[sub]?.Indices;
-                    if (indices == null || indices.Length < 3) continue;
-                }
+                int sub = renderer.ResolveSubmeshIndex(mesh, localSub, usesCombined);
+                if (sub >= mesh.m_SubMeshes.Count) continue;
+                var indices = mesh.m_SubMeshes[sub]?.Indices;
+                if (indices == null || indices.Length < 3) continue;
                 Material? mat = (matLen > 0 && localSub < matLen && mats![localSub] != null)
                     ? mats[localSub]
                     : (matLen > 0 && mats![matLen - 1] != null ? mats[matLen - 1] : fallbackMat);

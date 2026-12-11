@@ -777,7 +777,7 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
             utex.format,
             utex.width,
             utex.height,
-            &utex.blocks,
+            utex.blocks(),
         )
         .ok()?;
         (utex.width, utex.height, rgba)
@@ -873,16 +873,19 @@ pub unsafe extern "C" fn unbound_android_import_texture(
                 return 1;
             };
             let srgb = meta.map(|m| m.srgb).unwrap_or(utex.srgb);
-            (
-                utex.width,
-                utex.height,
-                srgb,
-                utex.format.unity_texture_format(),
+            let w = utex.width;
+            let h = utex.height;
+            let fmt = utex.format;
+            let unity_fmt = fmt.unity_texture_format();
+            let upload_data = if fmt == unbound_bundle::utex::UtexFormat::Rgba8 {
+                TextureUploadData::Rgba8(utex.into_base_blocks())
+            } else {
                 TextureUploadData::Compressed {
-                    format: utex.format,
-                    blocks: utex.blocks,
-                },
-            )
+                    format: fmt,
+                    blocks: utex.into_base_blocks(),
+                }
+            };
+            (w, h, srgb, unity_fmt, upload_data)
         } else {
             let Some((w, h, is_jpeg, mut rgba_bottom_up)) =
                 decode_image_bytes_bottom_up(&file_bytes)
@@ -1556,7 +1559,7 @@ pub unsafe extern "C" fn unbound_android_call(
                     Ok(utex) => {
                         let reply = serde_json::json!({
                             "format": utex.format.unity_texture_format(),
-                            "raw": base64_encode(&utex.blocks),
+                            "raw": base64_encode(utex.blocks()),
                         })
                         .to_string();
                         unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };

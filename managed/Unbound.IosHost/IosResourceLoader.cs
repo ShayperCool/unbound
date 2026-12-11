@@ -631,16 +631,6 @@ namespace Unbound.IosHost
                     Kind = "material",
                 };
             }
-            if (IosRenderBridge.HasPackedMesh(guid))
-            {
-                return new AssetDatabaseRuntime.AssetInfo
-                {
-                    Guid = guid,
-                    Path = guid,
-                    File = "",
-                    Kind = "model",
-                };
-            }
             if (s_ShaderNameByGuid.TryGetValue(guid, out var shaderName))
             {
                 return new AssetDatabaseRuntime.AssetInfo
@@ -716,8 +706,8 @@ namespace Unbound.IosHost
             if (string.IsNullOrEmpty(docRel))
                 return null;
 
-            if (docRel.EndsWith(".umdl", StringComparison.OrdinalIgnoreCase))
-                return LoadBundleDocuments("umdl:" + docRel);
+            if (docRel.EndsWith(".umesh", StringComparison.OrdinalIgnoreCase))
+                return LoadBundleDocuments("umesh:" + docRel);
 
             string fullPath = ResolveUnboundFile(docRel);
             if (!File.Exists(fullPath))

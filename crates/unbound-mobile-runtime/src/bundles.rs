@@ -1,4 +1,4 @@
-//! Shared UnityFS AssetBundle registry, `.umdl` model container reader, and base64/path helpers
+//! Shared UnityFS AssetBundle registry, `.umesh` model container reader, and base64/path helpers
 //! used by both `unbound-android` and `unbound-ios`.
 
 use std::collections::HashMap;
@@ -224,7 +224,7 @@ pub fn cache_form_request(request: &str) -> Result<String> {
     Ok(json!({ "required": form.required_space, "rewritten": form.rewritten }).to_string())
 }
 
-/// Handles `Native.Call("model-mesh", request)` against `<models_dir>/<guid>.umdl`.
+/// Handles `Native.Call("model-mesh", request)` against `<models_dir>/<guid>.umesh`.
 pub fn model_mesh_request(request: &str, models_dir: &Path) -> Result<String> {
     #[derive(serde::Deserialize)]
     struct Request {
@@ -241,7 +241,7 @@ pub fn model_mesh_request(request: &str, models_dir: &Path) -> Result<String> {
     {
         bail!("invalid model-mesh guid");
     }
-    let path = models_dir.join(format!("{guid}.umdl"));
+    let path = models_dir.join(format!("{guid}.umesh"));
     let json_bytes =
         unbound_bundle::umesh::read_mesh_json_from_file(&path, r.index).with_context(|| {
             format!(
@@ -253,14 +253,14 @@ pub fn model_mesh_request(request: &str, models_dir: &Path) -> Result<String> {
     String::from_utf8(json_bytes).context("model-mesh payload is not valid UTF-8")
 }
 
-/// Loads `YBinary` encoded documents from a packed `.umdl` file (`umdl:<rel_path>`).
-pub fn load_umdl_documents(key: &str, unbound_dir: &Path) -> Result<Vec<u8>> {
+/// Loads `YBinary` encoded documents from a packed `.umesh` file (`umesh:<rel_path>`).
+pub fn load_umesh_documents(key: &str, unbound_dir: &Path) -> Result<Vec<u8>> {
     let rel = key
-        .strip_prefix("umdl:")
-        .context("expected umdl:<rel_path> key")?;
+        .strip_prefix("umesh:")
+        .context("expected umesh:<rel_path> key")?;
     let clean = rel.trim_start_matches('/');
     if clean.contains("..") {
-        bail!("invalid umdl path");
+        bail!("invalid umesh path");
     }
     let path = unbound_dir.join(clean);
     unbound_bundle::umesh::read_docs_blob_from_file(&path)

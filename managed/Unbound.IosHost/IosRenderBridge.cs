@@ -57,19 +57,6 @@ namespace Unbound.IosHost
         public Cubemap ManagedCubemap;
     }
 
-    internal sealed class PackedMeshInfo
-    {
-        public string Name;
-        public string PackPath;
-        public int VertexCount;
-        public int SubmeshCount = 1;
-        public bool HasBones;
-        public bool HasBounds;
-        public Vector3 BoundsMin;
-        public Vector3 BoundsMax;
-        public Mesh ManagedMesh;
-    }
-
     internal sealed class PackedMaterialInfo : MobilePackedMaterialMeta
     {
         public string Name;
@@ -118,9 +105,6 @@ namespace Unbound.IosHost
             uint vertexCount,
             uint* indices,
             uint indexCount);
-
-        [DllImport("__Internal")]
-        static extern int unbound_ios_gfx_load_packed_mesh(uint meshId, byte* relPathUtf8);
 
         [DllImport("__Internal")]
         static extern void unbound_ios_gfx_upload_texture_rgba(
@@ -207,9 +191,6 @@ namespace Unbound.IosHost
             int maxOut);
 
         static readonly Dictionary<string, PackedTextureInfo> s_TexturesByGuid = new(StringComparer.OrdinalIgnoreCase);
-        static readonly Dictionary<string, PackedMeshInfo> s_MeshesByKey = new(StringComparer.OrdinalIgnoreCase);
-        static readonly Dictionary<string, string> s_MeshKeyByGuid = new(StringComparer.OrdinalIgnoreCase);
-        static readonly Dictionary<string, List<(long FileId, string Key)>> s_MeshKeysByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedMaterialInfo> s_MaterialsByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedSpriteInfo> s_SpritesByKey = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, List<(long FileId, string Key)>> s_SpriteKeysByTextureGuid = new(StringComparer.OrdinalIgnoreCase);
@@ -221,7 +202,6 @@ namespace Unbound.IosHost
             public int IdxVer;
             public int DefVer;
             public int SyncVer;
-            public bool Packed;
         }
 
         struct RtCacheEntry
@@ -238,10 +218,8 @@ namespace Unbound.IosHost
         static readonly Dictionary<int, uint> s_UploadedTextures = new();
         static readonly Dictionary<int, RtCacheEntry> s_RenderTargets = new();
         static readonly List<RenderTexture> s_TrackedRenderTextures = new(8);
-        static readonly Dictionary<int, string> s_PackedMeshPathsByInstanceId = new();
         static readonly Dictionary<int, string> s_PackedTexPathsByInstanceId = new();
         static readonly Dictionary<int, PackedMaterialInfo> s_MaterialMetaByInstanceId = new();
-        static readonly Dictionary<long, Mesh> s_BuiltinPrimitiveMeshes = new();
 
         static uint s_NextNativeMeshId = 1000;
         static uint s_NextNativeTexId = 10;
@@ -269,9 +247,6 @@ namespace Unbound.IosHost
         internal static void Reset()
         {
             s_TexturesByGuid.Clear();
-            s_MeshesByKey.Clear();
-            s_MeshKeyByGuid.Clear();
-            s_MeshKeysByGuid.Clear();
             s_MaterialsByGuid.Clear();
             s_SpritesByKey.Clear();
             s_SpriteKeysByTextureGuid.Clear();
@@ -280,10 +255,8 @@ namespace Unbound.IosHost
             s_UploadedTextures.Clear();
             s_RenderTargets.Clear();
             s_TrackedRenderTextures.Clear();
-            s_PackedMeshPathsByInstanceId.Clear();
             s_PackedTexPathsByInstanceId.Clear();
             s_MaterialMetaByInstanceId.Clear();
-            s_BuiltinPrimitiveMeshes.Clear();
             s_SpriteQuadMeshId = 0;
             s_SpriteQuadMesh = null;
             s_SkyboxCubeMeshId = 0;
@@ -295,7 +268,6 @@ namespace Unbound.IosHost
         {
             Reset();
             s_DataDir = dataDir ?? "";
-            Mesh.DeferredMeshHydrator = EnsurePackedMeshLoadedOnCpu;
             RegisterBuiltinIosShaders();
             EnsureSpriteQuadMesh();
 
@@ -323,51 +295,6 @@ namespace Unbound.IosHost
                             Srgb = !v.TryGetProperty("srgb", out var sr) || sr.GetBoolean(),
                             IsCubemap = v.TryGetProperty("is_cubemap", out var ic) && ic.ValueKind == JsonValueKind.True,
                         };
-                    }
-                }
-
-                if (root.TryGetProperty("meshes", out var meshObj) && meshObj.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var prop in meshObj.EnumerateObject())
-                    {
-                        var v = prop.Value;
-                        bool hasMin = v.TryGetProperty("bounds_min", out var bMinEl);
-                        bool hasMax = v.TryGetProperty("bounds_max", out var bMaxEl);
-                        Vector3 bMin = hasMin ? ReadVec3(bMinEl, Vector3.zero) : Vector3.zero;
-                        Vector3 bMax = hasMax ? ReadVec3(bMaxEl, Vector3.zero) : Vector3.zero;
-                        bool hasBounds = hasMin && hasMax && (bMin != Vector3.zero || bMax != Vector3.zero);
-                        s_MeshesByKey[prop.Name] = new PackedMeshInfo
-                        {
-                            Name = v.TryGetProperty("name", out var n) ? n.GetString() ?? prop.Name : prop.Name,
-                            PackPath = v.TryGetProperty("pack_path", out var p) ? p.GetString() ?? "" : "",
-                            VertexCount = v.TryGetProperty("vertex_count", out var vc) && vc.TryGetInt32(out var vci) ? vci : 0,
-                            SubmeshCount = v.TryGetProperty("submesh_count", out var sc) && sc.TryGetInt32(out var sci) ? Math.Max(1, sci) : 1,
-                            HasBones = v.TryGetProperty("has_bones", out var hb) && hb.ValueKind == JsonValueKind.True,
-                            HasBounds = hasBounds,
-                            BoundsMin = bMin,
-                            BoundsMax = bMax,
-                        };
-                        int colon = prop.Name.LastIndexOf(':');
-                        if (colon > 0)
-                        {
-                            string mGuid = prop.Name.Substring(0, colon);
-                            long mFileId = long.TryParse(prop.Name.AsSpan(colon + 1), out var parsed) ? parsed : 4300000;
-                            if (!s_MeshKeysByGuid.TryGetValue(mGuid, out var mlist))
-                            {
-                                mlist = new List<(long, string)>();
-                                s_MeshKeysByGuid[mGuid] = mlist;
-                            }
-                            mlist.Add((mFileId, prop.Name));
-                        }
-                    }
-                }
-
-                if (root.TryGetProperty("mesh_by_guid", out var mbg) && mbg.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var prop in mbg.EnumerateObject())
-                    {
-                        if (prop.Value.ValueKind == JsonValueKind.String)
-                            s_MeshKeyByGuid[prop.Name] = prop.Value.GetString() ?? "";
                     }
                 }
 
@@ -491,286 +418,6 @@ namespace Unbound.IosHost
             Ensure("Skybox/6 Sided", 1000);
             Ensure("Skybox/Cubemap", 1000);
             Ensure("Skybox/Panoramic", 1000);
-        }
-
-        internal static Mesh ResolveMesh(string guid, long fileId)
-        {
-            if (string.IsNullOrEmpty(guid) || string.Equals(guid, "0000000000000000e000000000000000", StringComparison.OrdinalIgnoreCase))
-            {
-                string primName = fileId switch
-                {
-                    10202 => "Cube",
-                    10206 => "Cylinder",
-                    10207 => "Sphere",
-                    10208 => "Capsule",
-                    10209 => "Plane",
-                    10210 => "Quad",
-                    _ => null,
-                };
-                if (primName != null)
-                {
-                    if (!s_BuiltinPrimitiveMeshes.TryGetValue(fileId, out var builtin))
-                    {
-                        builtin = BuiltinMeshes.Create(primName);
-                        if (builtin != null) s_BuiltinPrimitiveMeshes[fileId] = builtin;
-                    }
-                    return builtin;
-                }
-            }
-
-            string key = $"{guid}:{fileId}";
-            if (!s_MeshesByKey.TryGetValue(key, out var info))
-            {
-                if (!string.IsNullOrEmpty(guid) && s_MeshKeyByGuid.TryGetValue(guid, out var fallbackKey))
-                    s_MeshesByKey.TryGetValue(fallbackKey, out info);
-            }
-            if (info == null) return null;
-
-            if (info.ManagedMesh == null)
-                info.ManagedMesh = CreateManagedPackedMesh(info);
-            return info.ManagedMesh;
-        }
-
-        static Mesh CreateManagedPackedMesh(PackedMeshInfo info)
-        {
-            var mesh = new Mesh { name = info.Name };
-            if (info.HasBounds)
-            {
-                var b = new Bounds();
-                b.SetMinMax(info.BoundsMin, info.BoundsMax);
-                mesh.bounds = b;
-            }
-            mesh.m_DeferredModel = true;
-            mesh.m_DeferredVertexCount = info.VertexCount;
-            s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
-            if (info.HasBones || info.SubmeshCount > 1)
-                mesh.EnsureModelLoaded();
-            return mesh;
-        }
-
-        internal static bool EnsurePackedMeshLoadedOnCpu(Mesh mesh)
-        {
-            if (mesh == null) return false;
-            int iid = mesh.GetInstanceID();
-            if (!s_PackedMeshPathsByInstanceId.TryGetValue(iid, out string relPath) || string.IsNullOrEmpty(relPath))
-                return mesh.m_Vertices != null && mesh.m_Vertices.Length > 0;
-
-            string clean = relPath.TrimStart('/');
-            string fullPath = Path.Combine(s_DataDir, "unbound", clean);
-            if (!File.Exists(fullPath))
-                fullPath = Path.Combine(s_DataDir, clean);
-            if (!File.Exists(fullPath))
-                return false;
-
-            try
-            {
-                byte[] bytes = File.ReadAllBytes(fullPath);
-                if (!PopulateMeshFromUmesh(mesh, bytes))
-                    return false;
-                s_PackedMeshPathsByInstanceId.Remove(iid);
-                return true;
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"Unbound iOS: failed hydrating .umesh '{relPath}': {e.Message}");
-                return false;
-            }
-        }
-
-        internal static bool PopulateMeshFromUmesh(Mesh mesh, byte[] bytes)
-        {
-            if (mesh == null || bytes == null || bytes.Length < 16) return false;
-            if (bytes[0] != (byte)'U' || bytes[1] != (byte)'M' || bytes[2] != (byte)'S' || bytes[3] != (byte)'H')
-                return false;
-
-            uint version = BitConverter.ToUInt32(bytes, 4);
-            int off;
-            int vcount;
-            int subCount;
-            int bwCount = 0;
-            int bpCount = 0;
-            if (version == 1)
-            {
-                vcount = (int)BitConverter.ToUInt32(bytes, 8);
-                subCount = 1;
-                off = 16;
-            }
-            else if (version == 2)
-            {
-                if (bytes.Length < 24) return false;
-                vcount = (int)BitConverter.ToUInt32(bytes, 8);
-                subCount = (int)BitConverter.ToUInt32(bytes, 12);
-                bwCount = (int)BitConverter.ToUInt32(bytes, 16);
-                bpCount = (int)BitConverter.ToUInt32(bytes, 20);
-                off = 24;
-            }
-            else
-            {
-                return false;
-            }
-
-            if (vcount < 0 || subCount < 0 || bwCount < 0 || bpCount < 0) return false;
-            if (off + (long)vcount * 48L > bytes.Length) return false;
-
-            var verts = new Vector3[vcount];
-            var norms = new Vector3[vcount];
-            var uvs = new Vector4[vcount];
-            var cols = new Color32[vcount];
-            for (int i = 0; i < vcount; i++)
-            {
-                verts[i] = new Vector3(
-                    BitConverter.ToSingle(bytes, off),
-                    BitConverter.ToSingle(bytes, off + 4),
-                    BitConverter.ToSingle(bytes, off + 8));
-                norms[i] = new Vector3(
-                    BitConverter.ToSingle(bytes, off + 12),
-                    BitConverter.ToSingle(bytes, off + 16),
-                    BitConverter.ToSingle(bytes, off + 20));
-                uvs[i] = new Vector4(
-                    BitConverter.ToSingle(bytes, off + 24),
-                    BitConverter.ToSingle(bytes, off + 28),
-                    0f, 0f);
-                float r = BitConverter.ToSingle(bytes, off + 32);
-                float g = BitConverter.ToSingle(bytes, off + 36);
-                float b = BitConverter.ToSingle(bytes, off + 40);
-                float a = BitConverter.ToSingle(bytes, off + 44);
-                cols[i] = new Color32(
-                    (byte)Math.Clamp((int)MathF.Round(r * 255f), 0, 255),
-                    (byte)Math.Clamp((int)MathF.Round(g * 255f), 0, 255),
-                    (byte)Math.Clamp((int)MathF.Round(b * 255f), 0, 255),
-                    (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255));
-                off += 48;
-            }
-
-            mesh.m_Vertices = verts;
-            mesh.m_Normals = norms;
-            mesh.m_UVs[0] = uvs;
-            mesh.m_UVDimensions[0] = 2;
-            mesh.m_Colors = cols;
-            mesh.m_SubMeshes.Clear();
-
-            if (version == 1)
-            {
-                int icount = (int)BitConverter.ToUInt32(bytes, 12);
-                if (icount < 0 || off + (long)icount * 4L > bytes.Length) return false;
-                var idxs = new int[icount];
-                for (int i = 0; i < icount; i++)
-                {
-                    idxs[i] = (int)BitConverter.ToUInt32(bytes, off);
-                    off += 4;
-                }
-                var sub = new Mesh.SubMesh { Indices = idxs };
-                sub.Measure(verts);
-                mesh.m_SubMeshes.Add(sub);
-            }
-            else
-            {
-                for (int s = 0; s < subCount; s++)
-                {
-                    if (off + 4 > bytes.Length) return false;
-                    int icount = (int)BitConverter.ToUInt32(bytes, off);
-                    off += 4;
-                    if (icount < 0 || off + (long)icount * 4L > bytes.Length) return false;
-                    var idxs = new int[icount];
-                    for (int i = 0; i < icount; i++)
-                    {
-                        idxs[i] = (int)BitConverter.ToUInt32(bytes, off);
-                        off += 4;
-                    }
-                    var sub = new Mesh.SubMesh { Indices = idxs };
-                    sub.Measure(verts);
-                    mesh.m_SubMeshes.Add(sub);
-                }
-
-                if (bwCount > 0)
-                {
-                    if (off + (long)bwCount * 32L > bytes.Length) return false;
-                    var bws = new BoneWeight[bwCount];
-                    for (int i = 0; i < bwCount; i++)
-                    {
-                        bws[i] = new BoneWeight
-                        {
-                            weight0 = BitConverter.ToSingle(bytes, off),
-                            weight1 = BitConverter.ToSingle(bytes, off + 4),
-                            weight2 = BitConverter.ToSingle(bytes, off + 8),
-                            weight3 = BitConverter.ToSingle(bytes, off + 12),
-                            boneIndex0 = BitConverter.ToInt32(bytes, off + 16),
-                            boneIndex1 = BitConverter.ToInt32(bytes, off + 20),
-                            boneIndex2 = BitConverter.ToInt32(bytes, off + 24),
-                            boneIndex3 = BitConverter.ToInt32(bytes, off + 28),
-                        };
-                        off += 32;
-                    }
-                    mesh.m_BoneWeights = bws;
-                }
-
-                if (bpCount > 0)
-                {
-                    if (off + (long)bpCount * 64L > bytes.Length) return false;
-                    var bps = new Matrix4x4[bpCount];
-                    for (int i = 0; i < bpCount; i++)
-                    {
-                        Matrix4x4 m = default;
-                        m.m00 = BitConverter.ToSingle(bytes, off);
-                        m.m10 = BitConverter.ToSingle(bytes, off + 4);
-                        m.m20 = BitConverter.ToSingle(bytes, off + 8);
-                        m.m30 = BitConverter.ToSingle(bytes, off + 12);
-                        m.m01 = BitConverter.ToSingle(bytes, off + 16);
-                        m.m11 = BitConverter.ToSingle(bytes, off + 20);
-                        m.m21 = BitConverter.ToSingle(bytes, off + 24);
-                        m.m31 = BitConverter.ToSingle(bytes, off + 28);
-                        m.m02 = BitConverter.ToSingle(bytes, off + 32);
-                        m.m12 = BitConverter.ToSingle(bytes, off + 36);
-                        m.m22 = BitConverter.ToSingle(bytes, off + 40);
-                        m.m32 = BitConverter.ToSingle(bytes, off + 44);
-                        m.m03 = BitConverter.ToSingle(bytes, off + 48);
-                        m.m13 = BitConverter.ToSingle(bytes, off + 52);
-                        m.m23 = BitConverter.ToSingle(bytes, off + 56);
-                        m.m33 = BitConverter.ToSingle(bytes, off + 60);
-                        bps[i] = m;
-                        off += 64;
-                    }
-                    mesh.bindposes = bps;
-                }
-            }
-
-            mesh.m_PositionsVersion++;
-            mesh.m_IndicesVersion++;
-            mesh.m_DeferredModel = false;
-            mesh.m_DeformVersion++;
-            mesh.m_Dirty = true;
-            mesh.RecalculateBounds();
-            return true;
-        }
-
-        internal static bool HasPackedMesh(string guid)
-            => !string.IsNullOrEmpty(guid)
-                && (s_MeshKeysByGuid.ContainsKey(guid) || s_MeshKeyByGuid.ContainsKey(guid));
-
-        internal static List<(long FileId, Mesh Mesh)> ResolveAllMeshesForGuid(string guid)
-        {
-            var result = new List<(long FileId, Mesh Mesh)>();
-            if (string.IsNullOrEmpty(guid)) return result;
-            if (s_MeshKeysByGuid.TryGetValue(guid, out var list))
-            {
-                for (int i = 0; i < list.Count; i++)
-                {
-                    var (fid, key) = list[i];
-                    if (s_MeshesByKey.TryGetValue(key, out var info))
-                    {
-                        if (info.ManagedMesh == null)
-                            info.ManagedMesh = CreateManagedPackedMesh(info);
-                        result.Add((fid, info.ManagedMesh));
-                    }
-                }
-            }
-            else
-            {
-                var fallback = ResolveMesh(guid, 4300000);
-                if (fallback != null)
-                    result.Add((4300000, fallback));
-            }
-            return result;
         }
 
         internal static bool IsPackedCubemap(string guid)
@@ -1029,10 +676,6 @@ namespace Unbound.IosHost
                 unbound_ios_build_and_set_pass_lighting(&copy, lights, lightCount);
             }
 
-            public void PrepareMeshForCpu(Mesh mesh) => EnsurePackedMeshLoadedOnCpu(mesh);
-
-            public bool IsPackedMesh(Mesh mesh) => s_PackedMeshPathsByInstanceId.ContainsKey(mesh.GetInstanceID());
-
             public MobilePackedMaterialMeta GetPackedMaterialMeta(Material mat) =>
                 mat != null && s_MaterialMetaByInstanceId.TryGetValue(mat.GetInstanceID(), out var meta) ? meta : null;
 
@@ -1128,8 +771,7 @@ namespace Unbound.IosHost
                     resolved.Mode, modeParams, meshId, texId, stateFlags,
                     hasClip: false, 0f, 0f, 0f, 0f, bumpTexId, pbrExtra);
 
-                int iid = mesh.GetInstanceID();
-                if (mesh.m_Dirty && !s_PackedMeshPathsByInstanceId.ContainsKey(iid))
+                if (mesh.m_Dirty)
                     s_DirtyMeshesThisFrame.Add(mesh);
                 return 1;
             }
@@ -1516,8 +1158,6 @@ namespace Unbound.IosHost
             bool hasEntry = s_UploadedMeshes.TryGetValue(key, out var entry);
             if (hasEntry)
             {
-                if (entry.Packed)
-                    return entry.NativeId;
                 if (!mesh.m_Dirty
                     && entry.PosVer == mesh.m_PositionsVersion
                     && entry.IdxVer == mesh.m_IndicesVersion
@@ -1529,20 +1169,6 @@ namespace Unbound.IosHost
             }
 
             uint nativeId = hasEntry ? entry.NativeId : s_NextNativeMeshId++;
-            if (!hasEntry && subMeshIndex == 0
-                && s_PackedMeshPathsByInstanceId.TryGetValue(iid, out string relPath)
-                && !string.IsNullOrEmpty(relPath))
-            {
-                var pathBytes = Encoding.UTF8.GetBytes(relPath + "\0");
-                fixed (byte* p = pathBytes)
-                {
-                    if (unbound_ios_gfx_load_packed_mesh(nativeId, p) == 0)
-                    {
-                        s_UploadedMeshes[key] = new UploadedMeshEntry { NativeId = nativeId, Packed = true };
-                        return nativeId;
-                    }
-                }
-            }
 
             var verts = mesh.m_Vertices;
             if (verts == null || verts.Length == 0 || subMeshIndex >= mesh.m_SubMeshes.Count)
@@ -1612,7 +1238,6 @@ namespace Unbound.IosHost
                 IdxVer = mesh.m_IndicesVersion,
                 DefVer = mesh.m_DeformVersion,
                 SyncVer = mesh.m_SyncVersion,
-                Packed = false,
             };
             return nativeId;
         }

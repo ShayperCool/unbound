@@ -301,7 +301,6 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_issue_plugin_event_and_data,
     (const void*)&unbound_ios_managed_log,
     (const void*)&unbound_ios_gfx_upload_mesh,
-    (const void*)&unbound_ios_gfx_load_packed_mesh,
     (const void*)&unbound_ios_gfx_upload_texture_rgba,
     (const void*)&unbound_ios_gfx_load_packed_texture,
     (const void*)&unbound_ios_gfx_begin_frame,

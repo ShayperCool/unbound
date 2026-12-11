@@ -1257,7 +1257,6 @@ struct IosRuntimeManifest {
     clear_color: [f32; 4],
     orientation: String,
     scenes: Vec<String>,
-    packed_scene_descriptors: Vec<String>,
     managed_assemblies: Vec<String>,
     root_assemblies: Vec<String>,
     script_map: BTreeMap<String, IosScriptEntry>,
@@ -1265,7 +1264,6 @@ struct IosRuntimeManifest {
     native_plugins: Vec<String>,
     asset_index: String,
     resources_index: String,
-    shader_pack: String,
 }
 
 pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
@@ -1380,8 +1378,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     }
     fs::create_dir_all(&scenes_out_dir)?;
 
-    let (packed_scenes, packed_scene_descriptors, clear_color) =
-        pack_ios_scenes(&project, &scenes_out_dir)?;
+    let (packed_scenes, clear_color) = pack_ios_scenes(&project, &scenes_out_dir)?;
     let streaming_src = project_root.join("Assets/StreamingAssets");
     let raw_dst = data_dir.join("Raw");
     if streaming_src.is_dir() {
@@ -1444,28 +1441,27 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             }
             Ok(out)
         };
-        crate::build_ios_assets::pack_ios_assets_and_shaders_with_scripted(
+        crate::build_ios_assets::pack_ios_assets_with_scripted(
             &project,
             &unbound_data_dir,
-            sdk,
             Some(&mut import_scripted),
         )?
     } else {
-        crate::build_ios_assets::pack_ios_assets_and_shaders(&project, &unbound_data_dir, sdk)?
+        crate::build_ios_assets::pack_ios_assets(&project, &unbound_data_dir)?
     };
     println!(
-        "Packed iOS assets: textures={} (ASTC={}, {:.1} KiB -> {:.1} KiB), meshes={}, materials={}, sprites={}, resources={}, docs={}, shaders={} (metallib={})",
+        "Packed iOS assets: textures={} (ASTC={}, cache_hits={}, {:.1} KiB -> {:.1} KiB), models={} (cache_hits={}), materials={}, sprites={}, resources={}, docs={}",
         asset_summary.texture_count,
         asset_summary.astc_texture_count,
+        asset_summary.texture_cache_hits,
         asset_summary.texture_raw_bytes as f64 / 1024.0,
         asset_summary.texture_packed_bytes as f64 / 1024.0,
-        asset_summary.mesh_count,
+        asset_summary.model_count,
+        asset_summary.model_cache_hits,
         asset_summary.material_count,
         asset_summary.sprite_count,
         asset_summary.resource_count,
         asset_summary.packed_doc_count,
-        asset_summary.shader_count,
-        asset_summary.has_metallib,
     );
     let compiled_managed = if args.skip_scripts {
         IosCompiledManaged::default()
@@ -1488,7 +1484,6 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         clear_color,
         orientation: orientation_label(project.settings.default_orientation).to_string(),
         scenes: packed_scenes,
-        packed_scene_descriptors,
         managed_assemblies: compiled_managed.packed_paths.clone(),
         root_assemblies: if compiled_managed.initializer_assemblies.is_empty() {
             compiled_managed.root_assembly_names.clone()
@@ -1500,7 +1495,6 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         native_plugins: ios_plugins.iter().map(|p| p.rel_path.clone()).collect(),
         asset_index: "assets/index.json".to_string(),
         resources_index: "resources.json".to_string(),
-        shader_pack: "shaders/shader_pack.json".to_string(),
     };
     fs::write(
         unbound_data_dir.join("manifest.json"),
@@ -3144,529 +3138,8 @@ fn reanchor_nativeaot_archive_relocs(archive_path: &Path) -> Result<usize> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosScene {
-    pub name: String,
-    pub game_objects: Vec<PackedIosGameObject>,
-    pub transforms: Vec<PackedIosTransform>,
-    pub cameras: Vec<PackedIosCamera>,
-    #[serde(default)]
-    pub lights: Vec<PackedIosLight>,
-    #[serde(default)]
-    pub mesh_filters: Vec<PackedIosMeshFilter>,
-    #[serde(default)]
-    pub mesh_renderers: Vec<PackedIosMeshRenderer>,
-    #[serde(default)]
-    pub sprite_renderers: Vec<PackedIosSpriteRenderer>,
-    pub mono_behaviours: Vec<PackedIosMonoBehaviour>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosLight {
-    pub file_id: i64,
-    pub game_object_id: i64,
-    pub enabled: bool,
-    /// Unity LightType: 0=Spot, 1=Directional, 2=Point.
-    pub light_type: i32,
-    pub color: [f32; 4],
-    pub intensity: f32,
-    pub range: f32,
-    pub spot_angle: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosMeshFilter {
-    pub file_id: i64,
-    pub game_object_id: i64,
-    pub mesh_guid: String,
-    pub mesh_file_id: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosMeshRenderer {
-    pub file_id: i64,
-    pub game_object_id: i64,
-    pub enabled: bool,
-    pub material_guids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosSpriteRenderer {
-    pub file_id: i64,
-    pub game_object_id: i64,
-    pub enabled: bool,
-    pub sprite_guid: String,
-    pub sprite_file_id: i64,
-    pub color: [f32; 4],
-    pub flip_x: bool,
-    pub flip_y: bool,
-    pub sorting_order: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosGameObject {
-    pub file_id: i64,
-    pub name: String,
-    pub is_active: bool,
-    pub layer: i32,
-    pub tag: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosTransform {
-    pub file_id: i64,
-    pub game_object_id: i64,
-    pub father_id: i64,
-    pub local_position: [f32; 3],
-    pub local_rotation: [f32; 4],
-    pub local_scale: [f32; 3],
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosCamera {
-    pub file_id: i64,
-    pub game_object_id: i64,
-    pub enabled: bool,
-    pub clear_flags: i32,
-    pub background_color: [f32; 4],
-    pub field_of_view: f32,
-    pub orthographic: bool,
-    pub orthographic_size: f32,
-    pub near_clip: f32,
-    pub far_clip: f32,
-    pub depth: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PackedIosMonoBehaviour {
-    pub file_id: i64,
-    pub game_object_id: i64,
-    pub enabled: bool,
-    pub script_guid: String,
-    pub fields: BTreeMap<String, serde_json::Value>,
-}
-
-/// Parses a Unity `.unity` YAML scene into a compact AOT-friendly JSON descriptor.
-pub fn parse_scene_yaml_to_descriptor(scene_name: &str, yaml_text: &str) -> PackedIosScene {
-    let mut out = PackedIosScene {
-        name: scene_name.to_string(),
-        game_objects: Vec::new(),
-        transforms: Vec::new(),
-        cameras: Vec::new(),
-        lights: Vec::new(),
-        mesh_filters: Vec::new(),
-        mesh_renderers: Vec::new(),
-        sprite_renderers: Vec::new(),
-        mono_behaviours: Vec::new(),
-    };
-    let Ok(docs) = unbound_yaml::parse_documents(yaml_text) else {
-        return out;
-    };
-
-    const BUILTIN_MB_KEYS: &[&str] = &[
-        "m_ObjectHideFlags",
-        "m_CorrespondingSourceObject",
-        "m_PrefabInstance",
-        "m_PrefabAsset",
-        "m_GameObject",
-        "m_Enabled",
-        "m_EditorHideFlags",
-        "m_Script",
-        "m_Name",
-        "m_EditorClassIdentifier",
-    ];
-
-    for doc in &docs {
-        if doc.stripped {
-            continue;
-        }
-        match doc.class_id {
-            // GameObject
-            1 => {
-                let name = doc
-                    .body
-                    .get("m_Name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let is_active = doc
-                    .body
-                    .get("m_IsActive")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let layer = doc
-                    .body
-                    .get("m_Layer")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32;
-                let tag = doc
-                    .body
-                    .get("m_TagString")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Untagged")
-                    .to_string();
-                out.game_objects.push(PackedIosGameObject {
-                    file_id: doc.file_id,
-                    name,
-                    is_active,
-                    layer,
-                    tag,
-                });
-            }
-            // Transform (4) or RectTransform (224)
-            4 | 224 => {
-                let go_id = doc
-                    .body
-                    .get("m_GameObject")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let father_id = doc
-                    .body
-                    .get("m_Father")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let local_position = read_yaml_vec3(doc.body.get("m_LocalPosition"), [0.0; 3]);
-                let local_rotation =
-                    read_yaml_quat(doc.body.get("m_LocalRotation"), [0.0, 0.0, 0.0, 1.0]);
-                let local_scale = read_yaml_vec3(doc.body.get("m_LocalScale"), [1.0, 1.0, 1.0]);
-                out.transforms.push(PackedIosTransform {
-                    file_id: doc.file_id,
-                    game_object_id: go_id,
-                    father_id,
-                    local_position,
-                    local_rotation,
-                    local_scale,
-                });
-            }
-            // Camera
-            20 => {
-                let go_id = doc
-                    .body
-                    .get("m_GameObject")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let enabled = doc
-                    .body
-                    .get("m_Enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let clear_flags = doc
-                    .body
-                    .get("m_ClearFlags")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(1) as i32;
-                let background_color = read_yaml_color(
-                    doc.body.get("m_BackGroundColor"),
-                    [0.192, 0.302, 0.475, 1.0],
-                );
-                let field_of_view = doc
-                    .body
-                    .get("field of view")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(60.0) as f32;
-                let orthographic = doc
-                    .body
-                    .get("orthographic")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let orthographic_size = doc
-                    .body
-                    .get("orthographic size")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(5.0) as f32;
-                let near_clip = doc
-                    .body
-                    .get("near clip plane")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.3) as f32;
-                let far_clip = doc
-                    .body
-                    .get("far clip plane")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1000.0) as f32;
-                let depth = doc
-                    .body
-                    .get("m_Depth")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as f32;
-                out.cameras.push(PackedIosCamera {
-                    file_id: doc.file_id,
-                    game_object_id: go_id,
-                    enabled,
-                    clear_flags,
-                    background_color,
-                    field_of_view,
-                    orthographic,
-                    orthographic_size,
-                    near_clip,
-                    far_clip,
-                    depth,
-                });
-            }
-            // MeshRenderer
-            23 => {
-                let go_id = doc
-                    .body
-                    .get("m_GameObject")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let enabled = doc
-                    .body
-                    .get("m_Enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let mut material_guids = Vec::new();
-                if let Some(mats) = doc.body.get("m_Materials").and_then(|v| v.as_seq()) {
-                    for m in mats {
-                        if let Some(r) = m.as_ref() {
-                            if !r.guid.is_zero() {
-                                material_guids.push(r.guid.to_string().to_ascii_lowercase());
-                            } else {
-                                material_guids.push(String::new());
-                            }
-                        }
-                    }
-                }
-                out.mesh_renderers.push(PackedIosMeshRenderer {
-                    file_id: doc.file_id,
-                    game_object_id: go_id,
-                    enabled,
-                    material_guids,
-                });
-            }
-            // MeshFilter
-            33 => {
-                let go_id = doc
-                    .body
-                    .get("m_GameObject")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let (mesh_guid, mesh_file_id) = doc
-                    .body
-                    .get("m_Mesh")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| {
-                        let g = if r.guid.is_zero() {
-                            String::new()
-                        } else {
-                            r.guid.to_string().to_ascii_lowercase()
-                        };
-                        (g, r.file_id)
-                    })
-                    .unwrap_or_default();
-                out.mesh_filters.push(PackedIosMeshFilter {
-                    file_id: doc.file_id,
-                    game_object_id: go_id,
-                    mesh_guid,
-                    mesh_file_id,
-                });
-            }
-            // Light
-            108 => {
-                let go_id = doc
-                    .body
-                    .get("m_GameObject")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let enabled = doc
-                    .body
-                    .get("m_Enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let light_type =
-                    doc.body.get("m_Type").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-                let color = read_yaml_color(doc.body.get("m_Color"), [1.0, 1.0, 1.0, 1.0]);
-                let intensity = doc
-                    .body
-                    .get("m_Intensity")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0) as f32;
-                let range = doc
-                    .body
-                    .get("m_Range")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(10.0) as f32;
-                let spot_angle = doc
-                    .body
-                    .get("m_SpotAngle")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(30.0) as f32;
-                out.lights.push(PackedIosLight {
-                    file_id: doc.file_id,
-                    game_object_id: go_id,
-                    enabled,
-                    light_type,
-                    color,
-                    intensity,
-                    range,
-                    spot_angle,
-                });
-            }
-            // SpriteRenderer
-            212 => {
-                let go_id = doc
-                    .body
-                    .get("m_GameObject")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let enabled = doc
-                    .body
-                    .get("m_Enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let (sprite_guid, sprite_file_id) = doc
-                    .body
-                    .get("m_Sprite")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| {
-                        let g = if r.guid.is_zero() {
-                            String::new()
-                        } else {
-                            r.guid.to_string().to_ascii_lowercase()
-                        };
-                        (g, r.file_id)
-                    })
-                    .unwrap_or_default();
-                let color = read_yaml_color(doc.body.get("m_Color"), [1.0, 1.0, 1.0, 1.0]);
-                let flip_x = doc
-                    .body
-                    .get("m_FlipX")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let flip_y = doc
-                    .body
-                    .get("m_FlipY")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let sorting_order = doc
-                    .body
-                    .get("m_SortingOrder")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32;
-                out.sprite_renderers.push(PackedIosSpriteRenderer {
-                    file_id: doc.file_id,
-                    game_object_id: go_id,
-                    enabled,
-                    sprite_guid,
-                    sprite_file_id,
-                    color,
-                    flip_x,
-                    flip_y,
-                    sorting_order,
-                });
-            }
-            // MonoBehaviour
-            114 => {
-                let go_id = doc
-                    .body
-                    .get("m_GameObject")
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.file_id)
-                    .unwrap_or(0);
-                let enabled = doc
-                    .body
-                    .get("m_Enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let script_guid = doc
-                    .body
-                    .get("m_Script")
-                    .and_then(|v| v.as_ref())
-                    .filter(|r| !r.guid.is_zero())
-                    .map(|r| r.guid.to_string())
-                    .unwrap_or_default();
-                if script_guid.is_empty() {
-                    continue;
-                }
-                let mut fields = BTreeMap::new();
-                if let Some(map) = doc.body.as_map() {
-                    for (k, v) in map.iter() {
-                        if BUILTIN_MB_KEYS.contains(&k) {
-                            continue;
-                        }
-                        if let Some(s) = v.as_str() {
-                            fields.insert(k.to_string(), serde_json::Value::String(s.to_string()));
-                        }
-                    }
-                }
-                out.mono_behaviours.push(PackedIosMonoBehaviour {
-                    file_id: doc.file_id,
-                    game_object_id: go_id,
-                    enabled,
-                    script_guid,
-                    fields,
-                });
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn read_yaml_vec3(v: Option<&unbound_yaml::Value>, fallback: [f32; 3]) -> [f32; 3] {
-    let Some(val) = v else { return fallback };
-    [
-        val.get("x")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[0] as f64) as f32,
-        val.get("y")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[1] as f64) as f32,
-        val.get("z")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[2] as f64) as f32,
-    ]
-}
-
-fn read_yaml_quat(v: Option<&unbound_yaml::Value>, fallback: [f32; 4]) -> [f32; 4] {
-    let Some(val) = v else { return fallback };
-    [
-        val.get("x")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[0] as f64) as f32,
-        val.get("y")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[1] as f64) as f32,
-        val.get("z")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[2] as f64) as f32,
-        val.get("w")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[3] as f64) as f32,
-    ]
-}
-
-fn read_yaml_color(v: Option<&unbound_yaml::Value>, fallback: [f32; 4]) -> [f32; 4] {
-    let Some(val) = v else { return fallback };
-    [
-        val.get("r")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[0] as f64) as f32,
-        val.get("g")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[1] as f64) as f32,
-        val.get("b")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[2] as f64) as f32,
-        val.get("a")
-            .and_then(|c| c.as_f64())
-            .unwrap_or(fallback[3] as f64) as f32,
-    ]
-}
-
-fn pack_ios_scenes(
-    project: &Project,
-    scenes_out_dir: &Path,
-) -> Result<(Vec<String>, Vec<String>, [f32; 4])> {
+fn pack_ios_scenes(project: &Project, scenes_out_dir: &Path) -> Result<(Vec<String>, [f32; 4])> {
     let mut packed = Vec::new();
-    let mut descriptors = Vec::new();
     let mut clear_color = [0.192f32, 0.302, 0.475, 1.0];
     let mut clear_found = false;
 
@@ -3686,28 +3159,18 @@ fn pack_ios_scenes(
     };
 
     for (idx, scene_path) in scene_paths.iter().enumerate() {
-        let scene_name = scene_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Main");
-        if let Ok(text) = fs::read_to_string(scene_path) {
-            if !clear_found && let Some(c) = extract_camera_clear_color(&text) {
-                clear_color = c;
-                clear_found = true;
-            }
-            let desc = parse_scene_yaml_to_descriptor(scene_name, &text);
-            let desc_name = format!("{idx}.scene.json");
-            fs::write(
-                scenes_out_dir.join(&desc_name),
-                serde_json::to_string_pretty(&desc)?,
-            )?;
-            descriptors.push(format!("scenes/{desc_name}"));
+        if !clear_found
+            && let Ok(text) = fs::read_to_string(scene_path)
+            && let Some(c) = extract_camera_clear_color(&text)
+        {
+            clear_color = c;
+            clear_found = true;
         }
         let dest_name = format!("{idx}.unity");
         fs::copy(scene_path, scenes_out_dir.join(&dest_name))?;
         packed.push(format!("scenes/{dest_name}"));
     }
-    Ok((packed, descriptors, clear_color))
+    Ok((packed, clear_color))
 }
 
 fn find_first_unity_scene(project_root: &Path) -> Option<PathBuf> {
@@ -6583,66 +6046,6 @@ PluginImporter:
     }
 
     #[test]
-    fn parse_scene_yaml_extracts_gameobjects_transforms_cameras_and_monobehaviours() {
-        let yaml = r#"%YAML 1.1
-%TAG !u! tag:unity3d.com,2011:
---- !u!1 &10
-GameObject:
-  m_Name: Bootstrap
-  m_Layer: 5
-  m_TagString: MainCamera
-  m_IsActive: 1
---- !u!4 &20
-Transform:
-  m_GameObject: {fileID: 10}
-  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: 1.5, y: 2.5, z: -10}
-  m_LocalScale: {x: 1, y: 1, z: 1}
-  m_Father: {fileID: 0}
---- !u!20 &30
-Camera:
-  m_GameObject: {fileID: 10}
-  m_Enabled: 1
-  m_BackGroundColor: {r: 0.12, g: 0.48, b: 0.62, a: 1}
-  field of view: 60
-  orthographic: 0
-  orthographic size: 5
-  near clip plane: 0.3
-  far clip plane: 1000
---- !u!114 &40
-MonoBehaviour:
-  m_GameObject: {fileID: 10}
-  m_Enabled: 1
-  m_Script: {fileID: 11500000, guid: aabbccddeeff00112233445566778899, type: 3}
-  greeting: hello_ios
-  count: 7
-"#;
-        let desc = parse_scene_yaml_to_descriptor("Main", yaml);
-        assert_eq!(desc.name, "Main");
-        assert_eq!(desc.game_objects.len(), 1);
-        assert_eq!(desc.game_objects[0].name, "Bootstrap");
-        assert_eq!(desc.game_objects[0].layer, 5);
-        assert_eq!(desc.game_objects[0].tag, "MainCamera");
-        assert_eq!(desc.transforms.len(), 1);
-        assert_eq!(desc.transforms[0].local_position, [1.5, 2.5, -10.0]);
-        assert_eq!(desc.cameras.len(), 1);
-        assert_eq!(desc.cameras[0].background_color, [0.12, 0.48, 0.62, 1.0]);
-        assert_eq!(desc.mono_behaviours.len(), 1);
-        assert_eq!(
-            desc.mono_behaviours[0].script_guid,
-            "aabbccddeeff00112233445566778899"
-        );
-        assert_eq!(
-            desc.mono_behaviours[0].fields.get("greeting"),
-            Some(&serde_json::Value::String("hello_ios".into()))
-        );
-        assert_eq!(
-            desc.mono_behaviours[0].fields.get("count"),
-            Some(&serde_json::Value::String("7".into()))
-        );
-    }
-
-    #[test]
     fn generate_xcode_project_wires_managed_aot_libraries_and_force_load() {
         let dir =
             std::env::temp_dir().join(format!("unbound-ios-pbx-aot-test-{}", std::process::id()));
@@ -6683,82 +6086,36 @@ MonoBehaviour:
     }
 
     #[test]
-    fn scene_descriptor_parses_3d_meshes_lights_and_sprites() {
-        let yaml = r#"%YAML 1.1
-%TAG !u! tag:unity3d.com,2011:
---- !u!1 &10
-GameObject:
-  m_Name: HeroCube
-  m_IsActive: 1
---- !u!33 &11
-MeshFilter:
-  m_GameObject: {fileID: 10}
-  m_Mesh: {fileID: 10202, guid: 0000000000000000e000000000000000, type: 0}
---- !u!23 &12
-MeshRenderer:
-  m_GameObject: {fileID: 10}
-  m_Enabled: 1
-  m_Materials:
-  - {fileID: 2100000, guid: 1234567890abcdef1234567890abcdef, type: 2}
---- !u!108 &13
-Light:
-  m_GameObject: {fileID: 10}
-  m_Enabled: 1
-  m_Type: 1
-  m_Color: {r: 1, g: 0.95, b: 0.85, a: 1}
-  m_Intensity: 1.4
-  m_Range: 15
-  m_SpotAngle: 45
---- !u!212 &14
-SpriteRenderer:
-  m_GameObject: {fileID: 10}
-  m_Enabled: 1
-  m_Sprite: {fileID: 21300000, guid: fedcba0987654321fedcba0987654321, type: 3}
-  m_Color: {r: 0.9, g: 0.8, b: 0.7, a: 0.95}
-  m_FlipX: 1
-  m_FlipY: 0
-  m_SortingOrder: 5
-"#;
-        let desc = parse_scene_yaml_to_descriptor("Scene3D", yaml);
-        assert_eq!(desc.mesh_filters.len(), 1);
-        assert_eq!(desc.mesh_filters[0].mesh_file_id, 10202);
-        assert_eq!(desc.mesh_renderers.len(), 1);
-        assert_eq!(
-            desc.mesh_renderers[0].material_guids,
-            vec!["1234567890abcdef1234567890abcdef"]
-        );
-        assert_eq!(desc.lights.len(), 1);
-        assert_eq!(desc.lights[0].light_type, 1);
-        assert!((desc.lights[0].intensity - 1.4).abs() < 1e-5);
-        assert_eq!(desc.sprite_renderers.len(), 1);
-        assert!(desc.sprite_renderers[0].flip_x);
-        assert_eq!(desc.sprite_renderers[0].sorting_order, 5);
-    }
-
-    #[test]
     fn astc_utex_umesh_and_material_packing_roundtrip() {
         let rgba = vec![180u8; 16 * 16 * 4];
         let blocks = unbound_assets::texture::compress_astc_rgba(&rgba, 16, 16, 4, 50).unwrap();
         assert_eq!(blocks.len(), 16 * 16); // 4x4 blocks * 16 bytes
-        let utex = crate::build_ios_assets::encode_utex(
+        let utex = unbound_bundle::utex::encode_mips(
+            unbound_bundle::utex::UtexFormat::Astc4x4,
+            true,
             16,
             16,
-            crate::build_ios_assets::UTEX_FMT_ASTC_4X4_SRGB,
             0,
             1,
-            &[(16, 16, blocks.clone())],
-        );
+            &[(16, 16, &blocks[..])],
+        )
+        .unwrap();
         assert_eq!(&utex[..4], b"UTEX");
-        assert_eq!(utex.len(), 32 + 12 + blocks.len());
+        let parsed = unbound_bundle::utex::decode(&utex).unwrap();
+        assert_eq!(parsed.format, unbound_bundle::utex::UtexFormat::Astc4x4);
+        assert!(parsed.srgb);
+        assert_eq!(parsed.mips.len(), 1);
+        assert_eq!(parsed.mips[0].data, blocks);
 
-        let verts = vec![
-            ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0], [1.0; 4]),
-            ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0], [1.0; 4]),
-            ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0], [1.0; 4]),
-        ];
-        let umesh = crate::build_ios_assets::encode_umesh(&verts, &[0, 1, 2]);
+        let docs = b"ios-canonical-umesh-docs";
+        let mesh_json = br#"{"name":"Tri","vertexCount":3,"submeshes":[[0,1,2]]}"#.to_vec();
+        let umesh = unbound_bundle::umesh::encode(4300000, docs, &[mesh_json.clone()]).unwrap();
         assert_eq!(&umesh[..4], b"UMSH");
-        assert_eq!(umesh.len(), 24 + 3 * 48 + 4 + 3 * 4);
+        assert_eq!(unbound_bundle::umesh::read_docs_blob(&umesh).unwrap(), docs);
+        assert_eq!(
+            unbound_bundle::umesh::read_mesh_json(&umesh, 0).unwrap(),
+            mesh_json
+        );
     }
 
     #[test]
