@@ -34,6 +34,21 @@ impl Default for OverlayViewportRouting {
     }
 }
 
+/// Per-frame native renderer statistics collected in Rust (`UnityRenderer`) with zero allocation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    pub draw_calls: u32,
+    pub batches: u32,
+    pub set_pass_calls: u32,
+    pub triangles: u64,
+    pub vertices: u64,
+    pub render_passes: u32,
+    pub shadow_passes: u32,
+    pub shadow_caster_draws: u32,
+    pub render_thread_ms: f32,
+    pub main_thread_ms: f32,
+}
+
 /// GPU surface & frame metadata supplied to [`EditorOverlay::render`].
 pub struct OverlayRenderContext<'a> {
     pub window: &'a Window,
@@ -45,6 +60,16 @@ pub struct OverlayRenderContext<'a> {
     pub has_engine_frame: bool,
     pub engine_frame_size: (u32, u32),
     pub engine_frame_id: u64,
+    pub engine_frame_is_scene_view: bool,
+    pub has_scene_frame: bool,
+    pub scene_frame_size: (u32, u32),
+    pub scene_frame_id: u64,
+    pub has_game_frame: bool,
+    pub game_frame_size: (u32, u32),
+    pub game_frame_id: u64,
+    pub render_stats: RenderStats,
+    pub game_render_stats: RenderStats,
+    pub cursor_locked: bool,
 }
 
 /// Helper passed to [`EditorOverlay::render`] so the UI can blit the engine's latest
@@ -58,6 +83,26 @@ pub trait ViewportBlitter {
         target_size: (u32, u32),
         target_format: wgpu::TextureFormat,
     ) -> bool;
+
+    fn blit_scene_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        self.blit_latest_frame(encoder, target_view, target_size, target_format)
+    }
+
+    fn blit_game_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        self.blit_latest_frame(encoder, target_view, target_size, target_format)
+    }
 }
 
 /// Native GPU overlay rendered over (and embedding) the engine's live viewport.

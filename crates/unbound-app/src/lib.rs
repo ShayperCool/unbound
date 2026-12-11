@@ -400,6 +400,7 @@ struct RunSettings {
     /// A frame for the remote session being captured.
     remote_capture: remote::CaptureState,
     ime_supported: bool,
+    last_main_thread_ms: f32,
 }
 
 #[derive(PartialEq)]
@@ -569,6 +570,7 @@ fn run_internal(
             remote: options.remote,
             remote_capture: Default::default(),
             ime_supported: options.ime_supported,
+            last_main_thread_ms: 0.0,
         },
         pressed_keys: HashMap::new(),
         pressed_mouse_buttons: 0,
@@ -991,7 +993,16 @@ impl App {
                 } else {
                     None
                 };
-                presenter.present_with_overlay(window, minimized, overlay.as_mut(), capture_path);
+                let cursor_locked = self.window_state.grab_mode == CursorGrabMode::Locked
+                    && !self.driver.cursor_released;
+                presenter.present_with_overlay(
+                    window,
+                    minimized,
+                    overlay.as_mut(),
+                    capture_path,
+                    self.settings.last_main_thread_ms,
+                    cursor_locked,
+                );
                 if capture_path.is_some() {
                     self.overlay_screenshot_saved = true;
                     self.settings.saved.store(true, Ordering::SeqCst);
@@ -1449,6 +1460,10 @@ impl App {
         let mut eff_key_events_ptr = self.driver.key_events.as_ptr();
         let mut eff_key_event_count = self.driver.key_events.len() as i32;
 
+        let mut pass_pointer_for_overlay = true;
+        let overlay_cursor_locked =
+            self.window_state.grab_mode == CursorGrabMode::Locked && !self.driver.cursor_released;
+
         if let Some(overlay) = self.overlay.as_mut() {
             let routing = overlay.viewport_routing(&window);
             if routing.quit_requested {
@@ -1458,10 +1473,15 @@ impl App {
                 screen_width = routing.viewport_size_px.0 as i32;
                 screen_height = routing.viewport_size_px.1 as i32;
             }
-            if routing.pass_pointer_to_engine {
+            pass_pointer_for_overlay = routing.pass_pointer_to_engine || overlay_cursor_locked;
+            if pass_pointer_for_overlay {
                 if let Some([vx, vy, vw, vh]) = routing.viewport_rect_px {
-                    eff_mouse_x = (self.driver.mouse.x - vx).clamp(0.0, vw.max(1.0));
-                    eff_mouse_y = (self.driver.mouse.y - vy).clamp(0.0, vh.max(1.0));
+                    let sx = screen_width.max(1) as f32 / vw.max(1.0);
+                    let sy = screen_height.max(1) as f32 / vh.max(1.0);
+                    eff_mouse_x =
+                        ((self.driver.mouse.x - vx) * sx).clamp(0.0, screen_width.max(1) as f32);
+                    eff_mouse_y =
+                        ((self.driver.mouse.y - vy) * sy).clamp(0.0, screen_height.max(1) as f32);
                 }
             } else {
                 eff_mouse_buttons = 0;
@@ -1476,14 +1496,14 @@ impl App {
                 eff_key_events_ptr = self.driver.key_events.as_ptr();
                 eff_key_event_count = self.driver.key_events.len() as i32;
             }
-            if !routing.pass_scroll_to_engine {
+            if !routing.pass_scroll_to_engine && !overlay_cursor_locked {
                 eff_scroll_x = 0.0;
                 eff_scroll_y = 0.0;
             }
             if !routing.pass_keyboard_to_engine {
                 eff_text_ptr = std::ptr::null();
                 eff_text_len = 0;
-                if !routing.pass_pointer_to_engine {
+                if !pass_pointer_for_overlay {
                     eff_keys_ptr = self.empty_keys.0.as_ptr();
                     eff_key_events_ptr = std::ptr::null();
                     eff_key_event_count = 0;
@@ -1503,6 +1523,15 @@ impl App {
                 }
             }
         }
+
+        let (eff_pen_ptr, eff_pen_count) = if pass_pointer_for_overlay {
+            (
+                self.driver.pen_events.as_ptr(),
+                self.driver.pen_events.len() as i32,
+            )
+        } else {
+            (std::ptr::null(), 0)
+        };
 
         let input = FrameInput {
             real_delta_time: dt,
@@ -1535,11 +1564,13 @@ impl App {
             warp_applied: i32::from(applied_warp.is_some()),
             warp_x: applied_warp.map_or(0.0, |p| p.x),
             warp_y: applied_warp.map_or(0.0, |p| p.y),
-            pen_events: self.driver.pen_events.as_ptr(),
-            pen_event_count: self.driver.pen_events.len() as i32,
+            pen_events: eff_pen_ptr,
+            pen_event_count: eff_pen_count,
             fixed_step: 0.0,
         };
+        let frame_start = Instant::now();
         let keep_going = self.driver.inner.frame(&input);
+        self.settings.last_main_thread_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         if keep_going && self.driver.mac_pen_measured {
             host_pen::schedule_appkit_drain(pointer_window);
         }
@@ -1673,7 +1704,10 @@ impl App {
                 self.driver.linux_locked_anchor = None;
                 self.driver.linux_locked_size = None;
                 self.driver.pending_linux_locked_warp_delta = None;
-            } else if self.driver.cursor_released && just_pressed_left_mouse {
+            } else if self.driver.cursor_released
+                && just_pressed_left_mouse
+                && pass_pointer_for_overlay
+            {
                 let mode = grab_mode(
                     cursor.lock,
                     self.driver.mac_warp_measured,

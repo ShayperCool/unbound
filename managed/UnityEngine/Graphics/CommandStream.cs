@@ -57,7 +57,9 @@ namespace Unbound.Runtime
             // Explicit index range (firstIndex, indexCount, baseVertex) for static-batch coalescing.
             DrawIndexRangeOp = 46,
             // Mirrors GraphicsSettings.useScriptableRenderPipelineBatching.
-            SrpBatchingOp = 47;
+            SrpBatchingOp = 47,
+            // Tags the current frame as Scene View (1) or Game View (0) for multi-viewport editors.
+            ViewportTagOp = 48;
 
         internal const byte InstancedBatchHasLightmapST = 1;
         internal const byte InstancedBatchHasLodFade = 2;
@@ -600,7 +602,7 @@ namespace Unbound.Runtime
             s_Length += 64;
         }
 
-        internal static void BeginFrame(int screenWidth, int screenHeight, ColorSpace colorSpace)
+        internal static void BeginFrame(int screenWidth, int screenHeight, ColorSpace colorSpace, bool isSceneView = false)
         {
             SpriteMasking.NewFrame();
             U8(BeginFrameOp);
@@ -609,6 +611,13 @@ namespace Unbound.Runtime
             I32(colorSpace == ColorSpace.Linear ? 1 : 0);
             I32(Screen.FixedGameView ? 1 : 0);
             SrpBatching(UnityEngine.Rendering.GraphicsSettings.useScriptableRenderPipelineBatching);
+            ViewportTag(isSceneView);
+        }
+
+        internal static void ViewportTag(bool isSceneView)
+        {
+            U8(ViewportTagOp);
+            U8(isSceneView ? (byte)1 : (byte)0);
         }
 
         /// <summary>A frame that does not draw on the screen (OnDemandRendering): the frame's sprite
