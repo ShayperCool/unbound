@@ -964,6 +964,256 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             }),
             &["typeName", "methodName"],
         ),
+        // ── Section 9: Introspection, Spatial Reasoning & Runtime Telemetry (5) ───────────
+        main_tool(
+            "type_inspect",
+            "Inspects a Component, MonoBehaviour, ScriptableObject, or live object/asset and returns every serialized property path, property type, enum names/values, Range/Min/Tooltip/Header attributes, and default (and current) value.",
+            json!({
+                "typeName": { "type": "string", "description": "Short or full C# type name (e.g. 'Light', 'Rigidbody', 'MyPlayerController')." },
+                "targetId": { "type": "string", "description": "Optional live scene object or component handle to inspect." },
+                "assetPath": { "type": "string", "description": "Optional project-relative asset path (e.g. ScriptableObject '.asset')." },
+                "includeHidden": { "type": "boolean", "default": false, "description": "Include [HideInInspector] and internal serialized properties." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "shader_properties_list",
+            "Lists every declared property of a Shader or Material (name, description, type, range limits, default value, texture dimension, hidden flag, and current material value if given).",
+            json!({
+                "shader": { "type": "string", "description": "Shader name (e.g. 'Standard', 'Unlit/Color') or '.shader' asset path." },
+                "materialPath": { "type": "string", "description": "Project-relative '.mat' asset path." },
+                "materialId": { "type": "string", "description": "Handle to a Material, Renderer, or GameObject with a Renderer." },
+                "includeHidden": { "type": "boolean", "default": true, "description": "Include HideInInspector shader properties." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "bounds_get",
+            "Returns the combined world-space AABB (center, size, extents, min, max) for a GameObject from its renderers and colliders.",
+            json!({
+                "id": { "type": "string", "description": "Target GameObject handle." },
+                "includeChildren": { "type": "boolean", "default": true, "description": "Include child GameObjects when computing combined bounds." },
+                "includeRenderers": { "type": "boolean", "default": true, "description": "Include Renderer bounds." },
+                "includeColliders": { "type": "boolean", "default": true, "description": "Include Collider / Collider2D bounds." },
+                "includeInactive": { "type": "boolean", "default": false, "description": "Include inactive children and disabled components." }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "scene_raycast",
+            "Casts a ray from origin+direction or from editor_camera/camera screenUv against scene meshes and colliders, returning hits sorted by distance with world point and surface normal.",
+            json!({
+                "origin": vec3_schema(),
+                "direction": vec3_schema(),
+                "screenUv": {
+                    "description": "Normalized viewport UV [u, v] or {u, v} where (0,0) is bottom-left and (1,1) is top-right.",
+                    "oneOf": [
+                        { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "u": { "type": "number" },
+                                "v": { "type": "number" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" }
+                            }
+                        }
+                    ]
+                },
+                "cameraId": { "type": "string", "description": "Optional Camera handle for screenUv (defaults to editor_camera)." },
+                "cameraPath": { "type": "string", "description": "Optional Camera hierarchy path for screenUv." },
+                "maxDistance": { "type": "number", "exclusiveMinimum": 0, "default": 10000 },
+                "layerMask": {
+                    "description": "Integer layer bitmask, single layer name, or array of layer names/indices.",
+                    "oneOf": [
+                        { "type": "integer" },
+                        { "type": "string" },
+                        { "type": "array", "items": layer_schema() }
+                    ]
+                },
+                "includeRenderers": { "type": "boolean", "default": true },
+                "includeColliders": { "type": "boolean", "default": true },
+                "includeInactive": { "type": "boolean", "default": false },
+                "ignoreIds": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "GameObject handles (and their descendants) to exclude from raycast hits."
+                },
+                "maxHits": { "type": "integer", "minimum": 1, "maximum": 256, "default": 32 }
+            }),
+            &[],
+        ),
+        main_tool(
+            "runtime_stats",
+            "Returns live frame and engine telemetry (fps, frameTimeMs, timeScale, frameCount, realtimeSinceStartup, activeCameraCount, activeAudioSourceCount, rigidbodyCount, managedHeapMb, phase).",
+            json!({}),
+            &[],
+        ),
+        // ── Section 10: AnimationClip & AnimatorController Authoring (5) ──────────────────
+        main_tool(
+            "animation_clip_get",
+            "Reads an AnimationClip asset's curves, keyframes, loop settings, sampleRate, and events.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative '.anim' asset path." }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "animation_clip_set_curve",
+            "Creates or edits keyframes, curves, loop settings, and sampleRate on an AnimationClip asset persisted in standard Unity '.anim' YAML.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative '.anim' asset path." },
+                "createIfMissing": { "type": "boolean", "default": true, "description": "Create the '.anim' asset if it does not exist yet." },
+                "clearExisting": { "type": "boolean", "default": false, "description": "Clear existing curves before applying new ones." },
+                "relativePath": { "type": "string", "default": "", "description": "Hierarchy path relative to the animated root ('' for root)." },
+                "componentType": { "type": "string", "description": "Animated component type (e.g. 'Transform', 'MeshRenderer', 'Light', 'GameObject', or MonoBehaviour)." },
+                "propertyName": { "type": "string", "description": "Serialized property path (e.g. 'm_LocalPosition.y', 'localEulerAnglesRaw.y', 'm_LocalScale.x', 'material._Color.r')." },
+                "keys": {
+                    "description": "Array of keyframes [{time, value, inTangent?, outTangent?, inWeight?, outWeight?, tangentMode?}] or null to remove the curve.",
+                    "oneOf": [
+                        { "type": "null" },
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "time": { "type": "number" },
+                                    "value": { "type": "number" },
+                                    "inTangent": { "type": "number" },
+                                    "outTangent": { "type": "number" },
+                                    "inWeight": { "type": "number" },
+                                    "outWeight": { "type": "number" },
+                                    "tangentMode": { "type": "string", "enum": ["clampedAuto", "auto", "linear", "constant", "free"] }
+                                },
+                                "required": ["time", "value"]
+                            }
+                        }
+                    ]
+                },
+                "tangentMode": { "type": "string", "enum": ["clampedAuto", "auto", "linear", "constant", "free"], "description": "Default tangent mode for keyframes without explicit tangents." },
+                "remove": { "type": "boolean", "default": false, "description": "Remove the specified curve." },
+                "curves": {
+                    "type": "array",
+                    "description": "Optional batch list of curve edits [{relativePath?, componentType, propertyName, keys, tangentMode?, remove?}].",
+                    "items": { "type": "object" }
+                },
+                "sampleRate": { "type": "number", "exclusiveMinimum": 0, "description": "Clip sample rate / frameRate (e.g. 60)." },
+                "frameRate": { "type": "number", "exclusiveMinimum": 0, "description": "Alias for sampleRate." },
+                "loopTime": { "type": "boolean", "description": "Enable or disable AnimationClipSettings.loopTime." },
+                "loopBlend": { "type": "boolean", "description": "Enable or disable AnimationClipSettings.loopBlend." },
+                "wrapMode": { "type": "string", "enum": ["Default", "Once", "Loop", "PingPong", "ClampForever"] },
+                "legacy": { "type": "boolean" },
+                "save": { "type": "boolean", "default": true }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "animator_controller_create",
+            "Creates a standard Unity '.controller' AnimatorController asset with optional initial parameters, layers, states, motion clips, and transitions.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative '.controller' asset path." },
+                "overwrite": { "type": "boolean", "default": false },
+                "parameters": {
+                    "type": "array",
+                    "description": "Initial parameters [{name, type: 'Float'|'Int'|'Bool'|'Trigger', defaultFloat?, defaultInt?, defaultBool?}].",
+                    "items": { "type": "object" }
+                },
+                "layers": {
+                    "type": "array",
+                    "description": "Optional layer definitions [{name, defaultWeight?, blendingMode?, ikPass?, states?, defaultState?, transitions?}].",
+                    "items": { "type": "object" }
+                },
+                "states": {
+                    "type": "array",
+                    "description": "Shorthand Base Layer states [{name, motionPath?, speed?, cycleOffset?, writeDefaultValues?, mirror?, tag?, position?, setDefault?}].",
+                    "items": { "type": "object" }
+                },
+                "defaultState": { "type": "string", "description": "Default state name for Base Layer." },
+                "transitions": {
+                    "type": "array",
+                    "description": "Shorthand Base Layer transitions [{from, to, hasExitTime?, exitTime?, duration?, hasFixedDuration?, offset?, canTransitionToSelf?, conditions?}].",
+                    "items": { "type": "object" }
+                }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "animator_controller_inspect",
+            "Inspects an AnimatorController asset's parameters, layers, states, assigned motions, and transitions.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative '.controller' asset path." }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "animator_controller_edit",
+            "Edits an existing AnimatorController asset (layers, parameters, states, motion assignments, transitions) and saves standard Unity '.controller' YAML.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative '.controller' asset path." },
+                "save": { "type": "boolean", "default": true },
+                "operations": {
+                    "type": "array",
+                    "description": "Ordered list of edit operations, each with an 'op' field.",
+                    "items": { "type": "object" }
+                },
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "add_parameter",
+                        "remove_parameter",
+                        "add_layer",
+                        "remove_layer",
+                        "add_state",
+                        "edit_state",
+                        "remove_state",
+                        "set_default_state",
+                        "add_transition",
+                        "remove_transition"
+                    ],
+                    "description": "Single-operation shorthand (alternative to 'operations')."
+                },
+                "layer": {
+                    "description": "Target layer index or name (defaults to layer 0).",
+                    "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }]
+                },
+                "name": { "type": "string" },
+                "newName": { "type": "string" },
+                "type": { "type": "string", "enum": ["Float", "Int", "Bool", "Trigger"] },
+                "defaultFloat": { "type": "number" },
+                "defaultInt": { "type": "integer" },
+                "defaultBool": { "type": "boolean" },
+                "defaultWeight": { "type": "number", "minimum": 0, "maximum": 1 },
+                "blendingMode": { "type": "string", "enum": ["Override", "Additive"] },
+                "ikPass": { "type": "boolean" },
+                "motionPath": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+                "speed": { "type": "number" },
+                "cycleOffset": { "type": "number" },
+                "writeDefaultValues": { "type": "boolean" },
+                "mirror": { "type": "boolean" },
+                "tag": { "type": "string" },
+                "position": {
+                    "oneOf": [
+                        vec3_schema(),
+                        { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } }
+                    ]
+                },
+                "setDefault": { "type": "boolean" },
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "index": { "type": "integer", "minimum": 0 },
+                "hasExitTime": { "type": "boolean" },
+                "exitTime": { "type": "number" },
+                "duration": { "type": "number" },
+                "hasFixedDuration": { "type": "boolean" },
+                "offset": { "type": "number" },
+                "canTransitionToSelf": { "type": "boolean" },
+                "solo": { "type": "boolean" },
+                "mute": { "type": "boolean" },
+                "conditions": { "type": "array", "items": { "type": "object" } }
+            }),
+            &["path"],
+        ),
     ]
 }
 
@@ -987,9 +1237,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn tool_catalog_has_75_unique_valid_schemas() {
+    fn tool_catalog_has_85_unique_valid_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 75, "expected 75 MCP tools");
+        assert_eq!(tools.len(), 85, "expected 85 MCP tools");
 
         let mut seen = HashSet::new();
         for tool in tools {

@@ -8,19 +8,41 @@ namespace Unbound.Runtime
 {
     internal static partial class EditModeView
     {
+        internal enum PickHitSource : byte
+        {
+            Mesh = 0,
+            SkinnedMesh = 1,
+            Sprite = 2,
+            MeshCollider = 3,
+            BoxCollider = 4,
+            SphereCollider = 5,
+            Collider = 6,
+            Collider2D = 7,
+            Bounds = 8,
+        }
+
         internal readonly struct PickHit : IComparable<PickHit>
         {
             internal readonly GameObject GameObject;
             internal readonly float Distance;
             internal readonly Vector3 WorldPoint;
+            internal readonly Vector3 WorldNormal;
             internal readonly bool ExactMeshHit;
+            internal readonly PickHitSource Source;
 
             internal PickHit(GameObject gameObject, float distance, Vector3 worldPoint, bool exactMeshHit)
+                : this(gameObject, distance, worldPoint, Vector3.up, exactMeshHit, exactMeshHit ? PickHitSource.Mesh : PickHitSource.Bounds)
+            {
+            }
+
+            internal PickHit(GameObject gameObject, float distance, Vector3 worldPoint, Vector3 worldNormal, bool exactMeshHit, PickHitSource source)
             {
                 GameObject = gameObject;
                 Distance = distance;
                 WorldPoint = worldPoint;
+                WorldNormal = worldNormal;
                 ExactMeshHit = exactMeshHit;
+                Source = source;
             }
 
             public int CompareTo(PickHit other)
@@ -42,9 +64,15 @@ namespace Unbound.Runtime
 
         /// <summary>Double-sided Möller–Trumbore ray-triangle intersection, safe on degenerate
         /// triangles and NaN inputs.</summary>
-        internal static bool RaycastTriangle(Ray ray, Vector3 v0, Vector3 v1, Vector3 v2, out float t)
+        internal static bool RaycastTriangle(Ray ray, Vector3 v0, Vector3 v1, Vector3 v2, out float t) =>
+            RaycastTriangle(ray, v0, v1, v2, out t, out _);
+
+        /// <summary>Double-sided Möller–Trumbore ray-triangle intersection returning distance and
+        /// unit surface normal facing against <paramref name="ray"/>.</summary>
+        internal static bool RaycastTriangle(Ray ray, Vector3 v0, Vector3 v1, Vector3 v2, out float t, out Vector3 normal)
         {
             t = 0f;
+            normal = Vector3.up;
             Vector3 e1 = v1 - v0;
             Vector3 e2 = v2 - v0;
             Vector3 pvec = Vector3.Cross(ray.direction, e2);
@@ -67,15 +95,35 @@ namespace Unbound.Runtime
             if (!float.IsFinite(hitT) || hitT < 0f)
                 return false;
 
+            Vector3 faceNormal = Vector3.Cross(e1, e2);
+            float nSq = faceNormal.sqrMagnitude;
+            if (nSq > 1e-16f && float.IsFinite(nSq))
+            {
+                faceNormal /= Mathf.Sqrt(nSq);
+                if (Vector3.Dot(faceNormal, ray.direction) > 0f)
+                    faceNormal = -faceNormal;
+                normal = faceNormal;
+            }
+            else
+            {
+                Vector3 fallback = -ray.direction;
+                normal = fallback.sqrMagnitude > 1e-12f ? fallback.normalized : Vector3.up;
+            }
+
             t = hitT;
             return true;
         }
 
         /// <summary>Exact local-space raycast against all triangle/quad submeshes of a mesh with
         /// local AABB broadphase. Zero heap allocations.</summary>
-        internal static bool TryRaycastMeshLocal(Ray localRay, Mesh mesh, out float bestLocalT)
+        internal static bool TryRaycastMeshLocal(Ray localRay, Mesh mesh, out float bestLocalT) =>
+            TryRaycastMeshLocal(localRay, mesh, out bestLocalT, out _);
+
+        /// <summary>Exact local-space raycast returning the closest hit distance and local-space normal.</summary>
+        internal static bool TryRaycastMeshLocal(Ray localRay, Mesh mesh, out float bestLocalT, out Vector3 bestLocalNormal)
         {
             bestLocalT = float.PositiveInfinity;
+            bestLocalNormal = Vector3.up;
             if (mesh == null || mesh.m_Destroyed) return false;
             var verts = mesh.m_Vertices;
             if (verts == null || verts.Length < 3) return false;
@@ -105,9 +153,10 @@ namespace Unbound.Runtime
                         int i2 = indices[i + 2] + baseV;
                         if ((uint)i0 >= (uint)verts.Length || (uint)i1 >= (uint)verts.Length || (uint)i2 >= (uint)verts.Length)
                             continue;
-                        if (RaycastTriangle(localRay, verts[i0], verts[i1], verts[i2], out float t) && t < bestLocalT)
+                        if (RaycastTriangle(localRay, verts[i0], verts[i1], verts[i2], out float t, out Vector3 n) && t < bestLocalT)
                         {
                             bestLocalT = t;
+                            bestLocalNormal = n;
                             hitAny = true;
                         }
                     }
@@ -124,20 +173,105 @@ namespace Unbound.Runtime
                         if ((uint)i0 >= (uint)verts.Length || (uint)i1 >= (uint)verts.Length
                             || (uint)i2 >= (uint)verts.Length || (uint)i3 >= (uint)verts.Length)
                             continue;
-                        if (RaycastTriangle(localRay, verts[i0], verts[i1], verts[i2], out float t0) && t0 < bestLocalT)
+                        if (RaycastTriangle(localRay, verts[i0], verts[i1], verts[i2], out float t0, out Vector3 n0) && t0 < bestLocalT)
                         {
                             bestLocalT = t0;
+                            bestLocalNormal = n0;
                             hitAny = true;
                         }
-                        if (RaycastTriangle(localRay, verts[i0], verts[i2], verts[i3], out float t1) && t1 < bestLocalT)
+                        if (RaycastTriangle(localRay, verts[i0], verts[i2], verts[i3], out float t1, out Vector3 n1) && t1 < bestLocalT)
                         {
                             bestLocalT = t1;
+                            bestLocalNormal = n1;
                             hitAny = true;
                         }
                     }
                 }
             }
             return hitAny;
+        }
+
+        /// <summary>Ray-AABB slab intersection returning entry distance and outward face normal.</summary>
+        internal static bool TryRaycastBoundsWithNormal(Ray ray, Bounds bounds, out float distance, out Vector3 normal)
+        {
+            distance = 0f;
+            normal = Vector3.up;
+            if (bounds.size.sqrMagnitude <= 1e-12f) return false;
+            Vector3 bMin = bounds.min;
+            Vector3 bMax = bounds.max;
+            if (bounds.Contains(ray.origin))
+            {
+                distance = 0f;
+                Vector3 rev = -ray.direction;
+                normal = rev.sqrMagnitude > 1e-12f ? rev.normalized : Vector3.up;
+                return true;
+            }
+
+            float tMin = float.NegativeInfinity;
+            float tMax = float.PositiveInfinity;
+            int hitAxis = -1;
+            float hitSign = 1f;
+
+            for (int axis = 0; axis < 3; axis++)
+            {
+                float o = ray.origin[axis];
+                float d = ray.direction[axis];
+                float mn = bMin[axis];
+                float mx = bMax[axis];
+                if (Mathf.Abs(d) < 1e-8f)
+                {
+                    if (o < mn || o > mx) return false;
+                }
+                else
+                {
+                    float invD = 1f / d;
+                    float t1 = (mn - o) * invD;
+                    float t2 = (mx - o) * invD;
+                    float sign = -1f;
+                    if (t1 > t2)
+                    {
+                        (t1, t2) = (t2, t1);
+                        sign = 1f;
+                    }
+                    if (t1 > tMin)
+                    {
+                        tMin = t1;
+                        hitAxis = axis;
+                        hitSign = sign;
+                    }
+                    if (t2 < tMax) tMax = t2;
+                    if (tMin > tMax) return false;
+                }
+            }
+
+            if (!float.IsFinite(tMin) || tMin < 0f) return false;
+            distance = tMin;
+            normal = hitAxis switch
+            {
+                0 => new Vector3(hitSign, 0f, 0f),
+                1 => new Vector3(0f, hitSign, 0f),
+                2 => new Vector3(0f, 0f, hitSign),
+                _ => (-ray.direction).normalized,
+            };
+            return true;
+        }
+
+        static Vector3 TransformNormalToWorld(Matrix4x4 w2l, Vector3 localNormal, Vector3 rayDir)
+        {
+            // Inverse-transpose of localToWorld is transpose of worldToLocal.
+            Vector3 wn = new Vector3(
+                w2l.m00 * localNormal.x + w2l.m10 * localNormal.y + w2l.m20 * localNormal.z,
+                w2l.m01 * localNormal.x + w2l.m11 * localNormal.y + w2l.m21 * localNormal.z,
+                w2l.m02 * localNormal.x + w2l.m12 * localNormal.y + w2l.m22 * localNormal.z);
+            float sq = wn.sqrMagnitude;
+            if (!float.IsFinite(sq) || sq <= 1e-12f)
+            {
+                Vector3 rev = -rayDir;
+                return rev.sqrMagnitude > 1e-12f ? rev.normalized : Vector3.up;
+            }
+            wn /= Mathf.Sqrt(sq);
+            if (Vector3.Dot(wn, rayDir) > 0f) wn = -wn;
+            return wn;
         }
 
         static bool HasPickableTriangles(Mesh mesh)
@@ -156,10 +290,42 @@ namespace Unbound.Runtime
             return false;
         }
 
-        internal static int PickAll(Ray worldRay, List<PickHit> results)
+        internal static int PickAll(Ray worldRay, List<PickHit> results) =>
+            RaycastAll(worldRay, float.PositiveInfinity, ~0, includeRenderers: true, includeColliders: true,
+                includeInactive: false, colliderFallbackOnly: true, ignoreIds: null, results);
+
+        internal static int RaycastAll(
+            Ray worldRay,
+            float maxDistance,
+            int layerMask,
+            bool includeRenderers,
+            bool includeColliders,
+            bool includeInactive,
+            HashSet<int> ignoreIds,
+            List<PickHit> results) =>
+            RaycastAll(worldRay, maxDistance, layerMask, includeRenderers, includeColliders,
+                includeInactive, colliderFallbackOnly: false, ignoreIds, results);
+
+        static int RaycastAll(
+            Ray worldRay,
+            float maxDistance,
+            int layerMask,
+            bool includeRenderers,
+            bool includeColliders,
+            bool includeInactive,
+            bool colliderFallbackOnly,
+            HashSet<int> ignoreIds,
+            List<PickHit> results)
         {
             results.Clear();
             s_PickIndexById.Clear();
+
+            if (!IsFinite(worldRay.origin) || !IsFinite(worldRay.direction) || worldRay.direction.sqrMagnitude <= 1e-12f)
+                return 0;
+            if (float.IsNaN(maxDistance) || maxDistance <= 0f)
+                return 0;
+
+            var normalizedRay = new Ray(worldRay.origin, worldRay.direction.normalized);
 
             var scenes = SceneRegistry.Loaded;
             for (int si = 0; si < scenes.Count; si++)
@@ -171,7 +337,8 @@ namespace Unbound.Runtime
                 {
                     var root = roots[ri];
                     if (root == null || root.m_Destroyed) continue;
-                    CollectPickHits(root.m_Transform, worldRay, results);
+                    CollectPickHits(root.m_Transform, normalizedRay, maxDistance, layerMask,
+                        includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds, results);
                 }
             }
 
@@ -179,52 +346,75 @@ namespace Unbound.Runtime
             return results.Count;
         }
 
-        static void CollectPickHits(Transform t, Ray worldRay, List<PickHit> results)
+        static void CollectPickHits(
+            Transform t,
+            Ray worldRay,
+            float maxDistance,
+            int layerMask,
+            bool includeRenderers,
+            bool includeColliders,
+            bool includeInactive,
+            bool colliderFallbackOnly,
+            HashSet<int> ignoreIds,
+            List<PickHit> results)
         {
             var go = t.m_GameObject;
-            if (go == null || go.m_Destroyed || !go.m_IsActive) return;
+            if (go == null || go.m_Destroyed) return;
+            if (!includeInactive && !go.m_IsActive) return;
             if ((go.hideFlags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave) return;
 
-            bool hasMeshRenderer = false;
-            var components = go.m_Components;
-            for (int i = 0; i < components.Count; i++)
-            {
-                var c = components[i];
-                if (c == null || c.m_Destroyed) continue;
+            bool ignored = ignoreIds != null && ignoreIds.Contains(go.GetInstanceID());
+            bool layerMatches = ((1 << go.layer) & layerMask) != 0;
 
-                if (c is MeshRenderer mr && mr.enabled)
-                {
-                    hasMeshRenderer = true;
-                    TryPickMeshRenderer(go, mr, worldRay, results);
-                }
-                else if (c is SkinnedMeshRenderer smr && smr.enabled)
-                {
-                    hasMeshRenderer = true;
-                    TryPickSkinnedMeshRenderer(go, smr, worldRay, results);
-                }
-                else if (c is SpriteRenderer sr && sr.enabled)
-                {
-                    TryPickBounds(go, sr.bounds, worldRay, exact: false, results);
-                }
-            }
-
-            // Collider fallback for invisible trigger/volume objects or objects without a mesh renderer.
-            if (!hasMeshRenderer)
+            if (!ignored && layerMatches)
             {
-                for (int i = 0; i < components.Count; i++)
+                bool hasMeshRenderer = false;
+                var components = go.m_Components;
+                if (includeRenderers)
                 {
-                    var c = components[i];
-                    if (c is Collider col && !col.m_Destroyed && col.enabled)
-                        TryPickBounds(go, ComputeColliderBounds(col), worldRay, exact: false, results);
+                    for (int i = 0; i < components.Count; i++)
+                    {
+                        var c = components[i];
+                        if (c == null || c.m_Destroyed) continue;
+
+                        if (c is MeshRenderer mr && (includeInactive || mr.enabled))
+                        {
+                            hasMeshRenderer = true;
+                            TryPickMeshRenderer(go, mr, worldRay, maxDistance, results);
+                        }
+                        else if (c is SkinnedMeshRenderer smr && (includeInactive || smr.enabled))
+                        {
+                            hasMeshRenderer = true;
+                            TryPickSkinnedMeshRenderer(go, smr, worldRay, maxDistance, results);
+                        }
+                        else if (c is SpriteRenderer sr && (includeInactive || sr.enabled))
+                        {
+                            TryPickBounds(go, sr.bounds, worldRay, maxDistance, exact: false, PickHitSource.Sprite, results);
+                        }
+                    }
+                }
+
+                if (includeColliders && (!colliderFallbackOnly || !hasMeshRenderer))
+                {
+                    for (int i = 0; i < components.Count; i++)
+                    {
+                        var c = components[i];
+                        if (c == null || c.m_Destroyed) continue;
+                        if (c is Collider col && (includeInactive || col.enabled))
+                            TryPickCollider(go, col, worldRay, maxDistance, results);
+                        else if (c is Collider2D col2d && (includeInactive || col2d.enabled))
+                            TryPickBounds(go, col2d.bounds, worldRay, maxDistance, exact: false, PickHitSource.Collider2D, results);
+                    }
                 }
             }
 
             var children = t.m_Children;
             for (int i = 0; i < children.Count; i++)
-                CollectPickHits(children[i], worldRay, results);
+                CollectPickHits(children[i], worldRay, maxDistance, layerMask,
+                    includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds, results);
         }
 
-        static void TryPickMeshRenderer(GameObject go, MeshRenderer mr, Ray worldRay, List<PickHit> results)
+        static void TryPickMeshRenderer(GameObject go, MeshRenderer mr, Ray worldRay, float maxDistance, List<PickHit> results)
         {
             var worldBounds = mr.bounds;
             if (!worldBounds.Contains(worldRay.origin) && !worldBounds.IntersectRay(worldRay, out _))
@@ -234,33 +424,16 @@ namespace Unbound.Runtime
             var mesh = mf != null && !mf.m_Destroyed ? mf.sharedMesh : null;
             if (HasPickableTriangles(mesh))
             {
-                var l2w = go.transform.localToWorldMatrix;
-                if (Mathf.Abs(l2w.determinant) > 1e-12f)
-                {
-                    var w2l = go.transform.worldToLocalMatrix;
-                    Vector3 localOrigin = w2l.MultiplyPoint3x4(worldRay.origin);
-                    Vector3 localDir = w2l.MultiplyVector(worldRay.direction);
-                    if (localDir.sqrMagnitude > 1e-12f)
-                    {
-                        var localRay = new Ray(localOrigin, localDir.normalized);
-                        if (TryRaycastMeshLocal(localRay, mesh, out float localT))
-                        {
-                            Vector3 localHit = localRay.GetPoint(localT);
-                            Vector3 worldHit = l2w.MultiplyPoint3x4(localHit);
-                            float worldDist = Vector3.Dot(worldHit - worldRay.origin, worldRay.direction);
-                            if (worldDist >= 0f && float.IsFinite(worldDist))
-                                RecordPickHit(go, worldDist, worldHit, exact: true, results);
-                        }
-                        // Readable mesh with triangles: do not fall back to AABB on miss.
-                        return;
-                    }
-                }
+                if (TryRaycastMeshTransform(go, mesh, worldRay, maxDistance, PickHitSource.Mesh, results))
+                    return;
+                // Readable mesh with triangles: do not fall back to AABB on miss.
+                return;
             }
 
-            TryPickBounds(go, worldBounds, worldRay, exact: false, results);
+            TryPickBounds(go, worldBounds, worldRay, maxDistance, exact: false, PickHitSource.Bounds, results);
         }
 
-        static void TryPickSkinnedMeshRenderer(GameObject go, SkinnedMeshRenderer smr, Ray worldRay, List<PickHit> results)
+        static void TryPickSkinnedMeshRenderer(GameObject go, SkinnedMeshRenderer smr, Ray worldRay, float maxDistance, List<PickHit> results)
         {
             var worldBounds = smr.bounds;
             if (!worldBounds.Contains(worldRay.origin) && !worldBounds.IntersectRay(worldRay, out _))
@@ -270,6 +443,52 @@ namespace Unbound.Runtime
             bool hasBones = smr.bones != null && smr.bones.Length > 0;
             if (!hasBones && HasPickableTriangles(mesh))
             {
+                TryRaycastMeshTransform(go, mesh, worldRay, maxDistance, PickHitSource.SkinnedMesh, results);
+                return;
+            }
+
+            TryPickBounds(go, worldBounds, worldRay, maxDistance, exact: false, PickHitSource.Bounds, results);
+        }
+
+        static bool TryRaycastMeshTransform(GameObject go, Mesh mesh, Ray worldRay, float maxDistance, PickHitSource source, List<PickHit> results)
+        {
+            var l2w = go.transform.localToWorldMatrix;
+            if (Mathf.Abs(l2w.determinant) <= 1e-12f) return false;
+            var w2l = go.transform.worldToLocalMatrix;
+            Vector3 localOrigin = w2l.MultiplyPoint3x4(worldRay.origin);
+            Vector3 localDir = w2l.MultiplyVector(worldRay.direction);
+            if (localDir.sqrMagnitude <= 1e-12f) return false;
+
+            var localRay = new Ray(localOrigin, localDir.normalized);
+            if (TryRaycastMeshLocal(localRay, mesh, out float localT, out Vector3 localNormal))
+            {
+                Vector3 localHit = localRay.GetPoint(localT);
+                Vector3 worldHit = l2w.MultiplyPoint3x4(localHit);
+                float worldDist = Vector3.Dot(worldHit - worldRay.origin, worldRay.direction);
+                if (worldDist >= 0f && worldDist <= maxDistance && float.IsFinite(worldDist))
+                {
+                    Vector3 worldNormal = TransformNormalToWorld(w2l, localNormal, worldRay.direction);
+                    RecordPickHit(go, worldDist, worldHit, worldNormal, exact: true, source, results);
+                }
+            }
+            return true;
+        }
+
+        static void TryPickCollider(GameObject go, Collider col, Ray worldRay, float maxDistance, List<PickHit> results)
+        {
+            if (col is MeshCollider mc)
+            {
+                var mesh = mc.sharedMesh;
+                if (HasPickableTriangles(mesh))
+                {
+                    var worldBounds = ComputeColliderBounds(col);
+                    if (worldBounds.Contains(worldRay.origin) || worldBounds.IntersectRay(worldRay, out _))
+                        TryRaycastMeshTransform(go, mesh, worldRay, maxDistance, PickHitSource.MeshCollider, results);
+                    return;
+                }
+            }
+            else if (col is BoxCollider box)
+            {
                 var l2w = go.transform.localToWorldMatrix;
                 if (Mathf.Abs(l2w.determinant) > 1e-12f)
                 {
@@ -279,37 +498,66 @@ namespace Unbound.Runtime
                     if (localDir.sqrMagnitude > 1e-12f)
                     {
                         var localRay = new Ray(localOrigin, localDir.normalized);
-                        if (TryRaycastMeshLocal(localRay, mesh, out float localT))
+                        var localBounds = new Bounds(box.center, new Vector3(Mathf.Abs(box.size.x), Mathf.Abs(box.size.y), Mathf.Abs(box.size.z)));
+                        if (TryRaycastBoundsWithNormal(localRay, localBounds, out float localT, out Vector3 localNormal))
                         {
                             Vector3 worldHit = l2w.MultiplyPoint3x4(localRay.GetPoint(localT));
                             float worldDist = Vector3.Dot(worldHit - worldRay.origin, worldRay.direction);
-                            if (worldDist >= 0f && float.IsFinite(worldDist))
-                                RecordPickHit(go, worldDist, worldHit, exact: true, results);
+                            if (worldDist >= 0f && worldDist <= maxDistance && float.IsFinite(worldDist))
+                            {
+                                Vector3 worldNormal = TransformNormalToWorld(w2l, localNormal, worldRay.direction);
+                                RecordPickHit(go, worldDist, worldHit, worldNormal, exact: false, PickHitSource.BoxCollider, results);
+                            }
                         }
                         return;
                     }
                 }
             }
-
-            TryPickBounds(go, worldBounds, worldRay, exact: false, results);
-        }
-
-        static void TryPickBounds(GameObject go, Bounds bounds, Ray worldRay, bool exact, List<PickHit> results)
-        {
-            if (bounds.size.sqrMagnitude <= 1e-12f) return;
-            if (bounds.Contains(worldRay.origin))
+            else if (col is SphereCollider sphere)
             {
-                RecordPickHit(go, 0f, worldRay.origin, exact, results);
-                return;
+                var scale = go.transform.lossyScale;
+                float maxScale = Mathf.Max(Mathf.Abs(scale.x), Mathf.Max(Mathf.Abs(scale.y), Mathf.Abs(scale.z)));
+                float r = Mathf.Abs(sphere.radius) * maxScale;
+                if (r > 1e-6f)
+                {
+                    Vector3 center = go.transform.TransformPoint(sphere.center);
+                    Vector3 oc = worldRay.origin - center;
+                    float b = Vector3.Dot(oc, worldRay.direction);
+                    float c = Vector3.Dot(oc, oc) - r * r;
+                    float disc = b * b - c;
+                    if (disc >= 0f)
+                    {
+                        float sqrtDisc = Mathf.Sqrt(disc);
+                        float t = -b - sqrtDisc;
+                        if (t < 0f) t = -b + sqrtDisc;
+                        if (t >= 0f && t <= maxDistance && float.IsFinite(t))
+                        {
+                            Vector3 hitPt = worldRay.GetPoint(t);
+                            Vector3 n = (hitPt - center);
+                            Vector3 worldNormal = n.sqrMagnitude > 1e-12f ? n.normalized : (-worldRay.direction);
+                            RecordPickHit(go, t, hitPt, worldNormal, exact: false, PickHitSource.SphereCollider, results);
+                        }
+                    }
+                    return;
+                }
             }
-            if (bounds.IntersectRay(worldRay, out float dist) && dist >= 0f && float.IsFinite(dist))
-                RecordPickHit(go, dist, worldRay.GetPoint(dist), exact, results);
+
+            TryPickBounds(go, ComputeColliderBounds(col), worldRay, maxDistance, exact: false, PickHitSource.Collider, results);
         }
 
-        static void RecordPickHit(GameObject go, float dist, Vector3 worldPoint, bool exact, List<PickHit> results)
+        static void TryPickBounds(GameObject go, Bounds bounds, Ray worldRay, float maxDistance, bool exact, PickHitSource source, List<PickHit> results)
+        {
+            if (TryRaycastBoundsWithNormal(worldRay, bounds, out float dist, out Vector3 normal)
+                && dist >= 0f && dist <= maxDistance && float.IsFinite(dist))
+            {
+                RecordPickHit(go, dist, worldRay.GetPoint(dist), normal, exact, source, results);
+            }
+        }
+
+        static void RecordPickHit(GameObject go, float dist, Vector3 worldPoint, Vector3 worldNormal, bool exact, PickHitSource source, List<PickHit> results)
         {
             int id = go.GetInstanceID();
-            var hit = new PickHit(go, dist, worldPoint, exact);
+            var hit = new PickHit(go, dist, worldPoint, worldNormal, exact, source);
             if (s_PickIndexById.TryGetValue(id, out int existingIdx))
             {
                 if (dist < results[existingIdx].Distance)
