@@ -78,7 +78,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let px = in.clip_pos.x;
-    let py = u_frame.screen_params.y - in.clip_pos.y;
+    let py = select(u_frame.screen_params.y - in.clip_pos.y, in.clip_pos.y, u_frame.screen_params.w > 0.5);
     if (px < u_draw.clip_rect.x || px > u_draw.clip_rect.z || py < u_draw.clip_rect.y || py > u_draw.clip_rect.w) {
         discard;
     }

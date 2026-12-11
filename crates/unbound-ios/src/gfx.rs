@@ -142,6 +142,10 @@ impl Default for IosDrawItem {
 
 #[derive(Debug, Clone)]
 pub struct IosRenderPass {
+    /// Non-zero texture ID of an offscreen `RenderTexture` target; `0` renders to the Metal surface.
+    pub target_texture_id: u32,
+    pub target_width: u32,
+    pub target_height: u32,
     pub clear_flags: u32,
     pub clear_color: [f32; 4],
     pub view_proj: [f32; 16],
@@ -152,6 +156,9 @@ pub struct IosRenderPass {
 impl Default for IosRenderPass {
     fn default() -> Self {
         Self {
+            target_texture_id: 0,
+            target_width: 0,
+            target_height: 0,
             clear_flags: CLEAR_COLOR_AND_DEPTH,
             clear_color: [0.192, 0.302, 0.475, 1.0],
             view_proj: [
@@ -164,6 +171,15 @@ impl Default for IosRenderPass {
             draws: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingRenderTargetEnsure {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub wrap_mode: u32,
+    pub filter_mode: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +224,8 @@ struct GfxBridgeState {
     data_dir: PathBuf,
     pending_meshes: Vec<PendingMeshUpload>,
     pending_textures: Vec<PendingTextureUpload>,
+    pending_render_targets: Vec<PendingRenderTargetEnsure>,
+    pending_texture_releases: Vec<u32>,
     building: SubmittedFrame,
     committed: SubmittedFrame,
     frame_revision: u64,
@@ -331,8 +349,56 @@ pub fn begin_frame(lights: &[IosLightData], ambient: [f32; 4]) {
     g.building.passes.clear();
 }
 
-/// Begins a new camera/overlay render pass inside the frame currently being built.
+/// Queues creation or resize of an offscreen Metal `RenderTexture` target.
+pub fn queue_ensure_render_target(
+    id: u32,
+    width: u32,
+    height: u32,
+    wrap_mode: u32,
+    filter_mode: u32,
+) {
+    if id == 0 {
+        return;
+    }
+    let mut g = gfx()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    g.pending_render_targets.push(PendingRenderTargetEnsure {
+        id,
+        width: width.max(1),
+        height: height.max(1),
+        wrap_mode,
+        filter_mode,
+    });
+}
+
+/// Queues release of a GPU texture or offscreen `RenderTexture` by ID.
+pub fn queue_texture_release(id: u32) {
+    if id == 0 {
+        return;
+    }
+    let mut g = gfx()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    g.pending_texture_releases.push(id);
+}
+
+/// Begins a new camera/overlay render pass inside the frame currently being built targeting the screen.
 pub fn begin_pass(
+    clear_flags: u32,
+    clear_color: [f32; 4],
+    view_proj: [f32; 16],
+    camera_pos: [f32; 4],
+) {
+    begin_pass_target(0, 0, 0, clear_flags, clear_color, view_proj, camera_pos);
+}
+
+/// Begins a new render pass targeting either the screen (`target_texture_id == 0`) or an offscreen
+/// `RenderTexture` (`target_texture_id != 0`).
+pub fn begin_pass_target(
+    target_texture_id: u32,
+    target_width: u32,
+    target_height: u32,
     clear_flags: u32,
     clear_color: [f32; 4],
     view_proj: [f32; 16],
@@ -342,6 +408,9 @@ pub fn begin_pass(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     g.building.passes.push(IosRenderPass {
+        target_texture_id,
+        target_width,
+        target_height,
         clear_flags,
         clear_color,
         view_proj,
@@ -378,10 +447,13 @@ pub fn finish_frame() {
     *frame_revision = frame_revision.wrapping_add(1);
 }
 
-/// Drains pending GPU uploads and copies the latest committed frame into caller-owned storage.
+/// Drains pending GPU uploads, render target updates/releases, and copies the latest committed
+/// frame into caller-owned storage.
 pub fn drain_for_render(
     out_meshes: &mut Vec<PendingMeshUpload>,
     out_textures: &mut Vec<PendingTextureUpload>,
+    out_render_targets: &mut Vec<PendingRenderTargetEnsure>,
+    out_texture_releases: &mut Vec<u32>,
     out_frame: &mut SubmittedFrame,
 ) {
     let mut g = gfx()
@@ -391,6 +463,10 @@ pub fn drain_for_render(
     out_meshes.append(&mut g.pending_meshes);
     out_textures.clear();
     out_textures.append(&mut g.pending_textures);
+    out_render_targets.clear();
+    out_render_targets.append(&mut g.pending_render_targets);
+    out_texture_releases.clear();
+    out_texture_releases.append(&mut g.pending_texture_releases);
 
     out_frame.lights = g.committed.lights;
     out_frame.light_count = g.committed.light_count;
@@ -405,6 +481,9 @@ pub fn drain_for_render(
         out_frame.passes.truncate(target_passes);
     }
     for (dst, src) in out_frame.passes.iter_mut().zip(g.committed.passes.iter()) {
+        dst.target_texture_id = src.target_texture_id;
+        dst.target_width = src.target_width;
+        dst.target_height = src.target_height;
         dst.clear_flags = src.clear_flags;
         dst.clear_color = src.clear_color;
         dst.view_proj = src.view_proj;

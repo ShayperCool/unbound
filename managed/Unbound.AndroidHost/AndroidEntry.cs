@@ -265,6 +265,7 @@ public static unsafe class AndroidEntry
     static bool s_HasFocus = true;
     static bool s_IsPaused;
     static readonly List<Camera> s_CameraScratch = new(8);
+    static readonly List<Camera> s_OffscreenCameraScratch = new(4);
     static Camera[] s_CameraArrayScratch = new Camera[8];
     static readonly List<Canvas> s_CanvasScratch = new(16);
     static readonly List<Renderer> s_ActiveRenderers = new(128);
@@ -461,6 +462,19 @@ public static unsafe class AndroidEntry
 
     [DllImport(Lib, EntryPoint = "unbound_android_begin_pass", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeBeginPass(int isOverlay, uint clearFlags, float r, float g, float b, float a, float* viewProj16);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_begin_pass_target", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeBeginPassTarget(
+        ulong targetTextureId,
+        uint targetWidth,
+        uint targetHeight,
+        int isOverlay,
+        uint clearFlags,
+        float r,
+        float g,
+        float b,
+        float a,
+        float* viewProj16);
 
     [DllImport(Lib, EntryPoint = "unbound_android_set_pass_lighting", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeSetPassLighting(AndroidSceneLighting* lighting);
@@ -1344,7 +1358,9 @@ public static unsafe class AndroidEntry
         NativeBeginFrame();
         float aspect = (float)width / Math.Max(height, 1);
 
-        // Collect enabled active cameras targeting the screen, sorted by depth ascending (zero-alloc).
+        // Collect enabled active cameras into offscreen RenderTexture cameras (rendered first so
+        // screen cameras & UI RawImages sample fresh pixels) and screen cameras, each sorted by depth.
+        s_OffscreenCameraScratch.Clear();
         s_CameraScratch.Clear();
         int camCount = Camera.allCamerasCount;
         if (camCount > s_CameraArrayScratch.Length)
@@ -1353,9 +1369,20 @@ public static unsafe class AndroidEntry
         for (int i = 0; i < filled; i++)
         {
             var c = s_CameraArrayScratch[i];
-            if (c != null && c.enabled && c.gameObject.activeInHierarchy && c.targetTexture == null)
+            if (c == null || !c.enabled || !c.gameObject.activeInHierarchy) continue;
+            var rt = c.targetTexture;
+            if (rt != null)
+            {
+                if (!rt.m_Destroyed)
+                    s_OffscreenCameraScratch.Add(c);
+            }
+            else
+            {
                 s_CameraScratch.Add(c);
+            }
         }
+        if (s_OffscreenCameraScratch.Count > 1)
+            s_OffscreenCameraScratch.Sort(s_CompareCameras);
         if (s_CameraScratch.Count > 1)
             s_CameraScratch.Sort(s_CompareCameras);
 
@@ -1369,6 +1396,36 @@ public static unsafe class AndroidEntry
         }
 
         float* vpBuf = stackalloc float[16];
+
+        // 1. Offscreen RenderTexture camera passes (flipped Y projection so sampled UV V=0 is bottom).
+        for (int ci = 0; ci < s_OffscreenCameraScratch.Count; ci++)
+        {
+            var cam = s_OffscreenCameraScratch[ci];
+            var rt = cam.targetTexture;
+            if (rt == null || rt.m_Destroyed) continue;
+            ulong rtHandle = TextureHandles.Of(rt);
+            if (rtHandle == 0) continue;
+            int rtW = Math.Max(1, rt.width);
+            int rtH = Math.Max(1, rt.height);
+            float rtAspect = (float)rtW / rtH;
+            uint clearFlags = cam.clearFlags switch
+            {
+                CameraClearFlags.Nothing => ClearNone,
+                CameraClearFlags.Depth => ClearDepthOnly,
+                _ => ClearColorAndDepth,
+            };
+            Color bg = ResolveCameraClearColor(cam);
+            Matrix4x4 proj = BuildWgpuProjection(cam, rtAspect);
+            proj.m11 = -proj.m11;
+            proj.m13 = -proj.m13;
+            Matrix4x4 vp = proj * cam.worldToCameraMatrix;
+            WriteMatrixColumnMajor(in vp, vpBuf);
+            NativeBeginPassTarget(rtHandle, (uint)rtW, (uint)rtH, 0, clearFlags, bg.r, bg.g, bg.b, bg.a, vpBuf);
+
+            SubmitCameraPass(cam, in vp, rtW, rtH);
+        }
+
+        // 2. Main display camera passes.
         if (s_CameraScratch.Count == 0)
         {
             Matrix4x4 proj = BuildWgpuPerspective(60f * Mathf.Deg2Rad, aspect, 0.1f, 1000f);

@@ -657,12 +657,58 @@ pub unsafe extern "C" fn unbound_ios_gfx_begin_frame(
     gfx::begin_frame(light_slice, ambient);
 }
 
-/// Begins a camera or overlay render pass inside the current frame.
+/// Ensures an offscreen Metal `RenderTexture` color+depth attachment exists at `(width, height)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_gfx_ensure_render_target(
+    tex_id: u32,
+    width: u32,
+    height: u32,
+    wrap_mode: u32,
+    filter_mode: u32,
+) {
+    gfx::queue_ensure_render_target(tex_id, width, height, wrap_mode, filter_mode);
+}
+
+/// Releases a GPU texture or offscreen `RenderTexture` from the Metal cache.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_gfx_release_texture(tex_id: u32) {
+    gfx::queue_texture_release(tex_id);
+}
+
+/// Begins a camera or overlay render pass inside the current frame targeting the screen.
 ///
 /// # Safety
 /// `clear_rgba`, `view_proj_16`, and `camera_pos_4`, if non-null, must point to 4, 16, and 4 floats.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_ios_gfx_begin_pass(
+    clear_flags: u32,
+    clear_rgba: *const f32,
+    view_proj_16: *const f32,
+    camera_pos_4: *const f32,
+) {
+    unsafe {
+        unbound_ios_gfx_begin_pass_target(
+            0,
+            0,
+            0,
+            clear_flags,
+            clear_rgba,
+            view_proj_16,
+            camera_pos_4,
+        );
+    }
+}
+
+/// Begins a render pass targeting either the screen (`target_texture_id == 0`) or an offscreen
+/// `RenderTexture` (`target_texture_id != 0`).
+///
+/// # Safety
+/// `clear_rgba`, `view_proj_16`, and `camera_pos_4`, if non-null, must point to 4, 16, and 4 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_begin_pass_target(
+    target_texture_id: u32,
+    target_width: u32,
+    target_height: u32,
     clear_flags: u32,
     clear_rgba: *const f32,
     view_proj_16: *const f32,
@@ -686,7 +732,15 @@ pub unsafe extern "C" fn unbound_ios_gfx_begin_pass(
         let p = unsafe { std::slice::from_raw_parts(camera_pos_4, 4) };
         [p[0], p[1], p[2], p[3]]
     };
-    gfx::begin_pass(clear_flags, clear_color, vp, camera_pos);
+    gfx::begin_pass_target(
+        target_texture_id,
+        target_width,
+        target_height,
+        clear_flags,
+        clear_color,
+        vp,
+        camera_pos,
+    );
 }
 
 /// Appends draw items to the current render pass.
