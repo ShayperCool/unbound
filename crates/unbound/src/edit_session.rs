@@ -6,16 +6,16 @@
 //! script recompilation, and in-process domain reloads.
 
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     process::Command,
-    sync::{Arc, mpsc::SyncSender},
+    sync::{mpsc::SyncSender, Arc},
     time::{Duration, Instant},
 };
 use unbound_mcp::{
-    CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
-    parse_nunit_xml,
+    parse_nunit_xml, CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer,
+    SessionPhase, ToolOutput,
 };
 use unbound_runtime::{FrameInput, Game};
 
@@ -356,6 +356,15 @@ impl EditSession {
                 let out = self.run_compile_and_reload(reload, force);
                 let _ = reply.send(out);
             }
+            "script_create" => {
+                let out = self.handle_script_create(&arguments);
+                self.sync_status_from_managed();
+                let _ = reply.send(out);
+            }
+            "asset_references_find" => {
+                let out = self.handle_asset_references_find(&arguments);
+                let _ = reply.send(out);
+            }
             "tests_run" => self.spawn_tests_run(arguments, reply),
             "play_enter" => {
                 self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
@@ -465,6 +474,15 @@ impl EditSession {
                         | "light_configure"
                         | "camera_configure"
                         | "undo_redo"
+                        | "terrain_create"
+                        | "terrain_heights_set"
+                        | "terrain_layers_set"
+                        | "collider_configure"
+                        | "rigidbody_configure"
+                        | "physics_material_create"
+                        | "component_copy_values"
+                        | "sprite_atlas_create"
+                        | "sprite_atlas_configure"
                 ) || (matches!(
                     self.mcp.shared().phase(),
                     SessionPhase::Play | SessionPhase::Paused
@@ -990,6 +1008,275 @@ impl EditSession {
         }
     }
 
+    fn handle_script_create(&mut self, args: &Value) -> ToolOutput {
+        let should_compile = args
+            .get("compile")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let reload = args.get("reload").and_then(|v| v.as_bool()).unwrap_or(true);
+
+        let mut out = self.exec_managed_tool("script_create", args);
+        if should_compile {
+            if let ToolOutput::Json(Value::Object(ref mut map)) = out {
+                let compile_out = self.run_compile_and_reload(reload, true);
+                match compile_out {
+                    ToolOutput::Json(val) => {
+                        let ok = val
+                            .get("errorCount")
+                            .and_then(|v| v.as_u64())
+                            .is_some_and(|n| n == 0);
+                        map.insert("compiled".into(), Value::Bool(ok));
+                        map.insert("compile".into(), val);
+                    }
+                    ToolOutput::Error {
+                        code,
+                        message,
+                        details,
+                        ..
+                    } => {
+                        map.insert("compiled".into(), Value::Bool(false));
+                        map.insert(
+                            "compile".into(),
+                            json!({
+                                "error": {
+                                    "code": code,
+                                    "message": message,
+                                    "details": details,
+                                }
+                            }),
+                        );
+                    }
+                    ToolOutput::Image { .. } => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn handle_asset_references_find(&self, args: &Value) -> ToolOutput {
+        let phase = self.mcp.shared().phase().as_str().to_string();
+        let make_err = |code: &str, msg: String| ToolOutput::Error {
+            code: code.into(),
+            message: msg,
+            stack_trace: None,
+            phase: phase.clone(),
+            details: None,
+        };
+
+        let mut target_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.replace('\\', "/"));
+        let mut target_guid = args
+            .get("guid")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref p) = target_path {
+            if p.is_empty()
+                || p.contains("..")
+                || p.starts_with('/')
+                || (!p.starts_with("Assets/") && !p.starts_with("Packages/"))
+            {
+                return make_err(
+                    "invalid_argument",
+                    format!("Asset path '{p}' must be a relative path under Assets/ or Packages/."),
+                );
+            }
+            if target_guid.is_none() {
+                target_guid = read_meta_guid(&self.project_root.join(format!("{p}.meta")));
+            }
+        } else if let Some(ref g) = target_guid {
+            if !is_hex32(g) {
+                return make_err(
+                    "invalid_argument",
+                    format!("guid must be a 32-character hex string, got '{g}'."),
+                );
+            }
+            target_path =
+                find_asset_path_by_guid(&self.project_root.join("Assets"), &self.project_root, g);
+        } else {
+            return make_err(
+                "invalid_argument",
+                "Provide 'path' or 'guid' to asset_references_find.".into(),
+            );
+        }
+
+        let Some(target_guid) = target_guid else {
+            return make_err(
+                "not_found",
+                format!(
+                    "Could not resolve a GUID for asset '{}'.",
+                    target_path.as_deref().unwrap_or("")
+                ),
+            );
+        };
+
+        let folder = args
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Assets")
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        if (folder != "Assets" && !folder.starts_with("Assets/")) || folder.contains("..") {
+            return make_err(
+                "invalid_argument",
+                format!(
+                    "'folder' must be 'Assets' or a subfolder under 'Assets/', got '{folder}'."
+                ),
+            );
+        }
+
+        let include_meta = args
+            .get("includeMeta")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let max_results = match args.get("maxResults").and_then(|v| v.as_i64()) {
+            Some(n) if !(1..=5000).contains(&n) => {
+                return make_err(
+                    "invalid_argument",
+                    format!("maxResults must be in [1, 5000], got {n}."),
+                );
+            }
+            Some(n) => n as usize,
+            None => 500,
+        };
+        let max_scan_files = match args.get("maxScanFiles").and_then(|v| v.as_i64()) {
+            Some(n) if !(1..=100_000).contains(&n) => {
+                return make_err(
+                    "invalid_argument",
+                    format!("maxScanFiles must be in [1, 100000], got {n}."),
+                );
+            }
+            Some(n) => n as usize,
+            None => 50_000,
+        };
+
+        let custom_exts: Option<Vec<String>> = if let Some(ext_val) = args.get("extensions") {
+            if ext_val.is_null() {
+                None
+            } else if let Some(arr) = ext_val.as_array() {
+                let mut exts = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return make_err(
+                            "invalid_argument",
+                            "Each element of 'extensions' must be a non-empty string.".into(),
+                        );
+                    };
+                    let norm = if s.starts_with('.') {
+                        s.to_ascii_lowercase()
+                    } else {
+                        format!(".{}", s.to_ascii_lowercase())
+                    };
+                    exts.push(norm);
+                }
+                Some(exts)
+            } else {
+                return make_err(
+                    "type_mismatch",
+                    "'extensions' must be an array of file extensions.".into(),
+                );
+            }
+        } else {
+            None
+        };
+
+        let search_root = self.project_root.join(&folder);
+        let mut references = Vec::new();
+        let mut scanned_files: usize = 0;
+        let mut truncated = false;
+
+        if search_root.is_dir() {
+            let files = collect_sorted_files(&search_root);
+            let target_guid_bytes = target_guid.as_bytes();
+            for full_path in files {
+                let is_meta_file = full_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("meta"));
+                if is_meta_file {
+                    continue;
+                }
+                if scanned_files >= max_scan_files {
+                    truncated = true;
+                    break;
+                }
+
+                let ext = full_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                    .unwrap_or_default();
+
+                let check_content = match &custom_exts {
+                    Some(list) => list.is_empty() || list.iter().any(|e| e == &ext),
+                    None => is_default_ref_scan_ext(&ext),
+                };
+                let meta_path = PathBuf::from(format!("{}.meta", full_path.display()));
+                let check_meta = include_meta && meta_path.is_file();
+                if !check_content && !check_meta {
+                    continue;
+                }
+
+                scanned_files += 1;
+                let rel = full_path
+                    .strip_prefix(&self.project_root)
+                    .unwrap_or(&full_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if target_path
+                    .as_deref()
+                    .is_some_and(|tp| tp.eq_ignore_ascii_case(&rel))
+                {
+                    continue;
+                }
+
+                let direct_matches = if check_content {
+                    count_guid_refs_in_file(&full_path, target_guid_bytes, false)
+                } else {
+                    0
+                };
+                let meta_matches = if direct_matches == 0 && check_meta {
+                    count_guid_refs_in_file(&meta_path, target_guid_bytes, true)
+                } else {
+                    0
+                };
+                let total_matches = direct_matches + meta_matches;
+                if total_matches == 0 {
+                    continue;
+                }
+
+                if references.len() >= max_results {
+                    truncated = true;
+                    break;
+                }
+
+                let ref_guid = read_meta_guid(&meta_path).unwrap_or_default();
+                references.push(json!({
+                    "path": rel,
+                    "guid": ref_guid,
+                    "extension": ext,
+                    "type": guess_asset_type_from_ext(&ext),
+                    "matchCount": total_matches,
+                    "viaMeta": direct_matches == 0 && meta_matches > 0,
+                }));
+            }
+        }
+
+        ToolOutput::Json(json!({
+            "targetPath": target_path,
+            "targetGuid": target_guid,
+            "folder": folder,
+            "count": references.len(),
+            "scannedFiles": scanned_files,
+            "truncated": truncated,
+            "references": references,
+        }))
+    }
+
     fn sync_status_from_managed(&mut self) {
         self.last_status_sync = Instant::now();
         let Ok(raw) = self.game.call_managed_raw("mcp-status", b"{}") else {
@@ -1254,4 +1541,193 @@ pub fn install_console_sink(shared: Arc<unbound_mcp::SharedState>) {
     unbound_runtime::set_log_sink(Some(Arc::new(move |level, text| {
         shared.push_log(level, text);
     })));
+}
+
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_meta_guid(meta_path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("guid:") {
+            let g = rest.trim();
+            if is_hex32(g) {
+                return Some(g.to_ascii_lowercase());
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn find_asset_path_by_guid(
+    assets_root: &std::path::Path,
+    project_root: &std::path::Path,
+    target_guid: &str,
+) -> Option<String> {
+    if !assets_root.is_dir() {
+        return None;
+    }
+    for file in collect_sorted_files(assets_root) {
+        if file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+        {
+            if let Some(g) = read_meta_guid(&file) {
+                if g.eq_ignore_ascii_case(target_guid) {
+                    let s = file.to_string_lossy();
+                    let asset_full = s.strip_suffix(".meta").unwrap_or(&s);
+                    let rel = std::path::Path::new(asset_full)
+                        .strip_prefix(project_root)
+                        .unwrap_or(std::path::Path::new(asset_full))
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    return Some(rel);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_sorted_files(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() {
+                    subdirs.push(p);
+                } else if ft.is_file() {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        subdirs.sort();
+        out.extend(files);
+        for d in subdirs.into_iter().rev() {
+            stack.push(d);
+        }
+    }
+    out
+}
+
+fn is_default_ref_scan_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        ".unity"
+            | ".prefab"
+            | ".mat"
+            | ".asset"
+            | ".controller"
+            | ".overridecontroller"
+            | ".anim"
+            | ".terrainlayer"
+            | ".spriteatlas"
+            | ".spriteatlasv2"
+            | ".physicmaterial"
+            | ".physicsmaterial"
+            | ".physicsmaterial2d"
+            | ".rendertexture"
+            | ".lighting"
+            | ".playable"
+            | ".mixer"
+            | ".mask"
+            | ".guiskin"
+            | ".fontsettings"
+            | ".flare"
+            | ".preset"
+            | ".signal"
+            | ".inputactions"
+    )
+}
+
+fn guess_asset_type_from_ext(ext: &str) -> &'static str {
+    match ext {
+        ".unity" => "SceneAsset",
+        ".prefab" => "GameObject",
+        ".mat" => "Material",
+        ".cs" => "MonoScript",
+        ".shader" => "Shader",
+        ".anim" => "AnimationClip",
+        ".controller" => "AnimatorController",
+        ".terrainlayer" => "TerrainLayer",
+        ".spriteatlas" | ".spriteatlasv2" => "SpriteAtlas",
+        ".physicmaterial" | ".physicsmaterial" => "PhysicsMaterial",
+        ".physicsmaterial2d" => "PhysicsMaterial2D",
+        ".wav" | ".ogg" | ".mp3" | ".aiff" | ".flac" => "AudioClip",
+        ".png" | ".jpg" | ".jpeg" | ".tga" | ".psd" | ".exr" => "Texture2D",
+        ".fbx" | ".obj" | ".dae" => "GameObject",
+        _ => "Object",
+    }
+}
+
+fn count_guid_refs_in_file(
+    path: &std::path::Path,
+    target_guid_lower: &[u8],
+    is_meta: bool,
+) -> usize {
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    if !is_meta {
+        let is_inputactions = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("inputactions"));
+        if !is_inputactions && !bytes.starts_with(b"%YAML") {
+            return 0;
+        }
+    }
+    if bytes.len() < 37 {
+        return 0;
+    }
+
+    // Fast single-pass ASCII scan for `guid:\s*<32-hex>` matching target_guid_lower.
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i + 5 <= len {
+        if (bytes[i] == b'g' || bytes[i] == b'G')
+            && (bytes[i + 1] == b'u' || bytes[i + 1] == b'U')
+            && (bytes[i + 2] == b'i' || bytes[i + 2] == b'I')
+            && (bytes[i + 3] == b'd' || bytes[i + 3] == b'D')
+            && bytes[i + 4] == b':'
+        {
+            let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+            let prev_is_word =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_word && !(is_meta && at_line_start) {
+                let mut j = i + 5;
+                while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j + 32 <= len {
+                    let after_ok = j + 32 == len
+                        || !(bytes[j + 32].is_ascii_alphanumeric() || bytes[j + 32] == b'_');
+                    if after_ok
+                        && bytes[j..j + 32]
+                            .iter()
+                            .zip(target_guid_lower.iter())
+                            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                    {
+                        count += 1;
+                        i = j + 32;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    count
 }

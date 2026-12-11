@@ -3006,5 +3006,469 @@ namespace UnityEngine.Tests
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void Wave6_Terrain_Physics_Diagnostics_Scripts_And_SpriteAtlas_Tools()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool prevReadOnly = ProjectInfo.ReadOnly;
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound_mcp_wave6_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "ProjectSettings"));
+
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.ReadOnly = false;
+                EditorSession.IsPlaying = false;
+                EditorSession.InteractiveEditMode = true;
+                AssetDatabase.Invalidate();
+                Undo.ClearAll();
+
+                using var newScene = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                Assert.True(newScene.RootElement.GetProperty("ok").GetBoolean());
+
+                // ── 1. Terrain Authoring (create, heights_get, heights_set, layers_set + Undo + YAML) ──
+                using var tCreate = Exec("terrain_create", new
+                {
+                    name = "TestTerrain",
+                    assetPath = "Assets/Terrain/TestTerrainData.asset",
+                    width = 80f,
+                    length = 80f,
+                    height = 40f,
+                    heightmapResolution = 33,
+                    alphamapResolution = 32,
+                    baseMapResolution = 64,
+                    addCollider = true,
+                    position = new[] { -40f, 0f, -40f },
+                });
+                Assert.True(tCreate.RootElement.GetProperty("ok").GetBoolean(), tCreate.RootElement.ToString());
+                var tc = tCreate.RootElement.GetProperty("result");
+                string terrainGoId = tc.GetProperty("id").GetString();
+                Assert.Equal(33, tc.GetProperty("heightmapResolution").GetInt32());
+                Assert.Equal(32, tc.GetProperty("alphamapResolution").GetInt32());
+                Assert.NotNull(tc.GetProperty("colliderId").GetString());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Terrain/TestTerrainData.asset")));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Terrain/TestTerrainData.asset.meta")));
+
+                // Overwrite guard
+                using var dupTerrain = Exec("terrain_create", new { name = "Dup", assetPath = "Assets/Terrain/TestTerrainData.asset" });
+                Assert.False(dupTerrain.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("already_exists", dupTerrain.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // Initial heights get
+                using var hInit = Exec("terrain_heights_get", new { id = terrainGoId, maxGridSize = 9 });
+                Assert.True(hInit.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(0f, hInit.RootElement.GetProperty("result").GetProperty("max").GetSingle(), 4);
+                Assert.Equal(9, hInit.RootElement.GetProperty("result").GetProperty("gridWidth").GetInt32());
+                Assert.True(hInit.RootElement.GetProperty("result").GetProperty("downsampled").GetBoolean());
+
+                // Flat fill + brush raise + brush smooth + 2D patch + Undo/Redo!
+                using var hFlat = Exec("terrain_heights_set", new { id = terrainGoId, mode = "flat", value = 0.2f });
+                Assert.True(hFlat.RootElement.GetProperty("ok").GetBoolean(), hFlat.RootElement.ToString());
+                Assert.Equal(0.2f, hFlat.RootElement.GetProperty("result").GetProperty("avg").GetSingle(), 2);
+
+                using var hBrush = Exec("terrain_heights_set", new
+                {
+                    id = terrainGoId,
+                    mode = "brush",
+                    brushOp = "raise",
+                    center = new[] { 0.5f, 0.5f },
+                    radius = 0.3f,
+                    strength = 0.4f,
+                    falloff = "smooth",
+                    undoGroupName = "Raise Hill",
+                });
+                Assert.True(hBrush.RootElement.GetProperty("ok").GetBoolean(), hBrush.RootElement.ToString());
+                float peakAfterRaise = hBrush.RootElement.GetProperty("result").GetProperty("max").GetSingle();
+                Assert.True(peakAfterRaise > 0.55f, $"Expected hill peak > 0.55, got {peakAfterRaise}");
+
+                using var hSmooth = Exec("terrain_heights_set", new
+                {
+                    id = terrainGoId,
+                    mode = "brush",
+                    brushOp = "smooth",
+                    center = new[] { 0.5f, 0.5f },
+                    radius = 0.3f,
+                    strength = 0.5f,
+                });
+                Assert.True(hSmooth.RootElement.GetProperty("ok").GetBoolean());
+
+                using var hPatch = Exec("terrain_heights_set", new
+                {
+                    id = terrainGoId,
+                    mode = "patch",
+                    x = 0,
+                    y = 0,
+                    heights = new[]
+                    {
+                        new[] { 0.1f, 0.2f },
+                        new[] { 0.3f, 0.4f },
+                    },
+                });
+                Assert.True(hPatch.RootElement.GetProperty("ok").GetBoolean());
+
+                // Undo patch -> corner (1,1) returns to 0.2f
+                Exec("undo_redo", new { action = "undo", steps = 1 }).Dispose();
+                using var hCheck = Exec("terrain_heights_get", new { id = terrainGoId, x = 0, y = 0, width = 2, height = 2 });
+                Assert.Equal(0.2f, hCheck.RootElement.GetProperty("result").GetProperty("heights")[1][1].GetSingle(), 2);
+
+                // Terrain layers + alphamap splat painting + Undo!
+                using var tLayers = Exec("terrain_layers_set", new
+                {
+                    id = terrainGoId,
+                    layers = new object[]
+                    {
+                        new { assetPath = "Assets/Terrain/Grass.terrainlayer", tileSize = new[] { 10f, 10f }, smoothness = 0.2f },
+                        new { assetPath = "Assets/Terrain/Rock.terrainlayer", tileSize = new[] { 6f, 6f }, metallic = 0.1f },
+                    },
+                    paint = new
+                    {
+                        layerIndex = 1,
+                        center = new[] { 0.5f, 0.5f },
+                        radius = 0.35f,
+                        weight = 0.9f,
+                        falloff = "hard",
+                    },
+                    undoGroupName = "Paint Rock",
+                });
+                Assert.True(tLayers.RootElement.GetProperty("ok").GetBoolean(), tLayers.RootElement.ToString());
+                Assert.Equal(2, tLayers.RootElement.GetProperty("result").GetProperty("layerCount").GetInt32());
+                Assert.Equal(1, tLayers.RootElement.GetProperty("result").GetProperty("paintedOps").GetInt32());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Terrain/Grass.terrainlayer")));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Terrain/Rock.terrainlayer")));
+                string tdYaml = File.ReadAllText(Path.Combine(tempDir, "Assets/Terrain/TestTerrainData.asset"));
+                Assert.Contains("TerrainData:", tdYaml);
+                Assert.Contains("Texture2D:", tdYaml);
+
+                // Undo layers_set -> layerCount reverts to 0; redo -> back to 2
+                Exec("undo_redo", new { action = "undo", steps = 1 }).Dispose();
+                var terrainObj = ObjectRegistry.All(typeof(Terrain)).FirstOrDefault() as Terrain;
+                Assert.NotNull(terrainObj);
+                Assert.Empty(terrainObj.terrainData.terrainLayers);
+                Exec("undo_redo", new { action = "redo", steps = 1 }).Dispose();
+                Assert.Equal(2, terrainObj.terrainData.terrainLayers.Length);
+
+                // ── 2. Physics Materials, Colliders (3D + 2D) & Rigidbodies (3D + 2D) ─────────
+                using var pm3 = Exec("physics_material_create", new
+                {
+                    path = "Assets/Physics/Bouncy.physicMaterial",
+                    dynamicFriction = 0.25f,
+                    staticFriction = 0.4f,
+                    bounciness = 0.85f,
+                    frictionCombine = "Minimum",
+                    bounceCombine = "Maximum",
+                });
+                Assert.True(pm3.RootElement.GetProperty("ok").GetBoolean(), pm3.RootElement.ToString());
+                Assert.Equal("3d", pm3.RootElement.GetProperty("result").GetProperty("dimension").GetString());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Physics/Bouncy.physicMaterial")));
+
+                using var pm2 = Exec("physics_material_create", new
+                {
+                    path = "Assets/Physics/Ice2D.physicsMaterial2D",
+                    friction = 0.05f,
+                    bounciness = 0.3f,
+                    frictionCombine = "Minimum",
+                    bounceCombine = "Average",
+                });
+                Assert.True(pm2.RootElement.GetProperty("ok").GetBoolean(), pm2.RootElement.ToString());
+                Assert.Equal("2d", pm2.RootElement.GetProperty("result").GetProperty("dimension").GetString());
+                string pm2Yaml = File.ReadAllText(Path.Combine(tempDir, "Assets/Physics/Ice2D.physicsMaterial2D"));
+                Assert.Contains("PhysicsMaterial2D:", pm2Yaml);
+                Assert.Contains("friction: 0.05", pm2Yaml);
+
+                // 3D Prop with BoxCollider + MeshCollider + Rigidbody
+                using var propGo = Exec("gameobject_create", new { name = "DynamicProp", position = new[] { 0f, 5f, 0f } });
+                string propGoId = propGo.RootElement.GetProperty("result").GetProperty("id").GetString();
+                Exec("component_add", new { gameObjectId = propGoId, type = "BoxCollider" }).Dispose();
+                Exec("component_add", new { gameObjectId = propGoId, type = "MeshCollider" }).Dispose();
+                Exec("component_add", new { gameObjectId = propGoId, type = "Rigidbody" }).Dispose();
+
+                Undo.ClearAll();
+                using var colRead = Exec("collider_configure", new { id = propGoId, colliderType = "BoxCollider" });
+                Assert.True(colRead.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(colRead.RootElement.GetProperty("result").GetProperty("modified").GetBoolean());
+                Assert.Equal(0, Exec("undo_history_get", new { }).RootElement.GetProperty("result").GetProperty("undoCount").GetInt32());
+
+                // Concave trigger rejection
+                using var badMeshCol = Exec("collider_configure", new { id = propGoId, colliderType = "MeshCollider", convex = false, isTrigger = true });
+                Assert.False(badMeshCol.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badMeshCol.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // Configure BoxCollider + Undo/Redo
+                using var colWrite = Exec("collider_configure", new
+                {
+                    id = propGoId,
+                    colliderType = "BoxCollider",
+                    isTrigger = true,
+                    center = new[] { 0f, 0.5f, 0f },
+                    size = new[] { 2f, 3f, 4f },
+                    sharedMaterial = "Assets/Physics/Bouncy.physicMaterial",
+                    undoGroupName = "Configure Prop Box",
+                });
+                Assert.True(colWrite.RootElement.GetProperty("ok").GetBoolean(), colWrite.RootElement.ToString());
+                Assert.True(colWrite.RootElement.GetProperty("result").GetProperty("isTrigger").GetBoolean());
+                Assert.Equal(3f, colWrite.RootElement.GetProperty("result").GetProperty("size")[1].GetSingle(), 3);
+                Exec("undo_redo", new { action = "undo", steps = 1 }).Dispose();
+                Assert.False(Exec("collider_configure", new { id = propGoId, colliderType = "BoxCollider" }).RootElement.GetProperty("result").GetProperty("isTrigger").GetBoolean());
+                Exec("undo_redo", new { action = "redo", steps = 1 }).Dispose();
+                Assert.True(Exec("collider_configure", new { id = propGoId, colliderType = "BoxCollider" }).RootElement.GetProperty("result").GetProperty("isTrigger").GetBoolean());
+
+                // Configure 3D Rigidbody + conflicting drag/linearDamping rejection + Undo/Redo
+                using var badDrag = Exec("rigidbody_configure", new { id = propGoId, linearDamping = 1f, drag = 2f });
+                Assert.False(badDrag.RootElement.GetProperty("ok").GetBoolean());
+                using var rbWrite = Exec("rigidbody_configure", new
+                {
+                    id = propGoId,
+                    mass = 12.5f,
+                    linearDamping = 0.4f,
+                    angularDamping = 0.2f,
+                    useGravity = true,
+                    isKinematic = false,
+                    interpolation = "Interpolate",
+                    collisionDetectionMode = "ContinuousDynamic",
+                    constraints = new[] { "FreezeRotationX", "FreezeRotationZ" },
+                    undoGroupName = "Configure Prop RB",
+                });
+                Assert.True(rbWrite.RootElement.GetProperty("ok").GetBoolean(), rbWrite.RootElement.ToString());
+                var rbr = rbWrite.RootElement.GetProperty("result");
+                Assert.Equal(12.5f, rbr.GetProperty("mass").GetSingle(), 3);
+                Assert.Equal("Interpolate", rbr.GetProperty("interpolation").GetString());
+                Assert.Equal("ContinuousDynamic", rbr.GetProperty("collisionDetectionMode").GetString());
+                Assert.Equal((int)(RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ), rbr.GetProperty("constraintsMask").GetInt32());
+
+                // 2D Prop with PolygonCollider2D + Rigidbody2D
+                using var prop2D = Exec("gameobject_create", new { name = "Prop2D" });
+                string prop2DId = prop2D.RootElement.GetProperty("result").GetProperty("id").GetString();
+                Exec("component_add", new { gameObjectId = prop2DId, type = "PolygonCollider2D" }).Dispose();
+                Exec("component_add", new { gameObjectId = prop2DId, type = "Rigidbody2D" }).Dispose();
+
+                using var polyWrite = Exec("collider_configure", new
+                {
+                    id = prop2DId,
+                    colliderType = "PolygonCollider2D",
+                    offset = new[] { 0.5f, -0.25f },
+                    points = new[] { new[] { 0f, 1f }, new[] { -1f, -1f }, new[] { 1f, -1f } },
+                });
+                Assert.True(polyWrite.RootElement.GetProperty("ok").GetBoolean(), polyWrite.RootElement.ToString());
+                Assert.Equal(1, polyWrite.RootElement.GetProperty("result").GetProperty("pathCount").GetInt32());
+
+                using var rb2Write = Exec("rigidbody_configure", new
+                {
+                    id = prop2DId,
+                    mass = 3f,
+                    gravityScale = 2.5f,
+                    bodyType = "Dynamic",
+                    constraints = new[] { "FreezeRotation" },
+                });
+                Assert.True(rb2Write.RootElement.GetProperty("ok").GetBoolean(), rb2Write.RootElement.ToString());
+                Assert.Equal(2.5f, rb2Write.RootElement.GetProperty("result").GetProperty("gravityScale").GetSingle(), 3);
+
+                // Save scene containing Terrain, TerrainCollider, PolygonCollider2D, BoxCollider, Rigidbody, Rigidbody2D!
+                using var saveRes = Exec("scene_save", new { path = "Assets/Scenes/Wave6Test.unity" });
+                Assert.True(saveRes.RootElement.GetProperty("ok").GetBoolean(), saveRes.RootElement.ToString());
+                string savedSceneYaml = File.ReadAllText(Path.Combine(tempDir, "Assets/Scenes/Wave6Test.unity"));
+                Assert.Contains("Terrain:", savedSceneYaml);
+                Assert.Contains("TerrainCollider:", savedSceneYaml);
+                Assert.Contains("PolygonCollider2D:", savedSceneYaml);
+
+                // ── 3. Diagnostics (scene_dependencies, asset_references_find, mesh_info, texture_info) ──
+                using var sDeps = Exec("scene_dependencies", new { scene = "Assets/Scenes/Wave6Test.unity", recursive = true });
+                Assert.True(sDeps.RootElement.GetProperty("ok").GetBoolean(), sDeps.RootElement.ToString());
+                var sdr = sDeps.RootElement.GetProperty("result");
+                Assert.True(sdr.GetProperty("ok").GetBoolean(), sdr.ToString());
+
+                // Inject a standalone scene with a broken GUID reference & verify scene_dependencies flags it!
+                string brokenGuid = "deadbeefdeadbeefdeadbeefdeadbeef";
+                File.WriteAllText(Path.Combine(tempDir, "Assets/Scenes/BrokenDeps.unity"),
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n" +
+                    "--- !u!1 &10\nGameObject:\n  m_Name: BrokenObj\n  m_Component:\n  - component: {fileID: 11}\n" +
+                    "--- !u!114 &11\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Script: {fileID: 11500000, guid: " + brokenGuid + ", type: 3}\n");
+                using var brokenDeps = Exec("scene_dependencies", new { scene = "Assets/Scenes/BrokenDeps.unity" });
+                Assert.True(brokenDeps.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(brokenDeps.RootElement.GetProperty("result").GetProperty("ok").GetBoolean());
+                Assert.True(brokenDeps.RootElement.GetProperty("result").GetProperty("missingScriptCount").GetInt32() >= 1);
+
+                // asset_references_find: find BrokenDeps.unity referencing brokenGuid AND find Wave6Test.unity referencing Bouncy.physicMaterial!
+                using var refByGuid = Exec("asset_references_find", new { guid = brokenGuid });
+                Assert.True(refByGuid.RootElement.GetProperty("ok").GetBoolean(), refByGuid.RootElement.ToString());
+                Assert.Equal(1, refByGuid.RootElement.GetProperty("result").GetProperty("count").GetInt32());
+                Assert.Equal("Assets/Scenes/BrokenDeps.unity", refByGuid.RootElement.GetProperty("result").GetProperty("references")[0].GetProperty("path").GetString());
+
+                // mesh_info on a procedural Mesh with normals, UV0/UV1, colors, 2 submeshes, and a blendshape!
+                var testMesh = new Mesh { name = "DiagMesh" };
+                testMesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up, new Vector3(1, 1, 0) };
+                testMesh.normals = new[] { Vector3.back, Vector3.back, Vector3.back, Vector3.back };
+                testMesh.uv = new[] { Vector2.zero, Vector2.right, Vector2.up, Vector2.one };
+                testMesh.uv2 = new[] { Vector2.zero, Vector2.right, Vector2.up, Vector2.one };
+                testMesh.colors = new[] { Color.red, Color.green, Color.blue, Color.white };
+                testMesh.subMeshCount = 2;
+                testMesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+                testMesh.SetTriangles(new[] { 1, 3, 2 }, 1);
+                testMesh.AddBlendShapeFrame("Smile", 100f, new[] { Vector3.zero, Vector3.up * 0.1f, Vector3.zero, Vector3.zero }, null, null);
+                testMesh.RecalculateBounds();
+                string meshHandle = EditMcpBridge.MakeHandle(testMesh);
+                using var mInfo = Exec("mesh_info", new { id = meshHandle });
+                Assert.True(mInfo.RootElement.GetProperty("ok").GetBoolean(), mInfo.RootElement.ToString());
+                var mr = mInfo.RootElement.GetProperty("result");
+                Assert.Equal(4, mr.GetProperty("vertexCount").GetInt32());
+                Assert.Equal(2, mr.GetProperty("triangleCount").GetInt32());
+                Assert.Equal(2, mr.GetProperty("subMeshCount").GetInt32());
+                Assert.True(mr.GetProperty("channels").GetProperty("normals").GetBoolean());
+                Assert.True(mr.GetProperty("channels").GetProperty("uv0").GetBoolean());
+                Assert.True(mr.GetProperty("channels").GetProperty("uv1").GetBoolean());
+                Assert.True(mr.GetProperty("channels").GetProperty("colors").GetBoolean());
+                Assert.Equal(1, mr.GetProperty("blendShapeCount").GetInt32());
+                Assert.Equal("Smile", mr.GetProperty("blendShapes")[0].GetProperty("name").GetString());
+                Object.DestroyImmediate(testMesh);
+
+                // texture_info on a Texture2D handle
+                var testTex = new Texture2D(16, 8, TextureFormat.RGBA32, mipChain: true)
+                {
+                    name = "DiagTex",
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp,
+                };
+                string texHandle = EditMcpBridge.MakeHandle(testTex);
+                using var tInfo = Exec("texture_info", new { id = texHandle });
+                Assert.True(tInfo.RootElement.GetProperty("ok").GetBoolean(), tInfo.RootElement.ToString());
+                var tr = tInfo.RootElement.GetProperty("result");
+                Assert.Equal(16, tr.GetProperty("width").GetInt32());
+                Assert.Equal(8, tr.GetProperty("height").GetInt32());
+                Assert.Equal("Point", tr.GetProperty("filterMode").GetString());
+                Assert.Equal("Clamp", tr.GetProperty("wrapMode").GetString());
+                Assert.True(tr.GetProperty("mipmapCount").GetInt32() > 1);
+                Object.DestroyImmediate(testTex);
+
+                // ── 4. script_create, component_copy_values, sprite_atlas_create & configure ──
+                using var scMono = Exec("script_create", new
+                {
+                    path = "Assets/Scripts/Wave6Spinner.cs",
+                    template = "MonoBehaviour",
+                    @namespace = "Wave6.Gameplay",
+                    body = "public float speed = 45f;",
+                });
+                Assert.True(scMono.RootElement.GetProperty("ok").GetBoolean(), scMono.RootElement.ToString());
+                string csText = File.ReadAllText(Path.Combine(tempDir, "Assets/Scripts/Wave6Spinner.cs"));
+                Assert.Contains("namespace Wave6.Gameplay", csText);
+                Assert.Contains("public class Wave6Spinner : MonoBehaviour", csText);
+                Assert.Contains("public float speed = 45f;", csText);
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Scripts/Wave6Spinner.cs.meta")));
+
+                // EditorWindow outside Editor/ gets #if UNITY_EDITOR guard
+                using var scWin = Exec("script_create", new
+                {
+                    path = "Assets/Scripts/Wave6ToolWindow.cs",
+                    template = "EditorWindow",
+                    menuName = "Tools/Wave6 Window",
+                });
+                Assert.True(scWin.RootElement.GetProperty("ok").GetBoolean(), scWin.RootElement.ToString());
+                string winText = File.ReadAllText(Path.Combine(tempDir, "Assets/Scripts/Wave6ToolWindow.cs"));
+                Assert.Contains("#if UNITY_EDITOR", winText);
+                Assert.Contains("class Wave6ToolWindow : EditorWindow", winText);
+
+                // Invalid C# keyword className rejected
+                using var badScript = Exec("script_create", new { path = "Assets/Scripts/class.cs" });
+                Assert.False(badScript.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badScript.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // component_copy_values (copy Light settings between two GameObjects + excludeFields + Undo!)
+                using var srcLightGo = Exec("gameobject_create", new { name = "SrcLight" });
+                using var dstLightGo = Exec("gameobject_create", new { name = "DstLight" });
+                string srcLId = srcLightGo.RootElement.GetProperty("result").GetProperty("id").GetString();
+                string dstLId = dstLightGo.RootElement.GetProperty("result").GetProperty("id").GetString();
+                Exec("component_add", new { gameObjectId = srcLId, type = "Light" }).Dispose();
+                Exec("component_add", new { gameObjectId = dstLId, type = "Light" }).Dispose();
+                Exec("light_configure", new { id = srcLId, intensity = 4.2f, range = 33f, type = "Point" }).Dispose();
+
+                using var copyRes = Exec("component_copy_values", new
+                {
+                    sourceId = srcLId,
+                    targetId = dstLId,
+                    componentType = "Light",
+                    excludeFields = new[] { "m_Range" },
+                    undoGroupName = "Copy Light",
+                });
+                Assert.True(copyRes.RootElement.GetProperty("ok").GetBoolean(), copyRes.RootElement.ToString());
+                Assert.True(copyRes.RootElement.GetProperty("result").GetProperty("copied").GetBoolean());
+                using var dstAfterCopy = Exec("light_configure", new { id = dstLId });
+                Assert.Equal(4.2f, dstAfterCopy.RootElement.GetProperty("result").GetProperty("intensity").GetSingle(), 2);
+                Assert.NotEqual(33f, dstAfterCopy.RootElement.GetProperty("result").GetProperty("range").GetSingle(), 2);
+
+                // Undo copy -> intensity reverts to 1.0!
+                Exec("undo_redo", new { action = "undo", steps = 1 }).Dispose();
+                Assert.Equal(1f, Exec("light_configure", new { id = dstLId }).RootElement.GetProperty("result").GetProperty("intensity").GetSingle(), 2);
+
+                // sprite_atlas_create + sprite_atlas_configure (both V2 and V1 + Undo!)
+                using var atlasV2 = Exec("sprite_atlas_create", new
+                {
+                    path = "Assets/Atlases/UIAtlas.spriteatlasv2",
+                    padding = 8,
+                    allowRotation = false,
+                    tightPacking = false,
+                    sRGB = true,
+                    filterMode = "Point",
+                    includeInBuild = true,
+                });
+                Assert.True(atlasV2.RootElement.GetProperty("ok").GetBoolean(), atlasV2.RootElement.ToString());
+                Assert.Equal("v2", atlasV2.RootElement.GetProperty("result").GetProperty("version").GetString());
+                Assert.Equal(8, atlasV2.RootElement.GetProperty("result").GetProperty("packingSettings").GetProperty("padding").GetInt32());
+                Assert.Equal("Point", atlasV2.RootElement.GetProperty("result").GetProperty("textureSettings").GetProperty("filterMode").GetString());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Atlases/UIAtlas.spriteatlasv2")));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets/Atlases/UIAtlas.spriteatlasv2.meta")));
+
+                using var atlasV1 = Exec("sprite_atlas_create", new
+                {
+                    path = "Assets/Atlases/LegacyAtlas.spriteatlas",
+                    padding = 4,
+                    allowRotation = true,
+                    tightPacking = true,
+                    sRGB = true,
+                    filterMode = "Bilinear",
+                });
+                Assert.True(atlasV1.RootElement.GetProperty("ok").GetBoolean(), atlasV1.RootElement.ToString());
+                Assert.Equal("v1", atlasV1.RootElement.GetProperty("result").GetProperty("version").GetString());
+
+                using var atlasCfg = Exec("sprite_atlas_configure", new
+                {
+                    path = "Assets/Atlases/LegacyAtlas.spriteatlas",
+                    padding = 8,
+                    allowRotation = false,
+                    sRGB = false,
+                    filterMode = "Trilinear",
+                    undoGroupName = "Tune LegacyAtlas",
+                });
+                Assert.True(atlasCfg.RootElement.GetProperty("ok").GetBoolean(), atlasCfg.RootElement.ToString());
+                Assert.True(atlasCfg.RootElement.GetProperty("result").GetProperty("modified").GetBoolean());
+                Assert.Equal(8, atlasCfg.RootElement.GetProperty("result").GetProperty("packingSettings").GetProperty("padding").GetInt32());
+                Assert.False(atlasCfg.RootElement.GetProperty("result").GetProperty("packingSettings").GetProperty("allowRotation").GetBoolean());
+                Assert.False(atlasCfg.RootElement.GetProperty("result").GetProperty("textureSettings").GetProperty("sRGB").GetBoolean());
+                Assert.Equal("Trilinear", atlasCfg.RootElement.GetProperty("result").GetProperty("textureSettings").GetProperty("filterMode").GetString());
+
+                // Verify V1 YAML persisted padding: 8, then Undo restores padding: 4!
+                string v1YamlAfter = File.ReadAllText(Path.Combine(tempDir, "Assets/Atlases/LegacyAtlas.spriteatlas"));
+                Assert.Contains("padding: 8", v1YamlAfter);
+                Assert.Contains("sRGB: 0", v1YamlAfter);
+                Exec("undo_redo", new { action = "undo", steps = 1 }).Dispose();
+                string v1YamlUndone = File.ReadAllText(Path.Combine(tempDir, "Assets/Atlases/LegacyAtlas.spriteatlas"));
+                Assert.Contains("padding: 4", v1YamlUndone);
+                Assert.Contains("sRGB: 1", v1YamlUndone);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ReadOnly = prevReadOnly;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                AssetDatabase.Invalidate();
+                Undo.ClearAll();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }

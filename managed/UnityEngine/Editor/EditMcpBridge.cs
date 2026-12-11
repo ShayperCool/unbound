@@ -356,6 +356,29 @@ namespace Unbound.Runtime
             "undo_redo" => HandleUndoRedo(args),
             "undo_history_get" => HandleUndoHistoryGet(args),
 
+            // Section 25 — Terrain Authoring
+            "terrain_create" => HandleTerrainCreate(args),
+            "terrain_heights_get" => HandleTerrainHeightsGet(args),
+            "terrain_heights_set" => HandleTerrainHeightsSet(args),
+            "terrain_layers_set" => HandleTerrainLayersSet(args),
+
+            // Section 26 — Physics & Colliders Authoring
+            "collider_configure" => HandleColliderConfigure(args),
+            "rigidbody_configure" => HandleRigidbodyConfigure(args),
+            "physics_material_create" => HandlePhysicsMaterialCreate(args),
+
+            // Section 27 — Asset, Scene, Mesh & Texture Diagnostics
+            "scene_dependencies" => HandleSceneDependencies(args),
+            "asset_references_find" => HandleAssetReferencesFind(args),
+            "mesh_info" => HandleMeshInfo(args),
+            "texture_info" => HandleTextureInfo(args),
+
+            // Section 28 — C# Script, Component & SpriteAtlas Authoring
+            "script_create" => HandleScriptCreate(args),
+            "component_copy_values" => HandleComponentCopyValues(args),
+            "sprite_atlas_create" => HandleSpriteAtlasCreate(args),
+            "sprite_atlas_configure" => HandleSpriteAtlasConfigure(args),
+
             _ => throw new McpError("unknown_tool", $"Unknown managed MCP tool '{tool}'."),
         };
 
