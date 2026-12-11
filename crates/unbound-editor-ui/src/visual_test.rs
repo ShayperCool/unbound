@@ -671,3 +671,86 @@ fn serialized_settings_load_once_and_reject_stale_responses() {
     );
     assert!(app.bridge.pop_request().is_none());
 }
+
+#[test]
+fn settings_search_retains_focus_and_escape_cancels_value_edits() {
+    use crate::state::ProjectSettingsSection;
+    let mut app = profile_fixture(EditorTab::ProjectSettings);
+    let out = stable_frame(&mut app);
+    interact_at(&mut app, label_rect(&out, "Find settings").center());
+    for ch in ["a", "n", "d", "r"] {
+        let mut raw = input(2);
+        raw.events.push(egui::Event::Text(ch.into()));
+        app.ui_frame(raw).textures_delta.clear();
+    }
+    assert_eq!(app.state.settings_search, "andr");
+    assert_eq!(
+        app.state.settings_active_section,
+        ProjectSettingsSection::Player
+    );
+    let out = stable_frame(&mut app);
+    interact_at(&mut app, label_rect(&out, "MOBILE").center());
+    let mut raw = input(2);
+    raw.events.push(egui::Event::Text("BAD".into()));
+    app.ui_frame(raw).textures_delta.clear();
+    let mut raw = input(2);
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    app.ui_frame(raw).textures_delta.clear();
+    let out = stable_frame(&mut app);
+    label_rect(&out, "MOBILE");
+    assert!(!std::iter::from_fn(|| app.bridge.pop_request()).any(|q| q.is_mutation));
+}
+
+#[test]
+fn wide_editors_open_with_scene_and_preserve_user_docking() {
+    let mut app = fixture();
+    let layout = &mut app.layout;
+    layout.focus_or_open(EditorTab::Hierarchy);
+    layout.focus_or_open(EditorTab::BuildSettings);
+    let path = |l: &EditorDockLayout, tab| l.dock_state.find_tab(&tab).unwrap().node_path();
+    assert_eq!(
+        path(layout, EditorTab::BuildSettings),
+        path(layout, EditorTab::Scene)
+    );
+    layout.rearrange(DockAction::Join(
+        EditorTab::BuildSettings,
+        EditorTab::Project,
+    ));
+    layout.focus_or_open(EditorTab::BuildSettings);
+    assert_eq!(
+        path(layout, EditorTab::BuildSettings),
+        path(layout, EditorTab::Project)
+    );
+}
+
+#[test]
+fn external_edits_are_coalesced_and_only_refresh_affected_windows() {
+    let mut app = profile_fixture(EditorTab::Animator);
+    app.state.settings_dirty = false;
+    app.bridge.invalidate_editors("editor_camera_set");
+    app.bridge.invalidate_editors("animator_controller_edit");
+    app.bridge.invalidate_editors("animator_controller_edit");
+    app.refresh_changed_editors();
+    assert!(!app.state.settings_dirty);
+    let read = app.bridge.pop_request().unwrap();
+    assert_eq!(read.tool, "animator_controller_inspect");
+    assert_eq!(read.arguments["path"], "Assets/Movement.controller");
+    app.bridge.invalidate_editors("project_settings_set");
+    app.refresh_changed_editors();
+    assert!(app.state.settings_dirty);
+    assert!(app.bridge.pop_request().is_none());
+    app.state.settings_dirty = false;
+    app.bridge.invalidate_editors("undo");
+    app.refresh_changed_editors();
+    assert!(app.state.settings_dirty);
+    assert!(matches!(
+        app.bridge.pop_request().unwrap().tag,
+        RequestTag::AnimatorController { .. }
+    ));
+}

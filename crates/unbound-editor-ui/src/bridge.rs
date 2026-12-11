@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use unbound_mcp::{SharedState, ToolOutput};
@@ -96,6 +96,8 @@ pub struct EditorBridge {
     pending_responses: Mutex<VecDeque<GuiToolResponse>>,
     mutation_revision: AtomicU64,
     asset_revision: AtomicU64,
+    settings_changed: AtomicBool,
+    animator_changed: AtomicBool,
 }
 
 impl EditorBridge {
@@ -106,6 +108,8 @@ impl EditorBridge {
             pending_responses: Mutex::new(VecDeque::new()),
             mutation_revision: AtomicU64::new(1),
             asset_revision: AtomicU64::new(1),
+            settings_changed: AtomicBool::new(false),
+            animator_changed: AtomicBool::new(false),
         })
     }
 
@@ -130,6 +134,40 @@ impl EditorBridge {
 
     pub fn bump_asset_revision(&self) {
         self.asset_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// External edits do not have a GUI response tag. Coalesce invalidations until
+    /// the next editor tick, including changes made by Undo and Redo.
+    pub fn invalidate_editors(&self, tool: &str) {
+        let batch = matches!(tool, "undo" | "redo" | "undo_redo" | "batch_execute");
+        if batch
+            || matches!(
+                tool,
+                "project_settings_set"
+                    | "player_settings_set"
+                    | "build_settings_set"
+                    | "quality_settings_set"
+                    | "tags_layers_set"
+                    | "physics_settings_set"
+                    | "render_settings_set"
+            )
+        {
+            self.settings_changed.store(true, Ordering::Release);
+        }
+        if batch
+            || matches!(
+                tool,
+                "animator_controller_edit" | "animator_controller_create"
+            )
+        {
+            self.animator_changed.store(true, Ordering::Release);
+        }
+    }
+    pub(crate) fn take_editor_changes(&self) -> (bool, bool) {
+        (
+            self.settings_changed.swap(false, Ordering::AcqRel),
+            self.animator_changed.swap(false, Ordering::AcqRel),
+        )
     }
 
     /// Enqueues a read-only tool request from the GUI.

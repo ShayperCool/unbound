@@ -173,6 +173,9 @@ impl EditSession {
         self.flush_in_flight_gui();
         while self.pending.is_none() && !self.should_quit {
             if let Some(cmd) = self.mcp.try_recv() {
+                if let Some(bridge) = self.gui_bridge.as_ref() {
+                    bridge.invalidate_editors(&cmd.tool);
+                }
                 self.handle_command(cmd);
                 continue;
             }
@@ -181,6 +184,13 @@ impl EditSession {
             };
             let (tx, rx) = mpsc::sync_channel(1);
             let tool = gui_req.tool.clone();
+            if matches!(
+                tool.as_str(),
+                "undo" | "redo" | "undo_redo" | "batch_execute"
+            ) && let Some(bridge) = self.gui_bridge.as_ref()
+            {
+                bridge.invalidate_editors(&tool);
+            }
             let tag = gui_req.tag;
             self.handle_command(McpCommand {
                 tool: gui_req.tool,

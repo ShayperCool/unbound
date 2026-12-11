@@ -375,6 +375,7 @@ impl EditorApp {
             );
         }
 
+        self.refresh_changed_editors();
         if self.state.settings_dirty {
             self.state.settings_dirty = false;
             self.state.settings_page = None;
@@ -470,6 +471,19 @@ impl EditorApp {
                     refresh_inspector: false,
                     refresh_assets: false,
                 },
+            );
+        }
+    }
+
+    fn refresh_changed_editors(&mut self) {
+        let (settings, animator) = self.bridge.take_editor_changes();
+        self.state.settings_dirty |= settings;
+        let path = &self.state.animator_controller_path;
+        if animator && !path.is_empty() && !self.state.animator_controller_raw.is_null() {
+            self.bridge.request(
+                "animator_controller_inspect",
+                json!({"path":path}),
+                RequestTag::AnimatorController { path: path.clone() },
             );
         }
     }
