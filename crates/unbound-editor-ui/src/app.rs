@@ -94,7 +94,9 @@ impl EditorApp {
         let renderer = self.renderer.as_mut()?;
         let w = desired_size.0.clamp(64, 4096);
         let h = desired_size.1.clamp(64, 4096);
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        // Non-sRGB Rgba8Unorm: Presenter's blit shader outputs exact sRGB-encoded pixels when
+        // target_format.is_srgb() == false, and egui samples them 1:1 into the Unorm surface.
+        let format = wgpu::TextureFormat::Rgba8Unorm;
 
         let needs_recreate = self
             .viewport_target

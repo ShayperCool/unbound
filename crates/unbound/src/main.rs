@@ -647,7 +647,7 @@ fn main() -> anyhow::Result<()> {
             headless,
             mcp_stdio,
             mcp_http,
-            watch,
+            watch: _,
             no_watch,
             fixed_fps,
             player_prefs,

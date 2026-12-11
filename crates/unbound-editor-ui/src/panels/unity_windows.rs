@@ -771,11 +771,11 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                 layer: cam.layer,
             });
             for stage in [
-                "  ├─ Shadows.RenderShadowMap",
-                "  ├─ RenderForward.RenderOpaque",
-                "  ├─ Skybox.Render",
-                "  ├─ RenderForward.RenderTransparent",
-                "  └─ Canvas.RenderOverlays",
+                "  - Shadows.RenderShadowMap",
+                "  - RenderForward.RenderOpaque",
+                "  - Skybox.Render",
+                "  - RenderForward.RenderTransparent",
+                "  - Canvas.RenderOverlays",
             ] {
                 passes.push(CameraPass {
                     title: stage.to_string(),
