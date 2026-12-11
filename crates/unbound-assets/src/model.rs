@@ -1583,8 +1583,9 @@ fn import_with(
     };
 
     // The root: the single top-level node unless it is a bone, `preserveHierarchy` is set, or
-    // `humanDescription.hasExtraRoot` requests keeping the extra root wrapper.
-    let keep_extra_root = settings.has_extra_root
+    // Humanoid `humanDescription.hasExtraRoot` requests keeping the extra root wrapper.
+    let keep_extra_root = settings.animation_type == 3
+        && settings.has_extra_root
         && (!settings.add_humanoid_extra_root_only_when_using_avatar || settings.avatar_setup != 0);
     let root_node: &ufbx::Node = &scene.root_node;
     let root: &ufbx::Node = if !settings.preserve_hierarchy

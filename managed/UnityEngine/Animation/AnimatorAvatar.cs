@@ -49,16 +49,20 @@ namespace UnityEngine
                 m_Built = true;
                 if (m_Human && m_Root != null)
                 {
-                    if (m_ModelAvatar && m_AutoGenerateMapping
-                        && (m_Description.human == null || m_Description.human.Length == 0
-                            || m_Description.skeleton == null || m_Description.skeleton.Length == 0))
-                    {
-                        AvatarAutoMapping.Populate(m_Root, ref m_Description);
-                    }
+                    var desc = m_Description;
+                    bool autoMapped = m_ModelAvatar && m_AutoGenerateMapping
+                        && (desc.human == null || desc.human.Length == 0
+                            || desc.skeleton == null || desc.skeleton.Length == 0);
+                    if (autoMapped)
+                        AvatarAutoMapping.Populate(m_Root, ref desc);
                     // In the model file's order, as the generic skeleton: what a deoptimized
                     // hierarchy is rebuilt in (6000.0.71f1, tests/projects/animoptimize h.deopt).
-                    m_Constant = AvatarBuild.Build(m_Root, m_Description, true, false, out string error, m_SkeletonOrder);
-                    if (m_Constant == null)
+                    m_Constant = AvatarBuild.Build(m_Root, desc, true, false, out string error, m_SkeletonOrder);
+                    if (m_Constant != null)
+                    {
+                        if (autoMapped) m_Description = desc;
+                    }
+                    else
                     {
                         Debug.LogError($"Avatar '{name}' is invalid: {error}");
                         // Imported humanoid model avatars whose rig configuration failed still

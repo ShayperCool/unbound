@@ -515,9 +515,12 @@ namespace UnityEngine
                 Advance(deltaTime, deferOutput: deferOutput);
                 return;
             }
-            m_Culled = m_CullingMode == AnimatorCullingMode.CullCompletely ? CulledUpdate.Skipped : CulledUpdate.NotWritten;
             var player = EnsurePlayer();
-            if (player == null) return;
+            if (player == null)
+            {
+                m_Culled = m_CullingMode == AnimatorCullingMode.CullCompletely ? CulledUpdate.Skipped : CulledUpdate.NotWritten;
+                return;
+            }
             player.DeferOutput = deferOutput && Unbound.Runtime.Playables.AnimationOutputs.HasPending(this);
             if (m_CullingMode == AnimatorCullingMode.CullCompletely)
             {
@@ -580,9 +583,9 @@ namespace UnityEngine
             player?.Tick(deltaTime, automatic: deferOutput);
         }
 
-        /// <summary>Evaluates the animator now, advancing it by <paramref name="deltaTime"/>.
-        /// Unbound's choice (unmeasured): an explicit call is not culled, whatever the culling mode
-        /// and the renderers' visibility.</summary>
+        /// <summary>Evaluates the animator now, advancing it by <paramref name="deltaTime"/>,
+        /// respecting <see cref="cullingMode"/> and renderer visibility (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/humanmotionavatar and tests/projects/animculling).</summary>
         public void Update(float deltaTime)
         {
             if (m_Controller != null && AvatarLostToStreamHandles(AvatarLostLogsPerUpdateCall)) return;

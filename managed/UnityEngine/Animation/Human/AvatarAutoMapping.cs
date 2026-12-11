@@ -156,54 +156,84 @@ namespace Unbound.Runtime.Humanoid
             }
         }
 
-        /// <summary>Populates <paramref name="description"/>'s `human` and `skeleton` arrays from
-        /// the hierarchy of <paramref name="modelRoot"/>.</summary>
+        /// <summary>Populates unspecified `human` and/or `skeleton` arrays of
+        /// <paramref name="description"/> from the hierarchy of <paramref name="modelRoot"/>,
+        /// preserving any array that was already explicitly configured.</summary>
         public static void Populate(GameObject modelRoot, ref HumanDescription description)
         {
             if (modelRoot == null) return;
+            bool needHuman = description.human == null || description.human.Length == 0;
+            bool needSkeleton = description.skeleton == null || description.skeleton.Length == 0;
+            if (!needHuman && !needSkeleton) return;
+
             var byTransform = new Dictionary<Transform, PoseNode>();
             var allNodes = new List<PoseNode>();
             var rootNode = BuildTree(modelRoot.transform, null, byTransform, allNodes);
 
             bool isBiped = BipedRig.IsBiped(rootNode);
             SampleBindPose(rootNode, byTransform);
-            var modelBones = DiscoverModelBones(rootNode, byTransform);
-            var mapped = isBiped ? BipedRig.MapBones(rootNode) : new BoneMapper(modelBones).Map(rootNode);
-
             var boneNames = HumanTrait.BoneName;
             var humanNodes = new PoseNode[boneNames.Length];
-            var humanList = new List<HumanBone>(mapped.Count);
-            for (int i = 0; i < boneNames.Length; i++)
-            {
-                if (!mapped.TryGetValue(i, out var node) || node == null) continue;
-                humanNodes[i] = node;
-                humanList.Add(new HumanBone
-                {
-                    boneName = node.Name,
-                    humanName = boneNames[i],
-                    limit = new HumanLimit { useDefaultValues = true },
-                });
-            }
-            description.human = humanList.ToArray();
 
-            if (!isBiped)
+            if (needHuman)
             {
-                float bindError = PoseAlignment.ComputePoseError(humanNodes);
-                rootNode.RestoreOriginalPoseRecursive();
-                float origError = PoseAlignment.ComputePoseError(humanNodes);
-                if (bindError < origError)
-                    SampleBindPose(rootNode, byTransform);
-                PoseAlignment.EnforceTPose(humanNodes);
+                var modelBones = DiscoverModelBones(rootNode, byTransform);
+                var mapped = isBiped ? BipedRig.MapBones(rootNode) : new BoneMapper(modelBones).Map(rootNode);
+                var humanList = new List<HumanBone>(mapped.Count);
+                for (int i = 0; i < boneNames.Length; i++)
+                {
+                    if (!mapped.TryGetValue(i, out var node) || node == null) continue;
+                    humanNodes[i] = node;
+                    humanList.Add(new HumanBone
+                    {
+                        boneName = node.Name,
+                        humanName = boneNames[i],
+                        limit = new HumanLimit { useDefaultValues = true },
+                    });
+                }
+                description.human = humanList.ToArray();
             }
             else
             {
-                BipedRig.ApplyTPose(rootNode, humanNodes);
-                description.m_HasTranslationDoF = true;
+                var byName = new Dictionary<string, PoseNode>(allNodes.Count, StringComparer.Ordinal);
+                for (int i = 0; i < allNodes.Count; i++)
+                    byName.TryAdd(allNodes[i].Name, allNodes[i]);
+                var humanIndexByName = new Dictionary<string, int>(boneNames.Length, StringComparer.Ordinal);
+                for (int i = 0; i < boneNames.Length; i++)
+                    humanIndexByName[boneNames[i]] = i;
+                for (int i = 0; i < description.human.Length; i++)
+                {
+                    var hb = description.human[i];
+                    if (hb.humanName != null && hb.boneName != null
+                        && humanIndexByName.TryGetValue(hb.humanName, out int idx)
+                        && byName.TryGetValue(hb.boneName, out var node))
+                    {
+                        humanNodes[idx] = node;
+                    }
+                }
             }
 
-            var skeletonList = new List<SkeletonBone>(allNodes.Count);
-            CollectSkeletonBones(rootNode, isRoot: true, skeletonList);
-            description.skeleton = skeletonList.ToArray();
+            if (needSkeleton)
+            {
+                if (!isBiped)
+                {
+                    float bindError = PoseAlignment.ComputePoseError(humanNodes);
+                    rootNode.RestoreOriginalPoseRecursive();
+                    float origError = PoseAlignment.ComputePoseError(humanNodes);
+                    if (bindError < origError)
+                        SampleBindPose(rootNode, byTransform);
+                    PoseAlignment.EnforceTPose(humanNodes);
+                }
+                else
+                {
+                    BipedRig.ApplyTPose(rootNode, humanNodes);
+                    description.m_HasTranslationDoF = true;
+                }
+
+                var skeletonList = new List<SkeletonBone>(allNodes.Count);
+                CollectSkeletonBones(rootNode, isRoot: true, skeletonList);
+                description.skeleton = skeletonList.ToArray();
+            }
         }
 
         static PoseNode BuildTree(Transform t, PoseNode parent, Dictionary<Transform, PoseNode> map, List<PoseNode> all)
@@ -485,18 +515,11 @@ namespace Unbound.Runtime.Humanoid
                     int humanBone = Slots[i].HumanBone;
                     int parentBone = HumanTrait.GetParentBone(humanBone);
                     bool required = HumanTrait.RequiredBone(humanBone);
-                    bool parentRequired = parentBone == -1 || HumanTrait.RequiredBone(parentBone);
                     var searchRoot = parentBone != -1 ? mapped[parentBone] : root;
-                    if (searchRoot == null && !parentRequired)
+                    while (searchRoot == null && parentBone != -1 && !HumanTrait.RequiredBone(parentBone))
                     {
                         parentBone = HumanTrait.GetParentBone(parentBone);
-                        parentRequired = parentBone == -1 || HumanTrait.RequiredBone(parentBone);
                         searchRoot = parentBone != -1 ? mapped[parentBone] : null;
-                        if (searchRoot == null && !parentRequired)
-                        {
-                            parentBone = HumanTrait.GetParentBone(parentBone);
-                            searchRoot = parentBone != -1 ? mapped[parentBone] : null;
-                        }
                     }
                     mapped[humanBone] = FindBySuffix(Slots[i].Suffix, searchRoot);
                     if (mapped[humanBone] == null && required) return false;
@@ -568,6 +591,7 @@ namespace Unbound.Runtime.Humanoid
             public bool AlwaysInclude;
             public string[] Keywords;
             public int[] ChildItems;
+            public int TemplateIndex;
 
             public TemplateItem(int parent, int bone, int minStep, int maxStep, float lengthRatio, Vector3 dir, Side side,
                 bool optional, bool alwaysInclude, params string[] keywords)
@@ -583,6 +607,7 @@ namespace Unbound.Runtime.Humanoid
                 AlwaysInclude = alwaysInclude;
                 Keywords = keywords;
                 ChildItems = null;
+                TemplateIndex = 0;
             }
         }
 
@@ -703,6 +728,7 @@ namespace Unbound.Runtime.Humanoid
             {
                 for (int i = 0; i < items.Length; i++)
                 {
+                    items[i].TemplateIndex = i;
                     var list = new List<int>();
                     for (int j = 0; j < items.Length; j++)
                         if (items[j].Parent == items[i].Bone) list.Add(j);
@@ -753,6 +779,16 @@ namespace Unbound.Runtime.Humanoid
             int m_MappingOffset;
             TemplateItem[] m_Template;
 
+            static bool HasAllRequiredBones(Dictionary<int, PoseNode> mapping)
+            {
+                for (int i = 0; i < HumanTrait.BoneCount; i++)
+                {
+                    if (HumanTrait.RequiredBone(i) && !mapping.ContainsKey(i))
+                        return false;
+                }
+                return true;
+            }
+
             public BoneMapper(Dictionary<PoseNode, bool> validBones)
             {
                 m_ValidBones = validBones;
@@ -769,8 +805,10 @@ namespace Unbound.Runtime.Humanoid
                 var rootMatch = new MatchNode(null, root, m_Template[0]);
                 m_TreatDummyAsReal = false;
                 MapFromRoot(rootMatch, mapping);
-                if (mapping.Count < HumanTrait.RequiredBoneCount)
+                if (!HasAllRequiredBones(mapping))
                 {
+                    mapping.Clear();
+                    m_MatchCache.Clear();
                     m_TreatDummyAsReal = true;
                     MapFromRoot(rootMatch, mapping);
                 }
@@ -958,7 +996,7 @@ namespace Unbound.Runtime.Humanoid
             {
                 int p = parentMatch != null ? parentMatch.Bone.Index : -1;
                 int gp = parentMatch?.Parent != null ? parentMatch.Parent.Bone.Index : -1;
-                return (goal.Bone, bone.Index, p, gp);
+                return (goal.TemplateIndex, bone.Index, p, gp);
             }
 
             List<MatchNode> FindMatches(MatchNode parentMatch, TemplateItem goal)
@@ -1047,8 +1085,8 @@ namespace Unbound.Runtime.Humanoid
                         if (choices[k] >= 0) bestScore += lists[k][choices[k]].TotalSiblingScore;
                     return choices;
                 }
-                float top = 0f;
-                int[] best = choices;
+                float top = float.NegativeInfinity;
+                int[] best = null;
                 for (int keep = 0; keep < conflicts.Count; keep++)
                 {
                     var alt = new int[choices.Length];
@@ -1060,14 +1098,14 @@ namespace Unbound.Runtime.Humanoid
                         alt[idx] = alt[idx] < lists[idx].Count - 1 ? alt[idx] + 1 : -1;
                     }
                     alt = ResolveChildConflicts(parentMatch, lists, alt, out float altScore);
-                    if (altScore > top)
+                    if (best == null || altScore > top)
                     {
                         top = altScore;
                         best = alt;
                     }
                 }
-                bestScore = top;
-                return best;
+                bestScore = best != null ? top : 0f;
+                return best ?? choices;
             }
 
             void EvaluateMatch(MatchNode match)

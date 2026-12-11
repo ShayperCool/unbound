@@ -224,11 +224,192 @@ namespace UnityEngine.Tests
             {
                 Assert.True(avatar.isValid);
                 Assert.False(avatar.isHuman);
+                Assert.Empty(avatar.humanDescription.human);
+                Assert.Empty(avatar.humanDescription.skeleton);
             }
             finally
             {
                 Object.DestroyImmediate(avatar);
                 Object.DestroyImmediate(incomplete);
+            }
+        }
+
+        [Fact]
+        public void ExplicitHumanMappingAndLimitsArePreservedWhenSkeletonIsEmpty()
+        {
+            var root = BuildStandardHumanHierarchy();
+            try
+            {
+                var resolver = new TestResolver();
+                resolver.Add(100, root);
+                string[] required =
+                {
+                    "Hips", "Spine", "Head",
+                    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+                    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+                    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+                    "RightUpperArm", "RightLowerArm", "RightHand",
+                };
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine("--- !u!90 &9000000");
+                sb.AppendLine("Avatar:");
+                sb.AppendLine("  m_Name: CustomLimitAvatar");
+                sb.AppendLine("  m_UnboundRoot: {fileID: 100}");
+                sb.AppendLine("  m_UnboundAutoGenerateAvatarMapping: 1");
+                sb.AppendLine("  m_UnboundHumanDescription:");
+                sb.AppendLine("    human:");
+                foreach (var b in required)
+                {
+                    sb.AppendLine($"    - boneName: {b}");
+                    sb.AppendLine($"      humanName: {b}");
+                    sb.AppendLine("      limit:");
+                    if (b == "Spine")
+                    {
+                        sb.AppendLine("        min: {x: -12, y: -15, z: -18}");
+                        sb.AppendLine("        max: {x: 12, y: 15, z: 18}");
+                        sb.AppendLine("        modified: 1");
+                    }
+                    else
+                    {
+                        sb.AppendLine("        modified: 0");
+                    }
+                }
+                sb.AppendLine("    skeleton: []");
+
+                var avatar = Avatar.Create();
+                avatar.name = "CustomLimitAvatar";
+                avatar.ReadSerialized(UnityYaml.Parse(sb.ToString()).Single().Body, resolver);
+                try
+                {
+                    Assert.True(avatar.isValid);
+                    Assert.True(avatar.isHuman);
+                    var desc = avatar.humanDescription;
+                    // Exact explicit 15-bone human mapping and custom Spine limit must survive.
+                    Assert.Equal(15, desc.human.Length);
+                    var spine = desc.human.Single(h => h.humanName == "Spine");
+                    Assert.False(spine.limit.useDefaultValues);
+                    Near.Equal(new Vector3(-12f, -15f, -18f), spine.limit.min, 1e-4f);
+                    // Unspecified skeleton was generated.
+                    Assert.True(desc.skeleton.Length >= 15);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(avatar);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+            }
+        }
+
+        [Fact]
+        public void DummyUnskinnedRequiredBoneSucceedsOnRetryPass()
+        {
+            var root = BuildStandardHumanHierarchy();
+            var mesh = new Mesh { name = "PartialSkin" };
+            try
+            {
+                // Skin every required bone EXCEPT intermediate required bone LeftLowerArm (whose
+                // child LeftHand IS skinned) so DiscoverModelBones marks LeftLowerArm as dummy
+                // (false). Pass 1 maps < 15 required bones and triggers the m_TreatDummyAsReal
+                // retry pass (which clears mapping and match cache and maps LeftLowerArm).
+                var skinnedNames = new[]
+                {
+                    "Hips", "Spine", "Chest", "UpperChest", "Neck", "Head",
+                    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+                    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+                    "LeftShoulder", "LeftUpperArm", "LeftHand",
+                    "RightShoulder", "RightUpperArm", "RightLowerArm", "RightHand",
+                };
+                var allTransforms = root.GetComponentsInChildren<Transform>();
+                var byName = allTransforms.ToDictionary(t => t.name, t => t);
+                var bones = skinnedNames.Select(n => byName[n]).ToArray();
+                var verts = new Vector3[bones.Length * 3];
+                var weights = new BoneWeight[verts.Length];
+                var tris = new int[verts.Length];
+                var bindposes = new Matrix4x4[bones.Length];
+                for (int i = 0; i < bones.Length; i++)
+                {
+                    var p = bones[i].position;
+                    verts[i * 3 + 0] = p;
+                    verts[i * 3 + 1] = p + new Vector3(0.01f, 0f, 0f);
+                    verts[i * 3 + 2] = p + new Vector3(0f, 0.01f, 0f);
+                    weights[i * 3 + 0] = weights[i * 3 + 1] = weights[i * 3 + 2] = new BoneWeight { boneIndex0 = i, weight0 = 1f };
+                    tris[i * 3 + 0] = i * 3 + 0;
+                    tris[i * 3 + 1] = i * 3 + 1;
+                    tris[i * 3 + 2] = i * 3 + 2;
+                    bindposes[i] = bones[i].worldToLocalMatrix * root.transform.localToWorldMatrix;
+                }
+                mesh.vertices = verts;
+                mesh.triangles = tris;
+                mesh.boneWeights = weights;
+                mesh.bindposes = bindposes;
+
+                var body = new GameObject("Body");
+                body.transform.SetParent(root.transform, false);
+                var smr = body.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMesh = mesh;
+                smr.bones = bones;
+                smr.rootBone = byName["Hips"];
+
+                var avatar = DeserializeModelHumanoidAvatar(root, autoGenerate: true);
+                try
+                {
+                    Assert.True(avatar.isValid);
+                    Assert.True(avatar.isHuman);
+                    var mapped = avatar.humanDescription.human.ToDictionary(h => h.humanName, h => h.boneName);
+                    Assert.Equal("LeftLowerArm", mapped["LeftLowerArm"]);
+                    Assert.Equal("Hips", mapped["Hips"]);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(avatar);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(root);
+            }
+        }
+
+        [Fact]
+        public void APoseRigEnforcesTPoseRotationsAndRetargetsAnimation()
+        {
+            var root = BuildStandardHumanHierarchy();
+            try
+            {
+                // Angle both arms 45 degrees downward into an A-pose.
+                var all = root.GetComponentsInChildren<Transform>().ToDictionary(t => t.name, t => t);
+                all["LeftUpperArm"].localRotation = Quaternion.Euler(0f, 0f, 45f);
+                all["RightUpperArm"].localRotation = Quaternion.Euler(0f, 0f, -45f);
+                var origLeftRot = all["LeftUpperArm"].localRotation;
+                var origRightRot = all["RightUpperArm"].localRotation;
+
+                var avatar = DeserializeModelHumanoidAvatar(root, autoGenerate: true);
+                try
+                {
+                    Assert.True(avatar.isValid);
+                    Assert.True(avatar.isHuman);
+                    var skelByName = avatar.humanDescription.skeleton.ToDictionary(s => s.name, s => s);
+                    // Control: EnforceTPose must rotate the A-pose upper arms back toward T-pose
+                    // (significantly different from the 45-degree A-pose rest rotation).
+                    Assert.True(Quaternion.Angle(origLeftRot, skelByName["LeftUpperArm"].rotation) > 25f);
+                    Assert.True(Quaternion.Angle(origRightRot, skelByName["RightUpperArm"].rotation) > 25f);
+                    Assert.True(Quaternion.Angle(Quaternion.identity, skelByName["LeftUpperArm"].rotation) < 15f);
+                    Assert.True(Quaternion.Angle(Quaternion.identity, skelByName["RightUpperArm"].rotation) < 15f);
+                    // Virtual tree must leave the source hierarchy untouched.
+                    Near.Equal(origLeftRot, all["LeftUpperArm"].localRotation, 1e-6f);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(avatar);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
             }
         }
     }
