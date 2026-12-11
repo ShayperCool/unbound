@@ -209,6 +209,7 @@ pub struct Presenter {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     view_format: wgpu::TextureFormat,
+    overlay_format: wgpu::TextureFormat,
     present_mode: PresentMode,
     surface_dirty: bool,
     /// On Wayland, windows must present at least once before they are shown.
@@ -256,15 +257,12 @@ impl Presenter {
             .context("creating wgpu window surface")?;
         let caps = surface.get_capabilities(&resources.adapter);
         let format = select_surface_format(&caps.formats)?;
-        let view_format = format.add_srgb_suffix();
-        let linear_format = format.remove_srgb_suffix();
-        let mut view_formats = Vec::new();
-        if view_format != format {
-            view_formats.push(view_format);
-        }
-        if linear_format != format && linear_format != view_format {
-            view_formats.push(linear_format);
-        }
+        let (view_format, overlay_format) =
+            surface_views(format, resources.adapter.get_downlevel_capabilities().flags);
+        let view_formats = [view_format, overlay_format]
+            .into_iter()
+            .filter(|f| *f != format)
+            .collect();
         let wgpu_present_mode = resolve_present_mode(present_mode, &caps.present_modes);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -292,6 +290,7 @@ impl Presenter {
             surface,
             config,
             view_format,
+            overlay_format,
             present_mode,
             surface_dirty: false,
             needs_initial_present: true,
@@ -436,7 +435,7 @@ impl Presenter {
     /// Non-sRGB surface view format preferred by `egui_wgpu` so UI colors and already-gamma-encoded
     /// viewport blits present with exact 1:1 sRGB values and no double-gamma washout.
     pub fn overlay_format(&self) -> wgpu::TextureFormat {
-        self.config.format.remove_srgb_suffix()
+        self.overlay_format
     }
 
     /// Blits a presented engine frame into an arbitrary render target view with exact color-space
@@ -631,8 +630,7 @@ impl Presenter {
             let surface_texture = self.acquire_surface_texture();
             self.last_present_attempt = Some(Instant::now());
             if let Some(surface_texture) = surface_texture {
-                let overlay_format = surface_texture.texture.format().remove_srgb_suffix();
-                self.view_format = surface_texture.texture.format().add_srgb_suffix();
+                let overlay_format = self.overlay_format;
                 let view = surface_texture
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor {
@@ -757,8 +755,7 @@ impl Presenter {
         let Some(surface_texture) = surface_texture else {
             return;
         };
-        let view_format = surface_texture.texture.format().add_srgb_suffix();
-        self.view_format = view_format;
+        let view_format = self.view_format;
         let view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor {
@@ -911,6 +908,19 @@ impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
         self.presenter
             .blit_presented_into(frame, encoder, target_view, target_size, target_format);
         true
+    }
+}
+
+// OpenGL can support texture views without supporting alternate surface views.
+// The presenter and egui both choose their transfer function from the actual target.
+fn surface_views(
+    format: wgpu::TextureFormat,
+    flags: wgpu::DownlevelFlags,
+) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
+    if flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS) {
+        (format.add_srgb_suffix(), format.remove_srgb_suffix())
+    } else {
+        (format, format)
     }
 }
 
@@ -1276,6 +1286,18 @@ fn presentation_rect(output: (u32, u32), screen: (u32, u32), fixed: bool) -> [f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_respects_surface_view_support() {
+        use wgpu::{DownlevelFlags as F, TextureFormat::*};
+        for fmt in [Rgba8UnormSrgb, Rgba8Unorm] {
+            assert_eq!(surface_views(fmt, F::VIEW_FORMATS), (fmt, fmt));
+            assert_eq!(
+                surface_views(fmt, F::SURFACE_VIEW_FORMATS),
+                (Rgba8UnormSrgb, Rgba8Unorm)
+            );
+        }
+    }
 
     /// A read-back window image is its rows without their padding, BGRA or RGBA as RGBA, opaque;
     /// another format is refused.
