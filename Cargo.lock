@@ -4988,6 +4988,7 @@ dependencies = [
  "symphonia",
  "tracing",
  "unbound-assets",
+ "unbound-bundle",
  "unbound-compat",
  "unbound-graphics",
  "unbound-plugin-api",

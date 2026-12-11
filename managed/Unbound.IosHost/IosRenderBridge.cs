@@ -307,6 +307,7 @@ namespace Unbound.IosHost
         static Camera[] s_CameraScratch = new Camera[8];
         static Camera[] s_OffscreenCameraScratch = new Camera[4];
         static readonly List<Renderer> s_ActiveRenderers = new(256);
+        static readonly List<SkinnedMeshRenderer> s_SkinnedBatchScratch = new(32);
         static readonly List<Mesh> s_DirtyMeshesThisFrame = new(64);
         static readonly List<DrawEntry> s_OpaqueDraws = new(64);
         static readonly List<DrawEntry> s_TransparentDraws = new(256);
@@ -1019,7 +1020,23 @@ namespace Unbound.IosHost
 
             s_OpaqueDraws.Clear();
             s_TransparentDraws.Clear();
+            s_SkinnedBatchScratch.Clear();
             int seq = 0;
+
+            // Pre-pass: hydrate deferred model meshes and batch-skin visible SkinnedMeshRenderers.
+            for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
+            {
+                var r = s_ActiveRenderers[ri];
+                if (r is not SkinnedMeshRenderer smr) continue;
+                if ((mask & (1 << smr.m_GameObject.m_Layer)) == 0) continue;
+                var mesh = smr.sharedMesh;
+                if (mesh == null) continue;
+                if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+                if (smr.NeedsSkinForCurrentPass)
+                    s_SkinnedBatchScratch.Add(smr);
+            }
+            if (s_SkinnedBatchScratch.Count > 0)
+                SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_SkinnedBatchScratch));
 
             for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
             {
@@ -1055,13 +1072,17 @@ namespace Unbound.IosHost
                     var mf = mr.m_GameObject.GetComponent<MeshFilter>();
                     var mesh = mf != null ? mf.sharedMesh : null;
                     if (mesh == null) continue;
-                    EnqueueMeshRendererDraws(mr, mesh, mr.m_Materials, mr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+                    EnqueueMeshRendererDraws(mr, mesh, mr.transform.localToWorldMatrix, mr.m_Materials, mr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
                 }
                 else if (r is SkinnedMeshRenderer smr)
                 {
-                    var mesh = smr.sharedMesh;
-                    if (mesh == null) continue;
-                    EnqueueMeshRendererDraws(smr, mesh, smr.m_Materials, smr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    var srcMesh = smr.sharedMesh;
+                    if (srcMesh == null) continue;
+                    if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
+                    var drawMesh = smr.DrawGeometry(out var drawModel);
+                    if (drawMesh == null) continue;
+                    EnqueueMeshRendererDraws(smr, drawMesh, drawModel, smr.m_Materials, smr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
                 }
                 else if (r is ParticleSystemRenderer psr)
                 {
@@ -1263,6 +1284,7 @@ namespace Unbound.IosHost
         static void EnqueueMeshRendererDraws(
             Renderer renderer,
             Mesh mesh,
+            Matrix4x4 model,
             Material[] mats,
             Material fallbackMat,
             Camera cam,
@@ -1277,7 +1299,6 @@ namespace Unbound.IosHost
             int iid = mesh.GetInstanceID();
             bool isPacked = s_PackedMeshPathsByInstanceId.ContainsKey(iid);
             int subCount = isPacked ? 1 : Math.Max(1, mesh.m_SubMeshes.Count);
-            var model = renderer.transform.localToWorldMatrix;
             float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
             int matLen = mats != null ? mats.Length : 0;
 
