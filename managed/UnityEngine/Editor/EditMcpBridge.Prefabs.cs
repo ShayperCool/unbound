@@ -303,6 +303,19 @@ namespace Unbound.Runtime
             }
         }
 
+        static void RequireTargetBelongsToPrefabInstance(Object targetObj, GameObject instanceRoot)
+        {
+            var go = targetObj as GameObject ?? (targetObj as Component)?.gameObject;
+            if (go == null || go.m_Destroyed)
+                throw new McpError("invalid_argument", $"Target '{targetObj?.name}' is not a valid scene object in prefab instance '{instanceRoot.name}'.");
+            for (var t = go.transform; t != null; t = t.parent)
+            {
+                if (ReferenceEquals(t.gameObject, instanceRoot))
+                    return;
+            }
+            throw new McpError("invalid_argument", $"Target '{targetObj.name}' does not belong to prefab instance '{instanceRoot.name}'.");
+        }
+
         static JsonNode HandlePrefabOverrideApply(JsonElement args)
         {
             RequireEditMode("prefab_override_apply");
@@ -323,12 +336,18 @@ namespace Unbound.Runtime
             if (!string.IsNullOrEmpty(propPath) && string.IsNullOrEmpty(targetId))
                 throw new McpError("invalid_argument", "'propertyPath' requires 'targetId'.");
 
+            Object targetObj = null;
+            if (!string.IsNullOrEmpty(targetId))
+            {
+                targetObj = RequireObject(targetId, "targetId");
+                RequireTargetBelongsToPrefabInstance(targetObj, root);
+            }
+
             int undoGroup = BeginToolUndo(args, $"Apply Prefab Overrides {root.name}");
             try
             {
-                if (!string.IsNullOrEmpty(targetId) && !string.IsNullOrEmpty(propPath))
+                if (targetObj != null && !string.IsNullOrEmpty(propPath))
                 {
-                    var targetObj = RequireObject(targetId, "targetId");
                     using var so = new SerializedObject(targetObj);
                     so.Update();
                     var prop = so.FindProperty(propPath);
@@ -336,9 +355,16 @@ namespace Unbound.Runtime
                         throw new McpError("not_found", $"Property '{propPath}' not found on target '{targetId}'.");
                     PrefabUtility.ApplyPropertyOverride(prop, assetPath, InteractionMode.UserAction);
                 }
-                else if (!string.IsNullOrEmpty(targetId))
+                else if (targetObj is Component addedComp && PrefabUtility.IsAddedComponentOverride(addedComp))
                 {
-                    var targetObj = RequireObject(targetId, "targetId");
+                    PrefabUtility.ApplyAddedComponent(addedComp, assetPath, InteractionMode.UserAction);
+                }
+                else if (targetObj is GameObject addedGo && PrefabUtility.IsAddedGameObjectOverride(addedGo))
+                {
+                    PrefabUtility.ApplyAddedGameObject(addedGo, assetPath, InteractionMode.UserAction);
+                }
+                else if (targetObj != null)
+                {
                     PrefabUtility.ApplyObjectOverride(targetObj, assetPath, InteractionMode.UserAction);
                 }
                 else
@@ -375,12 +401,18 @@ namespace Unbound.Runtime
             if (!string.IsNullOrEmpty(propPath) && string.IsNullOrEmpty(targetId))
                 throw new McpError("invalid_argument", "'propertyPath' requires 'targetId'.");
 
+            Object targetObj = null;
+            if (!string.IsNullOrEmpty(targetId))
+            {
+                targetObj = RequireObject(targetId, "targetId");
+                RequireTargetBelongsToPrefabInstance(targetObj, root);
+            }
+
             int undoGroup = BeginToolUndo(args, $"Revert Prefab Overrides {root.name}");
             try
             {
-                if (!string.IsNullOrEmpty(targetId) && !string.IsNullOrEmpty(propPath))
+                if (targetObj != null && !string.IsNullOrEmpty(propPath))
                 {
-                    var targetObj = RequireObject(targetId, "targetId");
                     using var so = new SerializedObject(targetObj);
                     so.Update();
                     var prop = so.FindProperty(propPath);
@@ -388,9 +420,16 @@ namespace Unbound.Runtime
                         throw new McpError("not_found", $"Property '{propPath}' not found on target '{targetId}'.");
                     PrefabUtility.RevertPropertyOverride(prop, InteractionMode.UserAction);
                 }
-                else if (!string.IsNullOrEmpty(targetId))
+                else if (targetObj is Component addedComp && PrefabUtility.IsAddedComponentOverride(addedComp))
                 {
-                    var targetObj = RequireObject(targetId, "targetId");
+                    PrefabUtility.RevertAddedComponent(addedComp, InteractionMode.UserAction);
+                }
+                else if (targetObj is GameObject addedGo && PrefabUtility.IsAddedGameObjectOverride(addedGo))
+                {
+                    PrefabUtility.RevertAddedGameObject(addedGo, InteractionMode.UserAction);
+                }
+                else if (targetObj != null)
+                {
                     PrefabUtility.RevertObjectOverride(targetObj, InteractionMode.UserAction);
                 }
                 else

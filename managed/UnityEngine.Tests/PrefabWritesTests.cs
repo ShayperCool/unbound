@@ -2426,20 +2426,20 @@ namespace UnityEngine.Tests
             long trFid = PrefabAssets.IdOf(depFile, depRoot.transform);
             long holderFid = PrefabAssets.IdOf(depFile, depRoot.GetComponent<PrefabTestHolder>());
 
-            // Add existing AudioSource (non-Writable engine component), OffMeshLink (ReadSerialized without CopyFrom),
+            // Add existing AudioReverbZone (non-Writable engine component with CopyFrom), OffMeshLink (ReadSerialized without CopyFrom),
             // and A(0)->MoveX, B(1) hierarchy.
-            AudioSource depAudio;
+            AudioReverbZone depZone;
             UnityEngine.AI.OffMeshLink depLink;
             GameObject depA, depB, depMoveX;
             using (ObjectRegistry.AsAssets())
             {
-                depAudio = (AudioSource)ComponentFactory.Create(typeof(AudioSource), depRoot, deserializing: true);
-                depAudio.IsPersistentAsset = true;
-                depAudio.m_Pitch = 2.5f; // unsaved edit (disk value is 1.25f)
-                depAudio.m_Volume = 0.9f;
-                depAudio.m_Loop = false;
-                depAudio.m_Enabled = false;
-                depRoot.m_Components.Add(depAudio);
+                depZone = (AudioReverbZone)ComponentFactory.Create(typeof(AudioReverbZone), depRoot, deserializing: true);
+                depZone.IsPersistentAsset = true;
+                depZone.m_MinDistance = 12.5f; // unsaved edit (disk value is 5f)
+                depZone.m_MaxDistance = 40f;
+                depZone.m_DecayTime = 3.5f;
+                depZone.m_Enabled = false;
+                depRoot.m_Components.Add(depZone);
 
                 depLink = (UnityEngine.AI.OffMeshLink)ComponentFactory.Create(typeof(UnityEngine.AI.OffMeshLink), depRoot, deserializing: true);
                 depLink.IsPersistentAsset = true;
@@ -2463,16 +2463,16 @@ namespace UnityEngine.Tests
                 depB.m_Transform = trB; depB.m_Components.Add(trB);
                 trB.SetParentRaw(depRoot.transform);
             }
-            depFile.Objects[8001] = depAudio;
+            depFile.Objects[8001] = depZone;
             depFile.Objects[8011] = depLink;
             depFile.Objects[8002] = depA; depFile.Objects[8003] = depA.transform;
             depFile.Objects[8004] = depMoveX; depFile.Objects[8005] = depMoveX.transform;
             depFile.Objects[8006] = depB; depFile.Objects[8007] = depB.transform;
-            int audioId = depAudio.GetInstanceID();
+            int zoneId = depZone.GetInstanceID();
             int moveXId = depMoveX.GetInstanceID();
 
-            // Fresh expansion: AudioSource reverted (pitch=1.25, volume=0.4, loop=true, enabled=true),
-            // MoveX moved from A(0) -> B(1), plus a brand-new child Sfx with AudioSource (volume=0.25, pitch=1.5, loop=true)
+            // Fresh expansion: AudioReverbZone reverted (minDistance=5, maxDistance=25, decayTime=1.8, enabled=true),
+            // MoveX moved from A(0) -> B(1), plus a brand-new child Sfx with AudioReverbZone (minDistance=2, maxDistance=18, decayTime=2.2)
             // and a DontSaveInEditor child with PostprocessAnswer.
             var fresh = new LoadedFile { Path = depFile.Path, Guid = depFile.Guid, PostprocessAnswer = "updated-post" };
             GameObject fRoot;
@@ -2485,10 +2485,10 @@ namespace UnityEngine.Tests
                 var fHolder = (PrefabTestHolder)ComponentFactory.Create(typeof(PrefabTestHolder), fRoot, deserializing: true);
                 fHolder.IsPersistentAsset = true; fRoot.m_Components.Add(fHolder);
 
-                var fAudio = (AudioSource)ComponentFactory.Create(typeof(AudioSource), fRoot, deserializing: true);
-                fAudio.IsPersistentAsset = true;
-                fAudio.m_Pitch = 1.25f; fAudio.m_Volume = 0.4f; fAudio.m_Loop = true; fAudio.m_Enabled = true;
-                fRoot.m_Components.Add(fAudio);
+                var fZone = (AudioReverbZone)ComponentFactory.Create(typeof(AudioReverbZone), fRoot, deserializing: true);
+                fZone.IsPersistentAsset = true;
+                fZone.m_MinDistance = 5f; fZone.m_MaxDistance = 25f; fZone.m_DecayTime = 1.8f; fZone.m_Enabled = true;
+                fRoot.m_Components.Add(fZone);
 
                 var fLink = (UnityEngine.AI.OffMeshLink)ComponentFactory.Create(typeof(UnityEngine.AI.OffMeshLink), fRoot, deserializing: true);
                 fLink.IsPersistentAsset = true;
@@ -2513,10 +2513,10 @@ namespace UnityEngine.Tests
                 fSfx.SetHideFlagsQuietly(HideFlags.DontSaveInEditor);
                 var fTrSfx = (Transform)ComponentFactory.Create(typeof(Transform), fSfx, deserializing: true);
                 fTrSfx.IsPersistentAsset = true; fSfx.m_Transform = fTrSfx; fSfx.m_Components.Add(fTrSfx);
-                var fSfxAudio = (AudioSource)ComponentFactory.Create(typeof(AudioSource), fSfx, deserializing: true);
-                fSfxAudio.IsPersistentAsset = true;
-                fSfxAudio.m_Volume = 0.25f; fSfxAudio.m_Pitch = 1.5f; fSfxAudio.m_Loop = true;
-                fSfx.m_Components.Add(fSfxAudio);
+                var fSfxZone = (AudioReverbZone)ComponentFactory.Create(typeof(AudioReverbZone), fSfx, deserializing: true);
+                fSfxZone.IsPersistentAsset = true;
+                fSfxZone.m_MinDistance = 2f; fSfxZone.m_MaxDistance = 18f; fSfxZone.m_DecayTime = 2.2f;
+                fSfx.m_Components.Add(fSfxZone);
                 fTrSfx.SetParentRaw(fTr);
 
                 fresh.MainObject = fRoot;
@@ -2524,12 +2524,12 @@ namespace UnityEngine.Tests
                 fresh.Objects[rootFid] = fRoot;
                 fresh.Objects[trFid] = fTr;
                 fresh.Objects[holderFid] = fHolder;
-                fresh.Objects[8001] = fAudio;
+                fresh.Objects[8001] = fZone;
                 fresh.Objects[8011] = fLink;
                 fresh.Objects[8002] = fA; fresh.Objects[8003] = fTrA;
                 fresh.Objects[8004] = fMoveX; fresh.Objects[8005] = fTrX;
                 fresh.Objects[8006] = fB; fresh.Objects[8007] = fTrB;
-                fresh.Objects[8008] = fSfx; fresh.Objects[8009] = fTrSfx; fresh.Objects[8010] = fSfxAudio;
+                fresh.Objects[8008] = fSfx; fresh.Objects[8009] = fTrSfx; fresh.Objects[8010] = fSfxZone;
             }
 
             List<string> warnings;
@@ -2543,22 +2543,22 @@ namespace UnityEngine.Tests
             }
             Assert.Contains(warnings, w => w.Contains("OffMeshLink has no CopyFrom override"));
 
-            // Kept AudioSource reverted all fields + enabled while preserving InstanceID.
-            Assert.Equal(audioId, depAudio.GetInstanceID());
-            Assert.Equal(1.25f, depAudio.pitch);
-            Assert.Equal(0.4f, depAudio.volume);
-            Assert.True(depAudio.loop);
-            Assert.True(depAudio.enabled);
+            // Kept AudioReverbZone reverted all fields + enabled while preserving InstanceID.
+            Assert.Equal(zoneId, depZone.GetInstanceID());
+            Assert.Equal(5f, depZone.minDistance);
+            Assert.Equal(25f, depZone.maxDistance);
+            Assert.Equal(1.8f, depZone.decayTime);
+            Assert.True(depZone.enabled);
 
-            // Newly propagated Sfx AudioSource retained all fields and HideFlags.DontSaveInEditor.
+            // Newly propagated Sfx AudioReverbZone retained all fields and HideFlags.DontSaveInEditor.
             var sfxGo = depRoot.transform.Find("Sfx")?.gameObject;
             Assert.NotNull(sfxGo);
             Assert.Equal(HideFlags.DontSaveInEditor, sfxGo.hideFlags);
-            var sfxAud = sfxGo.GetComponent<AudioSource>();
-            Assert.NotNull(sfxAud);
-            Assert.Equal(0.25f, sfxAud.volume);
-            Assert.Equal(1.5f, sfxAud.pitch);
-            Assert.True(sfxAud.loop);
+            var sfxZone = sfxGo.GetComponent<AudioReverbZone>();
+            Assert.NotNull(sfxZone);
+            Assert.Equal(2f, sfxZone.minDistance);
+            Assert.Equal(18f, sfxZone.maxDistance);
+            Assert.Equal(2.2f, sfxZone.decayTime);
             Assert.Equal("updated-post", depFile.PostprocessAnswer);
 
             // Reparented MoveX moved from A(0) -> B(1) without destroying or changing InstanceID.

@@ -371,12 +371,14 @@ namespace UnityEditor
             Action<PrefabInstances.Snapshot> edit,
             Object changed,
             InteractionMode mode,
-            string undoName)
+            string undoName,
+            Action afterMerge = null)
         {
             if (mode != InteractionMode.UserAction)
             {
                 removeStored();
                 Revert(data, edit, changed, mode);
+                afterMerge?.Invoke();
                 return;
             }
 
@@ -384,21 +386,32 @@ namespace UnityEditor
             var storedBefore = new List<(ObjectRef, string, string, ObjectRef)>(data.Stored);
             var refsBefore = new Dictionary<(long, string), Object>(data.ReferenceObjects);
             bool editedBefore = data.Edited;
+            var removedGoRefsBefore = new List<ObjectRef>(data.RemovedGameObjectRefs);
+            var conflictBefore = data.ConflictDroppedSources != null
+                ? new HashSet<(GameObject, long)>(data.ConflictDroppedSources)
+                : null;
 
             removeStored();
             var afterSnapshot = beforeSnapshot.Copy();
             edit(afterSnapshot);
             PrefabInstances.Merge(data, afterSnapshot.Copy());
+            afterMerge?.Invoke();
             Dirty(changed, mode);
 
             var storedAfter = new List<(ObjectRef, string, string, ObjectRef)>(data.Stored);
             var refsAfter = new Dictionary<(long, string), Object>(data.ReferenceObjects);
             bool editedAfter = data.Edited;
+            var removedGoRefsAfter = new List<ObjectRef>(data.RemovedGameObjectRefs);
+            var conflictAfter = data.ConflictDroppedSources != null
+                ? new HashSet<(GameObject, long)>(data.ConflictDroppedSources)
+                : null;
 
             void Swap(
                 List<(ObjectRef, string, string, ObjectRef)> stored,
                 Dictionary<(long, string), Object> refObjs,
                 bool edited,
+                List<ObjectRef> removedGoRefs,
+                HashSet<(GameObject, long)> conflictDropped,
                 PrefabInstances.Snapshot overrides)
             {
                 data.Stored.Clear();
@@ -406,15 +419,50 @@ namespace UnityEditor
                 data.ReferenceObjects.Clear();
                 foreach (var kv in refObjs) data.ReferenceObjects[kv.Key] = kv.Value;
                 data.Edited = edited;
+                data.RemovedGameObjectRefs.Clear();
+                data.RemovedGameObjectRefs.AddRange(removedGoRefs);
+                data.ConflictDroppedSources = conflictDropped != null ? new HashSet<(GameObject, long)>(conflictDropped) : null;
+
+                // Destroy live counterparts of components/GameObjects that are marked removed in `overrides`
+                // before merging so Undo of a RevertRemovedComponent/RevertPrefabInstance removes them cleanly.
+                if (overrides.Removed.Count > 0 || overrides.RemovedGameObjects.Count > 0)
+                {
+                    Destruction.SuppressPrefabRemovedTracking++;
+                    try
+                    {
+                        foreach (var o in PrefabInstances.ObjectsOf(data))
+                        {
+                            if (o == null || o.m_Destroyed) continue;
+                            var source = PrefabLinks.Source(o);
+                            if (source is Component sc && overrides.Removed.Contains(sc))
+                                Object.DestroyImmediate(o);
+                            else if (source is GameObject sgo && overrides.RemovedGameObjects.Contains(sgo))
+                                Object.DestroyImmediate(o);
+                        }
+                    }
+                    finally
+                    {
+                        Destruction.SuppressPrefabRemovedTracking--;
+                    }
+                }
+
                 PrefabInstances.Merge(data, overrides.Copy());
+                foreach (var o in PrefabInstances.ObjectsOf(data))
+                {
+                    if (o is MonoBehaviour mb && !mb.m_Destroyed)
+                    {
+                        if (overrides.Values.ContainsKey(mb)) PrefabRecords.Record(mb);
+                        else PrefabRecords.Drop(mb);
+                    }
+                }
                 PrefabInstances.Record(data);
                 Dirty(changed, mode);
             }
 
             Undo.RegisterOperation(
                 undoName,
-                () => Swap(storedBefore, refsBefore, editedBefore, beforeSnapshot),
-                () => Swap(storedAfter, refsAfter, editedAfter, afterSnapshot));
+                () => Swap(storedBefore, refsBefore, editedBefore, removedGoRefsBefore, conflictBefore, beforeSnapshot),
+                () => Swap(storedAfter, refsAfter, editedAfter, removedGoRefsAfter, conflictAfter, afterSnapshot));
         }
 
         public static void RevertPropertyOverride(SerializedProperty instanceProperty, InteractionMode action)
@@ -484,7 +532,13 @@ namespace UnityEditor
             if (assetComponent == null) throw new ArgumentNullException(nameof(assetComponent));
             var data = RequireInstance(instanceGameObject);
             ObjectChangeEvents.NoteProperties(instanceGameObject);
-            Revert(data, s => s.Removed.Remove(assetComponent), instanceGameObject, action);
+            RevertWithUndo(
+                data,
+                () => { },
+                s => s.Removed.Remove(assetComponent),
+                instanceGameObject,
+                action,
+                "Revert Removed Component");
             // Measured: the component made again is published as a created object of no asset.
             if (PrefabInstances.Counterpart(instanceGameObject, assetComponent, data) is Component made)
                 ObjectChangeEvents.Note(ObjectChangeKind.CreateAssetObject, new CreateAssetObjectEventArgs(default, made.GetInstanceID(), default));
@@ -527,9 +581,12 @@ namespace UnityEditor
                 },
                 instanceRoot,
                 action,
-                "Revert Prefab Instance");
-            data.RemovedGameObjectRefs.Clear();
-            data.ConflictDroppedSources?.Clear();
+                "Revert Prefab Instance",
+                afterMerge: () =>
+                {
+                    data.RemovedGameObjectRefs.Clear();
+                    data.ConflictDroppedSources?.Clear();
+                });
             var root = PrefabInstances.RootOf(data);
             if (root != null)
                 ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy, new ChangeGameObjectStructureHierarchyEventArgs(root.GetInstanceID(), root.scene));

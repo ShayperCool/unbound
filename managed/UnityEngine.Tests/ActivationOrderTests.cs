@@ -2649,11 +2649,11 @@ RectTransform:
   m_GameObject: {fileID: 100}
   m_Children: []
   m_Father: {fileID: 0}
---- !u!82 &102
-AudioSource:
+--- !u!167 &102
+AudioReverbZone:
   m_GameObject: {fileID: 100}
   m_Enabled: 1
-  m_Volume: 0.5
+  m_MinDistance: 10
 --- !u!1 &200
 GameObject:
   m_Component:
@@ -2667,11 +2667,11 @@ RectTransform:
   m_GameObject: {fileID: 200}
   m_Children: []
   m_Father: {fileID: 0}
---- !u!82 &202
-AudioSource:
+--- !u!167 &202
+AudioReverbZone:
   m_GameObject: {fileID: 200}
   m_Enabled: 1
-  m_Volume: 0.5
+  m_MinDistance: 10
 --- !u!143 &203
 CharacterController:
   m_GameObject: {fileID: 200}
@@ -2689,16 +2689,16 @@ CharacterController:
             SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
             var first = scene.Roots[0];
             var second = scene.Roots[1];
-            var survivingSrc = second.GetComponent<AudioSource>();
+            var survivingZone = second.GetComponent<AudioReverbZone>();
             var cc = second.GetComponent<CharacterController>();
             switch (mode)
             {
                 case "delete-one-clean":
-                    Object.DestroyImmediate(first.GetComponent<AudioSource>());
+                    Object.DestroyImmediate(first.GetComponent<AudioReverbZone>());
                     break;
                 case "delete-one-edit-survivor":
-                    Object.DestroyImmediate(first.GetComponent<AudioSource>());
-                    survivingSrc.volume = 0.8f;
+                    Object.DestroyImmediate(first.GetComponent<AudioReverbZone>());
+                    survivingZone.minDistance = 25f;
                     break;
                 case "reorder":
                     second.transform.SetAsFirstSibling();
@@ -2713,7 +2713,7 @@ CharacterController:
             bool shouldReload = mode != "delete-one-edit-survivor";
             Assert.Equal(shouldReload, second == null);
             if (mode == "delete-one-edit-survivor")
-                Assert.Equal(0.8f, survivingSrc.volume, 3);
+                Assert.Equal(25f, survivingZone.minDistance, 3);
             else if (mode == "toggle-collider-enabled")
             {
                 var reloadedSecond = GameObject.Find("Second");
@@ -3006,7 +3006,7 @@ CanvasRenderer:
             var go = new GameObject("UnfiledRoot");
             try
             {
-                go.AddComponent<AudioSource>();
+                go.AddComponent<AudioReverbZone>();
                 var snapA = EditorSession.CaptureEditModeSnapshot(scene);
                 var snapB = EditorSession.CaptureEditModeSnapshot(scene);
                 Assert.True(snapA.HasUnfiledKept);

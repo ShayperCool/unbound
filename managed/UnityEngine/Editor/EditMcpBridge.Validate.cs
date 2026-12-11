@@ -18,15 +18,6 @@ namespace Unbound.Runtime
             @"guid:\s*([0-9a-fA-F]{32})\b",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-        static readonly HashSet<string> s_YamlTextAssetExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ".unity", ".prefab", ".mat", ".asset", ".controller", ".overrideController",
-            ".anim", ".playable", ".renderTexture", ".lighting", ".mask", ".mixer",
-            ".physicMaterial", ".physicsMaterial2D", ".guiskin", ".fontsettings",
-            ".flare", ".cubemap", ".terrainlayer", ".spriteatlas", ".spriteatlasv2",
-            ".signal", ".preset", ".inputactions",
-        };
-
         sealed class ValidationCollector
         {
             internal readonly JsonArray Issues = new JsonArray();
@@ -130,7 +121,7 @@ namespace Unbound.Runtime
                     throw new McpError("not_found", $"Asset '{assetPath}' was not found.");
 
                 checkedTargets.Add(assetPath);
-                ScanYamlFileForDiagnostics(fullPath, assetPath, isStandaloneAsset: true, liveMissingScriptPaths: null, GuidAssetExists, ResolveGuid, collector);
+                ScanYamlFileForDiagnostics(fullPath, assetPath, isStandaloneAsset: true, liveMissingScriptPaths: null, liveMissingPrefabPaths: null, GuidAssetExists, ResolveGuid, collector);
 
                 bool checkBuild = GetBool(args, "checkBuildSettings") ?? false;
                 if (checkBuild && isScene)
@@ -162,11 +153,12 @@ namespace Unbound.Runtime
                 string sceneLabel = !string.IsNullOrEmpty(scene.Path) ? scene.Path : (scene.Name ?? "<Untitled>");
                 checkedTargets.Add(sceneLabel);
                 var liveMissingScriptPaths = new HashSet<string>(StringComparer.Ordinal);
+                var liveMissingPrefabPaths = new HashSet<string>(StringComparer.Ordinal);
 
                 foreach (var rootGo in scene.Roots)
                 {
                     if (rootGo == null || rootGo.m_Destroyed) continue;
-                    ValidateLiveGameObjectTree(rootGo, liveMissingScriptPaths, activeAudioListeners, activeEventSystems, collector);
+                    ValidateLiveGameObjectTree(rootGo, liveMissingScriptPaths, liveMissingPrefabPaths, activeAudioListeners, activeEventSystems, collector);
                 }
 
                 // For clean saved scenes on disk, also scan the scene YAML to catch broken external GUID references
@@ -175,7 +167,7 @@ namespace Unbound.Runtime
                 {
                     string fullPath = ResolveProjectFullPath(scene.Path);
                     if (File.Exists(fullPath))
-                        ScanYamlFileForDiagnostics(fullPath, scene.Path, isStandaloneAsset: false, liveMissingScriptPaths, GuidAssetExists, ResolveGuid, collector);
+                        ScanYamlFileForDiagnostics(fullPath, scene.Path, isStandaloneAsset: false, liveMissingScriptPaths, liveMissingPrefabPaths, GuidAssetExists, ResolveGuid, collector);
                 }
             }
 
@@ -285,6 +277,7 @@ namespace Unbound.Runtime
         static void ValidateLiveGameObjectTree(
             GameObject go,
             HashSet<string> liveMissingScriptPaths,
+            HashSet<string> liveMissingPrefabPaths,
             List<string> activeAudioListeners,
             List<string> activeEventSystems,
             ValidationCollector collector)
@@ -307,6 +300,7 @@ namespace Unbound.Runtime
 
             if (PrefabUtility.IsPrefabAssetMissing(go) && PrefabUtility.IsAnyPrefabInstanceRoot(go))
             {
+                liveMissingPrefabPaths.Add(goPath);
                 collector.Add(
                     "error",
                     "missing_prefab_asset",
@@ -372,7 +366,7 @@ namespace Unbound.Runtime
                 }
                 else if (c is Collider2D col2d)
                 {
-                    if (!IsValidPositiveScale2D(lossy))
+                    if (!IsValidNonZeroScale2D(lossy))
                     {
                         collector.Add(
                             "error",
@@ -380,7 +374,7 @@ namespace Unbound.Runtime
                             goPath,
                             col2d.GetType().Name,
                             "m_LocalScale",
-                            $"{col2d.GetType().Name} on '{goPath}' has zero or negative 2D world scale ({lossy.x:G4}, {lossy.y:G4}).");
+                            $"{col2d.GetType().Name} on '{goPath}' has zero or non-finite 2D world scale ({lossy.x:G4}, {lossy.y:G4}).");
                     }
                 }
 
@@ -439,31 +433,35 @@ namespace Unbound.Runtime
                 {
                     var childGo = tr.GetChild(i)?.gameObject;
                     if (childGo != null && !childGo.m_Destroyed)
-                        ValidateLiveGameObjectTree(childGo, liveMissingScriptPaths, activeAudioListeners, activeEventSystems, collector);
+                        ValidateLiveGameObjectTree(childGo, liveMissingScriptPaths, liveMissingPrefabPaths, activeAudioListeners, activeEventSystems, collector);
                 }
             }
         }
 
         static bool IsEventSystemType(Type t)
         {
-            if (t == null) return false;
-            return string.Equals(t.FullName, "UnityEngine.EventSystems.EventSystem", StringComparison.Ordinal)
-                || string.Equals(t.Name, "EventSystem", StringComparison.Ordinal);
+            for (var cur = t; cur != null; cur = cur.BaseType)
+            {
+                if (string.Equals(cur.FullName, "UnityEngine.EventSystems.EventSystem", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
         }
 
         static bool IsValidPositiveScale3D(Vector3 s) =>
             float.IsFinite(s.x) && float.IsFinite(s.y) && float.IsFinite(s.z)
             && s.x > 1e-6f && s.y > 1e-6f && s.z > 1e-6f;
 
-        static bool IsValidPositiveScale2D(Vector3 s) =>
+        static bool IsValidNonZeroScale2D(Vector3 s) =>
             float.IsFinite(s.x) && float.IsFinite(s.y)
-            && s.x > 1e-6f && s.y > 1e-6f;
+            && MathF.Abs(s.x) > 1e-6f && MathF.Abs(s.y) > 1e-6f;
 
         static void ScanYamlFileForDiagnostics(
             string fullPath,
             string assetPath,
             bool isStandaloneAsset,
             HashSet<string> liveMissingScriptPaths,
+            HashSet<string> liveMissingPrefabPaths,
             Func<string, bool> guidExists,
             Func<string, string> resolveGuid,
             ValidationCollector collector)
@@ -656,7 +654,7 @@ namespace Unbound.Runtime
                     else if (doc.ClassId is 58 or 60 or 61 or 68 or 70 && ownerId != 0)
                     {
                         var ws = WorldScaleOfGameObject(ownerId);
-                        if (!IsValidPositiveScale2D(ws))
+                        if (!IsValidNonZeroScale2D(ws))
                         {
                             collector.Add(
                                 "error",
@@ -664,13 +662,13 @@ namespace Unbound.Runtime
                                 ownerPath,
                                 compName,
                                 "m_LocalScale",
-                                $"{compName} on '{ownerPath}' has zero or negative 2D world scale ({ws.x:G4}, {ws.y:G4}).");
+                                $"{compName} on '{ownerPath}' has zero or non-finite 2D world scale ({ws.x:G4}, {ws.y:G4}).");
                         }
                     }
                 }
 
                 // Recursively inspect every external GUID reference in the document body.
-                ScanYNodeForMissingGuids(doc.Body, "", ownerPath, compName, doc.ClassId, guidExists, collector);
+                ScanYNodeForMissingGuids(doc.Body, "", ownerPath, compName, doc.ClassId, liveMissingPrefabPaths, guidExists, collector);
             }
 
             if (isStandaloneAsset)
@@ -710,6 +708,7 @@ namespace Unbound.Runtime
             string ownerPath,
             string componentName,
             int classId,
+            HashSet<string> liveMissingPrefabPaths,
             Func<string, bool> guidExists,
             ValidationCollector collector)
         {
@@ -727,6 +726,10 @@ namespace Unbound.Runtime
                             return;
                         if (string.Equals(fieldPath, "m_CorrespondingSourceObject", StringComparison.Ordinal)
                             || string.Equals(fieldPath, "m_PrefabAsset", StringComparison.Ordinal))
+                            return;
+
+                        if (string.Equals(fieldPath, "m_SourcePrefab", StringComparison.Ordinal)
+                            && liveMissingPrefabPaths != null && liveMissingPrefabPaths.Count > 0)
                             return;
 
                         string code = string.Equals(fieldPath, "m_SourcePrefab", StringComparison.Ordinal)
@@ -747,7 +750,7 @@ namespace Unbound.Runtime
                 {
                     string k = node.Keys[i];
                     string childPath = string.IsNullOrEmpty(fieldPath) ? k : $"{fieldPath}.{k}";
-                    ScanYNodeForMissingGuids(node.Values[i], childPath, ownerPath, componentName, classId, guidExists, collector);
+                    ScanYNodeForMissingGuids(node.Values[i], childPath, ownerPath, componentName, classId, liveMissingPrefabPaths, guidExists, collector);
                 }
             }
             else if (node.Kind == YKind.Seq)
@@ -755,7 +758,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < node.Items.Count; i++)
                 {
                     string childPath = $"{fieldPath}[{i}]";
-                    ScanYNodeForMissingGuids(node.Items[i], childPath, ownerPath, componentName, classId, guidExists, collector);
+                    ScanYNodeForMissingGuids(node.Items[i], childPath, ownerPath, componentName, classId, liveMissingPrefabPaths, guidExists, collector);
                 }
             }
         }
@@ -806,65 +809,65 @@ namespace Unbound.Runtime
 
             // Direct dependencies: combine AssetDatabase.GetDependencies (when ready) + raw YAML/meta GUID scan
             // so missing/dangling GUID references are also surfaced with exists=false.
-            var directByGuid = new Dictionary<string, (string Path, bool Exists)>(StringComparer.OrdinalIgnoreCase);
-            CollectDirectDependenciesForAsset(assetPath, rootGuid, ResolveGuidToPath, ResolvePathToGuid, directByGuid);
+            var directByKey = new Dictionary<string, (string Guid, string Path, bool Exists)>(StringComparer.OrdinalIgnoreCase);
+            CollectDirectDependenciesForAsset(assetPath, rootGuid, ResolveGuidToPath, ResolvePathToGuid, directByKey);
 
             var directArr = new JsonArray();
-            var directSorted = new List<KeyValuePair<string, (string Path, bool Exists)>>(directByGuid);
-            directSorted.Sort((a, b) => string.CompareOrdinal(a.Value.Path + "|" + a.Key, b.Value.Path + "|" + b.Key));
+            var directSorted = new List<(string Guid, string Path, bool Exists)>(directByKey.Values);
+            directSorted.Sort((a, b) => string.CompareOrdinal(a.Path + "|" + a.Guid, b.Path + "|" + b.Guid));
             bool directTruncated = false;
-            foreach (var kv in directSorted)
+            foreach (var dep in directSorted)
             {
                 if (directArr.Count >= maxResults) { directTruncated = true; break; }
-                directArr.Add(BuildDependencyEntryJson(kv.Key, kv.Value.Path, kv.Value.Exists));
+                directArr.Add(BuildDependencyEntryJson(dep.Guid, dep.Path, dep.Exists));
             }
 
-            // Recursive traversal (BFS, cycle-safe)
-            var allByGuid = new Dictionary<string, (string Path, bool Exists)>(directByGuid, StringComparer.OrdinalIgnoreCase);
-            bool depsTruncated = false;
-            if (recursive)
+            // Recursive traversal (BFS, cycle-safe, stops cleanly at maxResults)
+            var allByKey = new Dictionary<string, (string Guid, string Path, bool Exists)>(directByKey, StringComparer.OrdinalIgnoreCase);
+            bool depsTruncated = allByKey.Count > maxResults;
+            if (recursive && !depsTruncated)
             {
                 var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (!string.IsNullOrEmpty(rootGuid)) visited.Add(rootGuid);
                 var queue = new Queue<(string Guid, string Path)>();
-                foreach (var kv in directByGuid)
+                foreach (var kv in directByKey)
                 {
                     if (kv.Value.Exists && !string.IsNullOrEmpty(kv.Value.Path) && visited.Add(kv.Key))
-                        queue.Enqueue((kv.Key, kv.Value.Path));
+                        queue.Enqueue((kv.Value.Guid, kv.Value.Path));
                 }
 
-                var stepMap = new Dictionary<string, (string Path, bool Exists)>(StringComparer.OrdinalIgnoreCase);
-                while (queue.Count > 0 && allByGuid.Count < maxResults + 1)
+                var stepMap = new Dictionary<string, (string Guid, string Path, bool Exists)>(StringComparer.OrdinalIgnoreCase);
+                while (queue.Count > 0 && !depsTruncated)
                 {
                     var (curGuid, curPath) = queue.Dequeue();
                     stepMap.Clear();
                     CollectDirectDependenciesForAsset(curPath, curGuid, ResolveGuidToPath, ResolvePathToGuid, stepMap);
                     foreach (var kv in stepMap)
                     {
-                        if (!string.IsNullOrEmpty(rootGuid) && string.Equals(kv.Key, rootGuid, StringComparison.OrdinalIgnoreCase))
+                        if (!string.IsNullOrEmpty(rootGuid) && string.Equals(kv.Value.Guid, rootGuid, StringComparison.OrdinalIgnoreCase))
                             continue;
-                        if (!allByGuid.ContainsKey(kv.Key))
+                        if (!allByKey.ContainsKey(kv.Key))
                         {
-                            if (allByGuid.Count >= maxResults)
+                            if (allByKey.Count >= maxResults)
                             {
                                 depsTruncated = true;
                                 break;
                             }
-                            allByGuid[kv.Key] = kv.Value;
+                            allByKey[kv.Key] = kv.Value;
                         }
-                        if (kv.Value.Exists && !string.IsNullOrEmpty(kv.Value.Path) && visited.Add(kv.Key))
-                            queue.Enqueue((kv.Key, kv.Value.Path));
+                        if (!depsTruncated && kv.Value.Exists && !string.IsNullOrEmpty(kv.Value.Path) && visited.Add(kv.Key))
+                            queue.Enqueue((kv.Value.Guid, kv.Value.Path));
                     }
                 }
             }
 
             var depsArr = new JsonArray();
-            var allSorted = new List<KeyValuePair<string, (string Path, bool Exists)>>(allByGuid);
-            allSorted.Sort((a, b) => string.CompareOrdinal(a.Value.Path + "|" + a.Key, b.Value.Path + "|" + b.Key));
-            foreach (var kv in allSorted)
+            var allSorted = new List<(string Guid, string Path, bool Exists)>(allByKey.Values);
+            allSorted.Sort((a, b) => string.CompareOrdinal(a.Path + "|" + a.Guid, b.Path + "|" + b.Guid));
+            foreach (var dep in allSorted)
             {
                 if (depsArr.Count >= maxResults) { depsTruncated = true; break; }
-                depsArr.Add(BuildDependencyEntryJson(kv.Key, kv.Value.Path, kv.Value.Exists));
+                depsArr.Add(BuildDependencyEntryJson(dep.Guid, dep.Path, dep.Exists));
             }
 
             var result = new JsonObject
@@ -873,10 +876,10 @@ namespace Unbound.Runtime
                 ["guid"] = rootGuid,
                 ["exists"] = true,
                 ["recursive"] = recursive,
-                ["directCount"] = directByGuid.Count,
+                ["directCount"] = directByKey.Count,
                 ["directTruncated"] = directTruncated,
                 ["directDependencies"] = directArr,
-                ["dependencyCount"] = allByGuid.Count,
+                ["dependencyCount"] = allByKey.Count,
                 ["dependenciesTruncated"] = depsTruncated,
                 ["dependencies"] = depsArr,
             };
@@ -926,7 +929,7 @@ namespace Unbound.Runtime
             string selfGuid,
             Func<string, string> resolveGuidToPath,
             Func<string, string> resolvePathToGuid,
-            Dictionary<string, (string Path, bool Exists)> output)
+            Dictionary<string, (string Guid, string Path, bool Exists)> output)
         {
             if (Native.IsReady)
             {
@@ -934,8 +937,8 @@ namespace Unbound.Runtime
                 {
                     if (string.Equals(depPath, assetPath, StringComparison.OrdinalIgnoreCase)) continue;
                     string depGuid = resolvePathToGuid(depPath);
-                    string key = !string.IsNullOrEmpty(depGuid) ? depGuid : depPath;
-                    output[key] = (depPath, true);
+                    string key = !string.IsNullOrEmpty(depGuid) ? depGuid : "path:" + depPath;
+                    output[key] = (depGuid ?? "", depPath, true);
                 }
             }
 
@@ -959,7 +962,7 @@ namespace Unbound.Runtime
                     && ((Native.IsReady && AssetDatabase.AssetPathExists(resolvedPath))
                         || File.Exists(ResolveProjectFullPath(resolvedPath))
                         || Directory.Exists(ResolveProjectFullPath(resolvedPath)));
-                output[guid] = (resolvedPath ?? "", depExists);
+                output[guid] = (guid, resolvedPath ?? "", depExists);
             }
         }
 
@@ -1046,9 +1049,9 @@ namespace Unbound.Runtime
         static bool FileReferencesGuid(string filePath, string targetGuid)
         {
             string ext = Path.GetExtension(filePath) ?? "";
-            if (!ext.Equals(".meta", StringComparison.OrdinalIgnoreCase)
-                && !s_YamlTextAssetExtensions.Contains(ext)
-                && !IsYamlHeaderFile(filePath))
+            bool isMetaOrJson = ext.Equals(".meta", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".inputactions", StringComparison.OrdinalIgnoreCase);
+            if (!isMetaOrJson && !IsYamlHeaderFile(filePath))
                 return false;
 
             try

@@ -22,7 +22,7 @@ namespace Unbound.Runtime
             internal bool Loop;
             internal bool PlayOnAwake;
             internal bool Mute;
-            internal float SpatialBlend;
+            internal Keyframe[] SpatialBlendKeys;
             internal float MinDistance;
             internal float MaxDistance;
             internal AudioRolloffMode RolloffMode;
@@ -185,7 +185,7 @@ namespace Unbound.Runtime
             Loop = src.loop,
             PlayOnAwake = src.playOnAwake,
             Mute = src.mute,
-            SpatialBlend = src.spatialBlend,
+            SpatialBlendKeys = src.m_SpatialBlendCurve != null ? src.m_SpatialBlendCurve.keys : Array.Empty<Keyframe>(),
             MinDistance = src.minDistance,
             MaxDistance = src.maxDistance,
             RolloffMode = src.rolloffMode,
@@ -208,7 +208,8 @@ namespace Unbound.Runtime
             src.loop = snap.Loop;
             src.playOnAwake = snap.PlayOnAwake;
             src.mute = snap.Mute;
-            src.spatialBlend = snap.SpatialBlend;
+            if (snap.SpatialBlendKeys != null && snap.SpatialBlendKeys.Length > 0)
+                src.SetCustomCurve(AudioSourceCurveType.SpatialBlend, new AnimationCurve(snap.SpatialBlendKeys));
             src.minDistance = snap.MinDistance;
             src.maxDistance = snap.MaxDistance;
             src.rolloffMode = snap.RolloffMode;
