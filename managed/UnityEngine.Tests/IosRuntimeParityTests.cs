@@ -93,8 +93,8 @@ namespace UnityEngine.Tests
             File.WriteAllText(configFile, "hello-packed-resources");
             File.WriteAllText(itemFile, "nested-item");
 
-            string guidConfig = "11111111111111111111111111111111";
-            string guidItem = "22222222222222222222222222222222";
+            string guidConfig = Guid.NewGuid().ToString("N");
+            string guidItem = Guid.NewGuid().ToString("N");
             try
             {
                 var table = new List<(string ResPath, string Guid, string AssetPath, string File)>
@@ -167,6 +167,8 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                AssetDatabaseRuntime.Invalidate(guidConfig);
+                AssetDatabaseRuntime.Invalidate(guidItem);
                 Resources.PackedFinder = prevFinder;
                 AssetDatabaseRuntime.InfoOverride = prevInfo;
                 if (prevTextImporter != null) AssetDatabaseRuntime.Importers["text"] = prevTextImporter;
