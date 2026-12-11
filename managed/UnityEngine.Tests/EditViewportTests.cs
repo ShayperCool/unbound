@@ -589,5 +589,80 @@ namespace UnityEngine.Tests
                 Undo.ClearAll();
             }
         }
+
+        [Fact]
+        public void EditModeStaticBatchingGuard2DToggleAndRectPivotCenter()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prev2D = EditModeView.Is2DMode;
+            Tool prevTool = Tools.current;
+            PivotMode prevPivotMode = Tools.pivotMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+
+                // 1. StaticBatchingUtility.CombineSceneStaticIfNeeded must NEVER overwrite Edit-mode meshes.
+                var a = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                var b = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                a.isStatic = true;
+                b.isStatic = true;
+                var origMeshA = a.GetComponent<MeshFilter>().sharedMesh;
+                var origMeshB = b.GetComponent<MeshFilter>().sharedMesh;
+                StaticBatchingUtility.ResetDomainState();
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                Assert.Same(origMeshA, a.GetComponent<MeshFilter>().sharedMesh);
+                Assert.Same(origMeshB, b.GetComponent<MeshFilter>().sharedMesh);
+
+                // 2. 2D toggle saves and restores 3D camera transform + projection cleanly.
+                var cam = EditModeView.EnsureCamera();
+                EditModeView.Is2DMode = false;
+                cam.orthographic = false;
+                var pos3D = new Vector3(3f, 6f, -12f);
+                var rot3D = Quaternion.Euler(25f, 15f, 0f);
+                cam.transform.position = pos3D;
+                cam.transform.rotation = rot3D;
+                EditModeView.SyncFromCameraTransform();
+
+                EditModeView.Is2DMode = true;
+                Assert.True(cam.orthographic);
+                Assert.Equal(CameraType.SceneView, cam.cameraType);
+                Assert.Equal(CameraClearFlags.SolidColor, cam.clearFlags);
+                Assert.True(Quaternion.Angle(Quaternion.identity, cam.transform.rotation) < 0.01f);
+
+                EditModeView.Is2DMode = false;
+                Assert.False(cam.orthographic);
+                Assert.True(Vector3.Distance(pos3D, cam.transform.position) < 0.01f);
+                Assert.True(Quaternion.Angle(rot3D, cam.transform.rotation) < 0.05f);
+
+                // 3. PivotMode.Center vs PivotMode.Pivot origin and Tool.Rect frame support.
+                a.transform.position = new Vector3(0f, 0f, 0f);
+                b.transform.position = new Vector3(4f, 0f, 0f);
+                Selection.objects = new Object[] { a, b };
+                Selection.activeGameObject = a;
+                Tools.current = Tool.Rect;
+                Tools.pivotMode = PivotMode.Pivot;
+                Assert.True(EditModeView.TryGetGizmoFrame(out _, out var tool, out var pivotOrigin, out _));
+                Assert.Equal(Tool.Rect, tool);
+                Assert.True(Vector3.Distance(Vector3.zero, pivotOrigin) < 0.01f);
+
+                Tools.pivotMode = PivotMode.Center;
+                Assert.True(EditModeView.TryGetGizmoFrame(out _, out _, out var centerOrigin, out _));
+                Assert.True(Vector3.Distance(new Vector3(2f, 0f, 0f), centerOrigin) < 0.01f);
+            }
+            finally
+            {
+                EditModeView.Is2DMode = prev2D;
+                Tools.current = prevTool;
+                Tools.pivotMode = prevPivotMode;
+                EditModeView.CancelInteraction();
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
     }
 }

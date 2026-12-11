@@ -33,9 +33,21 @@ namespace Unbound.Runtime
                 ["backgroundColor"] = ToJson(cam.backgroundColor),
                 ["showGrid"] = EditModeView.ShowGrid,
                 ["showGizmos"] = EditModeView.ShowGizmos,
+                ["showSkybox"] = EditModeView.ShowSkybox,
+                ["sceneLighting"] = EditModeView.SceneLighting,
+                ["is2D"] = EditModeView.Is2DMode,
+                ["shadingMode"] = EditModeView.ShadingMode,
+                ["snapEnabled"] = EditModeView.SnapEnabled,
+                ["moveSnap"] = EditModeView.MoveSnapStep,
+                ["rotateSnap"] = EditModeView.RotateSnapStep,
+                ["scaleSnap"] = EditModeView.ScaleSnapStep,
                 ["tool"] = EditModeView.CurrentToolName(),
                 ["pivotSpace"] = EditModeView.CurrentPivotSpaceName(),
+                ["pivotMode"] = EditModeView.CurrentPivotModeName(),
                 ["viewportMode"] = EditModeView.RenderGameViewInEditMode ? "game" : "scene",
+                ["muteAudio"] = EditModeView.MuteAudio,
+                ["gameViewGizmos"] = Gizmos.GameViewEnabled,
+                ["gameViewDisplay"] = EditModeView.GameViewDisplay,
             };
         }
 
@@ -62,6 +74,20 @@ namespace Unbound.Runtime
             }
             if (GetBool(args, "showGrid") is bool grid) EditModeView.ShowGrid = grid;
             if (GetBool(args, "showGizmos") is bool gizmos) EditModeView.ShowGizmos = gizmos;
+            if (GetBool(args, "showSkybox") is bool skybox) EditModeView.ShowSkybox = skybox;
+            if (GetBool(args, "sceneLighting") is bool lighting) EditModeView.SceneLighting = lighting;
+            if (GetBool(args, "is2D") is bool is2D) EditModeView.Is2DMode = is2D;
+            if (GetInt(args, "shadingMode") is int shadingMode) EditModeView.ShadingMode = shadingMode;
+            if (GetBool(args, "snapEnabled") is bool snapEnabled) EditModeView.SnapEnabled = snapEnabled;
+            if (GetFloat(args, "moveSnap") is float moveSnap && moveSnap > 0f) EditModeView.MoveSnapStep = moveSnap;
+            if (GetFloat(args, "rotateSnap") is float rotateSnap && rotateSnap > 0f) EditModeView.RotateSnapStep = rotateSnap;
+            if (GetFloat(args, "scaleSnap") is float scaleSnap && scaleSnap > 0f) EditModeView.ScaleSnapStep = scaleSnap;
+            if (GetBool(args, "renderBothViewports") is bool bothVp) EditModeView.RenderBothViewports = bothVp;
+            if (GetBool(args, "renderSceneInPlayMode") is bool scenePlay) EditModeView.RenderSceneInPlayMode = scenePlay;
+            if (GetBool(args, "nativeOverlayOwnsShortcuts") is bool ownsKeys) EditModeView.NativeOverlayOwnsShortcuts = ownsKeys;
+            if (GetBool(args, "muteAudio") is bool muteAudio) EditModeView.MuteAudio = muteAudio;
+            if (GetBool(args, "gameViewGizmos") is bool gvGizmos) Gizmos.GameViewEnabled = gvGizmos;
+            if (GetInt(args, "gameViewDisplay") is int gvDisplay) EditModeView.GameViewDisplay = gvDisplay;
             if (GetString(args, "tool") is string toolName && !string.IsNullOrEmpty(toolName))
             {
                 if (!EditModeView.SetToolByName(toolName))
@@ -71,6 +97,11 @@ namespace Unbound.Runtime
             {
                 if (!EditModeView.SetPivotSpaceByName(spaceName))
                     throw new McpError("invalid_argument", $"Unknown pivotSpace '{spaceName}'. Expected 'local' or 'global'.");
+            }
+            if (GetString(args, "pivotMode") is string modeName && !string.IsNullOrEmpty(modeName))
+            {
+                if (!EditModeView.SetPivotModeByName(modeName))
+                    throw new McpError("invalid_argument", $"Unknown pivotMode '{modeName}'. Expected 'pivot' or 'center'.");
             }
             if (GetString(args, "viewportMode") is string vpMode && !string.IsNullOrEmpty(vpMode))
             {

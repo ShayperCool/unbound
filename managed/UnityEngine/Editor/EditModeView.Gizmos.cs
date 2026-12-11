@@ -18,20 +18,35 @@ namespace Unbound.Runtime
             PlaneXZ = 5,
             PlaneYZ = 6,
             Center = 7,
+            ViewRing = 8,
+            RectBody = 9,
+            RectCornerBL = 10,
+            RectCornerBR = 11,
+            RectCornerTR = 12,
+            RectCornerTL = 13,
+            RectEdgeL = 14,
+            RectEdgeR = 15,
+            RectEdgeB = 16,
+            RectEdgeT = 17,
         }
 
         struct DragTargetState
         {
             internal Transform Transform;
+            internal RectTransform RectTransform;
             internal Vector3 StartPos;
             internal Quaternion StartRot;
             internal Vector3 StartScale;
             internal Vector3 StartLocalPos;
             internal Quaternion StartLocalRot;
             internal Vector3 StartLocalScale;
+            internal Vector2 StartSizeDelta;
+            internal Vector2 StartAnchoredPos;
             internal Vector3 FinalPos;
             internal Quaternion FinalRot;
             internal Vector3 FinalScale;
+            internal Vector2 FinalSizeDelta;
+            internal Vector2 FinalAnchoredPos;
         }
 
         const float GizmoScreenHeightFraction = 0.16f;
@@ -47,6 +62,8 @@ namespace Unbound.Runtime
         static readonly Color s_GizmoBlue = new Color(0.24f, 0.50f, 0.98f, 1.0f);
         static readonly Color s_GizmoYellow = new Color(1.0f, 0.92f, 0.15f, 1.0f);
         static readonly Color s_GizmoCenter = new Color(0.86f, 0.86f, 0.90f, 1.0f);
+        static readonly Color s_GizmoViewRing = new Color(0.90f, 0.92f, 0.96f, 0.85f);
+        static readonly Color s_GizmoRect = new Color(0.32f, 0.78f, 1.0f, 0.95f);
         static readonly Color s_GizmoPlaneXY = new Color(0.24f, 0.50f, 0.98f, 0.36f);
         static readonly Color s_GizmoPlaneXZ = new Color(0.22f, 0.85f, 0.28f, 0.36f);
         static readonly Color s_GizmoPlaneYZ = new Color(0.95f, 0.22f, 0.22f, 0.36f);
@@ -91,6 +108,11 @@ namespace Unbound.Runtime
         static bool s_DragModified;
 
         static readonly List<DragTargetState> s_DragTargets = new List<DragTargetState>(8);
+        static readonly Vector3[] s_RectCornersScratch = new Vector3[4];
+        static Vector3 s_DragRectU;
+        static Vector3 s_DragRectV;
+        static float s_DragRectHalfW;
+        static float s_DragRectHalfH;
 
         internal static GizmoHandle HoverHandle => s_HoverHandle;
         internal static GizmoHandle ActiveHandle => s_ActiveHandle;
@@ -114,12 +136,72 @@ namespace Unbound.Runtime
             origin = Vector3.zero;
             basis = Quaternion.identity;
             if (!s_ShowGizmos || active == null || active.m_Destroyed) return false;
-            if (tool != Tool.Move && tool != Tool.Rotate && tool != Tool.Scale) return false;
+            if (tool != Tool.Move && tool != Tool.Rotate && tool != Tool.Scale && tool != Tool.Rect && tool != Tool.Transform)
+                return false;
 
-            origin = active.transform.position;
-            // Scale tool always operates along local axes (localScale).
-            bool useLocal = tool == Tool.Scale || Tools.pivotRotation == PivotRotation.Local;
+            if (Tools.pivotMode == PivotMode.Center)
+            {
+                var ids = Selection.CurrentIdsSpan;
+                Bounds combined = default;
+                bool hasAny = false;
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    if (ObjectRegistry.FindById(ids[i]) is GameObject go && !go.m_Destroyed)
+                    {
+                        Vector3 p = TryComputeBounds(go, out var b) ? b.center : go.transform.position;
+                        if (!hasAny) { combined = new Bounds(p, Vector3.zero); hasAny = true; }
+                        else combined.Encapsulate(p);
+                    }
+                }
+                origin = hasAny ? combined.center : (TryComputeBounds(active, out var ab) ? ab.center : active.transform.position);
+            }
+            else
+            {
+                origin = active.transform.position;
+            }
+
+            // Scale and Rect tools operate along local axes.
+            bool useLocal = tool == Tool.Scale || tool == Tool.Rect || Tools.pivotRotation == PivotRotation.Local;
             basis = useLocal ? active.transform.rotation : Quaternion.identity;
+            return true;
+        }
+
+        static bool TryComputeRectCorners(GameObject active, Vector3 origin, Quaternion basis, out Vector3 bl, out Vector3 br, out Vector3 tr, out Vector3 tl, out Vector3 uAxis, out Vector3 vAxis, out Vector3 normal)
+        {
+            if (active.transform is RectTransform rt)
+            {
+                rt.GetWorldCorners(s_RectCornersScratch);
+                bl = s_RectCornersScratch[0];
+                tl = s_RectCornersScratch[1];
+                tr = s_RectCornersScratch[2];
+                br = s_RectCornersScratch[3];
+                Vector3 u = br - bl;
+                Vector3 v = tl - bl;
+                if (u.sqrMagnitude > 1e-6f && v.sqrMagnitude > 1e-6f)
+                {
+                    uAxis = u.normalized;
+                    vAxis = v.normalized;
+                    normal = Vector3.Cross(uAxis, vAxis).normalized;
+                    return true;
+                }
+            }
+
+            uAxis = basis * Vector3.right;
+            vAxis = basis * Vector3.up;
+            normal = basis * Vector3.forward;
+            float hw = 0.6f, hh = 0.6f;
+            Vector3 center = origin;
+            if (TryComputeBounds(active, out var b))
+            {
+                center = b.center;
+                Vector3 ext = b.extents;
+                hw = Mathf.Max(0.25f, Mathf.Abs(Vector3.Dot(ext, uAxis)) + Mathf.Abs(ext.x) * 0.5f);
+                hh = Mathf.Max(0.25f, Mathf.Abs(Vector3.Dot(ext, vAxis)) + Mathf.Abs(ext.y) * 0.5f);
+            }
+            bl = center - uAxis * hw - vAxis * hh;
+            br = center + uAxis * hw - vAxis * hh;
+            tr = center + uAxis * hw + vAxis * hh;
+            tl = center - uAxis * hw + vAxis * hh;
             return true;
         }
 
@@ -138,7 +220,7 @@ namespace Unbound.Runtime
 
         static void DrawTransformGizmoOverlay(Camera camera)
         {
-            if (!TryGetGizmoFrame(out _, out var tool, out var origin, out var basis))
+            if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
                 return;
 
             float size = ComputeGizmoWorldSize(camera, origin);
@@ -153,39 +235,76 @@ namespace Unbound.Runtime
             var scaleVec = new Vector3(size, size, size);
             GizmoHandle highlighted = s_ActiveHandle != GizmoHandle.None ? s_ActiveHandle : s_HoverHandle;
 
-            if (tool == Tool.Move)
+            if (tool == Tool.Move || tool == Tool.Transform)
             {
                 DrawAxisArrow(origin, basis, s_RotToX, scaleVec, highlighted == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed);
                 DrawAxisArrow(origin, basis, s_RotToY, scaleVec, highlighted == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen);
-                DrawAxisArrow(origin, basis, s_RotToZ, scaleVec, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
+                if (!s_Is2DMode)
+                    DrawAxisArrow(origin, basis, s_RotToZ, scaleVec, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
 
                 DrawPlaneHandle(origin, basis, s_PlaneXYRot, scaleVec,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoPlaneHighlight : s_GizmoPlaneXY,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoYellow : s_GizmoBlue);
-                DrawPlaneHandle(origin, basis, s_PlaneXZRot, scaleVec,
-                    highlighted == GizmoHandle.PlaneXZ ? s_GizmoPlaneHighlight : s_GizmoPlaneXZ,
-                    highlighted == GizmoHandle.PlaneXZ ? s_GizmoYellow : s_GizmoGreen);
-                DrawPlaneHandle(origin, basis, s_PlaneYZRot, scaleVec,
-                    highlighted == GizmoHandle.PlaneYZ ? s_GizmoPlaneHighlight : s_GizmoPlaneYZ,
-                    highlighted == GizmoHandle.PlaneYZ ? s_GizmoYellow : s_GizmoRed);
+                if (!s_Is2DMode)
+                {
+                    DrawPlaneHandle(origin, basis, s_PlaneXZRot, scaleVec,
+                        highlighted == GizmoHandle.PlaneXZ ? s_GizmoPlaneHighlight : s_GizmoPlaneXZ,
+                        highlighted == GizmoHandle.PlaneXZ ? s_GizmoYellow : s_GizmoGreen);
+                    DrawPlaneHandle(origin, basis, s_PlaneYZRot, scaleVec,
+                        highlighted == GizmoHandle.PlaneYZ ? s_GizmoPlaneHighlight : s_GizmoPlaneYZ,
+                        highlighted == GizmoHandle.PlaneYZ ? s_GizmoYellow : s_GizmoRed);
+                }
             }
-            else if (tool == Tool.Rotate)
+            if (tool == Tool.Rotate || tool == Tool.Transform)
             {
-                Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingXRot, scaleVec),
-                    highlighted == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed, lit: false);
-                Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingYRot, scaleVec),
-                    highlighted == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen, lit: false);
-                Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingZRot, scaleVec),
+                var ringScale = tool == Tool.Transform ? scaleVec * 0.72f : scaleVec;
+                if (!s_Is2DMode)
+                {
+                    Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingXRot, ringScale),
+                        highlighted == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed, lit: false);
+                    Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingYRot, ringScale),
+                        highlighted == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen, lit: false);
+                }
+                Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingZRot, ringScale),
                     highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue, lit: false);
+                if (tool == Tool.Rotate && camera != null && !camera.m_Destroyed)
+                {
+                    var viewRot = camera.transform.rotation;
+                    Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, viewRot, scaleVec * 1.18f),
+                        highlighted == GizmoHandle.ViewRing ? s_GizmoYellow : s_GizmoViewRing, lit: false);
+                }
             }
             else if (tool == Tool.Scale)
             {
                 DrawScaleAxis(origin, basis, s_RotToX, scaleVec, highlighted == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed);
                 DrawScaleAxis(origin, basis, s_RotToY, scaleVec, highlighted == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen);
-                DrawScaleAxis(origin, basis, s_RotToZ, scaleVec, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
+                if (!s_Is2DMode)
+                    DrawScaleAxis(origin, basis, s_RotToZ, scaleVec, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
 
                 Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(origin, basis, scaleVec),
                     highlighted == GizmoHandle.Center ? s_GizmoYellow : s_GizmoCenter, lit: true);
+            }
+            else if (tool == Tool.Rect)
+            {
+                TryComputeRectCorners(active, origin, basis, out var bl, out var br, out var tr, out var tl, out _, out _, out _);
+                Color bodyCol = highlighted == GizmoHandle.RectBody ? s_GizmoYellow : s_GizmoRect;
+                Gizmos.DrawEditorLine(bl, br, highlighted == GizmoHandle.RectEdgeB ? s_GizmoYellow : bodyCol);
+                Gizmos.DrawEditorLine(br, tr, highlighted == GizmoHandle.RectEdgeR ? s_GizmoYellow : bodyCol);
+                Gizmos.DrawEditorLine(tr, tl, highlighted == GizmoHandle.RectEdgeT ? s_GizmoYellow : bodyCol);
+                Gizmos.DrawEditorLine(tl, bl, highlighted == GizmoHandle.RectEdgeL ? s_GizmoYellow : bodyCol);
+
+                Vector3 handleScale = new Vector3(size * 0.42f, size * 0.42f, size * 0.42f);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(bl, basis, handleScale),
+                    highlighted == GizmoHandle.RectCornerBL ? s_GizmoYellow : s_GizmoRect, lit: false);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(br, basis, handleScale),
+                    highlighted == GizmoHandle.RectCornerBR ? s_GizmoYellow : s_GizmoRect, lit: false);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(tr, basis, handleScale),
+                    highlighted == GizmoHandle.RectCornerTR ? s_GizmoYellow : s_GizmoRect, lit: false);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(tl, basis, handleScale),
+                    highlighted == GizmoHandle.RectCornerTL ? s_GizmoYellow : s_GizmoRect, lit: false);
+                Vector3 rectCenter = (bl + br + tr + tl) * 0.25f;
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(rectCenter, basis, handleScale * 0.75f),
+                    highlighted == GizmoHandle.RectBody ? s_GizmoYellow : s_GizmoCenter, lit: false);
             }
         }
 
@@ -280,7 +399,7 @@ namespace Unbound.Runtime
         internal static GizmoHandle HitTestGizmo(Camera cam, Vector2 mousePos)
         {
             if (cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return GizmoHandle.None;
-            if (!TryGetGizmoFrame(out _, out var tool, out var origin, out var basis))
+            if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
                 return GizmoHandle.None;
 
             float size = ComputeGizmoWorldSize(cam, origin);
@@ -290,17 +409,20 @@ namespace Unbound.Runtime
             Vector3 axisY = basis * Vector3.up;
             Vector3 axisZ = basis * Vector3.forward;
 
-            if (tool == Tool.Move)
+            if (tool == Tool.Move || tool == Tool.Transform)
             {
                 var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
-                // Check planar squares first (small interior hit targets).
                 GizmoHandle planeHit = HitTestMovePlanes(ray, origin, axisX, axisY, axisZ, size);
                 if (planeHit != GizmoHandle.None) return planeHit;
-                return HitTestAxesScreen(cam, mousePos, origin, axisX, axisY, axisZ, size * 1.05f);
+                GizmoHandle axisHit = HitTestAxesScreen(cam, mousePos, origin, axisX, axisY, axisZ, size * 1.05f);
+                if (axisHit != GizmoHandle.None) return axisHit;
+                if (tool == Tool.Transform)
+                    return HitTestRotateRingsScreen(cam, mousePos, origin, axisX, axisY, axisZ, size * 0.72f, includeViewRing: false);
+                return GizmoHandle.None;
             }
 
             if (tool == Tool.Rotate)
-                return HitTestRotateRingsScreen(cam, mousePos, origin, axisX, axisY, axisZ, size);
+                return HitTestRotateRingsScreen(cam, mousePos, origin, axisX, axisY, axisZ, size, includeViewRing: true);
 
             if (tool == Tool.Scale)
             {
@@ -310,6 +432,44 @@ namespace Unbound.Runtime
                 return HitTestAxesScreen(cam, mousePos, origin, axisX, axisY, axisZ, size);
             }
 
+            if (tool == Tool.Rect)
+                return HitTestRectHandles(cam, active, mousePos, origin, basis);
+
+            return GizmoHandle.None;
+        }
+
+        static GizmoHandle HitTestRectHandles(Camera cam, GameObject active, Vector2 mousePos, Vector3 origin, Quaternion basis)
+        {
+            TryComputeRectCorners(active, origin, basis, out var bl, out var br, out var tr, out var tl, out var uAxis, out var vAxis, out var normal);
+            var view = cam.worldToCameraMatrix;
+            var vp = cam.projectionMatrix * view;
+            var rect = cam.pixelRect;
+
+            if (TryProjectToScreen(view, vp, rect, bl, out var sbl) && (mousePos - sbl).magnitude <= GizmoPickThresholdPx) return GizmoHandle.RectCornerBL;
+            if (TryProjectToScreen(view, vp, rect, br, out var sbr) && (mousePos - sbr).magnitude <= GizmoPickThresholdPx) return GizmoHandle.RectCornerBR;
+            if (TryProjectToScreen(view, vp, rect, tr, out var str) && (mousePos - str).magnitude <= GizmoPickThresholdPx) return GizmoHandle.RectCornerTR;
+            if (TryProjectToScreen(view, vp, rect, tl, out var stl) && (mousePos - stl).magnitude <= GizmoPickThresholdPx) return GizmoHandle.RectCornerTL;
+
+            if (TryProjectToScreen(view, vp, rect, bl, out sbl) && TryProjectToScreen(view, vp, rect, br, out sbr)
+                && DistancePointToSegment2D(mousePos, sbl, sbr) <= GizmoPickThresholdPx * 0.85f) return GizmoHandle.RectEdgeB;
+            if (TryProjectToScreen(view, vp, rect, br, out sbr) && TryProjectToScreen(view, vp, rect, tr, out str)
+                && DistancePointToSegment2D(mousePos, sbr, str) <= GizmoPickThresholdPx * 0.85f) return GizmoHandle.RectEdgeR;
+            if (TryProjectToScreen(view, vp, rect, tr, out str) && TryProjectToScreen(view, vp, rect, tl, out stl)
+                && DistancePointToSegment2D(mousePos, str, stl) <= GizmoPickThresholdPx * 0.85f) return GizmoHandle.RectEdgeT;
+            if (TryProjectToScreen(view, vp, rect, tl, out stl) && TryProjectToScreen(view, vp, rect, bl, out sbl)
+                && DistancePointToSegment2D(mousePos, stl, sbl) <= GizmoPickThresholdPx * 0.85f) return GizmoHandle.RectEdgeL;
+
+            var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
+            if (IntersectRayPlane(ray, bl, normal, out var hit))
+            {
+                Vector3 rel = hit - bl;
+                float uLen = (br - bl).magnitude;
+                float vLen = (tl - bl).magnitude;
+                float u = Vector3.Dot(rel, uAxis);
+                float v = Vector3.Dot(rel, vAxis);
+                if (u >= 0f && u <= uLen && v >= 0f && v <= vLen)
+                    return GizmoHandle.RectBody;
+            }
             return GizmoHandle.None;
         }
 
@@ -334,8 +494,11 @@ namespace Unbound.Runtime
             }
 
             Test(az, ax, ay, GizmoHandle.PlaneXY);
-            Test(ay, ax, az, GizmoHandle.PlaneXZ);
-            Test(ax, ay, az, GizmoHandle.PlaneYZ);
+            if (!s_Is2DMode)
+            {
+                Test(ay, ax, az, GizmoHandle.PlaneXZ);
+                Test(ax, ay, az, GizmoHandle.PlaneYZ);
+            }
             return best;
         }
 
@@ -364,11 +527,11 @@ namespace Unbound.Runtime
 
             Test(ax, GizmoHandle.AxisX);
             Test(ay, GizmoHandle.AxisY);
-            Test(az, GizmoHandle.AxisZ);
+            if (!s_Is2DMode) Test(az, GizmoHandle.AxisZ);
             return best;
         }
 
-        static GizmoHandle HitTestRotateRingsScreen(Camera cam, Vector2 mousePos, Vector3 origin, Vector3 ax, Vector3 ay, Vector3 az, float radius)
+        static GizmoHandle HitTestRotateRingsScreen(Camera cam, Vector2 mousePos, Vector3 origin, Vector3 ax, Vector3 ay, Vector3 az, float radius, bool includeViewRing)
         {
             var view = cam.worldToCameraMatrix;
             var vp = cam.projectionMatrix * view;
@@ -377,13 +540,13 @@ namespace Unbound.Runtime
             float bestDist = GizmoPickThresholdPx;
             GizmoHandle best = GizmoHandle.None;
 
-            void TestRing(Vector3 uAxis, Vector3 vAxis, GizmoHandle handle)
+            void TestRing(Vector3 uAxis, Vector3 vAxis, float r, GizmoHandle handle)
             {
-                Vector3 prevW = origin + uAxis * radius;
+                Vector3 prevW = origin + uAxis * r;
                 bool prevValid = TryProjectToScreen(view, vp, rect, prevW, out var prevSp);
                 for (int i = 1; i <= RingSegments; i++)
                 {
-                    Vector3 curW = origin + (uAxis * s_RingCos[i] + vAxis * s_RingSin[i]) * radius;
+                    Vector3 curW = origin + (uAxis * s_RingCos[i] + vAxis * s_RingSin[i]) * r;
                     bool curValid = TryProjectToScreen(view, vp, rect, curW, out var curSp);
                     if (prevValid && curValid)
                     {
@@ -399,9 +562,14 @@ namespace Unbound.Runtime
                 }
             }
 
-            TestRing(ay, az, GizmoHandle.AxisX);
-            TestRing(ax, az, GizmoHandle.AxisY);
-            TestRing(ax, ay, GizmoHandle.AxisZ);
+            if (!s_Is2DMode)
+            {
+                TestRing(ay, az, radius, GizmoHandle.AxisX);
+                TestRing(ax, az, radius, GizmoHandle.AxisY);
+            }
+            TestRing(ax, ay, radius, GizmoHandle.AxisZ);
+            if (includeViewRing)
+                TestRing(cam.transform.right, cam.transform.up, radius * 1.18f, GizmoHandle.ViewRing);
             return best;
         }
 
@@ -455,7 +623,7 @@ namespace Unbound.Runtime
             s_DragModified = false;
             s_DragUsePlaneAngle = false;
 
-            if (tool == Tool.Move)
+            if (tool == Tool.Move || tool == Tool.Transform)
             {
                 if (handle is GizmoHandle.AxisX or GizmoHandle.AxisY or GizmoHandle.AxisZ)
                 {
@@ -478,7 +646,9 @@ namespace Unbound.Runtime
             }
             else if (tool == Tool.Rotate)
             {
-                s_DragAxis = handle == GizmoHandle.AxisX ? ax : handle == GizmoHandle.AxisY ? ay : az;
+                s_DragAxis = handle == GizmoHandle.ViewRing
+                    ? cam.transform.forward
+                    : handle == GizmoHandle.AxisX ? ax : handle == GizmoHandle.AxisY ? ay : az;
                 if (Mathf.Abs(Vector3.Dot(ray.direction, s_DragAxis)) >= 0.08f
                     && IntersectRayPlane(ray, origin, s_DragAxis, out var hit)
                     && (hit - origin).sqrMagnitude > 1e-6f)
@@ -499,6 +669,17 @@ namespace Unbound.Runtime
                     }
                 }
             }
+            else if (tool == Tool.Rect)
+            {
+                TryComputeRectCorners(active, origin, basis, out var bl, out var br, out _, out var tl, out s_DragRectU, out s_DragRectV, out s_DragPlaneNormal);
+                s_DragRectHalfW = Mathf.Max(0.1f, (br - bl).magnitude * 0.5f);
+                s_DragRectHalfH = Mathf.Max(0.1f, (tl - bl).magnitude * 0.5f);
+                if (!IntersectRayPlane(ray, origin, s_DragPlaneNormal, out s_DragStartPlaneHit))
+                {
+                    CancelGizmoDrag();
+                    return false;
+                }
+            }
 
             return true;
         }
@@ -514,36 +695,48 @@ namespace Unbound.Runtime
                     // Skip if an ancestor is also selected so parent+child don't double-translate.
                     if (HasSelectedAncestor(go.transform)) continue;
                     var t = go.transform;
+                    var rt = t as RectTransform;
                     s_DragTargets.Add(new DragTargetState
                     {
                         Transform = t,
+                        RectTransform = rt,
                         StartPos = t.position,
                         StartRot = t.rotation,
                         StartScale = t.localScale,
                         StartLocalPos = t.localPosition,
                         StartLocalRot = t.localRotation,
                         StartLocalScale = t.localScale,
+                        StartSizeDelta = rt != null ? rt.sizeDelta : Vector2.zero,
+                        StartAnchoredPos = rt != null ? rt.anchoredPosition : Vector2.zero,
                         FinalPos = t.position,
                         FinalRot = t.rotation,
                         FinalScale = t.localScale,
+                        FinalSizeDelta = rt != null ? rt.sizeDelta : Vector2.zero,
+                        FinalAnchoredPos = rt != null ? rt.anchoredPosition : Vector2.zero,
                     });
                 }
             }
             if (s_DragTargets.Count == 0 && active != null && !active.m_Destroyed)
             {
                 var t = active.transform;
+                var rt = t as RectTransform;
                 s_DragTargets.Add(new DragTargetState
                 {
                     Transform = t,
+                    RectTransform = rt,
                     StartPos = t.position,
                     StartRot = t.rotation,
                     StartScale = t.localScale,
                     StartLocalPos = t.localPosition,
                     StartLocalRot = t.localRotation,
                     StartLocalScale = t.localScale,
+                    StartSizeDelta = rt != null ? rt.sizeDelta : Vector2.zero,
+                    StartAnchoredPos = rt != null ? rt.anchoredPosition : Vector2.zero,
                     FinalPos = t.position,
                     FinalRot = t.rotation,
                     FinalScale = t.localScale,
+                    FinalSizeDelta = rt != null ? rt.sizeDelta : Vector2.zero,
+                    FinalAnchoredPos = rt != null ? rt.anchoredPosition : Vector2.zero,
                 });
             }
         }
@@ -564,19 +757,31 @@ namespace Unbound.Runtime
             if (s_DragTargets.Count == 0) { CancelGizmoDrag(); return; }
 
             var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
+            bool ctrlHeld = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)
+                || Input.GetKey(KeyCode.LeftCommand) || Input.GetKey(KeyCode.RightCommand);
+            bool snap = s_SnapEnabled || ctrlHeld;
 
-            if (s_DragTool == Tool.Move)
+            if (s_DragTool == Tool.Move || s_DragTool == Tool.Transform)
             {
                 Vector3 delta = Vector3.zero;
                 if (s_ActiveHandle is GizmoHandle.AxisX or GizmoHandle.AxisY or GizmoHandle.AxisZ)
                 {
                     if (!ComputeAxisRayParam(ray, s_DragOrigin, s_DragAxis, out float curParam)) return;
-                    delta = s_DragAxis * (curParam - s_DragStartParam);
+                    float dist = curParam - s_DragStartParam;
+                    if (snap && s_MoveSnapStep > 1e-4f)
+                        dist = Mathf.Round(dist / s_MoveSnapStep) * s_MoveSnapStep;
+                    delta = s_DragAxis * dist;
                 }
                 else
                 {
                     if (!IntersectRayPlane(ray, s_DragOrigin, s_DragPlaneNormal, out var curHit)) return;
                     delta = curHit - s_DragStartPlaneHit;
+                    if (snap && s_MoveSnapStep > 1e-4f)
+                    {
+                        delta.x = Mathf.Round(delta.x / s_MoveSnapStep) * s_MoveSnapStep;
+                        delta.y = Mathf.Round(delta.y / s_MoveSnapStep) * s_MoveSnapStep;
+                        delta.z = Mathf.Round(delta.z / s_MoveSnapStep) * s_MoveSnapStep;
+                    }
                 }
                 if (!IsFinite(delta)) return;
                 if (delta.sqrMagnitude > 1e-10f) s_DragModified = true;
@@ -603,6 +808,8 @@ namespace Unbound.Runtime
                 }
 
                 if (!float.IsFinite(angleDeg)) return;
+                if (snap && s_RotateSnapStep > 1e-3f)
+                    angleDeg = Mathf.Round(angleDeg / s_RotateSnapStep) * s_RotateSnapStep;
                 if (Mathf.Abs(angleDeg) > 1e-4f) s_DragModified = true;
                 Quaternion deltaRot = Quaternion.AngleAxis(angleDeg, s_DragAxis);
                 for (int i = 0; i < s_DragTargets.Count; i++)
@@ -611,7 +818,7 @@ namespace Unbound.Runtime
                     if (st.Transform == null || st.Transform.m_Destroyed) continue;
                     st.FinalRot = deltaRot * st.StartRot;
                     st.Transform.rotation = st.FinalRot;
-                    if (s_DragTargets.Count > 1)
+                    if (s_DragTargets.Count > 1 || Tools.pivotMode == PivotMode.Center)
                     {
                         st.FinalPos = s_DragOrigin + deltaRot * (st.StartPos - s_DragOrigin);
                         st.Transform.position = st.FinalPos;
@@ -625,6 +832,8 @@ namespace Unbound.Runtime
                 {
                     float normDelta = (mousePos.x - s_DragStartMousePos.x) * 0.01f;
                     if (!float.IsFinite(normDelta)) return;
+                    if (snap && s_ScaleSnapStep > 1e-4f)
+                        normDelta = Mathf.Round(normDelta / s_ScaleSnapStep) * s_ScaleSnapStep;
                     if (Mathf.Abs(normDelta) > 1e-4f) s_DragModified = true;
                     for (int i = 0; i < s_DragTargets.Count; i++)
                     {
@@ -645,6 +854,8 @@ namespace Unbound.Runtime
                     if (!ComputeAxisRayParam(ray, s_DragOrigin, s_DragAxis, out float curParam)) return;
                     float normDelta = (curParam - s_DragStartParam) / Mathf.Max(0.05f, s_DragStartGizmoSize);
                     if (!float.IsFinite(normDelta)) return;
+                    if (snap && s_ScaleSnapStep > 1e-4f)
+                        normDelta = Mathf.Round(normDelta / s_ScaleSnapStep) * s_ScaleSnapStep;
                     if (Mathf.Abs(normDelta) > 1e-4f) s_DragModified = true;
                     for (int i = 0; i < s_DragTargets.Count; i++)
                     {
@@ -657,6 +868,74 @@ namespace Unbound.Runtime
                         if (!IsFinite(s)) continue;
                         st.FinalScale = s;
                         st.Transform.localScale = st.FinalScale;
+                        s_DragTargets[i] = st;
+                    }
+                }
+            }
+            else if (s_DragTool == Tool.Rect)
+            {
+                if (!IntersectRayPlane(ray, s_DragOrigin, s_DragPlaneNormal, out var curHit)) return;
+                Vector3 delta = curHit - s_DragStartPlaneHit;
+                if (!IsFinite(delta)) return;
+                float du = Vector3.Dot(delta, s_DragRectU);
+                float dv = Vector3.Dot(delta, s_DragRectV);
+                if (snap && s_MoveSnapStep > 1e-4f)
+                {
+                    du = Mathf.Round(du / s_MoveSnapStep) * s_MoveSnapStep;
+                    dv = Mathf.Round(dv / s_MoveSnapStep) * s_MoveSnapStep;
+                }
+                if (Mathf.Abs(du) > 1e-5f || Mathf.Abs(dv) > 1e-5f) s_DragModified = true;
+
+                if (s_ActiveHandle == GizmoHandle.RectBody)
+                {
+                    Vector3 moveDelta = s_DragRectU * du + s_DragRectV * dv;
+                    for (int i = 0; i < s_DragTargets.Count; i++)
+                    {
+                        var st = s_DragTargets[i];
+                        if (st.Transform == null || st.Transform.m_Destroyed) continue;
+                        st.FinalPos = st.StartPos + moveDelta;
+                        st.Transform.position = st.FinalPos;
+                        if (st.RectTransform != null) st.FinalAnchoredPos = st.RectTransform.anchoredPosition;
+                        s_DragTargets[i] = st;
+                    }
+                }
+                else
+                {
+                    float sxSign = s_ActiveHandle is GizmoHandle.RectCornerBR or GizmoHandle.RectCornerTR or GizmoHandle.RectEdgeR ? 1f
+                        : s_ActiveHandle is GizmoHandle.RectCornerBL or GizmoHandle.RectCornerTL or GizmoHandle.RectEdgeL ? -1f : 0f;
+                    float sySign = s_ActiveHandle is GizmoHandle.RectCornerTL or GizmoHandle.RectCornerTR or GizmoHandle.RectEdgeT ? 1f
+                        : s_ActiveHandle is GizmoHandle.RectCornerBL or GizmoHandle.RectCornerBR or GizmoHandle.RectEdgeB ? -1f : 0f;
+
+                    float scaleDu = sxSign * du / Mathf.Max(0.1f, s_DragRectHalfW * 2f);
+                    float scaleDv = sySign * dv / Mathf.Max(0.1f, s_DragRectHalfH * 2f);
+                    Vector3 posShift = s_DragRectU * (sxSign != 0f ? du * 0.5f : 0f)
+                        + s_DragRectV * (sySign != 0f ? dv * 0.5f : 0f);
+
+                    for (int i = 0; i < s_DragTargets.Count; i++)
+                    {
+                        var st = s_DragTargets[i];
+                        if (st.Transform == null || st.Transform.m_Destroyed) continue;
+                        if (st.RectTransform != null)
+                        {
+                            Vector2 sd = st.StartSizeDelta;
+                            if (sxSign != 0f) sd.x = Mathf.Max(1f, sd.x + sxSign * du);
+                            if (sySign != 0f) sd.y = Mathf.Max(1f, sd.y + sySign * dv);
+                            st.FinalSizeDelta = sd;
+                            st.RectTransform.sizeDelta = sd;
+                            st.FinalPos = st.StartPos + posShift;
+                            st.Transform.position = st.FinalPos;
+                            st.FinalAnchoredPos = st.RectTransform.anchoredPosition;
+                        }
+                        else
+                        {
+                            Vector3 sc = st.StartScale;
+                            if (sxSign != 0f) sc.x = ComputeScaleComponent(sc.x, scaleDu);
+                            if (sySign != 0f) sc.y = ComputeScaleComponent(sc.y, scaleDv);
+                            st.FinalScale = sc;
+                            st.Transform.localScale = sc;
+                            st.FinalPos = st.StartPos + posShift;
+                            st.Transform.position = st.FinalPos;
+                        }
                         s_DragTargets[i] = st;
                     }
                 }
@@ -674,6 +953,7 @@ namespace Unbound.Runtime
                     Tool.Move => "Move",
                     Tool.Rotate => "Rotate",
                     Tool.Scale => "Scale",
+                    Tool.Rect => "Rect Tool",
                     _ => "Transform",
                 };
 
@@ -684,18 +964,28 @@ namespace Unbound.Runtime
                 {
                     var st = s_DragTargets[i];
                     if (st.Transform == null || st.Transform.m_Destroyed) continue;
-                    if (s_DragTool == Tool.Move)
+                    if (s_DragTool == Tool.Move || s_DragTool == Tool.Transform)
                     {
                         st.Transform.localPosition = st.StartLocalPos;
                     }
                     else if (s_DragTool == Tool.Rotate)
                     {
                         st.Transform.localRotation = st.StartLocalRot;
-                        if (multiTarget) st.Transform.localPosition = st.StartLocalPos;
+                        if (multiTarget || Tools.pivotMode == PivotMode.Center) st.Transform.localPosition = st.StartLocalPos;
                     }
                     else if (s_DragTool == Tool.Scale)
                     {
                         st.Transform.localScale = st.StartLocalScale;
+                    }
+                    else if (s_DragTool == Tool.Rect)
+                    {
+                        st.Transform.localPosition = st.StartLocalPos;
+                        st.Transform.localScale = st.StartLocalScale;
+                        if (st.RectTransform != null)
+                        {
+                            st.RectTransform.sizeDelta = st.StartSizeDelta;
+                            st.RectTransform.anchoredPosition = st.StartAnchoredPos;
+                        }
                     }
                 }
 
@@ -712,19 +1002,33 @@ namespace Unbound.Runtime
                 {
                     var st = s_DragTargets[i];
                     if (st.Transform == null || st.Transform.m_Destroyed) continue;
-                    if (s_DragTool == Tool.Move)
+                    if (s_DragTool == Tool.Move || s_DragTool == Tool.Transform)
                     {
                         st.Transform.position = st.FinalPos;
                     }
                     else if (s_DragTool == Tool.Rotate)
                     {
                         st.Transform.rotation = st.FinalRot;
-                        if (multiTarget) st.Transform.position = st.FinalPos;
+                        if (multiTarget || Tools.pivotMode == PivotMode.Center) st.Transform.position = st.FinalPos;
                     }
                     else if (s_DragTool == Tool.Scale)
                     {
                         st.Transform.localScale = st.FinalScale;
                     }
+                    else if (s_DragTool == Tool.Rect)
+                    {
+                        if (st.RectTransform != null)
+                        {
+                            st.RectTransform.sizeDelta = st.FinalSizeDelta;
+                            st.Transform.position = st.FinalPos;
+                        }
+                        else
+                        {
+                            st.Transform.localScale = st.FinalScale;
+                            st.Transform.position = st.FinalPos;
+                        }
+                    }
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(st.Transform);
                     EditorUtility.SetDirty(st.Transform);
                     var go = st.Transform.m_GameObject;
                     if (go != null && !go.m_Destroyed)

@@ -20,36 +20,181 @@ namespace Unbound.Runtime
         static Camera s_Camera;
         static bool s_ShowGrid = true;
         static bool s_ShowGizmos = true;
+        static bool s_ShowSkybox = true;
+        static bool s_SceneLighting = true;
+        static bool s_Is2DMode;
+        static bool s_SnapEnabled;
+        static float s_MoveSnapStep = 0.25f;
+        static float s_RotateSnapStep = 15f;
+        static float s_ScaleSnapStep = 0.1f;
+        static int s_ShadingMode;
+        static int s_GameViewDisplay;
+        static bool s_MuteAudio;
+        static float s_SavedAudioVolume = 1f;
         static bool s_RenderingEditCamera;
+
+        static bool s_HasSaved3DCam;
+        static Vector3 s_Saved3DPos;
+        static Quaternion s_Saved3DRot = Quaternion.identity;
+        static Vector3 s_Saved3DPivot;
+        static float s_Saved3DDist = 10f;
+        static bool s_Saved3DOrtho;
+        static float s_Saved3DOrthoSize = 5f;
 
         static Vector3 s_Pivot = Vector3.zero;
         static float s_PivotDistance = 11.18034f;
         static float s_Yaw;
         static float s_Pitch = 20f;
 
-        static Mesh s_GridMinor;
-        static Mesh s_GridMajor;
+        static Mesh s_GridMinorInner;
+        static Mesh s_GridMinorOuter;
+        static Mesh s_GridMajorInner;
+        static Mesh s_GridMajorOuter;
         static Mesh s_AxisX;
+        static Mesh s_AxisY;
         static Mesh s_AxisZ;
+        static Mesh s_UnitCircleXY;
+        static Mesh s_UnitCircleXZ;
+        static Mesh s_UnitCircleYZ;
         static Mesh s_FrustumMesh;
 
         static readonly Color s_DefaultBackground = new Color(0.19f, 0.22f, 0.27f, 1f);
-        static readonly Color s_GridMinorColor = new Color(0.35f, 0.37f, 0.42f, 0.45f);
-        static readonly Color s_GridMajorColor = new Color(0.50f, 0.53f, 0.58f, 0.65f);
-        static readonly Color s_AxisXColor = new Color(0.85f, 0.25f, 0.25f, 0.90f);
-        static readonly Color s_AxisZColor = new Color(0.25f, 0.45f, 0.90f, 0.90f);
-        static readonly Color s_SelectionColor = new Color(1.0f, 0.62f, 0.12f, 1.0f);
+        static readonly Color s_GridMinorColor = new Color(0.45f, 0.48f, 0.54f, 0.24f);
+        static readonly Color s_GridMajorColor = new Color(0.58f, 0.62f, 0.68f, 0.44f);
+        static readonly Color s_AxisXColor = new Color(0.90f, 0.28f, 0.28f, 0.90f);
+        static readonly Color s_AxisYColor = new Color(0.28f, 0.82f, 0.36f, 0.90f);
+        static readonly Color s_AxisZColor = new Color(0.28f, 0.52f, 0.96f, 0.90f);
+        static readonly Color s_SelectionColor = new Color(1.0f, 0.58f, 0.12f, 0.95f);
+        static readonly Color s_SelectionWireColor = new Color(1.0f, 0.60f, 0.14f, 0.42f);
+        static readonly Color s_ColliderGizmoColor = new Color(0.57f, 0.96f, 0.54f, 0.85f);
         static readonly Color s_CameraGizmoColor = new Color(0.85f, 0.90f, 1.0f, 0.85f);
         static readonly Color s_LightGizmoColor = new Color(1.0f, 0.92f, 0.40f, 0.90f);
 
         // Cached single-element list avoids per-frame allocations during Edit-mode rendering.
         static readonly List<Camera> s_CaptureCameras = new List<Camera>(8);
+        static readonly Vector3[] s_FrustumCornerScratch = new Vector3[8];
 
+        internal static GameObject CameraObject => s_CameraObject;
         internal static bool ShowGrid { get => s_ShowGrid; set => s_ShowGrid = value; }
         internal static bool ShowGizmos { get => s_ShowGizmos; set => s_ShowGizmos = value; }
+        internal static bool ShowSkybox { get => s_ShowSkybox; set { s_ShowSkybox = value; ApplyCameraClearFlags(); } }
+        internal static bool SceneLighting { get => s_SceneLighting; set => s_SceneLighting = value; }
+        internal static bool Is2DMode { get => s_Is2DMode; set => Set2DMode(value); }
+        internal static bool SnapEnabled { get => s_SnapEnabled; set => s_SnapEnabled = value; }
+        internal static float MoveSnapStep { get => s_MoveSnapStep; set => s_MoveSnapStep = Mathf.Clamp(value, 0.001f, 1000f); }
+        internal static float RotateSnapStep { get => s_RotateSnapStep; set => s_RotateSnapStep = Mathf.Clamp(value, 0.1f, 180f); }
+        internal static float ScaleSnapStep { get => s_ScaleSnapStep; set => s_ScaleSnapStep = Mathf.Clamp(value, 0.01f, 100f); }
+        internal static int ShadingMode { get => s_ShadingMode; set => s_ShadingMode = Mathf.Clamp(value, 0, 2); }
+        internal static int GameViewDisplay { get => s_GameViewDisplay; set => s_GameViewDisplay = Mathf.Clamp(value, 0, 7); }
+        internal static bool MuteAudio
+        {
+            get => s_MuteAudio;
+            set
+            {
+                if (s_MuteAudio == value) return;
+                s_MuteAudio = value;
+                if (value)
+                {
+                    s_SavedAudioVolume = AudioListener.volume > 0f ? AudioListener.volume : 1f;
+                    AudioListener.volume = 0f;
+                }
+                else
+                {
+                    AudioListener.volume = s_SavedAudioVolume;
+                }
+            }
+        }
         internal static bool RenderGameViewInEditMode { get; set; }
+        internal static bool RenderBothViewports { get; set; }
+        internal static bool RenderSceneInPlayMode { get; set; }
+        internal static bool NativeOverlayOwnsShortcuts { get; set; }
         internal static Vector3 Pivot { get => s_Pivot; set => s_Pivot = value; }
         internal static float PivotDistance { get => s_PivotDistance; set => s_PivotDistance = Mathf.Clamp(value, 0.25f, 5000f); }
+
+        static void ApplyCameraClearFlags()
+        {
+            if (s_Camera == null || s_Camera.m_Destroyed) return;
+            s_Camera.clearFlags = (s_Is2DMode || !s_ShowSkybox)
+                ? CameraClearFlags.SolidColor
+                : CameraClearFlags.Skybox;
+        }
+
+        internal static void Set2DMode(bool enable)
+        {
+            if (s_Is2DMode == enable) return;
+            var cam = EnsureCamera();
+            var t = cam.transform;
+            if (enable)
+            {
+                s_Saved3DPos = t.position;
+                s_Saved3DRot = t.rotation;
+                s_Saved3DPivot = s_Pivot;
+                s_Saved3DDist = s_PivotDistance;
+                s_Saved3DOrtho = cam.orthographic;
+                s_Saved3DOrthoSize = cam.orthographicSize;
+                s_HasSaved3DCam = true;
+
+                float halfFovRad = Mathf.Deg2Rad * Mathf.Clamp(cam.fieldOfView, 5f, 170f) * 0.5f;
+                float orthoSize = cam.orthographic
+                    ? cam.orthographicSize
+                    : Mathf.Clamp(s_PivotDistance * Mathf.Tan(halfFovRad), 0.5f, 500f);
+
+                s_Is2DMode = true;
+                cam.orthographic = true;
+                cam.orthographicSize = orthoSize;
+                cam.nearClipPlane = 0.01f;
+                cam.farClipPlane = 2000f;
+                t.rotation = Quaternion.identity;
+                t.position = new Vector3(s_Pivot.x, s_Pivot.y, s_Pivot.z - 100f);
+                s_Yaw = 0f;
+                s_Pitch = 0f;
+            }
+            else
+            {
+                s_Is2DMode = false;
+                if (s_HasSaved3DCam)
+                {
+                    cam.orthographic = s_Saved3DOrtho;
+                    cam.orthographicSize = s_Saved3DOrthoSize;
+                    cam.nearClipPlane = 0.1f;
+                    cam.farClipPlane = 1000f;
+                    t.position = s_Saved3DPos;
+                    t.rotation = s_Saved3DRot;
+                    s_Pivot = s_Saved3DPivot;
+                    s_PivotDistance = Mathf.Clamp(s_Saved3DDist, 0.25f, 5000f);
+                    ExtractYawPitch(s_Saved3DRot, out s_Yaw, out s_Pitch);
+                }
+                else
+                {
+                    cam.orthographic = false;
+                    cam.nearClipPlane = 0.1f;
+                    cam.farClipPlane = 1000f;
+                    t.rotation = Quaternion.Euler(20f, 0f, 0f);
+                    t.position = s_Pivot - (t.rotation * Vector3.forward) * s_PivotDistance;
+                    ExtractYawPitch(t.rotation, out s_Yaw, out s_Pitch);
+                }
+            }
+            ApplyCameraClearFlags();
+        }
+
+        internal static string CurrentPivotModeName() =>
+            Tools.pivotMode == PivotMode.Center ? "center" : "pivot";
+
+        internal static bool SetPivotModeByName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            switch (name.Trim().ToLowerInvariant())
+            {
+                case "center":
+                    Tools.pivotMode = PivotMode.Center;
+                    return true;
+                case "pivot":
+                    Tools.pivotMode = PivotMode.Pivot;
+                    return true;
+                default:
+                    return false;
+            }
+        }
 
         internal static bool IsEditorCamera(Camera camera) =>
             camera != null && ReferenceEquals(camera, s_Camera);
@@ -157,7 +302,8 @@ namespace Unbound.Runtime
             s_Camera.hideFlags = HideFlags.HideAndDontSave;
             // Disabled so Camera.allCameras / Camera.main / Play-mode rendering never pick it up.
             s_Camera.enabled = false;
-            s_Camera.clearFlags = CameraClearFlags.Skybox;
+            s_Camera.cameraType = CameraType.SceneView;
+            ApplyCameraClearFlags();
             s_Camera.backgroundColor = s_DefaultBackground;
             s_Camera.fieldOfView = 60f;
             s_Camera.orthographic = false;
@@ -175,12 +321,25 @@ namespace Unbound.Runtime
         internal static void RenderFrame()
         {
             if (!Native.IsReady) return;
+            if (RenderBothViewports)
+            {
+                RenderSceneViewOnly();
+                try { FrameBuilder.RenderEditGameView(); }
+                catch (Exception e) { Debug.LogException(e); }
+                return;
+            }
             if (RenderGameViewInEditMode)
             {
                 try { FrameBuilder.RenderEditGameView(); }
                 catch (Exception e) { Debug.LogException(e); }
                 return;
             }
+            RenderSceneViewOnly();
+        }
+
+        internal static void RenderSceneViewOnly()
+        {
+            if (!Native.IsReady) return;
             var cam = EnsureCamera();
             bool prev = s_RenderingEditCamera;
             s_RenderingEditCamera = true;
@@ -191,7 +350,7 @@ namespace Unbound.Runtime
 
         internal static void DrawOverlay(Camera camera)
         {
-            if (s_ShowGrid) DrawGrid();
+            if (s_ShowGrid) DrawGrid(camera);
             if (s_ShowGizmos)
             {
                 DrawGizmos();
@@ -199,25 +358,80 @@ namespace Unbound.Runtime
             }
         }
 
-        static void DrawGrid()
+        static void DrawGrid(Camera camera)
         {
             EnsureGridMeshes();
-            Gizmos.DrawEditorWireMesh(s_GridMinor, Matrix4x4.identity, s_GridMinorColor);
-            Gizmos.DrawEditorWireMesh(s_GridMajor, Matrix4x4.identity, s_GridMajorColor);
-            Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.identity, s_AxisXColor);
-            Gizmos.DrawEditorWireMesh(s_AxisZ, Matrix4x4.identity, s_AxisZColor);
+            Vector3 camPos = camera != null && !camera.m_Destroyed ? camera.transform.position : Vector3.zero;
+            float viewHeight;
+            if (s_Is2DMode || (camera != null && camera.orthographic))
+                viewHeight = Mathf.Max(0.5f, (camera != null ? camera.orthographicSize : 5f) * 2f);
+            else
+                viewHeight = Mathf.Max(0.5f, Mathf.Abs(camPos.y) + s_PivotDistance * 0.35f);
+
+            // Smooth power-of-10 LOD grid scaling so minor subdivisions fade cleanly into major lines.
+            float logScale = Mathf.Log10(Mathf.Max(0.25f, viewHeight * 0.16f));
+            float floorLog = Mathf.Floor(logScale);
+            float frac = Mathf.Clamp01(logScale - floorLog);
+            float baseStep = Mathf.Clamp(Mathf.Pow(10f, floorLog), 0.1f, 1000f);
+            float majorStep = baseStep * 10f;
+
+            float minorAlpha = s_GridMinorColor.a * (1f - frac * 0.85f);
+            Color minorInnerCol = new Color(s_GridMinorColor.r, s_GridMinorColor.g, s_GridMinorColor.b, minorAlpha);
+            Color minorOuterCol = new Color(s_GridMinorColor.r, s_GridMinorColor.g, s_GridMinorColor.b, minorAlpha * 0.22f);
+            Color majorInnerCol = s_GridMajorColor;
+            Color majorOuterCol = new Color(s_GridMajorColor.r, s_GridMajorColor.g, s_GridMajorColor.b, s_GridMajorColor.a * 0.24f);
+
+            if (s_Is2DMode)
+            {
+                // 2D XY grid plane at z = 0, centered on camera XY snapped to majorStep.
+                float snapX = Mathf.Floor(camPos.x / majorStep) * majorStep;
+                float snapY = Mathf.Floor(camPos.y / majorStep) * majorStep;
+                var gridRot = Quaternion.Euler(90f, 0f, 0f);
+                var model = Matrix4x4.TRS(new Vector3(snapX, snapY, 0f), gridRot, Vector3.one * baseStep);
+                if (minorAlpha > 0.02f)
+                {
+                    Gizmos.DrawEditorWireMesh(s_GridMinorInner, model, minorInnerCol);
+                    Gizmos.DrawEditorWireMesh(s_GridMinorOuter, model, minorOuterCol);
+                }
+                Gizmos.DrawEditorWireMesh(s_GridMajorInner, model, majorInnerCol);
+                Gizmos.DrawEditorWireMesh(s_GridMajorOuter, model, majorOuterCol);
+
+                float axisScale = majorStep * 40f;
+                Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.TRS(new Vector3(snapX, 0f, 0f), Quaternion.identity, new Vector3(axisScale, 1f, 1f)), s_AxisXColor);
+                Gizmos.DrawEditorWireMesh(s_AxisY, Matrix4x4.TRS(new Vector3(0f, snapY, 0f), Quaternion.identity, new Vector3(1f, axisScale, 1f)), s_AxisYColor);
+            }
+            else
+            {
+                // 3D XZ ground grid at y = 0, centered on camera XZ snapped to majorStep.
+                float snapX = Mathf.Floor(camPos.x / majorStep) * majorStep;
+                float snapZ = Mathf.Floor(camPos.z / majorStep) * majorStep;
+                var model = Matrix4x4.TRS(new Vector3(snapX, 0f, snapZ), Quaternion.identity, Vector3.one * baseStep);
+                if (minorAlpha > 0.02f)
+                {
+                    Gizmos.DrawEditorWireMesh(s_GridMinorInner, model, minorInnerCol);
+                    Gizmos.DrawEditorWireMesh(s_GridMinorOuter, model, minorOuterCol);
+                }
+                Gizmos.DrawEditorWireMesh(s_GridMajorInner, model, majorInnerCol);
+                Gizmos.DrawEditorWireMesh(s_GridMajorOuter, model, majorOuterCol);
+
+                float axisScale = majorStep * 40f;
+                Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.TRS(new Vector3(snapX, 0f, 0f), Quaternion.identity, new Vector3(axisScale, 1f, 1f)), s_AxisXColor);
+                Gizmos.DrawEditorWireMesh(s_AxisZ, Matrix4x4.TRS(new Vector3(0f, 0f, snapZ), Quaternion.identity, new Vector3(1f, 1f, axisScale)), s_AxisZColor);
+            }
         }
 
         static void DrawGizmos()
         {
-            // Selection wireframe bounding box(es) for all selected GameObjects (zero allocations).
+            EnsureGizmoUnitMeshes();
+
+            // Selection wireframe highlight + collider/light/camera gizmos for all selected GameObjects.
             var ids = Selection.CurrentIdsSpan;
             bool drewAnySelected = false;
             for (int i = 0; i < ids.Length; i++)
             {
                 if (ObjectRegistry.FindById(ids[i]) is GameObject sel && !sel.m_Destroyed)
                 {
-                    DrawSelectionBounds(sel);
+                    DrawSelectionHighlight(sel);
                     drewAnySelected = true;
                 }
             }
@@ -225,11 +439,10 @@ namespace Unbound.Runtime
             {
                 var active = Selection.activeGameObject;
                 if (active != null && !active.m_Destroyed)
-                    DrawSelectionBounds(active);
+                    DrawSelectionHighlight(active);
             }
 
-            // Lightweight camera frustum and light markers for scene objects.
-            EnsureFrustumMesh();
+            // Scene-wide lightweight camera frustum and light markers.
             var scenes = SceneRegistry.Loaded;
             for (int si = 0; si < scenes.Count; si++)
             {
@@ -245,7 +458,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static void DrawSelectionBounds(GameObject selected)
+        static void DrawSelectionHighlight(GameObject selected)
         {
             if (TryComputeBounds(selected, out var bounds))
             {
@@ -256,6 +469,204 @@ namespace Unbound.Runtime
             else
             {
                 Gizmos.DrawEditorWireCube(selected.transform.position, new Vector3(0.5f, 0.5f, 0.5f), s_SelectionColor);
+            }
+
+            // Draw crisp orange mesh wireframe highlight + green collider wireframes + detailed camera/light gizmos.
+            DrawSelectedComponentGizmos(selected.m_Transform, remainingMeshBudget: 65536);
+        }
+
+        static void DrawSelectedComponentGizmos(Transform t, int remainingMeshBudget)
+        {
+            var go = t.m_GameObject;
+            if (go == null || go.m_Destroyed || !go.m_IsActive) return;
+
+            for (int i = 0; i < go.m_Components.Count; i++)
+            {
+                var c = go.m_Components[i];
+                if (c == null || c.m_Destroyed) continue;
+
+                if (c is MeshFilter mf && remainingMeshBudget > 0)
+                {
+                    var mesh = mf.sharedMesh;
+                    if (mesh != null && !mesh.m_Destroyed && mesh.vertexCount > 0 && mesh.vertexCount <= remainingMeshBudget)
+                    {
+                        bool prevWire = GL.wireframe;
+                        GL.wireframe = true;
+                        try
+                        {
+                            Gizmos.DrawEditorWireMesh(mesh, t.localToWorldMatrix, s_SelectionWireColor);
+                        }
+                        finally { GL.wireframe = prevWire; }
+                        remainingMeshBudget -= mesh.vertexCount;
+                    }
+                }
+                else if (c is BoxCollider box && box.enabled)
+                {
+                    var m = t.localToWorldMatrix * Matrix4x4.TRS(box.center, Quaternion.identity, box.size);
+                    Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, s_ColliderGizmoColor);
+                }
+                else if (c is SphereCollider sph && sph.enabled)
+                {
+                    Vector3 center = t.TransformPoint(sph.center);
+                    Vector3 ls = t.lossyScale;
+                    float maxS = Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)));
+                    float r = Mathf.Max(1e-4f, sph.radius * maxS);
+                    DrawWireSphere(center, t.rotation, r, s_ColliderGizmoColor);
+                }
+                else if (c is CapsuleCollider cap && cap.enabled)
+                {
+                    DrawWireCapsule(t, cap, s_ColliderGizmoColor);
+                }
+                else if (c is BoxCollider2D box2d && box2d.enabled)
+                {
+                    var m = t.localToWorldMatrix * Matrix4x4.TRS(new Vector3(box2d.offset.x, box2d.offset.y, 0f), Quaternion.identity, new Vector3(box2d.size.x, box2d.size.y, 0.001f));
+                    Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, s_ColliderGizmoColor);
+                }
+                else if (c is CircleCollider2D circ2d && circ2d.enabled)
+                {
+                    Vector3 center = t.TransformPoint(new Vector3(circ2d.offset.x, circ2d.offset.y, 0f));
+                    Vector3 ls = t.lossyScale;
+                    float r = Mathf.Max(1e-4f, circ2d.radius * Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y)));
+                    Gizmos.DrawEditorWireMesh(s_UnitCircleXY, Matrix4x4.TRS(center, t.rotation, new Vector3(r, r, r)), s_ColliderGizmoColor);
+                }
+                else if (c is Camera cam && !ReferenceEquals(cam, s_Camera))
+                {
+                    DrawCameraFrustum(cam, t, fullRange: true);
+                }
+                else if (c is Light light)
+                {
+                    DrawSelectedLightGizmo(light, t);
+                }
+            }
+
+            for (int i = 0; i < t.m_Children.Count; i++)
+                DrawSelectedComponentGizmos(t.m_Children[i], remainingMeshBudget);
+        }
+
+        static void DrawWireSphere(Vector3 center, Quaternion rot, float radius, Color color)
+        {
+            var m = Matrix4x4.TRS(center, rot, new Vector3(radius, radius, radius));
+            Gizmos.DrawEditorWireMesh(s_UnitCircleXY, m, color);
+            Gizmos.DrawEditorWireMesh(s_UnitCircleXZ, m, color);
+            Gizmos.DrawEditorWireMesh(s_UnitCircleYZ, m, color);
+        }
+
+        static void DrawWireCapsule(Transform t, CapsuleCollider cap, Color color)
+        {
+            Vector3 ls = t.lossyScale;
+            Quaternion axisRot = cap.direction switch
+            {
+                0 => Quaternion.Euler(0f, 0f, 90f),
+                2 => Quaternion.Euler(90f, 0f, 0f),
+                _ => Quaternion.identity,
+            };
+            float radiusScale = cap.direction switch
+            {
+                0 => Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)),
+                2 => Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y)),
+                _ => Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.z)),
+            };
+            float heightScale = cap.direction switch
+            {
+                0 => Mathf.Abs(ls.x),
+                2 => Mathf.Abs(ls.z),
+                _ => Mathf.Abs(ls.y),
+            };
+            float r = Mathf.Max(1e-4f, cap.radius * radiusScale);
+            float h = Mathf.Max(r * 2f, cap.height * heightScale);
+            float halfCyl = Mathf.Max(0f, h * 0.5f - r);
+
+            Vector3 worldCenter = t.TransformPoint(cap.center);
+            Quaternion worldRot = t.rotation * axisRot;
+            Vector3 up = worldRot * Vector3.up;
+            Vector3 right = worldRot * Vector3.right;
+            Vector3 fwd = worldRot * Vector3.forward;
+            Vector3 topC = worldCenter + up * halfCyl;
+            Vector3 botC = worldCenter - up * halfCyl;
+
+            DrawWireSphere(topC, worldRot, r, color);
+            if (halfCyl > 1e-4f)
+            {
+                DrawWireSphere(botC, worldRot, r, color);
+                Gizmos.DrawEditorLine(botC + right * r, topC + right * r, color);
+                Gizmos.DrawEditorLine(botC - right * r, topC - right * r, color);
+                Gizmos.DrawEditorLine(botC + fwd * r, topC + fwd * r, color);
+                Gizmos.DrawEditorLine(botC - fwd * r, topC - fwd * r, color);
+            }
+        }
+
+        static void DrawSelectedLightGizmo(Light light, Transform t)
+        {
+            Vector3 pos = t.position;
+            if (light.type == LightType.Point)
+            {
+                float r = Mathf.Max(0.1f, light.range);
+                DrawWireSphere(pos, Quaternion.identity, r, s_LightGizmoColor);
+            }
+            else if (light.type == LightType.Spot)
+            {
+                float range = Mathf.Max(0.1f, light.range);
+                float halfAngleRad = Mathf.Deg2Rad * Mathf.Clamp(light.spotAngle, 1f, 179f) * 0.5f;
+                float radius = range * Mathf.Tan(halfAngleRad);
+                Vector3 fwd = t.forward;
+                Vector3 right = t.right;
+                Vector3 up = t.up;
+                Vector3 farCenter = pos + fwd * range;
+                Gizmos.DrawEditorWireMesh(s_UnitCircleXY, Matrix4x4.TRS(farCenter, t.rotation, new Vector3(radius, radius, 1f)), s_LightGizmoColor);
+                Gizmos.DrawEditorLine(pos, farCenter + right * radius, s_LightGizmoColor);
+                Gizmos.DrawEditorLine(pos, farCenter - right * radius, s_LightGizmoColor);
+                Gizmos.DrawEditorLine(pos, farCenter + up * radius, s_LightGizmoColor);
+                Gizmos.DrawEditorLine(pos, farCenter - up * radius, s_LightGizmoColor);
+            }
+            else if (light.type == LightType.Directional)
+            {
+                Gizmos.DrawEditorWireMesh(s_UnitCircleXY, Matrix4x4.TRS(pos, t.rotation, new Vector3(0.35f, 0.35f, 1f)), s_LightGizmoColor);
+                Vector3 fwd = t.forward * 2.2f;
+                Vector3 right = t.right * 0.35f;
+                Vector3 up = t.up * 0.35f;
+                Gizmos.DrawEditorLine(pos + right, pos + right + fwd, s_LightGizmoColor);
+                Gizmos.DrawEditorLine(pos - right, pos - right + fwd, s_LightGizmoColor);
+                Gizmos.DrawEditorLine(pos + up, pos + up + fwd, s_LightGizmoColor);
+                Gizmos.DrawEditorLine(pos - up, pos - up + fwd, s_LightGizmoColor);
+            }
+        }
+
+        static void DrawCameraFrustum(Camera cam, Transform t, bool fullRange)
+        {
+            float near = Mathf.Max(0.01f, cam.nearClipPlane);
+            float far = fullRange ? Mathf.Clamp(cam.farClipPlane, near + 0.1f, 150f) : Mathf.Min(cam.farClipPlane, 1.5f);
+            float aspect = cam.aspect > 0.01f ? cam.aspect : (16f / 9f);
+            float hn, wn, hf, wf;
+            if (cam.orthographic)
+            {
+                hn = hf = Mathf.Max(0.05f, cam.orthographicSize);
+                wn = wf = hn * aspect;
+            }
+            else
+            {
+                float tanHalf = Mathf.Tan(Mathf.Deg2Rad * Mathf.Clamp(cam.fieldOfView, 1f, 179f) * 0.5f);
+                hn = near * tanHalf;
+                wn = hn * aspect;
+                hf = far * tanHalf;
+                wf = hf * aspect;
+            }
+            var m = Matrix4x4.TRS(t.position, t.rotation, Vector3.one);
+            s_FrustumCornerScratch[0] = m.MultiplyPoint3x4(new Vector3(-wn, -hn, near));
+            s_FrustumCornerScratch[1] = m.MultiplyPoint3x4(new Vector3(wn, -hn, near));
+            s_FrustumCornerScratch[2] = m.MultiplyPoint3x4(new Vector3(wn, hn, near));
+            s_FrustumCornerScratch[3] = m.MultiplyPoint3x4(new Vector3(-wn, hn, near));
+            s_FrustumCornerScratch[4] = m.MultiplyPoint3x4(new Vector3(-wf, -hf, far));
+            s_FrustumCornerScratch[5] = m.MultiplyPoint3x4(new Vector3(wf, -hf, far));
+            s_FrustumCornerScratch[6] = m.MultiplyPoint3x4(new Vector3(wf, hf, far));
+            s_FrustumCornerScratch[7] = m.MultiplyPoint3x4(new Vector3(-wf, hf, far));
+
+            Color col = fullRange ? s_CameraGizmoColor : new Color(s_CameraGizmoColor.r, s_CameraGizmoColor.g, s_CameraGizmoColor.b, 0.45f);
+            for (int i = 0; i < 4; i++)
+            {
+                int next = (i + 1) & 3;
+                Gizmos.DrawEditorLine(s_FrustumCornerScratch[i], s_FrustumCornerScratch[next], col);
+                Gizmos.DrawEditorLine(s_FrustumCornerScratch[i + 4], s_FrustumCornerScratch[next + 4], col);
+                Gizmos.DrawEditorLine(s_FrustumCornerScratch[i], s_FrustumCornerScratch[i + 4], col);
             }
         }
 
@@ -269,15 +680,15 @@ namespace Unbound.Runtime
                 if (c == null || c.m_Destroyed) continue;
                 if (c is Camera cam && !ReferenceEquals(cam, s_Camera))
                 {
-                    var model = Matrix4x4.TRS(t.position, t.rotation, Vector3.one);
-                    Gizmos.DrawEditorWireMesh(s_FrustumMesh, model, s_CameraGizmoColor);
+                    if (!Selection.Contains(go))
+                        DrawCameraFrustum(cam, t, fullRange: false);
                 }
                 else if (c is Light light)
                 {
                     var pos = t.position;
-                    Gizmos.DrawEditorWireCube(pos, new Vector3(0.3f, 0.3f, 0.3f), s_LightGizmoColor);
-                    if (light.type == LightType.Directional || light.type == LightType.Spot)
-                        Gizmos.DrawEditorLine(pos, pos + t.forward * 1.5f, s_LightGizmoColor);
+                    Gizmos.DrawEditorWireCube(pos, new Vector3(0.28f, 0.28f, 0.28f), s_LightGizmoColor);
+                    if (!Selection.Contains(go) && (light.type == LightType.Directional || light.type == LightType.Spot))
+                        Gizmos.DrawEditorLine(pos, pos + t.forward * 1.4f, s_LightGizmoColor);
                 }
             }
             for (int i = 0; i < t.m_Children.Count; i++)
@@ -286,44 +697,75 @@ namespace Unbound.Runtime
 
         static void EnsureGridMeshes()
         {
-            if (s_GridMinor != null && !s_GridMinor.m_Destroyed) return;
-            const int halfExtent = 20;
-            var minorVerts = new List<Vector3>();
-            var majorVerts = new List<Vector3>();
-            for (int i = -halfExtent; i <= halfExtent; i++)
+            if (s_GridMinorInner != null && !s_GridMinorInner.m_Destroyed) return;
+            const int innerHalf = 30;
+            const int outerHalf = 80;
+            var minorInner = new List<Vector3>(innerHalf * 16);
+            var minorOuter = new List<Vector3>(outerHalf * 16);
+            var majorInner = new List<Vector3>(innerHalf * 4);
+            var majorOuter = new List<Vector3>(outerHalf * 4);
+
+            for (int i = -outerHalf; i <= outerHalf; i++)
             {
-                if (i == 0) continue;
-                var list = (i % 5 == 0) ? majorVerts : minorVerts;
-                list.Add(new Vector3(i, 0f, -halfExtent));
-                list.Add(new Vector3(i, 0f, halfExtent));
-                list.Add(new Vector3(-halfExtent, 0f, i));
-                list.Add(new Vector3(halfExtent, 0f, i));
+                bool isMajor = (i % 10 == 0);
+                if (Math.Abs(i) <= innerHalf)
+                {
+                    var innerList = isMajor ? majorInner : minorInner;
+                    innerList.Add(new Vector3(i, 0f, -innerHalf));
+                    innerList.Add(new Vector3(i, 0f, innerHalf));
+                    innerList.Add(new Vector3(-innerHalf, 0f, i));
+                    innerList.Add(new Vector3(innerHalf, 0f, i));
+
+                    var outerList = isMajor ? majorOuter : minorOuter;
+                    outerList.Add(new Vector3(i, 0f, -outerHalf));
+                    outerList.Add(new Vector3(i, 0f, -innerHalf));
+                    outerList.Add(new Vector3(i, 0f, innerHalf));
+                    outerList.Add(new Vector3(i, 0f, outerHalf));
+
+                    outerList.Add(new Vector3(-outerHalf, 0f, i));
+                    outerList.Add(new Vector3(-innerHalf, 0f, i));
+                    outerList.Add(new Vector3(innerHalf, 0f, i));
+                    outerList.Add(new Vector3(outerHalf, 0f, i));
+                }
+                else
+                {
+                    var outerList = isMajor ? majorOuter : minorOuter;
+                    outerList.Add(new Vector3(i, 0f, -outerHalf));
+                    outerList.Add(new Vector3(i, 0f, outerHalf));
+                    outerList.Add(new Vector3(-outerHalf, 0f, i));
+                    outerList.Add(new Vector3(outerHalf, 0f, i));
+                }
             }
-            s_GridMinor = BuildLineMesh(minorVerts);
-            s_GridMajor = BuildLineMesh(majorVerts);
-            s_AxisX = BuildLineMesh(new List<Vector3> { new Vector3(-halfExtent, 0f, 0f), new Vector3(halfExtent, 0f, 0f) });
-            s_AxisZ = BuildLineMesh(new List<Vector3> { new Vector3(0f, 0f, -halfExtent), new Vector3(0f, 0f, halfExtent) });
+
+            s_GridMinorInner = BuildLineMesh(minorInner);
+            s_GridMinorOuter = BuildLineMesh(minorOuter);
+            s_GridMajorInner = BuildLineMesh(majorInner);
+            s_GridMajorOuter = BuildLineMesh(majorOuter);
+            s_AxisX = BuildLineMesh(new List<Vector3> { new Vector3(-1f, 0f, 0f), new Vector3(1f, 0f, 0f) });
+            s_AxisY = BuildLineMesh(new List<Vector3> { new Vector3(0f, -1f, 0f), new Vector3(0f, 1f, 0f) });
+            s_AxisZ = BuildLineMesh(new List<Vector3> { new Vector3(0f, 0f, -1f), new Vector3(0f, 0f, 1f) });
         }
 
-        static void EnsureFrustumMesh()
+        static void EnsureGizmoUnitMeshes()
         {
-            if (s_FrustumMesh != null && !s_FrustumMesh.m_Destroyed) return;
-            float n = 0.25f, f = 1.25f, hn = 0.12f, hf = 0.6f, wn = 0.18f, wf = 0.9f;
-            var n0 = new Vector3(-wn, -hn, n);
-            var n1 = new Vector3(wn, -hn, n);
-            var n2 = new Vector3(wn, hn, n);
-            var n3 = new Vector3(-wn, hn, n);
-            var f0 = new Vector3(-wf, -hf, f);
-            var f1 = new Vector3(wf, -hf, f);
-            var f2 = new Vector3(wf, hf, f);
-            var f3 = new Vector3(-wf, hf, f);
-            var verts = new List<Vector3>
+            if (s_UnitCircleXY != null && !s_UnitCircleXY.m_Destroyed) return;
+            const int segs = 40;
+            var xy = new List<Vector3>(segs * 2);
+            var xz = new List<Vector3>(segs * 2);
+            var yz = new List<Vector3>(segs * 2);
+            for (int i = 0; i < segs; i++)
             {
-                n0, n1, n1, n2, n2, n3, n3, n0,
-                f0, f1, f1, f2, f2, f3, f3, f0,
-                n0, f0, n1, f1, n2, f2, n3, f3,
-            };
-            s_FrustumMesh = BuildLineMesh(verts);
+                float a0 = i * (Mathf.PI * 2f / segs);
+                float a1 = (i + 1) * (Mathf.PI * 2f / segs);
+                float c0 = Mathf.Cos(a0), s0 = Mathf.Sin(a0);
+                float c1 = Mathf.Cos(a1), s1 = Mathf.Sin(a1);
+                xy.Add(new Vector3(c0, s0, 0f)); xy.Add(new Vector3(c1, s1, 0f));
+                xz.Add(new Vector3(c0, 0f, s0)); xz.Add(new Vector3(c1, 0f, s1));
+                yz.Add(new Vector3(0f, c0, s0)); yz.Add(new Vector3(0f, c1, s1));
+            }
+            s_UnitCircleXY = BuildLineMesh(xy);
+            s_UnitCircleXZ = BuildLineMesh(xz);
+            s_UnitCircleYZ = BuildLineMesh(yz);
         }
 
         static Mesh BuildLineMesh(List<Vector3> verts)
