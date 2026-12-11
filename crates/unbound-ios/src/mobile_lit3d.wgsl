@@ -282,8 +282,8 @@ fn fs_lit3d(in: VertexOut) -> @location(0) vec4<f32> {
     let refl = reflect(-v, n);
     let ndotv = max(dot(n, v), 0.0);
     let f_env = f0 + (max(vec3<f32>(smoothness), f0) - f0) * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-    let env_color = mix(u_pass.scene.ambient_ground.rgb, u_pass.scene.ambient_sky.rgb * 1.45 + vec3<f32>(0.08), refl.y * 0.5 + 0.5);
-    let amb_spec = f_env * env_color * (0.25 + 0.75 * smoothness);
+    let env_color = mix(u_pass.scene.ambient_ground.rgb, u_pass.scene.ambient_sky.rgb * 1.45, refl.y * 0.5 + 0.5);
+    let amb_spec = select(f_env * env_color * (0.25 + 0.75 * smoothness), vec3<f32>(0.0), blinn_hint > 0.5);
     var lo = amb_diff + amb_spec;
 
     // 2. Primary directional light + 3x3 PCF shadows.

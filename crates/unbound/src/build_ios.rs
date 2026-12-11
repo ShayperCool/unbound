@@ -4617,7 +4617,7 @@ struct XcodeProjectSpec<'a> {
 // Native iOS PhysX 4.1 + NvCloth 1.1 + libtess2 + Mbed TLS Static Library Builder
 // =============================================================================
 
-const IOS_PHYSX_CACHE_VERSION: u32 = 1;
+const IOS_PHYSX_CACHE_VERSION: u32 = 2;
 
 fn collect_dirs_recursive_ios(dir: &Path, into: &mut Vec<PathBuf>) -> Result<()> {
     into.push(dir.to_path_buf());
@@ -4733,8 +4733,10 @@ fn gather_ios_physx_sources(workspace_root: &Path) -> Result<IosPhysxSources> {
     let mut headers = Vec::new();
     for dir in ["source", "include", "pxshared"] {
         collect_ext_recursive_ios(&physx.join(dir), "h", &mut headers)?;
+        collect_ext_recursive_ios(&physx.join(dir), "inl", &mut headers)?;
     }
     collect_ext_recursive_ios(&nvcloth, "h", &mut headers)?;
+    collect_ext_recursive_ios(&nvcloth, "inl", &mut headers)?;
     collect_ext_recursive_ios(&mbedtls.join("include"), "h", &mut headers)?;
     collect_ext_recursive_ios(&mbedtls.join("library"), "h", &mut headers)?;
     collect_ext_recursive_ios(&tess, "h", &mut headers)?;
@@ -4757,6 +4759,7 @@ fn gather_ios_physx_sources(workspace_root: &Path) -> Result<IosPhysxSources> {
 }
 
 fn compute_ios_physx_fingerprint(
+    repo_root: &Path,
     sources: &IosPhysxSources,
     sdk: IosSdk,
     deployment_target: &str,
@@ -4783,12 +4786,9 @@ fn compute_ios_physx_fingerprint(
     for path in all_files {
         let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        hasher.update(
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .as_bytes(),
-        );
+        let rel = path.strip_prefix(repo_root).unwrap_or(path);
+        hasher.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
+        hasher.update(b"\0");
         hasher.update(&meta.len().to_le_bytes());
         hasher.update(&bytes);
     }
@@ -4842,8 +4842,13 @@ fn stage_ios_physx(
         .to_string();
 
     let sources = gather_ios_physx_sources(workspace_root)?;
-    let fingerprint =
-        compute_ios_physx_fingerprint(&sources, sdk, deployment_target, &clang_version)?;
+    let fingerprint = compute_ios_physx_fingerprint(
+        workspace_root,
+        &sources,
+        sdk,
+        deployment_target,
+        &clang_version,
+    )?;
 
     let cache_dir = unbound_project::cache_root()
         .join("ios-physx")
@@ -8510,13 +8515,17 @@ SpriteRenderer:
         assert!(sources.tls_shim.is_file());
 
         let fp_dev =
-            compute_ios_physx_fingerprint(&sources, IosSdk::Device, "15.0", "clang-17").unwrap();
+            compute_ios_physx_fingerprint(&root, &sources, IosSdk::Device, "15.0", "clang-17")
+                .unwrap();
         let fp_dev2 =
-            compute_ios_physx_fingerprint(&sources, IosSdk::Device, "15.0", "clang-17").unwrap();
+            compute_ios_physx_fingerprint(&root, &sources, IosSdk::Device, "15.0", "clang-17")
+                .unwrap();
         let fp_sim =
-            compute_ios_physx_fingerprint(&sources, IosSdk::Simulator, "15.0", "clang-17").unwrap();
+            compute_ios_physx_fingerprint(&root, &sources, IosSdk::Simulator, "15.0", "clang-17")
+                .unwrap();
         let fp_os16 =
-            compute_ios_physx_fingerprint(&sources, IosSdk::Device, "16.0", "clang-17").unwrap();
+            compute_ios_physx_fingerprint(&root, &sources, IosSdk::Device, "16.0", "clang-17")
+                .unwrap();
         assert_eq!(fp_dev, fp_dev2);
         assert_ne!(fp_dev, fp_sim);
         assert_ne!(fp_dev, fp_os16);

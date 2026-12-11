@@ -158,6 +158,7 @@ pub struct IosMetalRenderer {
     pending_meshes: Vec<PendingMeshUpload>,
     pending_textures: Vec<PendingTextureUpload>,
     submitted_frame: SubmittedFrame,
+    pass_has_casters: Vec<bool>,
     frame_index: u64,
     logged_first_draw: bool,
 }
@@ -592,6 +593,7 @@ impl IosMetalRenderer {
             pending_meshes: Vec::new(),
             pending_textures: Vec::new(),
             submitted_frame: SubmittedFrame::default(),
+            pass_has_casters: Vec::new(),
             frame_index: 0,
             logged_first_draw: false,
         })
@@ -944,6 +946,7 @@ impl IosMetalRenderer {
                 0.0f32
             };
             let inv_shadow_size = 1.0f32 / (self.shadow_map_size as f32);
+            self.pass_has_casters.clear();
             for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
                 let frame_ubo = FrameUniforms {
                     view_proj: pass_cmd.view_proj,
@@ -962,6 +965,16 @@ impl IosMetalRenderer {
                     .copy_from_slice(pod_bytes(&frame_ubo));
 
                 let mut scene = pass_cmd.lighting;
+                let has_casters = !pass_cmd.is_overlay
+                    && scene.shadow_params[3] > 0.5
+                    && pass_cmd.draws.iter().any(|d| {
+                        (d.state_flags & draw_state::CAST_SHADOWS) != 0
+                            && self.meshes.contains_key(&d.mesh_id)
+                    });
+                self.pass_has_casters.push(has_casters);
+                if !has_casters {
+                    scene.shadow_params[3] = 0.0;
+                }
                 scene.shadow_params[2] = inv_shadow_size;
                 let pass_lit_ubo = PassLitUniforms {
                     view_proj: pass_cmd.view_proj,
@@ -1090,67 +1103,59 @@ impl IosMetalRenderer {
                 let pass_lit_offset = (pi * self.pass_lit_stride) as u32;
 
                 // Directional 2048x2048 shadow caster pass before this 3D camera pass (skipped for
-                // 2D/UI/overlay passes or scenes without shadow casters).
-                if !pass_cmd.is_overlay && pass_cmd.lighting.shadow_params[3] > 0.5 {
-                    let has_casters = pass_cmd.draws.iter().any(|d| {
-                        (d.state_flags & draw_state::CAST_SHADOWS) != 0
-                            && self.meshes.contains_key(&d.mesh_id)
+                // 2D/UI/overlay passes or scenes without uploaded shadow casters).
+                if self.pass_has_casters.get(pi).copied().unwrap_or(false) {
+                    let mut sh_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("unbound-ios-shadow-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.shadow_color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                        multiview_mask: None,
                     });
-                    if has_casters {
-                        let mut sh_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("unbound-ios-shadow-pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &self.shadow_color_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                                        r: 1.0,
-                                        g: 1.0,
-                                        b: 1.0,
-                                        a: 1.0,
-                                    }),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: Some(
-                                wgpu::RenderPassDepthStencilAttachment {
-                                    view: &self.shadow_depth_view,
-                                    depth_ops: Some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(1.0),
-                                        store: wgpu::StoreOp::Store,
-                                    }),
-                                    stencil_ops: None,
-                                },
-                            ),
-                            occlusion_query_set: None,
-                            timestamp_writes: None,
-                            multiview_mask: None,
-                        });
-                        sh_pass.set_pipeline(&self.shadow_pipeline);
-                        sh_pass.set_bind_group(0, &self.shadow_pass_bind_group, &[pass_lit_offset]);
-                        for (di, d) in pass_cmd.draws.iter().enumerate() {
-                            if (d.state_flags & draw_state::CAST_SHADOWS) == 0 {
-                                continue;
-                            }
-                            let Some(mesh) = self.meshes.get(&d.mesh_id) else {
-                                continue;
-                            };
-                            let tex_bg = self
-                                .textures
-                                .get(&d.texture_id)
-                                .map(|t| &t.bind_group)
-                                .unwrap_or(&self.white_texture.bind_group);
-                            let dyn_offset = ((pass_slot_start + di) * self.draw_stride) as u32;
-                            sh_pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
-                            sh_pass.set_bind_group(2, tex_bg, &[]);
-                            sh_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                            sh_pass.set_index_buffer(
-                                mesh.index_buffer.slice(..),
-                                wgpu::IndexFormat::Uint32,
-                            );
-                            sh_pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    sh_pass.set_pipeline(&self.shadow_pipeline);
+                    sh_pass.set_bind_group(0, &self.shadow_pass_bind_group, &[pass_lit_offset]);
+                    for (di, d) in pass_cmd.draws.iter().enumerate() {
+                        if (d.state_flags & draw_state::CAST_SHADOWS) == 0 {
+                            continue;
                         }
+                        let Some(mesh) = self.meshes.get(&d.mesh_id) else {
+                            continue;
+                        };
+                        let tex_bg = self
+                            .textures
+                            .get(&d.texture_id)
+                            .map(|t| &t.bind_group)
+                            .unwrap_or(&self.white_texture.bind_group);
+                        let dyn_offset = ((pass_slot_start + di) * self.draw_stride) as u32;
+                        sh_pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
+                        sh_pass.set_bind_group(2, tex_bg, &[]);
+                        sh_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        sh_pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        sh_pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                     }
                 }
 
