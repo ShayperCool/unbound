@@ -131,7 +131,15 @@ impl EditSession {
             }
 
             self.advance_pending_after_frame();
-            if self.last_status_sync.elapsed() >= Duration::from_millis(250) {
+            let sync_interval = if matches!(
+                self.mcp.shared().phase(),
+                SessionPhase::Play | SessionPhase::Paused
+            ) {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(250)
+            };
+            if self.last_status_sync.elapsed() >= sync_interval {
                 self.sync_status_from_managed();
             }
         }
@@ -424,7 +432,11 @@ impl EditSession {
                         | "particle_system_set"
                         | "physics_settings_set"
                         | "asmdef_create"
-                ) {
+                ) || (matches!(
+                    self.mcp.shared().phase(),
+                    SessionPhase::Play | SessionPhase::Paused
+                ) && matches!(tool.as_str(), "scene_find" | "scene_hierarchy"))
+                {
                     self.sync_status_from_managed();
                 }
                 let _ = reply.send(out);
@@ -470,6 +482,7 @@ impl EditSession {
 
         match self.evaluate_wait_for(&kind, &args, after_console_seq) {
             Ok(Some(match_val)) => {
+                self.sync_status_from_managed();
                 let _ = reply.send(ToolOutput::Json(json!({
                     "matched": true,
                     "kind": kind,
@@ -1012,11 +1025,7 @@ impl EditSession {
         self.mcp.shared().set_phase(next_phase);
         self.mcp.shared().update_snapshot(|snap| {
             snap.phase = next_phase;
-            snap.mode = match next_phase {
-                SessionPhase::Play => "Play".into(),
-                SessionPhase::Paused => "Paused".into(),
-                _ => "Edit".into(),
-            };
+            snap.mode = next_phase.as_str().to_string();
             snap.is_playing = is_playing;
             snap.is_paused = is_paused;
             snap.session_generation = generation;
@@ -1058,7 +1067,15 @@ impl unbound_app::FrameDriver for EditSession {
             return false;
         }
         self.advance_pending_after_frame();
-        if self.last_status_sync.elapsed() >= Duration::from_millis(250) {
+        let sync_interval = if matches!(
+            self.mcp.shared().phase(),
+            SessionPhase::Play | SessionPhase::Paused
+        ) {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        };
+        if self.last_status_sync.elapsed() >= sync_interval {
             self.sync_status_from_managed();
         }
         !self.should_quit && !self.mcp.shared().is_shutdown_requested()

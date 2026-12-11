@@ -106,32 +106,13 @@ fn animation_curve_key_schema() -> Value {
     })
 }
 
-fn animation_curve_schema() -> Value {
-    json!({
-        "description": "AnimationCurve as keyframe array [{time, value, inTangent?, outTangent?}] or {keys: [...], preWrapMode?, postWrapMode?}.",
-        "anyOf": [
-            { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 },
-            {
-                "type": "object",
-                "properties": {
-                    "keys": { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 },
-                    "preWrapMode": { "type": "string" },
-                    "postWrapMode": { "type": "string" }
-                },
-                "required": ["keys"],
-                "additionalProperties": false
-            }
-        ]
-    })
-}
-
-fn min_max_curve_schema() -> Value {
+fn min_max_curve_def_schema() -> Value {
     json!({
         "description": "ParticleSystem.MinMaxCurve: constant number, [min, max] pair, keyframe array, or object with mode ('Constant' | 'TwoConstants' | 'Curve' | 'TwoCurves').",
         "anyOf": [
             { "type": "number" },
             { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
-            { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 },
+            { "type": "array", "items": { "$ref": "#/$defs/AnimCurveKey" }, "minItems": 1 },
             {
                 "type": "object",
                 "properties": {
@@ -144,10 +125,10 @@ fn min_max_curve_schema() -> Value {
                     "value": { "type": "number" },
                     "curveMultiplier": { "type": "number" },
                     "multiplier": { "type": "number" },
-                    "curve": animation_curve_schema(),
-                    "curveMin": animation_curve_schema(),
-                    "curveMax": animation_curve_schema(),
-                    "keys": { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 }
+                    "curve": { "$ref": "#/$defs/AnimCurve" },
+                    "curveMin": { "$ref": "#/$defs/AnimCurve" },
+                    "curveMax": { "$ref": "#/$defs/AnimCurve" },
+                    "keys": { "type": "array", "items": { "$ref": "#/$defs/AnimCurveKey" }, "minItems": 1 }
                 },
                 "additionalProperties": false
             }
@@ -155,7 +136,7 @@ fn min_max_curve_schema() -> Value {
     })
 }
 
-fn gradient_schema() -> Value {
+fn gradient_def_schema() -> Value {
     json!({
         "type": "object",
         "description": "Unity Gradient with up to 8 colorKeys and 8 alphaKeys.",
@@ -168,7 +149,7 @@ fn gradient_schema() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "color": color_schema(),
+                        "color": { "$ref": "#/$defs/Color" },
                         "time": { "type": "number", "minimum": 0, "maximum": 1 }
                     },
                     "required": ["color"],
@@ -194,26 +175,53 @@ fn gradient_schema() -> Value {
     })
 }
 
-fn min_max_gradient_schema() -> Value {
+fn min_max_gradient_def_schema() -> Value {
     json!({
         "description": "ParticleSystem.MinMaxGradient: Color, Gradient ({colorKeys, alphaKeys?}), or object with mode ('Color' | 'Gradient' | 'TwoColors' | 'TwoGradients' | 'RandomColor').",
         "anyOf": [
-            color_schema(),
-            gradient_schema(),
+            { "$ref": "#/$defs/Color" },
+            { "$ref": "#/$defs/Gradient" },
             {
                 "type": "object",
                 "properties": {
                     "mode": { "type": "string", "enum": ["Color", "Gradient", "TwoColors", "TwoGradients", "RandomColor"] },
-                    "color": color_schema(),
-                    "colorMin": color_schema(),
-                    "colorMax": color_schema(),
-                    "gradient": gradient_schema(),
-                    "gradientMin": gradient_schema(),
-                    "gradientMax": gradient_schema()
+                    "color": { "$ref": "#/$defs/Color" },
+                    "colorMin": { "$ref": "#/$defs/Color" },
+                    "colorMax": { "$ref": "#/$defs/Color" },
+                    "gradient": { "$ref": "#/$defs/Gradient" },
+                    "gradientMin": { "$ref": "#/$defs/Gradient" },
+                    "gradientMax": { "$ref": "#/$defs/Gradient" }
                 },
                 "additionalProperties": false
             }
         ]
+    })
+}
+
+fn particle_system_defs() -> Value {
+    json!({
+        "Vec3": vec3_schema(),
+        "Color": color_schema(),
+        "AnimCurveKey": animation_curve_key_schema(),
+        "AnimCurve": {
+            "description": "AnimationCurve as keyframe array [{time, value, inTangent?, outTangent?}] or {keys: [...], preWrapMode?, postWrapMode?}.",
+            "anyOf": [
+                { "type": "array", "items": { "$ref": "#/$defs/AnimCurveKey" }, "minItems": 1 },
+                {
+                    "type": "object",
+                    "properties": {
+                        "keys": { "type": "array", "items": { "$ref": "#/$defs/AnimCurveKey" }, "minItems": 1 },
+                        "preWrapMode": { "type": "string" },
+                        "postWrapMode": { "type": "string" }
+                    },
+                    "required": ["keys"],
+                    "additionalProperties": false
+                }
+            ]
+        },
+        "MinMaxCurve": min_max_curve_def_schema(),
+        "Gradient": gradient_def_schema(),
+        "MinMaxGradient": min_max_gradient_def_schema()
     })
 }
 
@@ -561,6 +569,24 @@ fn main_tool(
         name: name.to_string(),
         description: description.to_string(),
         input_schema: build_schema(properties, required, true),
+    }
+}
+
+fn main_tool_with_defs(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    defs: Value,
+) -> ToolDefinition {
+    let mut schema = build_schema(properties, required, true);
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert("$defs".to_string(), defs);
+    }
+    ToolDefinition {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema: schema,
     }
 }
 
@@ -1960,7 +1986,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             }),
             &["id"],
         ),
-        main_tool(
+        main_tool_with_defs(
             "particle_system_set",
             "Configures ParticleSystem modules (main, emission, shape, colorOverLifetime, sizeOverLifetime, renderer) with Undo support and standard Unity scene YAML persistence.",
             json!({
@@ -1972,16 +1998,16 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "duration": { "type": "number", "exclusiveMinimum": 0 },
                         "loop": { "type": "boolean" },
                         "prewarm": { "type": "boolean" },
-                        "startDelay": min_max_curve_schema(),
-                        "startLifetime": min_max_curve_schema(),
-                        "startSpeed": min_max_curve_schema(),
+                        "startDelay": { "$ref": "#/$defs/MinMaxCurve" },
+                        "startLifetime": { "$ref": "#/$defs/MinMaxCurve" },
+                        "startSpeed": { "$ref": "#/$defs/MinMaxCurve" },
                         "startSize3D": { "type": "boolean" },
-                        "startSize": min_max_curve_schema(),
-                        "startSizeX": min_max_curve_schema(),
-                        "startSizeY": min_max_curve_schema(),
-                        "startSizeZ": min_max_curve_schema(),
-                        "startColor": min_max_gradient_schema(),
-                        "gravityModifier": min_max_curve_schema(),
+                        "startSize": { "$ref": "#/$defs/MinMaxCurve" },
+                        "startSizeX": { "$ref": "#/$defs/MinMaxCurve" },
+                        "startSizeY": { "$ref": "#/$defs/MinMaxCurve" },
+                        "startSizeZ": { "$ref": "#/$defs/MinMaxCurve" },
+                        "startColor": { "$ref": "#/$defs/MinMaxGradient" },
+                        "gravityModifier": { "$ref": "#/$defs/MinMaxCurve" },
                         "maxParticles": { "type": "integer", "minimum": 0 },
                         "simulationSpace": { "type": "string", "enum": ["Local", "World", "Custom"] },
                         "simulationSpeed": { "type": "number", "minimum": 0 },
@@ -1996,15 +2022,15 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "description": "Emission module settings.",
                     "properties": {
                         "enabled": { "type": "boolean" },
-                        "rateOverTime": min_max_curve_schema(),
-                        "rateOverDistance": min_max_curve_schema(),
+                        "rateOverTime": { "$ref": "#/$defs/MinMaxCurve" },
+                        "rateOverDistance": { "$ref": "#/$defs/MinMaxCurve" },
                         "bursts": {
                             "type": "array",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "time": { "type": "number", "minimum": 0, "default": 0 },
-                                    "count": min_max_curve_schema(),
+                                    "count": { "$ref": "#/$defs/MinMaxCurve" },
                                     "minCount": { "type": "integer", "minimum": 0 },
                                     "maxCount": { "type": "integer", "minimum": 0 },
                                     "cycleCount": { "type": "integer", "minimum": 0, "default": 1, "description": "0 = infinite cycles." },
@@ -2029,10 +2055,10 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "length": { "type": "number", "minimum": 0 },
                         "arc": { "type": "number" },
                         "donutRadius": { "type": "number" },
-                        "boxThickness": vec3_schema(),
-                        "position": vec3_schema(),
-                        "rotation": vec3_schema(),
-                        "scale": vec3_schema(),
+                        "boxThickness": { "$ref": "#/$defs/Vec3" },
+                        "position": { "$ref": "#/$defs/Vec3" },
+                        "rotation": { "$ref": "#/$defs/Vec3" },
+                        "scale": { "$ref": "#/$defs/Vec3" },
                         "alignToDirection": { "type": "boolean" },
                         "randomDirectionAmount": { "type": "number" },
                         "sphericalDirectionAmount": { "type": "number" },
@@ -2045,8 +2071,8 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "description": "Color over Lifetime module settings.",
                     "properties": {
                         "enabled": { "type": "boolean" },
-                        "gradient": min_max_gradient_schema(),
-                        "color": min_max_gradient_schema()
+                        "gradient": { "$ref": "#/$defs/MinMaxGradient" },
+                        "color": { "$ref": "#/$defs/MinMaxGradient" }
                     },
                     "additionalProperties": false
                 },
@@ -2056,11 +2082,11 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "properties": {
                         "enabled": { "type": "boolean" },
                         "separateAxes": { "type": "boolean" },
-                        "curve": min_max_curve_schema(),
-                        "size": min_max_curve_schema(),
-                        "x": min_max_curve_schema(),
-                        "y": min_max_curve_schema(),
-                        "z": min_max_curve_schema()
+                        "curve": { "$ref": "#/$defs/MinMaxCurve" },
+                        "size": { "$ref": "#/$defs/MinMaxCurve" },
+                        "x": { "$ref": "#/$defs/MinMaxCurve" },
+                        "y": { "$ref": "#/$defs/MinMaxCurve" },
+                        "z": { "$ref": "#/$defs/MinMaxCurve" }
                     },
                     "additionalProperties": false
                 },
@@ -2087,6 +2113,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "undoGroupName": { "type": "string" }
             }),
             &["id"],
+            particle_system_defs(),
         ),
         main_tool(
             "particle_system_preview",
@@ -2342,5 +2369,18 @@ mod tests {
                 "tool '{name}' must set additionalProperties=false"
             );
         }
+
+        // Regression: particle_system_set must use $defs so its schema stays compact (< 12 KB).
+        let ps_set = all_tools()
+            .iter()
+            .find(|t| t.name == "particle_system_set")
+            .unwrap();
+        let serialized = serde_json::to_string(&ps_set.input_schema).unwrap();
+        assert!(
+            serialized.len() < 12_000,
+            "particle_system_set schema too large: {} bytes",
+            serialized.len()
+        );
+        assert!(ps_set.input_schema.get("$defs").is_some());
     }
 }
