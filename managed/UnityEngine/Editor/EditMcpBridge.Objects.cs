@@ -18,10 +18,11 @@ namespace Unbound.Runtime
         {
             string groupName = GetString(args, "undoGroupName", defaultName);
             if (!s_ExplicitUndoGroup.HasValue)
+            {
                 Undo.IncrementCurrentGroup();
-            int group = Undo.GetCurrentGroup();
-            Undo.SetCurrentGroupName(groupName);
-            return group;
+                Undo.SetCurrentGroupName(groupName);
+            }
+            return Undo.GetCurrentGroup();
         }
 
         static void EndToolUndo(int group)

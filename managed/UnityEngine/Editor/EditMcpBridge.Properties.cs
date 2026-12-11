@@ -459,7 +459,7 @@ namespace Unbound.Runtime
                     break;
                 }
                 case SerializedPropertyType.ObjectReference:
-                    prop.objectReferenceValue = ResolveObjectReferenceValue(val, path);
+                    prop.objectReferenceValue = ResolveObjectReferenceValue(val, path, prop.UnboundNode?.ClrType);
                     break;
                 case SerializedPropertyType.Generic:
                 case SerializedPropertyType.ManagedReference:
@@ -565,7 +565,43 @@ namespace Unbound.Runtime
             return g;
         }
 
-        static Object ResolveObjectReferenceValue(JsonElement val, string path)
+        static Object LoadAssetForReference(string assetPath, string subAssetName, Type expectedType, string propPath)
+        {
+            string normalized = assetPath.Replace('\\', '/');
+            if (!string.IsNullOrEmpty(subAssetName))
+            {
+                var all = AssetDatabase.LoadAllAssetsAtPath(normalized);
+                Object matched = null;
+                foreach (var obj in all)
+                {
+                    if (obj == null || obj.m_Destroyed) continue;
+                    if (expectedType != null && !expectedType.IsInstanceOfType(obj)) continue;
+                    if (string.Equals(obj.name, subAssetName, StringComparison.Ordinal))
+                        return obj;
+                    if (matched == null && string.Equals(obj.name, subAssetName, StringComparison.OrdinalIgnoreCase))
+                        matched = obj;
+                }
+                if (matched != null) return matched;
+                throw new McpError("not_found", $"Sub-asset '{subAssetName}' was not found in '{normalized}' for property '{propPath}'.");
+            }
+
+            if (expectedType != null && typeof(Object).IsAssignableFrom(expectedType) && expectedType != typeof(Object))
+            {
+                var typed = AssetDatabase.LoadAssetAtPath(normalized, expectedType);
+                if (typed != null) return typed;
+                var all = AssetDatabase.LoadAllAssetsAtPath(normalized);
+                foreach (var obj in all)
+                    if (obj != null && !obj.m_Destroyed && expectedType.IsInstanceOfType(obj))
+                        return obj;
+            }
+
+            var main = AssetDatabase.LoadMainAssetAtPath(normalized);
+            if (main == null)
+                throw new McpError("not_found", $"No asset found at '{normalized}' for property '{propPath}'.");
+            return main;
+        }
+
+        static Object ResolveObjectReferenceValue(JsonElement val, string path, Type expectedType = null)
         {
             if (val.ValueKind == JsonValueKind.Null) return null;
             if (val.ValueKind == JsonValueKind.String)
@@ -577,18 +613,13 @@ namespace Unbound.Runtime
                     return RequireObject(s, path);
                 if (s.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) || s.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
                 {
-                    var asset = AssetDatabase.LoadMainAssetAtPath(s.Replace('\\', '/'));
-                    if (asset == null)
-                        throw new McpError("not_found", $"No asset found at '{s}' for property '{path}'.");
-                    return asset;
+                    SplitAssetAndSubAssetSpec(s, out string assetPath, out string subName);
+                    return LoadAssetForReference(assetPath, subName, expectedType, path);
                 }
                 // Try GUID lookup.
                 var guidPath = AssetDatabase.GUIDToAssetPath(s);
                 if (!string.IsNullOrEmpty(guidPath))
-                {
-                    var asset = AssetDatabase.LoadMainAssetAtPath(guidPath);
-                    if (asset != null) return asset;
-                }
+                    return LoadAssetForReference(guidPath, null, expectedType, path);
                 return RequireObject(s, path);
             }
             if (val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out int id))
@@ -601,17 +632,18 @@ namespace Unbound.Runtime
                 if (GetString(val, "id") is string handle && !string.IsNullOrEmpty(handle))
                     return RequireObject(handle, path);
                 string assetPath = GetString(val, "assetPath");
+                string subName = GetString(val, "subAssetName");
                 if (string.IsNullOrEmpty(assetPath) && GetString(val, "guid") is string guid && !string.IsNullOrEmpty(guid))
                     assetPath = AssetDatabase.GUIDToAssetPath(guid);
                 if (!string.IsNullOrEmpty(assetPath))
                 {
+                    if (string.IsNullOrEmpty(subName))
+                        SplitAssetAndSubAssetSpec(assetPath, out assetPath, out subName);
                     string subTypeName = GetString(val, "type");
-                    Object asset = !string.IsNullOrEmpty(subTypeName)
-                        ? AssetDatabase.LoadAssetAtPath(assetPath.Replace('\\', '/'), ResolveType(subTypeName, typeof(Object)))
-                        : AssetDatabase.LoadMainAssetAtPath(assetPath.Replace('\\', '/'));
-                    if (asset == null)
-                        throw new McpError("not_found", $"Asset '{assetPath}' could not be loaded for '{path}'.");
-                    return asset;
+                    Type reqType = !string.IsNullOrEmpty(subTypeName)
+                        ? ResolveType(subTypeName, typeof(Object))
+                        : expectedType;
+                    return LoadAssetForReference(assetPath, subName, reqType, path);
                 }
                 throw new McpError("invalid_argument", $"ObjectReference for '{path}' must specify 'id', 'assetPath', or 'guid'.");
             }

@@ -415,6 +415,12 @@ impl EditSession {
                         | "gameobject_delete"
                         | "gameobject_duplicate"
                         | "gameobject_modify"
+                        | "batch_execute"
+                        | "ui_create"
+                        | "rect_transform_set"
+                        | "render_settings_set"
+                        | "tilemap_create"
+                        | "tilemap_set_tiles"
                 ) {
                     self.sync_status_from_managed();
                 }

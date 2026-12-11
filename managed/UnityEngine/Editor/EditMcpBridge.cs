@@ -280,6 +280,24 @@ namespace Unbound.Runtime
             "animator_controller_inspect" => HandleAnimatorControllerInspect(args),
             "animator_controller_edit" => HandleAnimatorControllerEdit(args),
 
+            // Section 11 — Batch Execution
+            "batch_execute" => HandleBatchExecute(args),
+
+            // Section 12 — uGUI / Canvas & RectTransform Authoring
+            "ui_create" => HandleUiCreate(args),
+            "rect_transform_get" => HandleRectTransformGet(args),
+            "rect_transform_set" => HandleRectTransformSet(args),
+
+            // Section 13 — Scene Lighting & RenderSettings
+            "render_settings_get" => HandleRenderSettingsGet(args),
+            "render_settings_set" => HandleRenderSettingsSet(args),
+
+            // Section 14 — 2D Sprite Slicing & Tilemap Authoring
+            "sprite_slice_set" => HandleSpriteSliceSet(args),
+            "tilemap_create" => HandleTilemapCreate(args),
+            "tilemap_set_tiles" => HandleTilemapSetTiles(args),
+            "tilemap_get_tiles" => HandleTilemapGetTiles(args),
+
             _ => throw new McpError("unknown_tool", $"Unknown managed MCP tool '{tool}'."),
         };
 
