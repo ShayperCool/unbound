@@ -564,27 +564,19 @@ fn draw_nodes(
                 if !node.active_in_hierarchy {
                     label_col = dim_color(label_col);
                 }
-                let galley = painter.layout_no_wrap(
-                    node.name.clone(),
-                    FontId::proportional(12.5),
-                    label_col,
-                );
-                let text_pos = pos2(
-                    text_rect.left(),
-                    row_rect.center().y - galley.size().y * 0.5,
-                );
-                // Clip single-line label cleanly to text_rect.
+                let font = if node.has_prefab_overrides {
+                    FontId::new(12.5, crate::theme::heading_family())
+                } else {
+                    FontId::proportional(12.5)
+                };
+                let mut job =
+                    egui::text::LayoutJob::simple_singleline(node.name.clone(), font, label_col);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width().max(1.));
+                let galley = painter.layout_job(job);
+                let text_pos = text_rect.left_center() - vec2(0., galley.size().y * 0.5);
                 painter
                     .with_clip_rect(text_rect)
-                    .galley(text_pos, galley.clone(), label_col);
-                // Bold visual weight reinforcement for prefab overrides.
-                if node.has_prefab_overrides {
-                    painter.with_clip_rect(text_rect).galley(
-                        pos2(text_pos.x + 0.45, text_pos.y),
-                        galley,
-                        label_col,
-                    );
-                }
+                    .galley(text_pos, galley, label_col);
             }
         }
 
@@ -1501,7 +1493,6 @@ fn node_icon_and_color(node: &GameObjectNode, theme: &Theme) -> (IconKind, Color
     for comp in &node.components {
         match comp.short_name.as_str() {
             "Camera" => return (IconKind::Camera, theme.text_2),
-            "AudioSource" => return (IconKind::Audio, theme.text_2),
             "Light" => return (IconKind::Light, theme.sem_warn),
             _ => {}
         }

@@ -765,8 +765,18 @@ fn show_component_card(
         .cloned();
     let has_custom = custom_gui.is_some();
     let animator = !has_custom && comp.type_name == "UnityEngine.Animator";
-    let advanced_id = ui.make_persistent_id(("animator_advanced", &comp_id));
-    let mut advanced = animator && ui.data(|d| d.get_temp::<bool>(advanced_id).unwrap_or(false));
+    let collider = !has_custom
+        && matches!(
+            comp.type_name.as_str(),
+            "UnityEngine.BoxCollider"
+                | "UnityEngine.SphereCollider"
+                | "UnityEngine.CapsuleCollider"
+                | "UnityEngine.MeshCollider"
+        );
+    let has_advanced = animator || collider;
+    let advanced_id = ui.make_persistent_id(("component_advanced", &comp_id));
+    let mut advanced =
+        has_advanced && ui.data(|d| d.get_temp::<bool>(advanced_id).unwrap_or(false));
 
     let can_move_up = comp_idx > 1;
     let can_move_down = comp_idx + 1 < total_comps;
@@ -810,7 +820,7 @@ fn show_component_card(
                     widgets::icon_widget(ui, 16.0, c_ico, c_col);
 
                     let title_max_w = (ui.available_width()
-                        - if animator {
+                        - if has_advanced && !collapsed {
                             124.
                         } else if has_custom {
                             98.0
@@ -865,7 +875,7 @@ fn show_component_card(
                             );
                         }
 
-                        if animator
+                        if has_advanced
                             && !collapsed
                             && ui
                                 .add(
@@ -878,9 +888,11 @@ fn show_component_card(
                                     ))
                                     .sense(Sense::click()),
                                 )
-                                .on_hover_text(
-                                    "Show or hide Animator update, culling and state settings",
-                                )
+                                .on_hover_text(if animator {
+                                    "Show update, culling and state settings"
+                                } else {
+                                    "Show layer overrides and contact settings"
+                                })
                                 .clicked()
                         {
                             advanced = !advanced;
@@ -982,6 +994,7 @@ fn show_component_card(
                             let target = PropTarget::Component {
                                 go_id,
                                 comp_id: &comp_id,
+                                comp_type: &comp.type_name,
                                 is_prefab_instance,
                             };
                             let mut draw = |ui: &mut Ui, prop: &mut SerializedProp| {
@@ -1011,8 +1024,7 @@ fn show_component_card(
                                 {
                                     continue;
                                 }
-                                if animator
-                                    && !advanced
+                                let secondary = (animator
                                     && matches!(
                                         prop.name.as_str(),
                                         "m_CullingMode"
@@ -1020,7 +1032,17 @@ fn show_component_card(
                                             | "m_AnimatePhysics"
                                             | "m_KeepAnimatorStateOnDisable"
                                             | "m_WriteDefaultValuesOnDisable"
-                                    )
+                                    ))
+                                    || (collider
+                                        && matches!(
+                                            prop.name.as_str(),
+                                            "m_IncludeLayers"
+                                                | "m_ExcludeLayers"
+                                                | "m_LayerOverridePriority"
+                                                | "m_ProvidesContacts"
+                                        ));
+                                if secondary
+                                    && !advanced
                                     && !property_drawers::is_path_overridden(
                                         overridden_paths,
                                         &prop.property_path,

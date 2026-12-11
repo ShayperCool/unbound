@@ -98,11 +98,17 @@ pub fn object_field(
     };
     let label = Rect::from_min_max(rect.left_top() + vec2(8., 0.), button.left_bottom());
     if label.width() > 0. {
-        ui.place(
-            label,
-            egui::Label::new(egui::RichText::new(name).size(12.).color(fg))
-                .truncate()
-                .sense(Sense::hover()),
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            name.to_owned(),
+            FontId::proportional(12.),
+            fg,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(label.width());
+        let text = ui.painter().layout_job(job);
+        ui.painter().with_clip_rect(label).galley(
+            label.left_center() - vec2(0., text.size().y * 0.5),
+            text,
+            fg,
         );
     }
     paint_icon(
@@ -1412,6 +1418,15 @@ mod tests {
                         .collect();
                     assert_eq!(fields.len(), 6, "{fields:?}");
                     let row = fields[3];
+                    let asset_left = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.text() == "Asset" => Some(t.pos.x),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!((asset_left - row.left() - 8.).abs() <= 1. / scale);
                     for (i, rect) in [fields[0].union(fields[2]), row, fields[4], fields[5]]
                         .iter()
                         .enumerate()

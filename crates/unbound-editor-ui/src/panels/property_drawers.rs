@@ -20,6 +20,7 @@ pub enum PropTarget<'a> {
     Component {
         go_id: &'a str,
         comp_id: &'a str,
+        comp_type: &'a str,
         is_prefab_instance: bool,
     },
     Asset {
@@ -499,8 +500,31 @@ pub fn draw_serialized_prop(
         "Integer" | "ArraySize" => {
             let mut v = prop.value.as_i64().unwrap_or(0);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let resp = widgets::scalar_drag_i64(ui, theme, &mut v, 1.0);
-                if resp.changed() {
+                // CapsuleCollider.direction stores the local X, Y or Z axis as 0, 1 or 2.
+                // Leave out-of-range serialized values intact until the user edits them.
+                if matches!(
+                    target,
+                    PropTarget::Component {
+                        comp_type: "UnityEngine.CapsuleCollider",
+                        ..
+                    }
+                ) && prop.property_path == "m_Direction"
+                    && (0..=2).contains(&v)
+                {
+                    const AXES: [&str; 3] = ["X-Axis", "Y-Axis", "Z-Axis"];
+                    egui::ComboBox::from_id_salt(("capsule_axis", target.id_key()))
+                        .icon(widgets::combo_arrow)
+                        .width(ui.available_width())
+                        .selected_text(AXES[v as usize])
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for (i, axis) in AXES.iter().enumerate() {
+                                if ui.selectable_value(&mut v, i as i64, *axis).changed() {
+                                    pending_commit = Some(json!(v));
+                                }
+                            }
+                        });
+                } else if widgets::scalar_drag_i64(ui, theme, &mut v, 1.0).changed() {
                     pending_commit = Some(json!(v));
                 }
             });
@@ -894,6 +918,7 @@ pub fn draw_serialized_prop(
                     target.id_key(),
                     &prop.property_path,
                 ))
+                .icon(widgets::combo_arrow)
                 .selected_text(summary)
                 .width(val_w)
                 .truncate()
@@ -1224,6 +1249,7 @@ pub fn draw_serialized_prop(
             go_id,
             comp_id,
             is_prefab_instance: true,
+            ..
         } = target
     {
         let prop_path = prop.property_path.clone();
