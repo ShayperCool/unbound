@@ -567,10 +567,10 @@ fn uses_platform_settings(imp: &Value) -> bool {
     int(imp, "serializedVersion").is_some_and(|v| v >= PLATFORM_SETTINGS_SERIALIZED_VERSION)
 }
 
-/// Whether a legacy `TextureImporterFormat` value represents a compressed format when mapped onto
-/// default platform compression settings.
-fn is_compressed_legacy_format(format: i64) -> bool {
-    matches!(format, 10..=12 | 24..=34 | 41..=53 | 64..=71)
+/// Whether a `TextureImporterFormat` value represents a block-compressed format (DXT, BC4-7,
+/// PVRTC, ETC/EAC, ATC, ASTC, and their crunched forms).
+fn is_compressed_format(format: i64) -> bool {
+    matches!(format, 10 | 12 | 24..=61 | 64..=71)
 }
 
 /// Whether a legacy `TextureImporterFormat` value enables crunch compression.
@@ -648,6 +648,8 @@ fn resolve_platform_settings(
             if boolean(imp, "textureFormatSet") == Some(true)
                 && let Some(old_fmt) = int(imp, "textureFormat")
             {
+                explicit_format = None;
+                crunched = false;
                 match old_fmt {
                     -2 => {
                         explicit_format = Some(if alpha_source == AlphaSource::None {
@@ -661,7 +663,7 @@ fn resolve_platform_settings(
                         compression = 1;
                         crunched = true;
                     }
-                    f if is_compressed_legacy_format(f) => {
+                    f if is_compressed_format(f) => {
                         compression = if f == 25 { 2 } else { 1 };
                         if is_crunched_legacy_format(f) {
                             crunched = true;
@@ -726,8 +728,7 @@ fn resolve_platform_settings(
     max_size = max_size.clamp(1, 16384);
     compression_quality = compression_quality.clamp(0, 100);
     let uncompressed = match explicit_format {
-        // DXT, BC4-7, PVRTC, ETC/EAC, ASTC (and their crunched forms).
-        Some(format) => !matches!(format, 10 | 12 | 24..=61 | 64..=71),
+        Some(format) => !is_compressed_format(format),
         None => compression == 0,
     };
 

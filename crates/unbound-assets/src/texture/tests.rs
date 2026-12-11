@@ -3437,4 +3437,47 @@ fn modern_meta_without_default_platform_ignores_legacy_top_level_fields() {
     assert_eq!(crunched_set.settings.explicit_format, None);
     assert_eq!(crunched_set.settings.compression, 1);
     assert!(crunched_set.settings.crunched);
+
+    // Control: textureFormatSet: 1 clears explicit_format and crunchedCompression from an
+    // existing DefaultTexturePlatform entry when selecting an uncompressed legacy format.
+    let clears_default = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureFormat: 1\n\
+         \x20 textureFormatSet: 1\n\
+         \x20 platformSettings:\n\
+         \x20 - serializedVersion: 4\n\
+         \x20   buildTarget: DefaultTexturePlatform\n\
+         \x20   textureFormat: 12\n\
+         \x20   textureCompression: 1\n\
+         \x20   crunchedCompression: 1\n\
+         \x20   overridden: 0\n",
+    );
+    assert_eq!(clears_default.settings.explicit_format, None);
+    assert_eq!(clears_default.settings.compression, 0);
+    assert!(clears_default.settings.uncompressed);
+    assert!(!clears_default.settings.crunched);
+    assert_eq!(clears_default.reported_format(), Some(unity_format::RGB24));
+
+    // Boundary: serializedVersion 4 uses platformSettings defaults (ignoring unset legacy
+    // textureFormat: 1), whereas serializedVersion 3 falls back to top-level textureFormat: 1.
+    let v4 = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 4\n\
+         \x20 textureFormat: 1\n\
+         \x20 textureFormatSet: 0\n\
+         \x20 platformSettings: []\n",
+    );
+    assert_eq!(v4.settings.explicit_format, None);
+    assert_eq!(v4.reported_format(), Some(10));
+
+    let v3 = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 3\n\
+         \x20 textureFormat: 1\n\
+         \x20 textureFormatSet: 0\n\
+         \x20 platformSettings: []\n",
+    );
+    assert_eq!(v3.settings.explicit_format, Some(1));
+    assert_eq!(v3.reported_format(), Some(unity_format::ALPHA8));
 }

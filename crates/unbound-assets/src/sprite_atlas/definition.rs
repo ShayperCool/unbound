@@ -164,10 +164,6 @@ fn texture_meta(texture: &Value, platforms: &[Value]) -> Value {
                     ("wrapW", scalar(1)),
                 ]),
             ),
-            ("maxTextureSize", scalar(max_size)),
-            ("textureCompression", scalar(compression)),
-            ("compressionQuality", scalar(compression_quality)),
-            ("crunchedCompression", scalar(crunched)),
             ("platformSettings", Value::Seq(platforms)),
         ]),
     )])
