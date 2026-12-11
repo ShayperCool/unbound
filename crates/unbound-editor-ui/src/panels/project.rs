@@ -268,7 +268,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     // 1. Top subbar: `+` create menu, Refresh, breadcrumbs, Type filter, Search, Layout toggle, `...`.
     egui::Panel::top(ui.scope_id().with("project_subbar"))
         .show_separator_line(false)
-        .exact_size(33.0)
+        .exact_size(crate::theme::BAR_HEIGHT)
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel_alt)
@@ -285,14 +285,15 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .response
                 .on_hover_text("Create Asset");
 
-                // Refresh button
-                if widgets::toolbar_icon_btn(
+                let (rule, _) =
+                    ui.allocate_exact_size(vec2(crate::theme::DIVIDER, 16.), Sense::hover());
+                ui.painter().rect_filled(rule, 0., theme.border_strong);
+                if widgets::small_action(
                     ui,
                     &theme,
-                    false,
-                    false,
                     widgets::IconKind::Refresh,
                     "Refresh AssetDatabase",
+                    false,
                 )
                 .clicked()
                 {
@@ -312,7 +313,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     }
 
                     ui.allocate_ui_with_layout(
-                        vec2((ui.available_width() * 0.26).clamp(120., 240.), 22.0),
+                        vec2((ui.available_width() * 0.28).clamp(120., 240.), 22.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             widgets::search_field(
@@ -342,7 +343,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
                     // Remaining width on the left: clickable breadcrumbs
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         let crumb_folder = if state.project_layout
                             == ProjectBrowserLayout::OneColumn
                             && state.project_current_folder.starts_with("__fav::")
@@ -782,8 +783,11 @@ fn show_two_column_body(
         });
 
     let edge = sidebar.response.rect;
-    ui.painter()
-        .vline(edge.right(), edge.y_range(), Stroke::new(2., theme.bg));
+    ui.painter().vline(
+        edge.right(),
+        edge.y_range(),
+        Stroke::new(crate::theme::DIVIDER, theme.bg),
+    );
 
     // Right content area: inline create/rename bars + grid/list view of visible assets.
     let is_list_mode = state.project_icon_size <= LIST_VIEW_THRESHOLD;
@@ -791,7 +795,7 @@ fn show_two_column_body(
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel)
-                .inner_margin(Margin::symmetric(9, 8)),
+                .inner_margin(Margin::symmetric(10, 8)),
         )
         .show(ui, |ui| {
             if state.project_create_modal.is_some() {
@@ -868,15 +872,15 @@ fn show_two_column_body(
                     } else {
                         // Tight, dense icon tile grid with zero horizontal overflow.
                         let s = state.project_icon_size;
-                        let gap = 4.0;
+                        let gap = 5.0;
                         let avail_w = (ui.available_width() - 2.0).max(48.0);
-                        let base_tile_w = (s + 36.).clamp(48.0, avail_w);
+                        let base_tile_w = (s + 33.).clamp(48.0, avail_w);
                         let cols =
                             (((avail_w + gap) / (base_tile_w + gap)).floor() as usize).max(1);
                         let max_col_w =
                             (avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
                         let tile_w = base_tile_w.min(max_col_w).max(40.0);
-                        let tile_h = (s * 0.90).max(24.0) + TILE_LABEL_H + TILE_PAD * 2.0 + 8.;
+                        let tile_h = (s - 8.).max(24.) + TILE_LABEL_H + TILE_PAD * 2.0 + 13.;
                         let sel_path = state.selected_asset_path.as_deref();
 
                         ui.spacing_mut().item_spacing = vec2(gap, gap);
@@ -1740,53 +1744,99 @@ fn submit_asset_create(
     state.toast(format!("Creating {name}..."));
 }
 
+fn breadcrumb_parents(parents: &str) -> impl Iterator<Item = (&str, &str)> + Clone {
+    parents
+        .match_indices('/')
+        .map(|(end, _)| end)
+        .chain(std::iter::once(parents.len()))
+        .filter_map(|end| {
+            let path = &parents[..end];
+            let name = path.rsplit('/').next()?;
+            (!name.is_empty()).then_some((name, path))
+        })
+}
+
 fn show_breadcrumbs(
     ui: &mut Ui,
     theme: &Theme,
     current_folder: &str,
     actions: &mut Vec<ProjectAction>,
 ) {
-    if current_folder.starts_with("__fav::") {
-        ui.label(
-            egui::RichText::new("Favorites")
-                .size(11.0)
-                .color(theme.text_3),
-        );
-        ui.label(egui::RichText::new("/").size(11.0).color(theme.text_3));
-        ui.label(
-            egui::RichText::new(favorite_display_name(current_folder))
-                .size(11.0)
-                .strong()
-                .color(theme.text),
-        );
+    let favorite = current_folder.starts_with("__fav::");
+    let (parents, current) = if favorite {
+        ("Favorites", favorite_display_name(current_folder))
+    } else {
+        current_folder
+            .rsplit_once('/')
+            .unwrap_or(("", current_folder))
+    };
+    let font = FontId::new(crate::theme::LABEL_FONT, crate::theme::heading_family());
+    let width = ui.available_width();
+    if width < 1. {
         return;
     }
-
-    let parts: Vec<&str> = current_folder
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut accum = String::new();
-    for (idx, part) in parts.iter().enumerate() {
-        if idx > 0 {
-            ui.label(egui::RichText::new("/").size(10.5).color(theme.text_3));
-            accum.push('/');
+    // Keep the leaf visible, even when the path must collapse into a menu.
+    let leaf = ui
+        .painter()
+        .layout_no_wrap(current.into(), font, theme.text);
+    let regular = FontId::proportional(crate::theme::LABEL_FONT);
+    let gap = ui.spacing().item_spacing.x;
+    let arrow = 12. + 2. * gap;
+    let ancestors = breadcrumb_parents(parents);
+    let needed = ancestors.clone().fold(leaf.size().x, |w, (part, _)| {
+        w + arrow
+            + ui.painter()
+                .layout_no_wrap(part.into(), regular.clone(), theme.text)
+                .size()
+                .x
+    });
+    let separator = |ui: &mut Ui| {
+        widgets::icon_widget(ui, 12., widgets::IconKind::ChevronRight, theme.text_2);
+    };
+    if needed <= width {
+        for (part, path) in ancestors {
+            let response = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(part)
+                        .font(regular.clone())
+                        .color(theme.text),
+                )
+                .sense(if favorite {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                }),
+            );
+            if !favorite && response.clicked() {
+                actions.push(ProjectAction::NavigateFolder(path.to_owned()));
+            }
+            separator(ui);
         }
-        accum.push_str(part);
-        let is_last = idx + 1 == parts.len();
-        let text = if is_last {
-            egui::RichText::new(*part)
-                .size(11.0)
-                .strong()
-                .color(theme.text)
-        } else {
-            egui::RichText::new(*part).size(11.0).color(theme.text_2)
-        };
-        let resp = ui.add(egui::Button::new(text).frame(false));
-        if resp.clicked() && !is_last {
-            actions.push(ProjectAction::NavigateFolder(accum.clone()));
-        }
+    } else if !favorite && !parents.is_empty() && width >= 64. {
+        widgets::icon_menu(
+            ui,
+            theme,
+            widgets::IconKind::DotsVertical,
+            "Parent folders",
+            false,
+            |ui| {
+                for (part, path) in ancestors {
+                    if ui.button(part).clicked() {
+                        actions.push(ProjectAction::NavigateFolder(path.to_owned()));
+                        ui.close();
+                    }
+                }
+            },
+        );
+        separator(ui);
     }
+    ui.add(egui::Label::new(crate::theme::heading(current).color(theme.text)).truncate())
+        .on_hover_text(current_folder);
+}
+
+fn sidebar_indent(depth: usize) -> f32 {
+    // Assets and Packages are section roots. Indent below their immediate children.
+    9. + depth.saturating_sub(1) as f32 * 12.
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1843,7 +1893,7 @@ fn draw_sidebar_folder_tree_node(
         }
     }
 
-    let indent = 9.0 + (depth as f32) * 12.0;
+    let indent = sidebar_indent(depth);
     let chev_rect = Rect::from_min_size(
         pos2(row_rect.left() + indent, row_rect.top()),
         vec2(14.0, row_rect.height()),
@@ -1968,7 +2018,7 @@ fn paint_sidebar_row_with_rect(
             );
         }
 
-        let indent = 9.0 + (depth as f32) * 12.0;
+        let indent = sidebar_indent(depth);
         let chev_center = pos2(rect.left() + indent + 6.0, rect.center().y);
         if has_children {
             let tri_col = if resp.hovered() || is_selected {
@@ -1991,13 +2041,12 @@ fn paint_sidebar_row_with_rect(
             pos2(text_left, rect.top()),
             pos2((rect.right() - 6.0).max(text_left + 12.0), rect.bottom()),
         );
-        let text_col = if is_selected {
-            theme.text
-        } else {
-            theme.text_2
-        };
-        let galley =
-            painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), text_col);
+        let text_col = theme.text;
+        let galley = painter.layout_no_wrap(
+            label.to_string(),
+            FontId::proportional(crate::theme::LABEL_FONT),
+            text_col,
+        );
         painter.with_clip_rect(text_rect).galley(
             pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5),
             galley,
@@ -2057,72 +2106,21 @@ fn paint_layout_toggle_button(
     theme: &Theme,
     layout: ProjectBrowserLayout,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let fill = if resp.hovered() {
-            theme.hover
-        } else {
-            theme.elevated
-        };
-        painter.rect(
-            rect,
-            theme.small_radius(),
-            fill,
-            Stroke::new(1.0, theme.border),
-            egui::StrokeKind::Inside,
-        );
-        let fg = if resp.hovered() {
-            theme.text
-        } else {
-            theme.text_2
-        };
-        let inner = rect.shrink2(vec2(5.0, 4.0));
-        match layout {
-            ProjectBrowserLayout::TwoColumn => {
-                // Two-column schematic: narrow left tree pane + wider right grid pane.
-                let split_x = inner.left() + inner.width() * 0.38;
-                painter.rect_stroke(
-                    inner,
-                    CornerRadius::same(1),
-                    Stroke::new(1.1, fg),
-                    egui::StrokeKind::Inside,
-                );
-                painter.line_segment(
-                    [pos2(split_x, inner.top()), pos2(split_x, inner.bottom())],
-                    Stroke::new(1.1, fg),
-                );
-                // Two tiny tile dots on the right pane
-                let rx = split_x + (inner.right() - split_x) * 0.5;
-                painter.rect_filled(
-                    Rect::from_center_size(pos2(rx, inner.center().y - 2.2), vec2(5.0, 2.2)),
-                    CornerRadius::ZERO,
-                    fg,
-                );
-                painter.rect_filled(
-                    Rect::from_center_size(pos2(rx, inner.center().y + 2.2), vec2(5.0, 2.2)),
-                    CornerRadius::ZERO,
-                    fg,
-                );
-            }
-            ProjectBrowserLayout::OneColumn => {
-                // One-column schematic: full-width indented tree rows.
-                painter.rect_stroke(
-                    inner,
-                    CornerRadius::same(1),
-                    Stroke::new(1.1, fg),
-                    egui::StrokeKind::Inside,
-                );
-                for (i, indent) in [(0, 2.0), (1, 4.5), (2, 4.5)] {
-                    let y = inner.top() + 3.0 + (i as f32) * 3.0;
-                    painter.line_segment(
-                        [pos2(inner.left() + indent, y), pos2(inner.right() - 2.0, y)],
-                        Stroke::new(1.1, fg),
-                    );
-                }
-            }
-        }
+    let (rect, resp) = ui.allocate_exact_size(vec2(21., 22.), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, theme.small_radius(), theme.hover);
     }
+    let icon = match layout {
+        ProjectBrowserLayout::TwoColumn => widgets::IconKind::Layout,
+        ProjectBrowserLayout::OneColumn => widgets::IconKind::Hierarchy,
+    };
+    widgets::paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(16., 16.)),
+        icon,
+        theme.text,
+    );
     let tip = match layout {
         ProjectBrowserLayout::TwoColumn => "Two Column Layout (click for One Column)",
         ProjectBrowserLayout::OneColumn => "One Column Layout (click for Two Column)",
@@ -2187,10 +2185,13 @@ fn paint_dense_tile(
 
         // Tight icon box (~74% of tile height) with compact padding.
         let icon_area_h = (rect.height() - TILE_LABEL_H - TILE_PAD * 2.0).max(16.0);
-        let icon_side = (icon_area_h - 8.)
+        let icon_side = (icon_area_h - 13.)
             .max(16.)
             .min(rect.width() - TILE_PAD * 2.0);
-        let icon_center = pos2(rect.center().x, rect.top() + TILE_PAD + icon_area_h * 0.5);
+        let icon_center = pos2(
+            rect.center().x,
+            rect.top() + TILE_PAD + 4. + icon_side * 0.5,
+        );
         let icon_rect = Rect::from_center_size(icon_center, vec2(icon_side, icon_side));
         paint_asset_icon(painter, icon_rect, icon_kind, theme);
 
@@ -3494,6 +3495,22 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect()
+    }
+
+    #[test]
+    fn project_navigation_preserves_paths_and_aligns_root_children() {
+        assert_eq!(
+            breadcrumb_parents("Assets/Art/Тест/Art").collect::<Vec<_>>(),
+            [
+                ("Assets", "Assets"),
+                ("Art", "Assets/Art"),
+                ("Тест", "Assets/Art/Тест"),
+                ("Art", "Assets/Art/Тест/Art")
+            ]
+        );
+        assert_eq!(breadcrumb_parents("").count(), 0);
+        assert_eq!(sidebar_indent(0), sidebar_indent(1));
+        assert_eq!(sidebar_indent(2) - sidebar_indent(1), 12.);
     }
 
     #[test]

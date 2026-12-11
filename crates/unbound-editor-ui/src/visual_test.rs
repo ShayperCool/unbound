@@ -146,7 +146,7 @@ fn fixture() -> EditorApp {
     app
 }
 
-fn frame(app: &mut EditorApp, scale: u32) -> egui::FullOutput {
+fn input(scale: u32) -> RawInput {
     let mut input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1344., 840.))),
         time: Some(1.),
@@ -157,7 +157,61 @@ fn frame(app: &mut EditorApp, scale: u32) -> egui::FullOutput {
         .get_mut(&egui::ViewportId::ROOT)
         .unwrap()
         .native_pixels_per_point = Some(scale as f32);
-    app.ui_frame(input)
+    input
+}
+
+fn frame(app: &mut EditorApp, scale: u32) -> egui::FullOutput {
+    app.ui_frame(input(scale))
+}
+
+#[test]
+fn workspace_controls_route_clicks_at_both_densities() {
+    for scale in [1, 2] {
+        let mut app = fixture();
+        let mut output = frame(&mut app, scale);
+        output.append(frame(&mut app, scale));
+        output.textures_delta.clear();
+        let label = |name: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name && t.pos.y > 100. => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let click = |app: &mut EditorApp, pos| {
+            for pressed in [true, false] {
+                let mut raw = input(scale);
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                app.ui_frame(raw).textures_delta.clear();
+            }
+        };
+        let field = pos2(label("0.45").left(), label("Is Trigger").center().y);
+        let bridge = app.bridge.clone();
+        let mutation =
+            || std::iter::from_fn(|| bridge.pop_request()).find(|request| request.is_mutation);
+        click(&mut app, field + vec2(80., 0.));
+        assert!(mutation().is_none());
+        click(&mut app, field);
+        let request = mutation().expect("checkbox click");
+        assert_eq!(request.tool, "property_set");
+        assert_eq!(
+            request.arguments,
+            json!({"targetId":"CapsuleCollider","propertyPath":"m_IsTrigger","value":true})
+        );
+        click(&mut app, label("Assets").center());
+        assert_eq!(app.state.project_current_folder, "Assets");
+    }
 }
 
 #[test]
