@@ -186,15 +186,15 @@ pub fn drain_lifecycle_events() -> Vec<IosLifecycleEvent> {
 }
 
 #[cfg(test)]
+pub(crate) static LIFECYCLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
-
-    static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
     #[test]
     fn unity_send_message_is_fifo_and_thread_safe() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = LIFECYCLE_TEST_LOCK.lock().unwrap();
         let _ = drain_unity_messages();
 
         let h1 = std::thread::spawn(|| {
@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn lifecycle_events_preserve_universal_links_and_open_urls() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = LIFECYCLE_TEST_LOCK.lock().unwrap();
         let _ = drain_lifecycle_events();
 
         enqueue_lifecycle_event(

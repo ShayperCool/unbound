@@ -292,5 +292,163 @@ namespace UnityEngine.Tests
                 Handheld.VibrateOverride = prev;
             }
         }
+
+        [Fact]
+        public void Input_SetIosTouchesResetsAnyKeyDownAfterBeganFrame()
+        {
+            bool prevSim = Input.simulateMouseWithTouches;
+            bool prevMulti = Input.multiTouchEnabled;
+            try
+            {
+                Input.simulateMouseWithTouches = true;
+                Input.multiTouchEnabled = true;
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Assert.False(Input.anyKeyDown);
+
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 0, position = new Vector2(120f, 240f), phase = TouchPhase.Began },
+                });
+                Assert.True(Input.anyKeyDown);
+                Assert.True(Input.GetMouseButtonDown(0));
+
+                // Subsequent Stationary, Ended, and empty frames must clear Input.anyKeyDown.
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 0, position = new Vector2(120f, 240f), phase = TouchPhase.Stationary },
+                });
+                Assert.False(Input.anyKeyDown);
+                Assert.True(Input.GetMouseButton(0));
+
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 0, position = new Vector2(120f, 240f), phase = TouchPhase.Ended },
+                });
+                Assert.False(Input.anyKeyDown);
+                Assert.True(Input.GetMouseButtonUp(0));
+
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Assert.False(Input.anyKeyDown);
+            }
+            finally
+            {
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Input.simulateMouseWithTouches = prevSim;
+                Input.multiTouchEnabled = prevMulti;
+            }
+        }
+
+        [Fact]
+        public void Input_SetIosTouchesMultiTouchDisabledLocksPrimaryFingerAcrossReorderedSnapshots()
+        {
+            bool prevMulti = Input.multiTouchEnabled;
+            try
+            {
+                Input.multiTouchEnabled = false;
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 0, position = new Vector2(100f, 100f), phase = TouchPhase.Began },
+                });
+                Assert.Equal(1, Input.touchCount);
+                Assert.Equal(0, Input.GetTouch(0).fingerId);
+
+                // Even if Finger 1 arrives ahead of Finger 0, primary Finger 0 must remain locked.
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(500f, 500f), phase = TouchPhase.Began },
+                    new Touch { fingerId = 0, position = new Vector2(115f, 110f), phase = TouchPhase.Moved },
+                });
+                Assert.Equal(1, Input.touchCount);
+                Assert.Equal(0, Input.GetTouch(0).fingerId);
+                Assert.Equal(TouchPhase.Moved, Input.GetTouch(0).phase);
+
+                // Finger 0 ends while Finger 1 stays down: deliver Finger 0 Ended only.
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(500f, 500f), phase = TouchPhase.Stationary },
+                    new Touch { fingerId = 0, position = new Vector2(115f, 110f), phase = TouchPhase.Ended },
+                });
+                Assert.Equal(1, Input.touchCount);
+                Assert.Equal(0, Input.GetTouch(0).fingerId);
+                Assert.Equal(TouchPhase.Ended, Input.GetTouch(0).phase);
+
+                // Next frame: ignored Finger 1 (without Began) must not materialize as Stationary.
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(500f, 500f), phase = TouchPhase.Stationary },
+                });
+                Assert.Equal(0, Input.touchCount);
+
+                // A fresh touch with Began is accepted cleanly.
+                Input.SetIosTouches(new[]
+                {
+                    new Touch { fingerId = 2, position = new Vector2(200f, 200f), phase = TouchPhase.Began },
+                });
+                Assert.Equal(1, Input.touchCount);
+                Assert.Equal(2, Input.GetTouch(0).fingerId);
+                Assert.Equal(TouchPhase.Began, Input.GetTouch(0).phase);
+            }
+            finally
+            {
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Input.multiTouchEnabled = prevMulti;
+            }
+        }
+
+        [Fact]
+        public void MobileTouchTracker_MultiTouchDisabledSameFrameEndAndSecondFingerBeganDoesNotLeakStationary()
+        {
+            var tracker = new MobileTouchTracker();
+            Span<Touch> buf = stackalloc Touch[MobileTouchTracker.MaxTouches];
+
+            // Frame 1: Finger 0 begins.
+            tracker.BeginFrame(1f / 60f);
+            tracker.PushEvent(0, TouchPhase.Began, new Vector2(100f, 100f), multiTouchEnabled: false);
+            Assert.Equal(1, tracker.CopyTo(buf, multiTouchEnabled: false));
+            Assert.Equal(TouchPhase.Began, buf[0].phase);
+
+            // Frame 2: Finger 0 ends AND Finger 1 begins on the same frame.
+            tracker.BeginFrame(1f / 60f);
+            tracker.PushEvent(0, TouchPhase.Ended, new Vector2(100f, 100f), multiTouchEnabled: false);
+            tracker.PushEvent(1, TouchPhase.Began, new Vector2(400f, 400f), multiTouchEnabled: false);
+            int n2 = tracker.CopyTo(buf, multiTouchEnabled: false);
+            Assert.Equal(1, n2);
+            Assert.Equal(0, buf[0].fingerId);
+            Assert.Equal(TouchPhase.Ended, buf[0].phase);
+
+            // Frame 3: Finger 0 is cleared and Finger 1 must NOT appear as an orphaned Stationary touch.
+            tracker.BeginFrame(1f / 60f);
+            Assert.Equal(0, tracker.CopyTo(buf, multiTouchEnabled: false));
+        }
+
+        [Fact]
+        public void Screen_CutoutsCacheFiltersNonFiniteRectsWithoutPerFrameAllocation()
+        {
+            int prevW = Screen.width;
+            int prevH = Screen.height;
+            try
+            {
+                var valid = new Rect(0f, 2379f, 1179f, 177f);
+                var nanRect = new Rect(float.NaN, 0f, 100f, 100f);
+                var emptyRect = new Rect(0f, 0f, 0f, 100f);
+                Span<Rect> mixed = stackalloc Rect[3] { nanRect, valid, emptyRect };
+
+                Screen.SetMobileDisplayMetrics(1179, 2556, 460f, new Rect(0f, 102f, 1179f, 2277f), mixed, ScreenOrientation.Portrait);
+                var first = Screen.cutouts;
+                Assert.Single(first);
+                Assert.Equal(valid, first[0]);
+
+                // Repeating with the same mixed span (including NaN) must reuse the exact array.
+                Screen.SetMobileDisplayMetrics(1179, 2556, 460f, new Rect(0f, 102f, 1179f, 2277f), mixed, ScreenOrientation.Portrait);
+                Assert.Same(first, Screen.cutouts);
+            }
+            finally
+            {
+                Screen.ResetMobileDisplayMetricsForTests();
+                Screen.SetInitialSize(prevW, prevH);
+            }
+        }
     }
 }
