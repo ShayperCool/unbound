@@ -257,6 +257,12 @@ pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) ->
         ];
         if let Some(human) = &model.human_description {
             body.push(("m_UnboundHumanDescription", human.clone()));
+            body.push((
+                "m_UnboundAutoGenerateAvatarMapping",
+                scalar(i32::from(
+                    model.settings.auto_generate_avatar_mapping_if_unspecified,
+                )),
+            ));
         }
         docs.push(doc(AVATAR, own.id, "Avatar", map(body)));
         local(own.id)
@@ -463,6 +469,15 @@ pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) ->
                         scalar(model.human_description.is_some() as i32),
                     ),
                 ];
+                // Models containing a SkinnedMeshRenderer default to CullUpdateTransforms (1),
+                // matching the Unity 6000.0.71f1 Editor (tests/projects/humanmotionavatar).
+                if model.nodes.iter().any(|n| {
+                    n.renderer
+                        .as_ref()
+                        .is_some_and(|r| r.kind == RendererKind::SkinnedMesh)
+                }) {
+                    body.push(("m_CullingMode", scalar(1)));
+                }
                 // Optimize Game Objects: the importer optimizes the hierarchy with the extra
                 // exposed paths; the managed side does it when the prefab is loaded.
                 if model.settings.optimize_game_objects {

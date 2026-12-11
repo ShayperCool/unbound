@@ -504,16 +504,21 @@ namespace UnityEngine
             // Pending outputs log it in their evaluation.
             if (m_NoHierarchy && m_StreamHandles != null && m_Controller != null
                 && AvatarLostToStreamHandles(Unbound.Runtime.Playables.AnimationOutputs.HasPending(this) ? 0 : AvatarLostLogsPerFrame)) return;
+            Step(deltaTime, automatic: true, deferOutput: true);
+        }
+
+        void Step(float deltaTime, bool automatic, bool deferOutput)
+        {
             if (m_CullingMode == AnimatorCullingMode.AlwaysAnimate || AnyRendererVisible(m_GameObject))
             {
                 m_Culled = CulledUpdate.None;
-                Advance(deltaTime, deferOutput: true);
+                Advance(deltaTime, deferOutput: deferOutput);
                 return;
             }
             m_Culled = m_CullingMode == AnimatorCullingMode.CullCompletely ? CulledUpdate.Skipped : CulledUpdate.NotWritten;
             var player = EnsurePlayer();
             if (player == null) return;
-            player.DeferOutput = Unbound.Runtime.Playables.AnimationOutputs.HasPending(this);
+            player.DeferOutput = deferOutput && Unbound.Runtime.Playables.AnimationOutputs.HasPending(this);
             if (m_CullingMode == AnimatorCullingMode.CullCompletely)
             {
                 bool first = !player.Ticked;
@@ -525,7 +530,7 @@ namespace UnityEngine
             player.SkipWrites = true;
             try
             {
-                player.Tick(deltaTime, automatic: true);
+                player.Tick(deltaTime, automatic: automatic);
             }
             finally
             {
@@ -581,8 +586,7 @@ namespace UnityEngine
         public void Update(float deltaTime)
         {
             if (m_Controller != null && AvatarLostToStreamHandles(AvatarLostLogsPerUpdateCall)) return;
-            m_Culled = CulledUpdate.None;
-            Advance(deltaTime);
+            Step(deltaTime, automatic: false, deferOutput: false);
         }
 
         /// <summary>

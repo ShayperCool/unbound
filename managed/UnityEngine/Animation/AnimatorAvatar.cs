@@ -19,6 +19,10 @@ namespace UnityEngine
         internal HumanDescription m_Description;
         /// <summary>A humanoid avatar (its description maps human bones).</summary>
         internal bool m_Human;
+        /// <summary>The avatar was imported from a model asset (as opposed to AvatarBuilder).</summary>
+        bool m_ModelAvatar;
+        /// <summary>ModelImporter.autoGenerateAvatarMappingIfUnspecified for a model humanoid avatar.</summary>
+        bool m_AutoGenerateMapping;
         /// <summary>The model hierarchy a model's avatar is built from.</summary>
         GameObject m_Root;
         /// <summary>A model avatar's transforms in the model file's order: the order of its
@@ -45,10 +49,23 @@ namespace UnityEngine
                 m_Built = true;
                 if (m_Human && m_Root != null)
                 {
+                    if (m_ModelAvatar && m_AutoGenerateMapping
+                        && (m_Description.human == null || m_Description.human.Length == 0
+                            || m_Description.skeleton == null || m_Description.skeleton.Length == 0))
+                    {
+                        AvatarAutoMapping.Populate(m_Root, ref m_Description);
+                    }
                     // In the model file's order, as the generic skeleton: what a deoptimized
                     // hierarchy is rebuilt in (6000.0.71f1, tests/projects/animoptimize h.deopt).
                     m_Constant = AvatarBuild.Build(m_Root, m_Description, true, false, out string error, m_SkeletonOrder);
-                    if (m_Constant == null) Debug.LogError($"Avatar '{name}' is invalid: {error}");
+                    if (m_Constant == null)
+                    {
+                        Debug.LogError($"Avatar '{name}' is invalid: {error}");
+                        // Imported humanoid model avatars whose rig configuration failed still
+                        // deserialize with a non-null empty avatar asset (`isValid == true`,
+                        // `isHuman == false`; tests/projects/humanmotionavatar automap_disabled).
+                        if (m_ModelAvatar) m_Constant = AvatarConstant.Empty;
+                    }
                 }
                 return m_Constant;
             }
@@ -83,10 +100,18 @@ namespace UnityEngine
         /// saved as assets are unmeasured and answer false).</summary>
         internal bool HasRootMotion => isValid && !isHuman && m_Constant != null && m_Constant.RootMotionBoneIndex != -1;
 
-        public HumanDescription humanDescription => m_Description.Copy();
+        public HumanDescription humanDescription
+        {
+            get
+            {
+                _ = Constant;
+                return m_Description.Copy();
+            }
+        }
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_ModelAvatar = true;
             var root = body.Ref("m_UnboundRoot");
             m_Root = root.IsNull ? null : resolver.Resolve(root, typeof(GameObject)) as GameObject;
             if (body.Get("m_UnboundSkeletonOrder") is YNode order)
@@ -104,6 +129,7 @@ namespace UnityEngine
                 return;
             }
             m_Description = HumanDescription.Read(human);
+            m_AutoGenerateMapping = body.Int("m_UnboundAutoGenerateAvatarMapping", 1) != 0;
             m_Human = true;
         }
     }

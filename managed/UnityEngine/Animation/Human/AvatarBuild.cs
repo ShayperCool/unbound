@@ -24,6 +24,17 @@ namespace Unbound.Runtime.Humanoid
 
         public bool IsHuman => Human != null && Human.Skeleton.Count != 0;
 
+        /// <summary>An empty non-human avatar constant, matching an imported model avatar whose
+        /// humanoid rig configuration failed validation (`isValid == true`, `isHuman == false`;
+        /// tests/projects/humanmotionavatar automap_disabled).</summary>
+        internal static readonly AvatarConstant Empty = new AvatarConstant
+        {
+            AvatarSkeleton = new Skeleton(0, 0),
+            AvatarSkeletonPose = new SkeletonPose(0),
+            DefaultPose = new SkeletonPose(0),
+            Paths = Array.Empty<string>(),
+        };
+
         Dictionary<uint, int> m_NodeByPath;
 
         /// <summary>The node of a path hash (the first of it), or −1.</summary>

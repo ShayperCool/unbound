@@ -256,6 +256,20 @@ pub struct ModelSettings {
     /// node's rest scale (measured: tests/projects/modelanimempty).
     #[serde(default)]
     pub remove_constant_scale_curves: bool,
+    /// `autoGenerateAvatarMappingIfUnspecified`: when `animationType` is Humanoid (3) and
+    /// `avatarSetup` creates an avatar from this model (1), automatically discover bones and
+    /// build a T-pose skeleton if `humanDescription.human` or `humanDescription.skeleton` is
+    /// empty (measured: tests/projects/humanmotionavatar).
+    #[serde(default = "default_true")]
+    pub auto_generate_avatar_mapping_if_unspecified: bool,
+    /// `humanDescription.hasExtraRoot`: keep the model root wrapper above a single top-level node
+    /// when creating an avatar (measured: tests/projects/humanmotionavatar).
+    #[serde(default)]
+    pub has_extra_root: bool,
+    /// `addHumanoidExtraRootOnlyWhenUsingAvatar`: apply `has_extra_root` only when `avatarSetup`
+    /// is non-zero (defaults to true for metas newer than serializedVersion 21099).
+    #[serde(default = "default_true")]
+    pub add_humanoid_extra_root_only_when_using_avatar: bool,
 }
 
 fn default_true() -> bool {
@@ -411,6 +425,17 @@ impl ModelSettings {
             .unwrap_or(false),
             remove_constant_scale_curves: boolean(imp, "animations.removeConstantScaleCurves")
                 .unwrap_or(false),
+            auto_generate_avatar_mapping_if_unspecified: boolean(
+                imp,
+                "autoGenerateAvatarMappingIfUnspecified",
+            )
+            .unwrap_or(true),
+            has_extra_root: boolean(imp, "humanDescription.hasExtraRoot").unwrap_or(false),
+            add_humanoid_extra_root_only_when_using_avatar: boolean(
+                imp,
+                "addHumanoidExtraRootOnlyWhenUsingAvatar",
+            )
+            .unwrap_or_else(|| int(imp, "serializedVersion").is_none_or(|v| v > 21099)),
         }
     }
 }
@@ -1104,7 +1129,7 @@ impl Importer for ModelImporter {
     // 68: sequential floating-point summation in lightmap UV parametrization, metrics, and chart packing.
     // 69: stop after the first opposite-winding neighbor per half-edge and guard fan walks on non-manifold meshes.
     // 70: drop empty/0-key/out-of-span AnimationCurveNodes, apply removeConstantScaleCurves, and use rest Lcl defaults for unkeyed translation/scale axes.
-    const VERSION: u32 = 70;
+    const VERSION: u32 = 71;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1557,9 +1582,13 @@ fn import_with(
         obj_defaults: Vec::new(),
     };
 
-    // The root: the single top-level node unless it is a bone, or the scene root.
+    // The root: the single top-level node unless it is a bone, `preserveHierarchy` is set, or
+    // `humanDescription.hasExtraRoot` requests keeping the extra root wrapper.
+    let keep_extra_root = settings.has_extra_root
+        && (!settings.add_humanoid_extra_root_only_when_using_avatar || settings.avatar_setup != 0);
     let root_node: &ufbx::Node = &scene.root_node;
     let root: &ufbx::Node = if !settings.preserve_hierarchy
+        && !keep_extra_root
         && !is_obj
         && root_node.children.len() == 1
         && !default_attribute_is_bone(&root_node.children[0])
@@ -1736,7 +1765,7 @@ fn import_with(
         model.avatar = Some(ids.id(class::AVATAR, ROOT_NODE_NAME, None).into());
     }
     if settings.animation_type == 3 && model.avatar.is_some() {
-        model.human_description = imp.get("humanDescription").cloned();
+        model.human_description = Some(imp.get("humanDescription").cloned().unwrap_or(Value::Null));
     }
     if settings.import_animation && settings.animation_type == 3 && !model.clips.is_empty() {
         model

@@ -3075,3 +3075,25 @@ Connections:  {
     let all_empty = import_model("AllEmptyTake");
     assert!(all_empty.clips.is_empty());
 }
+
+#[test]
+fn reads_humanoid_auto_mapping_and_extra_root_settings() {
+    let defaults = ModelSettings::read(&meta("ModelImporter:\n  animationType: 3\n"));
+    assert!(defaults.auto_generate_avatar_mapping_if_unspecified);
+    assert!(!defaults.has_extra_root);
+    assert!(defaults.add_humanoid_extra_root_only_when_using_avatar);
+
+    let legacy = ModelSettings::read(&meta(
+        "ModelImporter:\n  serializedVersion: 20200\n  animationType: 3\n  avatarSetup: 1\n  autoGenerateAvatarMappingIfUnspecified: 0\n  humanDescription:\n    hasExtraRoot: 1\n",
+    ));
+    assert!(!legacy.auto_generate_avatar_mapping_if_unspecified);
+    assert!(legacy.has_extra_root);
+    assert!(!legacy.add_humanoid_extra_root_only_when_using_avatar);
+
+    let explicit = ModelSettings::read(&meta(
+        "ModelImporter:\n  serializedVersion: 20200\n  animationType: 3\n  avatarSetup: 1\n  autoGenerateAvatarMappingIfUnspecified: 1\n  addHumanoidExtraRootOnlyWhenUsingAvatar: 1\n  humanDescription:\n    hasExtraRoot: 1\n",
+    ));
+    assert!(explicit.auto_generate_avatar_mapping_if_unspecified);
+    assert!(explicit.has_extra_root);
+    assert!(explicit.add_humanoid_extra_root_only_when_using_avatar);
+}
