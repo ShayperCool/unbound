@@ -116,7 +116,7 @@ All main-thread tools also accept optional `wait` (boolean, default `true`) and 
 - `gameobject_duplicate`, `gameobject_delete`, `gameobject_modify` (`name`, `active`, `parentId`, `worldPositionStays`, `siblingIndex`, `tag`, `layer`, `select`)
 - `transform_get`, `transform_set` (`space`: `local` | `world`, `position`, `rotation`, `eulerAngles`, `localScale`)
 - `component_add`, `component_remove`, `component_set_enabled`, `component_reorder` (`direction`: `up` | `down` or `targetIndex`)
-- `property_get`, `property_set` — Universal `SerializedObject` / `SerializedProperty` reader and writer supporting MonoBehaviours, ScriptableObjects, and core built-in components (`Transform`, `RectTransform`, `Camera`, `Light`, `Rigidbody`, `BoxCollider`/`SphereCollider`/`CapsuleCollider`/`MeshCollider`, `MeshFilter`, `MeshRenderer`, `Canvas`/`CanvasGroup`/`CanvasRenderer`) with numbers, `string`, `bool`, `enum` (by name or integer), `Vector2/3/4`, `Vector2Int/3Int`, `Quaternion`, `Color`, `Rect/RectInt`, `Bounds/BoundsInt`, `AnimationCurve`, `Gradient`, arrays/lists, nested structs/classes, and `ObjectReference` (by handle, component ID, asset path, or GUID). Strict validation ensures bad paths or type mismatches never leave partial mutations.
+- `property_get`, `property_set` — Universal `SerializedObject` / `SerializedProperty` reader and writer supporting MonoBehaviours, ScriptableObjects, and core built-in components (`Transform`, `RectTransform`, `Camera`, `Light`, `Rigidbody`, `BoxCollider`/`SphereCollider`/`CapsuleCollider`/`MeshCollider`, `MeshFilter`, `MeshRenderer`, `Animator`, `AudioSource`, `Canvas`/`CanvasGroup`/`CanvasRenderer`) with numbers, `string`, `bool`, `enum` (by name or integer), `Vector2/3/4`, `Vector2Int/3Int`, `Quaternion`, `Color`, `Rect/RectInt`, `Bounds/BoundsInt`, `AnimationCurve`, `Gradient`, arrays/lists, nested structs/classes, and `ObjectReference` (by handle, component ID, asset path, or GUID). Strict validation ensures bad paths or type mismatches never leave partial mutations.
 - `undo_begin_group`, `undo_end_group`, `undo`, `redo`
 
 ### Prefabs
@@ -140,6 +140,20 @@ All main-thread tools also accept optional `wait` (boolean, default `true`) and 
 - `input_mouse` (`move`, `down`, `up`, `click`, `drag`, `scroll`), `input_key` (`down`, `up`, `press` with `holdFrames`), `input_text` — In headless `--fixed-fps` Play mode, prefer `input_key(action: "press", holdFrames: N)` (or `play_pause` + `play_step`) for exact frame-count determinism instead of separate `down`/`wait_frames`/`up` calls, since the Play loop ticks between sequential RPC requests.
 - `wait_frames` (`frames`), `wait_for` (`object_exists`, `object_missing`, `property`, `console_log`)
 
+### Introspection, Spatial Reasoning & Live Runtime Telemetry
+- `type_inspect` (`typeName`, `targetId`, `assetPath`, `includeHidden`) — Inspects any `Component`, `MonoBehaviour`, `ScriptableObject`, or live object/asset and returns every serialized property path, `propertyType`, `typeName`, `isArray`/`elementType`, `objectReferenceType`, `enumNames` & `enumValues`, `[Range]`/`[Min]`/`[Tooltip]`/`[Header]`/`[TextArea]`/`[ColorUsage]` attributes, nested struct `children`, and `defaultValue` (plus `currentValue` for live targets).
+- `shader_properties_list` (`shader`, `materialPath`, `materialId`, `includeHidden`) — Lists every declared property on a Shader or Material (`name`, `description`, `type`: `Color`/`Vector`/`Float`/`Range`/`Int`/`Texture`, `range` `[min, max]`, `defaultValue`, `textureDimension`, `hidden`, and `currentValue` when a material is provided) so agents never guess `_Color` vs `_BaseColor` vs `_MainTex`.
+- `bounds_get` (`id`, `includeChildren`, `includeRenderers`, `includeColliders`, `includeInactive`) — Returns the combined world-space AABB (`center`, `size`, `extents`, `min`, `max`, `hasBounds`, `sourceCount`) for any GameObject hierarchy so props sit flush on floors without clipping or floating.
+- `scene_raycast` (`origin` + `direction` OR `screenUv` `[u, v]` from `editor_camera`/`cameraId`/`cameraPath`; `maxDistance`, `layerMask`, `includeRenderers`, `includeColliders`, `includeInactive`, `ignoreIds`, `maxHits`) — Casts a ray against scene meshes (exact triangles with transformed surface normals) and colliders (`BoxCollider`, `SphereCollider`, `MeshCollider`, `Collider2D`) and returns hits sorted by distance (`objectId`, `name`, `path`, `point`, `normal`, `distance`, `exactMeshHit`, `hitSource`). Pass `ignoreIds: [propId]` to exclude a prop and its children while raycasting onto surfaces underneath.
+- `runtime_stats` — Returns live frame and engine telemetry (`phase`, `isPlaying`, `isPaused`, `fps`, `frameTimeMs`, `deltaTimeMs`, `fixedDeltaTimeMs`, `timeScale`, `time`, `frameCount`, `realtimeSinceStartup`, `activeCameraCount`, `activeAudioSourceCount`, `playingAudioSourceCount`, `rigidbodyCount`, `rigidbody2DCount`, `gameObjectCount`, `managedHeapMb`, GC counts, `screenWidth`, `screenHeight`).
+
+### Animation & Animator Authoring (Standard Unity YAML)
+- `animation_clip_get` (`path`) — Reads an `AnimationClip` (`.anim`) asset's curves, keyframes, loop settings (`loopTime`, `loopBlend`), `sampleRate`/`frameRate`, `wrapMode`, and events.
+- `animation_clip_set_curve` (`path`, `createIfMissing`, `clearExisting`, single curve `relativePath` + `componentType` + `propertyName` + `keys` + `tangentMode` OR batch `curves: [...]`, plus `sampleRate`/`frameRate`, `loopTime`, `loopBlend`, `wrapMode`, `legacy`, `save`) — Creates or edits keyframes on `AnimationClip` assets (Transform `localPosition`/`m_LocalPosition`, `localEulerAnglesRaw`, `m_LocalRotation`, `m_LocalScale`, material `material._Color.r`, Light/MonoBehaviour float properties) persisted in standard Unity `.anim` YAML. Pass `keys: null` or `remove: true` to delete a curve.
+- `animator_controller_create` (`path`, `overwrite`, optional `parameters`, `layers`, `states`, `defaultState`, `transitions`) — Creates a standard Unity `.controller` asset with layers, parameters (`Float`/`Int`/`Bool`/`Trigger`), states with `motionPath` clip assignment, and transitions with `conditions` (`If`/`IfNot`/`Greater`/`Less`/`Equals`/`NotEqual`), `hasExitTime`, `exitTime`, and `duration`. Attach to a GameObject by adding an `Animator` component and setting `m_Controller` to the `.controller` asset path via `property_set`.
+- `animator_controller_inspect` (`path`) — Inspects an `AnimatorController` asset's parameters, layers, states, assigned motion paths, and state/AnyState/Entry transitions.
+- `animator_controller_edit` (`path`, `operations: [...]` or single `op`, `save`) — Edits an existing `.controller` asset with operations: `add_parameter`, `remove_parameter`, `add_layer`, `remove_layer`, `add_state`, `edit_state`, `remove_state`, `set_default_state`, `add_transition`, `remove_transition`, saved back to standard Unity `.controller` YAML.
+
 ## Interactive Viewport Controls (Edit Mode)
 
 When running `unbound edit` in a window (without `--headless`), the viewport provides Unity-style Scene View controls in Edit mode without ever interfering with Play-mode game input:
@@ -157,6 +171,10 @@ When running `unbound edit` in a window (without `--headless`), the viewport pro
 | **`X`** | Toggle **Local / Global** transform gizmo handle orientation |
 | **Gizmo drag (LMB)** | Drag constant-screen-size 3D Move arrows/planar squares, Rotate circles, or Scale axes/center cube; records a single grouped Undo step and marks the scene dirty on release |
 | **`Cmd/Ctrl+Z`** / **`Cmd/Ctrl+Shift+Z` / `Ctrl+Y`** | Undo / Redo |
+| **`Cmd/Ctrl+S`** | Save open scenes and dirty assets |
+| **`Cmd/Ctrl+D`** | Duplicate selected GameObject(s) (grouped Undo, selects duplicates) |
+| **`Delete`** / **`Backspace`** (or **`Cmd+Backspace`**) | Delete selected GameObject(s) (grouped Undo) |
+| **`Cmd/Ctrl+P`** | Toggle **Edit / Play** mode cleanly (works in both Edit and Play/Paused modes without leaking into game input; `Ctrl+Shift+P` remains Pause) |
 
 ### Console, Compilation, Tests & Editor Commands
 - `console_read` (`levels`, `search`, `regex`, `offset`, `limit`), `console_clear`
