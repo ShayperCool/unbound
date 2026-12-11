@@ -318,8 +318,9 @@ namespace Unbound.Runtime
             public bool EditorOnly;
         }
 
-        /// <summary>The release's class table (tests/projects/classids/Reference), the exact release's
-        /// or else the latest one of its family; null when there is none.</summary>
+        /// <summary>The release's class table (data/profiles/class-ids-unity-*.jsonl, synced with
+        /// tests/projects/classids/Reference), the exact release's or else the latest one of its
+        /// family; null when there is none.</summary>
         internal static SortedDictionary<int, UnityClass> UnityTable(string release, bool exact = false)
         {
             var assembly = typeof(ClassCoverage).Assembly;

@@ -1925,17 +1925,18 @@ namespace Unbound.Runtime
 
         static string[] ReadEnginePropertyNames(string family)
         {
-            using var stream = typeof(Compat).Assembly.GetManifestResourceStream("Unbound.property-ids-" + family + ".jsonl")
+            using var stream = typeof(Compat).Assembly.GetManifestResourceStream("Unbound.property-ids-" + family + ".txt")
                 ?? throw new InvalidOperationException($"Unbound: the engine's shader property names of {family} are not embedded");
+            var names = new System.Collections.Generic.List<string>(512);
             using var reader = new System.IO.StreamReader(stream);
             for (string line; (line = reader.ReadLine()) != null;)
             {
-                if (line.Length == 0) continue;
-                using var row = System.Text.Json.JsonDocument.Parse(line);
-                if (row.RootElement.GetProperty("k").GetString() == "builtin/before_project")
-                    return row.RootElement.GetProperty("v").GetString().Split('\n');
+                if (line.Length > 0)
+                    names.Add(line);
             }
-            throw new InvalidOperationException($"Unbound: the engine's shader property names of {family} have no builtin/before_project row");
+            if (names.Count == 0)
+                throw new InvalidOperationException($"Unbound: the engine's shader property names of {family} are empty");
+            return names.ToArray();
         }
 
         /// <summary>Canvas.renderOrder across all active sorting canvases (mode group -> sortingOrder

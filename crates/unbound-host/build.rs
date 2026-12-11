@@ -15,6 +15,10 @@ fn main() {
     let root = manifest.parent().unwrap().parent().unwrap();
     let managed = root.join("managed");
     println!("cargo:rerun-if-changed={}", managed.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("data/profiles").display()
+    );
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target"));
