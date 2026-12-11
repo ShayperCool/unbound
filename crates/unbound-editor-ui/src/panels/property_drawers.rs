@@ -214,7 +214,7 @@ pub fn draw_transform_card(
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.menu_button(
-                                RichText::new("⋮").size(13.0).color(theme.text_2),
+                                RichText::new("...").size(11.0).color(theme.text_2),
                                 |ui| {
                                     if ui.button("Reset").clicked() {
                                         reset_action = Some("all");
@@ -1043,7 +1043,7 @@ pub fn draw_serialized_prop(
                     if ui
                         .add_sized(
                             vec2(20.0, 20.0),
-                            egui::Button::new(RichText::new("◎").size(11.5).color(theme.text_2))
+                            egui::Button::new(RichText::new("...").size(10.5).color(theme.text_2))
                                 .fill(theme.elevated)
                                 .stroke(Stroke::new(1.0, theme.border))
                                 .corner_radius(theme.small_radius()),
@@ -1582,7 +1582,11 @@ fn draw_array_element_inline(
         Value::Null => {
             let elem_path = format!("{parent_path}.Array.data[{index}]");
             ui.label(RichText::new("None").size(10.5).color(theme.text_3));
-            if ui.small_button("◎").on_hover_text("Pick Object").clicked() {
+            if ui
+                .small_button("...")
+                .on_hover_text("Pick Object")
+                .clicked()
+            {
                 let query_id = object_picker
                     .as_ref()
                     .map(|p| p.query_id.wrapping_add(1))
@@ -1628,7 +1632,11 @@ fn draw_array_element_inline(
                 ui.add(
                     egui::Label::new(RichText::new(name).size(11.0).color(theme.text)).truncate(),
                 );
-                if ui.small_button("◎").on_hover_text("Pick Object").clicked() {
+                if ui
+                    .small_button("...")
+                    .on_hover_text("Pick Object")
+                    .clicked()
+                {
                     let query_id = object_picker
                         .as_ref()
                         .map(|p| p.query_id.wrapping_add(1))

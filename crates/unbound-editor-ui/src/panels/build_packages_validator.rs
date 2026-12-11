@@ -65,8 +65,10 @@ pub fn show_build_settings(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("↻").size(12.0).color(theme.text_2))
-                                .frame(false),
+                            egui::Button::new(
+                                RichText::new("Refresh").size(10.5).color(theme.text_2),
+                            )
+                            .frame(false),
                         )
                         .on_hover_text("Refresh Build Settings")
                         .clicked()

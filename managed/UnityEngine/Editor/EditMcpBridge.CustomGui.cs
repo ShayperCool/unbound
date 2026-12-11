@@ -141,7 +141,13 @@ namespace Unbound.Runtime
             var events = EditorGuiStream.ParseEvents(args);
 
             Type customEditorType = CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
-            bool isUserCustomEditor = customEditorType != null && customEditorType.Assembly != typeof(Editor).Assembly;
+            bool isBuiltinRpCameraOrLightEditor = customEditorType != null
+                && ((customEditorType.Namespace ?? "").StartsWith("UnityEditor.Rendering.", StringComparison.Ordinal)
+                    || (customEditorType.Namespace ?? "").StartsWith("UnityEditor.Universal", StringComparison.Ordinal)
+                    || typeof(CameraEditor).IsAssignableFrom(customEditorType));
+            bool isUserCustomEditor = customEditorType != null
+                && customEditorType.Assembly != typeof(Editor).Assembly
+                && !isBuiltinRpCameraOrLightEditor;
             bool hasCustomDrawer = !isUserCustomEditor && HasCustomPropertyDrawer(target);
 
             if (!isUserCustomEditor && !hasCustomDrawer)
