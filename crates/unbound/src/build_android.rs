@@ -692,7 +692,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         }
     }
 
-    // Stage all build intermediates under LibraryUnbound/android-build/ (never touching Assets/).
+    // Stage all build intermediates under Library/Unbound/android-build/ (never touching Assets/).
     let stage = project.unbound_dir().join("android-build");
     if stage.exists() {
         fs::remove_dir_all(&stage)?;
@@ -2246,7 +2246,7 @@ fn is_excluded_player_assembly(name: &str) -> bool {
 
 /// Imports reachable `.fbx`/`.obj` models on the host into compact `.umesh` binary blobs
 /// (binary-encoded Unity documents + LZ4-compressed mesh JSON) cached by content hash under
-/// `LibraryUnbound/android-model-cache/`. Replaces the raw model files in `unbound_assets` so
+/// `Library/Unbound/android-model-cache/`. Replaces the raw model files in `unbound_assets` so
 /// the Android runtime loads models cleanly without shipping `ufbx`.
 fn bake_android_models(
     project: &Project,
@@ -2473,7 +2473,7 @@ fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool) {
 
 /// Host-compresses eligible packed Android textures (4×4-aligned, >= 16×16, non-StreamingAssets,
 /// not marked uncompressed in `.meta`) into `.utex` ETC2 or ASTC 4×4 containers cached by content
-/// hash under `LibraryUnbound/android-tex-cache/`.
+/// hash under `Library/Unbound/android-tex-cache/`.
 fn compress_android_textures(
     project: &Project,
     unbound_assets: &Path,

@@ -4806,6 +4806,8 @@ dependencies = [
  "unbound-scene",
  "unbound-shaders",
  "unbound-yaml",
+ "walkdir",
+ "zip",
 ]
 
 [[package]]
@@ -4917,7 +4919,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-bundle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cc",
