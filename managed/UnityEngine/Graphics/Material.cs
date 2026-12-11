@@ -2481,6 +2481,47 @@ namespace UnityEngine
             return m_Textures.TryGetValue(nameID, out var slot) && slot.Texture ? slot.Texture : null;
         }
 
+        static readonly int s_MobileBaseMapId = Shader.PropertyToID("_BaseMap");
+        static readonly int s_MobileMainTexId = Shader.PropertyToID("_MainTex");
+
+        /// <summary>Resolves the albedo/diffuse texture for mobile rendering without logging missing
+        /// <c>_MainTex</c> errors on URP or ShaderGraph materials (checks <c>_BaseMap</c>,
+        /// <c>_MainTex</c>, then the first non-auxiliary 2D texture slot such as
+        /// <c>Texture2D_*</c> on custom ShaderGraph materials).</summary>
+        internal Texture ResolveMobileAlbedoTexture()
+        {
+            Inherit();
+            var tex = SlotTexture(s_MobileBaseMapId);
+            if (tex != null) return tex;
+            tex = SlotTexture(s_MobileMainTexId);
+            if (tex != null) return tex;
+            foreach (var kv in m_Textures)
+            {
+                var candidate = kv.Value.Texture;
+                if (candidate == null || !candidate || candidate is Cubemap) continue;
+                string name = Shader.IdToName(kv.Key);
+                if (string.IsNullOrEmpty(name) || IsNonAlbedoTextureProperty(name)) continue;
+                return candidate;
+            }
+            return null;
+        }
+
+        static bool IsNonAlbedoTextureProperty(string name)
+        {
+            return name.StartsWith("unity_", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Normal", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Bump", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Metallic", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Occlusion", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Smoothness", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Roughness", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Emission", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Height", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Parallax", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Shadow", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Lightmap", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>Every name the material has a texture slot for (a new list).</summary>
         internal List<int> SlotIds()
         {

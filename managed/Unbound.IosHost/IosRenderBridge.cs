@@ -2109,14 +2109,10 @@ namespace Unbound.IosHost
             int queue = mat != null ? mat.renderQueue : defaultQueue;
             bool isOpaqueQueue = queue <= 2500;
 
-            // 1. Resolve albedo texture (supports Texture2D, RenderTexture, and Cubemap).
+            // 1. Resolve albedo texture (supports Texture2D, RenderTexture, and ShaderGraph properties without logging missing `_MainTex` errors).
             Texture tex = overrideTex;
             if (tex == null && mat != null)
-            {
-                if (mat.HasProperty("_MainTex")) tex = mat.GetTexture("_MainTex");
-                if (tex == null && mat.HasProperty("_BaseMap")) tex = mat.GetTexture("_BaseMap");
-                if (tex == null) tex = mat.mainTexture;
-            }
+                tex = mat.ResolveMobileAlbedoTexture();
 
             // 2. Resolve blend mode via shared mobile ShaderLab classifier (supports URP & Legacy Particles).
             bool metaAlphaFallback = meta != null && (meta.AlphaBlend || meta.ShaderKind == "sprite");

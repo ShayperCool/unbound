@@ -683,8 +683,13 @@ fn fs_lit3d(in: VsOut) -> @location(0) vec4<f32> {
         lo = mix(scene.fog_color.rgb, lo, fog_factor);
     }
 
-    // Tone-guard bright speculars smoothly while keeping standard colors punchy, then convert if surface is non-sRGB.
-    let out_rgb = select(linear_to_srgb(lo), lo, u.screen_info.z > 0.5);
+    // ACES filmic tonemap keeps HDR lights (e.g. URP intensity > 1) detailed instead of clipping to flat white.
+    let tm = clamp(
+        (lo * (2.51 * lo + vec3<f32>(0.03))) / (lo * (2.43 * lo + vec3<f32>(0.59)) + vec3<f32>(0.14)),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let out_rgb = select(linear_to_srgb(tm), tm, u.screen_info.z > 0.5);
     return vec4<f32>(out_rgb, alpha);
 }
 "#;

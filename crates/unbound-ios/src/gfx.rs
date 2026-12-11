@@ -600,7 +600,7 @@ pub fn parse_umesh(bytes: &[u8]) -> Result<(Vec<IosVertex>, Vec<u32>)> {
 
 /// Version header line embedded at the top of `mobile_uber.wgsl` so stale packed shaders fall back
 /// cleanly to the runtime's matching WGSL source.
-pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V3";
+pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V4";
 
 /// Loads the host-precompiled WGSL shader from `Data/unbound/shaders/` (falling back to the
 /// built-in shader string if a standalone bundle does not include a shader pack or uses an older
