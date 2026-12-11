@@ -248,7 +248,7 @@ pub fn show_build_settings(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                                                         if ui
                                                             .add_enabled(
                                                                 i + 1 < len,
-                                                                egui::Button::new("▼").small(),
+                                                                egui::Button::new("Dn").small(),
                                                             )
                                                             .on_hover_text("Move Down")
                                                             .clicked()
@@ -267,7 +267,7 @@ pub fn show_build_settings(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                                                         if ui
                                                             .add_enabled(
                                                                 i > 0,
-                                                                egui::Button::new("▲").small(),
+                                                                egui::Button::new("Up").small(),
                                                             )
                                                             .on_hover_text("Move Up")
                                                             .clicked()

@@ -559,5 +559,40 @@ namespace UnityEngine.Tests
                 EditorSession.InteractiveEditMode = prevInteractive;
             }
         }
+
+        [Fact]
+        public void EditorGuiStreamRestoresStateOnExceptionAndExitGui()
+        {
+            var prevEvent = Event.current;
+            bool prevEnabled = GUI.enabled;
+            int prevIndent = EditorGUI.indentLevel;
+
+            Assert.Throws<InvalidOperationException>(() =>
+                EditorGuiStream.Record(12345, null, () =>
+                {
+                    EditorGUILayout.BeginHorizontal();
+                    EditorGUI.indentLevel = 3;
+                    GUI.enabled = false;
+                    throw new InvalidOperationException("boom");
+                }, out _));
+
+            Assert.False(EditorGuiStream.IsRecording);
+            Assert.Same(prevEvent, Event.current);
+            Assert.Equal(prevEnabled, GUI.enabled);
+            Assert.Equal(prevIndent, EditorGUI.indentLevel);
+
+            var cmds = EditorGuiStream.Record(12346, null, () =>
+            {
+                EditorGUILayout.BeginVertical();
+                EditorGUILayout.LabelField("BeforeExit");
+                GUIUtility.ExitGUI();
+            }, out _);
+
+            Assert.False(EditorGuiStream.IsRecording);
+            Assert.Same(prevEvent, Event.current);
+            Assert.Equal(prevEnabled, GUI.enabled);
+            Assert.Equal(prevIndent, EditorGUI.indentLevel);
+            Assert.NotEmpty(cmds);
+        }
     }
 }

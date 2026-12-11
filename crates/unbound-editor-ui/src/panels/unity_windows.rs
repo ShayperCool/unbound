@@ -2562,9 +2562,9 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
             theme.sem_err,
             theme.sem_err,
             if state.profiler_recording {
-                "● Record"
+                "[*] Record"
             } else {
-                "○ Record"
+                "[ ] Record"
             },
             state.profiler_recording,
         )

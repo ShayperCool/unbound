@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::Instant,
 };
 use unbound_mcp::{ConsoleCounts, ConsoleEntry, StatusSnapshot};
@@ -517,7 +517,10 @@ pub struct EditorState {
 
     // Dynamic [MenuItem] & Custom EditorWindows
     pub dynamic_menus: Vec<DynamicMenuItem>,
+    pub dynamic_menus_by_root: BTreeMap<String, Vec<DynamicMenuItem>>,
     pub dynamic_menus_dirty: bool,
+    pub project_folder_children: BTreeMap<String, Vec<String>>,
+    pub assets_cache_version: u64,
     pub custom_windows: Vec<CustomWindowEntry>,
     pub custom_window_foldouts: HashMap<String, bool>,
     pub last_custom_window_poll: Instant,
@@ -707,7 +710,10 @@ impl EditorState {
             frame_debugger_enabled: false,
             frame_debugger_selected_pass: 0,
             dynamic_menus: Vec::new(),
+            dynamic_menus_by_root: BTreeMap::new(),
             dynamic_menus_dirty: true,
+            project_folder_children: BTreeMap::new(),
+            assets_cache_version: 0,
             custom_windows: Vec::new(),
             custom_window_foldouts: HashMap::new(),
             last_custom_window_poll: now,

@@ -197,19 +197,44 @@ namespace Unbound.Runtime
             if (s_Current != null) s_Frames.Push(s_Current);
             s_Current = frame;
 
-            Event.current = new Event { type = EventType.Repaint };
-            if (frame.OwnsGuiSession)
+            try
             {
-                int effectiveScope = scopeId != 0 ? scopeId : 0x554E4244;
-                GUIUtility.BeginGUI(skinMode: 1, instanceID: effectiveScope, useGUILayout: 1);
+                Event.current = new Event { type = EventType.Repaint };
+                if (frame.OwnsGuiSession)
+                {
+                    int effectiveScope = scopeId != 0 ? scopeId : 0x554E4244;
+                    GUIUtility.BeginGUI(skinMode: 1, instanceID: effectiveScope, useGUILayout: 1);
+                }
+                GUI.enabled = true;
+                GUI.changed = false;
+                EditorGUI.indentLevel = 0;
+                EditorGUI.showMixedValue = false;
+                EditorGUIUtility.wideMode = true;
+                EditorGUIUtility.labelWidth = 0f;
+                EditorGUIUtility.fieldWidth = 0f;
             }
-            GUI.enabled = true;
-            GUI.changed = false;
-            EditorGUI.indentLevel = 0;
-            EditorGUI.showMixedValue = false;
-            EditorGUIUtility.wideMode = true;
-            EditorGUIUtility.labelWidth = 0f;
-            EditorGUIUtility.fieldWidth = 0f;
+            catch
+            {
+                RestoreAmbientState(frame);
+                s_Current = s_Frames != null && s_Frames.Count > 0 ? s_Frames.Pop() : null;
+                throw;
+            }
+        }
+
+        static void RestoreAmbientState(RecordingFrame frame)
+        {
+            GUILayoutUtility.RestoreOuter(frame.PrevOuterLayout);
+            Event.current = frame.PrevEvent;
+            GUI.enabled = frame.PrevEnabled;
+            GUI.changed = frame.PrevChanged;
+            GUI.color = frame.PrevColor;
+            GUI.contentColor = frame.PrevContentColor;
+            GUI.backgroundColor = frame.PrevBackgroundColor;
+            EditorGUI.indentLevel = frame.PrevIndentLevel;
+            EditorGUI.showMixedValue = frame.PrevShowMixedValue;
+            EditorGUIUtility.wideMode = frame.PrevWideMode;
+            EditorGUIUtility.labelWidth = frame.PrevLabelWidth;
+            EditorGUIUtility.fieldWidth = frame.PrevFieldWidth;
         }
 
         internal static List<GuiStreamCommand> End(out bool guiChanged, bool hadException = false)
@@ -234,19 +259,7 @@ namespace Unbound.Runtime
             }
             finally
             {
-                GUILayoutUtility.RestoreOuter(frame.PrevOuterLayout);
-                Event.current = frame.PrevEvent;
-                GUI.enabled = frame.PrevEnabled;
-                GUI.changed = frame.PrevChanged;
-                GUI.color = frame.PrevColor;
-                GUI.contentColor = frame.PrevContentColor;
-                GUI.backgroundColor = frame.PrevBackgroundColor;
-                EditorGUI.indentLevel = frame.PrevIndentLevel;
-                EditorGUI.showMixedValue = frame.PrevShowMixedValue;
-                EditorGUIUtility.wideMode = frame.PrevWideMode;
-                EditorGUIUtility.labelWidth = frame.PrevLabelWidth;
-                EditorGUIUtility.fieldWidth = frame.PrevFieldWidth;
-
+                RestoreAmbientState(frame);
                 s_Current = s_Frames != null && s_Frames.Count > 0 ? s_Frames.Pop() : null;
             }
 
@@ -261,13 +274,15 @@ namespace Unbound.Runtime
         {
             Begin(events, scopeId);
             bool failed = false;
+            bool exitedGui = false;
             try
             {
                 drawAction?.Invoke();
             }
             catch (Exception ex) when (GUIUtility.IsExitGUIException(ex))
             {
-                // Normal IMGUI control-flow early exit (e.g. GUIUtility.ExitGUI()).
+                // Normal IMGUI control-flow early exit (e.g. GUIUtility.ExitGUI()) may skip EndHorizontal/EndVertical.
+                exitedGui = true;
             }
             catch
             {
@@ -278,7 +293,7 @@ namespace Unbound.Runtime
             {
                 if (failed) End(out _, hadException: true);
             }
-            return End(out guiChanged, hadException: false);
+            return End(out guiChanged, hadException: exitedGui);
         }
 
         // ── Deterministic ID + Event Lookup ──────────────────────────────────────────────────

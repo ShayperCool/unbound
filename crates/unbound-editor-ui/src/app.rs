@@ -211,8 +211,9 @@ impl EditorApp {
 
         // 2. Sync Console directly from SharedState (only when latest_seq changes — zero JSON!).
         let latest_seq = self.bridge.shared().latest_console_seq();
+        let prev_seq = self.state.console_last_seq;
         self.state.console_counts = self.bridge.shared().console_counts();
-        if latest_seq != self.state.console_last_seq
+        if latest_seq != prev_seq
             || (self.state.console_counts.total == 0 && !self.state.console_entries.is_empty())
         {
             self.state.console_last_seq = latest_seq;
@@ -221,17 +222,34 @@ impl EditorApp {
                 .shared()
                 .console_read(None, None, false, 0, 2000)
             {
+                if self.state.console_error_pause
+                    && self.state.status.is_playing
+                    && !self.state.status.is_paused
+                    && res.entries.iter().any(|e| {
+                        e.seq > prev_seq
+                            && matches!(
+                                e.level,
+                                unbound_mcp::ConsoleLevel::Error
+                                    | unbound_mcp::ConsoleLevel::Assert
+                                    | unbound_mcp::ConsoleLevel::Exception
+                            )
+                    })
+                {
+                    self.bridge
+                        .mutate("play_pause", json!({}), "Error Pause", false, false, false);
+                }
                 self.state.console_entries = res.entries;
             }
         }
 
-        // 3. Drain completed tool responses from EditSession.
-        self.response_scratch.clear();
-        self.bridge.drain_responses(&mut self.response_scratch);
-        let responses = std::mem::take(&mut self.response_scratch);
-        for resp in responses {
+        // 3. Drain completed tool responses from EditSession (reusing scratch Vec capacity).
+        let mut responses = std::mem::take(&mut self.response_scratch);
+        responses.clear();
+        self.bridge.drain_responses(&mut responses);
+        for resp in responses.drain(..) {
             self.apply_response(resp);
         }
+        self.response_scratch = responses;
 
         // 4. Trigger dirty refreshes (event-driven by mutation_revision, asset_revision, or throttled Play tick).
         let mut_rev = self.bridge.mutation_revision();
@@ -251,8 +269,8 @@ impl EditorApp {
             && self.state.last_play_refresh.elapsed() >= Duration::from_millis(250)
         {
             self.state.last_play_refresh = now;
+            // RequestTag::Hierarchy completion sets inspector_dirty once.
             self.state.hierarchy_dirty = true;
-            self.state.inspector_dirty = true;
         }
 
         if self.state.hierarchy_dirty {
@@ -512,6 +530,9 @@ impl EditorApp {
             }
             RequestTag::AssetList => {
                 self.state.assets = parse_assets(&val);
+                self.state.project_folder_children =
+                    build_project_folder_children(&self.state.assets);
+                self.state.assets_cache_version = self.state.assets_cache_version.wrapping_add(1);
                 if self.state.animation_clip_path.is_empty()
                     && let Some(clip) = self.state.assets.iter().find(|a| a.path.ends_with(".anim"))
                 {
@@ -586,6 +607,8 @@ impl EditorApp {
             RequestTag::AnimatorController { .. } => self.state.animator_controller_raw = val,
             RequestTag::DynamicMenus => {
                 self.state.dynamic_menus = parse_dynamic_menus(&val);
+                self.state.dynamic_menus_by_root =
+                    group_dynamic_menus_by_root(&self.state.dynamic_menus);
             }
             RequestTag::CustomWindowsList => {
                 if let Some(arr) = val.get("windows").and_then(|v| v.as_array()) {
@@ -925,12 +948,16 @@ impl TabViewer for EditorTabViewer<'_> {
         match tab {
             EditorTab::Hierarchy => panels::hierarchy::show(ui, self.state, self.bridge),
             EditorTab::Scene => {
-                self.state.active_viewport_kind = ActiveViewportKind::Scene;
                 panels::viewport::show_scene(ui, self.state, self.bridge);
+                if self.state.scene_viewport_hovered || self.state.scene_viewport_focused {
+                    self.state.active_viewport_kind = ActiveViewportKind::Scene;
+                }
             }
             EditorTab::Game => {
-                self.state.active_viewport_kind = ActiveViewportKind::Game;
                 panels::viewport::show_game(ui, self.state, self.bridge);
+                if self.state.game_viewport_hovered || self.state.game_viewport_focused {
+                    self.state.active_viewport_kind = ActiveViewportKind::Game;
+                }
             }
             EditorTab::Inspector => panels::inspector::show(ui, self.state, self.bridge),
             EditorTab::Project => panels::project::show(ui, self.state, self.bridge),
@@ -1225,6 +1252,16 @@ impl EditorOverlay for EditorApp {
 
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
         });
+
+        // If only one viewport tab is currently visible in the dock, route to it automatically.
+        match (
+            self.state.scene_viewport_rect.is_some(),
+            self.state.game_viewport_rect.is_some(),
+        ) {
+            (true, false) => self.state.active_viewport_kind = ActiveViewportKind::Scene,
+            (false, true) => self.state.active_viewport_kind = ActiveViewportKind::Game,
+            _ => {}
+        }
 
         for wid in closed_custom_windows {
             self.bridge.mutate(
@@ -1592,5 +1629,65 @@ fn parse_dynamic_menus(v: &Value) -> Vec<DynamicMenuItem> {
                     .unwrap_or(false),
             })
         })
+        .collect()
+}
+
+fn group_dynamic_menus_by_root(
+    items: &[DynamicMenuItem],
+) -> std::collections::BTreeMap<String, Vec<DynamicMenuItem>> {
+    let mut by_root: std::collections::BTreeMap<String, Vec<DynamicMenuItem>> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        let trimmed = item.path.trim_start_matches('/');
+        let Some((root, rest)) = trimmed.split_once('/') else {
+            continue;
+        };
+        if root.eq_ignore_ascii_case("CONTEXT")
+            || root.starts_with("internal:")
+            || root.eq_ignore_ascii_case("internal")
+            || rest.is_empty()
+        {
+            continue;
+        }
+        by_root
+            .entry(root.to_string())
+            .or_default()
+            .push(item.clone());
+    }
+    by_root
+}
+
+fn build_project_folder_children(
+    assets: &[AssetEntry],
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut children: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    children.entry("Assets".into()).or_default();
+    for asset in assets {
+        let folder_path = if asset.is_folder {
+            asset.path.as_str()
+        } else {
+            asset.parent_folder.as_str()
+        };
+        if folder_path.is_empty() {
+            continue;
+        }
+        let mut cur = folder_path;
+        loop {
+            children.entry(cur.to_string()).or_default();
+            if let Some((parent, _)) = cur.rsplit_once('/') {
+                children
+                    .entry(parent.to_string())
+                    .or_default()
+                    .insert(cur.to_string());
+                cur = parent;
+            } else {
+                break;
+            }
+        }
+    }
+    children
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
         .collect()
 }
