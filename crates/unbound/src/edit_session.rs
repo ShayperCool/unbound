@@ -10,9 +10,13 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     process::Command,
-    sync::{Arc, mpsc::SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
     time::{Duration, Instant},
 };
+use unbound_editor_ui::{EditorBridge, GuiToolResponse, RequestTag};
 use unbound_mcp::{
     CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
     parse_nunit_xml,
@@ -57,6 +61,8 @@ pub struct EditSession {
     pending: Option<PendingOp>,
     should_quit: bool,
     last_status_sync: Instant,
+    gui_bridge: Option<Arc<EditorBridge>>,
+    in_flight_gui: Vec<(String, RequestTag, Receiver<ToolOutput>)>,
     _headless_renderer: Option<unbound_app::HeadlessRenderer>,
 }
 
@@ -72,6 +78,7 @@ impl EditSession {
         width: i32,
         height: i32,
         headless_renderer: Option<unbound_app::HeadlessRenderer>,
+        gui_bridge: Option<Arc<EditorBridge>>,
     ) -> Self {
         let mut session = Self {
             game,
@@ -85,6 +92,8 @@ impl EditSession {
             pending: None,
             should_quit: false,
             last_status_sync: Instant::now() - Duration::from_secs(10),
+            gui_bridge,
+            in_flight_gui: Vec::new(),
             _headless_renderer: headless_renderer,
         };
         session.sync_status_from_managed();
@@ -171,12 +180,52 @@ impl EditSession {
     }
 
     fn drain_commands(&mut self) {
+        self.flush_in_flight_gui();
         while self.pending.is_none() && !self.should_quit {
-            let Some(cmd) = self.mcp.try_recv() else {
+            if let Some(cmd) = self.mcp.try_recv() {
+                self.handle_command(cmd);
+                continue;
+            }
+            let Some(gui_req) = self.gui_bridge.as_ref().and_then(|b| b.pop_request()) else {
                 break;
             };
-            self.handle_command(cmd);
+            let (tx, rx) = mpsc::sync_channel(1);
+            let tool = gui_req.tool.clone();
+            let tag = gui_req.tag;
+            self.handle_command(McpCommand {
+                tool: gui_req.tool,
+                arguments: gui_req.arguments,
+                reply: tx,
+            });
+            match rx.try_recv() {
+                Ok(output) => {
+                    if let Some(bridge) = self.gui_bridge.as_ref() {
+                        bridge.push_response(GuiToolResponse { tool, tag, output });
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.in_flight_gui.push((tool, tag, rx));
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
         }
+        self.flush_in_flight_gui();
+    }
+
+    fn flush_in_flight_gui(&mut self) {
+        let Some(bridge) = self.gui_bridge.clone() else {
+            self.in_flight_gui.clear();
+            return;
+        };
+        let mut remaining = Vec::with_capacity(self.in_flight_gui.len());
+        for (tool, tag, rx) in self.in_flight_gui.drain(..) {
+            match rx.try_recv() {
+                Ok(output) => bridge.push_response(GuiToolResponse { tool, tag, output }),
+                Err(TryRecvError::Empty) => remaining.push((tool, tag, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.in_flight_gui = remaining;
     }
 
     fn poll_watch_and_compile(&mut self) {
@@ -201,6 +250,9 @@ impl EditSession {
 
         if content_changed && !is_playing {
             let _ = self.exec_managed_raw("asset_refresh", json!({}));
+            if let Some(bridge) = self.gui_bridge.as_ref() {
+                bridge.bump_asset_revision();
+            }
         }
 
         if (scripts_changed || compile_req || reload_req) && !is_playing {
@@ -361,12 +413,18 @@ impl EditSession {
                 self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
                 let out = self.exec_managed_tool(&tool, &arguments);
                 self.sync_status_from_managed();
+                if let Some(bridge) = self.gui_bridge.as_ref() {
+                    bridge.bump_mutation_revision();
+                }
                 let _ = reply.send(out);
             }
             "play_stop" => {
                 self.mcp.shared().set_phase(SessionPhase::ExitingPlay);
                 let out = self.exec_managed_tool(&tool, &arguments);
                 self.sync_status_from_managed();
+                if let Some(bridge) = self.gui_bridge.as_ref() {
+                    bridge.bump_mutation_revision();
+                }
                 let _ = reply.send(out);
             }
             "play_step" => {
@@ -461,6 +519,24 @@ impl EditSession {
                 ) && matches!(tool.as_str(), "scene_find" | "scene_hierarchy"))
                 {
                     self.sync_status_from_managed();
+                    if let Some(bridge) = self.gui_bridge.as_ref() {
+                        bridge.bump_mutation_revision();
+                    }
+                }
+                if matches!(
+                    tool.as_str(),
+                    "asset_create"
+                        | "asset_copy"
+                        | "asset_move"
+                        | "asset_delete"
+                        | "asset_refresh"
+                        | "asset_reimport"
+                        | "prefab_create"
+                        | "animator_controller_create"
+                        | "asmdef_create"
+                ) && let Some(bridge) = self.gui_bridge.as_ref()
+                {
+                    bridge.bump_asset_revision();
                 }
                 let _ = reply.send(out);
             }

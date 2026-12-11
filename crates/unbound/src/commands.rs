@@ -1940,9 +1940,57 @@ pub struct EditArgs {
     pub persistent_data_path: Option<PathBuf>,
     pub forced_device: Option<unbound_compat::GraphicsDevice>,
     pub force_gfx_mt: bool,
+    pub hub: bool,
+    pub theme: Option<String>,
+    pub screenshot: Option<PathBuf>,
+    pub frames: Option<u32>,
+}
+
+/// Launches the standalone Unbound Hub (project launcher) GUI. If the user selects or creates
+/// a project, spawns the full Editor on that project cleanly.
+pub fn launch_hub(
+    theme: Option<String>,
+    screenshot: Option<PathBuf>,
+    frames: Option<u32>,
+) -> Result<()> {
+    let initial_theme = theme
+        .as_deref()
+        .and_then(unbound_editor_ui::ThemePreset::from_name)
+        .unwrap_or(unbound_editor_ui::ThemePreset::Noir);
+    let outcome = unbound_editor_ui::run_launcher(unbound_editor_ui::LauncherOptions {
+        initial_theme,
+        screenshot,
+        frames,
+    })?;
+    if let Some(unbound_editor_ui::LauncherOutcome::OpenProject(project_path)) = outcome {
+        let exe = std::env::current_exe().context("locate unbound executable")?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("edit").arg("-p").arg(&project_path);
+        if let Some(t) = theme {
+            cmd.arg("--theme").arg(t);
+        }
+        let status = cmd
+            .status()
+            .context("launching Unbound Editor for selected project")?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+    }
+    Ok(())
 }
 
 pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
+    // Open Unbound Hub when explicitly requested or when invoked without a project in a non-Unity folder.
+    let should_open_hub = edit.hub
+        || (!edit.headless
+            && !edit.mcp_stdio
+            && edit.mcp_http.is_none()
+            && args.project == std::path::Path::new(".")
+            && !unbound_editor_ui::launcher::is_valid_unity_project(&args.project));
+    if should_open_hub {
+        return launch_hub(edit.theme, edit.screenshot, edit.frames);
+    }
+
     // Redirect OS fd 1 -> stderr BEFORE any project/GPU/CoreCLR startup so `--mcp-stdio`
     // carries 100% pure JSON-RPC 2.0 frames even if managed code or plugins write to stdout.
     let stdio_out = if edit.mcp_stdio {
@@ -1964,7 +2012,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
 
     let (width, height) = match &edit.size {
         Some(size) => parse_size(size)?,
-        None => project.settings.default_screen_for(&args.target),
+        None if edit.headless => project.settings.default_screen_for(&args.target),
+        None => (2560, 1500),
     };
     let (width, height) = if edit.headless {
         (width.max(64), height.max(64))
@@ -2094,9 +2143,13 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             width,
             height,
             headless_renderer,
+            None,
         );
         return session.run_headless_loop();
     }
+
+    // Record opened project in Unbound Hub's recent projects store.
+    unbound_editor_ui::launcher::record_recent_project(&project.root);
 
     if ime_supported {
         unbound_app::initialize_ime();
@@ -2110,10 +2163,22 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         game.fix_frame_rate(fps);
     }
     let title = if project.settings.product_name.is_empty() {
-        "Unbound Edit".to_string()
+        "Unbound Editor".to_string()
     } else {
-        format!("{} — Unbound Edit", project.settings.product_name)
+        format!("{} — Unbound Editor", project.settings.product_name)
     };
+    let initial_theme = edit
+        .theme
+        .as_deref()
+        .and_then(unbound_editor_ui::ThemePreset::from_name)
+        .unwrap_or(unbound_editor_ui::ThemePreset::Noir);
+    let gui_bridge = unbound_editor_ui::EditorBridge::new(mcp.shared().clone());
+    let reopen_hub_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let editor_overlay = unbound_editor_ui::EditorApp::new(
+        gui_bridge.clone(),
+        initial_theme,
+        reopen_hub_flag.clone(),
+    );
     let session = crate::edit_session::EditSession::new(
         game,
         mcp,
@@ -2124,16 +2189,17 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         width,
         height,
         None,
+        Some(gui_bridge),
     );
-    unbound_app::run(
+    unbound_app::run_with_overlay(
         Box::new(session),
         backend,
         unbound_app::AppOptions {
             title,
             width: width.max(1) as u32,
             height: height.max(1) as u32,
-            screenshot: None,
-            frames: None,
+            screenshot: edit.screenshot,
+            frames: edit.frames,
             snapshots: Vec::new(),
             shader_roots,
             shader_compiler: Some(shader_compiler),
@@ -2148,7 +2214,18 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             metal_packed_measured: project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0),
         },
-    )
+        Box::new(editor_overlay),
+    )?;
+    if reopen_hub_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        let exe = std::env::current_exe().context("locate unbound executable")?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("edit").arg("--hub");
+        if let Some(t) = edit.theme {
+            cmd.arg("--theme").arg(t);
+        }
+        let _ = cmd.status();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

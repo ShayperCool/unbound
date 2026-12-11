@@ -5245,6 +5245,7 @@ dependencies = [
  "unbound-assets",
  "unbound-bundle",
  "unbound-compat",
+ "unbound-editor-ui",
  "unbound-host",
  "unbound-mcp",
  "unbound-project",
