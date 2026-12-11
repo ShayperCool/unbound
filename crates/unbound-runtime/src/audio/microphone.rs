@@ -11,14 +11,14 @@
 //! default input device first (no synthetic `"Default Input Device"` entry), and recordings capture
 //! mono float32 PCM at the requested frequency via AudioToolbox's `AudioQueueNewInput` (matches the
 //! macOS Unity 6000.0.71f1 Editor, `tests/projects/audiomic`).
-use crate::audio::mixer::Mixer;
+use crate::audio::mixer::ClipStore;
 use std::collections::HashMap;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
     atomic::{AtomicBool, Ordering},
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::sync::{RwLock, atomic::AtomicUsize};
 
 /// A recording device exposed by `Microphone.devices`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,7 +418,7 @@ mod backend {
 
     struct StreamCallbackState {
         api: Arc<PulseApi>,
-        mixer: Arc<Mutex<Mixer>>,
+        clips: Arc<RwLock<ClipStore>>,
         clip_handle: u64,
         ring: Mutex<RecordingRing>,
         query: Arc<StreamQueryState>,
@@ -571,8 +571,8 @@ mod backend {
                 }
                 let mut ring = state.ring.lock().unwrap_or_else(|e| e.into_inner());
                 let still_active = {
-                    let mut mixer = state.mixer.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(clip) = mixer.clip_mut(state.clip_handle) {
+                    let mut clips = state.clips.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(clip) = clips.clip_mut(state.clip_handle) {
                         ring.push_mono(&scratch, &mut clip.samples)
                     } else {
                         ring.active = false;
@@ -819,7 +819,7 @@ mod backend {
             length_sec: i32,
             frequency: i32,
             clip_handle: u64,
-            mixer: Arc<Mutex<Mixer>>,
+            clips: Arc<RwLock<ClipStore>>,
         ) -> Result<StartedRecording, String> {
             self.reap_finished();
             let Some(key) = self.resolve_device_key_or_init(device_name) else {
@@ -835,8 +835,8 @@ mod backend {
 
             // Insert the backing clip BEFORE taking the PulseAudio mainloop lock (lock order!).
             {
-                let mut m = mixer.lock().unwrap_or_else(|e| e.into_inner());
-                m.add_clip(
+                let mut c = clips.write().unwrap_or_else(|e| e.into_inner());
+                c.add_clip(
                     clip_handle,
                     Clip::new(1, frequency as u32, vec![0.0; total_frames]),
                 );
@@ -863,7 +863,7 @@ mod backend {
             });
             let state = Arc::new(StreamCallbackState {
                 api: self.api.clone(),
-                mixer: mixer.clone(),
+                clips: clips.clone(),
                 clip_handle,
                 ring: Mutex::new(RecordingRing::new(total_frames, looping)),
                 query,
@@ -884,8 +884,8 @@ mod backend {
                 if stream.is_null() {
                     (api.pa_threaded_mainloop_unlock)(self.mainloop);
                     drop(Arc::from_raw(userdata));
-                    mixer
-                        .lock()
+                    clips
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .release_clip(clip_handle);
                     return Err("PulseAudio failed to create recording stream".to_string());
@@ -932,8 +932,8 @@ mod backend {
                     (api.pa_stream_unref)(stream);
                     (api.pa_threaded_mainloop_unlock)(self.mainloop);
                     drop(Arc::from_raw(userdata));
-                    mixer
-                        .lock()
+                    clips
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .release_clip(clip_handle);
                     return Err("PulseAudio failed to connect recording stream".to_string());
@@ -1051,7 +1051,7 @@ mod backend {
             length_sec: i32,
             frequency: i32,
             clip_handle: u64,
-            mixer: Arc<Mutex<Mixer>>,
+            clips: Arc<RwLock<ClipStore>>,
         ) -> Result<StartedRecording, String> {
             self.with_client(
                 |c| {
@@ -1061,7 +1061,7 @@ mod backend {
                         length_sec,
                         frequency,
                         clip_handle,
-                        mixer,
+                        clips,
                     )
                 },
                 Err(format!(
@@ -1578,7 +1578,7 @@ mod backend {
     }
 
     struct StreamCallbackState {
-        mixer: Arc<Mutex<Mixer>>,
+        clips: Arc<RwLock<ClipStore>>,
         clip_handle: u64,
         ring: Mutex<RecordingRing>,
         query: Arc<StreamQueryState>,
@@ -1627,8 +1627,8 @@ mod backend {
             }
             let mut ring = state.ring.lock().unwrap_or_else(|e| e.into_inner());
             let still_active = {
-                let mut mixer = state.mixer.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(clip) = mixer.clip_mut(state.clip_handle) {
+                let mut clips = state.clips.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(clip) = clips.clip_mut(state.clip_handle) {
                     ring.push_mono(&scratch, &mut clip.samples)
                 } else {
                     ring.active = false;
@@ -1759,7 +1759,7 @@ mod backend {
             length_sec: i32,
             frequency: i32,
             clip_handle: u64,
-            mixer: Arc<Mutex<Mixer>>,
+            clips: Arc<RwLock<ClipStore>>,
         ) -> Result<StartedRecording, String> {
             self.reap_finished();
             let Some(key) = self.resolve_device_key_or_init(device_name) else {
@@ -1775,8 +1775,8 @@ mod backend {
 
             // Insert the backing clip BEFORE starting AudioQueue (lock order).
             {
-                let mut m = mixer.lock().unwrap_or_else(|e| e.into_inner());
-                m.add_clip(
+                let mut c = clips.write().unwrap_or_else(|e| e.into_inner());
+                c.add_clip(
                     clip_handle,
                     Clip::new(1, frequency as u32, vec![0.0; total_frames]),
                 );
@@ -1804,7 +1804,7 @@ mod backend {
                 position: AtomicUsize::new(0),
             });
             let state = Arc::new(StreamCallbackState {
-                mixer: mixer.clone(),
+                clips: clips.clone(),
                 clip_handle,
                 ring: Mutex::new(RecordingRing::new(total_frames, looping)),
                 query,
@@ -1822,8 +1822,8 @@ mod backend {
                         }
                         drop(Arc::from_raw(userdata));
                     }
-                    mixer
-                        .lock()
+                    clips
+                        .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .release_clip(clip_handle);
                     Err(msg)
@@ -1993,7 +1993,7 @@ mod backend {
             length_sec: i32,
             frequency: i32,
             clip_handle: u64,
-            mixer: Arc<Mutex<Mixer>>,
+            clips: Arc<RwLock<ClipStore>>,
         ) -> Result<StartedRecording, String> {
             self.with_client(|c| {
                 c.start_recording(
@@ -2002,7 +2002,7 @@ mod backend {
                     length_sec,
                     frequency,
                     clip_handle,
-                    mixer,
+                    clips,
                 )
             })
         }
@@ -2119,7 +2119,7 @@ mod backend {
             _length_sec: i32,
             _frequency: i32,
             _clip_handle: u64,
-            _mixer: Arc<Mutex<Mixer>>,
+            _clips: Arc<RwLock<ClipStore>>,
         ) -> Result<StartedRecording, String> {
             self.warn_once();
             Err(format!(
@@ -2176,7 +2176,7 @@ impl Recorder {
         length_sec: i32,
         frequency: i32,
         clip_handle: u64,
-        mixer: Arc<Mutex<Mixer>>,
+        clips: Arc<RwLock<ClipStore>>,
     ) -> Result<StartedRecording, String> {
         self.inner.start(
             device_name,
@@ -2184,7 +2184,7 @@ impl Recorder {
             length_sec,
             frequency,
             clip_handle,
-            mixer,
+            clips,
         )
     }
 
@@ -2375,18 +2375,10 @@ mod tests {
         if recorder.devices().is_empty() {
             return;
         }
-        let mixer = Arc::new(Mutex::new(Mixer::new(crate::audio::mixer::MixerConfig {
-            sample_rate: 48_000,
-            buffer_size: 1024,
-            speaker_mode: 2,
-            real_voices: 32,
-            virtual_voices: 64,
-            rolloff_scale: 1.0,
-            doppler_factor: 1.0,
-        })));
+        let clips = Arc::new(RwLock::new(ClipStore::default()));
         let clip_handle = 4242;
         let started = recorder
-            .start(None, true, 1, 8_000, clip_handle, mixer)
+            .start(None, true, 1, 8_000, clip_handle, clips)
             .expect("AudioQueue should accept non-hardware frequency 8000 Hz");
         assert_eq!(
             started,

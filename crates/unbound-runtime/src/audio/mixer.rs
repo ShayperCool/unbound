@@ -16,13 +16,17 @@ use super::{
         AudioSourceState, Callback, MAX_SOURCE_FILTERS, callback, command, filter_kind,
         filter_stage, source_flags, voice_state,
     },
+    queue::invoke_callback,
     ramp::ParameterRamp,
     reverb::{SfxReverb, SfxReverbSpec},
     spatial::{self, Listener, SourceSpatial, SpeakerLayout},
 };
 use crate::render_protocol::Vector3;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Said once: a clipless generator source keeps playing without its spatializer.
 static GENERATOR_SPATIALIZER_SAID: AtomicBool = AtomicBool::new(false);
@@ -1170,7 +1174,7 @@ impl SourceParams {
         }
     }
 
-    fn has(&self, flag: u32) -> bool {
+    pub(crate) fn has(&self, flag: u32) -> bool {
         self.flags & flag != 0
     }
 }
@@ -1299,6 +1303,206 @@ impl Voice {
     }
 }
 
+/// Thread-safe leaf storage for AudioClip metadata and PCM buffers, shared between the mixer and
+/// control/microphone threads without contending on the mixer render lock or holding locks across
+/// managed audio callbacks.
+#[derive(Default)]
+pub struct ClipStore {
+    pub(crate) clips: HashMap<u64, Clip>,
+    /// Lossless bit-exact 16-bit PCM storage for hydrated backed clips whose samples round-trip
+    /// identically through `i16` (`clip.samples` stays empty while resident here, halving RAM).
+    pub(crate) clip_pcm16: HashMap<u64, Vec<i16>>,
+    /// Backing asset GUID for project clips whose PCM can be loaded lazily
+    /// and freed on `UnloadAudioData()` or stream completion.
+    pub(crate) clip_backings: HashMap<u64, String>,
+}
+
+impl ClipStore {
+    pub fn add_clip(&mut self, handle: u64, clip: Clip) {
+        self.clip_backings.remove(&handle);
+        self.clip_pcm16.remove(&handle);
+        self.clips.insert(handle, clip);
+    }
+
+    pub fn add_clip_pcm(&mut self, handle: u64, mut clip: Clip, pcm: PreparedClipPcm) {
+        self.clip_backings.remove(&handle);
+        match pcm {
+            PreparedClipPcm::Empty => {
+                self.clip_pcm16.remove(&handle);
+                clip.samples = Vec::new();
+            }
+            PreparedClipPcm::F32(samples) => {
+                self.clip_pcm16.remove(&handle);
+                clip.frames = samples.len() / clip.channels.max(1);
+                clip.samples = samples;
+            }
+            PreparedClipPcm::I16(samples) => {
+                clip.frames = samples.len() / clip.channels.max(1);
+                clip.samples = Vec::new();
+                self.clip_pcm16.insert(handle, samples);
+            }
+        }
+        self.clips.insert(handle, clip);
+    }
+
+    pub fn add_backed_clip(&mut self, handle: u64, clip: Clip, backing: String) {
+        self.clip_pcm16.remove(&handle);
+        self.clip_backings.insert(handle, backing);
+        self.clips.insert(handle, clip);
+    }
+
+    pub fn set_clip_provider(&mut self, handle: u64, provider: StreamProvider) -> bool {
+        match self.clips.get_mut(&handle) {
+            Some(clip) if clip.stream => {
+                clip.provider = Some(provider);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn clip_memory(&self) -> (usize, usize) {
+        let f32_bytes: usize = self
+            .clips
+            .values()
+            .map(|c| c.samples.len() * std::mem::size_of::<f32>())
+            .sum();
+        let i16_bytes: usize = self
+            .clip_pcm16
+            .values()
+            .map(|s| s.len() * std::mem::size_of::<i16>())
+            .sum();
+        (self.clips.len(), f32_bytes + i16_bytes)
+    }
+
+    pub fn clip(&self, handle: u64) -> Option<&Clip> {
+        self.clips.get(&handle)
+    }
+
+    pub fn clip_mut(&mut self, handle: u64) -> Option<&mut Clip> {
+        self.clips.get_mut(&handle)
+    }
+
+    pub fn release_clip(&mut self, handle: u64) {
+        self.clip_backings.remove(&handle);
+        self.clip_pcm16.remove(&handle);
+        self.clips.remove(&handle);
+    }
+
+    pub fn clip_backing_if_unloaded(&self, handle: u64) -> Option<String> {
+        let clip = self.clips.get(&handle)?;
+        let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
+        if clip.stream || !clip.samples.is_empty() || has_pcm16 || clip.frames == 0 {
+            return None;
+        }
+        self.clip_backings.get(&handle).cloned()
+    }
+
+    pub fn set_clip_pcm(
+        &mut self,
+        handle: u64,
+        pcm: PreparedClipPcm,
+    ) -> (bool, Option<PreparedClipPcm>) {
+        let Some(clip) = self.clips.get_mut(&handle) else {
+            return (false, Some(pcm));
+        };
+        let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
+        if !clip.samples.is_empty() || has_pcm16 {
+            return (true, Some(pcm));
+        }
+        let channels = clip.channels.max(1);
+        match pcm {
+            PreparedClipPcm::Empty => {
+                clip.frames = 0;
+                clip.samples = Vec::new();
+                self.clip_pcm16.remove(&handle);
+            }
+            PreparedClipPcm::F32(samples) => {
+                clip.frames = samples.len() / channels;
+                self.clip_pcm16.remove(&handle);
+                clip.samples = samples;
+            }
+            PreparedClipPcm::I16(samples) => {
+                clip.frames = samples.len() / channels;
+                clip.samples = Vec::new();
+                self.clip_pcm16.insert(handle, samples);
+            }
+        }
+        (true, None)
+    }
+
+    pub fn unload_clip_samples_unchecked(
+        &mut self,
+        handle: u64,
+    ) -> (bool, Option<PreparedClipPcm>) {
+        if !self.clip_backings.contains_key(&handle) {
+            return (false, None);
+        }
+        let Some(clip) = self.clips.get_mut(&handle) else {
+            return (false, None);
+        };
+        if !clip.samples.is_empty() {
+            let old = std::mem::take(&mut clip.samples);
+            return (true, Some(PreparedClipPcm::F32(old)));
+        }
+        if let Some(old) = self.clip_pcm16.remove(&handle) {
+            return (true, Some(PreparedClipPcm::I16(old)));
+        }
+        (true, None)
+    }
+
+    pub fn clip_data(&mut self, handle: u64, offset: usize, data: &mut [f32], write: bool) -> bool {
+        let Some(clip) = self.clips.get_mut(&handle) else {
+            return false;
+        };
+        if clip.stream {
+            return false;
+        }
+        if let Some(pcm16) = self.clip_pcm16.get_mut(&handle) {
+            let total = pcm16.len();
+            if total == 0 {
+                return false;
+            }
+            let start = (offset % clip.frames.max(1)) * clip.channels;
+            if write {
+                if data.iter().all(|&v| f32_to_exact_pcm16(v).is_some()) {
+                    for (i, &value) in data.iter().enumerate() {
+                        let at = (start + i) % total;
+                        pcm16[at] = f32_to_exact_pcm16(value).unwrap();
+                    }
+                    return true;
+                }
+                let promoted: Vec<f32> = pcm16
+                    .iter()
+                    .map(|&s| (s as f32) * PCM16_INV_SCALE)
+                    .collect();
+                self.clip_pcm16.remove(&handle);
+                clip.samples = promoted;
+            } else {
+                for (i, value) in data.iter_mut().enumerate() {
+                    let at = (start + i) % total;
+                    *value = (pcm16[at] as f32) * PCM16_INV_SCALE;
+                }
+                return true;
+            }
+        }
+        let total = clip.samples.len();
+        if total == 0 {
+            return false;
+        }
+        let start = (offset % clip.frames.max(1)) * clip.channels;
+        for (i, value) in data.iter_mut().enumerate() {
+            let at = (start + i) % total;
+            if write {
+                clip.samples[at] = *value;
+            } else {
+                *value = clip.samples[at];
+            }
+        }
+        true
+    }
+}
+
 /// Recent stereo output.
 #[derive(Debug)]
 struct Ring {
@@ -1334,6 +1538,34 @@ impl Ring {
     }
 }
 
+/// Leaf-locked recent stereo output ring, shared between the audio thread and `GetOutputData`.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedRing(Arc<Mutex<Ring>>);
+
+impl SharedRing {
+    pub(crate) fn new() -> Self {
+        let ring = Self(Arc::new(Mutex::new(Ring::new())));
+        // Eagerly initialize the platform mutex on the control thread so the first RT push
+        // performs zero allocations (e.g. macOS lazy `os_unfair_lock` boxing).
+        drop(ring.0.lock());
+        ring
+    }
+
+    pub(crate) fn push(&self, stereo: &[f32]) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(stereo);
+    }
+
+    pub(crate) fn latest(&self, channel: usize, out: &mut [f32]) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest(channel, out);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Source {
     pub params: SourceParams,
@@ -1348,7 +1580,7 @@ pub struct Source {
     /// Last explicit seek position, restored on natural/scheduled completion (6000.0).
     saved_seek_position: f64,
     is_virtual: bool,
-    output: Option<Ring>,
+    output: Option<SharedRing>,
     generator: GeneratorState,
     generator_gain: Option<ParameterRamp>,
     played: bool,
@@ -1660,7 +1892,8 @@ impl GeneratorState {
             buffer.resize(length, 0.0);
             buffer.fill(0.0);
             if let Some(cb) = callback {
-                cb(
+                invoke_callback(
+                    cb,
                     callback::SOURCE_FILTER,
                     handle,
                     buffer.as_mut_ptr(),
@@ -1807,14 +2040,11 @@ pub struct Mixer {
     /// The engine submits component voices at its audio update; direct DSP users may render
     /// immediately. Full AudioMixer graphs also require update-based submission.
     pub defer_voice_submission: bool,
+    /// When true (`Engine`-owned mixer), `STREAM_VOICE_COMPLETED` tokens are buffered for the
+    /// main thread to dispatch outside the mixer lock instead of invoking `self.callback` inline.
+    pub defer_stream_completion_callbacks: bool,
     frames: u64,
-    clips: HashMap<u64, Clip>,
-    /// Lossless bit-exact 16-bit PCM storage for hydrated backed clips whose samples round-trip
-    /// identically through `i16` (`clip.samples` stays empty while resident here, halving RAM).
-    clip_pcm16: HashMap<u64, Vec<i16>>,
-    /// Backing asset GUID for project clips whose PCM can be loaded lazily
-    /// and freed on `UnloadAudioData()` or stream completion.
-    clip_backings: HashMap<u64, String>,
+    clip_store: Arc<RwLock<ClipStore>>,
     sources: HashMap<u64, Source>,
     /// Capacity grows only when a source is registered on the control thread.
     voice_priority: Vec<(u64, i32, f32)>,
@@ -1872,7 +2102,7 @@ pub struct Mixer {
     listener_lanes: Vec<FilterChain>,
     /// SFX Reverb on a surround layout was reported once.
     warned_surround_reverb: bool,
-    listener_output: Ring,
+    listener_output: SharedRing,
     callback: Option<Callback>,
     capture_listener_batch: bool,
     /// Post-script returns for one complete offline DSP period, reserved on the control thread.
@@ -1886,7 +2116,7 @@ pub struct Mixer {
     /// Frames the graph mixed (tests).
     #[cfg(test)]
     mixed_frames: u64,
-    listener_output_wanted: bool,
+    listener_output_wanted: Arc<AtomicBool>,
     mix: Vec<f32>,
     source_buffer: Vec<f32>,
     /// True when any mixer group owns a native AudioMixer DSP plugin; renders full
@@ -2065,21 +2295,25 @@ impl Mixer {
     }
 
     pub fn new(config: MixerConfig) -> Self {
+        let clip_store = Arc::new(RwLock::new(ClipStore::default()));
+        // Eagerly initialize platform RwLock and callback TLS on the control thread so the first
+        // RT render performs zero allocations.
+        drop(clip_store.read());
+        let _ = super::queue::in_audio_callback();
         Self {
             input_fade_curve: Self::input_fade_curve(config.buffer_size),
             requested_speaker_mode: config.speaker_mode,
             config,
             output_rules: Default::default(),
             defer_voice_submission: false,
+            defer_stream_completion_callbacks: false,
             frames: 0,
-            clips: HashMap::new(),
-            clip_pcm16: HashMap::new(),
-            clip_backings: HashMap::new(),
-            sources: HashMap::new(),
-            voice_priority: Vec::new(),
+            clip_store,
+            sources: HashMap::with_capacity(64),
+            voice_priority: Vec::with_capacity(64),
             completed_stream_tokens: Vec::new(),
             tracked_stream_tokens: 0,
-            groups: HashMap::new(),
+            groups: HashMap::with_capacity(32),
             group_nodes: HashMap::new(),
             group_order: Vec::new(),
             root_mixers: Vec::new(),
@@ -2114,7 +2348,7 @@ impl Mixer {
             sidechain_lanes: (0..MAX_EXTRA_PAIRS).map(|_| HashMap::new()).collect(),
             listener_lanes: Vec::new(),
             warned_surround_reverb: false,
-            listener_output: Ring::new(),
+            listener_output: SharedRing::new(),
             callback: None,
             capture_listener_batch: false,
             capture_listener_return: vec![0.0; Self::listener_return_capacity(&config)],
@@ -2123,7 +2357,7 @@ impl Mixer {
             catching_up: false,
             #[cfg(test)]
             mixed_frames: 0,
-            listener_output_wanted: false,
+            listener_output_wanted: Arc::new(AtomicBool::new(false)),
             mix: vec![0.0; BLOCK * 2],
             source_buffer: vec![0.0; BLOCK * 2],
             has_native_mixer_plugin: false,
@@ -2468,81 +2702,102 @@ impl Mixer {
 
     // ------------------------------------------------------------------ clips
 
+    pub(crate) fn clip_store(&self) -> Arc<RwLock<ClipStore>> {
+        self.clip_store.clone()
+    }
+
+    pub(crate) fn listener_output_ring(&self) -> SharedRing {
+        self.listener_output.clone()
+    }
+
+    pub(crate) fn listener_output_wanted_flag(&self) -> Arc<AtomicBool> {
+        self.listener_output_wanted.clone()
+    }
+
+    pub(crate) fn attach_source_output_ring(&mut self, handle: u64, ring: SharedRing) {
+        self.prepare_source(handle);
+        let source = self.sources.entry(handle).or_default();
+        if source.output.is_none() {
+            source.output = Some(ring);
+        }
+    }
+
+    pub(crate) fn source_output_ring(&self, handle: u64) -> Option<SharedRing> {
+        self.sources.get(&handle).and_then(|s| s.output.clone())
+    }
+
+    pub(crate) fn drain_completed_stream_tokens(&mut self, out: &mut Vec<(u64, i32)>) {
+        out.extend(self.completed_stream_tokens.drain(..));
+    }
+
+    /// Publishes every live source's state without allocating.
+    pub(crate) fn write_source_states(&self, out: &mut impl FnMut(u64, AudioSourceState)) {
+        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        for (&handle, source) in &self.sources {
+            out(handle, self.source_state_with_clips(source, &store.clips));
+        }
+    }
+
+    pub(crate) fn input_mode_rejects_clip(
+        params: &SourceParams,
+        multichannel_voices: bool,
+        speaker_mode: i32,
+        has_active_ambi: bool,
+        clip: Option<&Clip>,
+    ) -> bool {
+        if has_active_ambi && clip.is_some_and(|c| c.ambisonic) {
+            false
+        } else {
+            InputMode::of(params, multichannel_voices, speaker_mode).rejects(clip)
+        }
+    }
+
     pub fn add_clip(&mut self, handle: u64, clip: Clip) {
-        self.clip_backings.remove(&handle);
-        self.clip_pcm16.remove(&handle);
-        self.clips.insert(handle, clip);
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_clip(handle, clip);
     }
 
     /// Registers an unbacked clip (such as an AssetBundle clip that must stay resident even after
     /// `AssetBundle.Unload(false)` closes the archive) with pre-compacted PCM.
-    pub fn add_clip_pcm(&mut self, handle: u64, mut clip: Clip, pcm: PreparedClipPcm) {
-        self.clip_backings.remove(&handle);
-        match pcm {
-            PreparedClipPcm::Empty => {
-                self.clip_pcm16.remove(&handle);
-                clip.samples = Vec::new();
-            }
-            PreparedClipPcm::F32(samples) => {
-                self.clip_pcm16.remove(&handle);
-                clip.frames = samples.len() / clip.channels.max(1);
-                clip.samples = samples;
-            }
-            PreparedClipPcm::I16(samples) => {
-                clip.frames = samples.len() / clip.channels.max(1);
-                clip.samples = Vec::new();
-                self.clip_pcm16.insert(handle, samples);
-            }
-        }
-        self.clips.insert(handle, clip);
+    pub fn add_clip_pcm(&mut self, handle: u64, clip: Clip, pcm: PreparedClipPcm) {
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_clip_pcm(handle, clip, pcm);
     }
 
     /// Registers a clip backed by an imported asset key whose PCM can be hydrated on demand and
     /// released via [`Self::unload_clip_samples`].
     pub fn add_backed_clip(&mut self, handle: u64, clip: Clip, backing: String) {
-        self.clip_pcm16.remove(&handle);
-        self.clip_backings.insert(handle, backing);
-        self.clips.insert(handle, clip);
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_backed_clip(handle, clip, backing);
+    }
+
+    /// Gives a streamed clip a native source of data; false for a missing or unstreamed clip.
+    pub fn set_clip_provider(&mut self, handle: u64, provider: StreamProvider) -> bool {
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_clip_provider(handle, provider)
     }
 
     /// The clips held and the bytes of their samples (for the memory trace).
-    /// Gives a streamed clip a native source of data; false for a missing or unstreamed clip.
-    pub fn set_clip_provider(&mut self, handle: u64, provider: StreamProvider) -> bool {
-        match self.clips.get_mut(&handle) {
-            Some(clip) if clip.stream => {
-                clip.provider = Some(provider);
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn clip_memory(&self) -> (usize, usize) {
-        let f32_bytes: usize = self
-            .clips
-            .values()
-            .map(|c| c.samples.len() * std::mem::size_of::<f32>())
-            .sum();
-        let i16_bytes: usize = self
-            .clip_pcm16
-            .values()
-            .map(|s| s.len() * std::mem::size_of::<i16>())
-            .sum();
-        (self.clips.len(), f32_bytes + i16_bytes)
-    }
-
-    pub fn clip(&self, handle: u64) -> Option<&Clip> {
-        self.clips.get(&handle)
-    }
-
-    pub fn clip_mut(&mut self, handle: u64) -> Option<&mut Clip> {
-        self.clips.get_mut(&handle)
+        self.clip_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clip_memory()
     }
 
     pub fn release_clip(&mut self, handle: u64) {
-        self.clip_backings.remove(&handle);
-        self.clip_pcm16.remove(&handle);
-        self.clips.remove(&handle);
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_clip(handle);
     }
 
     /// True while any main or one-shot voice currently references `handle`.
@@ -2556,12 +2811,10 @@ impl Mixer {
     /// Returns the backing asset GUID when `handle` is an asset clip whose PCM samples
     /// are currently unloaded and non-empty in metadata.
     pub fn clip_backing_if_unloaded(&self, handle: u64) -> Option<String> {
-        let clip = self.clips.get(&handle)?;
-        let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
-        if clip.stream || !clip.samples.is_empty() || has_pcm16 || clip.frames == 0 {
-            return None;
-        }
-        self.clip_backings.get(&handle).cloned()
+        self.clip_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clip_backing_if_unloaded(handle)
     }
 
     /// Installs pre-compacted PCM samples for a previously unloaded clip without overwriting
@@ -2573,32 +2826,10 @@ impl Mixer {
         handle: u64,
         pcm: PreparedClipPcm,
     ) -> (bool, Option<PreparedClipPcm>) {
-        let Some(clip) = self.clips.get_mut(&handle) else {
-            return (false, Some(pcm));
-        };
-        let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
-        if !clip.samples.is_empty() || has_pcm16 {
-            return (true, Some(pcm));
-        }
-        let channels = clip.channels.max(1);
-        match pcm {
-            PreparedClipPcm::Empty => {
-                clip.frames = 0;
-                clip.samples = Vec::new();
-                self.clip_pcm16.remove(&handle);
-            }
-            PreparedClipPcm::F32(samples) => {
-                clip.frames = samples.len() / channels;
-                self.clip_pcm16.remove(&handle);
-                clip.samples = samples;
-            }
-            PreparedClipPcm::I16(samples) => {
-                clip.frames = samples.len() / channels;
-                clip.samples = Vec::new();
-                self.clip_pcm16.insert(handle, samples);
-            }
-        }
-        (true, None)
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_clip_pcm(handle, pcm)
     }
 
     /// Convenience wrapper around [`Self::set_clip_pcm`] that prepares PCM and installs it.
@@ -2612,74 +2843,19 @@ impl Mixer {
         if self.is_clip_in_use(handle) {
             return (false, None);
         }
-        if !self.clip_backings.contains_key(&handle) {
-            return (false, None);
-        }
-        let Some(clip) = self.clips.get_mut(&handle) else {
-            return (false, None);
-        };
-        if !clip.samples.is_empty() {
-            let old = std::mem::take(&mut clip.samples);
-            return (true, Some(PreparedClipPcm::F32(old)));
-        }
-        if let Some(old) = self.clip_pcm16.remove(&handle) {
-            return (true, Some(PreparedClipPcm::I16(old)));
-        }
-        (true, None)
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .unload_clip_samples_unchecked(handle)
     }
 
     /// `GetData`/`SetData`: `data.len()` samples from frame `offset` on, wrapping around the end
     /// of the clip. False for a missing or streamed clip.
     pub fn clip_data(&mut self, handle: u64, offset: usize, data: &mut [f32], write: bool) -> bool {
-        let Some(clip) = self.clips.get_mut(&handle) else {
-            return false;
-        };
-        if clip.stream {
-            return false;
-        }
-        if let Some(pcm16) = self.clip_pcm16.get_mut(&handle) {
-            let total = pcm16.len();
-            if total == 0 {
-                return false;
-            }
-            let start = (offset % clip.frames.max(1)) * clip.channels;
-            if write {
-                if data.iter().all(|&v| f32_to_exact_pcm16(v).is_some()) {
-                    for (i, &value) in data.iter().enumerate() {
-                        let at = (start + i) % total;
-                        pcm16[at] = f32_to_exact_pcm16(value).unwrap();
-                    }
-                    return true;
-                }
-                // Promote to full f32 storage when SetData writes non-16-bit values.
-                let promoted: Vec<f32> = pcm16
-                    .iter()
-                    .map(|&s| (s as f32) * PCM16_INV_SCALE)
-                    .collect();
-                self.clip_pcm16.remove(&handle);
-                clip.samples = promoted;
-            } else {
-                for (i, value) in data.iter_mut().enumerate() {
-                    let at = (start + i) % total;
-                    *value = (pcm16[at] as f32) * PCM16_INV_SCALE;
-                }
-                return true;
-            }
-        }
-        let total = clip.samples.len();
-        if total == 0 {
-            return false;
-        }
-        let start = (offset % clip.frames.max(1)) * clip.channels;
-        for (i, value) in data.iter_mut().enumerate() {
-            let at = (start + i) % total;
-            if write {
-                clip.samples[at] = *value;
-            } else {
-                *value = clip.samples[at];
-            }
-        }
-        true
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clip_data(handle, offset, data, write)
     }
 
     // ------------------------------------------------------------------ sources
@@ -2701,7 +2877,7 @@ impl Mixer {
             source.reserve_buffers(&self.config);
         }
         if params.has(source_flags::KEEP_OUTPUT) && source.output.is_none() {
-            source.output = Some(Ring::new());
+            source.output = Some(SharedRing::new());
         }
         // A refused chain leaves the previous, valid one (and its state) in place; the rest of
         // the packet still applies.
@@ -2784,44 +2960,52 @@ impl Mixer {
             }
         };
         let mut rejected = std::mem::take(&mut source.input_rejected);
-        self.completed_stream_tokens.clear();
-        if source
-            .main
-            .as_ref()
-            .is_some_and(|voice| rejects(self.clips.get(&voice.clip)))
-        {
-            if let Some(main) = source.main.take()
-                && main.stream_token != 0
-            {
-                self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
-                self.completed_stream_tokens
-                    .push((handle, main.stream_token));
-            }
-            source.pending_position = 0.0;
-            source.saved_seek_position = 0.0;
-            if let Some(cm) = source.completed_main.take()
-                && !cm.stream_released
-                && cm.stream_token != 0
-            {
-                self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
-            }
-            rejected = true;
+        if !self.defer_stream_completion_callbacks {
+            self.completed_stream_tokens.clear();
         }
-        source.one_shots.retain(|voice| {
-            let keep = !rejects(self.clips.get(&voice.clip));
-            if !keep {
-                rejected = true;
-                if voice.stream_token != 0 {
+        {
+            let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+            if source
+                .main
+                .as_ref()
+                .is_some_and(|voice| rejects(store.clips.get(&voice.clip)))
+            {
+                if let Some(main) = source.main.take()
+                    && main.stream_token != 0
+                {
                     self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
                     self.completed_stream_tokens
-                        .push((handle, voice.stream_token));
+                        .push((handle, main.stream_token));
                 }
+                source.pending_position = 0.0;
+                source.saved_seek_position = 0.0;
+                if let Some(cm) = source.completed_main.take()
+                    && !cm.stream_released
+                    && cm.stream_token != 0
+                {
+                    self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
+                }
+                rejected = true;
             }
-            keep
-        });
-        if let Some(cb) = self.callback {
+            source.one_shots.retain(|voice| {
+                let keep = !rejects(store.clips.get(&voice.clip));
+                if !keep {
+                    rejected = true;
+                    if voice.stream_token != 0 {
+                        self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
+                        self.completed_stream_tokens
+                            .push((handle, voice.stream_token));
+                    }
+                }
+                keep
+            });
+        }
+        if !self.defer_stream_completion_callbacks
+            && let Some(cb) = self.callback
+        {
             for &(src, token) in &self.completed_stream_tokens {
-                cb(
+                invoke_callback(
+                    cb,
                     callback::STREAM_VOICE_COMPLETED,
                     src,
                     std::ptr::null_mut(),
@@ -3118,7 +3302,9 @@ impl Mixer {
     pub fn update_suspension(&mut self) {
         // Public Play can wake a mixer immediately, but its routed voice is submitted by
         // the audio update. Burst renders without updates do not submit a new voice.
-        self.completed_stream_tokens.clear();
+        if !self.defer_stream_completion_callbacks {
+            self.completed_stream_tokens.clear();
+        }
         for (&handle, source) in &mut self.sources {
             // Component completion is published on the audio update. A decoded
             // main keeps its final position until that update, while retirement
@@ -3176,9 +3362,12 @@ impl Mixer {
                 voice.submitted = true;
             }
         }
-        if let Some(cb) = self.callback {
+        if !self.defer_stream_completion_callbacks
+            && let Some(cb) = self.callback
+        {
             for &(handle, token) in &self.completed_stream_tokens {
-                cb(
+                invoke_callback(
+                    cb,
                     callback::STREAM_VOICE_COMPLETED,
                     handle,
                     std::ptr::null_mut(),
@@ -3262,8 +3451,9 @@ impl Mixer {
             self.config.speaker_mode,
         );
         let has_active_ambi = self.plugins.active_ambisonic().is_some();
+        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
         let rejects = |handle| {
-            let clip = self.clips.get(&handle);
+            let clip = store.clips.get(&handle);
             if has_active_ambi && clip.is_some_and(|c| c.ambisonic) {
                 false
             } else {
@@ -3301,7 +3491,7 @@ impl Mixer {
         let zone_exists = self.zone.is_some();
         let Self {
             sources,
-            clips,
+            clip_store,
             group_nodes,
             defer_voice_submission,
             completed_stream_tokens,
@@ -3372,7 +3562,16 @@ impl Mixer {
                     say_generator_spatializer(source);
                     return true;
                 }
-                let Some(clip) = clips.get(&clip_handle) else {
+                let clip_meta = {
+                    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+                    store
+                        .clips
+                        .get(&clip_handle)
+                        .map(|c| (c.frames, c.stream, c.ambisonic, c.disallows_negative_pitch))
+                };
+                let Some((clip_frames, clip_stream, clip_ambisonic, clip_disallows_negative_pitch)) =
+                    clip_meta
+                else {
                     if let Some(old) = source.main.take()
                         && old.stream_token != 0
                     {
@@ -3383,7 +3582,7 @@ impl Mixer {
                 if source.params.has(source_flags::SPATIALIZE) {
                     source.attach_spatializer(active_spat_def.clone(), &config);
                 }
-                if clip.ambisonic {
+                if clip_ambisonic {
                     if source.ambisonic_dsp.is_none()
                         && let Some(def) = active_ambi_def.clone()
                     {
@@ -3409,21 +3608,21 @@ impl Mixer {
                     source.ambisonic_dsp = None;
                 }
                 let mut position = if output_rules.stream_completion {
-                    source.pending_position.clamp(0.0, clip.frames as f64)
+                    source.pending_position.clamp(0.0, clip_frames as f64)
                 } else {
                     source.pending_position
                 };
                 source.pending_position = 0.0;
                 let effective_pitch = if output_rules.stream_completion
-                    && clip.disallows_negative_pitch
+                    && clip_disallows_negative_pitch
                     && source.params.pitch < 0.0
                 {
                     0.0
                 } else {
                     source.params.pitch
                 };
-                if position == 0.0 && effective_pitch < 0.0 && !clip.stream {
-                    position = clip.frames as f64;
+                if position == 0.0 && effective_pitch < 0.0 && !clip_stream {
+                    position = clip_frames as f64;
                 }
                 // A second Play before submission restarts the pending voice immediately.
                 // Unlike replay of an already submitted voice, this includes the explicit
@@ -3442,11 +3641,12 @@ impl Mixer {
                 if cmd.stream_token != 0 {
                     *tracked_stream_tokens += 1;
                 }
-                if clip.stream {
+                if clip_stream {
                     voice.position = 0.0;
-                    voice.stream = Some(StreamState::at((position as usize).min(clip.frames)));
+                    voice.stream = Some(StreamState::at((position as usize).min(clip_frames)));
                     if let Some(cb) = callback {
-                        cb(
+                        invoke_callback(
+                            cb,
                             callback::PCM_SET_POSITION,
                             clip_handle,
                             std::ptr::null_mut(),
@@ -3517,19 +3717,27 @@ impl Mixer {
             }
             command::PLAY_ONE_SHOT => {
                 source.components_stopped = false;
-                let Some(clip) = clips.get(&cmd.clip) else {
+                let clip_meta = {
+                    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+                    store
+                        .clips
+                        .get(&cmd.clip)
+                        .map(|c| (c.frames, c.stream, c.disallows_negative_pitch))
+                };
+                let Some((clip_frames, clip_stream, clip_disallows_negative_pitch)) = clip_meta
+                else {
                     return false;
                 };
                 let effective_pitch = if output_rules.stream_completion
-                    && clip.disallows_negative_pitch
+                    && clip_disallows_negative_pitch
                     && source.params.pitch < 0.0
                 {
                     0.0
                 } else {
                     source.params.pitch
                 };
-                let position = if effective_pitch < 0.0 && !clip.stream {
-                    clip.frames as f64
+                let position = if effective_pitch < 0.0 && !clip_stream {
+                    clip_frames as f64
                 } else {
                     0.0
                 };
@@ -3541,7 +3749,7 @@ impl Mixer {
                 if cmd.stream_token != 0 {
                     *tracked_stream_tokens += 1;
                 }
-                if clip.stream {
+                if clip_stream {
                     voice.stream = Some(StreamState::default());
                 }
                 source.one_shots.push(voice);
@@ -3549,7 +3757,10 @@ impl Mixer {
             }
             command::SEEK => {
                 let clip_handle = source.main.as_ref().map_or(source.params.clip, |v| v.clip);
-                let frames = clips.get(&clip_handle).map_or(0, |c| c.frames) as f64;
+                let frames = {
+                    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+                    store.clips.get(&clip_handle).map_or(0, |c| c.frames) as f64
+                };
                 let position = cmd.time.clamp(0.0, frames);
                 if output_rules.stream_completion {
                     source.saved_seek_position = position;
@@ -3560,7 +3771,8 @@ impl Mixer {
                             *stream = StreamState::at(position as usize);
                             main.position = 0.0;
                             if let Some(cb) = callback {
-                                cb(
+                                invoke_callback(
+                                    cb,
                                     callback::PCM_SET_POSITION,
                                     clip_handle,
                                     std::ptr::null_mut(),
@@ -3603,6 +3815,15 @@ impl Mixer {
         let Some(source) = self.sources.get(&handle) else {
             return AudioSourceState::default();
         };
+        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        self.source_state_with_clips(source, &store.clips)
+    }
+
+    fn source_state_with_clips(
+        &self,
+        source: &Source,
+        clips: &HashMap<u64, Clip>,
+    ) -> AudioSourceState {
         let completed_shots = source
             .completed_shots
             .iter()
@@ -3633,7 +3854,7 @@ impl Mixer {
             } else {
                 voice_state::PLAYING
             };
-            state.position = match (&main.stream, self.clips.get(&main.clip)) {
+            state.position = match (&main.stream, clips.get(&main.clip)) {
                 (Some(stream), Some(clip)) if clip.frames > 0 => {
                     (stream.origin as f64 + main.position) % clip.frames as f64
                 }
@@ -3650,6 +3871,21 @@ impl Mixer {
 
     // ------------------------------------------------------------------ output data
 
+    pub(crate) fn output_data_from_ring(
+        ring: &SharedRing,
+        channel: usize,
+        out: &mut [f32],
+        window: i32,
+    ) {
+        if window < 0 {
+            ring.latest(channel, out);
+        } else {
+            let mut signal = vec![0.0; out.len() * 2];
+            ring.latest(channel, &mut signal);
+            fft::spectrum(&signal, window, out);
+        }
+    }
+
     /// The latest output of a source (0: the listener's mix) for `channel`: samples, or with
     /// `window >= 0` (`FFTWindow`) the spectrum. False when the source is unknown.
     pub fn output_data(
@@ -3660,21 +3896,15 @@ impl Mixer {
         window: i32,
     ) -> bool {
         let ring = if handle == 0 {
-            self.listener_output_wanted = true;
+            self.listener_output_wanted.store(true, Ordering::Release);
             &self.listener_output
         } else {
             let Some(source) = self.sources.get_mut(&handle) else {
                 return false;
             };
-            source.output.get_or_insert_with(Ring::new)
+            source.output.get_or_insert_with(SharedRing::new)
         };
-        if window < 0 {
-            ring.latest(channel, out);
-        } else {
-            let mut signal = vec![0.0; out.len() * 2];
-            ring.latest(channel, &mut signal);
-            fft::spectrum(&signal, window, out);
-        }
+        Self::output_data_from_ring(ring, channel, out, window);
         true
     }
 
@@ -3752,7 +3982,8 @@ impl Mixer {
                 && let Some(cb) = self.callback
             {
                 let mut ready = 0.0;
-                cb(
+                invoke_callback(
+                    cb,
                     callback::PREPARE_RENDER_BUFFER,
                     token,
                     &mut ready,
@@ -3807,29 +4038,55 @@ impl Mixer {
                 doppler: source_spatial(&source.params, &self.listener, self.config, None).pitch,
             };
             for voice in source.main.iter_mut().chain(&mut source.one_shots) {
-                if let (Some(stream), Some(clip)) = (&mut voice.stream, self.clips.get(&voice.clip))
-                {
-                    let channels = clip.channels.max(1);
-                    let voice_pitch = pitch.for_clip(clip, self.output_rules.stream_completion);
-                    let step =
-                        voice_pitch.step(clip.rate, self.config.sample_rate.max(1), false, false);
-                    // Reserve the furthest read plus one complete read-ahead chunk. Trimming
-                    // can only reduce this bound; preparation performs no PCM reads.
-                    let retained = (voice.position - stream.base as f64).max(0.0);
-                    let needed = ((retained + frames as f64 * step.abs()).ceil()
-                        + STREAM_CHUNK as f64
-                        + 2.0)
-                        * channels as f64;
-                    anyhow::ensure!(
-                        needed.is_finite() && needed <= capture::MAX_SAMPLES as f64,
-                        "closing streamed output exceeds the supported allocation limit"
-                    );
-                    stream
-                        .buffer
-                        .try_reserve((needed as usize).saturating_sub(stream.buffer.len()))?;
-                    prepare(STREAM_CHUNK.min(clip.frames).max(1) * channels)?;
-                    prepare((clip.frames % STREAM_CHUNK) * channels)?;
-                    prepare((clip.frames.saturating_sub(stream.cursor) % STREAM_CHUNK) * channels)?;
+                if let Some(stream) = &mut voice.stream {
+                    let clip_info = {
+                        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+                        store
+                            .clips
+                            .get(&voice.clip)
+                            .map(|c| (c.channels, c.frames, c.rate, c.disallows_negative_pitch))
+                    };
+                    if let Some((clip_channels, clip_frames, clip_rate, disallows_negative_pitch)) =
+                        clip_info
+                    {
+                        let channels = clip_channels.max(1);
+                        let voice_pitch = PlaybackPitch {
+                            source: if self.output_rules.stream_completion
+                                && disallows_negative_pitch
+                                && pitch.source < 0.0
+                            {
+                                0.0
+                            } else {
+                                pitch.source
+                            },
+                            ..pitch
+                        };
+                        let step = voice_pitch.step(
+                            clip_rate,
+                            self.config.sample_rate.max(1),
+                            false,
+                            false,
+                        );
+                        // Reserve the furthest read plus one complete read-ahead chunk. Trimming
+                        // can only reduce this bound; preparation performs no PCM reads.
+                        let retained = (voice.position - stream.base as f64).max(0.0);
+                        let needed = ((retained + frames as f64 * step.abs()).ceil()
+                            + STREAM_CHUNK as f64
+                            + 2.0)
+                            * channels as f64;
+                        anyhow::ensure!(
+                            needed.is_finite() && needed <= capture::MAX_SAMPLES as f64,
+                            "closing streamed output exceeds the supported allocation limit"
+                        );
+                        stream
+                            .buffer
+                            .try_reserve((needed as usize).saturating_sub(stream.buffer.len()))?;
+                        prepare(STREAM_CHUNK.min(clip_frames).max(1) * channels)?;
+                        prepare((clip_frames % STREAM_CHUNK) * channels)?;
+                        prepare(
+                            (clip_frames.saturating_sub(stream.cursor) % STREAM_CHUNK) * channels,
+                        )?;
+                    }
                 }
             }
         }
@@ -3838,7 +4095,8 @@ impl Mixer {
 
     pub fn capture_buffer_scope(&self, token: u64, enter: bool) {
         if let Some(cb) = self.callback {
-            cb(
+            invoke_callback(
+                cb,
                 callback::RENDER_BUFFER_SCOPE,
                 token,
                 std::ptr::null_mut(),
@@ -3851,7 +4109,8 @@ impl Mixer {
 
     pub fn release_capture_buffers(&self, token: u64) {
         if let Some(cb) = self.callback {
-            cb(
+            invoke_callback(
+                cb,
                 callback::RELEASE_RENDER_BUFFERS,
                 token,
                 std::ptr::null_mut(),
@@ -3890,7 +4149,8 @@ impl Mixer {
         self.listener_pipeline(|mixer, step| match step {
             ListenerStep::Scripts(range) => {
                 if let Some(callback) = mixer.callback {
-                    callback(
+                    invoke_callback(
+                        callback,
                         callback::LISTENER_FILTER,
                         mixer.listener_plan,
                         block.as_mut_ptr(),
@@ -3992,7 +4252,8 @@ impl Mixer {
                 && self.has_listener
                 && let Some(cb) = self.callback
             {
-                cb(
+                invoke_callback(
+                    cb,
                     callback::LISTENER_FILTER,
                     self.listener_plan,
                     block.as_mut_ptr(),
@@ -4261,7 +4522,7 @@ impl Mixer {
             && (!self.discard_output
                 || (self.listener_filter && self.callback.is_some())
                 || !self.listener_chain.filters.is_empty()
-                || self.listener_output_wanted
+                || self.listener_output_wanted.load(Ordering::Acquire)
                 || self.zone.is_some()
                 || self.groups_need_mix
                 || self.suspendable_roots_need_mix())
@@ -4312,7 +4573,7 @@ impl Mixer {
             || self.listener_paused
             || self.groups_need_mix
             || self.zone.is_some()
-            || self.listener_output_wanted
+            || self.listener_output_wanted.load(Ordering::Acquire)
             || (self.listener_filter && self.callback.is_some())
             || !self.listener_chain.filters.is_empty()
             || self.group_nodes.is_empty()
@@ -4407,9 +4668,10 @@ impl Mixer {
             let looping = flags & source_flags::LOOP != 0;
             let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
             let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
+            let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
             let mut plan_voice =
                 |voice: &Voice, one_shot: Option<usize>, voice_looping: bool| -> bool {
-                    let Some(clip) = self.clips.get(&voice.clip) else {
+                    let Some(clip) = store.clips.get(&voice.clip) else {
                         return false;
                     };
                     if clip.frames == 0 || !voice.position.is_finite() {
@@ -4499,7 +4761,7 @@ impl Mixer {
 
         let Self {
             sources,
-            clips,
+            clip_store,
             group_nodes,
             group_order,
             activated_mixers,
@@ -4510,29 +4772,32 @@ impl Mixer {
             ..
         } = self;
 
-        for saved in saved_voices.iter() {
-            if let Some(source) = sources.get_mut(&saved.source) {
-                let voice = match saved.one_shot {
-                    None => source.main.as_mut(),
-                    Some(idx) => source.one_shots.get_mut(idx),
-                };
-                if let Some(voice) = voice {
-                    let clip = clips.get(&voice.clip);
-                    let finished = advance_unheard_voice(
-                        voice,
-                        clip,
-                        prefix,
-                        t0,
-                        saved.pitch,
-                        out_rate,
-                        saved.target,
-                        saved.entries,
-                        saved.looping,
-                        saved.measured_resampling,
-                        saved.measured_matrix,
-                        stream_completion,
-                    );
-                    debug_assert!(finished.is_none());
+        {
+            let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+            for saved in saved_voices.iter() {
+                if let Some(source) = sources.get_mut(&saved.source) {
+                    let voice = match saved.one_shot {
+                        None => source.main.as_mut(),
+                        Some(idx) => source.one_shots.get_mut(idx),
+                    };
+                    if let Some(voice) = voice {
+                        let clip = store.clips.get(&voice.clip);
+                        let finished = advance_unheard_voice(
+                            voice,
+                            clip,
+                            prefix,
+                            t0,
+                            saved.pitch,
+                            out_rate,
+                            saved.target,
+                            saved.entries,
+                            saved.looping,
+                            saved.measured_resampling,
+                            saved.measured_matrix,
+                            stream_completion,
+                        );
+                        debug_assert!(finished.is_none());
+                    }
                 }
             }
         }
@@ -4702,12 +4967,14 @@ impl Mixer {
 
         let Self {
             sources,
-            clips,
+            clip_store,
             groups,
             group_nodes,
             voice_priority,
             ..
         } = self;
+        let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+        let clips = &store.clips;
 
         voice_priority.clear();
         for (&handle, source) in sources.iter_mut() {
@@ -5205,8 +5472,7 @@ impl Mixer {
         let listener_matrix = self.listener_matrix;
         let Self {
             sources,
-            clips,
-            clip_pcm16,
+            clip_store,
             groups,
             group_nodes,
             mix,
@@ -5300,11 +5566,14 @@ impl Mixer {
             let has_spat =
                 source.spatializer_dsp.is_some() && flags & source_flags::SPATIALIZE != 0;
             let has_ambi = source.ambisonic_dsp.is_some()
-                && source
-                    .main
-                    .as_ref()
-                    .and_then(|v| clips.get(&v.clip))
-                    .is_some_and(|c| c.ambisonic);
+                && source.main.as_ref().is_some_and(|v| {
+                    clip_store
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clips
+                        .get(&v.clip)
+                        .is_some_and(|c| c.ambisonic)
+                });
             let wants_samples = need_mix
                 || filter
                 || has_spat
@@ -5319,9 +5588,10 @@ impl Mixer {
             let dsp_frames = config.buffer_size.max(1) as u64;
             source.completion_frontier = (t0 + n as u64).div_ceil(dsp_frames) * dsp_frames;
             if !audible && is_simple_unheard_source(source, filter, has_queued, tail) {
+                let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
                 advance_unheard_source_voices(
                     source,
-                    clips,
+                    &store.clips,
                     n,
                     t0,
                     dsp_frames,
@@ -5387,8 +5657,7 @@ impl Mixer {
                 }
                 let _ = render_source_voices(
                     source,
-                    clips,
-                    clip_pcm16,
+                    clip_store,
                     if separate_return {
                         &mut dry[..n * 2]
                     } else {
@@ -5462,11 +5731,14 @@ impl Mixer {
                             let live_tail =
                                 !voices_live && source.chain_tail.is_some_and(|end| block_t0 < end);
                             let ambi_live = source.ambisonic_dsp.is_some()
-                                && source
-                                    .main
-                                    .as_ref()
-                                    .and_then(|v| clips.get(&v.clip))
-                                    .is_some_and(|c| c.ambisonic);
+                                && source.main.as_ref().is_some_and(|v| {
+                                    clip_store
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clips
+                                        .get(&v.clip)
+                                        .is_some_and(|c| c.ambisonic)
+                                });
                             if !filter && !has_spat && !ambi_live {
                                 // The queued plugin buffer finished draining; hand any remaining
                                 // running non-plugin voices or component tail in this chunk to the
@@ -5509,8 +5781,15 @@ impl Mixer {
                                 let ambi_ch = source
                                     .main
                                     .as_ref()
-                                    .and_then(|v| clips.get(&v.clip))
-                                    .map_or(0, |c| c.channels)
+                                    .and_then(|v| {
+                                        clip_store
+                                            .read()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clips
+                                            .get(&v.clip)
+                                            .map(|c| c.channels)
+                                    })
+                                    .unwrap_or(0)
                                     .min(MAX_INPUT_CHANNELS);
                                 let ambi_out_ch = ambi_ch;
                                 let in_len = dsp_frames_usize * ambi_ch;
@@ -5534,14 +5813,13 @@ impl Mixer {
                                         let sub_out = &mut source.ambi_in
                                             [f_start * ambi_ch..(f_start + f_count) * ambi_ch];
                                         if let Some(main) = &mut source.main
-                                            && let Some(clip) = clips.get(&main.clip)
-                                            && let Some(_end) = render_ambisonic_voice(
+                                            && let Some(_end) = render_ambisonic_voice_locked(
                                                 main,
-                                                clip,
-                                                clip_pcm16.get(&main.clip).map(Vec::as_slice),
+                                                clip_store,
                                                 f_count,
                                                 block_t0 + f_start as u64,
-                                                pitch.for_clip(clip, stream_completion),
+                                                pitch,
+                                                stream_completion,
                                                 out_rate,
                                                 looping,
                                                 measured_resampling,
@@ -5551,7 +5829,12 @@ impl Mixer {
                                             )
                                         {
                                             let end_position = if stream_completion {
-                                                main.completion_position(Some(clip))
+                                                let store = clip_store
+                                                    .read()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                main.completion_position(
+                                                    store.clips.get(&main.clip),
+                                                )
                                             } else {
                                                 main.position
                                             };
@@ -5665,8 +5948,7 @@ impl Mixer {
                                         });
                                         let _ = render_one_shot_voices(
                                             source,
-                                            clips,
-                                            clip_pcm16,
+                                            clip_store,
                                             chunk,
                                             chunk.len() / 2,
                                             block_t0 + (block * BLOCK) as u64,
@@ -5722,8 +6004,7 @@ impl Mixer {
                                     });
                                     let _ = render_source_voices(
                                         source,
-                                        clips,
-                                        clip_pcm16,
+                                        clip_store,
                                         chunk,
                                         chunk.len() / 2,
                                         block_t0 + (block * BLOCK) as u64,
@@ -5879,11 +6160,14 @@ impl Mixer {
                         written += count;
                     }
                     let ambi_live_now = source.ambisonic_dsp.is_some()
-                        && source
-                            .main
-                            .as_ref()
-                            .and_then(|v| clips.get(&v.clip))
-                            .is_some_and(|c| c.ambisonic);
+                        && source.main.as_ref().is_some_and(|v| {
+                            clip_store
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clips
+                                .get(&v.clip)
+                                .is_some_and(|c| c.ambisonic)
+                        });
                     if !filter
                         && !has_spat
                         && !ambi_live_now
@@ -5941,8 +6225,7 @@ impl Mixer {
                 let measured_send = zone_on && flags & source_flags::ZONE_VOICE_SEND != 0;
                 let finished_at = render_source_voices(
                     source,
-                    clips,
-                    clip_pcm16,
+                    clip_store,
                     rem_buf,
                     rem_n,
                     rem_t0,
@@ -6164,7 +6447,8 @@ impl Mixer {
             if node.spec.observe
                 && let Some(cb) = callback
             {
-                cb(
+                invoke_callback(
+                    cb,
                     callback::GROUP_OUTPUT,
                     handle,
                     node.buffer.as_mut_ptr(),
@@ -6349,7 +6633,8 @@ impl StreamState {
                 if looping {
                     self.cursor = 0;
                     if let Some(cb) = callback {
-                        cb(
+                        invoke_callback(
+                            cb,
                             callback::PCM_SET_POSITION,
                             handle,
                             std::ptr::null_mut(),
@@ -6370,7 +6655,8 @@ impl StreamState {
             if let Some(provider) = &clip.provider {
                 (provider.0)(&mut self.buffer[len..]);
             } else if let Some(cb) = callback {
-                cb(
+                invoke_callback(
+                    cb,
                     callback::PCM_READ,
                     handle,
                     self.buffer[len..].as_mut_ptr(),
@@ -6633,6 +6919,75 @@ fn run_source_spatializer(
     }
 }
 
+/// Clones stream-clip metadata (zero heap allocations) so the [`ClipStore`] read lock can be
+/// dropped before any `PCM_READ` / `PCM_SET_POSITION` callback runs.
+fn stream_clip_snapshot(clip: &Clip) -> Clip {
+    Clip {
+        channels: clip.channels,
+        rate: clip.rate,
+        frames: clip.frames,
+        samples: Vec::new(),
+        stream: clip.stream,
+        ambisonic: clip.ambisonic,
+        disallows_negative_pitch: clip.disallows_negative_pitch,
+        provider: clip.provider.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ambisonic_voice_locked(
+    voice: &mut Voice,
+    clip_store: &RwLock<ClipStore>,
+    n: usize,
+    t0: u64,
+    pitch: PlaybackPitch,
+    stream_completion: bool,
+    out_rate: u32,
+    looping: bool,
+    measured_resampling: bool,
+    measured_matrix: bool,
+    out: Option<&mut [f32]>,
+    callback: Option<Callback>,
+) -> Option<u64> {
+    if voice.stream.is_some() {
+        let clip = {
+            let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+            store.clips.get(&voice.clip).map(stream_clip_snapshot)
+        };
+        let clip = clip.as_ref()?;
+        return render_ambisonic_voice(
+            voice,
+            clip,
+            None,
+            n,
+            t0,
+            pitch.for_clip(clip, stream_completion),
+            out_rate,
+            looping,
+            measured_resampling,
+            measured_matrix,
+            out,
+            callback,
+        );
+    }
+    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+    let clip = store.clips.get(&voice.clip)?;
+    render_ambisonic_voice(
+        voice,
+        clip,
+        store.clip_pcm16.get(&voice.clip).map(Vec::as_slice),
+        n,
+        t0,
+        pitch.for_clip(clip, stream_completion),
+        out_rate,
+        looping,
+        measured_resampling,
+        measured_matrix,
+        out,
+        callback,
+    )
+}
+
 /// Steps an ambisonic clip voice and writes raw interleaved multi-channel samples at unity gain
 /// directly into `out` (length `n * clip.channels`).
 #[allow(clippy::too_many_arguments)]
@@ -6793,12 +7148,80 @@ fn voice_target(gains: &VoiceGains, clip: Option<&Clip>) -> Option<(Matrix, usiz
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_voice_locked(
+    voice: &mut Voice,
+    clip_store: &RwLock<ClipStore>,
+    n: usize,
+    t0: u64,
+    pitch: PlaybackPitch,
+    out_rate: u32,
+    target: Matrix,
+    entries: usize,
+    inputs: usize,
+    looping: bool,
+    measured_resampling: bool,
+    measured_matrix: bool,
+    stream_completion: bool,
+    out: Option<&mut [f32]>,
+    callback: Option<Callback>,
+    zone_send: Option<&mut ZoneSend<'_>>,
+    extra: Option<&mut Lanes<'_>>,
+) -> Option<u64> {
+    if voice.stream.is_some() {
+        let clip = {
+            let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+            store.clips.get(&voice.clip).map(stream_clip_snapshot)
+        };
+        return render_voice(
+            voice,
+            clip.as_ref(),
+            None,
+            n,
+            t0,
+            pitch,
+            out_rate,
+            target,
+            entries,
+            inputs,
+            looping,
+            measured_resampling,
+            measured_matrix,
+            stream_completion,
+            out,
+            callback,
+            zone_send,
+            extra,
+        );
+    }
+    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+    render_voice(
+        voice,
+        store.clips.get(&voice.clip),
+        store.clip_pcm16.get(&voice.clip).map(Vec::as_slice),
+        n,
+        t0,
+        pitch,
+        out_rate,
+        target,
+        entries,
+        inputs,
+        looping,
+        measured_resampling,
+        measured_matrix,
+        stream_completion,
+        out,
+        callback,
+        zone_send,
+        extra,
+    )
+}
+
 /// Mixes and advances a source's one-shot voices; returns the latest frame one ended at.
 #[allow(clippy::too_many_arguments)]
 fn render_one_shot_voices(
     source: &mut Source,
-    clips: &HashMap<u64, Clip>,
-    clip_pcm16: &HashMap<u64, Vec<i16>>,
+    clip_store: &RwLock<ClipStore>,
     out: &mut [f32],
     n: usize,
     t0: u64,
@@ -6815,7 +7238,11 @@ fn render_one_shot_voices(
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
     source.one_shots.retain_mut(|voice| {
-        let Some((target, entries, inputs)) = voice_target(&gains, clips.get(&voice.clip)) else {
+        let target_info = {
+            let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+            voice_target(&gains, store.clips.get(&voice.clip))
+        };
+        let Some((target, entries, inputs)) = target_info else {
             source.input_rejected = true;
             if voice.stream_token != 0 {
                 source.completed_shots.push(CompletedVoice {
@@ -6827,10 +7254,9 @@ fn render_one_shot_voices(
             }
             return false;
         };
-        let finished = render_voice(
+        let finished = render_voice_locked(
             voice,
-            clips.get(&voice.clip),
-            clip_pcm16.get(&voice.clip).map(Vec::as_slice),
+            clip_store,
             n,
             t0,
             pitch,
@@ -6867,8 +7293,7 @@ fn render_one_shot_voices(
 #[allow(clippy::too_many_arguments)]
 fn render_source_voices(
     source: &mut Source,
-    clips: &HashMap<u64, Clip>,
-    clip_pcm16: &HashMap<u64, Vec<i16>>,
+    clip_store: &RwLock<ClipStore>,
     out: &mut [f32],
     n: usize,
     t0: u64,
@@ -6885,10 +7310,10 @@ fn render_source_voices(
     let mut finished_at: Option<u64> = None;
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
-    let main_target = source
-        .main
-        .as_ref()
-        .and_then(|voice| voice_target(&gains, clips.get(&voice.clip)));
+    let main_target = source.main.as_ref().and_then(|voice| {
+        let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+        voice_target(&gains, store.clips.get(&voice.clip))
+    });
     if source.main.is_some() && main_target.is_none() {
         let rejected_token = source.main.take().map_or(0, |v| v.stream_token);
         source.pending_position = 0.0;
@@ -6905,10 +7330,9 @@ fn render_source_voices(
         && main.clip != 0
         && let Some((target, entries, inputs)) = main_target
     {
-        if let Some(end) = render_voice(
+        if let Some(end) = render_voice_locked(
             main,
-            clips.get(&main.clip),
-            clip_pcm16.get(&main.clip).map(Vec::as_slice),
+            clip_store,
             n,
             t0,
             pitch,
@@ -6927,7 +7351,8 @@ fn render_source_voices(
         ) {
             finished_at = Some(end);
             let end_position = if stream_completion {
-                main.completion_position(clips.get(&main.clip))
+                let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+                main.completion_position(store.clips.get(&main.clip))
             } else {
                 main.position
             };
@@ -6949,8 +7374,7 @@ fn render_source_voices(
     }
     let shots_end = render_one_shot_voices(
         source,
-        clips,
-        clip_pcm16,
+        clip_store,
         out,
         n,
         t0,
@@ -7130,7 +7554,7 @@ fn call_in_layout_arg(
 ) {
     let frames = stereo.len() / 2;
     if channels == 2 {
-        cb(kind, handle, stereo.as_mut_ptr(), frames as i32, 2, arg);
+        invoke_callback(cb, kind, handle, stereo.as_mut_ptr(), frames as i32, 2, arg);
         return;
     }
     scratch.resize(frames * channels, 0.0);
@@ -7140,7 +7564,8 @@ fn call_in_layout_arg(
         scratch,
         channels == 1,
     );
-    cb(
+    invoke_callback(
+        cb,
         kind,
         handle,
         scratch.as_mut_ptr(),
@@ -9115,7 +9540,7 @@ mod tests {
     fn measured_non_looping_lookahead_reads_the_first_frame_then_stops() {
         let mut m = mixer();
         m.add_clip(1, Clip::new(2, 1000, [0.25, -0.125].repeat(100)));
-        m.clips.get_mut(&1).unwrap().samples[0] = 0.75;
+        m.clip_store.write().unwrap().clip_mut(1).unwrap().samples[0] = 0.75;
         source_with(&mut m, 7, 1, |p| {
             p.flags |= source_flags::SPATIAL_STEREO | source_flags::DECODED_RESAMPLING;
             p.pitch = 0.5;
@@ -9420,7 +9845,10 @@ mod tests {
         assert_eq!(data, [4.0, 5.0, 0.0, 1.0]);
         let mut data = [9.0, 9.0];
         assert!(m.clip_data(1, 1, &mut data, true));
-        assert_eq!(m.clip(1).unwrap().samples, [0.0, 1.0, 9.0, 9.0, 4.0, 5.0]);
+        assert_eq!(
+            m.clip_store.read().unwrap().clip(1).unwrap().samples,
+            [0.0, 1.0, 9.0, 9.0, 4.0, 5.0]
+        );
     }
 
     #[test]
@@ -14383,7 +14811,7 @@ mod tests {
         assert!(!m.is_clip_in_use(10));
         assert!(m.unload_clip_samples(10).0);
         assert_eq!(m.clip_memory(), (1, 0));
-        assert_eq!(m.clip(10).unwrap().frames, 1024);
+        assert_eq!(m.clip_store.read().unwrap().clip(10).unwrap().frames, 1024);
         assert_eq!(m.clip_backing_if_unloaded(10).as_deref(), Some("guid-a"));
 
         // User-created (non-backed) clips never unload via unload_clip_samples.

@@ -1574,7 +1574,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let (id, stream) = crate::video::audio_open(&r.path, r.track, r.channels, r.rate);
             if r.clip != 0 {
                 let provider = crate::audio::StreamProvider(std::sync::Arc::new(move |out: &mut [f32]| stream.provide(out)));
-                if !state().audio.mixer().set_clip_provider(r.clip, provider) {
+                if !state().audio.set_clip_provider(r.clip, provider) {
                     crate::video::audio_close(id);
                     anyhow::bail!("no streamed clip {} for a video's audio", r.clip);
                 }
@@ -2031,7 +2031,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             .to_string())
         }
         "memory-stats" => {
-            let (clips, clip_bytes) = s.audio.mixer().clip_memory();
+            let (clips, clip_bytes) = s.audio.clip_memory();
             let sprites = s.textures.read_or_recover().len();
             let (prefabs, prefab_bytes) = s.loader.cached_prefabs();
             let (models, model_bytes) = s.models.lock_or_recover().stats();
@@ -2957,13 +2957,13 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 // `driverCapabilities` and the layout the mixer runs, which a device narrower
                 // than the request lowers while the configuration keeps the request.
                 "driverCapabilities": crate::audio::driver_capabilities(s.audio.device_channels()),
-                "activeSpeakerMode": s.audio.mixer().config.speaker_mode,
+                "activeSpeakerMode": s.audio.active_speaker_mode(),
             })
             .to_string())
         }
         "audio-mixer-group" => {
             let group: crate::audio::effects::GroupSpec = serde_json::from_str(request)?;
-            s.audio.mixer().configure_group(group)?;
+            s.audio.configure_group(group)?;
             Ok("{}".to_owned())
         }
         "audio-load-clip" => {
@@ -5691,7 +5691,7 @@ pub fn decode_download(
         is_tracker: is_tracker as i32,
         ..info(decoded.channels, decoded.rate, frames as u64)
     };
-    state().audio.mixer().add_clip(
+    state().audio.add_clip(
         handle,
         crate::audio::Clip::new(decoded.channels as usize, decoded.rate, decoded.samples),
     );
@@ -5734,7 +5734,7 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
         let pcm = crate::audio::mixer::prepare_clip_pcm(decoded.samples);
         let mut clip = crate::audio::Clip::unloaded(decoded.channels, decoded.rate, frames);
         clip.ambisonic = ambisonic;
-        s.audio.mixer().add_clip_pcm(handle, clip, pcm);
+        s.audio.add_clip_pcm(handle, clip, pcm);
         return Ok(info);
     }
     let parsed_guid = Guid::parse(guid).context("bad guid")?;
@@ -5776,9 +5776,7 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     );
     clip.ambisonic = info.ambisonic != 0;
     clip.disallows_negative_pitch = info.load_type != 0 && info.compression_format != 0;
-    s.audio
-        .mixer()
-        .add_backed_clip(handle, clip, guid.to_string());
+    s.audio.add_backed_clip(handle, clip, guid.to_string());
     s.loaded_audio_guids.lock_or_recover().insert(parsed_guid);
     Ok(info)
 }
@@ -5788,7 +5786,7 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
 /// render thread is never stalled.
 pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
     let s = state();
-    let backing = s.audio.mixer().clip_backing_if_unloaded(handle);
+    let backing = s.audio.clip_backing_if_unloaded(handle);
     let Some(backing) = backing else {
         return Ok(true);
     };
@@ -5812,7 +5810,7 @@ pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
         };
         crate::audio::mixer::prepare_clip_pcm(samples)
     };
-    let (installed, displaced) = s.audio.mixer().set_clip_pcm(handle, pcm);
+    let (installed, displaced) = s.audio.set_clip_pcm(handle, pcm);
     drop(displaced);
     Ok(installed)
 }
@@ -5820,7 +5818,7 @@ pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
 /// Releases decoded PCM samples of an unused backed clip, dropping the freed buffer outside the
 /// mixer lock.
 pub fn unload_audio_clip_data(handle: u64) -> bool {
-    let (unloaded, freed) = state().audio.mixer().unload_clip_samples(handle);
+    let (unloaded, freed) = state().audio.unload_clip_samples(handle);
     drop(freed);
     unloaded
 }
