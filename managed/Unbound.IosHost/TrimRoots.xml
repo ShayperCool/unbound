@@ -71,11 +71,20 @@
     <type fullname="UnityEngine.ParticleSystemRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.TrailRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.LineRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Collider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.BoxCollider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.SphereCollider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.CapsuleCollider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.MeshCollider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.CharacterController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Rigidbody" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Joint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.FixedJoint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.HingeJoint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.SpringJoint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.CharacterJoint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.ConfigurableJoint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Cloth" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.BoxCollider2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.CircleCollider2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.CapsuleCollider2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>

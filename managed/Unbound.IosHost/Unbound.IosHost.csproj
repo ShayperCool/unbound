@@ -40,6 +40,9 @@
     <!-- Resolve [DllImport("__Internal")] directly against static Obj-C/C++/Rust entry points
          in the final iOS executable (matches Unity iOS IL2CPP static linking). -->
     <DirectPInvoke Include="__Internal" />
+    <!-- Resolve [DllImport("unbound_physx")] directly against statically linked libunbound_physx.a
+         (PhysX 4.1, NvCloth 1.1, libtess2, Mbed TLS) so 3D physics runs natively with zero dlopen. -->
+    <DirectPInvoke Include="unbound_physx" />
     <!-- Opt-in workaround for ILC ScannerFailedException on deep variant generic hierarchies
          (e.g. UniTask IUniTaskAsyncEnumerator<object>); activated automatically on retry. -->
     <IlcArg Include="--noscan" Condition="'$(UnboundIosDisableScanner)' == 'true'" />
