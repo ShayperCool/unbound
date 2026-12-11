@@ -1329,6 +1329,35 @@ namespace UnityEngine.Tests
                 Assert.Equal("invalid_argument", badSet.RootElement.GetProperty("error").GetProperty("code").GetString());
                 Assert.Equal(5f, ps.main.duration, 3);
 
+                // Explicit null color field must return type_mismatch cleanly (not unhandled exception).
+                using var nullColorErr = Exec("particle_system_set", new
+                {
+                    id = psHandle,
+                    main = new { startColor = new { color = (object)null } },
+                });
+                Assert.False(nullColorErr.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("type_mismatch", nullColorErr.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // In Play mode, changing main.duration while playing must fail up front with zero partial mutations.
+                EditorSession.IsPlaying = true;
+                try
+                {
+                    ps.Play();
+                    using var playDurErr = Exec("particle_system_set", new
+                    {
+                        id = psHandle,
+                        main = new { duration = 3.5f, maxParticles = 999 },
+                    });
+                    Assert.False(playDurErr.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.Equal("invalid_operation", playDurErr.RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal(5f, ps.main.duration, 3);
+                    Assert.Equal(1000, ps.main.maxParticles);
+                }
+                finally
+                {
+                    EditorSession.IsPlaying = false;
+                }
+
                 // Configure main, emission (rate + bursts), shape, colorOverLifetime, sizeOverLifetime, renderer.
                 using var setRes = Exec("particle_system_set", new
                 {
@@ -1506,11 +1535,15 @@ namespace UnityEngine.Tests
             int prevSolverIter = Physics.defaultSolverIterations;
             int prevSolverVelIter = Physics.defaultSolverVelocityIterations;
             float prevContactOffset3d = Physics.defaultContactOffset;
+            bool prevReuse3d = Physics.reuseCollisionCallbacks;
+            bool prevAutoSync3d = Physics.autoSyncTransforms;
             int[] prevMatrix3d = (int[])Physics.s_LayerCollisionMatrix.Clone();
             Vector2 prevGravity2d = Physics2D.gravity;
             int prevVel2d = Physics2D.velocityIterations;
             int prevPos2d = Physics2D.positionIterations;
             float prevContactOffset2d = Physics2D.defaultContactOffset;
+            bool prevReuse2d = Physics2D.reuseCollisionCallbacks;
+            bool prevAutoSync2d = Physics2D.autoSyncTransforms;
             int[] prevMatrix2d = (int[])Physics2D.s_LayerCollisionMatrix.Clone();
 
             string tempDir = Path.Combine(Path.GetTempPath(), "unbound_mcp_phys_pkg_" + Guid.NewGuid().ToString("N"));
@@ -1594,6 +1627,11 @@ namespace UnityEngine.Tests
                 Assert.False(badAsmdef.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal("invalid_argument", badAsmdef.RootElement.GetProperty("error").GetProperty("code").GetString());
 
+                // Dotfile '.asmdef' path must be rejected cleanly.
+                using var dotAsmdef = Exec("asmdef_create", new { path = "Assets/.asmdef", name = "Hidden" });
+                Assert.False(dotAsmdef.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", dotAsmdef.RootElement.GetProperty("error").GetProperty("code").GetString());
+
                 using var createdAsm = Exec("asmdef_create", new
                 {
                     path = "Assets/Scripts/Gameplay/Gameplay.asmdef",
@@ -1610,6 +1648,12 @@ namespace UnityEngine.Tests
                 Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Scripts", "Gameplay", "Gameplay.asmdef")));
                 Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Scripts", "Gameplay", "Gameplay.asmdef.meta")));
 
+                // Creating a parent .asmdef above an existing child .asmdef must NOT count child assembly scripts.
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Scripts", "RootScript.cs"), "public class RootScript {}\n");
+                using var parentAsm = Exec("asmdef_create", new { path = "Assets/Scripts/ScriptsRoot.asmdef" });
+                Assert.True(parentAsm.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, parentAsm.RootElement.GetProperty("result").GetProperty("scriptCount").GetInt32());
+
                 // Second distinct .asmdef in the same folder is rejected per Unity rules.
                 using var dupFolderAsm = Exec("asmdef_create", new { path = "Assets/Scripts/Gameplay/Other.asmdef" });
                 Assert.False(dupFolderAsm.RootElement.GetProperty("ok").GetBoolean());
@@ -1617,8 +1661,23 @@ namespace UnityEngine.Tests
 
                 using var listedAsm = Exec("asmdef_list", new { });
                 Assert.True(listedAsm.RootElement.GetProperty("ok").GetBoolean());
-                Assert.Equal(1, listedAsm.RootElement.GetProperty("result").GetProperty("count").GetInt32());
+                Assert.Equal(2, listedAsm.RootElement.GetProperty("result").GetProperty("count").GetInt32());
                 Assert.Equal("Gameplay", listedAsm.RootElement.GetProperty("result").GetProperty("assemblies")[0].GetProperty("name").GetString());
+
+                // Read-only project guard: physics_settings_set must fail without mutating live Physics state.
+                ProjectInfo.ReadOnly = true;
+                try
+                {
+                    var gravityBefore = Physics.gravity;
+                    using var roPhys = Exec("physics_settings_set", new { physics3d = new { gravity = new[] { 0f, -99f, 0f } } });
+                    Assert.False(roPhys.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.Equal("invalid_operation", roPhys.RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal(gravityBefore, Physics.gravity);
+                }
+                finally
+                {
+                    ProjectInfo.ReadOnly = false;
+                }
 
                 // 3. Define custom layers + physics_settings_set / physics_settings_get + YAML persistence!
                 using var layerSet = Exec("project_settings_set", new
@@ -1724,11 +1783,15 @@ namespace UnityEngine.Tests
                 Physics.defaultSolverIterations = prevSolverIter;
                 Physics.defaultSolverVelocityIterations = prevSolverVelIter;
                 Physics.defaultContactOffset = prevContactOffset3d;
+                Physics.reuseCollisionCallbacks = prevReuse3d;
+                Physics.autoSyncTransforms = prevAutoSync3d;
                 Array.Copy(prevMatrix2d, Physics2D.s_LayerCollisionMatrix, 32);
                 Physics2D.gravity = prevGravity2d;
                 Physics2D.velocityIterations = prevVel2d;
                 Physics2D.positionIterations = prevPos2d;
                 Physics2D.defaultContactOffset = prevContactOffset2d;
+                Physics2D.reuseCollisionCallbacks = prevReuse2d;
+                Physics2D.autoSyncTransforms = prevAutoSync2d;
                 ProjectInfo.ProjectPath = prevProjectPath;
                 ProjectInfo.ReadOnly = prevReadOnly;
                 SettingsAssets.Reset();

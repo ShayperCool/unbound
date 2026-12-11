@@ -45,6 +45,10 @@ namespace Unbound.Runtime
         static JsonNode HandlePhysicsSettingsSet(JsonElement args)
         {
             RequireEditMode("physics_settings_set");
+            if (ProjectInfo.ReadOnly)
+                throw new McpError("invalid_operation", "Cannot modify physics settings in a read-only project.");
+            if (string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                throw new McpError("invalid_operation", "Project path is not set.");
 
             bool has3d = TryProp(args, "physics3d", out var p3dEl) && p3dEl.ValueKind != JsonValueKind.Null;
             bool has2d = TryProp(args, "physics2d", out var p2dEl) && p2dEl.ValueKind != JsonValueKind.Null;
@@ -72,7 +76,11 @@ namespace Unbound.Runtime
                 if (EnsurePhysics2DSettingsExists())
                 {
                     var body = SettingsAssets.ReadBody("Physics2DSettings")?.ToNode();
-                    if (body != null) Physics2D.ReadSettings(body);
+                    if (body != null)
+                    {
+                        Physics2D.ReadSettings(body);
+                        Physics2D.ApplyTuning();
+                    }
                 }
                 ApplyPhysics2DPatch(patch2d);
             }

@@ -63,7 +63,7 @@ namespace Unbound.Runtime
                         if (root.TryGetProperty("scopedRegistries", out var regs) && regs.ValueKind == JsonValueKind.Array)
                         {
                             foreach (var r in regs.EnumerateArray())
-                                scopedRegistries.Add(JsonNode.Parse(r.GetRawText()));
+                                scopedRegistries.Add(JsonNode.Parse(r.GetRawText(), null, s_LenientJsonOptions));
                         }
                         if (root.TryGetProperty("testables", out var tests) && tests.ValueKind == JsonValueKind.Array)
                         {
@@ -323,7 +323,7 @@ namespace Unbound.Runtime
                     if (root.TryGetProperty("versionDefines", out var vdEl) && vdEl.ValueKind == JsonValueKind.Array)
                     {
                         foreach (var v in vdEl.EnumerateArray())
-                            versionDefines.Add(JsonNode.Parse(v.GetRawText()));
+                            versionDefines.Add(JsonNode.Parse(v.GetRawText(), null, s_LenientJsonOptions));
                     }
                     foreach (var p in includePlatforms)
                     {
@@ -430,6 +430,8 @@ namespace Unbound.Runtime
                 throw new McpError("invalid_argument", $"Parameter 'path' ('{path}') must end with '.asmdef'.");
 
             string defaultName = Path.GetFileNameWithoutExtension(path);
+            if (string.IsNullOrWhiteSpace(defaultName))
+                throw new McpError("invalid_argument", $"Parameter 'path' ('{path}') must have a non-empty filename before '.asmdef'.");
             string asmName = GetString(args, "name") ?? defaultName;
             if (string.IsNullOrWhiteSpace(asmName) || asmName.IndexOfAny(new[] { '/', '\\', '\0' }) >= 0)
                 throw new McpError("invalid_argument", $"Invalid assembly name '{asmName}'.");
@@ -545,11 +547,19 @@ namespace Unbound.Runtime
                 AssetDatabase.Refresh(ImportAssetOptions.Default);
             }
 
+            string normalizedFullDir = Path.GetFullPath(fullDir ?? ProjectInfo.ProjectPath);
             var boundaryDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                Path.GetFullPath(fullDir ?? ProjectInfo.ProjectPath),
+                normalizedFullDir,
             };
-            var created = ReadAsmdefEntry(path, fullPath, Path.GetFullPath(fullDir ?? ProjectInfo.ProjectPath), boundaryDirs);
+            if (Directory.Exists(normalizedFullDir))
+            {
+                foreach (var childAsmdef in Directory.EnumerateFiles(normalizedFullDir, "*.asmdef", SearchOption.AllDirectories))
+                    boundaryDirs.Add(Path.GetFullPath(Path.GetDirectoryName(childAsmdef) ?? normalizedFullDir));
+                foreach (var childAsmref in Directory.EnumerateFiles(normalizedFullDir, "*.asmref", SearchOption.AllDirectories))
+                    boundaryDirs.Add(Path.GetFullPath(Path.GetDirectoryName(childAsmref) ?? normalizedFullDir));
+            }
+            var created = ReadAsmdefEntry(path, fullPath, normalizedFullDir, boundaryDirs);
             created["created"] = true;
             created["metaPath"] = path + ".meta";
             return created;
