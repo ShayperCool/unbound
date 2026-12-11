@@ -1344,6 +1344,10 @@ pub fn merge_manifest_strings(
             if custom_app_icon.is_none()
                 && let Some(icon) = extract_xml_attr(opening_tag_slice(&app_block), "android:icon")
                 && !icon.trim().is_empty()
+                // Unity's template manifests declare `@drawable/app_icon` or `@mipmap/app_icon`
+                // expecting the player builder to generate icons from ProjectSettings.asset;
+                // let our staged `@mipmap/ic_launcher` supply it cleanly without dangling refs.
+                && !matches!(icon.trim(), "@drawable/app_icon" | "@mipmap/app_icon")
             {
                 custom_app_icon = Some(icon);
             }
@@ -4243,7 +4247,11 @@ PluginImporter:
         assert!(with_icon.contains("android:versionName=\"2.1.0\""));
         assert!(with_icon.contains("android.permission.VIBRATE"));
 
-        // Control: when no app icon is configured, manifest omits android:icon cleanly.
+        // Control: when no app icon is configured, manifest omits android:icon cleanly
+        // (even if a legacy Unity template manifest referenced `@drawable/app_icon`).
+        let legacy_template = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:icon="@drawable/app_icon" />
+</manifest>"#;
         let without_icon = merge_manifest_strings(
             &ManifestMergeOptions {
                 package_name: "com.example.ux",
@@ -4257,10 +4265,29 @@ PluginImporter:
                 for_gradle_agp8: false,
                 plugin_manifests: &[],
             },
-            &[],
+            &[legacy_template.to_string()],
         )
         .unwrap();
         assert!(!without_icon.contains("android:icon="));
+
+        let with_icon_override = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.ux",
+                version_name: "2.1.0",
+                version_code: 19,
+                min_sdk: 24,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                has_app_icon: true,
+                for_gradle_agp8: false,
+                plugin_manifests: &[],
+            },
+            &[legacy_template.to_string()],
+        )
+        .unwrap();
+        assert!(with_icon_override.contains("android:icon=\"@mipmap/ic_launcher\""));
+        assert!(!with_icon_override.contains("@drawable/app_icon"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
