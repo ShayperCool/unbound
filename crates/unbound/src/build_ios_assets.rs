@@ -500,11 +500,19 @@ fn collect_reachable_assets(project: &Project) -> ReachableAssetWalk {
                 .map(|s| s.to_ascii_lowercase())
                 .is_some_and(|ext| {
                     unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
-                        || ext == "obj"
-                        || ext == "fbx"
-                        || ext == "mat"
-                        || ext == "prefab"
-                        || ext == "asset"
+                        || matches!(
+                            ext.as_str(),
+                            "obj"
+                                | "fbx"
+                                | "dae"
+                                | "3ds"
+                                | "blend"
+                                | "glb"
+                                | "gltf"
+                                | "mat"
+                                | "prefab"
+                                | "asset"
+                        )
                 })
         });
         has_packable.then_some(visited)
@@ -1019,32 +1027,7 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
                 let name = format!("Shader Graphs/{stem}");
                 shader_names.insert(name.clone());
                 if let Ok(text) = fs::read_to_string(entry.path()) {
-                    let is_unlit = text.contains("UniversalUnlitSubTarget")
-                        && !text.contains("UniversalLitSubTarget");
-                    let is_transparent = text.contains("\"m_SurfaceType\": 1");
-                    let queue = if is_transparent {
-                        "Tags { \"Queue\" = \"Transparent\" \"RenderType\" = \"Transparent\" } "
-                    } else {
-                        ""
-                    };
-                    let blend = if !is_transparent {
-                        ""
-                    } else if text.contains("\"m_BlendMode\": 2") {
-                        "Blend SrcAlpha One ZWrite Off "
-                    } else if text.contains("\"m_BlendMode\": 1") {
-                        "Blend One OneMinusSrcAlpha ZWrite Off "
-                    } else {
-                        "Blend SrcAlpha OneMinusSrcAlpha ZWrite Off "
-                    };
-                    let synth = if is_unlit {
-                        format!(
-                            "Shader \"{name}\" {{ SubShader {{ {queue}Lighting Off Pass {{ {blend}}} }} }}"
-                        )
-                    } else {
-                        format!(
-                            "Shader \"{name}\" {{ SubShader {{ {queue}Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} {blend}}} }} }}"
-                        )
-                    };
+                    let synth = synthesize_shadergraph_header(&name, &text);
                     shader_headers.entry(name.clone()).or_insert(synth);
                 }
                 let meta_path = PathBuf::from(format!("{}.meta", entry.path().display()));
@@ -2283,6 +2266,57 @@ pub fn find_pod_executable() -> Option<PathBuf> {
     None
 }
 
+/// Reads an integer JSON field value regardless of whitespace around `:` (handles both
+/// pretty-printed and minified `.shadergraph` JSON payloads).
+fn json_int_field(text: &str, key: &str) -> Option<i32> {
+    let mut search = text;
+    while let Some(pos) = search.find(key) {
+        let after_key = &search[pos + key.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            let end = val
+                .find(|c: char| !c.is_ascii_digit() && c != '-')
+                .unwrap_or(val.len());
+            if end > 0
+                && let Ok(parsed) = val[..end].parse::<i32>()
+            {
+                return Some(parsed);
+            }
+        }
+        search = after_key;
+    }
+    None
+}
+
+fn synthesize_shadergraph_header(name: &str, text: &str) -> String {
+    let is_unlit =
+        text.contains("UniversalUnlitSubTarget") && !text.contains("UniversalLitSubTarget");
+    let is_transparent = json_int_field(text, "\"m_SurfaceType\"") == Some(1);
+    let queue = if is_transparent {
+        "Tags { \"Queue\" = \"Transparent\" \"RenderType\" = \"Transparent\" } "
+    } else {
+        ""
+    };
+    let blend = if !is_transparent {
+        ""
+    } else {
+        match json_int_field(text, "\"m_BlendMode\"") {
+            Some(1) => "Blend One OneMinusSrcAlpha ZWrite Off ",
+            Some(2) => "Blend SrcAlpha One ZWrite Off ",
+            Some(3) => "Blend DstColor Zero ZWrite Off ",
+            _ => "Blend SrcAlpha OneMinusSrcAlpha ZWrite Off ",
+        }
+    };
+    if is_unlit {
+        format!("Shader \"{name}\" {{ SubShader {{ {queue}Lighting Off Pass {{ {blend}}} }} }}")
+    } else {
+        format!(
+            "Shader \"{name}\" {{ SubShader {{ {queue}Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} {blend}}} }} }}"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2583,5 +2617,24 @@ Material:
                 .any(|g| g == "e20889403221e4d4a939367b675af181"),
             "ShaderGraph texture GUID must be discovered from remapped .mat"
         );
+    }
+
+    #[test]
+    fn shadergraph_synthesis_handles_compact_json_and_multiply_blend() {
+        let compact_mult = r#"{"m_Type":"UnityEditor.Rendering.Universal.ShaderGraph.UniversalUnlitSubTarget","m_SurfaceType":1,"m_BlendMode":3}"#;
+        let synth = synthesize_shadergraph_header("Shader Graphs/ShadowTint", compact_mult);
+        assert!(synth.contains("\"Queue\" = \"Transparent\""));
+        assert!(synth.contains("Lighting Off"));
+        assert!(synth.contains("Blend DstColor Zero ZWrite Off"));
+
+        let pretty_add = "{\n  \"m_Type\": \"UniversalLitSubTarget\",\n  \"m_SurfaceType\" :  1,\n  \"m_BlendMode\":\n  2\n}";
+        let synth_add = synthesize_shadergraph_header("Shader Graphs/Glow", pretty_add);
+        assert!(synth_add.contains("UniversalForward"));
+        assert!(synth_add.contains("Blend SrcAlpha One ZWrite Off"));
+
+        let opaque = r#"{"m_Type":"UniversalLitSubTarget","m_SurfaceType":0}"#;
+        let synth_op = synthesize_shadergraph_header("Shader Graphs/Wall", opaque);
+        assert!(!synth_op.contains("Transparent"));
+        assert!(!synth_op.contains("ZWrite Off"));
     }
 }

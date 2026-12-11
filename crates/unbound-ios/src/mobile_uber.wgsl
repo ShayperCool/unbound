@@ -1,4 +1,4 @@
-// UNBOUND_MOBILE_UBER_WGSL_V4
+// UNBOUND_MOBILE_UBER_WGSL_V5
 struct LightData {
     pos_type: vec4<f32>,
     dir_range: vec4<f32>,
@@ -92,8 +92,11 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // ProjectClipCorner projects with the pass view_proj (including any offscreen Y-flip) into
+    // sy = (y_ndc * 0.5 + 0.5) * h, which equals screen_h - in.clip_pos.y for both on-screen
+    // and offscreen RenderTexture passes.
     let px = in.clip_pos.x;
-    let py = select(u_frame.screen_params.y - in.clip_pos.y, in.clip_pos.y, u_frame.screen_params.w > 0.5);
+    let py = u_frame.screen_params.y - in.clip_pos.y;
     if (px < u_draw.clip_rect.x || px > u_draw.clip_rect.z || py < u_draw.clip_rect.y || py > u_draw.clip_rect.w) {
         discard;
     }
@@ -245,12 +248,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             lit = lit + (diff_albedo * ndl + spec_color * spec) * light.color_intensity.rgb * atten;
         }
     }
-    let hdr = lit + u_draw.outline_or_emission.rgb;
-    // ACES filmic tonemap preserves detail under HDR directional/local light intensities.
-    let tm = clamp(
-        (hdr * (2.51 * hdr + vec3<f32>(0.03))) / (hdr * (2.43 * hdr + vec3<f32>(0.59)) + vec3<f32>(0.14)),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
-    return vec4<f32>(tm, albedo.a);
+    let hdr = max(lit + u_draw.outline_or_emission.rgb, vec3<f32>(0.0));
+    // Preserve exact SDR [0, 1] colors (matching Unity without a Tonemapping volume) while
+    // keeping HDR highlights > 1.0 hue-accurate instead of per-channel clipping.
+    let peak = max(hdr.r, max(hdr.g, hdr.b));
+    let out_rgb = select(hdr, hdr / peak, peak > 1.0);
+    return vec4<f32>(out_rgb, albedo.a);
 }

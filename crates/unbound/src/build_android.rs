@@ -3014,7 +3014,7 @@ fn compress_android_textures(
             .unwrap_or_default();
         if !matches!(
             ext.as_str(),
-            "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "tif" | "tiff" | "psd"
+            "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "tif" | "tiff"
         ) {
             continue;
         }
