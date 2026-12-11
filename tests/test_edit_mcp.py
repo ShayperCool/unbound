@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 
@@ -182,7 +183,31 @@ def http_jsonrpc(url: str, method: str, params: dict | None = None, req_id: int 
         return data, sid
 
 
+def write_test_png(path: Path, width: int, height: int, pixel_fn) -> None:
+    """Writes an RGBA PNG image with pure stdlib zlib/struct (no external deps)."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            r, g, b, a = pixel_fn(x, y)
+            raw.extend((r & 0xFF, g & 0xFF, b & 0xFF, a & 0xFF))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + chunk(b"IEND", b"")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
 def create_test_project(project_dir: Path) -> None:
+    (project_dir / "Assets/Art").mkdir(parents=True)
     (project_dir / "Assets/Scripts").mkdir(parents=True)
     (project_dir / "Assets/Editor").mkdir(parents=True)
     (project_dir / "Assets/Scenes").mkdir(parents=True)
@@ -216,12 +241,59 @@ def create_test_project(project_dir: Path) -> None:
                     "com.unity.modules.imgui": "1.0.0",
                     "com.unity.modules.jsonserialize": "1.0.0",
                     "com.unity.modules.physics": "1.0.0",
+                    "com.unity.modules.physics2d": "1.0.0",
+                    "com.unity.modules.tilemap": "1.0.0",
+                    "com.unity.modules.ui": "1.0.0",
+                    "com.unity.ugui": "2.0.0",
                     "com.unity.test-framework": "1.6.0",
                 }
             },
             indent=2,
         )
         + "\n",
+        encoding="utf-8",
+    )
+
+    # Seed deterministic 2D PNG sprite sheets for sprite_slice_set and tilemap_* E2E checks.
+    tile_palette = [
+        (46, 168, 72, 255),
+        (140, 102, 62, 255),
+        (60, 128, 220, 255),
+        (210, 180, 56, 255),
+        (165, 64, 180, 255),
+        (214, 72, 64, 255),
+        (72, 196, 188, 255),
+        (190, 190, 200, 255),
+    ]
+    write_test_png(
+        project_dir / "Assets/Art/tilesheet.png",
+        64,
+        32,
+        lambda x, y: tile_palette[((y // 16) * 4 + (x // 16)) % len(tile_palette)],
+    )
+    write_test_png(
+        project_dir / "Assets/Art/icon.png",
+        32,
+        32,
+        lambda x, y: (240, 190, 40, 255) if 4 <= x < 28 and 4 <= y < 28 else (30, 50, 90, 255),
+    )
+
+    (project_dir / "Assets/Scripts/McpUiButtonHook.cs").write_text(
+        """using UnityEngine;
+using UnityEngine.UI;
+
+public class McpUiButtonHook : MonoBehaviour
+{
+    void Start()
+    {
+        var btn = GetComponent<Button>();
+        if (btn != null)
+        {
+            btn.onClick.AddListener(() => Debug.Log("MCP_UI_BUTTON_CLICKED"));
+        }
+    }
+}
+""",
         encoding="utf-8",
     )
 
@@ -494,7 +566,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         tools_list = client.request("tools/list")
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 85, f"Expected 85 tools, got {len(tool_names)}"
+        assert len(tool_names) == 95, f"Expected 95 tools, got {len(tool_names)}"
         for required_superpower in (
             "type_inspect",
             "shader_properties_list",
@@ -506,6 +578,16 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             "animator_controller_inspect",
             "animator_controller_edit",
             "runtime_stats",
+            "batch_execute",
+            "ui_create",
+            "rect_transform_get",
+            "rect_transform_set",
+            "render_settings_get",
+            "render_settings_set",
+            "sprite_slice_set",
+            "tilemap_create",
+            "tilemap_set_tiles",
+            "tilemap_get_tiles",
         ):
             assert required_superpower in tool_names, f"Missing tool {required_superpower} from tools/list"
         resources = client.request("resources/list")["resources"]
@@ -1063,6 +1145,274 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert edit_stats["phase"] == "edit" and edit_stats["isPlaying"] is False
         assert edit_stats["managedHeapMb"] > 0
 
+        # ── Sections 11-14: Batch Execution, uGUI/RectTransform, RenderSettings, 2D Sprites & Tilemaps ──
+        print("[6b/10] Testing batch_execute, uGUI/RectTransform, RenderSettings, sprite_slice_set, and tilemap_*...")
+
+        # 1. batch_execute guards: recursive batch_execute & disallowed session_close fail cleanly with zero mutations.
+        rec_err = client.call_tool(
+            "batch_execute",
+            {"operations": [{"tool": "batch_execute", "arguments": {"operations": []}}]},
+            expect_error=True,
+        )
+        assert rec_err["code"] == "recursive_batch", f"Expected recursive_batch, got {rec_err}"
+
+        close_err = client.call_tool(
+            "batch_execute",
+            {"operations": [{"tool": "session_close", "arguments": {"discard": True}}]},
+            expect_error=True,
+        )
+        assert close_err["code"] == "disallowed_in_batch", f"Expected disallowed_in_batch, got {close_err}"
+
+        # 2. batch_execute stopOnError: true stops at failed step and reports failedIndex.
+        stop_batch = client.call_tool(
+            "batch_execute",
+            {
+                "stopOnError": True,
+                "operations": [
+                    {"tool": "gameobject_create", "arguments": {"name": "BatchTempBeforeFail"}},
+                    {"tool": "transform_get", "arguments": {"id": "go:999999:1"}},
+                    {"tool": "gameobject_create", "arguments": {"name": "BatchTempSkipped"}},
+                ],
+            },
+        )
+        assert stop_batch["ok"] is False and stop_batch["stoppedOnError"] is True
+        assert stop_batch["failedIndex"] == 1 and stop_batch["completed"] == 2
+        assert client.call_tool("scene_find", {"name": "BatchTempSkipped", "matchMode": "exact"})["total"] == 0
+        client.call_tool("gameobject_delete", {"id": stop_batch["results"][0]["result"]["id"]})
+
+        # 3. sprite_slice_set: Multiple grid slice (64x32 -> 8 x 16x16 sprites) + Single sprite mode.
+        sliced = client.call_tool(
+            "sprite_slice_set",
+            {
+                "path": "Assets/Art/tilesheet.png",
+                "mode": "Multiple",
+                "pixelsPerUnit": 16,
+                "filterMode": "Point",
+                "grid": {"cellWidth": 16, "cellHeight": 16, "namePrefix": "tile"},
+            },
+        )
+        assert sliced["mode"] == "Multiple" and sliced["spriteCount"] == 8, f"Unexpected slice result: {sliced}"
+        sprite_names = [s["name"] for s in sliced["sprites"]]
+        assert sprite_names[:2] == ["tile_0", "tile_1"], f"Unexpected sprite names: {sprite_names}"
+
+        single_icon = client.call_tool(
+            "sprite_slice_set",
+            {
+                "path": "Assets/Art/icon.png",
+                "mode": "Single",
+                "pixelsPerUnit": 32,
+                "filterMode": "Point",
+                "pivot": [0.5, 0.5],
+            },
+        )
+        assert single_icon["mode"] == "Single" and single_icon["spriteCount"] == 1
+
+        # 4. batch_execute with grouped Undo + $0.id / $prev.id interpolation: verify single Undo reverts entire batch!
+        undo_batch = client.call_tool(
+            "batch_execute",
+            {
+                "undoGroupName": "BuildThrowawayHud",
+                "operations": [
+                    {"tool": "ui_create", "arguments": {"kind": "canvas", "name": "ThrowawayCanvas"}},
+                    {"tool": "ui_create", "arguments": {"kind": "panel", "name": "ThrowawayPanel", "parentId": "$0.id"}},
+                    {"tool": "ui_create", "arguments": {"kind": "button", "name": "ThrowawayBtn", "parentId": "$prev.id", "text": "Temp"}},
+                ],
+            },
+        )
+        assert undo_batch["ok"] is True and undo_batch["succeeded"] == 3
+        assert client.call_tool("scene_find", {"name": "ThrowawayCanvas", "matchMode": "exact"})["total"] == 1
+        assert client.call_tool("scene_find", {"name": "ThrowawayBtn", "matchMode": "exact"})["total"] == 1
+        client.call_tool("undo")
+        assert client.call_tool("scene_find", {"name": "ThrowawayCanvas", "matchMode": "exact"})["total"] == 0
+        assert client.call_tool("scene_find", {"name": "ThrowawayBtn", "matchMode": "exact"})["total"] == 0
+
+        # Create the real MainUiCanvas + TopBar + TitleText + centered ActionButton + McpUiButtonHook in ONE batch!
+        ui_batch = client.call_tool(
+            "batch_execute",
+            {
+                "undoGroupName": "BuildMainUiBatch",
+                "operations": [
+                    {
+                        "tool": "ui_create",
+                        "arguments": {
+                            "kind": "canvas",
+                            "name": "MainUiCanvas",
+                            "renderMode": "ScreenSpaceOverlay",
+                            "scaleMode": "ScaleWithScreenSize",
+                            "referenceResolution": [640, 360],
+                            "sortingOrder": 10,
+                            "ensureEventSystem": True,
+                        },
+                    },
+                    {
+                        "tool": "ui_create",
+                        "arguments": {
+                            "kind": "panel",
+                            "name": "TopBar",
+                            "parentId": "$0.id",
+                            "color": [0.1, 0.12, 0.18, 0.85],
+                            "preset": "top_stretch",
+                            "anchoredPosition": [0, 0],
+                            "sizeDelta": [0, 48],
+                        },
+                    },
+                    {
+                        "tool": "ui_create",
+                        "arguments": {
+                            "kind": "text",
+                            "name": "TitleText",
+                            "parentId": "$1.id",
+                            "text": "Unbound HUD",
+                            "fontSize": 18,
+                            "color": [1, 1, 1, 1],
+                            "preset": "center",
+                            "sizeDelta": [240, 36],
+                        },
+                    },
+                    {
+                        "tool": "ui_create",
+                        "arguments": {
+                            "kind": "button",
+                            "name": "ActionButton",
+                            "parentId": "$0.id",
+                            "text": "Click Me",
+                            "fontSize": 18,
+                            "color": [0.2, 0.6, 0.9, 1.0],
+                            "textColor": [1, 1, 1, 1],
+                            "preset": "center",
+                            "anchoredPosition": [0, 0],
+                            "sizeDelta": [220, 90],
+                        },
+                    },
+                    {
+                        "tool": "component_add",
+                        "arguments": {
+                            "gameObjectId": "$prev.id",
+                            "type": "McpUiButtonHook",
+                        },
+                    },
+                ],
+            },
+        )
+        assert ui_batch["ok"] is True and ui_batch["succeeded"] == 5, f"UI batch failed: {ui_batch}"
+        hud_canvas_id = ui_batch["results"][0]["result"]["id"]
+        assert ui_batch["results"][0]["result"].get("eventSystemId"), "Expected EventSystem auto-created"
+        action_btn_id = ui_batch["results"][3]["result"]["id"]
+
+        # Test remaining UI kinds (image, slider, toggle, input_field, scroll_view, horizontal/vertical/grid layouts) & rect_transform_get/set!
+        img_ui = client.call_tool(
+            "ui_create",
+            {
+                "kind": "image",
+                "name": "IconImg",
+                "parentId": hud_canvas_id,
+                "spritePath": "Assets/Art/icon.png",
+                "preset": "top_left",
+                "anchoredPosition": [20, -20],
+                "sizeDelta": [32, 32],
+            },
+        )
+        rt_read = client.call_tool("rect_transform_get", {"id": img_ui["id"]})
+        assert abs(rt_read["anchorMin"][0] - 0.0) < 1e-3 and abs(rt_read["anchorMin"][1] - 1.0) < 1e-3
+        rt_updated = client.call_tool(
+            "rect_transform_set",
+            {"id": img_ui["id"], "preset": "bottom_right", "anchoredPosition": [-16, 16], "sizeDelta": [40, 40]},
+        )
+        assert abs(rt_updated["anchorMax"][0] - 1.0) < 1e-3 and abs(rt_updated["sizeDelta"][0] - 40.0) < 1e-3
+
+        for extra_ui_args in (
+            {"kind": "slider", "name": "VolumeSlider", "parentId": hud_canvas_id, "minValue": 0, "maxValue": 100, "value": 50, "wholeNumbers": True, "preset": "bottom_left", "anchoredPosition": [100, 30]},
+            {"kind": "toggle", "name": "MuteToggle", "parentId": hud_canvas_id, "text": "Mute", "isOn": False, "preset": "bottom_left", "anchoredPosition": [100, 65]},
+            {"kind": "input_field", "name": "NameField", "parentId": hud_canvas_id, "placeholder": "Enter name...", "preset": "bottom_center", "anchoredPosition": [0, 28]},
+            {"kind": "scroll_view", "name": "LogScroll", "parentId": hud_canvas_id, "preset": "middle_right", "anchoredPosition": [-100, 0], "sizeDelta": [160, 120]},
+            {"kind": "horizontal_layout", "name": "HRow", "parentId": hud_canvas_id, "spacing": 8, "padding": [4, 4, 4, 4], "childAlignment": "MiddleCenter"},
+            {"kind": "vertical_layout", "name": "VCol", "parentId": hud_canvas_id, "spacing": 6, "childControlWidth": True, "childForceExpandHeight": False},
+            {"kind": "grid_layout", "name": "ItemGrid", "parentId": hud_canvas_id, "cellSize": [48, 48], "spacing": [4, 4], "constraint": "FixedColumnCount", "constraintCount": 3},
+        ):
+            created_ui = client.call_tool("ui_create", extra_ui_args)
+            assert created_ui["kind"] == extra_ui_args["kind"]
+
+        # 5. render_settings_get / render_settings_set (ambient, fog, skybox, explicit sun) + YAML persistence!
+        dir_lights = client.call_tool("scene_find", {"componentType": "Light"})
+        sun_handle = dir_lights["results"][0]["id"]
+        sky_mat = client.call_tool("asset_create", {"kind": "material", "path": "Assets/Materials/TestSky.mat", "shader": "Skybox/Procedural"})
+        assert sky_mat["path"] == "Assets/Materials/TestSky.mat"
+        rs_after = client.call_tool(
+            "render_settings_set",
+            {
+                "ambientMode": "Trilight",
+                "ambientSkyColor": [0.25, 0.35, 0.55, 1.0],
+                "ambientEquatorColor": [0.18, 0.22, 0.28, 1.0],
+                "ambientGroundColor": [0.08, 0.07, 0.06, 1.0],
+                "ambientIntensity": 1.2,
+                "fog": True,
+                "fogMode": "Linear",
+                "fogColor": [0.6, 0.7, 0.8, 1.0],
+                "fogStartDistance": 12.0,
+                "fogEndDistance": 140.0,
+                "skybox": "Assets/Materials/TestSky.mat",
+                "sun": sun_handle,
+            },
+        )
+        assert rs_after["ambientMode"] == "Trilight" and rs_after["fog"] is True
+        assert rs_after["skybox"]["assetPath"] == "Assets/Materials/TestSky.mat"
+        assert rs_after["sun"]["isExplicit"] is True
+        rs_get = client.call_tool("render_settings_get")
+        assert abs(rs_get["fogEndDistance"] - 140.0) < 1e-3
+
+        # 6. tilemap_create, tilemap_set_tiles (spritePath auto-Tile creation + tilePath + clear), tilemap_get_tiles!
+        tm_created = client.call_tool(
+            "tilemap_create",
+            {
+                "name": "GroundTiles",
+                "gridName": "LevelGrid",
+                "cellSize": [1, 1, 0],
+                "sortingOrder": 1,
+                "addCollider": True,
+            },
+        )
+        tm_id = tm_created["tilemapId"]
+        paint_res = client.call_tool(
+            "tilemap_set_tiles",
+            {
+                "id": tm_id,
+                "tiles": [
+                    {"position": [0, 0, 0], "spritePath": "Assets/Art/tilesheet.png:tile_0", "tileAssetPath": "Assets/Art/Tiles/Grass.asset"},
+                    {"position": [1, 0, 0], "spritePath": "Assets/Art/tilesheet.png:tile_1", "tileAssetPath": "Assets/Art/Tiles/Dirt.asset"},
+                    {"position": [2, 0, 0], "spritePath": "Assets/Art/tilesheet.png:tile_0", "tileAssetPath": "Assets/Art/Tiles/Grass.asset", "color": [0.8, 1.0, 0.8, 1.0]},
+                    {"position": [3, 0, 0], "spritePath": "Assets/Art/tilesheet.png:tile_2"},
+                ],
+            },
+        )
+        assert paint_res["paintedCount"] == 4 and paint_res["totalTiles"] == 4
+        assert "Assets/Art/Tiles/Grass.asset" in paint_res["createdTileAssets"]
+
+        # Paint using explicit tilePath & clear one tile!
+        paint_res2 = client.call_tool(
+            "tilemap_set_tiles",
+            {
+                "id": tm_id,
+                "tiles": [
+                    {"position": [0, 1, 0], "tilePath": "Assets/Art/Tiles/Grass.asset"},
+                    {"position": [3, 0, 0], "clear": True},
+                ],
+            },
+        )
+        assert paint_res2["paintedCount"] == 1 and paint_res2["clearedCount"] == 1 and paint_res2["totalTiles"] == 4
+
+        got_tiles = client.call_tool("tilemap_get_tiles", {"id": tm_id})
+        assert got_tiles["totalTiles"] == 4
+        assert any(t["position"] == [0, 1, 0] and t["tilePath"] == "Assets/Art/Tiles/Grass.asset" for t in got_tiles["tiles"])
+        got_filtered = client.call_tool("tilemap_get_tiles", {"id": tm_id, "bounds": {"min": [0, 1], "max": [1, 1]}})
+        assert got_filtered["totalTiles"] == 1
+
+        # Save scene and verify RenderSettings + Tilemap + Canvas YAML are persisted cleanly on disk!
+        client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
+        main_scene_yaml = (project_dir / "Assets/Scenes/Main.unity").read_text(encoding="utf-8")
+        assert "m_Fog: 1" in main_scene_yaml and "m_LinearFogEnd: 140" in main_scene_yaml
+        assert "m_Tiles:" in main_scene_yaml and "first: {x: 0, y: 1, z: 0}" in main_scene_yaml
+        assert "MainUiCanvas" in main_scene_yaml and "ActionButton" in main_scene_yaml
+
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
         print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")
         marker = client.call_tool(
@@ -1095,6 +1445,14 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             {"kind": "console_log", "pattern": "MCP_SPACE_PRESSED", "timeoutMs": 5000, "maxFrames": 60},
         )
         assert wait_log["matched"] is True
+
+        # Click the centered uGUI ActionButton via input_mouse and verify Button.onClick fires!
+        client.call_tool("input_mouse", {"action": "click", "button": 0, "x": 320, "y": 180})
+        wait_btn = client.call_tool(
+            "wait_for",
+            {"kind": "console_log", "pattern": "MCP_UI_BUTTON_CLICKED", "timeoutMs": 5000, "maxFrames": 60},
+        )
+        assert wait_btn["matched"] is True, "Expected uGUI ActionButton onClick to fire from input_mouse click"
 
         # Test Pause, Step, Resume, WaitFrames, runtime_stats in Play mode, and runtime-only mutation
         play_stats = client.call_tool("runtime_stats")
