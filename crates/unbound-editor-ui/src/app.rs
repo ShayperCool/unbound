@@ -1,0 +1,1582 @@
+//! Top-level native Rust GPU Editor host (`EditorApp`) implementing `unbound_app::overlay::EditorOverlay`.
+
+use crate::{
+    bridge::{EditorBridge, GuiToolResponse, RequestTag},
+    imgui_stream::{self, GuiStreamSnapshot},
+    layout::{EditorDockLayout, EditorTab},
+    panels,
+    shortcuts::{self, ShortcutAction},
+    state::{
+        ActiveViewportKind, AssetEntry, ComponentSummary, CustomWindowEntry, DynamicMenuItem,
+        EditorState, EditorTool, GameObjectNode, PivotSpace, PrefabOverrideEntry,
+        PrefabOverridesData, ProfilerSample, SceneTree, SerializedProp, TransformData,
+    },
+    theme::ThemePreset,
+};
+use egui_dock::{DockArea, TabViewer};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use unbound_app::overlay::{
+    EditorOverlay, OverlayRenderContext, OverlayViewportRouting, ViewportBlitter,
+};
+use unbound_mcp::ToolOutput;
+use winit::{event::WindowEvent, window::Window};
+
+struct ViewportGpuTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    egui_id: egui::TextureId,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+}
+
+/// Native GPU Editor GUI hosted on top of `unbound-app` and wired to `EditSession` via [`EditorBridge`].
+pub struct EditorApp {
+    ctx: egui::Context,
+    winit_state: Option<egui_winit::State>,
+    renderer: Option<egui_wgpu::Renderer>,
+    viewport_target: Option<ViewportGpuTarget>,
+    state: EditorState,
+    layout: EditorDockLayout,
+    bridge: Arc<EditorBridge>,
+    response_scratch: Vec<GuiToolResponse>,
+    last_runtime_stats_poll: Instant,
+    last_scene_window_mode: ActiveViewportKind,
+    rmb_held: bool,
+    frame_counter: u64,
+}
+
+impl EditorApp {
+    pub fn new(bridge: Arc<EditorBridge>, initial_theme: ThemePreset) -> Self {
+        let ctx = egui::Context::default();
+        let state = EditorState::new(initial_theme);
+        state.theme.apply_to_egui(&ctx);
+        let now = Instant::now();
+        Self {
+            ctx,
+            winit_state: None,
+            renderer: None,
+            viewport_target: None,
+            state,
+            layout: EditorDockLayout::new(),
+            bridge,
+            response_scratch: Vec::with_capacity(32),
+            last_runtime_stats_poll: now - Duration::from_secs(5),
+            last_scene_window_mode: ActiveViewportKind::Scene,
+            rmb_held: false,
+            frame_counter: 0,
+        }
+    }
+
+    fn ensure_viewport_target(
+        &mut self,
+        device: &wgpu::Device,
+        desired_size: (u32, u32),
+    ) -> Option<(
+        &wgpu::TextureView,
+        (u32, u32),
+        wgpu::TextureFormat,
+        egui::TextureId,
+    )> {
+        let renderer = self.renderer.as_mut()?;
+        let w = desired_size.0.clamp(64, 4096);
+        let h = desired_size.1.clamp(64, 4096);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let needs_recreate = self
+            .viewport_target
+            .as_ref()
+            .is_none_or(|t| t.size != (w, h) || t.format != format);
+
+        if needs_recreate {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unbound editor viewport target"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            if let Some(existing) = self.viewport_target.as_mut() {
+                renderer.update_egui_texture_from_wgpu_texture(
+                    device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                    existing.egui_id,
+                );
+                existing.texture = texture;
+                existing.view = view;
+                existing.size = (w, h);
+                existing.format = format;
+            } else {
+                let egui_id =
+                    renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear);
+                self.viewport_target = Some(ViewportGpuTarget {
+                    texture,
+                    view,
+                    egui_id,
+                    size: (w, h),
+                    format,
+                });
+            }
+        }
+
+        let target = self.viewport_target.as_ref()?;
+        Some((&target.view, target.size, target.format, target.egui_id))
+    }
+
+    fn sync_from_shared_and_bridge(&mut self) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let now = Instant::now();
+        let dt_ms = now
+            .saturating_duration_since(self.state.last_frame_instant)
+            .as_secs_f32()
+            * 1000.0;
+        self.state.last_frame_instant = now;
+        if dt_ms > 0.05 && dt_ms < 500.0 {
+            self.state.frame_ms_smoothed = self.state.frame_ms_smoothed * 0.9 + dt_ms * 0.1;
+            self.state.fps_smoothed = (1000.0 / self.state.frame_ms_smoothed.max(0.1)).min(999.0);
+        }
+
+        // 1. Read live engine StatusSnapshot from SharedState (cheap RwLock clone).
+        let snap = self.bridge.shared().snapshot();
+        let gen_changed = snap.session_generation != self.state.last_seen_generation;
+        if gen_changed {
+            self.state.last_seen_generation = snap.session_generation;
+            self.state.hierarchy_dirty = true;
+            self.state.inspector_dirty = true;
+            self.state.dynamic_menus_dirty = true;
+        }
+
+        // Sync editor camera telemetry, tool, pivot space, and selection from status snapshot.
+        self.state.active_tool = EditorTool::from_mcp_str(&snap.editor_tool);
+        self.state.pivot_space = PivotSpace::from_mcp_str(&snap.pivot_space);
+        if let Some(cam) = snap.editor_camera.as_object() {
+            if let Some(pos) = cam.get("position") {
+                self.state.scene_cam_pos = parse_vec3(pos, self.state.scene_cam_pos);
+            }
+            if let Some(euler) = cam.get("eulerAngles") {
+                self.state.scene_cam_euler = parse_vec3(euler, self.state.scene_cam_euler);
+            }
+            if let Some(pivot) = cam.get("pivot") {
+                self.state.scene_cam_pivot = parse_vec3(pivot, self.state.scene_cam_pivot);
+            }
+            if let Some(fov) = cam.get("fov").and_then(|v| v.as_f64()) {
+                self.state.scene_fov = fov as f32;
+            }
+            if let Some(ortho) = cam.get("orthographic").and_then(|v| v.as_bool()) {
+                self.state.scene_orthographic = ortho;
+            }
+            if let Some(grid) = cam.get("showGrid").and_then(|v| v.as_bool()) {
+                self.state.scene_show_grid = grid;
+            }
+            if let Some(gizmos) = cam.get("showGizmos").and_then(|v| v.as_bool()) {
+                self.state.scene_show_gizmos = gizmos;
+            }
+        }
+        if snap.selected_ids != self.state.selected_ids
+            || snap.active_selection_id != self.state.active_selection_id
+        {
+            self.state.selected_ids = snap.selected_ids.clone();
+            self.state.active_selection_id = snap.active_selection_id.clone();
+            if self.state.active_selection_id.is_some() {
+                self.state.selected_asset_path = None;
+            }
+            self.state.inspector_dirty = true;
+        }
+        self.state.status = snap;
+
+        // 2. Sync Console directly from SharedState (only when latest_seq changes — zero JSON!).
+        let latest_seq = self.bridge.shared().latest_console_seq();
+        self.state.console_counts = self.bridge.shared().console_counts();
+        if latest_seq != self.state.console_last_seq
+            || (self.state.console_counts.total == 0 && !self.state.console_entries.is_empty())
+        {
+            self.state.console_last_seq = latest_seq;
+            if let Ok(res) = self
+                .bridge
+                .shared()
+                .console_read(None, None, false, 0, 2000)
+            {
+                self.state.console_entries = res.entries;
+            }
+        }
+
+        // 3. Drain completed tool responses from EditSession.
+        self.response_scratch.clear();
+        self.bridge.drain_responses(&mut self.response_scratch);
+        let responses = std::mem::take(&mut self.response_scratch);
+        for resp in responses {
+            self.apply_response(resp);
+        }
+
+        // 4. Trigger dirty refreshes (event-driven by mutation_revision, asset_revision, or throttled Play tick).
+        let mut_rev = self.bridge.mutation_revision();
+        if mut_rev != self.state.last_seen_mutation_rev {
+            self.state.last_seen_mutation_rev = mut_rev;
+            self.state.hierarchy_dirty = true;
+            self.state.inspector_dirty = true;
+        }
+        let asset_rev = self.bridge.asset_revision();
+        if asset_rev != self.state.last_seen_asset_rev {
+            self.state.last_seen_asset_rev = asset_rev;
+            self.state.assets_dirty = true;
+        }
+
+        if self.state.status.is_playing
+            && !self.state.status.is_paused
+            && self.state.last_play_refresh.elapsed() >= Duration::from_millis(250)
+        {
+            self.state.last_play_refresh = now;
+            self.state.hierarchy_dirty = true;
+            self.state.inspector_dirty = true;
+        }
+
+        if self.state.hierarchy_dirty {
+            self.state.hierarchy_dirty = false;
+            self.bridge.request(
+                "scene_hierarchy",
+                json!({ "includeComponents": true }),
+                RequestTag::Hierarchy,
+            );
+        }
+
+        if self.state.assets_dirty {
+            self.state.assets_dirty = false;
+            self.bridge.request(
+                "asset_list",
+                json!({ "folder": "", "limit": 5000 }),
+                RequestTag::AssetList,
+            );
+        }
+
+        if self.state.settings_dirty {
+            self.state.settings_dirty = false;
+            self.bridge
+                .request("tags_layers_get", json!({}), RequestTag::TagsLayers);
+            self.bridge
+                .request("render_settings_get", json!({}), RequestTag::RenderSettings);
+            self.bridge.request(
+                "physics_settings_get",
+                json!({}),
+                RequestTag::PhysicsSettings,
+            );
+            self.bridge
+                .request("build_settings_get", json!({}), RequestTag::BuildSettings);
+            self.bridge.request(
+                "quality_settings_get",
+                json!({}),
+                RequestTag::QualitySettings,
+            );
+            self.bridge
+                .request("player_settings_get", json!({}), RequestTag::PlayerSettings);
+            self.bridge
+                .request("packages_list", json!({}), RequestTag::PackagesList);
+        }
+
+        if self.state.dynamic_menus_dirty {
+            self.state.dynamic_menus_dirty = false;
+            self.bridge.request(
+                "menu_list",
+                json!({ "includeDisabled": true }),
+                RequestTag::DynamicMenus,
+            );
+        }
+
+        if self.state.inspector_dirty {
+            self.state.inspector_dirty = false;
+            self.request_inspector_refresh();
+        }
+
+        // Poll custom EditorWindows cleanly at 4 Hz.
+        if self.state.last_custom_window_poll.elapsed() >= Duration::from_millis(250) {
+            self.state.last_custom_window_poll = now;
+            self.bridge.request(
+                "_editor_gui_windows",
+                json!({}),
+                RequestTag::CustomWindowsList,
+            );
+        }
+
+        // Poll runtime stats at 4 Hz when Profiler / Frame Debugger / Game Stats are active.
+        if self.last_runtime_stats_poll.elapsed() >= Duration::from_millis(250) {
+            self.last_runtime_stats_poll = now;
+            if self.state.profiler_recording
+                || self.state.game_show_stats
+                || self.state.frame_debugger_enabled
+            {
+                self.bridge
+                    .request("runtime_stats", json!({}), RequestTag::RuntimeStats);
+            }
+        }
+
+        // Keep Scene/Game viewport rendering synced in Edit mode when switching tabs.
+        if !self.state.status.is_playing
+            && self.state.active_viewport_kind != self.last_scene_window_mode
+        {
+            self.last_scene_window_mode = self.state.active_viewport_kind;
+            let mode = match self.state.active_viewport_kind {
+                ActiveViewportKind::Scene => "scene",
+                ActiveViewportKind::Game => "game",
+            };
+            self.bridge.request(
+                "editor_camera_set",
+                json!({ "viewportMode": mode }),
+                RequestTag::Action {
+                    label: "Switch Viewport".into(),
+                    refresh_hierarchy: false,
+                    refresh_inspector: false,
+                    refresh_assets: false,
+                },
+            );
+        }
+    }
+
+    fn request_inspector_refresh(&mut self) {
+        if let Some(go_id) = self.state.effective_inspected_go_id().map(str::to_string) {
+            self.bridge.request(
+                "transform_get",
+                json!({ "id": go_id }),
+                RequestTag::InspectorTransform {
+                    go_id: go_id.clone(),
+                },
+            );
+            if let Some(node) = self.state.find_gameobject(&go_id).cloned() {
+                if node.is_prefab_instance {
+                    self.bridge.request(
+                        "prefab_overrides_get",
+                        json!({ "id": go_id }),
+                        RequestTag::PrefabOverrides {
+                            go_id: go_id.clone(),
+                        },
+                    );
+                } else {
+                    self.state.inspected_prefab_overrides = None;
+                }
+                for comp in &node.components {
+                    if comp.short_name == "Transform" {
+                        continue;
+                    }
+                    self.bridge.request(
+                        "property_get",
+                        json!({ "targetId": comp.id }),
+                        RequestTag::InspectorProps {
+                            go_id: go_id.clone(),
+                            comp_id: comp.id.clone(),
+                        },
+                    );
+                    self.bridge.request(
+                        "_editor_gui_inspector",
+                        json!({ "targetId": comp.id }),
+                        RequestTag::InspectorCustomGui {
+                            go_id: go_id.clone(),
+                            comp_id: comp.id.clone(),
+                        },
+                    );
+                }
+            }
+        } else if let Some(asset_path) = self.state.selected_asset_path.clone() {
+            if self.state.inspected_asset_path.as_deref() != Some(asset_path.as_str()) {
+                self.state.inspected_asset_path = Some(asset_path.clone());
+                self.state.inspected_asset_info = None;
+                self.state.inspected_asset_props.clear();
+            }
+            self.bridge.request(
+                "asset_info",
+                json!({ "path": asset_path }),
+                RequestTag::AssetInfo {
+                    path: asset_path.clone(),
+                },
+            );
+            self.bridge.request(
+                "asset_property_get",
+                json!({ "path": asset_path }),
+                RequestTag::AssetProps { path: asset_path },
+            );
+        }
+    }
+
+    fn apply_response(&mut self, resp: GuiToolResponse) {
+        let val = match resp.output {
+            ToolOutput::Json(v) => v,
+            ToolOutput::Error { message, .. } => {
+                // Non-fatal custom GUI probes on older/unsupported components stay silent.
+                if !matches!(
+                    resp.tag,
+                    RequestTag::InspectorCustomGui { .. }
+                        | RequestTag::CustomWindowsList
+                        | RequestTag::CustomWindowRender { .. }
+                        | RequestTag::AssetProps { .. }
+                ) {
+                    self.state.toast(format!("{}: {message}", resp.tool));
+                }
+                return;
+            }
+            ToolOutput::Image { .. } => return,
+        };
+
+        match resp.tag {
+            RequestTag::Hierarchy => {
+                let was_empty = self.state.scenes.is_empty();
+                self.state.scenes = parse_scenes(&val);
+                if was_empty {
+                    // Auto-expand root objects that have children on first load for immediate clarity.
+                    for s in &self.state.scenes {
+                        for root in &s.roots {
+                            if !root.children.is_empty() {
+                                self.state.hierarchy_expanded.insert(root.id.clone());
+                            }
+                        }
+                    }
+                    // Auto-select the first root object if nothing is selected yet.
+                    if self.state.active_selection_id.is_none()
+                        && let Some(first) = self.state.scenes.first().and_then(|s| s.roots.first())
+                    {
+                        self.state.active_selection_id = Some(first.id.clone());
+                        self.state.selected_ids = vec![first.id.clone()];
+                        self.bridge.mutate(
+                            "editor_selection_set",
+                            json!({ "id": first.id }),
+                            "Select Initial Object",
+                            false,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                self.state.inspector_dirty = true;
+            }
+            RequestTag::InspectorTransform { go_id } => {
+                self.state.inspected_transform = Some(TransformData {
+                    go_id,
+                    local_position: parse_vec3(
+                        val.get("localPosition").unwrap_or(&Value::Null),
+                        [0.0; 3],
+                    ),
+                    local_euler_angles: parse_vec3(
+                        val.get("localEulerAngles").unwrap_or(&Value::Null),
+                        [0.0; 3],
+                    ),
+                    local_scale: parse_vec3(
+                        val.get("localScale").unwrap_or(&Value::Null),
+                        [1.0; 3],
+                    ),
+                    world_position: parse_vec3(
+                        val.get("position").unwrap_or(&Value::Null),
+                        [0.0; 3],
+                    ),
+                    world_euler_angles: parse_vec3(
+                        val.get("eulerAngles").unwrap_or(&Value::Null),
+                        [0.0; 3],
+                    ),
+                });
+            }
+            RequestTag::InspectorProps { comp_id, .. } => {
+                let props = parse_serialized_props(&val);
+                self.state.inspected_component_props.insert(comp_id, props);
+            }
+            RequestTag::InspectorCustomGui { comp_id, .. } => {
+                if let Ok(stream) = serde_json::from_value::<GuiStreamSnapshot>(val) {
+                    if stream.has_custom_editor {
+                        self.state.inspected_custom_gui.insert(comp_id, stream);
+                    } else {
+                        self.state.inspected_custom_gui.remove(&comp_id);
+                    }
+                }
+            }
+            RequestTag::PrefabOverrides { go_id } => {
+                self.state.inspected_prefab_overrides = Some(parse_prefab_overrides(go_id, &val));
+            }
+            RequestTag::AssetList => {
+                self.state.assets = parse_assets(&val);
+                if self.state.animation_clip_path.is_empty()
+                    && let Some(clip) = self.state.assets.iter().find(|a| a.path.ends_with(".anim"))
+                {
+                    self.state.animation_clip_path = clip.path.clone();
+                }
+                if self.state.animator_controller_path.is_empty()
+                    && let Some(ctrl) = self
+                        .state
+                        .assets
+                        .iter()
+                        .find(|a| a.path.ends_with(".controller"))
+                {
+                    self.state.animator_controller_path = ctrl.path.clone();
+                }
+            }
+            RequestTag::AssetInfo { path } => {
+                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
+                    self.state.inspected_asset_info = Some(val);
+                }
+            }
+            RequestTag::AssetProps { path } => {
+                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
+                    self.state.inspected_asset_props = parse_serialized_props(&val);
+                }
+            }
+            RequestTag::TagsLayers => self.state.tags_layers_raw = val,
+            RequestTag::PhysicsSettings => self.state.physics_settings_raw = val,
+            RequestTag::BuildSettings => self.state.build_settings_raw = val,
+            RequestTag::QualitySettings => self.state.quality_settings_raw = val,
+            RequestTag::PlayerSettings => self.state.player_settings_raw = val,
+            RequestTag::RenderSettings => self.state.render_settings_raw = val,
+            RequestTag::PackagesList => self.state.packages_raw = val,
+            RequestTag::SceneValidate => self.state.validation_report_raw = val,
+            RequestTag::RuntimeStats => {
+                let draw_calls = val
+                    .get("rendering")
+                    .and_then(|r| r.get("drawCalls"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let set_pass_calls = val
+                    .get("rendering")
+                    .and_then(|r| r.get("setPassCalls"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let triangles = val
+                    .get("rendering")
+                    .and_then(|r| r.get("triangles"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let mem_mb = val
+                    .get("memory")
+                    .and_then(|m| m.get("totalAllocatedMb"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32;
+                if self.state.profiler_recording {
+                    if self.state.profiler_history.len() >= 240 {
+                        self.state.profiler_history.pop_front();
+                    }
+                    self.state.profiler_history.push_back(ProfilerSample {
+                        fps: self.state.fps_smoothed,
+                        frame_ms: self.state.frame_ms_smoothed,
+                        ui_ms: self.state.ui_ms_smoothed,
+                        draw_calls,
+                        set_pass_calls,
+                        triangles,
+                        memory_mb: mem_mb,
+                    });
+                }
+                self.state.runtime_stats_raw = val;
+            }
+            RequestTag::AnimationClip { .. } => self.state.animation_clip_raw = val,
+            RequestTag::AnimatorController { .. } => self.state.animator_controller_raw = val,
+            RequestTag::DynamicMenus => {
+                self.state.dynamic_menus = parse_dynamic_menus(&val);
+            }
+            RequestTag::CustomWindowsList => {
+                if let Some(arr) = val.get("windows").and_then(|v| v.as_array()) {
+                    let mut live_ids = HashSet::new();
+                    for item in arr {
+                        let Some(window_id) = item.get("windowId").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let title = item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("EditorWindow")
+                            .to_string();
+                        let type_name = item
+                            .get("typeName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        live_ids.insert(window_id.to_string());
+                        let is_new = !self
+                            .state
+                            .custom_windows
+                            .iter()
+                            .any(|w| w.window_id == window_id);
+                        if is_new {
+                            self.state.custom_windows.push(CustomWindowEntry {
+                                window_id: window_id.to_string(),
+                                type_name,
+                                title: title.clone(),
+                                stream: GuiStreamSnapshot::default(),
+                            });
+                            self.layout.focus_or_open(EditorTab::CustomWindow {
+                                window_id: window_id.to_string(),
+                                title,
+                            });
+                        }
+                        self.bridge.request(
+                            "_editor_gui_window_render",
+                            json!({ "windowId": window_id }),
+                            RequestTag::CustomWindowRender {
+                                window_id: window_id.to_string(),
+                            },
+                        );
+                    }
+                    let removed: Vec<String> = self
+                        .state
+                        .custom_windows
+                        .iter()
+                        .filter(|w| !live_ids.contains(&w.window_id))
+                        .map(|w| w.window_id.clone())
+                        .collect();
+                    for rid in removed {
+                        self.layout.close_custom_window(&rid);
+                    }
+                    self.state
+                        .custom_windows
+                        .retain(|w| live_ids.contains(&w.window_id));
+                }
+            }
+            RequestTag::CustomWindowRender { window_id } => {
+                if let Ok(stream) = serde_json::from_value::<GuiStreamSnapshot>(val)
+                    && let Some(entry) = self
+                        .state
+                        .custom_windows
+                        .iter_mut()
+                        .find(|w| w.window_id == window_id)
+                {
+                    if !stream.title.is_empty() {
+                        entry.title = stream.title.clone();
+                    }
+                    entry.stream = stream;
+                }
+            }
+            RequestTag::ObjectPickerSearch { query_id } => {
+                if let Some(picker) = self.state.object_picker.as_mut()
+                    && picker.query_id == query_id
+                {
+                    picker.results = parse_assets(&val);
+                }
+            }
+            RequestTag::ScenePickRaycast => {
+                if let Some(hit_id) = val
+                    .get("hits")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|h| h.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    self.bridge.mutate(
+                        "editor_selection_set",
+                        json!({ "id": hit_id }),
+                        "Select Hit Object",
+                        false,
+                        true,
+                        false,
+                    );
+                }
+            }
+            RequestTag::Action {
+                refresh_hierarchy,
+                refresh_inspector,
+                refresh_assets,
+                ..
+            } => {
+                if refresh_hierarchy {
+                    self.state.hierarchy_dirty = true;
+                }
+                if refresh_inspector {
+                    self.state.inspector_dirty = true;
+                }
+                if refresh_assets {
+                    self.state.assets_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn execute_shortcuts(&mut self, actions: Vec<ShortcutAction>) {
+        for action in actions {
+            match action {
+                ShortcutAction::SetTool(tool) => {
+                    self.state.active_tool = tool;
+                    self.bridge.mutate(
+                        "editor_tool_set",
+                        json!({ "tool": tool.as_mcp_str() }),
+                        "Set Tool",
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                ShortcutAction::TogglePivotMode => {
+                    self.state.pivot_mode = self.state.pivot_mode.toggle();
+                }
+                ShortcutAction::TogglePivotSpace => {
+                    self.state.pivot_space = self.state.pivot_space.toggle();
+                    self.bridge.mutate(
+                        "editor_tool_set",
+                        json!({ "pivotSpace": self.state.pivot_space.as_mcp_str() }),
+                        "Toggle Pivot Space",
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                ShortcutAction::FrameSelected => {
+                    if let Some(id) = self.state.active_selection_id.clone() {
+                        self.bridge.mutate(
+                            "editor_camera_focus",
+                            json!({ "targetId": id }),
+                            "Frame Selected",
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                }
+                ShortcutAction::ToggleLockToSelected => {
+                    self.state.scene_lock_to_selected = !self.state.scene_lock_to_selected;
+                    if self.state.scene_lock_to_selected
+                        && let Some(id) = self.state.active_selection_id.clone()
+                    {
+                        self.bridge.mutate(
+                            "editor_camera_focus",
+                            json!({ "targetId": id }),
+                            "Lock to Selected",
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                }
+                ShortcutAction::Undo => {
+                    self.bridge
+                        .mutate("undo", json!({}), "Undo", true, true, false);
+                }
+                ShortcutAction::Redo => {
+                    self.bridge
+                        .mutate("redo", json!({}), "Redo", true, true, false);
+                }
+                ShortcutAction::SaveScene => {
+                    self.bridge.mutate(
+                        "scene_save_all",
+                        json!({}),
+                        "Save Scene",
+                        true,
+                        false,
+                        false,
+                    );
+                    self.state.toast("Scene saved");
+                }
+                ShortcutAction::DuplicateSelected => {
+                    if let Some(id) = self.state.active_selection_id.clone() {
+                        self.bridge.mutate(
+                            "gameobject_duplicate",
+                            json!({ "id": id }),
+                            "Duplicate",
+                            true,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                ShortcutAction::DeleteSelected => {
+                    for id in self.state.selected_ids.clone() {
+                        self.bridge.mutate(
+                            "gameobject_delete",
+                            json!({ "id": id }),
+                            "Delete",
+                            true,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                ShortcutAction::RenameSelected => {
+                    if let Some(id) = self.state.active_selection_id.clone()
+                        && let Some(node) = self.state.find_gameobject(&id)
+                    {
+                        self.state.hierarchy_rename = Some((id, node.name.clone()));
+                    }
+                }
+                ShortcutAction::CreateEmpty => {
+                    let parent_id = self.state.active_selection_id.clone();
+                    let args = if let Some(pid) = parent_id {
+                        json!({ "name": "GameObject", "parentId": pid })
+                    } else {
+                        json!({ "name": "GameObject" })
+                    };
+                    self.bridge.mutate(
+                        "gameobject_create",
+                        args,
+                        "Create Empty",
+                        true,
+                        true,
+                        false,
+                    );
+                }
+                ShortcutAction::TogglePlay => {
+                    if self.state.status.is_playing {
+                        self.bridge
+                            .mutate("play_stop", json!({}), "Stop Play", true, true, false);
+                    } else {
+                        if self.state.console_clear_on_play {
+                            let _ = self.bridge.shared().console_clear();
+                        }
+                        self.bridge.mutate(
+                            "play_enter",
+                            json!({}),
+                            "Enter Play",
+                            true,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                ShortcutAction::TogglePause => {
+                    if self.state.status.is_playing {
+                        let tool = if self.state.status.is_paused {
+                            "play_resume"
+                        } else {
+                            "play_pause"
+                        };
+                        self.bridge
+                            .mutate(tool, json!({}), "Toggle Pause", false, false, false);
+                    }
+                }
+                ShortcutAction::StepFrame => {
+                    if self.state.status.is_playing {
+                        self.bridge.mutate(
+                            "play_step",
+                            json!({ "frames": 1 }),
+                            "Step",
+                            true,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                ShortcutAction::MaximizeHoveredTab => {
+                    self.layout.toggle_maximize_hovered();
+                }
+                ShortcutAction::OpenQuickSearch => {
+                    self.state.quick_search_open = !self.state.quick_search_open;
+                    self.state.quick_search_selected_idx = 0;
+                }
+            }
+        }
+    }
+
+    fn apply_pending_layout_actions(&mut self) {
+        let tabs = std::mem::take(&mut self.state.pending_open_tabs);
+        for tab in tabs {
+            self.layout.focus_or_open(tab);
+        }
+        if let Some(preset) = self.state.pending_layout_preset.take() {
+            self.layout.apply_preset(preset);
+        }
+        if self.state.pending_save_layout {
+            self.state.pending_save_layout = false;
+            match self.layout.save_to_disk() {
+                Ok(()) => self.state.toast("Layout saved"),
+                Err(err) => self.state.toast(format!("Layout save failed: {err}")),
+            }
+        }
+        if self.state.pending_reset_layout {
+            self.state.pending_reset_layout = false;
+            self.layout
+                .apply_preset(crate::layout::LayoutPreset::Default);
+            self.state.toast("Layout reset to Default");
+        }
+    }
+}
+
+struct EditorTabViewer<'a> {
+    state: &'a mut EditorState,
+    bridge: &'a EditorBridge,
+    hovered_tab: &'a mut Option<EditorTab>,
+    closed_custom_windows: &'a mut Vec<String>,
+}
+
+impl TabViewer for EditorTabViewer<'_> {
+    type Tab = EditorTab;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::NULL.with(tab.clone())
+    }
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            *self.hovered_tab = Some(tab.clone());
+        }
+        match tab {
+            EditorTab::Hierarchy => panels::hierarchy::show(ui, self.state, self.bridge),
+            EditorTab::Scene => {
+                self.state.active_viewport_kind = ActiveViewportKind::Scene;
+                panels::viewport::show_scene(ui, self.state, self.bridge);
+            }
+            EditorTab::Game => {
+                self.state.active_viewport_kind = ActiveViewportKind::Game;
+                panels::viewport::show_game(ui, self.state, self.bridge);
+            }
+            EditorTab::Inspector => panels::inspector::show(ui, self.state, self.bridge),
+            EditorTab::Project => panels::project::show(ui, self.state, self.bridge),
+            EditorTab::Console => panels::console::show(ui, self.state, self.bridge),
+            EditorTab::Search => panels::search::show_panel(ui, self.state, self.bridge),
+            EditorTab::Lighting => {
+                panels::unity_windows::show_lighting(ui, self.state, self.bridge)
+            }
+            EditorTab::LightExplorer => {
+                panels::unity_windows::show_light_explorer(ui, self.state, self.bridge)
+            }
+            EditorTab::FrameDebugger => {
+                panels::unity_windows::show_frame_debugger(ui, self.state, self.bridge)
+            }
+            EditorTab::Animation => {
+                panels::unity_windows::show_animation(ui, self.state, self.bridge)
+            }
+            EditorTab::Animator => {
+                panels::unity_windows::show_animator(ui, self.state, self.bridge)
+            }
+            EditorTab::AudioMixer => {
+                panels::unity_windows::show_audio_mixer(ui, self.state, self.bridge)
+            }
+            EditorTab::Navigation => {
+                panels::unity_windows::show_navigation(ui, self.state, self.bridge)
+            }
+            EditorTab::Profiler => {
+                panels::unity_windows::show_profiler(ui, self.state, self.bridge)
+            }
+            EditorTab::ProjectSettings => {
+                panels::project_settings::show(ui, self.state, self.bridge)
+            }
+            EditorTab::BuildSettings => {
+                panels::build_packages_validator::show_build_settings(ui, self.state, self.bridge)
+            }
+            EditorTab::PackageManager => {
+                panels::build_packages_validator::show_package_manager(ui, self.state, self.bridge)
+            }
+            EditorTab::SceneValidator => {
+                panels::build_packages_validator::show_scene_validator(ui, self.state, self.bridge)
+            }
+            EditorTab::ThemePreferences => {
+                panels::project_settings::show_theme_preferences(ui, self.state)
+            }
+            EditorTab::CustomWindow { window_id, .. } => {
+                let id_owned = window_id.clone();
+                if let Some(entry) = self
+                    .state
+                    .custom_windows
+                    .iter()
+                    .find(|w| w.window_id == id_owned)
+                    .cloned()
+                {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("custom_win_scroll", &id_owned))
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    if let Some(err) = &entry.stream.error {
+                                        ui.colored_label(self.state.theme.sem_err, err);
+                                    }
+                                    let events = imgui_stream::render_gui_stream(
+                                        ui,
+                                        &self.state.theme,
+                                        &id_owned,
+                                        &entry.stream.commands,
+                                        &mut self.state.custom_window_foldouts,
+                                    );
+                                    if !events.is_empty() {
+                                        self.bridge.mutate_tagged(
+                                            "_editor_gui_window_render",
+                                            json!({
+                                                "windowId": id_owned,
+                                                "events": events,
+                                            }),
+                                            RequestTag::CustomWindowRender {
+                                                window_id: id_owned.clone(),
+                                            },
+                                        );
+                                    }
+                                });
+                        });
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Loading EditorWindow...");
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_close(&mut self, tab: &mut Self::Tab) -> egui_dock::tab_viewer::OnCloseResponse {
+        if let EditorTab::CustomWindow { window_id, .. } = tab {
+            self.closed_custom_windows.push(window_id.clone());
+        }
+        egui_dock::tab_viewer::OnCloseResponse::Close
+    }
+
+    fn clear_background(&self, tab: &Self::Tab) -> bool {
+        !matches!(tab, EditorTab::Scene | EditorTab::Game)
+    }
+}
+
+impl EditorOverlay for EditorApp {
+    fn init(
+        &mut self,
+        window: &Window,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+    ) {
+        let viewport_id = self.ctx.viewport_id();
+        let winit_state = egui_winit::State::new(
+            self.ctx.clone(),
+            viewport_id,
+            window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let renderer = egui_wgpu::Renderer::new(
+            device,
+            surface_format,
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                dithering: false,
+                predictable_texture_filtering: false,
+            },
+        );
+        self.winit_state = Some(winit_state);
+        self.renderer = Some(renderer);
+        self.state.theme.apply_to_egui(&self.ctx);
+        self.state.theme_dirty = false;
+    }
+
+    fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        if let WindowEvent::MouseInput {
+            state,
+            button: winit::event::MouseButton::Right,
+            ..
+        } = event
+        {
+            self.rmb_held = *state == winit::event::ElementState::Pressed;
+        }
+        if let Some(ws) = self.winit_state.as_mut() {
+            let resp = ws.on_window_event(window, event);
+            resp.consumed
+        } else {
+            false
+        }
+    }
+
+    fn viewport_routing(&mut self, window: &Window) -> OverlayViewportRouting {
+        let scale = window.scale_factor().max(1.0) as f32;
+        let active_rect = match self.state.active_viewport_kind {
+            ActiveViewportKind::Scene => self.state.scene_viewport_rect,
+            ActiveViewportKind::Game => self.state.game_viewport_rect,
+        };
+        let (vp_rect_px, vp_size_px) = if let Some(r) = active_rect {
+            let w = (r.width() * scale).round().clamp(64.0, 4096.0) as u32;
+            let h = (r.height() * scale).round().clamp(64.0, 4096.0) as u32;
+            (
+                Some([r.min.x * scale, r.min.y * scale, w as f32, h as f32]),
+                (w, h),
+            )
+        } else {
+            let sz = window.inner_size();
+            (None, (sz.width.max(64), sz.height.max(64)))
+        };
+
+        let pointer_in_vp = match self.state.active_viewport_kind {
+            ActiveViewportKind::Scene => {
+                self.state.scene_viewport_hovered || self.state.viewport_pointer_dragging
+            }
+            ActiveViewportKind::Game => {
+                self.state.game_viewport_hovered || self.state.viewport_pointer_dragging
+            }
+        };
+        let modal_blocking = self.state.quick_search_open
+            || self.state.add_component_open
+            || self.state.object_picker.is_some();
+
+        let wants_kb = self.ctx.egui_wants_keyboard_input();
+        let pass_kb = !wants_kb
+            && !modal_blocking
+            && (self.state.status.is_playing
+                || self.rmb_held
+                || self.state.scene_viewport_hovered
+                || self.state.scene_viewport_focused
+                || self.state.game_viewport_focused);
+
+        OverlayViewportRouting {
+            viewport_rect_px: vp_rect_px,
+            viewport_size_px: vp_size_px,
+            pass_pointer_to_engine: pointer_in_vp && !modal_blocking,
+            pass_keyboard_to_engine: pass_kb,
+            pass_scroll_to_engine: pointer_in_vp && !modal_blocking,
+            quit_requested: self.state.quit_requested,
+        }
+    }
+
+    fn render(&mut self, ctx: &OverlayRenderContext<'_>, blitter: &mut dyn ViewportBlitter) {
+        let ui_start = Instant::now();
+        self.sync_from_shared_and_bridge();
+
+        if self.state.theme_dirty {
+            self.state.theme.apply_to_egui(&self.ctx);
+            self.state.theme_dirty = false;
+        }
+
+        // 1. Blit latest engine frame into our persistent egui viewport texture (zero alloc steady-state).
+        let scale = ctx.window.scale_factor().max(1.0) as f32;
+        let desired_vp_size = match self.state.active_viewport_kind {
+            ActiveViewportKind::Scene => self.state.scene_viewport_rect,
+            ActiveViewportKind::Game => self.state.game_viewport_rect,
+        }
+        .map(|r| {
+            (
+                (r.width() * scale).round().clamp(64.0, 4096.0) as u32,
+                (r.height() * scale).round().clamp(64.0, 4096.0) as u32,
+            )
+        })
+        .unwrap_or_else(|| {
+            if ctx.engine_frame_size.0 >= 64 && ctx.engine_frame_size.1 >= 64 {
+                ctx.engine_frame_size
+            } else {
+                (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
+            }
+        });
+
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unbound editor ui frame"),
+            });
+
+        if ctx.has_engine_frame
+            && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
+                self.ensure_viewport_target(ctx.device, desired_vp_size)
+        {
+            if blitter.blit_latest_frame(&mut encoder, vp_view, vp_size, vp_fmt) {
+                self.state.viewport_texture_id = Some(egui_id);
+                self.state.viewport_texture_size = vp_size;
+            }
+        }
+
+        // 2. Run immediate-mode egui pass.
+        let Some(ws) = self.winit_state.as_mut() else {
+            return;
+        };
+        let raw_input = ws.take_egui_input(ctx.window);
+
+        self.state.scene_viewport_rect = None;
+        self.state.game_viewport_rect = None;
+        self.state.scene_viewport_hovered = false;
+        self.state.game_viewport_hovered = false;
+
+        let mut shortcut_actions = Vec::new();
+        let mut closed_custom_windows = Vec::new();
+        let full_output = self.ctx.run_ui(raw_input, |ui| {
+            let egui_ctx = ui.ctx().clone();
+            let hier_focused = matches!(self.layout.hovered_tab, Some(EditorTab::Hierarchy));
+            shortcut_actions = shortcuts::collect_shortcuts(&egui_ctx, self.rmb_held, hier_focused);
+
+            panels::chrome::show_menu_bar(ui, &mut self.state, &mut self.layout, &self.bridge);
+            panels::chrome::show_toolbar(ui, &mut self.state, &mut self.layout, &self.bridge);
+            panels::chrome::show_status_bar(ui, &mut self.state, &mut self.layout);
+
+            let dock_style = self.state.theme.dock_style(ui.style());
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(self.state.theme.bg))
+                .show(ui, |ui| {
+                    let mut hovered_tab = None;
+                    {
+                        let mut viewer = EditorTabViewer {
+                            state: &mut self.state,
+                            bridge: &self.bridge,
+                            hovered_tab: &mut hovered_tab,
+                            closed_custom_windows: &mut closed_custom_windows,
+                        };
+                        DockArea::new(&mut self.layout.dock_state)
+                            .style(dock_style)
+                            .show_leaf_collapse_buttons(false)
+                            .show_inside(ui, &mut viewer);
+                    }
+                    if hovered_tab.is_some() {
+                        self.layout.hovered_tab = hovered_tab;
+                    }
+                });
+
+            panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
+        });
+
+        for wid in closed_custom_windows {
+            self.bridge.mutate(
+                "_editor_gui_window_close",
+                json!({ "windowId": wid }),
+                "Close EditorWindow",
+                false,
+                false,
+                false,
+            );
+            self.state.custom_windows.retain(|w| w.window_id != wid);
+        }
+
+        self.execute_shortcuts(shortcut_actions);
+        self.apply_pending_layout_actions();
+
+        if let Some(ws) = self.winit_state.as_mut() {
+            ws.handle_platform_output(ctx.window, full_output.platform_output);
+        }
+
+        let pixels_per_point = full_output.pixels_per_point;
+        let tris = self.ctx.tessellate(full_output.shapes, pixels_per_point);
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [ctx.target_size.0.max(1), ctx.target_size.1.max(1)],
+            pixels_per_point,
+        };
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        for (id, deltas) in &full_output.textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(ctx.device, ctx.queue, *id, delta);
+            }
+        }
+        let extra_cmds =
+            renderer.update_buffers(ctx.device, ctx.queue, &mut encoder, &tris, &screen_desc);
+
+        {
+            let clear = self.state.theme.bg;
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unbound editor egui pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ctx.target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(clear.r()) / 255.0,
+                            g: f64::from(clear.g()) / 255.0,
+                            b: f64::from(clear.b()) / 255.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.render(&mut pass.forget_lifetime(), &tris, &screen_desc);
+        }
+
+        let mut submits = extra_cmds;
+        submits.push(encoder.finish());
+        ctx.queue.submit(submits);
+
+        for id in &full_output.textures_delta.free {
+            renderer.free_texture(id);
+        }
+
+        let ui_ms = ui_start.elapsed().as_secs_f32() * 1000.0;
+        self.state.ui_ms_smoothed = self.state.ui_ms_smoothed * 0.9 + ui_ms * 0.1;
+    }
+
+    fn on_resize(&mut self, _width: u32, _height: u32) {}
+
+    fn shutdown(&mut self) {
+        let _ = self.layout.save_to_disk();
+        self.viewport_target = None;
+        self.renderer = None;
+        self.winit_state = None;
+    }
+}
+
+// ── JSON response parsers ────────────────────────────────────────────────────────────────────────
+
+fn parse_vec3(v: &Value, fallback: [f32; 3]) -> [f32; 3] {
+    if let Some(obj) = v.as_object() {
+        [
+            obj.get("x")
+                .and_then(|n| n.as_f64())
+                .unwrap_or(fallback[0] as f64) as f32,
+            obj.get("y")
+                .and_then(|n| n.as_f64())
+                .unwrap_or(fallback[1] as f64) as f32,
+            obj.get("z")
+                .and_then(|n| n.as_f64())
+                .unwrap_or(fallback[2] as f64) as f32,
+        ]
+    } else if let Some(arr) = v.as_array()
+        && arr.len() >= 3
+    {
+        [
+            arr[0].as_f64().unwrap_or(fallback[0] as f64) as f32,
+            arr[1].as_f64().unwrap_or(fallback[1] as f64) as f32,
+            arr[2].as_f64().unwrap_or(fallback[2] as f64) as f32,
+        ]
+    } else {
+        fallback
+    }
+}
+
+fn parse_scenes(val: &Value) -> Vec<SceneTree> {
+    let Some(arr) = val.get("scenes").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|s| SceneTree {
+            name: s.get("name").and_then(|v| v.as_str()).unwrap_or("").into(),
+            path: s.get("path").and_then(|v| v.as_str()).unwrap_or("").into(),
+            is_loaded: s.get("isLoaded").and_then(|v| v.as_bool()).unwrap_or(true),
+            is_dirty: s.get("isDirty").and_then(|v| v.as_bool()).unwrap_or(false),
+            is_active: s.get("isActive").and_then(|v| v.as_bool()).unwrap_or(false),
+            roots: s
+                .get("roots")
+                .and_then(|v| v.as_array())
+                .map(|r| r.iter().map(parse_go_node).collect())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn parse_go_node(v: &Value) -> GameObjectNode {
+    let components = v
+        .get("components")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    let type_name = c
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("Component")
+                        .to_string();
+                    let short_name = type_name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&type_name)
+                        .to_string();
+                    ComponentSummary {
+                        id: c.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+                        type_name,
+                        short_name,
+                        enabled: c.get("enabled").and_then(|x| x.as_bool()),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let children = v
+        .get("children")
+        .and_then(|c| c.as_array())
+        .map(|arr| arr.iter().map(parse_go_node).collect())
+        .unwrap_or_default();
+
+    let prefab_asset_path = v
+        .get("prefabAssetPath")
+        .and_then(|p| p.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_prefab_instance = v
+        .get("isPrefabInstance")
+        .and_then(|b| b.as_bool())
+        .unwrap_or_else(|| prefab_asset_path.is_some());
+
+    GameObjectNode {
+        id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+        instance_id: v.get("instanceId").and_then(|x| x.as_i64()).unwrap_or(0),
+        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
+        path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").into(),
+        active_self: v
+            .get("activeSelf")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true),
+        active_in_hierarchy: v
+            .get("activeInHierarchy")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true),
+        tag: v
+            .get("tag")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Untagged")
+            .into(),
+        layer: v.get("layer").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        is_static: v.get("isStatic").and_then(|x| x.as_bool()).unwrap_or(false),
+        is_prefab_instance,
+        prefab_asset_path,
+        has_prefab_overrides: v
+            .get("hasPrefabOverrides")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        components,
+        children,
+    }
+}
+
+fn parse_serialized_props(v: &Value) -> Vec<SerializedProp> {
+    let Some(arr) = v.get("properties").and_then(|p| p.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|p| SerializedProp {
+            property_path: p
+                .get("propertyPath")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
+            name: p.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
+            property_type: p
+                .get("propertyType")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Generic")
+                .into(),
+            type_name: p
+                .get("typeName")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
+            is_array: p.get("isArray").and_then(|x| x.as_bool()).unwrap_or(false),
+            value: p.get("value").cloned().unwrap_or(Value::Null),
+        })
+        .collect()
+}
+
+fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
+    let mut entries = Vec::new();
+    let mut overridden_paths = HashSet::new();
+    let prefab_asset_path = v
+        .get("prefabAssetPath")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if let Some(mods) = v.get("propertyModifications").and_then(|m| m.as_array()) {
+        for m in mods {
+            let prop_path = m
+                .get("propertyPath")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            overridden_paths.insert(prop_path.clone());
+            entries.push(PrefabOverrideEntry {
+                target_id: m
+                    .get("targetId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                target_name: m
+                    .get("targetName")
+                    .or_else(|| m.get("targetType"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                property_path: prop_path,
+                value: m
+                    .get("value")
+                    .map(|val| val.to_string())
+                    .unwrap_or_default(),
+                kind: "Property".into(),
+            });
+        }
+    }
+    if let Some(added) = v.get("addedComponents").and_then(|m| m.as_array()) {
+        for c in added {
+            entries.push(PrefabOverrideEntry {
+                target_id: c.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+                target_name: c
+                    .get("type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Component")
+                    .into(),
+                property_path: String::new(),
+                value: String::new(),
+                kind: "Added Component".into(),
+            });
+        }
+    }
+    let total_count = v
+        .get("overrideCount")
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(entries.len());
+
+    PrefabOverridesData {
+        go_id,
+        prefab_asset_path,
+        total_count,
+        entries,
+        overridden_paths,
+    }
+}
+
+fn parse_assets(v: &Value) -> Vec<AssetEntry> {
+    let Some(arr) = v.get("assets").and_then(|a| a.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|a| {
+            let path = a.get("path").and_then(|x| x.as_str())?.to_string();
+            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            let parent_folder = path
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            let asset_type = a
+                .get("type")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Object")
+                .to_string();
+            let short_type = a
+                .get("shortType")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| asset_type.rsplit('.').next().unwrap_or(&asset_type).into());
+            Some(AssetEntry {
+                path,
+                name,
+                guid: a.get("guid").and_then(|x| x.as_str()).unwrap_or("").into(),
+                asset_type,
+                short_type,
+                is_folder: a.get("isFolder").and_then(|x| x.as_bool()).unwrap_or(false),
+                parent_folder,
+            })
+        })
+        .collect()
+}
+
+fn parse_dynamic_menus(v: &Value) -> Vec<DynamicMenuItem> {
+    let Some(arr) = v.get("items").and_then(|i| i.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let path = item.get("path").and_then(|x| x.as_str())?.to_string();
+            Some(DynamicMenuItem {
+                path,
+                priority: item
+                    .get("priority")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(1000) as i32,
+                enabled: item
+                    .get("enabled")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true),
+                checked: item
+                    .get("checked")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}

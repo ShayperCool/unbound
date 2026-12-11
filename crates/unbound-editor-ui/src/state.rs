@@ -1,0 +1,866 @@
+//! Persistent Rust-side Editor state that survives `Edit <-> Play` transitions and
+//! CoreCLR domain reloads without losing dock layout, theme, selection, or UI caches.
+
+use crate::{
+    imgui_stream::GuiStreamSnapshot,
+    theme::{Theme, ThemePreset},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Instant,
+};
+use unbound_mcp::{ConsoleCounts, ConsoleEntry, StatusSnapshot};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditorTool {
+    View,
+    #[default]
+    Move,
+    Rotate,
+    Scale,
+    Rect,
+    Transform,
+}
+
+impl EditorTool {
+    pub const fn as_mcp_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Move => "move",
+            Self::Rotate => "rotate",
+            Self::Scale => "scale",
+            Self::Rect => "rect",
+            Self::Transform => "transform",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::View => "View (Q)",
+            Self::Move => "Move (W)",
+            Self::Rotate => "Rotate (E)",
+            Self::Scale => "Scale (R)",
+            Self::Rect => "Rect (T)",
+            Self::Transform => "Transform (Y)",
+        }
+    }
+
+    pub fn from_mcp_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "view" | "hand" => Self::View,
+            "move" | "translate" => Self::Move,
+            "rotate" => Self::Rotate,
+            "scale" => Self::Scale,
+            "rect" => Self::Rect,
+            "transform" => Self::Transform,
+            _ => Self::Move,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PivotMode {
+    #[default]
+    Pivot,
+    Center,
+}
+
+impl PivotMode {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Pivot => "Pivot",
+            Self::Center => "Center",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Pivot => Self::Center,
+            Self::Center => Self::Pivot,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PivotSpace {
+    #[default]
+    Local,
+    Global,
+}
+
+impl PivotSpace {
+    pub const fn as_mcp_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Global => "global",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Global => "Global",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Local => Self::Global,
+            Self::Global => Self::Local,
+        }
+    }
+
+    pub fn from_mcp_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "global" | "world" => Self::Global,
+            _ => Self::Local,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SceneShadingMode {
+    #[default]
+    Shaded,
+    Wireframe,
+    ShadedWireframe,
+}
+
+impl SceneShadingMode {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Shaded => "Shaded",
+            Self::Wireframe => "Wireframe",
+            Self::ShadedWireframe => "Shaded Wireframe",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameAspect {
+    #[default]
+    Free,
+    Aspect16x9,
+    Aspect16x10,
+    FullHd1920x1080,
+    Portrait9x16,
+}
+
+impl GameAspect {
+    pub const ALL: [GameAspect; 5] = [
+        Self::Free,
+        Self::Aspect16x9,
+        Self::Aspect16x10,
+        Self::FullHd1920x1080,
+        Self::Portrait9x16,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Free => "Free Aspect",
+            Self::Aspect16x9 => "16:9",
+            Self::Aspect16x10 => "16:10",
+            Self::FullHd1920x1080 => "1920x1080",
+            Self::Portrait9x16 => "9:16",
+        }
+    }
+
+    pub const fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Free => None,
+            Self::Aspect16x9 | Self::FullHd1920x1080 => Some(16.0 / 9.0),
+            Self::Aspect16x10 => Some(16.0 / 10.0),
+            Self::Portrait9x16 => Some(9.0 / 16.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveViewportKind {
+    #[default]
+    Scene,
+    Game,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProjectSettingsSection {
+    #[default]
+    TagsAndLayers,
+    Physics,
+    Physics2D,
+    Quality,
+    Player,
+    Graphics,
+    Time,
+    Audio,
+    ScriptExecutionOrder,
+    Editor,
+    Theme,
+}
+
+impl ProjectSettingsSection {
+    pub const ALL: [Self; 11] = [
+        Self::TagsAndLayers,
+        Self::Physics,
+        Self::Physics2D,
+        Self::Quality,
+        Self::Player,
+        Self::Graphics,
+        Self::Time,
+        Self::Audio,
+        Self::ScriptExecutionOrder,
+        Self::Editor,
+        Self::Theme,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::TagsAndLayers => "Tags and Layers",
+            Self::Physics => "Physics",
+            Self::Physics2D => "Physics 2D",
+            Self::Quality => "Quality",
+            Self::Player => "Player",
+            Self::Graphics => "Graphics",
+            Self::Time => "Time",
+            Self::Audio => "Audio",
+            Self::ScriptExecutionOrder => "Script Execution Order",
+            Self::Editor => "Editor",
+            Self::Theme => "Theme Preferences",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ComponentSummary {
+    pub id: String,
+    pub type_name: String,
+    pub short_name: String,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GameObjectNode {
+    pub id: String,
+    pub instance_id: i64,
+    pub name: String,
+    pub path: String,
+    pub active_self: bool,
+    pub active_in_hierarchy: bool,
+    pub tag: String,
+    pub layer: i32,
+    pub is_static: bool,
+    pub is_prefab_instance: bool,
+    pub prefab_asset_path: Option<String>,
+    pub has_prefab_overrides: bool,
+    pub components: Vec<ComponentSummary>,
+    pub children: Vec<GameObjectNode>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SceneTree {
+    pub name: String,
+    pub path: String,
+    pub is_loaded: bool,
+    pub is_dirty: bool,
+    pub is_active: bool,
+    pub roots: Vec<GameObjectNode>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TransformData {
+    pub go_id: String,
+    pub local_position: [f32; 3],
+    pub local_euler_angles: [f32; 3],
+    pub local_scale: [f32; 3],
+    pub world_position: [f32; 3],
+    pub world_euler_angles: [f32; 3],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SerializedProp {
+    pub property_path: String,
+    pub name: String,
+    pub property_type: String,
+    pub type_name: String,
+    pub is_array: bool,
+    pub value: Value,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrefabOverrideEntry {
+    pub target_id: String,
+    pub target_name: String,
+    pub property_path: String,
+    pub value: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrefabOverridesData {
+    pub go_id: String,
+    pub prefab_asset_path: String,
+    pub total_count: usize,
+    pub entries: Vec<PrefabOverrideEntry>,
+    pub overridden_paths: HashSet<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AssetEntry {
+    pub path: String,
+    pub name: String,
+    pub guid: String,
+    pub asset_type: String,
+    pub short_type: String,
+    pub is_folder: bool,
+    pub parent_folder: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DynamicMenuItem {
+    pub path: String,
+    pub priority: i32,
+    pub enabled: bool,
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CustomWindowEntry {
+    pub window_id: String,
+    pub type_name: String,
+    pub title: String,
+    pub stream: GuiStreamSnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectPickerState {
+    pub target_comp_id: String,
+    pub property_path: String,
+    pub expected_type: String,
+    pub search: String,
+    pub query_id: u64,
+    pub results: Vec<AssetEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProfilerSample {
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub ui_ms: f32,
+    pub draw_calls: u32,
+    pub set_pass_calls: u32,
+    pub triangles: u64,
+    pub memory_mb: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioMixerGroup {
+    pub name: String,
+    pub volume_db: f32,
+    pub muted: bool,
+    pub solo: bool,
+    pub pitch: f32,
+}
+
+/// Complete persistent state of the native Unbound Editor GUI.
+pub struct EditorState {
+    // Theme & Visuals
+    pub theme: Theme,
+    pub theme_dirty: bool,
+    pub theme_custom_path: String,
+
+    // Live Engine Snapshot
+    pub status: StatusSnapshot,
+    pub last_seen_mutation_rev: u64,
+    pub last_seen_asset_rev: u64,
+    pub last_seen_generation: u64,
+    pub last_play_refresh: Instant,
+
+    // Tools & Viewport Controls
+    pub active_tool: EditorTool,
+    pub pivot_mode: PivotMode,
+    pub pivot_space: PivotSpace,
+    pub scene_shading: SceneShadingMode,
+    pub scene_2d_mode: bool,
+    pub scene_show_grid: bool,
+    pub scene_show_gizmos: bool,
+    pub scene_fov: f32,
+    pub scene_fly_speed: f32,
+    pub scene_lock_to_selected: bool,
+    pub scene_orthographic: bool,
+    pub scene_snap_enabled: bool,
+    pub scene_snap_step: f32,
+    pub scene_cam_pos: [f32; 3],
+    pub scene_cam_euler: [f32; 3],
+    pub scene_cam_pivot: [f32; 3],
+    pub game_aspect: GameAspect,
+    pub game_scale: f32,
+    pub game_mute_audio: bool,
+    pub game_show_stats: bool,
+
+    // Viewport Texture & Routing
+    pub viewport_texture_id: Option<egui::TextureId>,
+    pub viewport_texture_size: (u32, u32),
+    pub active_viewport_kind: ActiveViewportKind,
+    pub scene_viewport_rect: Option<egui::Rect>,
+    pub game_viewport_rect: Option<egui::Rect>,
+    pub scene_viewport_hovered: bool,
+    pub game_viewport_hovered: bool,
+    pub scene_viewport_focused: bool,
+    pub game_viewport_focused: bool,
+    pub viewport_pointer_dragging: bool,
+
+    // Hierarchy
+    pub scenes: Vec<SceneTree>,
+    pub selected_ids: Vec<String>,
+    pub active_selection_id: Option<String>,
+    pub last_clicked_hierarchy_id: Option<String>,
+    pub hierarchy_expanded: HashSet<String>,
+    pub hierarchy_search: String,
+    pub hierarchy_rename: Option<(String, String)>,
+    pub hierarchy_drag_id: Option<String>,
+    pub hierarchy_dirty: bool,
+
+    // Inspector
+    pub inspector_lock: bool,
+    pub inspector_locked_id: Option<String>,
+    pub inspected_transform: Option<TransformData>,
+    pub inspected_component_props: HashMap<String, Vec<SerializedProp>>,
+    pub inspected_custom_gui: HashMap<String, GuiStreamSnapshot>,
+    pub inspected_prefab_overrides: Option<PrefabOverridesData>,
+    pub inspected_asset_path: Option<String>,
+    pub inspected_asset_info: Option<Value>,
+    pub inspected_asset_props: Vec<SerializedProp>,
+    pub inspector_collapsed_comps: HashSet<String>,
+    pub inspector_custom_foldouts: HashMap<String, bool>,
+    pub inspector_name_edit: Option<(String, String)>,
+    pub inspector_clipboard: Option<(String, Vec<SerializedProp>)>,
+    pub add_component_open: bool,
+    pub add_component_search: String,
+    pub object_picker: Option<ObjectPickerState>,
+    pub prefab_overrides_popup_open: bool,
+    pub inspector_dirty: bool,
+
+    // Project Browser
+    pub assets: Vec<AssetEntry>,
+    pub project_current_folder: String,
+    pub project_expanded_folders: HashSet<String>,
+    pub project_search: String,
+    pub project_type_filter: String,
+    pub project_icon_size: f32,
+    pub project_favorites: Vec<String>,
+    pub selected_asset_path: Option<String>,
+    pub project_drag_asset: Option<String>,
+    pub project_create_modal: Option<(String, String)>,
+    pub assets_dirty: bool,
+
+    // Console
+    pub console_entries: Vec<ConsoleEntry>,
+    pub console_last_seq: u64,
+    pub console_counts: ConsoleCounts,
+    pub console_collapse: bool,
+    pub console_clear_on_play: bool,
+    pub console_error_pause: bool,
+    pub console_show_info: bool,
+    pub console_show_warn: bool,
+    pub console_show_err: bool,
+    pub console_search: String,
+    pub console_selected_seq: Option<u64>,
+
+    // Quick Search (Cmd/Ctrl+K)
+    pub quick_search_open: bool,
+    pub quick_search_query: String,
+    pub quick_search_selected_idx: usize,
+    pub quick_search_filter: String,
+
+    // Settings, Build, Packages, Validator
+    pub settings_active_section: ProjectSettingsSection,
+    pub tags_layers_raw: Value,
+    pub physics_settings_raw: Value,
+    pub build_settings_raw: Value,
+    pub quality_settings_raw: Value,
+    pub player_settings_raw: Value,
+    pub render_settings_raw: Value,
+    pub packages_raw: Value,
+    pub validation_report_raw: Value,
+    pub settings_dirty: bool,
+    pub new_tag_input: String,
+    pub package_search: String,
+    pub validator_severity_filter: String,
+    pub build_selected_platform: String,
+    pub time_fixed_delta: f32,
+    pub time_scale: f32,
+    pub time_max_delta: f32,
+
+    // Standard Unity Windows (Animation, Animator, Audio Mixer, Navigation, Profiler, Frame Debugger)
+    pub animation_clip_path: String,
+    pub animation_clip_raw: Value,
+    pub animation_selected_curve: usize,
+    pub animator_controller_path: String,
+    pub animator_controller_raw: Value,
+    pub animator_pan: egui::Vec2,
+    pub animator_zoom: f32,
+    pub animator_selected_state: Option<String>,
+    pub runtime_stats_raw: Value,
+    pub profiler_history: VecDeque<ProfilerSample>,
+    pub profiler_recording: bool,
+    pub profiler_selected_idx: Option<usize>,
+    pub audio_mixer_groups: Vec<AudioMixerGroup>,
+    pub nav_agent_radius: f32,
+    pub nav_agent_height: f32,
+    pub nav_max_slope: f32,
+    pub nav_step_height: f32,
+    pub nav_selected_area: usize,
+    pub frame_debugger_enabled: bool,
+    pub frame_debugger_selected_pass: usize,
+
+    // Dynamic [MenuItem] & Custom EditorWindows
+    pub dynamic_menus: Vec<DynamicMenuItem>,
+    pub dynamic_menus_dirty: bool,
+    pub custom_windows: Vec<CustomWindowEntry>,
+    pub custom_window_foldouts: HashMap<String, bool>,
+    pub last_custom_window_poll: Instant,
+
+    // Frame Telemetry & Session Flags
+    pub fps_smoothed: f32,
+    pub frame_ms_smoothed: f32,
+    pub ui_ms_smoothed: f32,
+    pub last_frame_instant: Instant,
+    pub status_toast: Option<(String, Instant)>,
+    pub pending_open_tabs: Vec<crate::layout::EditorTab>,
+    pub pending_layout_preset: Option<crate::layout::LayoutPreset>,
+    pub pending_save_layout: bool,
+    pub pending_reset_layout: bool,
+    pub reopen_launcher_requested: bool,
+    pub quit_requested: bool,
+}
+
+impl EditorState {
+    pub fn new(initial_theme: ThemePreset) -> Self {
+        let mut expanded_folders = HashSet::new();
+        expanded_folders.insert("Assets".into());
+        let now = Instant::now();
+        Self {
+            theme: Theme::from_preset(initial_theme),
+            theme_dirty: true,
+            theme_custom_path: crate::theme::ThemeSpec::default_config_dir()
+                .join("custom-theme.json")
+                .display()
+                .to_string(),
+            status: StatusSnapshot::default(),
+            last_seen_mutation_rev: 0,
+            last_seen_asset_rev: 0,
+            last_seen_generation: 0,
+            last_play_refresh: now,
+            active_tool: EditorTool::Move,
+            pivot_mode: PivotMode::Pivot,
+            pivot_space: PivotSpace::Local,
+            scene_shading: SceneShadingMode::Shaded,
+            scene_2d_mode: false,
+            scene_show_grid: true,
+            scene_show_gizmos: true,
+            scene_fov: 60.0,
+            scene_fly_speed: 6.0,
+            scene_lock_to_selected: false,
+            scene_orthographic: false,
+            scene_snap_enabled: false,
+            scene_snap_step: 0.25,
+            scene_cam_pos: [0.0, 5.0, -10.0],
+            scene_cam_euler: [20.0, 0.0, 0.0],
+            scene_cam_pivot: [0.0, 0.0, 0.0],
+            game_aspect: GameAspect::Free,
+            game_scale: 1.0,
+            game_mute_audio: false,
+            game_show_stats: false,
+            viewport_texture_id: None,
+            viewport_texture_size: (0, 0),
+            active_viewport_kind: ActiveViewportKind::Scene,
+            scene_viewport_rect: None,
+            game_viewport_rect: None,
+            scene_viewport_hovered: false,
+            game_viewport_hovered: false,
+            scene_viewport_focused: false,
+            game_viewport_focused: false,
+            viewport_pointer_dragging: false,
+            scenes: Vec::new(),
+            selected_ids: Vec::new(),
+            active_selection_id: None,
+            last_clicked_hierarchy_id: None,
+            hierarchy_expanded: HashSet::new(),
+            hierarchy_search: String::new(),
+            hierarchy_rename: None,
+            hierarchy_drag_id: None,
+            hierarchy_dirty: true,
+            inspector_lock: false,
+            inspector_locked_id: None,
+            inspected_transform: None,
+            inspected_component_props: HashMap::new(),
+            inspected_custom_gui: HashMap::new(),
+            inspected_prefab_overrides: None,
+            inspected_asset_path: None,
+            inspected_asset_info: None,
+            inspected_asset_props: Vec::new(),
+            inspector_collapsed_comps: HashSet::new(),
+            inspector_custom_foldouts: HashMap::new(),
+            inspector_name_edit: None,
+            inspector_clipboard: None,
+            add_component_open: false,
+            add_component_search: String::new(),
+            object_picker: None,
+            prefab_overrides_popup_open: false,
+            inspector_dirty: true,
+            assets: Vec::new(),
+            project_current_folder: "Assets".into(),
+            project_expanded_folders: expanded_folders,
+            project_search: String::new(),
+            project_type_filter: String::new(),
+            project_icon_size: 52.0,
+            project_favorites: vec!["Assets".into()],
+            selected_asset_path: None,
+            project_drag_asset: None,
+            project_create_modal: None,
+            assets_dirty: true,
+            console_entries: Vec::new(),
+            console_last_seq: 0,
+            console_counts: ConsoleCounts::default(),
+            console_collapse: false,
+            console_clear_on_play: true,
+            console_error_pause: false,
+            console_show_info: true,
+            console_show_warn: true,
+            console_show_err: true,
+            console_search: String::new(),
+            console_selected_seq: None,
+            quick_search_open: false,
+            quick_search_query: String::new(),
+            quick_search_selected_idx: 0,
+            quick_search_filter: "All".into(),
+            settings_active_section: ProjectSettingsSection::TagsAndLayers,
+            tags_layers_raw: Value::Null,
+            physics_settings_raw: Value::Null,
+            build_settings_raw: Value::Null,
+            quality_settings_raw: Value::Null,
+            player_settings_raw: Value::Null,
+            render_settings_raw: Value::Null,
+            packages_raw: Value::Null,
+            validation_report_raw: Value::Null,
+            settings_dirty: true,
+            new_tag_input: String::new(),
+            package_search: String::new(),
+            validator_severity_filter: "All".into(),
+            build_selected_platform: if cfg!(target_os = "macos") {
+                "macOS".into()
+            } else {
+                "Linux".into()
+            },
+            time_fixed_delta: 0.02,
+            time_scale: 1.0,
+            time_max_delta: 0.3333333,
+            animation_clip_path: String::new(),
+            animation_clip_raw: Value::Null,
+            animation_selected_curve: 0,
+            animator_controller_path: String::new(),
+            animator_controller_raw: Value::Null,
+            animator_pan: egui::Vec2::ZERO,
+            animator_zoom: 1.0,
+            animator_selected_state: None,
+            runtime_stats_raw: Value::Null,
+            profiler_history: VecDeque::with_capacity(240),
+            profiler_recording: true,
+            profiler_selected_idx: None,
+            audio_mixer_groups: vec![
+                AudioMixerGroup {
+                    name: "Master".into(),
+                    volume_db: 0.0,
+                    muted: false,
+                    solo: false,
+                    pitch: 1.0,
+                },
+                AudioMixerGroup {
+                    name: "Music".into(),
+                    volume_db: -3.0,
+                    muted: false,
+                    solo: false,
+                    pitch: 1.0,
+                },
+                AudioMixerGroup {
+                    name: "SFX".into(),
+                    volume_db: 0.0,
+                    muted: false,
+                    solo: false,
+                    pitch: 1.0,
+                },
+                AudioMixerGroup {
+                    name: "UI".into(),
+                    volume_db: 0.0,
+                    muted: false,
+                    solo: false,
+                    pitch: 1.0,
+                },
+            ],
+            nav_agent_radius: 0.5,
+            nav_agent_height: 2.0,
+            nav_max_slope: 45.0,
+            nav_step_height: 0.4,
+            nav_selected_area: 0,
+            frame_debugger_enabled: false,
+            frame_debugger_selected_pass: 0,
+            dynamic_menus: Vec::new(),
+            dynamic_menus_dirty: true,
+            custom_windows: Vec::new(),
+            custom_window_foldouts: HashMap::new(),
+            last_custom_window_poll: now,
+            fps_smoothed: 60.0,
+            frame_ms_smoothed: 16.6,
+            ui_ms_smoothed: 0.4,
+            last_frame_instant: now,
+            status_toast: None,
+            pending_open_tabs: Vec::new(),
+            pending_layout_preset: None,
+            pending_save_layout: false,
+            pending_reset_layout: false,
+            reopen_launcher_requested: false,
+            quit_requested: false,
+        }
+    }
+
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.theme = Theme::from_preset(preset);
+        self.theme_dirty = true;
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn open_tab(&mut self, tab: crate::layout::EditorTab) {
+        self.pending_open_tabs.push(tab);
+    }
+
+    /// Finds a GameObject node by its MCP handle ID anywhere in the cached scene hierarchy.
+    pub fn find_gameobject(&self, id: &str) -> Option<&GameObjectNode> {
+        fn visit<'a>(nodes: &'a [GameObjectNode], id: &str) -> Option<&'a GameObjectNode> {
+            for n in nodes {
+                if n.id == id {
+                    return Some(n);
+                }
+                if let Some(found) = visit(&n.children, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        for s in &self.scenes {
+            if let Some(found) = visit(&s.roots, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Returns the active GameObject ID currently targeted by the Inspector (respecting lock).
+    pub fn effective_inspected_go_id(&self) -> Option<&str> {
+        if self.inspector_lock {
+            self.inspector_locked_id.as_deref()
+        } else {
+            self.active_selection_id
+                .as_deref()
+                .or_else(|| self.selected_ids.first().map(String::as_str))
+        }
+    }
+
+    /// Flattens all visible GameObjects in order (for Shift-range selection and Light Explorer).
+    pub fn all_gameobjects_flat(&self) -> Vec<&GameObjectNode> {
+        fn visit<'a>(nodes: &'a [GameObjectNode], out: &mut Vec<&'a GameObjectNode>) {
+            for n in nodes {
+                out.push(n);
+                visit(&n.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        for s in &self.scenes {
+            visit(&s.roots, &mut out);
+        }
+        out
+    }
+
+    /// Returns the active scene display name (with `*` suffix when dirty).
+    pub fn active_scene_label(&self) -> String {
+        if let Some(scene) = self
+            .scenes
+            .iter()
+            .find(|s| s.is_active)
+            .or_else(|| self.scenes.first())
+        {
+            if scene.is_dirty {
+                format!("{}*", scene.name)
+            } else {
+                scene.name.clone()
+            }
+        } else {
+            "Untitled".into()
+        }
+    }
+
+    /// Returns available tag names from cached `tags_layers_get` or Unity defaults.
+    pub fn available_tags(&self) -> Vec<String> {
+        if let Some(arr) = self.tags_layers_raw.get("tags").and_then(|v| v.as_array()) {
+            let tags: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            if !tags.is_empty() {
+                return tags;
+            }
+        }
+        vec![
+            "Untagged".into(),
+            "Respawn".into(),
+            "Finish".into(),
+            "EditorOnly".into(),
+            "MainCamera".into(),
+            "Player".into(),
+            "GameController".into(),
+        ]
+    }
+
+    /// Returns available layer slots `(index, name)` from cached `tags_layers_get` or Unity defaults.
+    pub fn available_layers(&self) -> Vec<(i32, String)> {
+        if let Some(arr) = self
+            .tags_layers_raw
+            .get("layers")
+            .and_then(|v| v.as_array())
+        {
+            let mut out = Vec::new();
+            for item in arr {
+                if let (Some(idx), Some(name)) = (
+                    item.get("index").and_then(|v| v.as_i64()),
+                    item.get("name").and_then(|v| v.as_str()),
+                ) {
+                    if !name.is_empty() {
+                        out.push((idx as i32, name.to_string()));
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        vec![
+            (0, "Default".into()),
+            (1, "TransparentFX".into()),
+            (2, "Ignore Raycast".into()),
+            (4, "Water".into()),
+            (5, "UI".into()),
+        ]
+    }
+
+    pub fn layer_name(&self, layer: i32) -> String {
+        self.available_layers()
+            .into_iter()
+            .find(|(idx, _)| *idx == layer)
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| format!("Layer {layer}"))
+    }
+}
