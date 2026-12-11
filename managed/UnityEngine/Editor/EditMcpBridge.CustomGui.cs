@@ -100,6 +100,21 @@ namespace Unbound.Runtime
             return false;
         }
 
+        static bool IsBuiltInRenderPipelineEditor(Type editorType)
+        {
+            for (var t = editorType; t != null && t != typeof(Editor); t = t.BaseType)
+            {
+                string ns = t.Namespace ?? "";
+                if (ns.StartsWith("UnityEditor.Rendering.", StringComparison.Ordinal)
+                    || ns.StartsWith("UnityEditor.Universal", StringComparison.Ordinal)
+                    || string.Equals(t.FullName, "UnityEditor.CameraEditor", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         static CachedCustomEditor GetOrCreateCustomEditor(Object target, Type explicitEditorType)
         {
             EnsureCustomEditorCacheCurrent();
@@ -141,10 +156,7 @@ namespace Unbound.Runtime
             var events = EditorGuiStream.ParseEvents(args);
 
             Type customEditorType = CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
-            bool isBuiltinRpCameraOrLightEditor = customEditorType != null
-                && ((customEditorType.Namespace ?? "").StartsWith("UnityEditor.Rendering.", StringComparison.Ordinal)
-                    || (customEditorType.Namespace ?? "").StartsWith("UnityEditor.Universal", StringComparison.Ordinal)
-                    || typeof(CameraEditor).IsAssignableFrom(customEditorType));
+            bool isBuiltinRpCameraOrLightEditor = IsBuiltInRenderPipelineEditor(customEditorType);
             bool isUserCustomEditor = customEditorType != null
                 && customEditorType.Assembly != typeof(Editor).Assembly
                 && !isBuiltinRpCameraOrLightEditor;

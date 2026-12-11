@@ -1747,7 +1747,8 @@ impl App {
                 pending.fetch_sub(1, Ordering::SeqCst);
             });
         }
-        if let Some(limit) = self.settings.frames
+        if self.overlay.is_none()
+            && let Some(limit) = self.settings.frames
             && self.driver.frames >= limit
             && self.settings.screenshot.is_some()
             && !self.settings.screenshot_requested
