@@ -5102,6 +5102,7 @@ dependencies = [
  "unbound-plugin-api",
  "unbound-project",
  "unbound-scene",
+ "unbound-source-identity",
  "unbound-world",
  "unbound-yaml",
  "walkdir",

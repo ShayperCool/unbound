@@ -14,15 +14,17 @@
 //! is not hashed.
 //!
 //! The identities are made by the build script, one per cache producer, from the workspace the
-//! crate is built in: [`SHADER_COMPILER`] (`unbound-shaders`, the program and kernel cache) and
+//! crate is built in: [`SHADER_COMPILER`] (`unbound-shaders`, the program and kernel cache),
 //! [`BUILTIN_SHADERS`] (`unbound-assets`, whose built-in shader generator makes the generated
-//! sources and declarations caches).
+//! sources and declarations caches), [`ASSET_IMPORTERS`] (`unbound-assets`, `unbound-scene`, and
+//! native decoder/importer sources for `AssetCache`), and [`YAML_SCENE`] (`unbound-scene` and
+//! `unbound-yaml`, for expanded YAML scene/prefab caches).
 use std::path::{Path, PathBuf};
 
 pub mod prune;
 mod scan;
 pub use prune::claim;
-pub use scan::{identity, producing_sources};
+pub use scan::{identity, producing_sources, producing_sources_for};
 
 /// The identity of the shader compiler: `unbound-shaders` and the workspace crates it depends
 /// on.
@@ -31,6 +33,13 @@ pub const SHADER_COMPILER: &str = env!("UNBOUND_IDENTITY_SHADER_COMPILER");
 /// The identity of the built-in shader generator: `unbound-assets` and the workspace crates it
 /// depends on.
 pub const BUILTIN_SHADERS: &str = env!("UNBOUND_IDENTITY_BUILTIN_SHADERS");
+
+/// The identity of the asset importers: `unbound-assets`, `unbound-scene`, their workspace
+/// dependencies (including `unbound-yaml` and `unbound-bundle`), and native decoder sources.
+pub const ASSET_IMPORTERS: &str = env!("UNBOUND_IDENTITY_ASSET_IMPORTERS");
+
+/// The identity of YAML scene/prefab parsing and flattening: `unbound-scene` and `unbound-yaml`.
+pub const YAML_SCENE: &str = env!("UNBOUND_IDENTITY_YAML_SCENE");
 
 include!("producers.rs");
 
@@ -64,9 +73,17 @@ mod keyed_tests {
     #[test]
     fn the_built_identities_are_those_of_the_sources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for ((_, start), built) in PRODUCERS.iter().zip([SHADER_COMPILER, BUILTIN_SHADERS]) {
-            let (files, _) = producing_sources(&root, start).unwrap();
-            assert_eq!(identity(&root, &files).unwrap(), built, "{start}");
+        let built = [
+            SHADER_COMPILER,
+            BUILTIN_SHADERS,
+            ASSET_IMPORTERS,
+            YAML_SCENE,
+        ];
+        assert_eq!(PRODUCERS.len(), built.len());
+        for (producer, built) in PRODUCERS.iter().zip(built) {
+            let (files, _) =
+                producing_sources_for(&root, producer.crates, producer.extra_paths).unwrap();
+            assert_eq!(identity(&root, &files).unwrap(), built, "{}", producer.env);
         }
     }
 }

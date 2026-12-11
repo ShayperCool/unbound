@@ -16,6 +16,7 @@ unbound-compat.workspace = true
 unbound-yaml.workspace = true
 unbound-project.workspace = true
 unbound-scene.workspace = true
+unbound-source-identity.workspace = true
 unbound-host.workspace = true
 unbound-assets = { path = "../unbound-assets" }
 unbound-gi.workspace = true

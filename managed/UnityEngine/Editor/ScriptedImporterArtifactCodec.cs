@@ -475,7 +475,7 @@ namespace Unbound.Runtime
     internal static class ScriptedArtifactObjectCodec
     {
         const uint PayloadMagic = 0x4F434953; // "SICO"
-        const int PayloadVersion = 3;
+        internal const int PayloadVersion = 3;
 
         enum ObjectKind : byte
         {

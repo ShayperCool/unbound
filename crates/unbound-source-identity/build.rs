@@ -3,24 +3,25 @@
 #[path = "src/scan.rs"]
 mod scan;
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 // The producers, as `src/lib.rs` lists them (the build script cannot use the crate itself).
 include!("src/producers.rs");
 
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("Cargo.lock").display()
-    );
-    for (env, start) in PRODUCERS {
+    let mut rerun: BTreeSet<PathBuf> = BTreeSet::from([root.join("Cargo.lock")]);
+    for producer in &PRODUCERS {
         let (files, watched) =
-            scan::producing_sources(&root, start).expect("reading the producing sources");
-        for path in watched.iter().chain(&files) {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+            scan::producing_sources_for(&root, producer.crates, producer.extra_paths)
+                .expect("reading the producing sources");
+        rerun.extend(watched);
+        rerun.extend(files.iter().cloned());
         let id = scan::identity(&root, &files).expect("hashing the producing sources");
-        println!("cargo:rustc-env={env}={id}");
+        println!("cargo:rustc-env={}={id}", producer.env);
+    }
+    for path in rerun {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 }

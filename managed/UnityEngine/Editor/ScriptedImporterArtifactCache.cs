@@ -280,10 +280,15 @@ namespace Unbound.Runtime
             return true;
         }
 
-        static string ComputeCompositeKey(AssetDatabaseRuntime.AssetInfo info, Type importerType, Dictionary<string, string> hashMemo)
+        internal static string ComputeCompositeKey(
+            AssetDatabaseRuntime.AssetInfo info,
+            Type importerType,
+            Dictionary<string, string> hashMemo,
+            int payloadVersion = ScriptedArtifactObjectCodec.PayloadVersion)
         {
             var sb = new StringBuilder(512);
-            sb.Append("v=").Append(FormatVersion).Append('\n');
+            sb.Append("v=").Append(FormatVersion)
+              .Append("|codec=").Append(payloadVersion).Append('\n');
             if (!AppendEnvironmentKey(sb, hashMemo)) return null;
             sb.Append("impType=").Append(importerType.FullName).Append('|').Append(importerType.Assembly.GetName().Name)
               .Append('|').Append(GameDomain.AssemblyContentHash(importerType.Assembly))

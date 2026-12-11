@@ -1,10 +1,11 @@
 //! The import cache: importer outputs stored by a key derived from everything they depend on.
 //!
-//! Key = blake3 of: [`IMPORTER_FORMAT_VERSION`], the importer's [`Importer::KIND`],
-//! [`Importer::VERSION`] and [`Importer::options_key`], the blake3 of the source file's bytes and
-//! the blake3 of its `.meta` bytes, and the paths/content hashes of additional authored inputs
-//! declared by the importer, including absent files. Any change to an input
-//! is a different key. Old entries are simply left behind (`unbound cache gc` territory).
+//! Key = blake3 of: [`IMPORTER_FORMAT_VERSION`], [`unbound_source_identity::ASSET_IMPORTERS`], the
+//! importer's [`Importer::KIND`], [`Importer::VERSION`] and [`Importer::options_key`], the blake3
+//! of the source file's bytes and the blake3 of its `.meta` bytes, and the paths/content hashes of
+//! additional authored inputs declared by the importer, including absent files. Any change to an
+//! input or producing code is a different key. Old entries are simply left behind (`unbound cache
+//! gc` territory).
 //!
 //! Entries live at `<dir>/<kind>/<key[..2]>/<key>.bin` (for a project, `dir` is
 //! `<project>/Library/Unbound/Imports`): a small header, then the postcard encoding of the output,
@@ -396,18 +397,17 @@ impl AssetCache {
     /// Stores a content-addressed auxiliary blob under `<dir>/<kind>/<key[..2]>/<key>.bin` and
     /// returns its 64-character hex key.
     ///
-    /// The key hashes [`IMPORTER_FORMAT_VERSION`], `kind`, `version`, and the encoded payload, so
-    /// format or layout changes produce a distinct key and never read stale data.
+    /// The key hashes [`IMPORTER_FORMAT_VERSION`], [`unbound_source_identity::ASSET_IMPORTERS`],
+    /// `kind`, `version`, and the encoded payload, so format, layout, or producer changes produce a
+    /// distinct key and never read stale data.
     pub fn put_blob<T: Serialize>(&self, kind: &str, version: u32, value: &T) -> Result<String> {
         let payload = postcard::to_allocvec(value)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"unbound-assets-blob\0");
-        hasher.update(&IMPORTER_FORMAT_VERSION.to_le_bytes());
-        hasher.update(kind.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(&version.to_le_bytes());
-        hasher.update(&payload);
-        let key = hasher.finalize().to_hex().to_string();
+        let key = blob_key_with_identity(
+            kind,
+            version,
+            &payload,
+            unbound_source_identity::ASSET_IMPORTERS,
+        );
         let path = self.entry_path(kind, &key);
         let bytes = encode_payload(&[], &payload)?;
         drop(payload);
@@ -481,10 +481,44 @@ impl Drop for AssetCache {
     }
 }
 
+fn blob_key_with_identity(
+    kind: &str,
+    version: u32,
+    payload: &[u8],
+    source_identity: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-assets-blob\0");
+    hasher.update(&IMPORTER_FORMAT_VERSION.to_le_bytes());
+    hasher.update(source_identity.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(kind.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&version.to_le_bytes());
+    hasher.update(payload);
+    hasher.finalize().to_hex().to_string()
+}
+
 fn entry_key<I: Importer>(importer: &I, source_hash: &[u8; 32], meta_hash: &[u8; 32]) -> String {
+    entry_key_with_identity::<I>(
+        importer,
+        source_hash,
+        meta_hash,
+        unbound_source_identity::ASSET_IMPORTERS,
+    )
+}
+
+fn entry_key_with_identity<I: Importer>(
+    importer: &I,
+    source_hash: &[u8; 32],
+    meta_hash: &[u8; 32],
+    source_identity: &str,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"unbound-assets\0");
     hasher.update(&IMPORTER_FORMAT_VERSION.to_le_bytes());
+    hasher.update(source_identity.as_bytes());
+    hasher.update(b"\0");
     hasher.update(I::KIND.as_bytes());
     hasher.update(b"\0");
     hasher.update(&I::VERSION.to_le_bytes());
@@ -958,5 +992,48 @@ mod tests {
         assert!(cache.get_or_import(&importer, &bad_src, &bad_meta).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_and_blob_keys_invalidate_on_source_identity_and_version_changes() {
+        struct CountingV2;
+        impl Importer for CountingV2 {
+            type Output = (usize, i64);
+            const KIND: &'static str = "test";
+            const VERSION: u32 = 2;
+
+            fn import(&self, _: &Path, _: &[u8], _: &Value) -> Result<(usize, i64)> {
+                Ok((0, 0))
+            }
+        }
+
+        let importer_v1 = Counting(AtomicUsize::new(0));
+        let src = *blake3::hash(b"source").as_bytes();
+        let meta = *blake3::hash(b"meta").as_bytes();
+        let k_default = entry_key(&importer_v1, &src, &meta);
+        let k_explicit = entry_key_with_identity(
+            &importer_v1,
+            &src,
+            &meta,
+            unbound_source_identity::ASSET_IMPORTERS,
+        );
+        assert_eq!(k_default, k_explicit);
+
+        let k_other_id = entry_key_with_identity(&importer_v1, &src, &meta, "different-identity");
+        assert_ne!(k_default, k_other_id);
+
+        let k_v2 = entry_key_with_identity(
+            &CountingV2,
+            &src,
+            &meta,
+            unbound_source_identity::ASSET_IMPORTERS,
+        );
+        assert_ne!(k_default, k_v2);
+
+        let blob_a = blob_key_with_identity("aux", 1, b"payload", "id-a");
+        let blob_b = blob_key_with_identity("aux", 1, b"payload", "id-b");
+        let blob_v2 = blob_key_with_identity("aux", 2, b"payload", "id-a");
+        assert_ne!(blob_a, blob_b);
+        assert_ne!(blob_a, blob_v2);
     }
 }

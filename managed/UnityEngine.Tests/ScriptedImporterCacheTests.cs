@@ -1406,5 +1406,33 @@ namespace UnityEngine.Tests
             string h4 = ScriptedImporterArtifactCache.HashFile(path, null);
             Assert.Equal(h3, h4);
         }
+
+        [Fact]
+        public void CompositeKeyInvalidatesWhenCodecPayloadVersionChanges()
+        {
+            string assetPath = Path.Combine(m_AssetsDir, "PayloadVerTarget.custom");
+            File.WriteAllText(assetPath, "hello");
+            File.WriteAllText(assetPath + ".meta", "fileFormatVersion: 2\nguid: 11223344556677889900aabbccddeeff\n");
+            var info = new AssetDatabaseRuntime.AssetInfo
+            {
+                Guid = "11223344556677889900aabbccddeeff",
+                Path = "Assets/PayloadVerTarget.custom",
+                File = assetPath,
+                Importer = "ScriptedImporter",
+            };
+
+            string kDefault = ScriptedImporterArtifactCache.ComputeCompositeKey(info, typeof(TestImporterV1), new Dictionary<string, string>());
+            string kExplicit = ScriptedImporterArtifactCache.ComputeCompositeKey(info, typeof(TestImporterV1), new Dictionary<string, string>(), ScriptedArtifactObjectCodec.PayloadVersion);
+            string kBumped = ScriptedImporterArtifactCache.ComputeCompositeKey(info, typeof(TestImporterV1), new Dictionary<string, string>(), ScriptedArtifactObjectCodec.PayloadVersion + 1);
+
+            Assert.False(string.IsNullOrEmpty(kDefault));
+            Assert.Equal(kDefault, kExplicit);
+            Assert.NotEqual(kDefault, kBumped);
+
+            string vfxDefault = VisualEffectCompiledCache.ComputeCompositeKey(info, new Dictionary<string, string>());
+            string vfxBumped = VisualEffectCompiledCache.ComputeCompositeKey(info, new Dictionary<string, string>(), ScriptedArtifactObjectCodec.PayloadVersion + 1);
+            Assert.False(string.IsNullOrEmpty(vfxDefault));
+            Assert.NotEqual(vfxDefault, vfxBumped);
+        }
     }
 }

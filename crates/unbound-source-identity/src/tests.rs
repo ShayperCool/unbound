@@ -226,3 +226,66 @@ fn patched_packages_count() {
     ws.write("vendor/naga/src/lib.rs", "pub fn parse() { let _ = 1; }\n");
     assert_ne!(ws.identity("unbound-compiler"), before);
 }
+
+/// Multi-crate producers include all starting crates and explicit extra files/directories while
+/// ignoring Python bytecode caches (`__pycache__`, `*.pyc`).
+#[test]
+fn multi_crate_and_extra_paths_ignore_pycache() {
+    let ws = workspace("multi", DEPENDS);
+    ws.write("native/decoder/dec.c", "int decode(void) { return 1; }\n");
+    ws.write("native/decoder/__pycache__/source.cpython-312.pyc", "junk");
+    ws.write("native/shim.cpp", "extern \"C\" int shim() { return 0; }\n");
+
+    let (files, _) = producing_sources_for(
+        &ws.0,
+        &["unbound-compiler", "unbound-other"],
+        &["native/decoder", "native/shim.cpp"],
+    )
+    .unwrap();
+    let id1 = identity(&ws.0, &files).unwrap();
+    let names: Vec<String> = files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(lexical(&ws.0))
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert!(names.contains(&"crates/unbound-other/src/lib.rs".to_string()));
+    assert!(names.contains(&"native/decoder/dec.c".to_string()));
+    assert!(names.contains(&"native/shim.cpp".to_string()));
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("__pycache__") || n.ends_with(".pyc"))
+    );
+
+    // Editing a pyc file does not change the identity.
+    ws.write(
+        "native/decoder/__pycache__/source.cpython-312.pyc",
+        "changed",
+    );
+    let (files2, _) = producing_sources_for(
+        &ws.0,
+        &["unbound-compiler", "unbound-other"],
+        &["native/decoder", "native/shim.cpp"],
+    )
+    .unwrap();
+    assert_eq!(identity(&ws.0, &files2).unwrap(), id1);
+
+    // Editing a native decoder file changes the identity.
+    ws.write("native/decoder/dec.c", "int decode(void) { return 2; }\n");
+    let (files3, _) = producing_sources_for(
+        &ws.0,
+        &["unbound-compiler", "unbound-other"],
+        &["native/decoder", "native/shim.cpp"],
+    )
+    .unwrap();
+    assert_ne!(identity(&ws.0, &files3).unwrap(), id1);
+
+    // Missing extra path fails loudly.
+    assert!(
+        producing_sources_for(&ws.0, &["unbound-compiler"], &["native/does_not_exist"]).is_err()
+    );
+}

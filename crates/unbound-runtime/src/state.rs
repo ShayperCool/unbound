@@ -3343,7 +3343,7 @@ fn load_binary_asset_documents(cache: &AssetCache, file: &Path) -> Result<Vec<u8
 /// `YBinary`.
 const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
 /// Bump whenever [`CachedYamlDocs`] layout, flattening output, or invalidation rules change.
-const YAML_DOCS_FORMAT_VERSION: u32 = 2;
+const YAML_DOCS_FORMAT_VERSION: u32 = 3;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
 const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
 
@@ -3376,11 +3376,27 @@ fn should_cache_yaml_file(file: &Path) -> bool {
 }
 
 fn yaml_docs_cache_key(file: &Path, root_hash: &[u8; 32]) -> String {
+    yaml_docs_cache_key_with_version_and_identity(
+        file,
+        root_hash,
+        YAML_DOCS_FORMAT_VERSION,
+        unbound_source_identity::YAML_SCENE,
+    )
+}
+
+fn yaml_docs_cache_key_with_version_and_identity(
+    file: &Path,
+    root_hash: &[u8; 32],
+    format_version: u32,
+    source_identity: &str,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"unbound-yaml-docs\0");
     hasher.update(&unbound_assets::IMPORTER_FORMAT_VERSION.to_le_bytes());
-    hasher.update(&YAML_DOCS_FORMAT_VERSION.to_le_bytes());
+    hasher.update(&format_version.to_le_bytes());
     hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+    hasher.update(source_identity.as_bytes());
+    hasher.update(b"\0");
     let is_prefab = file
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("prefab"));
@@ -8517,5 +8533,48 @@ mod tests {
         assert_eq!(&*rw.read_or_recover(), "poisoned");
         *rw.write_or_recover() = String::from("recovered");
         assert_eq!(&*rw.read_or_recover(), "recovered");
+    }
+
+    #[test]
+    fn yaml_docs_cache_key_invalidates_on_version_and_source_identity() {
+        let scene = Path::new("Assets/Main.unity");
+        let prefab_a = Path::new("Assets/Hero.prefab");
+        let prefab_b = Path::new("Assets/Enemy.prefab");
+        let hash_a = *blake3::hash(b"yaml-a").as_bytes();
+        let hash_b = *blake3::hash(b"yaml-b").as_bytes();
+
+        let base = super::yaml_docs_cache_key(scene, &hash_a);
+        assert_eq!(
+            base,
+            super::yaml_docs_cache_key_with_version_and_identity(
+                scene,
+                &hash_a,
+                super::YAML_DOCS_FORMAT_VERSION,
+                unbound_source_identity::YAML_SCENE,
+            )
+        );
+        assert_ne!(
+            base,
+            super::yaml_docs_cache_key_with_version_and_identity(
+                scene,
+                &hash_a,
+                super::YAML_DOCS_FORMAT_VERSION + 1,
+                unbound_source_identity::YAML_SCENE,
+            )
+        );
+        assert_ne!(
+            base,
+            super::yaml_docs_cache_key_with_version_and_identity(
+                scene,
+                &hash_a,
+                super::YAML_DOCS_FORMAT_VERSION,
+                "different-yaml-scene-identity",
+            )
+        );
+        assert_ne!(base, super::yaml_docs_cache_key(scene, &hash_b));
+        assert_ne!(
+            super::yaml_docs_cache_key(prefab_a, &hash_a),
+            super::yaml_docs_cache_key(prefab_b, &hash_a)
+        );
     }
 }

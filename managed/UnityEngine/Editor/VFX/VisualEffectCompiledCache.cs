@@ -119,11 +119,15 @@ namespace Unbound.Runtime
 
         internal static void InvalidateForReimport(string guid) => Invalidate(guid);
 
-        static string ComputeCompositeKey(AssetDatabaseRuntime.AssetInfo info, Dictionary<string, string> hashMemo)
+        internal static string ComputeCompositeKey(
+            AssetDatabaseRuntime.AssetInfo info,
+            Dictionary<string, string> hashMemo,
+            int payloadVersion = ScriptedArtifactObjectCodec.PayloadVersion)
         {
             var sb = new StringBuilder(512);
             sb.Append("v=").Append(FormatVersion)
-              .Append("|rt=").Append(VisualEffectAsset.RuntimeDataVersion).Append('\n');
+              .Append("|rt=").Append(VisualEffectAsset.RuntimeDataVersion)
+              .Append("|codec=").Append(payloadVersion).Append('\n');
             if (!ScriptedImporterArtifactCache.AppendEnvironmentKey(sb, hashMemo)) return null;
             if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
             {

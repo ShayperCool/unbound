@@ -19,21 +19,31 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Every file below `dir`, sorted: hidden ones (a folder's metadata, an editor's swap file) left
-/// out, linked directories not followed.
+/// Every file below `dir`, sorted: hidden ones (a folder's metadata, an editor's swap file) and
+/// Python bytecode caches (`__pycache__`, `*.pyc`, `*.pyo`) left out, linked directories not
+/// followed.
 fn all_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            if lossy.starts_with('.') || lossy == "__pycache__" {
                 continue;
             }
             let path = entry.path();
             if entry.file_type()?.is_dir() {
                 pending.push(path);
             } else if path.is_file() {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e == "pyc" || e == "pyo")
+                {
+                    continue;
+                }
                 out.push(path);
             }
         }
@@ -253,11 +263,21 @@ pub fn producing_sources(
     root: &Path,
     start: &str,
 ) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+    producing_sources_for(root, &[start], &[])
+}
+
+/// [`producing_sources`] for a producer spanning one or more starting workspace crates under
+/// `crates/` plus any explicit workspace-relative files or directories (`extra_paths`).
+pub fn producing_sources_for(
+    root: &Path,
+    starts: &[&str],
+    extra_paths: &[&str],
+) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let root = &lexical(root);
     let crates = workspace_crates(root)?;
     let workspace = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
     let mut reached: BTreeSet<String> = BTreeSet::new();
-    let mut pending = VecDeque::from([start.to_string()]);
+    let mut pending: VecDeque<String> = starts.iter().map(|s| (*s).to_string()).collect();
     while let Some(name) = pending.pop_front() {
         if !reached.insert(name.clone()) {
             continue;
@@ -276,6 +296,21 @@ pub fn producing_sources(
     for dir in patched_directories(root, &workspace) {
         watched.insert(dir.clone());
         files.extend(all_files(&dir)?);
+    }
+    for extra in extra_paths {
+        let path = lexical(&root.join(extra));
+        if path.is_dir() {
+            watched.insert(path.clone());
+            files.extend(all_files(&path)?);
+        } else if path.is_file() {
+            watched.insert(path.clone());
+            files.insert(path);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("extra source-identity path not found: {}", path.display()),
+            ));
+        }
     }
     for name in &reached {
         let dir = root.join("crates").join(name);
