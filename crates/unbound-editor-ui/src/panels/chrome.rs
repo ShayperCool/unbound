@@ -1,20 +1,1446 @@
-use crate::{bridge::EditorBridge, layout::EditorDockLayout, state::EditorState};
-use egui::Ui;
+//! Editor window chrome: top Menu Bar (with dynamic `[MenuItem]` mounting),
+//! primary Toolbar (Tools, Play/Pause/Step, Quick Search, Layout, Theme),
+//! and clean Unity-style bottom Status Bar.
 
+use crate::{
+    bridge::EditorBridge,
+    layout::{EditorDockLayout, EditorTab, LayoutPreset},
+    shortcuts,
+    state::{AssetEntry, DynamicMenuItem, EditorState, EditorTool},
+    theme::{Theme, ThemePreset},
+    widgets::{self, IconKind},
+};
+use egui::{Color32, CornerRadius, Id, Margin, RichText, Sense, Stroke, Ui, vec2};
+use serde_json::json;
+use std::{collections::BTreeMap, time::Duration};
+use unbound_mcp::{ConsoleLevel, SessionPhase};
+
+const BUILTIN_MENU_ROOTS: [&str; 7] = [
+    "File",
+    "Edit",
+    "Assets",
+    "GameObject",
+    "Component",
+    "Window",
+    "Help",
+];
+
+/// Renders the top Editor Menu Bar (`File`, `Edit`, `Assets`, `GameObject`, `Component`,
+/// `Window`, dynamic `[MenuItem]` roots, `Help`, and right-aligned active scene name).
 pub fn show_menu_bar(
-    _ui: &mut Ui,
-    _state: &mut EditorState,
-    _layout: &mut EditorDockLayout,
-    _bridge: &EditorBridge,
+    ui: &mut Ui,
+    state: &mut EditorState,
+    layout: &mut EditorDockLayout,
+    bridge: &EditorBridge,
 ) {
+    let theme = state.theme.clone();
+    let bar_fill = if state.status.is_playing {
+        tint_play(theme.chrome, theme.sem_play, 0.16)
+    } else {
+        theme.chrome
+    };
+
+    let ctx = ui.ctx().clone();
+    let shortcuts_id = Id::NULL.with("unbound_help_shortcuts_modal");
+    let about_id = Id::NULL.with("unbound_help_about_modal");
+    let mut show_shortcuts = ctx.data_mut(|d| d.get_temp::<bool>(shortcuts_id).unwrap_or(false));
+    let mut show_about = ctx.data_mut(|d| d.get_temp::<bool>(about_id).unwrap_or(false));
+
+    let dynamic_snapshot = state.dynamic_menus.clone();
+    let mut dynamic_by_root: BTreeMap<String, Vec<DynamicMenuItem>> = BTreeMap::new();
+    for item in &dynamic_snapshot {
+        let trimmed = item.path.trim_start_matches('/');
+        let Some((root, rest)) = trimmed.split_once('/') else {
+            continue;
+        };
+        if root.eq_ignore_ascii_case("CONTEXT") || rest.is_empty() {
+            continue;
+        }
+        dynamic_by_root
+            .entry(root.to_string())
+            .or_default()
+            .push(item.clone());
+    }
+
+    let cmd = shortcuts::cmd_label();
+
+    egui::Panel::top("editor_menubar")
+        .exact_size(28.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(bar_fill)
+                .stroke(Stroke::new(1.0, theme.border))
+                .inner_margin(Margin::symmetric(8, 0)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+
+                // ── File ──────────────────────────────────────────────────────────────────────
+                ui.menu_button("File", |ui| {
+                    ui.set_min_width(210.0);
+                    if ui.button("New Scene").clicked() {
+                        bridge.mutate(
+                            "scene_new",
+                            json!({ "setup": "DefaultGameObjects", "mode": "Single" }),
+                            "New Scene",
+                            true,
+                            true,
+                            false,
+                        );
+                        ui.close();
+                    }
+                    if ui.button("New Empty Scene").clicked() {
+                        bridge.mutate(
+                            "scene_new",
+                            json!({ "setup": "EmptyScene", "mode": "Single" }),
+                            "New Empty Scene",
+                            true,
+                            true,
+                            false,
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Open Project / Hub...").clicked() {
+                        state.reopen_launcher_requested = true;
+                        state.quit_requested = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if menu_item_shortcut(ui, "Save", &format!("{cmd}+S"), true) {
+                        bridge.mutate("scene_save", json!({}), "Save Scene", true, false, false);
+                        state.toast("Scene saved");
+                        ui.close();
+                    }
+                    if ui.button("Save All").clicked() {
+                        bridge.mutate(
+                            "scene_save_all",
+                            json!({}),
+                            "Save All Scenes",
+                            true,
+                            false,
+                            false,
+                        );
+                        state.toast("All scenes saved");
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Build Settings...").clicked() {
+                        layout.focus_or_open(EditorTab::BuildSettings);
+                        ui.close();
+                    }
+                    append_dynamic_subtree(ui, &dynamic_by_root, "File", bridge);
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        state.quit_requested = true;
+                        ui.close();
+                    }
+                });
+
+                // ── Edit ──────────────────────────────────────────────────────────────────────
+                ui.menu_button("Edit", |ui| {
+                    ui.set_min_width(220.0);
+                    if menu_item_shortcut(ui, "Undo", &format!("{cmd}+Z"), true) {
+                        bridge.mutate("undo", json!({}), "Undo", true, true, false);
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Redo", &format!("{cmd}+Shift+Z"), true) {
+                        bridge.mutate("redo", json!({}), "Redo", true, true, false);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let has_sel = state.active_selection_id.is_some();
+                    if menu_item_shortcut(ui, "Duplicate", &format!("{cmd}+D"), has_sel) {
+                        if let Some(id) = state.active_selection_id.clone() {
+                            bridge.mutate(
+                                "gameobject_duplicate",
+                                json!({ "id": id }),
+                                "Duplicate",
+                                true,
+                                true,
+                                false,
+                            );
+                        }
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Delete", "Del", !state.selected_ids.is_empty()) {
+                        for id in state.selected_ids.clone() {
+                            bridge.mutate(
+                                "gameobject_delete",
+                                json!({ "id": id }),
+                                "Delete",
+                                true,
+                                true,
+                                false,
+                            );
+                        }
+                        ui.close();
+                    }
+                    ui.separator();
+                    let play_label = if state.status.is_playing {
+                        "Stop Play"
+                    } else {
+                        "Play"
+                    };
+                    if menu_item_shortcut(ui, play_label, &format!("{cmd}+P"), true) {
+                        toggle_play(state, bridge);
+                        ui.close();
+                    }
+                    let pause_label = if state.status.is_paused {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    };
+                    if menu_item_shortcut(
+                        ui,
+                        pause_label,
+                        &format!("{cmd}+Shift+P"),
+                        state.status.is_playing,
+                    ) {
+                        toggle_pause(state, bridge);
+                        ui.close();
+                    }
+                    if menu_item_shortcut(
+                        ui,
+                        "Step",
+                        &format!("{cmd}+Alt+P"),
+                        state.status.is_playing,
+                    ) {
+                        bridge.mutate(
+                            "play_step",
+                            json!({ "frames": 1 }),
+                            "Step Frame",
+                            true,
+                            true,
+                            false,
+                        );
+                        ui.close();
+                    }
+                    ui.separator();
+                    if menu_item_shortcut(ui, "Quick Search...", &format!("{cmd}+K"), true) {
+                        state.quick_search_open = true;
+                        state.quick_search_selected_idx = 0;
+                        ui.close();
+                    }
+                    if ui.button("Project Settings...").clicked() {
+                        layout.focus_or_open(EditorTab::ProjectSettings);
+                        ui.close();
+                    }
+                    if ui.button("Theme Preferences...").clicked() {
+                        layout.focus_or_open(EditorTab::ThemePreferences);
+                        ui.close();
+                    }
+                    ui.menu_button("Theme", |ui| {
+                        for preset in ThemePreset::ALL {
+                            let active = state.theme.preset == Some(preset);
+                            let label = if active {
+                                format!("✓ {}", preset.display_name())
+                            } else {
+                                format!("   {}", preset.display_name())
+                            };
+                            if ui.button(label).clicked() {
+                                state.set_theme_preset(preset);
+                                ui.close();
+                            }
+                        }
+                    });
+                    append_dynamic_subtree(ui, &dynamic_by_root, "Edit", bridge);
+                });
+
+                // ── Assets ────────────────────────────────────────────────────────────────────
+                ui.menu_button("Assets", |ui| {
+                    ui.set_min_width(200.0);
+                    let folder = state.project_current_folder.clone();
+                    ui.menu_button("Create", |ui| {
+                        if ui.button("Folder").clicked() {
+                            let path = unique_asset_path(&state.assets, &folder, "New Folder", "");
+                            bridge.mutate(
+                                "asset_create",
+                                json!({ "kind": "folder", "path": path }),
+                                "Create Folder",
+                                false,
+                                false,
+                                true,
+                            );
+                            ui.close();
+                        }
+                        if ui.button("C# Script").clicked() {
+                            let path = unique_asset_path(
+                                &state.assets,
+                                &folder,
+                                "NewBehaviourScript",
+                                ".cs",
+                            );
+                            bridge.mutate(
+                                "asset_create",
+                                json!({ "kind": "script", "path": path }),
+                                "Create C# Script",
+                                false,
+                                false,
+                                true,
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Material").clicked() {
+                            let path =
+                                unique_asset_path(&state.assets, &folder, "New Material", ".mat");
+                            bridge.mutate(
+                                "asset_create",
+                                json!({ "kind": "material", "path": path }),
+                                "Create Material",
+                                false,
+                                false,
+                                true,
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Scene").clicked() {
+                            let path =
+                                unique_asset_path(&state.assets, &folder, "New Scene", ".unity");
+                            bridge.mutate(
+                                "asset_create",
+                                json!({
+                                    "kind": "text",
+                                    "path": path,
+                                    "contents": MINIMAL_SCENE_YAML,
+                                }),
+                                "Create Scene",
+                                false,
+                                false,
+                                true,
+                            );
+                            ui.close();
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Refresh").clicked() {
+                        bridge.mutate(
+                            "asset_refresh",
+                            json!({}),
+                            "Refresh Assets",
+                            false,
+                            false,
+                            true,
+                        );
+                        state.toast("Assets refreshed");
+                        ui.close();
+                    }
+                    if ui.button("Recompile Scripts").clicked() {
+                        bridge.mutate(
+                            "scripts_compile",
+                            json!({ "reload": true }),
+                            "Recompile Scripts",
+                            true,
+                            true,
+                            false,
+                        );
+                        state.toast("Compiling scripts...");
+                        ui.close();
+                    }
+                    append_dynamic_subtree(ui, &dynamic_by_root, "Assets", bridge);
+                });
+
+                // ── GameObject ────────────────────────────────────────────────────────────────
+                ui.menu_button("GameObject", |ui| {
+                    ui.set_min_width(220.0);
+                    let parent_id = state.active_selection_id.clone();
+
+                    if menu_item_shortcut(ui, "Create Empty", &format!("{cmd}+Shift+N"), true) {
+                        let args = match &parent_id {
+                            Some(pid) => json!({ "name": "GameObject", "parentId": pid }),
+                            None => json!({ "name": "GameObject" }),
+                        };
+                        bridge.mutate("gameobject_create", args, "Create Empty", true, true, false);
+                        ui.close();
+                    }
+
+                    ui.menu_button("3D Object", |ui| {
+                        for prim in ["Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"] {
+                            if ui.button(prim).clicked() {
+                                let args = match &parent_id {
+                                    Some(pid) => json!({
+                                        "name": prim,
+                                        "primitive": prim,
+                                        "parentId": pid,
+                                    }),
+                                    None => json!({ "name": prim, "primitive": prim }),
+                                };
+                                bridge.mutate(
+                                    "gameobject_create",
+                                    args,
+                                    format!("Create {prim}"),
+                                    true,
+                                    true,
+                                    false,
+                                );
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.menu_button("Light", |ui| {
+                        for (label, light_type) in [
+                            ("Directional Light", 1),
+                            ("Point Light", 2),
+                            ("Spot Light", 0),
+                        ] {
+                            if ui.button(label).clicked() {
+                                create_light_object(
+                                    bridge,
+                                    label,
+                                    light_type,
+                                    parent_id.as_deref(),
+                                );
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    if ui.button("Camera").clicked() {
+                        create_object_with_components(
+                            bridge,
+                            "Camera",
+                            &["Camera", "AudioListener"],
+                            parent_id.as_deref(),
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Audio Source").clicked() {
+                        create_object_with_components(
+                            bridge,
+                            "Audio Source",
+                            &["AudioSource"],
+                            parent_id.as_deref(),
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Particle System").clicked() {
+                        create_object_with_components(
+                            bridge,
+                            "Particle System",
+                            &["ParticleSystem"],
+                            parent_id.as_deref(),
+                        );
+                        ui.close();
+                    }
+
+                    ui.menu_button("UI", |ui| {
+                        for (label, kind) in [
+                            ("Canvas", "canvas"),
+                            ("Text", "text"),
+                            ("Image", "image"),
+                            ("Button", "button"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                let args = match &parent_id {
+                                    Some(pid) => json!({ "kind": kind, "parentId": pid }),
+                                    None => json!({ "kind": kind }),
+                                };
+                                bridge.mutate(
+                                    "ui_create",
+                                    args,
+                                    format!("Create UI {label}"),
+                                    true,
+                                    true,
+                                    false,
+                                );
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.separator();
+                    let has_sel = state.active_selection_id.is_some();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Align With View"))
+                        .clicked()
+                    {
+                        if let Some(id) = state.active_selection_id.clone() {
+                            bridge.mutate(
+                                "transform_set",
+                                json!({
+                                    "id": id,
+                                    "space": "world",
+                                    "position": state.scene_cam_pos,
+                                    "eulerAngles": state.scene_cam_euler,
+                                }),
+                                "Align With View",
+                                false,
+                                true,
+                                false,
+                            );
+                        }
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Frame Selected", "F", has_sel) {
+                        if let Some(id) = state.active_selection_id.clone() {
+                            bridge.mutate(
+                                "editor_camera_focus",
+                                json!({ "targetId": id }),
+                                "Frame Selected",
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                        ui.close();
+                    }
+                    append_dynamic_subtree(ui, &dynamic_by_root, "GameObject", bridge);
+                });
+
+                // ── Component ─────────────────────────────────────────────────────────────────
+                ui.menu_button("Component", |ui| {
+                    ui.set_min_width(190.0);
+                    let target_id = state.active_selection_id.clone();
+                    let enabled = target_id.is_some();
+
+                    ui.menu_button("Physics", |ui| {
+                        for comp in [
+                            "Rigidbody",
+                            "BoxCollider",
+                            "SphereCollider",
+                            "CapsuleCollider",
+                            "MeshCollider",
+                        ] {
+                            if ui.add_enabled(enabled, egui::Button::new(comp)).clicked() {
+                                if let Some(id) = &target_id {
+                                    add_component(bridge, id, comp);
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.menu_button("Rendering", |ui| {
+                        for comp in ["MeshRenderer", "Light", "Camera"] {
+                            if ui.add_enabled(enabled, egui::Button::new(comp)).clicked() {
+                                if let Some(id) = &target_id {
+                                    add_component(bridge, id, comp);
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.menu_button("Audio", |ui| {
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("AudioSource"))
+                            .clicked()
+                        {
+                            if let Some(id) = &target_id {
+                                add_component(bridge, id, "AudioSource");
+                            }
+                            ui.close();
+                        }
+                    });
+
+                    ui.menu_button("Effects", |ui| {
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("ParticleSystem"))
+                            .clicked()
+                        {
+                            if let Some(id) = &target_id {
+                                add_component(bridge, id, "ParticleSystem");
+                            }
+                            ui.close();
+                        }
+                    });
+
+                    append_dynamic_subtree(ui, &dynamic_by_root, "Component", bridge);
+                });
+
+                // ── Window ────────────────────────────────────────────────────────────────────
+                ui.menu_button("Window", |ui| {
+                    ui.set_min_width(200.0);
+                    ui.menu_button("General", |ui| {
+                        for tab in [
+                            EditorTab::Hierarchy,
+                            EditorTab::Scene,
+                            EditorTab::Game,
+                            EditorTab::Inspector,
+                            EditorTab::Project,
+                            EditorTab::Console,
+                            EditorTab::Search,
+                        ] {
+                            if ui.button(tab.title()).clicked() {
+                                layout.focus_or_open(tab);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("Rendering", |ui| {
+                        for tab in [
+                            EditorTab::Lighting,
+                            EditorTab::LightExplorer,
+                            EditorTab::FrameDebugger,
+                        ] {
+                            if ui.button(tab.title()).clicked() {
+                                layout.focus_or_open(tab);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("Animation", |ui| {
+                        for tab in [EditorTab::Animation, EditorTab::Animator] {
+                            if ui.button(tab.title()).clicked() {
+                                layout.focus_or_open(tab);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("Audio", |ui| {
+                        if ui.button("Audio Mixer").clicked() {
+                            layout.focus_or_open(EditorTab::AudioMixer);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("AI", |ui| {
+                        if ui.button("Navigation").clicked() {
+                            layout.focus_or_open(EditorTab::Navigation);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("Analysis", |ui| {
+                        for tab in [EditorTab::Profiler, EditorTab::SceneValidator] {
+                            if ui.button(tab.title()).clicked() {
+                                layout.focus_or_open(tab);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    for tab in [
+                        EditorTab::PackageManager,
+                        EditorTab::BuildSettings,
+                        EditorTab::ProjectSettings,
+                    ] {
+                        if ui.button(tab.title()).clicked() {
+                            layout.focus_or_open(tab);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.menu_button("Layouts", |ui| {
+                        for preset in LayoutPreset::ALL {
+                            let active = layout.active_preset == preset;
+                            let label = if active {
+                                format!("✓ {}", preset.display_name())
+                            } else {
+                                format!("   {}", preset.display_name())
+                            };
+                            if ui.button(label).clicked() {
+                                state.pending_layout_preset = Some(preset);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Save Layout").clicked() {
+                            state.pending_save_layout = true;
+                            ui.close();
+                        }
+                        if ui.button("Reset Layout").clicked() {
+                            state.pending_reset_layout = true;
+                            ui.close();
+                        }
+                    });
+                    append_dynamic_subtree(ui, &dynamic_by_root, "Window", bridge);
+                });
+
+                // ── Dynamic Top-Level [MenuItem] Roots (Tools & custom roots) ─────────────────
+                let mut custom_roots: Vec<String> = dynamic_by_root
+                    .keys()
+                    .filter(|r| !BUILTIN_MENU_ROOTS.iter().any(|b| b.eq_ignore_ascii_case(r)))
+                    .cloned()
+                    .collect();
+                custom_roots.sort_by(|a, b| {
+                    let a_tools = a.eq_ignore_ascii_case("Tools");
+                    let b_tools = b.eq_ignore_ascii_case("Tools");
+                    b_tools.cmp(&a_tools).then_with(|| a.cmp(b))
+                });
+                for root in custom_roots {
+                    if let Some(items) = dynamic_by_root.get(&root) {
+                        ui.menu_button(&root, |ui| {
+                            ui.set_min_width(190.0);
+                            let tree = build_menu_tree(items, &root);
+                            render_menu_tree(ui, &tree, bridge);
+                        });
+                    }
+                }
+
+                // ── Help ──────────────────────────────────────────────────────────────────────
+                ui.menu_button("Help", |ui| {
+                    ui.set_min_width(180.0);
+                    if ui.button("Keyboard Shortcuts...").clicked() {
+                        show_shortcuts = true;
+                        ui.close();
+                    }
+                    if ui.button("About Unbound").clicked() {
+                        show_about = true;
+                        ui.close();
+                    }
+                    append_dynamic_subtree(ui, &dynamic_by_root, "Help", bridge);
+                });
+
+                // ── Right side: ONLY the clean active scene name ──────────────────────────────
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let scene_label = state.active_scene_label();
+                    let dirty = scene_label.ends_with('*');
+                    ui.label(RichText::new(scene_label).size(11.5).color(if dirty {
+                        theme.text
+                    } else {
+                        theme.text_2
+                    }));
+                });
+            });
+        });
+
+    // Optional Help modals
+    if show_shortcuts {
+        egui::Window::new("Keyboard Shortcuts")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut show_shortcuts)
+            .show(&ctx, |ui| {
+                ui.set_min_width(340.0);
+                let rows = [
+                    ("View / Move / Rotate / Scale", "Q / W / E / R"),
+                    ("Rect / Transform Tool", "T / Y"),
+                    ("Toggle Pivot / Center", "Z"),
+                    ("Toggle Local / Global", "X"),
+                    ("Frame Selected", "F"),
+                    ("Lock Camera to Selected", "Shift+F"),
+                    ("Play / Stop", &format!("{cmd}+P")),
+                    ("Pause / Resume", &format!("{cmd}+Shift+P")),
+                    ("Step Frame", &format!("{cmd}+Alt+P")),
+                    ("Quick Search", &format!("{cmd}+K")),
+                    ("Save All Scenes", &format!("{cmd}+S")),
+                    ("Undo / Redo", &format!("{cmd}+Z / {cmd}+Shift+Z")),
+                    ("Create Empty GameObject", &format!("{cmd}+Shift+N")),
+                    ("Duplicate Selected", &format!("{cmd}+D")),
+                    ("Maximize Hovered Panel", "Shift+Space"),
+                ];
+                egui::Grid::new("help_shortcuts_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([24.0, 5.0])
+                    .show(ui, |ui| {
+                        for (action, keys) in rows {
+                            ui.label(RichText::new(action).size(11.5).color(theme.text));
+                            ui.label(
+                                RichText::new(keys)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(theme.text_2),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    if show_about {
+        egui::Window::new("About Unbound")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut show_about)
+            .show(&ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.horizontal(|ui| {
+                    widgets::icon_widget(ui, 24.0, IconKind::Cube, theme.sem_prefab);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Unbound Editor")
+                                .size(15.0)
+                                .strong()
+                                .color(theme.text),
+                        );
+                        let ver = if state.status.unity_version.is_empty() {
+                            "6000.0".to_string()
+                        } else {
+                            state.status.unity_version.clone()
+                        };
+                        ui.label(
+                            RichText::new(format!("Target API Compatibility: {ver}"))
+                                .size(11.5)
+                                .color(theme.text_2),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Native Rust + wgpu + CoreCLR Editor hosting Unity project sources directly.",
+                    )
+                    .size(11.0)
+                    .color(theme.text_3),
+                );
+            });
+    }
+
+    ctx.data_mut(|d| {
+        d.insert_temp(shortcuts_id, show_shortcuts);
+        d.insert_temp(about_id, show_about);
+    });
 }
 
+/// Renders the main Editor Toolbar:
+/// - Left: Segmented Transform tools (`Q`/`W`/`E`/`R`/`T`/`Y`), `Pivot`/`Center` (`Z`), `Local`/`Global` (`X`)
+/// - Center: Play / Pause / Step segmented control with active Play accent tint
+/// - Right: Quick Search trigger, Layout preset dropdown, and Theme quick-switcher
 pub fn show_toolbar(
-    _ui: &mut Ui,
-    _state: &mut EditorState,
-    _layout: &mut EditorDockLayout,
-    _bridge: &EditorBridge,
+    ui: &mut Ui,
+    state: &mut EditorState,
+    layout: &mut EditorDockLayout,
+    bridge: &EditorBridge,
 ) {
+    let theme = state.theme.clone();
+    let bar_fill = if state.status.is_playing {
+        tint_play(theme.panel, theme.sem_play, 0.14)
+    } else {
+        theme.panel
+    };
+
+    egui::Panel::top("editor_toolbar")
+        .exact_size(38.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(bar_fill)
+                .stroke(Stroke::new(1.0, theme.border))
+                .inner_margin(Margin::symmetric(10, 0)),
+        )
+        .show(ui, |ui| {
+            let full_rect = ui.max_rect();
+
+            // ── Left Zone: Transform Tools + Pivot / Space ────────────────────────────────────
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // Segmented Tool Group
+                segmented_pill(ui, &theme, |ui| {
+                    let tools = [
+                        (EditorTool::View, IconKind::ViewTool, "View Tool (Q)"),
+                        (EditorTool::Move, IconKind::MoveTool, "Move Tool (W)"),
+                        (EditorTool::Rotate, IconKind::RotateTool, "Rotate Tool (E)"),
+                        (EditorTool::Scale, IconKind::ScaleTool, "Scale Tool (R)"),
+                        (EditorTool::Rect, IconKind::RectTool, "Rect Tool (T)"),
+                        (
+                            EditorTool::Transform,
+                            IconKind::TransformTool,
+                            "Transform Tool (Y)",
+                        ),
+                    ];
+                    for (tool, icon, tip) in tools {
+                        let active = state.active_tool == tool;
+                        if widgets::toolbar_icon_btn(ui, &theme, active, false, icon, tip).clicked()
+                        {
+                            state.active_tool = tool;
+                            bridge.mutate(
+                                "editor_tool_set",
+                                json!({ "tool": tool.as_mcp_str() }),
+                                format!("Set {}", tool.display_name()),
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                });
+
+                // Segmented Pivot Mode & Coordinate Space
+                segmented_pill(ui, &theme, |ui| {
+                    if widgets::toolbar_text_btn(
+                        ui,
+                        &theme,
+                        false,
+                        state.pivot_mode.display_name(),
+                        "Toggle Pivot / Center handle position (Z)",
+                    )
+                    .clicked()
+                    {
+                        state.pivot_mode = state.pivot_mode.toggle();
+                    }
+                    if widgets::toolbar_text_btn(
+                        ui,
+                        &theme,
+                        false,
+                        state.pivot_space.display_name(),
+                        "Toggle Local / Global handle orientation (X)",
+                    )
+                    .clicked()
+                    {
+                        state.pivot_space = state.pivot_space.toggle();
+                        bridge.mutate(
+                            "editor_tool_set",
+                            json!({ "pivotSpace": state.pivot_space.as_mcp_str() }),
+                            "Toggle Pivot Space",
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                });
+
+                // ── Right Zone: Quick Search, Layout dropdown, Theme switcher ─────────────────
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Compact Theme quick-switcher (Noir / Slate / Classic / Light)
+                    let active_theme_name = state
+                        .theme
+                        .preset
+                        .map(ThemePreset::display_name)
+                        .unwrap_or("Custom");
+                    egui::ComboBox::from_id_salt("toolbar_theme_switcher")
+                        .selected_text(
+                            RichText::new(active_theme_name)
+                                .size(11.0)
+                                .color(theme.text),
+                        )
+                        .width(72.0)
+                        .show_ui(ui, |ui| {
+                            for preset in ThemePreset::ALL {
+                                let selected = state.theme.preset == Some(preset);
+                                if ui
+                                    .selectable_label(selected, preset.display_name())
+                                    .clicked()
+                                {
+                                    state.set_theme_preset(preset);
+                                }
+                            }
+                        });
+
+                    // Layout preset dropdown
+                    ui.menu_button(
+                        RichText::new(format!("{} ▾", layout.active_preset.display_name()))
+                            .size(11.0)
+                            .color(theme.text),
+                        |ui| {
+                            ui.set_min_width(140.0);
+                            for preset in LayoutPreset::ALL {
+                                let active = layout.active_preset == preset;
+                                let label = if active {
+                                    format!("✓ {}", preset.display_name())
+                                } else {
+                                    format!("   {}", preset.display_name())
+                                };
+                                if ui.button(label).clicked() {
+                                    state.pending_layout_preset = Some(preset);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Save Layout").clicked() {
+                                state.pending_save_layout = true;
+                                ui.close();
+                            }
+                            if ui.button("Reset Layout").clicked() {
+                                state.pending_reset_layout = true;
+                                ui.close();
+                            }
+                        },
+                    );
+
+                    // Quick Search trigger button
+                    let cmd = shortcuts::cmd_label();
+                    let search_btn = egui::Frame::NONE
+                        .fill(theme.input)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(theme.small_radius())
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                widgets::icon_widget(ui, 12.0, IconKind::Search, theme.text_3);
+                                ui.label(
+                                    RichText::new(format!("Search  {cmd}+K"))
+                                        .size(11.0)
+                                        .color(theme.text_3),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_text("Open Quick Search");
+                    if search_btn.clicked() {
+                        state.quick_search_open = true;
+                        state.quick_search_selected_idx = 0;
+                    }
+                });
+            });
+
+            // ── Center Zone: Play / Pause / Step segmented control ────────────────────────────
+            let center_w = 100.0;
+            let center_rect =
+                egui::Rect::from_center_size(full_rect.center(), vec2(center_w, 28.0));
+            let mut center_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(center_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            segmented_pill(&mut center_ui, &theme, |ui| {
+                let cmd = shortcuts::cmd_label();
+                if widgets::toolbar_icon_btn(
+                    ui,
+                    &theme,
+                    state.status.is_playing,
+                    true,
+                    IconKind::Play,
+                    &format!("Play / Stop ({cmd}+P)"),
+                )
+                .clicked()
+                {
+                    toggle_play(state, bridge);
+                }
+
+                if widgets::toolbar_icon_btn(
+                    ui,
+                    &theme,
+                    state.status.is_paused,
+                    true,
+                    IconKind::Pause,
+                    &format!("Pause / Resume ({cmd}+Shift+P)"),
+                )
+                .clicked()
+                {
+                    toggle_pause(state, bridge);
+                }
+
+                ui.add_enabled_ui(state.status.is_playing, |ui| {
+                    if widgets::toolbar_icon_btn(
+                        ui,
+                        &theme,
+                        false,
+                        false,
+                        IconKind::Step,
+                        &format!("Step Frame ({cmd}+Alt+P)"),
+                    )
+                    .clicked()
+                    {
+                        bridge.mutate(
+                            "play_step",
+                            json!({ "frames": 1 }),
+                            "Step Frame",
+                            true,
+                            true,
+                            false,
+                        );
+                    }
+                });
+            });
+        });
 }
 
-pub fn show_status_bar(_ui: &mut Ui, _state: &mut EditorState, _layout: &mut EditorDockLayout) {}
+/// Renders the bottom Status Bar:
+/// - Left: Latest Console log line (clickable to focus Console) or brief status toast
+/// - Right: EMPTY when idle; ONLY subtle spinner + status label when `state.status.phase.is_busy()`
+pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut EditorDockLayout) {
+    let theme = state.theme.clone();
+
+    // Expire old status toasts cleanly
+    if let Some((_, ts)) = &state.status_toast
+        && ts.elapsed() > Duration::from_secs(4)
+    {
+        state.status_toast = None;
+    }
+
+    egui::Panel::bottom("editor_statusbar")
+        .exact_size(24.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme.chrome)
+                .stroke(Stroke::new(1.0, theme.border))
+                .inner_margin(Margin::symmetric(8, 0)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Left: brief toast OR latest Console log line (clickable to focus Console)
+                if let Some((toast_msg, _)) = &state.status_toast {
+                    widgets::icon_widget(ui, 12.0, IconKind::Info, theme.sem_prefab);
+                    ui.add(
+                        egui::Label::new(RichText::new(toast_msg).size(11.0).color(theme.text_2))
+                            .truncate(),
+                    );
+                } else if let Some(entry) = state.console_entries.last() {
+                    let (icon, color) = match entry.level {
+                        ConsoleLevel::Log => (IconKind::Info, theme.text_3),
+                        ConsoleLevel::Warning => (IconKind::Warning, theme.sem_warn),
+                        ConsoleLevel::Error | ConsoleLevel::Assert | ConsoleLevel::Exception => {
+                            (IconKind::Error, theme.sem_err)
+                        }
+                    };
+                    let single_line = entry.message.lines().next().unwrap_or(&entry.message);
+                    let entry_seq = entry.seq;
+                    let resp = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            widgets::icon_widget(ui, 12.0, icon, color);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(single_line).size(11.0).color(theme.text_2),
+                                )
+                                .truncate()
+                                .sense(Sense::click()),
+                            )
+                        })
+                        .inner;
+                    if resp.clicked() {
+                        state.console_selected_seq = Some(entry_seq);
+                        layout.focus_or_open(EditorTab::Console);
+                    }
+                    resp.on_hover_text("Click to open Console");
+                }
+
+                // Right: EMPTY when idle; ONLY subtle busy indicator when phase.is_busy()
+                if state.status.phase.is_busy() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let busy_text = match state.status.phase {
+                            SessionPhase::Compiling => "Compiling...",
+                            SessionPhase::ReloadingDomain => "Reloading...",
+                            SessionPhase::EnteringPlay => "Entering Play...",
+                            SessionPhase::ExitingPlay => "Exiting Play...",
+                            SessionPhase::Starting => "Starting...",
+                            _ => "Working...",
+                        };
+                        ui.label(RichText::new(busy_text).size(11.0).color(theme.text_2));
+                        ui.add(egui::Spinner::new().size(12.0));
+                    });
+                }
+            });
+        });
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────────────────────────
+
+fn segmented_pill(ui: &mut Ui, theme: &Theme, content: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE
+        .fill(theme.chrome)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                content(ui);
+            });
+        });
+}
+
+fn menu_item_shortcut(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut))
+        .clicked()
+}
+
+fn toggle_play(state: &mut EditorState, bridge: &EditorBridge) {
+    if state.status.is_playing {
+        bridge.mutate("play_stop", json!({}), "Stop Play", true, true, false);
+    } else {
+        if state.console_clear_on_play {
+            let _ = bridge.shared().console_clear();
+        }
+        bridge.mutate("play_enter", json!({}), "Enter Play", true, true, false);
+    }
+}
+
+fn toggle_pause(state: &mut EditorState, bridge: &EditorBridge) {
+    if !state.status.is_playing {
+        return;
+    }
+    let tool = if state.status.is_paused {
+        "play_resume"
+    } else {
+        "play_pause"
+    };
+    bridge.mutate(tool, json!({}), "Toggle Pause", false, false, false);
+}
+
+fn add_component(bridge: &EditorBridge, go_id: &str, comp_type: &str) {
+    bridge.mutate(
+        "component_add",
+        json!({ "gameObjectId": go_id, "type": comp_type }),
+        format!("Add {comp_type}"),
+        true,
+        true,
+        false,
+    );
+}
+
+fn create_object_with_components(
+    bridge: &EditorBridge,
+    name: &str,
+    components: &[&str],
+    parent_id: Option<&str>,
+) {
+    let mut create_args = json!({ "name": name });
+    if let Some(pid) = parent_id {
+        create_args["parentId"] = json!(pid);
+    }
+    let mut ops = vec![json!({
+        "tool": "gameobject_create",
+        "arguments": create_args,
+    })];
+    for comp in components {
+        ops.push(json!({
+            "tool": "component_add",
+            "arguments": {
+                "gameObjectId": "$0.id",
+                "type": comp,
+            },
+        }));
+    }
+    bridge.mutate(
+        "batch_execute",
+        json!({
+            "operations": ops,
+            "undoGroupName": format!("Create {name}"),
+        }),
+        format!("Create {name}"),
+        true,
+        true,
+        false,
+    );
+}
+
+fn create_light_object(
+    bridge: &EditorBridge,
+    name: &str,
+    light_type: i32,
+    parent_id: Option<&str>,
+) {
+    let mut create_args = json!({ "name": name });
+    if let Some(pid) = parent_id {
+        create_args["parentId"] = json!(pid);
+    }
+    let ops = vec![
+        json!({
+            "tool": "gameobject_create",
+            "arguments": create_args,
+        }),
+        json!({
+            "tool": "component_add",
+            "arguments": {
+                "gameObjectId": "$0.id",
+                "type": "Light",
+            },
+        }),
+        json!({
+            "tool": "property_set",
+            "arguments": {
+                "targetId": "$1.id",
+                "propertyPath": "m_Type",
+                "value": light_type,
+            },
+        }),
+    ];
+    bridge.mutate(
+        "batch_execute",
+        json!({
+            "operations": ops,
+            "undoGroupName": format!("Create {name}"),
+        }),
+        format!("Create {name}"),
+        true,
+        true,
+        false,
+    );
+}
+
+fn unique_asset_path(assets: &[AssetEntry], folder: &str, base: &str, ext: &str) -> String {
+    let clean_folder = folder.trim_end_matches('/');
+    let prefix = if clean_folder.is_empty() {
+        "Assets"
+    } else {
+        clean_folder
+    };
+    let candidate = format!("{prefix}/{base}{ext}");
+    if !assets
+        .iter()
+        .any(|a| a.path.eq_ignore_ascii_case(&candidate))
+    {
+        return candidate;
+    }
+    for n in 1..1000 {
+        let next = format!("{prefix}/{base} {n}{ext}");
+        if !assets.iter().any(|a| a.path.eq_ignore_ascii_case(&next)) {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn tint_play(base: Color32, accent: Color32, factor: f32) -> Color32 {
+    let inv = 1.0 - factor;
+    Color32::from_rgb(
+        (f32::from(base.r()) * inv + f32::from(accent.r()) * factor).round() as u8,
+        (f32::from(base.g()) * inv + f32::from(accent.g()) * factor).round() as u8,
+        (f32::from(base.b()) * inv + f32::from(accent.b()) * factor).round() as u8,
+    )
+}
+
+const MINIMAL_SCENE_YAML: &str = "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!29 &1\n\
+OcclusionCullingSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 2\n\
+--- !u!104 &2\n\
+RenderSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 10\n\
+  m_Fog: 0\n\
+  m_AmbientSkyColor: {r: 0.212, g: 0.227, b: 0.259, a: 1}\n\
+  m_AmbientIntensity: 1\n\
+--- !u!157 &3\n\
+LightmapSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 13\n\
+--- !u!196 &4\n\
+NavMeshSettings:\n\
+  serializedVersion: 2\n\
+  m_ObjectHideFlags: 0\n";
+
+// ── Dynamic [MenuItem] Tree ──────────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct MenuNode {
+    submenus: BTreeMap<String, MenuNode>,
+    leaves: Vec<(String, DynamicMenuItem)>,
+    min_priority: i32,
+}
+
+fn append_dynamic_subtree(
+    ui: &mut Ui,
+    by_root: &BTreeMap<String, Vec<DynamicMenuItem>>,
+    root: &str,
+    bridge: &EditorBridge,
+) {
+    let Some((_, items)) = by_root.iter().find(|(k, _)| k.eq_ignore_ascii_case(root)) else {
+        return;
+    };
+    if items.is_empty() {
+        return;
+    }
+    let tree = build_menu_tree(items, root);
+    if tree.submenus.is_empty() && tree.leaves.is_empty() {
+        return;
+    }
+    ui.separator();
+    render_menu_tree(ui, &tree, bridge);
+}
+
+fn build_menu_tree(items: &[DynamicMenuItem], root: &str) -> MenuNode {
+    let mut tree = MenuNode {
+        submenus: BTreeMap::new(),
+        leaves: Vec::new(),
+        min_priority: i32::MAX,
+    };
+    for item in items {
+        let trimmed = item.path.trim_start_matches('/');
+        let Some((first, rest)) = trimmed.split_once('/') else {
+            continue;
+        };
+        if !first.eq_ignore_ascii_case(root) || rest.is_empty() {
+            continue;
+        }
+        let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            continue;
+        }
+        insert_menu_segments(&mut tree, &segments, item);
+    }
+    tree
+}
+
+fn insert_menu_segments(node: &mut MenuNode, segments: &[&str], item: &DynamicMenuItem) {
+    node.min_priority = node.min_priority.min(item.priority);
+    if segments.len() == 1 {
+        node.leaves.push((segments[0].to_string(), item.clone()));
+    } else {
+        let child = node
+            .submenus
+            .entry(segments[0].to_string())
+            .or_insert_with(|| MenuNode {
+                submenus: BTreeMap::new(),
+                leaves: Vec::new(),
+                min_priority: item.priority,
+            });
+        insert_menu_segments(child, &segments[1..], item);
+    }
+}
+
+enum MenuEntry<'a> {
+    Submenu(&'a str, &'a MenuNode, i32),
+    Leaf(&'a str, &'a DynamicMenuItem, i32),
+}
+
+fn render_menu_tree(ui: &mut Ui, node: &MenuNode, bridge: &EditorBridge) {
+    let mut entries: Vec<MenuEntry<'_>> =
+        Vec::with_capacity(node.submenus.len() + node.leaves.len());
+    for (name, sub) in &node.submenus {
+        entries.push(MenuEntry::Submenu(name.as_str(), sub, sub.min_priority));
+    }
+    for (name, leaf) in &node.leaves {
+        entries.push(MenuEntry::Leaf(name.as_str(), leaf, leaf.priority));
+    }
+    entries.sort_by(|a, b| {
+        let pa = match a {
+            MenuEntry::Submenu(_, _, p) | MenuEntry::Leaf(_, _, p) => *p,
+        };
+        let pb = match b {
+            MenuEntry::Submenu(_, _, p) | MenuEntry::Leaf(_, _, p) => *p,
+        };
+        let na = match a {
+            MenuEntry::Submenu(n, _, _) | MenuEntry::Leaf(n, _, _) => *n,
+        };
+        let nb = match b {
+            MenuEntry::Submenu(n, _, _) | MenuEntry::Leaf(n, _, _) => *n,
+        };
+        pa.cmp(&pb).then_with(|| na.cmp(nb))
+    });
+
+    let mut prev_priority: Option<i32> = None;
+    for entry in entries {
+        let prio = match entry {
+            MenuEntry::Submenu(_, _, p) | MenuEntry::Leaf(_, _, p) => p,
+        };
+        if let Some(prev) = prev_priority
+            && prio.saturating_sub(prev) > 10
+        {
+            ui.separator();
+        }
+        prev_priority = Some(prio);
+
+        match entry {
+            MenuEntry::Submenu(name, sub, _) => {
+                ui.menu_button(name, |ui| {
+                    render_menu_tree(ui, sub, bridge);
+                });
+            }
+            MenuEntry::Leaf(name, item, _) => {
+                let label = if item.checked {
+                    format!("✓ {name}")
+                } else {
+                    name.to_string()
+                };
+                if ui
+                    .add_enabled(item.enabled, egui::Button::new(label))
+                    .clicked()
+                {
+                    bridge.mutate(
+                        "menu_execute",
+                        json!({ "path": item.path }),
+                        item.path.clone(),
+                        true,
+                        true,
+                        true,
+                    );
+                    ui.close();
+                }
+            }
+        }
+    }
+}
