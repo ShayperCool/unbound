@@ -1,9 +1,10 @@
 use crate::{protocol::Router as McpRouter, state::SharedState};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::{
     Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -15,30 +16,33 @@ use serde_json::json;
 use std::{
     collections::HashSet,
     convert::Infallible,
+    fs::{self, OpenOptions},
+    io::Write as _,
     net::{SocketAddr, TcpListener},
+    path::Path,
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::{Context as TaskContext, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::{mpsc, watch};
 
 pub const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const AUTH_TOKEN_BYTES: usize = 32;
+const SESSION_ID_BYTES: usize = 16;
 
 #[derive(Clone)]
 struct HttpState {
     shared: Arc<SharedState>,
     router: Arc<McpRouter>,
     http_url: String,
+    bound_port: u16,
+    auth_token: Arc<str>,
     sessions: Arc<SessionTracker>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
 struct SessionTracker {
-    next_id: AtomicU64,
     active: Mutex<HashSet<String>>,
     closed: Mutex<HashSet<String>>,
 }
@@ -46,7 +50,6 @@ struct SessionTracker {
 impl SessionTracker {
     fn new() -> Self {
         Self {
-            next_id: AtomicU64::new(1),
             active: Mutex::new(HashSet::new()),
             closed: Mutex::new(HashSet::new()),
         }
@@ -66,13 +69,8 @@ impl SessionTracker {
             return Ok(id.to_string());
         }
 
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let id = format!("unbound-{pid:x}-{now_nanos:x}-{seq:x}");
+        let random_hex = generate_random_hex(SESSION_ID_BYTES).map_err(|_| ())?;
+        let id = format!("unbound-{random_hex}");
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -96,21 +94,366 @@ impl SessionTracker {
     }
 }
 
+/// Fills `buf` with cryptographically strong random bytes from the operating system CSPRNG.
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    use std::io::Read as _;
+    let mut file = fs::File::open("/dev/urandom")
+        .context("failed to open /dev/urandom for MCP HTTP CSPRNG")?;
+    file.read_exact(buf)
+        .context("failed to read random bytes from /dev/urandom")?;
+    Ok(())
+}
+
+/// Fills `buf` with cryptographically strong random bytes from the Windows system CSPRNG.
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let len = u32::try_from(buf.len()).context("random buffer too large")?;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        bail!(
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        );
+    }
+    Ok(())
+}
+
+fn generate_random_hex(num_bytes: usize) -> Result<String> {
+    let mut bytes = vec![0u8; num_bytes];
+    fill_os_random(&mut bytes)?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// Generates a cryptographically random 256-bit Bearer auth token encoded as 64 lowercase hex chars.
+pub fn generate_auth_token() -> Result<String> {
+    generate_random_hex(AUTH_TOKEN_BYTES)
+}
+
+fn validate_configured_token(token: &str) -> Result<String> {
+    if token.is_empty() {
+        bail!("MCP HTTP auth token must not be empty");
+    }
+    if token
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("MCP HTTP auth token must not contain whitespace or control characters");
+    }
+    Ok(token.to_string())
+}
+
+/// Constant-time byte slice equality check for Bearer token verification.
+///
+/// Always iterates across every byte of `expected` without short-circuiting on
+/// mismatch and folds length differences into the accumulator.
+fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let len_diff = expected.len() ^ provided.len();
+    let mut byte_diff = 0u8;
+    for (i, &eb) in expected.iter().enumerate() {
+        let pb = provided.get(i).copied().unwrap_or(0);
+        byte_diff |= eb ^ pb;
+    }
+    std::hint::black_box(len_diff | usize::from(byte_diff)) == 0
+}
+
+/// Accepts only loopback host authorities matching `bound_port`:
+/// `127.0.0.1:<port>`, `localhost:<port>` (case-insensitive), or `[::1]:<port>`
+/// (and omits `:<port>` only when `bound_port == 80`).
+fn is_allowed_loopback_host(host: &str, bound_port: u16) -> bool {
+    if host.is_empty() || host.trim() != host {
+        return false;
+    }
+    if bound_port == 80
+        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
+    {
+        return true;
+    }
+    let Some((hostname, port_str)) = host.rsplit_once(':') else {
+        return false;
+    };
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || (port_str.len() > 1 && port_str.starts_with('0'))
+    {
+        return false;
+    }
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    if port != bound_port {
+        return false;
+    }
+    hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "[::1]"
+}
+
+/// Accepts only exact loopback HTTP origins matching `bound_port`:
+/// `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>`.
+fn is_allowed_loopback_origin(origin: &str, bound_port: u16) -> bool {
+    const HTTP_SCHEME: &str = "http://";
+    if origin.len() <= HTTP_SCHEME.len()
+        || !origin.as_bytes()[..HTTP_SCHEME.len()].eq_ignore_ascii_case(HTTP_SCHEME.as_bytes())
+    {
+        return false;
+    }
+    is_allowed_loopback_host(&origin[HTTP_SCHEME.len()..], bound_port)
+}
+
+fn validate_host_headers(headers: &HeaderMap, bound_port: u16) -> bool {
+    let mut iter = headers.get_all(header::HOST).iter();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    let Ok(host_str) = first.to_str() else {
+        return false;
+    };
+    is_allowed_loopback_host(host_str, bound_port)
+}
+
+fn validate_origin_headers(headers: &HeaderMap, bound_port: u16) -> bool {
+    let mut iter = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        // Non-browser CLI/MCP clients omit Origin; Bearer authentication still applies.
+        return true;
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    let Ok(origin_str) = first.to_str() else {
+        return false;
+    };
+    is_allowed_loopback_origin(origin_str, bound_port)
+}
+
+fn validate_bearer_auth(headers: &HeaderMap, expected_token: &str) -> bool {
+    let mut iter = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    let Ok(auth_str) = first.to_str() else {
+        return false;
+    };
+    let Some((scheme, token)) = auth_str.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return false;
+    }
+    constant_time_eq(expected_token.as_bytes(), token.as_bytes())
+}
+
+fn forbidden_response(message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "application/json")],
+        json!({
+            "error": "forbidden",
+            "message": message,
+        })
+        .to_string(),
+    )
+        .into_response()
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::WWW_AUTHENTICATE, r#"Bearer realm="unbound-mcp""#),
+        ],
+        json!({
+            "error": "unauthorized",
+            "message": "Missing or invalid Bearer authentication token",
+        })
+        .to_string(),
+    )
+        .into_response()
+}
+
+async fn security_middleware(
+    State(state): State<HttpState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+
+    if !validate_host_headers(headers, state.bound_port) {
+        return forbidden_response("Forbidden: invalid Host header");
+    }
+
+    if !validate_origin_headers(headers, state.bound_port) {
+        return forbidden_response("Forbidden: invalid Origin header");
+    }
+
+    if !validate_bearer_auth(headers, &state.auth_token) {
+        return unauthorized_response();
+    }
+
+    next.run(request).await
+}
+
+/// Writes the local MCP HTTP session discovery metadata (`pid`, `httpUrl`, `authToken`)
+/// atomically with owner-only (`0600` on Unix) permissions.
+pub fn write_session_file(path: &Path, http_url: &str, auth_token: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create MCP HTTP session directory {}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let payload = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "pid": std::process::id(),
+            "httpUrl": http_url,
+            "authToken": auth_token,
+        }))?
+    );
+
+    let nonce = generate_random_hex(8)?;
+    let tmp_name = format!(
+        ".{}.tmp.{}.{nonce}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mcp-http.json"),
+        std::process::id()
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => Path::new(&tmp_name).to_path_buf(),
+    };
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+
+    let write_res: Result<()> = (|| {
+        let mut file = open_opts.open(&tmp_path).with_context(|| {
+            format!(
+                "failed to create temporary MCP HTTP session file {}",
+                tmp_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to set 0600 permissions on MCP HTTP session file {}",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+        file.write_all(payload.as_bytes()).with_context(|| {
+            format!(
+                "failed to write MCP HTTP session file {}",
+                tmp_path.display()
+            )
+        })?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to move MCP HTTP session file into {}",
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Removes a session discovery file only if it still matches `expected_token`.
+pub fn remove_session_file_if_owned(path: &Path, expected_token: &str) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    if let Some(tok) = val.get("authToken").and_then(|v| v.as_str())
+        && constant_time_eq(expected_token.as_bytes(), tok.as_bytes())
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub struct HttpServer {
     addr: SocketAddr,
     http_url: String,
+    auth_token: Arc<str>,
     shutdown_tx: Option<watch::Sender<bool>>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl HttpServer {
     /// Binds `addr` synchronously (supporting ephemeral ports like `127.0.0.1:0`)
-    /// and starts the Streamable HTTP MCP server on a background Tokio runtime.
+    /// and starts the Streamable HTTP MCP server on a background Tokio runtime
+    /// with a freshly generated cryptographically random per-session Bearer token.
     pub fn start(
         addr: SocketAddr,
         shared: Arc<SharedState>,
         mcp_router: Arc<McpRouter>,
     ) -> Result<Self> {
+        Self::start_with_auth(addr, shared, mcp_router, None)
+    }
+
+    /// Binds `addr` synchronously and starts the Streamable HTTP MCP server using either
+    /// an explicit Bearer token or a freshly generated 256-bit CSPRNG token when `None`.
+    pub fn start_with_auth(
+        addr: SocketAddr,
+        shared: Arc<SharedState>,
+        mcp_router: Arc<McpRouter>,
+        auth_token: Option<String>,
+    ) -> Result<Self> {
+        let token_str = match auth_token {
+            Some(tok) => validate_configured_token(&tok)?,
+            None => generate_auth_token()?,
+        };
+        let auth_token: Arc<str> = Arc::from(token_str);
+
         let std_listener = TcpListener::bind(addr)
             .with_context(|| format!("failed to bind MCP HTTP listener on {addr}"))?;
         std_listener
@@ -133,6 +476,8 @@ impl HttpServer {
             shared,
             router: mcp_router,
             http_url: http_url.clone(),
+            bound_port: bound_addr.port(),
+            auth_token: Arc::clone(&auth_token),
             sessions: Arc::new(SessionTracker::new()),
             shutdown_rx: shutdown_rx.clone(),
         };
@@ -141,6 +486,10 @@ impl HttpServer {
             .route("/", post(post_mcp))
             .route("/mcp", post(post_mcp).get(get_mcp).delete(delete_mcp))
             .route("/health", get(get_health))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_middleware,
+            ))
             .with_state(state);
 
         let tokio_listener = runtime
@@ -167,6 +516,7 @@ impl HttpServer {
         Ok(Self {
             addr: bound_addr,
             http_url,
+            auth_token,
             shutdown_tx: Some(shutdown_tx),
             runtime: Some(runtime),
         })
@@ -178,6 +528,10 @@ impl HttpServer {
 
     pub fn http_url(&self) -> &str {
         &self.http_url
+    }
+
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
     }
 
     pub fn shutdown(&mut self) {
@@ -347,10 +701,11 @@ mod tests {
         sync::mpsc as std_mpsc,
     };
 
-    fn http_request(
+    fn http_request_raw(
         addr: SocketAddr,
         method: &str,
         path: &str,
+        host: Option<&str>,
         extra_headers: &[(&str, &str)],
         body: &str,
     ) -> (u16, String, String) {
@@ -358,10 +713,14 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        if let Some(h) = host {
+            req.push_str(&format!("Host: {h}\r\n"));
+        }
+        req.push_str(&format!(
+            "Connection: close\r\nContent-Length: {}\r\n",
             body.len()
-        );
+        ));
         for (k, v) in extra_headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -384,6 +743,22 @@ mod tests {
         (status, head.to_string(), resp_body.to_string())
     }
 
+    fn http_request_authed(
+        addr: SocketAddr,
+        token: &str,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, String) {
+        let host = format!("127.0.0.1:{}", addr.port());
+        let auth = format!("Bearer {token}");
+        let mut headers = Vec::with_capacity(extra_headers.len() + 1);
+        headers.push(("Authorization", auth.as_str()));
+        headers.extend_from_slice(extra_headers);
+        http_request_raw(addr, method, path, Some(&host), &headers, body)
+    }
+
     fn extract_header(headers: &str, name: &str) -> Option<String> {
         for line in headers.lines().skip(1) {
             if let Some((k, v)) = line.split_once(':')
@@ -402,13 +777,24 @@ mod tests {
         let (tx, _rx) = std_mpsc::channel();
         let router = Arc::new(McpRouter::new(Arc::clone(&shared), tx));
 
-        let mut server =
-            HttpServer::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), shared, router).unwrap();
+        let mut server = HttpServer::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            shared,
+            Arc::clone(&router),
+        )
+        .unwrap();
         let addr = server.addr();
+        let token = server.auth_token().to_string();
         assert_ne!(addr.port(), 0);
+        assert_eq!(token.len(), AUTH_TOKEN_BYTES * 2);
+        assert!(
+            token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
 
-        // GET /health
-        let (status, _, body) = http_request(addr, "GET", "/health", &[], "");
+        // GET /health with valid Bearer token
+        let (status, _, body) = http_request_authed(addr, &token, "GET", "/health", &[], "");
         assert_eq!(status, 200);
         let health: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(health["ok"], true);
@@ -416,8 +802,9 @@ mod tests {
         assert_eq!(health["httpUrl"], server.http_url());
 
         // POST /mcp initialize
-        let (status, headers, body) = http_request(
+        let (status, headers, body) = http_request_authed(
             addr,
+            &token,
             "POST",
             "/mcp",
             &[("Content-Type", "application/json")],
@@ -427,10 +814,13 @@ mod tests {
         let session_id = extract_header(&headers, MCP_SESSION_ID_HEADER).unwrap();
         let init_val: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(init_val["result"]["serverInfo"]["name"], "unbound-edit");
+        assert!(router.has_initialize_request());
+        assert!(!router.is_initialized());
 
-        // POST / notification -> 202 Accepted
-        let (status, _, body) = http_request(
+        // POST / notification (no `id`) -> 202 Accepted AND transitions router initialized state
+        let (status, _, body) = http_request_authed(
             addr,
+            &token,
             "POST",
             "/",
             &[
@@ -441,22 +831,28 @@ mod tests {
         );
         assert_eq!(status, 202);
         assert!(body.is_empty());
+        assert!(
+            router.is_initialized(),
+            "HTTP notifications/initialized without id must mark router initialized"
+        );
 
         // POST /mcp batch
-        let (status, _, body) = http_request(
+        let (status, _, body) = http_request_authed(
             addr,
+            &token,
             "POST",
             "/mcp",
             &[
                 ("Content-Type", "application/json"),
                 ("Mcp-Session-Id", &session_id),
             ],
-            r#"[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
+            r#"[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}]"#,
         );
         assert_eq!(status, 200);
         let batch: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(batch.as_array().unwrap().len(), 1);
         assert_eq!(batch[0]["id"], 2);
+        assert_eq!(router.cancelled_notification_count(), 1);
 
         // GET /mcp SSE initial event
         {
@@ -465,19 +861,21 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let req = format!(
-                "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: {session_id}\r\n\r\n"
+                "GET /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {session_id}\r\n\r\n",
+                addr.port()
             );
             stream.write_all(req.as_bytes()).unwrap();
             let mut buf = [0u8; 512];
             let n = stream.read(&mut buf).unwrap();
             let chunk = String::from_utf8_lossy(&buf[..n]);
-            assert!(chunk.contains("200 OK"));
+            assert!(chunk.contains("200 OK"), "unexpected SSE response: {chunk}");
             assert!(chunk.to_ascii_lowercase().contains("text/event-stream"));
         }
 
         // DELETE /mcp closes session
-        let (status, _, _) = http_request(
+        let (status, _, _) = http_request_authed(
             addr,
+            &token,
             "DELETE",
             "/mcp",
             &[("Mcp-Session-Id", &session_id)],
@@ -486,8 +884,9 @@ mod tests {
         assert_eq!(status, 200);
 
         // Reusing closed session returns 404
-        let (status, _, _) = http_request(
+        let (status, _, _) = http_request_authed(
             addr,
+            &token,
             "POST",
             "/mcp",
             &[
@@ -499,5 +898,251 @@ mod tests {
         assert_eq!(status, 404);
 
         server.shutdown();
+    }
+
+    #[test]
+    fn http_server_enforces_host_origin_and_bearer_auth_security() {
+        let shared = Arc::new(SharedState::new());
+        shared.set_phase(SessionPhase::Edit);
+        let (tx, _rx) = std_mpsc::channel();
+        let router = Arc::new(McpRouter::new(Arc::clone(&shared), tx));
+
+        let mut server =
+            HttpServer::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), shared, router).unwrap();
+        let addr = server.addr();
+        let port = addr.port();
+        let token = server.auth_token().to_string();
+        let valid_host = format!("127.0.0.1:{port}");
+        let valid_auth = format!("Bearer {token}");
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        // 1. Missing Bearer token -> 401 Unauthorized (with WWW-Authenticate)
+        let (status, head, _) = http_request_raw(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&valid_host),
+            &[("Content-Type", "application/json")],
+            ping_body,
+        );
+        assert_eq!(status, 401);
+        assert!(
+            extract_header(&head, "www-authenticate")
+                .unwrap_or_default()
+                .contains("Bearer")
+        );
+
+        // Missing Bearer token on /health -> 401 Unauthorized
+        let (status, _, _) = http_request_raw(addr, "GET", "/health", Some(&valid_host), &[], "");
+        assert_eq!(status, 401);
+
+        // Wrong Bearer token -> 401 Unauthorized
+        let (status, _, _) = http_request_raw(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&valid_host),
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer wrong-token-value"),
+            ],
+            ping_body,
+        );
+        assert_eq!(status, 401);
+
+        // Wrong auth scheme -> 401 Unauthorized
+        let basic_auth = format!("Basic {token}");
+        let (status, _, _) = http_request_raw(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&valid_host),
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &basic_auth),
+            ],
+            ping_body,
+        );
+        assert_eq!(status, 401);
+
+        // 2. Evil / external Origin -> 403 Forbidden (even with valid Host & valid Bearer token)
+        for bad_origin in [
+            "https://evil.example",
+            "http://attacker.local",
+            "null",
+            "https://127.0.0.1:8080",
+            &format!("https://127.0.0.1:{port}"),
+            &format!("http://127.0.0.1:{port}/"),
+            &format!("http://127.0.0.1:{}.evil.com", port),
+            &format!("http://localhost:{}", port.wrapping_add(1).max(1)),
+        ] {
+            let (status, _, _) = http_request_raw(
+                addr,
+                "POST",
+                "/mcp",
+                Some(&valid_host),
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &valid_auth),
+                    ("Origin", bad_origin),
+                ],
+                ping_body,
+            );
+            assert_eq!(
+                status, 403,
+                "expected 403 Forbidden for evil Origin '{bad_origin}', got {status}"
+            );
+        }
+
+        // 3. DNS-rebinding / invalid Host -> 403 Forbidden (even with valid Bearer token)
+        let wrong_port_host = format!("localhost:{}", port.wrapping_add(1).max(1));
+        for bad_host in [
+            "evil.example:8080",
+            "127.0.0.1.evil.com",
+            &format!("127.0.0.1.evil.com:{port}"),
+            "localhost",
+            "127.0.0.1",
+            &wrong_port_host,
+            &format!("127.0.0.2:{port}"),
+            &format!("0.0.0.0:{port}"),
+        ] {
+            let (status, _, _) = http_request_raw(
+                addr,
+                "POST",
+                "/mcp",
+                Some(bad_host),
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &valid_auth),
+                ],
+                ping_body,
+            );
+            assert_eq!(
+                status, 403,
+                "expected 403 Forbidden for bad Host '{bad_host}', got {status}"
+            );
+        }
+
+        // Duplicate Origin header -> 403 Forbidden
+        let good_origin = format!("http://127.0.0.1:{port}");
+        let (status, _, _) = http_request_raw(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&valid_host),
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &valid_auth),
+                ("Origin", &good_origin),
+                ("Origin", "https://evil.example"),
+            ],
+            ping_body,
+        );
+        assert_eq!(status, 403);
+
+        // 4. Valid loopback Host + valid Bearer token with NO Origin -> 200 OK
+        for good_host in [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("LOCALHOST:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            let (status, _, body) = http_request_raw(
+                addr,
+                "POST",
+                "/mcp",
+                Some(&good_host),
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &valid_auth),
+                ],
+                ping_body,
+            );
+            assert_eq!(
+                status, 200,
+                "expected 200 OK for valid Host '{good_host}', got {status}"
+            );
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"], json!({}));
+        }
+
+        // 5. Valid loopback Host + valid Bearer token + matching loopback Origin -> 200 OK
+        for matching_origin in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+        ] {
+            let (status, _, _) = http_request_raw(
+                addr,
+                "POST",
+                "/mcp",
+                Some(&valid_host),
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", &valid_auth),
+                    ("Origin", &matching_origin),
+                ],
+                ping_body,
+            );
+            assert_eq!(
+                status, 200,
+                "expected 200 OK for matching Origin '{matching_origin}', got {status}"
+            );
+        }
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn constant_time_eq_and_random_tokens_behave_correctly() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-toke"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-token-extra"));
+        assert!(!constant_time_eq(b"secret-token", b""));
+        assert!(constant_time_eq(b"", b""));
+
+        let t1 = generate_auth_token().unwrap();
+        let t2 = generate_auth_token().unwrap();
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert_ne!(t1, t2);
+        assert!(validate_configured_token("invalid token").is_err());
+        assert!(validate_configured_token("").is_err());
+        assert!(validate_configured_token("valid-token_123").is_ok());
+    }
+
+    #[test]
+    fn session_file_is_private_0600_and_cleaned_up_only_when_owned() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-mcp-session-test-{}",
+            generate_random_hex(8).unwrap()
+        ));
+        let path = dir.join("EditSession").join("mcp-http.json");
+        let tok_a = generate_auth_token().unwrap();
+        let tok_b = generate_auth_token().unwrap();
+
+        write_session_file(&path, "http://127.0.0.1:12345/mcp", &tok_a).unwrap();
+        let content: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(content["httpUrl"], "http://127.0.0.1:12345/mcp");
+        assert_eq!(content["authToken"], tok_a);
+        assert_eq!(content["pid"], std::process::id());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session file must have 0600 permissions");
+        }
+
+        // Wrong token must NOT delete a newer session's file.
+        remove_session_file_if_owned(&path, &tok_b);
+        assert!(path.exists());
+
+        // Matching token deletes it cleanly.
+        remove_session_file_if_owned(&path, &tok_a);
+        assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
