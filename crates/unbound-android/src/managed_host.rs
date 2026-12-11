@@ -6,8 +6,24 @@ use crate::asset_pack::{AndroidPackManifest, PackedTextureMeta};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+pub use unbound_mobile_runtime::assets::{dilate_transparent_edges_rgba8, flip_rows_rgba8};
+pub use unbound_mobile_runtime::bundles::base64_encode;
+pub use unbound_mobile_runtime::input::{
+    CutoutRect as AndroidCutoutRect, MAX_ANDROID_CUTOUTS, MobileKeyEvent as AndroidKeyEvent,
+    MobileTouchEvent as AndroidTouchEvent, back_button_leaves_app,
+    compute_android_safe_area_and_cutouts, push_key_event as push_android_key_event,
+    push_touch_event as push_android_touch, target_frame_rate,
+};
+pub use unbound_mobile_runtime::lighting::{
+    LocalLightUniform, MAX_LOCAL_LIGHTS as MAX_ANDROID_LOCAL_LIGHTS, SceneLightingUniform,
+};
+pub use unbound_mobile_runtime::render_state::{
+    CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, CLEAR_NONE, DRAW_MODE_ALPHA_FONT, DRAW_MODE_LIT_3D,
+    DRAW_MODE_PACKED_UI, DRAW_MODE_PREMUL_2D, DRAW_MODE_SKYBOX_6SIDED, DRAW_MODE_SKYBOX_PANORAMIC,
+    DRAW_MODE_SKYBOX_PROCEDURAL, DRAW_MODE_TMP_SDF, DRAW_MODE_UNLIT_2D, VERTEX_FLOATS, draw_state,
+};
 
 /// Matches `Unbound.Runtime.NativeBuffer` layout.
 #[repr(C)]
@@ -93,9 +109,6 @@ pub struct AndroidGpuIdentity {
     pub device_id: i32,
 }
 
-/// Interleaved vertex stride: `[px, py, pz, nx, ny, nz, u, v, r, g, b, a]` = 12 floats (48 bytes).
-pub const VERTEX_FLOATS: usize = 12;
-
 /// A cached GPU mesh upload submitted from managed `UnityEngine.Mesh` (12 floats per vertex).
 #[derive(Debug, Clone)]
 pub struct MeshUpload {
@@ -137,179 +150,6 @@ pub struct RenderTargetSpec {
     pub wrap_u: i32,
     pub wrap_v: i32,
 }
-
-/// Draw shader mode.
-pub const DRAW_MODE_LIT_3D: u32 = 0;
-pub const DRAW_MODE_UNLIT_2D: u32 = 1;
-pub const DRAW_MODE_TMP_SDF: u32 = 2;
-pub const DRAW_MODE_ALPHA_FONT: u32 = 3;
-pub const DRAW_MODE_PREMUL_2D: u32 = 4;
-pub const DRAW_MODE_PACKED_UI: u32 = 5;
-pub const DRAW_MODE_SKYBOX_PROCEDURAL: u32 = 6;
-pub const DRAW_MODE_SKYBOX_6SIDED: u32 = 7;
-pub const DRAW_MODE_SKYBOX_PANORAMIC: u32 = 8;
-
-/// Packed GPU pipeline state bit layout for `DrawCmd::state_flags`.
-/// Shared with `managed/Unbound.AndroidHost/AndroidEntry.cs`.
-pub mod draw_state {
-    /// Blend modes in bits 0..3.
-    pub const BLEND_MASK: u64 = 0x7;
-    pub const BLEND_ALPHA: u64 = 0; // SrcAlpha, OneMinusSrcAlpha
-    pub const BLEND_OPAQUE: u64 = 1; // Blend Off
-    pub const BLEND_PREMUL: u64 = 2; // One, OneMinusSrcAlpha
-    pub const BLEND_ADDITIVE: u64 = 3; // SrcAlpha, One
-    pub const BLEND_PREMUL_ADDITIVE: u64 = 4; // One, One
-    pub const BLEND_MULTIPLY: u64 = 5; // DstColor, Zero
-    pub const BLEND_SCREEN: u64 = 6; // OneMinusDstColor, One
-
-    /// Bit 3: depth write enabled.
-    pub const DEPTH_WRITE: u64 = 1 << 3;
-    /// Bits 4..8: Unity `CompareFunction` (0 or 8 = Always, 1=Never, 2=Less, 3=Equal, 4=LEqual, 5=Greater, 6=NotEqual, 7=GEqual).
-    pub const DEPTH_COMP_SHIFT: u32 = 4;
-    /// Bit 8: disable color buffer writes (`ColorMask 0`, e.g. depth-mask or stencil-only UI Mask).
-    pub const COLOR_WRITE_OFF: u64 = 1 << 8;
-    /// Bits 9..13: Stencil `CompareFunction` (0 or 8 = Always).
-    pub const STENCIL_COMP_SHIFT: u32 = 9;
-    /// Bits 13..17: Stencil pass `StencilOp` (0=Keep, 1=Zero, 2=Replace, 3=IncrSat, 4=DecrSat, 5=Invert, 6=IncrWrap, 7=DecrWrap).
-    pub const STENCIL_OP_SHIFT: u32 = 13;
-    /// Bits 17..25: Stencil reference value (0..=255). Excluded from pipeline cache key.
-    pub const STENCIL_REF_SHIFT: u32 = 17;
-    pub const STENCIL_REF_MASK: u64 = 0xFF << STENCIL_REF_SHIFT;
-    /// Bits 25..33: Stencil read mask (0..=255 when `HAS_STENCIL_MASKS` is set, else 0xFF).
-    pub const STENCIL_READ_SHIFT: u32 = 25;
-    /// Bits 33..41: Stencil write mask (0..=255 when `HAS_STENCIL_MASKS` is set, else 0xFF).
-    pub const STENCIL_WRITE_SHIFT: u32 = 33;
-    /// Bit 41: when set, read/write masks come from bits 25..41 instead of defaulting to 0xFF.
-    pub const HAS_STENCIL_MASKS: u64 = 1 << 41;
-    /// Bit 42: use the dedicated 3D lit PBR shader pipeline (`vs_lit3d`/`fs_lit3d`) with scene lighting,
-    /// shadow map, and optional normal map bind groups instead of the fast 2D/UI unlit pipeline.
-    pub const LIT_3D_PIPELINE: u64 = 1 << 42;
-    /// Bit 43: draw casts shadows into the directional shadow map pass (excluded from pipeline key).
-    pub const CAST_SHADOWS: u64 = 1 << 43;
-    /// Bit 44: draw receives shadows from the directional shadow map (excluded from pipeline key).
-    pub const RECEIVE_SHADOWS: u64 = 1 << 44;
-    /// Bits 45..47: face culling mode (`0 = None`, `1 = Back`, `2 = Front`).
-    pub const CULL_MODE_SHIFT: u32 = 45;
-    pub const CULL_NONE: u64 = 0;
-    pub const CULL_BACK: u64 = 1;
-    pub const CULL_FRONT: u64 = 2;
-    /// Bit 47: front-face winding is counter-clockwise (used for flipped-Y offscreen `RenderTexture`
-    /// passes and negative-determinant mirrored transforms).
-    pub const FRONT_FACE_CCW: u64 = 1 << 47;
-
-    /// Returns the pipeline cache key (everything except dynamic `stencil_ref` and shadow pass bits).
-    #[inline]
-    pub const fn pipeline_key(flags: u64) -> u64 {
-        flags & !(STENCIL_REF_MASK | CAST_SHADOWS | RECEIVE_SHADOWS)
-    }
-
-    #[inline]
-    pub const fn is_lit_3d(flags: u64) -> bool {
-        (flags & LIT_3D_PIPELINE) != 0
-    }
-
-    #[inline]
-    pub const fn casts_shadows(flags: u64) -> bool {
-        (flags & CAST_SHADOWS) != 0
-    }
-
-    #[inline]
-    pub const fn receives_shadows(flags: u64) -> bool {
-        (flags & RECEIVE_SHADOWS) != 0
-    }
-
-    #[inline]
-    pub const fn cull_mode(flags: u64) -> u64 {
-        (flags >> CULL_MODE_SHIFT) & 0x3
-    }
-
-    #[inline]
-    pub const fn stencil_ref(flags: u64) -> u32 {
-        ((flags >> STENCIL_REF_SHIFT) & 0xFF) as u32
-    }
-
-    #[inline]
-    pub const fn has_stencil(flags: u64) -> bool {
-        let comp = (flags >> STENCIL_COMP_SHIFT) & 0xF;
-        let op = (flags >> STENCIL_OP_SHIFT) & 0xF;
-        (comp != 0 && comp != 8) || op != 0
-    }
-}
-
-/// Clear flags for a render pass.
-pub const CLEAR_NONE: u32 = 0;
-pub const CLEAR_COLOR_AND_DEPTH: u32 = 1;
-pub const CLEAR_DEPTH_ONLY: u32 = 2;
-
-/// Maximum local (point / spot) lights evaluated per lit 3D draw on Android.
-pub const MAX_ANDROID_LOCAL_LIGHTS: usize = 4;
-
-/// A single local (point or spot) light packed for `SceneLightingUniform` (48 bytes, std140).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct LocalLightUniform {
-    /// `xyz` = world position, `w` = range (`<= 0` disables slot).
-    pub pos_range: [f32; 4],
-    /// `rgb` = linear color * intensity, `w` = type (`0.0` = Point, `1.0` = Spot).
-    pub color_type: [f32; 4],
-    /// `xyz` = normalized spot forward direction (light -> target), `w` = `cos(outerHalfAngle)`.
-    pub spot_dir_outer: [f32; 4],
-}
-
-/// Per-camera-pass 3D lighting, ambient, fog, and directional shadow parameters (416 bytes, std140).
-/// Layout matches `AndroidSceneLighting` in `managed/Unbound.AndroidHost/AndroidEntry.cs` and
-/// `SceneLighting` in `crates/unbound-android/src/renderer.rs`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SceneLightingUniform {
-    /// `xyz` = camera world position, `w` = unused.
-    pub camera_pos: [f32; 4],
-    /// `rgb` = linear sky/flat ambient color * intensity, `w` = mode (`0`=Flat, `1`=Trilight, `2`=Skybox).
-    pub ambient_sky: [f32; 4],
-    /// `rgb` = linear equator ambient color * intensity, `w` = unused.
-    pub ambient_equator: [f32; 4],
-    /// `rgb` = linear ground ambient color * intensity, `w` = unused.
-    pub ambient_ground: [f32; 4],
-    /// `xyz` = normalized direction TO primary directional light, `w` = `1.0` if enabled else `0.0`.
-    pub dir_light_dir: [f32; 4],
-    /// `rgb` = linear directional light color * intensity, `w` = shadow strength (`0..=1`).
-    pub dir_light_color: [f32; 4],
-    /// `rgb` = linear fog color, `w` = fog mode (`0`=Off, `1`=Linear, `2`=Exp, `3`=Exp2).
-    pub fog_color: [f32; 4],
-    /// `x` = fog start, `y` = fog end, `z` = fog density, `w` = active local light count (`0..=4`).
-    pub fog_params: [f32; 4],
-    /// Directional light orthographic view-projection matrix (column-major, clip Z in `[0, 1]`).
-    pub shadow_vp: [f32; 16],
-    /// `x` = depth bias, `y` = normal bias, `z` = `1.0 / shadow_map_size` (filled by renderer), `w` = `1.0` if shadows enabled.
-    pub shadow_params: [f32; 4],
-    /// Up to 4 closest enabled point/spot lights.
-    pub local_lights: [LocalLightUniform; MAX_ANDROID_LOCAL_LIGHTS],
-    /// `cos(innerHalfAngle)` for each of the 4 local lights.
-    pub local_spot_inner: [f32; 4],
-}
-
-impl Default for SceneLightingUniform {
-    fn default() -> Self {
-        Self {
-            camera_pos: [0.0, 0.0, 0.0, 0.0],
-            ambient_sky: [0.212, 0.227, 0.259, 2.0],
-            ambient_equator: [0.114, 0.125, 0.133, 0.0],
-            ambient_ground: [0.047, 0.043, 0.035, 0.0],
-            dir_light_dir: [0.45, 0.80, 0.40, 0.0],
-            dir_light_color: [0.0, 0.0, 0.0, 0.0],
-            fog_color: [0.5, 0.5, 0.5, 0.0],
-            fog_params: [0.0, 300.0, 0.01, 0.0],
-            shadow_vp: [
-                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-            ],
-            shadow_params: [0.002, 0.02, 1.0 / 2048.0, 0.0],
-            local_lights: [LocalLightUniform::default(); MAX_ANDROID_LOCAL_LIGHTS],
-            local_spot_inner: [1.0; 4],
-        }
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<SceneLightingUniform>() == 416);
 
 /// A single draw command inside a render pass (either cached `mesh_id != 0` or dynamic vertex/index
 /// slice inside `FrameSceneState::dynamic_vertices` / `dynamic_indices`).
@@ -367,41 +207,13 @@ pub fn scene_state() -> &'static Mutex<FrameSceneState> {
 }
 
 // -----------------------------------------------------------------------------
-// Touch input & targetFrameRate bridge
+// Touch input, hardware key events, haptics & lifecycle bridge
 // -----------------------------------------------------------------------------
 
-/// Matches `Unbound.AndroidHost.AndroidTouchEvent` C-ABI layout.
-/// `phase`: 0=Began, 1=Moved, 2=Stationary, 3=Ended, 4=Canceled (matches `UnityEngine.TouchPhase`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AndroidTouchEvent {
-    pub finger_id: i32,
-    pub phase: i32,
-    pub x: f32,
-    pub y: f32,
-}
+pub type AndroidLifecycleCallback =
+    unsafe extern "C" fn(kind: i32, value: i32, payload: *const c_char);
 
-static TOUCH_QUEUE: OnceLock<Mutex<Vec<AndroidTouchEvent>>> = OnceLock::new();
-static TARGET_FRAME_RATE: AtomicI32 = AtomicI32::new(-1);
-
-fn touch_queue() -> &'static Mutex<Vec<AndroidTouchEvent>> {
-    TOUCH_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(16)))
-}
-
-pub fn push_android_touch(finger_id: i32, phase: i32, x: f32, y: f32) {
-    if let Ok(mut q) = touch_queue().lock() {
-        q.push(AndroidTouchEvent {
-            finger_id,
-            phase,
-            x,
-            y,
-        });
-    }
-}
-
-pub fn target_frame_rate() -> i32 {
-    TARGET_FRAME_RATE.load(Ordering::Relaxed)
-}
+static LIFECYCLE_CALLBACK: Mutex<Option<AndroidLifecycleCallback>> = Mutex::new(None);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_poll_touches(
@@ -411,62 +223,13 @@ pub unsafe extern "C" fn unbound_android_poll_touches(
     if out.is_null() || max_count <= 0 {
         return 0;
     }
-    let Ok(mut q) = touch_queue().lock() else {
-        return 0;
-    };
-    let n = q.len().min(max_count as usize);
-    if n > 0 {
-        unsafe {
-            std::ptr::copy_nonoverlapping(q.as_ptr(), out, n);
-        }
-        q.drain(..n);
-    }
-    n as i32
+    let slice = unsafe { std::slice::from_raw_parts_mut(out, max_count as usize) };
+    unbound_mobile_runtime::input::poll_touch_events(slice) as i32
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_set_target_frame_rate(fps: i32) {
-    TARGET_FRAME_RATE.store(fps, Ordering::Relaxed);
-}
-
-// -----------------------------------------------------------------------------
-// Hardware key events (Android Back -> `KeyCode.Escape`), haptics & lifecycle
-// -----------------------------------------------------------------------------
-
-/// Matches `Unbound.AndroidHost.AndroidKeyEvent` C-ABI layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AndroidKeyEvent {
-    pub key_code: i32,
-    pub pressed: i32,
-}
-
-static KEY_QUEUE: OnceLock<Mutex<Vec<AndroidKeyEvent>>> = OnceLock::new();
-static BACK_BUTTON_LEAVES_APP: AtomicBool = AtomicBool::new(false);
-
-pub type AndroidLifecycleCallback =
-    unsafe extern "C" fn(kind: i32, value: i32, payload: *const c_char);
-
-static LIFECYCLE_CALLBACK: Mutex<Option<AndroidLifecycleCallback>> = Mutex::new(None);
-
-fn key_queue() -> &'static Mutex<Vec<AndroidKeyEvent>> {
-    KEY_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(16)))
-}
-
-pub fn push_android_key_event(key_code: i32, pressed: bool) {
-    if key_code <= 0 {
-        return;
-    }
-    if let Ok(mut q) = key_queue().lock() {
-        q.push(AndroidKeyEvent {
-            key_code,
-            pressed: i32::from(pressed),
-        });
-    }
-}
-
-pub fn back_button_leaves_app() -> bool {
-    BACK_BUTTON_LEAVES_APP.load(Ordering::Relaxed)
+    unbound_mobile_runtime::input::set_target_frame_rate(fps);
 }
 
 #[unsafe(no_mangle)]
@@ -477,22 +240,13 @@ pub unsafe extern "C" fn unbound_android_poll_key_events(
     if out.is_null() || max_count <= 0 {
         return 0;
     }
-    let Ok(mut q) = key_queue().lock() else {
-        return 0;
-    };
-    let n = q.len().min(max_count as usize);
-    if n > 0 {
-        unsafe {
-            std::ptr::copy_nonoverlapping(q.as_ptr(), out, n);
-        }
-        q.drain(..n);
-    }
-    n as i32
+    let slice = unsafe { std::slice::from_raw_parts_mut(out, max_count as usize) };
+    unbound_mobile_runtime::input::poll_key_events(slice) as i32
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_set_back_button_leaves_app(leaves: i32) {
-    BACK_BUTTON_LEAVES_APP.store(leaves != 0, Ordering::Relaxed);
+    unbound_mobile_runtime::input::set_back_button_leaves_app(leaves != 0);
 }
 
 #[unsafe(no_mangle)]
@@ -525,18 +279,6 @@ pub fn dispatch_lifecycle(kind: i32, value: i32, payload: Option<&str>) {
 // -----------------------------------------------------------------------------
 // Display metrics (`Screen.safeArea`, `Screen.cutouts`, `Screen.dpi`, `Screen.orientation`)
 // -----------------------------------------------------------------------------
-
-pub const MAX_ANDROID_CUTOUTS: usize = 8;
-
-/// A display cutout rectangle in Unity bottom-left pixel coordinates.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct AndroidCutoutRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
 
 /// Blittable display metrics snapshot matching `Unbound.AndroidHost.AndroidDisplayMetrics`.
 #[repr(C)]
@@ -602,54 +344,6 @@ static DISPLAY_METRICS: OnceLock<Mutex<RawAndroidDisplayMetrics>> = OnceLock::ne
 
 fn display_metrics_slot() -> &'static Mutex<RawAndroidDisplayMetrics> {
     DISPLAY_METRICS.get_or_init(|| Mutex::new(RawAndroidDisplayMetrics::default()))
-}
-
-/// Converts Android top-left pixel insets `(left, top, right, bottom)` and top-left display cutout
-/// bounding rects `(left, top, right, bottom)` into Unity bottom-left screen pixel coordinates.
-pub fn compute_android_safe_area_and_cutouts(
-    screen_w: i32,
-    screen_h: i32,
-    inset_left: i32,
-    inset_top: i32,
-    inset_right: i32,
-    inset_bottom: i32,
-    raw_cutouts_ltrb: &[[i32; 4]],
-) -> ([f32; 4], [AndroidCutoutRect; MAX_ANDROID_CUTOUTS], usize) {
-    let w = screen_w.max(1);
-    let h = screen_h.max(1);
-    let left = inset_left.clamp(0, w);
-    let right = inset_right.clamp(0, w);
-    let top = inset_top.clamp(0, h);
-    let bottom = inset_bottom.clamp(0, h);
-    let safe_w = w.saturating_sub(left).saturating_sub(right);
-    let safe_h = h.saturating_sub(top).saturating_sub(bottom);
-    let safe_area = if safe_w > 0 && safe_h > 0 {
-        [left as f32, bottom as f32, safe_w as f32, safe_h as f32]
-    } else {
-        [0.0, 0.0, w as f32, h as f32]
-    };
-
-    let mut cutouts = [AndroidCutoutRect::default(); MAX_ANDROID_CUTOUTS];
-    let mut count = 0usize;
-    for &[cl, ct, cr, cb] in raw_cutouts_ltrb {
-        if count >= MAX_ANDROID_CUTOUTS {
-            break;
-        }
-        let l = cl.clamp(0, w);
-        let r = cr.clamp(0, w);
-        let t = ct.clamp(0, h);
-        let b = cb.clamp(0, h);
-        if r > l && b > t {
-            cutouts[count] = AndroidCutoutRect {
-                x: l as f32,
-                y: (h - b) as f32,
-                width: (r - l) as f32,
-                height: (b - t) as f32,
-            };
-            count += 1;
-        }
-    }
-    (safe_area, cutouts, count)
 }
 
 /// Records fresh Android display metrics from `UnityPlayerActivity`.
@@ -1061,19 +755,6 @@ fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
     as_path.is_file().then_some(as_path)
 }
 
-fn flip_rows_rgba8(data: &mut [u8], width: usize, height: usize) {
-    let row_bytes = width * 4;
-    if row_bytes == 0 || height < 2 || data.len() < row_bytes * height {
-        return;
-    }
-    for y in 0..(height / 2) {
-        let top = y * row_bytes;
-        let bot = (height - 1 - y) * row_bytes;
-        let (left, right) = data.split_at_mut(bot);
-        left[top..top + row_bytes].swap_with_slice(&mut right[..row_bytes]);
-    }
-}
-
 fn decode_image_bytes_bottom_up(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
     let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
     let img = image::load_from_memory(bytes).ok()?;
@@ -1117,35 +798,6 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
     Some((indexed, decoded))
 }
 
-#[cfg(test)]
-pub(crate) fn base64_encode_pub(input: &[u8]) -> String {
-    base64_encode(input)
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 // -----------------------------------------------------------------------------
 // C-ABI runtime callbacks exported from libunbound.so for Unbound.AndroidHost
 // -----------------------------------------------------------------------------
@@ -1169,80 +821,6 @@ pub unsafe extern "C" fn unbound_android_free_buffer(buf: NativeBuffer) {
     if !buf.data.is_null() && buf.length > 0 {
         let len = buf.length as usize;
         unsafe { drop(Vec::from_raw_parts(buf.data, len, len)) };
-    }
-}
-
-/// Dilates opaque RGB colors into adjacent `alpha == 0` pixels (2-pass 8-neighbor bleed)
-/// for uncompressed straight-alpha sprites so GPU bilinear filtering does not bleed black halos.
-fn dilate_transparent_edges_rgba8(rgba: &mut [u8], width: u32, height: u32) {
-    let w = width as usize;
-    let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
-        return;
-    }
-    let mut has_transparent = false;
-    let mut has_opaque = false;
-    for px in rgba.chunks_exact(4) {
-        if px[3] == 0 {
-            has_transparent = true;
-        } else {
-            has_opaque = true;
-        }
-        if has_transparent && has_opaque {
-            break;
-        }
-    }
-    if !has_transparent || !has_opaque {
-        return;
-    }
-    let mut filled = vec![false; w * h];
-    for i in 0..(w * h) {
-        filled[i] = rgba[i * 4 + 3] != 0;
-    }
-    let mut next_filled = filled.clone();
-    let mut src_rgb = vec![0u8; w * h * 3];
-    for _pass in 0..2 {
-        for i in 0..(w * h) {
-            src_rgb[i * 3] = rgba[i * 4];
-            src_rgb[i * 3 + 1] = rgba[i * 4 + 1];
-            src_rgb[i * 3 + 2] = rgba[i * 4 + 2];
-        }
-        let mut changed = false;
-        for y in 0..h {
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(h - 1);
-            for x in 0..w {
-                let idx = y * w + x;
-                if filled[idx] {
-                    continue;
-                }
-                let x0 = x.saturating_sub(1);
-                let x1 = (x + 1).min(w - 1);
-                let (mut sr, mut sg, mut sb, mut count) = (0u32, 0u32, 0u32, 0u32);
-                for ny in y0..=y1 {
-                    for nx in x0..=x1 {
-                        let nidx = ny * w + nx;
-                        if filled[nidx] {
-                            sr += u32::from(src_rgb[nidx * 3]);
-                            sg += u32::from(src_rgb[nidx * 3 + 1]);
-                            sb += u32::from(src_rgb[nidx * 3 + 2]);
-                            count += 1;
-                        }
-                    }
-                }
-                if count > 0 {
-                    rgba[idx * 4] = (sr / count) as u8;
-                    rgba[idx * 4 + 1] = (sg / count) as u8;
-                    rgba[idx * 4 + 2] = (sb / count) as u8;
-                    next_filled[idx] = true;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-        filled.copy_from_slice(&next_filled);
     }
 }
 
@@ -2500,6 +2078,82 @@ pub unsafe extern "C" fn unbound_android_submit_draw_pbr(
     }
 }
 
+/// Partitions and sorts draw keys natively in `unbound_mobile_runtime::batching` (zero alloc).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_sort_draw_keys(
+    keys: *const unbound_mobile_runtime::batching::DrawSortKey,
+    count: i32,
+    out_opaque: *mut u32,
+    out_opaque_count: *mut i32,
+    out_transparent: *mut u32,
+    out_transparent_count: *mut i32,
+) {
+    unsafe {
+        unbound_mobile_runtime::batching::sort_draw_keys_ffi(
+            keys,
+            count,
+            out_opaque,
+            out_opaque_count,
+            out_transparent,
+            out_transparent_count,
+        );
+    }
+}
+
+/// Selects directional + top 4 local lights, computes the directional shadow frustum, and assigns
+/// `SceneLightingUniform` to the active render pass natively in Rust.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_build_and_set_pass_lighting(
+    input: *const unbound_mobile_runtime::lighting::SceneLightingInput,
+    lights: *const unbound_mobile_runtime::lighting::RawSceneLight,
+    light_count: i32,
+) {
+    if input.is_null() {
+        return;
+    }
+    let inp = unsafe { &*input };
+    let light_slice = if lights.is_null() || light_count <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(lights, light_count as usize) }
+    };
+    let uniform = unbound_mobile_runtime::lighting::build_scene_lighting_uniform(inp, light_slice);
+    if let Ok(mut s) = scene_state().lock()
+        && let Some(pass) = s.passes.last_mut()
+    {
+        pass.lighting = uniform;
+    }
+}
+
+/// Queues the shared inward-facing unit skybox cube (full 6-face mesh + per-face meshes) built
+/// natively in `unbound_mobile_runtime::skybox`.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_ensure_skybox_meshes(full_cube_id: u64, face_mesh_base_id: u64) {
+    let verts = unbound_mobile_runtime::skybox::build_skybox_cube_floats();
+    let indices = unbound_mobile_runtime::skybox::build_skybox_cube_indices();
+    if let Ok(mut s) = scene_state().lock() {
+        if full_cube_id != 0 {
+            s.pending_mesh_uploads.push(MeshUpload {
+                mesh_id: full_cube_id,
+                vertices: verts.clone(),
+                indices: indices.to_vec(),
+            });
+        }
+        if face_mesh_base_id != 0 {
+            let face_indices = vec![0u32, 1, 2, 0, 2, 3];
+            for face in 0..6u64 {
+                let start = (face as usize) * 4 * VERTEX_FLOATS;
+                let end = start + 4 * VERTEX_FLOATS;
+                s.pending_mesh_uploads.push(MeshUpload {
+                    mesh_id: face_mesh_base_id + face,
+                    vertices: verts[start..end].to_vec(),
+                    indices: face_indices.clone(),
+                });
+            }
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Android CoreCLR (libcoreclr.so) host implementation
 // -----------------------------------------------------------------------------
@@ -3234,6 +2888,7 @@ pub use android_coreclr::AndroidManagedHost;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     static SCENE_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
