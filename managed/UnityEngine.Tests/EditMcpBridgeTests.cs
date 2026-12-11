@@ -614,7 +614,7 @@ namespace UnityEngine.Tests
                 using var statsDoc = Exec("runtime_stats", new { });
                 Assert.True(statsDoc.RootElement.GetProperty("ok").GetBoolean());
                 var stats = statsDoc.RootElement.GetProperty("result");
-                Assert.Equal("Edit", stats.GetProperty("phase").GetString());
+                Assert.Equal("edit", stats.GetProperty("phase").GetString());
                 Assert.Equal(1, stats.GetProperty("activeCameraCount").GetInt32());
                 Assert.Equal(1, stats.GetProperty("activeAudioSourceCount").GetInt32());
                 Assert.Equal(1, stats.GetProperty("rigidbodyCount").GetInt32());

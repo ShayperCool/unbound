@@ -321,6 +321,8 @@ namespace Unbound.Runtime
                 ["length"] = clip.length,
                 ["frameRate"] = clip.frameRate,
                 ["sampleRate"] = clip.frameRate,
+                ["loopTime"] = settings.loopTime,
+                ["loopBlend"] = settings.loopBlend,
                 ["legacy"] = clip.legacy,
                 ["wrapMode"] = clip.wrapMode.ToString(),
                 ["settings"] = new JsonObject
