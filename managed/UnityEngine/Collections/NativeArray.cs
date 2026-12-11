@@ -523,7 +523,7 @@ namespace Unity.Collections
             {
                 m_Buffer = buffer;
                 m_Length = length;
-                m_Safety = default;
+                m_Safety = AtomicSafetyHandle.GetTempUnsafePtrSliceHandle();
             }
 
             internal ReadOnly(void* buffer, int length, ref AtomicSafetyHandle safety)

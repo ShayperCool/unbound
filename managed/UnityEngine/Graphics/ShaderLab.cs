@@ -485,9 +485,12 @@ namespace Unbound.Runtime
                 return MobileSkyboxKind.Cubemap;
             if (name.IndexOf("Skybox", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                if (skyMaterial.HasProperty("_FrontTex")) return MobileSkyboxKind.SixSided;
-                if (skyMaterial.HasProperty("_Tex")) return MobileSkyboxKind.Cubemap;
-                if (skyMaterial.HasProperty("_MainTex")) return MobileSkyboxKind.Panoramic;
+                if (skyMaterial.HasProperty("_FrontTex") && skyMaterial.GetTexture("_FrontTex") != null)
+                    return MobileSkyboxKind.SixSided;
+                if (skyMaterial.HasProperty("_Tex") && skyMaterial.GetTexture("_Tex") != null)
+                    return MobileSkyboxKind.Cubemap;
+                if (skyMaterial.HasProperty("_MainTex") && skyMaterial.GetTexture("_MainTex") != null)
+                    return MobileSkyboxKind.Panoramic;
                 return MobileSkyboxKind.Procedural;
             }
             if (skyMaterial.HasProperty("_FrontTex") && skyMaterial.HasProperty("_BackTex"))

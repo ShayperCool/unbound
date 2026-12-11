@@ -2483,17 +2483,26 @@ namespace UnityEngine
 
         static readonly int s_MobileBaseMapId = Shader.PropertyToID("_BaseMap");
         static readonly int s_MobileMainTexId = Shader.PropertyToID("_MainTex");
+        static readonly int s_MobileMainTextureId = Shader.PropertyToID("_MainTexture");
+        static readonly int s_MobileAlbedoId = Shader.PropertyToID("_Albedo");
+        static readonly int s_MobileAlbedoMapId = Shader.PropertyToID("_AlbedoMap");
+        static readonly int s_MobileBaseColorMapId = Shader.PropertyToID("_BaseColorMap");
+        static readonly int s_MobileDiffuseId = Shader.PropertyToID("_Diffuse");
 
         /// <summary>Resolves the albedo/diffuse texture for mobile rendering without logging missing
         /// <c>_MainTex</c> errors on URP or ShaderGraph materials (checks <c>_BaseMap</c>,
-        /// <c>_MainTex</c>, then the first non-auxiliary 2D texture slot such as
-        /// <c>Texture2D_*</c> on custom ShaderGraph materials).</summary>
+        /// <c>_MainTex</c>, common ShaderGraph albedo slots, then the first non-auxiliary 2D
+        /// texture slot such as <c>Texture2D_*</c> on custom ShaderGraph materials).</summary>
         internal Texture ResolveMobileAlbedoTexture()
         {
             Inherit();
-            var tex = SlotTexture(s_MobileBaseMapId);
-            if (tex != null) return tex;
-            tex = SlotTexture(s_MobileMainTexId);
+            var tex = SlotTexture(s_MobileBaseMapId)
+                ?? SlotTexture(s_MobileMainTexId)
+                ?? SlotTexture(s_MobileMainTextureId)
+                ?? SlotTexture(s_MobileAlbedoId)
+                ?? SlotTexture(s_MobileAlbedoMapId)
+                ?? SlotTexture(s_MobileBaseColorMapId)
+                ?? SlotTexture(s_MobileDiffuseId);
             if (tex != null) return tex;
             foreach (var kv in m_Textures)
             {
@@ -2509,17 +2518,23 @@ namespace UnityEngine
         static bool IsNonAlbedoTextureProperty(string name)
         {
             return name.StartsWith("unity_", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("_AO", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith("_AO", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Normal", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Bump", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Metallic", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Matallic", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Occlusion", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("Smoothness", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Smooth", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Roughness", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Emission", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Emissive", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Height", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Parallax", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Shadow", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("Lightmap", StringComparison.OrdinalIgnoreCase);
+                || name.Contains("Lightmap", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Mask", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("_Alpha", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>Every name the material has a texture slot for (a new list).</summary>
