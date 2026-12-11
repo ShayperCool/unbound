@@ -240,6 +240,7 @@ def create_test_project(project_dir: Path) -> None:
                     "com.unity.modules.audio": "1.0.0",
                     "com.unity.modules.imgui": "1.0.0",
                     "com.unity.modules.jsonserialize": "1.0.0",
+                    "com.unity.modules.particlesystem": "1.0.0",
                     "com.unity.modules.physics": "1.0.0",
                     "com.unity.modules.physics2d": "1.0.0",
                     "com.unity.modules.tilemap": "1.0.0",
@@ -562,7 +563,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         tools_list = client.request("tools/list")
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 95, f"Expected 95 tools, got {len(tool_names)}"
+        assert len(tool_names) == 103, f"Expected 103 tools, got {len(tool_names)}"
         for required_superpower in (
             "type_inspect",
             "shader_properties_list",
@@ -584,6 +585,14 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             "tilemap_create",
             "tilemap_set_tiles",
             "tilemap_get_tiles",
+            "particle_system_get",
+            "particle_system_set",
+            "particle_system_preview",
+            "physics_settings_get",
+            "physics_settings_set",
+            "packages_list",
+            "asmdef_list",
+            "asmdef_create",
         ):
             assert required_superpower in tool_names, f"Missing tool {required_superpower} from tools/list"
         resources = client.request("resources/list")["resources"]
@@ -1421,11 +1430,164 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert got_filtered["totalTiles"] == 1
 
         # Save scene and verify RenderSettings + Tilemap + Canvas YAML are persisted cleanly on disk!
+        # 7. ParticleSystem authoring, Edit-mode preview + screenshot, Physics/Physics2D settings + layer matrices, packages_list, asmdef_create/list!
+        vfx_go = client.call_tool(
+            "gameobject_create",
+            {"name": "SparkEmitter", "position": [0, 1.5, 0]},
+        )
+        vfx_id = vfx_go["id"]
+        client.call_tool("component_add", {"gameObjectId": vfx_id, "type": "ParticleSystem"})
+        ps_initial = client.call_tool("particle_system_get", {"id": vfx_id})
+        assert ps_initial["renderer"] is not None
+
+        ps_configured = client.call_tool(
+            "particle_system_set",
+            {
+                "id": vfx_id,
+                "main": {
+                    "duration": 2.0,
+                    "loop": True,
+                    "startLifetime": [0.4, 0.8],
+                    "startSpeed": 4.0,
+                    "startSize": 0.4,
+                    "startColor": [1.0, 0.6, 0.1, 1.0],
+                    "gravityModifier": 0.25,
+                    "maxParticles": 300,
+                    "simulationSpace": "World",
+                    "playOnAwake": True,
+                },
+                "emission": {
+                    "enabled": True,
+                    "rateOverTime": 50,
+                    "bursts": [{"time": 0.0, "count": 15, "cycleCount": 1, "repeatInterval": 0.01, "probability": 1.0}],
+                },
+                "shape": {
+                    "enabled": True,
+                    "shapeType": "Cone",
+                    "radius": 0.5,
+                    "angle": 25.0,
+                },
+                "colorOverLifetime": {
+                    "enabled": True,
+                    "gradient": {
+                        "colorKeys": [
+                            {"color": [1.0, 0.9, 0.2, 1.0], "time": 0.0},
+                            {"color": [1.0, 0.1, 0.0, 0.0], "time": 1.0},
+                        ]
+                    },
+                },
+                "sizeOverLifetime": {
+                    "enabled": True,
+                    "curve": [
+                        {"time": 0.0, "value": 1.0},
+                        {"time": 1.0, "value": 0.15},
+                    ],
+                },
+                "renderer": {
+                    "renderMode": "Billboard",
+                    "material": "Default-ParticleSystem.mat",
+                    "sortingOrder": 4,
+                },
+                "undoGroupName": "SetupSparkEmitter",
+            },
+        )
+        assert abs(ps_configured["main"]["duration"] - 2.0) < 1e-3
+        assert ps_configured["main"]["maxParticles"] == 300
+        assert ps_configured["emission"]["bursts"][0]["maxCount"] == 15
+        assert ps_configured["colorOverLifetime"]["enabled"] is True
+        assert ps_configured["sizeOverLifetime"]["enabled"] is True
+        assert ps_configured["renderer"]["sortingOrder"] == 4
+        assert ps_configured["renderer"]["material"] is not None
+
+        # Undo + Redo on particle_system_set
+        client.call_tool("undo")
+        assert client.call_tool("particle_system_get", {"id": vfx_id})["main"]["maxParticles"] == 1000
+        client.call_tool("redo")
+        assert client.call_tool("particle_system_get", {"id": vfx_id})["main"]["maxParticles"] == 300
+
+        # Edit-mode particle_system_preview + screenshot verification
+        preview = client.call_tool("particle_system_preview", {"id": vfx_id, "time": 0.5, "restart": True})
+        assert preview["particleCount"] > 0, f"Expected live preview particles, got {preview}"
+        client.call_tool("editor_camera_focus", {"targetId": vfx_id})
+        vfx_shot_path = scratch_out / "vfx_edit_preview.png"
+        vfx_shot = client.call_tool(
+            "screenshot",
+            {"source": "editor_camera", "width": 320, "height": 180, "savePath": str(vfx_shot_path)},
+        )
+        verify_png(vfx_shot["image"]["data"], 320, 180)
+        verify_png_not_all_black(vfx_shot_path)
+        cleared_preview = client.call_tool("particle_system_preview", {"id": vfx_id, "clear": True})
+        assert cleared_preview["particleCount"] == 0
+
+        # Physics & Physics2D settings + 3D/2D Layer Collision Matrices
+        client.call_tool("project_settings_set", {"section": "layers", "values": {"8": "Player", "9": "Enemy"}})
+        phys_set = client.call_tool(
+            "physics_settings_set",
+            {
+                "physics3d": {
+                    "gravity": [0, -14.5, 0],
+                    "defaultSolverIterations": 8,
+                    "defaultSolverVelocityIterations": 2,
+                    "defaultContactOffset": 0.02,
+                    "layerCollisions": [{"layerA": "Player", "layerB": "Enemy", "collide": False}],
+                },
+                "physics2d": {
+                    "gravity": [0, -11.0],
+                    "velocityIterations": 9,
+                    "positionIterations": 4,
+                    "defaultContactOffset": 0.015,
+                    "layerCollisions": [{"layerA": "Player", "layerB": "Enemy", "collide": False}],
+                },
+            },
+        )
+        assert phys_set["saved"] is True
+        phys_get = client.call_tool("physics_settings_get", {"mode": "both"})
+        assert abs(phys_get["physics3d"]["gravity"][1] - (-14.5)) < 1e-3
+        assert phys_get["physics3d"]["defaultSolverIterations"] == 8
+        assert any(
+            p["layerAName"] == "Player" and p["layerBName"] == "Enemy"
+            for p in phys_get["physics3d"]["ignoredLayerPairs"]
+        ), f"Missing 3D ignored pair: {phys_get['physics3d']['ignoredLayerPairs']}"
+        assert abs(phys_get["physics2d"]["gravity"][1] - (-11.0)) < 1e-3
+        assert any(
+            p["layerAName"] == "Player" and p["layerBName"] == "Enemy"
+            for p in phys_get["physics2d"]["ignoredLayerPairs"]
+        ), f"Missing 2D ignored pair: {phys_get['physics2d']['ignoredLayerPairs']}"
+        assert "m_Gravity: {x: 0, y: -14.5, z: 0}" in (project_dir / "ProjectSettings/DynamicsManager.asset").read_text(encoding="utf-8")
+        assert "m_Gravity: {x: 0, y: -11}" in (project_dir / "ProjectSettings/Physics2DSettings.asset").read_text(encoding="utf-8")
+
+        # Packages & Assembly Definitions (packages_list, asmdef_create, asmdef_list + live compile!)
+        pkgs = client.call_tool("packages_list", {})
+        assert pkgs["hasManifest"] is True and pkgs["count"] >= 1
+        assert any(p["name"] == "com.unity.ugui" for p in pkgs["packages"])
+
+        asm_created = client.call_tool(
+            "asmdef_create",
+            {
+                "path": "Assets/Scripts/CustomModule/CustomModule.asmdef",
+                "rootNamespace": "CustomModule",
+                "references": [],
+                "autoReferenced": True,
+            },
+        )
+        assert asm_created["created"] is True and asm_created["name"] == "CustomModule"
+        assert (project_dir / "Assets/Scripts/CustomModule/CustomModule.asmdef.meta").exists()
+        (project_dir / "Assets/Scripts/CustomModule/CustomHelper.cs").write_text(
+            "namespace CustomModule { public static class CustomHelper { public static int Answer() => 42; } }\n",
+            encoding="utf-8",
+        )
+        asm_list = client.call_tool("asmdef_list", {"search": "CustomModule"})
+        assert asm_list["count"] == 1 and asm_list["assemblies"][0]["scriptCount"] == 1
+        custom_compile = client.call_tool("scripts_compile", {"reload": True, "force": True})
+        assert custom_compile["errorCount"] == 0, f"CustomModule asmdef compile failed: {custom_compile}"
+
         client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
         main_scene_yaml = (project_dir / "Assets/Scenes/Main.unity").read_text(encoding="utf-8")
         assert "m_Fog: 1" in main_scene_yaml and "m_LinearFogEnd: 140" in main_scene_yaml
         assert "m_Tiles:" in main_scene_yaml and "first: {x: 0, y: 1, z: 0}" in main_scene_yaml
         assert "MainUiCanvas" in main_scene_yaml and "ActionButton" in main_scene_yaml
+        assert "ParticleSystem:" in main_scene_yaml and "maxNumParticles: 300" in main_scene_yaml
+        assert "ParticleSystemRenderer:" in main_scene_yaml and "m_SortingOrder: 4" in main_scene_yaml
 
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
         print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")

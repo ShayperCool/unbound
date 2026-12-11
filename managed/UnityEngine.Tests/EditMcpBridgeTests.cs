@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
@@ -1291,6 +1293,397 @@ namespace UnityEngine.Tests
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
                 Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void ParticleSystemAuthoringPreviewUndoAndYamlWork()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            try
+            {
+                EditorSession.IsPlaying = false;
+                EditorSession.InteractiveEditMode = true;
+                Undo.ClearAll();
+                CleanupOpenScenes();
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+
+                var go = new GameObject("SparkVfx");
+                var ps = go.AddComponent<ParticleSystem>();
+                var psr = go.GetComponent<ParticleSystemRenderer>();
+                Assert.NotNull(psr);
+                string psHandle = EditMcpBridge.MakeHandle(go);
+
+                using var initialGet = Exec("particle_system_get", new { id = psHandle });
+                Assert.True(initialGet.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(5f, initialGet.RootElement.GetProperty("result").GetProperty("main").GetProperty("duration").GetSingle(), 3);
+
+                // Invalid argument must fail up front with zero partial mutations.
+                using var badSet = Exec("particle_system_set", new
+                {
+                    id = psHandle,
+                    main = new { duration = 2.5f, maxParticles = -5 },
+                });
+                Assert.False(badSet.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badSet.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.Equal(5f, ps.main.duration, 3);
+
+                // Configure main, emission (rate + bursts), shape, colorOverLifetime, sizeOverLifetime, renderer.
+                using var setRes = Exec("particle_system_set", new
+                {
+                    id = psHandle,
+                    main = new
+                    {
+                        duration = 2.0f,
+                        loop = true,
+                        startLifetime = new[] { 0.4f, 0.8f },
+                        startSpeed = 6.5f,
+                        startSize = 0.35f,
+                        startColor = new[] { 1f, 0.7f, 0.1f, 1f },
+                        gravityModifier = 0.5f,
+                        maxParticles = 250,
+                        simulationSpace = "World",
+                        playOnAwake = true,
+                    },
+                    emission = new
+                    {
+                        enabled = true,
+                        rateOverTime = 40f,
+                        bursts = new object[]
+                        {
+                            new { time = 0.0f, count = 12, cycleCount = 2, repeatInterval = 0.25f, probability = 1.0f },
+                        },
+                    },
+                    shape = new
+                    {
+                        enabled = true,
+                        shapeType = "Box",
+                        radius = 1.5f,
+                        angle = 35f,
+                        boxThickness = new[] { 0.2f, 0.3f, 0.4f },
+                        scale = new[] { 2f, 1f, 2f },
+                    },
+                    colorOverLifetime = new
+                    {
+                        enabled = true,
+                        gradient = new
+                        {
+                            colorKeys = new object[]
+                            {
+                                new { color = new[] { 1f, 0.9f, 0.2f, 1f }, time = 0f },
+                                new { color = new[] { 1f, 0.2f, 0.0f, 0f }, time = 1f },
+                            },
+                        },
+                    },
+                    sizeOverLifetime = new
+                    {
+                        enabled = true,
+                        curve = new object[]
+                        {
+                            new { time = 0f, value = 1f },
+                            new { time = 1f, value = 0.1f },
+                        },
+                    },
+                    renderer = new
+                    {
+                        renderMode = "Billboard",
+                        sortingOrder = 5,
+                        minParticleSize = 0.02f,
+                        maxParticleSize = 0.8f,
+                    },
+                    undoGroupName = "ConfigureSparkVfx",
+                });
+                Assert.True(setRes.RootElement.GetProperty("ok").GetBoolean(), setRes.RootElement.ToString());
+                var r = setRes.RootElement.GetProperty("result");
+                Assert.Equal(2.0f, r.GetProperty("main").GetProperty("duration").GetSingle(), 3);
+                Assert.Equal("TwoConstants", r.GetProperty("main").GetProperty("startLifetime").GetProperty("mode").GetString());
+                Assert.Equal(250, r.GetProperty("main").GetProperty("maxParticles").GetInt32());
+                Assert.Equal("World", r.GetProperty("main").GetProperty("simulationSpace").GetString());
+                Assert.Equal(1, r.GetProperty("emission").GetProperty("bursts").GetArrayLength());
+                Assert.Equal("Box", r.GetProperty("shape").GetProperty("shapeType").GetString());
+                Assert.True(r.GetProperty("colorOverLifetime").GetProperty("enabled").GetBoolean());
+                Assert.True(r.GetProperty("sizeOverLifetime").GetProperty("enabled").GetBoolean());
+                Assert.Equal(5, r.GetProperty("renderer").GetProperty("sortingOrder").GetInt32());
+
+                // Verify Undo restores defaults and Redo re-applies all authored values.
+                using var undoPs = Exec("undo", new { });
+                Assert.True(undoPs.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(5f, ps.main.duration, 3);
+                Assert.Equal(1000, ps.main.maxParticles);
+                Assert.Equal(0, ps.emission.burstCount);
+                Assert.False(ps.colorOverLifetime.enabled);
+                Assert.False(ps.sizeOverLifetime.enabled);
+                Assert.Equal(0, psr.sortingOrder);
+
+                using var redoPs = Exec("redo", new { });
+                Assert.True(redoPs.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(2.0f, ps.main.duration, 3);
+                Assert.Equal(250, ps.main.maxParticles);
+                Assert.Equal(1, ps.emission.burstCount);
+                Assert.True(ps.colorOverLifetime.enabled);
+                Assert.True(ps.sizeOverLifetime.enabled);
+                Assert.Equal(5, psr.sortingOrder);
+
+                // Edit-mode preview simulates particles without Play mode, and clear=true resets them.
+                using var prevRes = Exec("particle_system_preview", new { id = psHandle, time = 0.4f, restart = true });
+                Assert.True(prevRes.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(prevRes.RootElement.GetProperty("result").GetProperty("particleCount").GetInt32() > 0);
+                Assert.True(prevRes.RootElement.GetProperty("result").GetProperty("isPaused").GetBoolean());
+
+                using var clearRes = Exec("particle_system_preview", new { id = psHandle, clear = true });
+                Assert.True(clearRes.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(0, clearRes.RootElement.GetProperty("result").GetProperty("particleCount").GetInt32());
+
+                // Standard Unity scene YAML persistence round-trip for ParticleSystem & ParticleSystemRenderer.
+                string sceneYaml = SceneFiles.Write(SceneRegistry.Active);
+                Assert.NotNull(sceneYaml);
+                Assert.Contains("ParticleSystem:", sceneYaml);
+                Assert.Contains("lengthInSec: 2", sceneYaml);
+                Assert.Contains("maxNumParticles: 250", sceneYaml);
+                Assert.Contains("m_BurstCount: 1", sceneYaml);
+                Assert.Contains("ParticleSystemRenderer:", sceneYaml);
+                Assert.Contains("m_SortingOrder: 5", sceneYaml);
+
+                var reloadedDocs = UnityYamlText.Parse(sceneYaml);
+                var psDoc = reloadedDocs.First(d => d.ClassId == 198);
+                var psrDoc = reloadedDocs.First(d => d.ClassId == 199);
+                var cloneGo = new GameObject("ReloadedVfx");
+                var clonePs = cloneGo.AddComponent<ParticleSystem>();
+                var clonePsr = cloneGo.GetComponent<ParticleSystemRenderer>();
+                clonePs.ReadSerialized(psDoc.Body.ToNode(), null);
+                clonePsr.ReadSerialized(psrDoc.Body.ToNode(), null);
+                Assert.Equal(2.0f, clonePs.main.duration, 3);
+                Assert.Equal(250, clonePs.main.maxParticles);
+                Assert.Equal(ParticleSystemSimulationSpace.World, clonePs.main.simulationSpace);
+                Assert.Equal(1, clonePs.emission.burstCount);
+                Assert.Equal(ParticleSystemShapeType.Box, clonePs.shape.shapeType);
+                Assert.Equal(new Vector3(2f, 1f, 2f), clonePs.shape.scale);
+                Assert.True(clonePs.colorOverLifetime.enabled);
+                Assert.True(clonePs.sizeOverLifetime.enabled);
+                Assert.Equal(5, clonePsr.sortingOrder);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void PhysicsSettingsPackagesAndAsmdefToolsWork()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool prevReadOnly = ProjectInfo.ReadOnly;
+            Vector3 prevGravity3d = Physics.gravity;
+            int prevSolverIter = Physics.defaultSolverIterations;
+            int prevSolverVelIter = Physics.defaultSolverVelocityIterations;
+            float prevContactOffset3d = Physics.defaultContactOffset;
+            int[] prevMatrix3d = (int[])Physics.s_LayerCollisionMatrix.Clone();
+            Vector2 prevGravity2d = Physics2D.gravity;
+            int prevVel2d = Physics2D.velocityIterations;
+            int prevPos2d = Physics2D.positionIterations;
+            float prevContactOffset2d = Physics2D.defaultContactOffset;
+            int[] prevMatrix2d = (int[])Physics2D.s_LayerCollisionMatrix.Clone();
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound_mcp_phys_pkg_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets", "Scripts", "Gameplay"));
+                Directory.CreateDirectory(Path.Combine(tempDir, "Packages"));
+                Directory.CreateDirectory(Path.Combine(tempDir, "ProjectSettings"));
+
+                File.WriteAllText(
+                    Path.Combine(tempDir, "Packages", "manifest.json"),
+                    "{\n" +
+                    "  \"dependencies\": {\n" +
+                    "    \"com.unity.ugui\": \"2.0.0\",\n" +
+                    "    \"com.unity.modules.physics\": \"1.0.0\"\n" +
+                    "  }\n" +
+                    "}\n");
+                File.WriteAllText(
+                    Path.Combine(tempDir, "Packages", "packages-lock.json"),
+                    "{\n" +
+                    "  \"dependencies\": {\n" +
+                    "    \"com.unity.ugui\": { \"version\": \"2.0.0\", \"depth\": 0, \"source\": \"builtin\", \"dependencies\": {} },\n" +
+                    "    \"com.unity.modules.physics\": { \"version\": \"1.0.0\", \"depth\": 0, \"source\": \"builtin\", \"dependencies\": {} },\n" +
+                    "    \"com.unity.ext.nunit\": { \"version\": \"2.0.5\", \"depth\": 1, \"source\": \"registry\", \"dependencies\": {} }\n" +
+                    "  }\n" +
+                    "}\n");
+                File.WriteAllText(
+                    Path.Combine(tempDir, "Assets", "Scripts", "Gameplay", "PlayerController.cs"),
+                    "public class PlayerController {}\n");
+
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.ReadOnly = false;
+                SettingsAssets.Reset();
+                EditorSession.IsPlaying = false;
+                EditorSession.InteractiveEditMode = true;
+
+                // 1. packages_list (full + filtered).
+                using var pkgsAll = Exec("packages_list", new { });
+                Assert.True(pkgsAll.RootElement.GetProperty("ok").GetBoolean());
+                var pRes = pkgsAll.RootElement.GetProperty("result");
+                Assert.True(pRes.GetProperty("hasManifest").GetBoolean());
+                Assert.True(pRes.GetProperty("hasLockFile").GetBoolean());
+                Assert.Equal(3, pRes.GetProperty("count").GetInt32());
+
+                using var pkgsDirectNoBuiltin = Exec("packages_list", new { includeBuiltInModules = false, includeIndirect = false });
+                Assert.Equal(1, pkgsDirectNoBuiltin.RootElement.GetProperty("result").GetProperty("count").GetInt32());
+                Assert.Equal("com.unity.ugui", pkgsDirectNoBuiltin.RootElement.GetProperty("result").GetProperty("packages")[0].GetProperty("name").GetString());
+
+                // 2. asmdef_create + asmdef_list + validation guards.
+                using var badAsmdef = Exec("asmdef_create", new
+                {
+                    path = "Assets/Scripts/Gameplay/Bad.asmdef",
+                    includePlatforms = new[] { "Editor" },
+                    excludePlatforms = new[] { "Android" },
+                });
+                Assert.False(badAsmdef.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badAsmdef.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var createdAsm = Exec("asmdef_create", new
+                {
+                    path = "Assets/Scripts/Gameplay/Gameplay.asmdef",
+                    rootNamespace = "MyGame.Gameplay",
+                    references = new[] { "UnityEngine.UI" },
+                    autoReferenced = true,
+                });
+                Assert.True(createdAsm.RootElement.GetProperty("ok").GetBoolean(), createdAsm.RootElement.ToString());
+                var asmObj = createdAsm.RootElement.GetProperty("result");
+                Assert.Equal("Gameplay", asmObj.GetProperty("name").GetString());
+                Assert.Equal("MyGame.Gameplay", asmObj.GetProperty("rootNamespace").GetString());
+                Assert.Equal(1, asmObj.GetProperty("scriptCount").GetInt32());
+                Assert.False(string.IsNullOrEmpty(asmObj.GetProperty("guid").GetString()));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Scripts", "Gameplay", "Gameplay.asmdef")));
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Scripts", "Gameplay", "Gameplay.asmdef.meta")));
+
+                // Second distinct .asmdef in the same folder is rejected per Unity rules.
+                using var dupFolderAsm = Exec("asmdef_create", new { path = "Assets/Scripts/Gameplay/Other.asmdef" });
+                Assert.False(dupFolderAsm.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_operation", dupFolderAsm.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var listedAsm = Exec("asmdef_list", new { });
+                Assert.True(listedAsm.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, listedAsm.RootElement.GetProperty("result").GetProperty("count").GetInt32());
+                Assert.Equal("Gameplay", listedAsm.RootElement.GetProperty("result").GetProperty("assemblies")[0].GetProperty("name").GetString());
+
+                // 3. Define custom layers + physics_settings_set / physics_settings_get + YAML persistence!
+                using var layerSet = Exec("project_settings_set", new
+                {
+                    section = "layers",
+                    values = new Dictionary<string, string> { ["8"] = "Player", ["9"] = "Enemy" },
+                });
+                Assert.True(layerSet.RootElement.GetProperty("ok").GetBoolean());
+
+                // Unknown layer name fails up front with no partial mutations.
+                using var badPhys = Exec("physics_settings_set", new
+                {
+                    physics3d = new
+                    {
+                        gravity = new[] { 0f, -20f, 0f },
+                        layerCollisions = new object[] { new { layerA = "Player", layerB = "NoSuchLayer", collide = false } },
+                    },
+                });
+                Assert.False(badPhys.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("not_found", badPhys.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var physSet = Exec("physics_settings_set", new
+                {
+                    physics3d = new
+                    {
+                        gravity = new[] { 0f, -15f, 0f },
+                        defaultSolverIterations = 10,
+                        defaultSolverVelocityIterations = 2,
+                        defaultContactOffset = 0.02f,
+                        layerCollisions = new object[]
+                        {
+                            new { layerA = "Player", layerB = "Enemy", collide = false },
+                        },
+                    },
+                    physics2d = new
+                    {
+                        gravity = new[] { 0f, -12f },
+                        velocityIterations = 10,
+                        positionIterations = 4,
+                        defaultContactOffset = 0.015f,
+                        layerCollisions = new object[]
+                        {
+                            new { layerA = 8, layerB = "Enemy", collide = false },
+                        },
+                    },
+                });
+                Assert.True(physSet.RootElement.GetProperty("ok").GetBoolean(), physSet.RootElement.ToString());
+                Assert.True(Physics.GetIgnoreLayerCollision(8, 9));
+                Assert.True(Physics.GetIgnoreLayerCollision(9, 8));
+                Assert.True(Physics2D.GetIgnoreLayerCollision(8, 9));
+                Assert.Equal(-15f, Physics.gravity.y, 3);
+                Assert.Equal(10, Physics.defaultSolverIterations);
+                Assert.Equal(-12f, Physics2D.gravity.y, 3);
+                Assert.Equal(10, Physics2D.velocityIterations);
+                Assert.Equal(4, Physics2D.positionIterations);
+
+                using var physGet = Exec("physics_settings_get", new { mode = "both" });
+                Assert.True(physGet.RootElement.GetProperty("ok").GetBoolean());
+                var p3 = physGet.RootElement.GetProperty("result").GetProperty("physics3d");
+                var p2 = physGet.RootElement.GetProperty("result").GetProperty("physics2d");
+                Assert.Equal(-15f, p3.GetProperty("gravity")[1].GetSingle(), 3);
+                Assert.Equal(10, p3.GetProperty("defaultSolverIterations").GetInt32());
+                Assert.Equal(1, p3.GetProperty("ignoredLayerPairs").GetArrayLength());
+                Assert.Equal("Player", p3.GetProperty("ignoredLayerPairs")[0].GetProperty("layerAName").GetString());
+                Assert.Equal("Enemy", p3.GetProperty("ignoredLayerPairs")[0].GetProperty("layerBName").GetString());
+                Assert.Equal(-12f, p2.GetProperty("gravity")[1].GetSingle(), 3);
+                Assert.Equal(1, p2.GetProperty("ignoredLayerPairs").GetArrayLength());
+
+                // Verify YAML files on disk round-trip cleanly through Physics.ReadSettings & Physics2D.ReadSettings!
+                string dynPath = Path.Combine(tempDir, "ProjectSettings", "DynamicsManager.asset");
+                string p2dPath = Path.Combine(tempDir, "ProjectSettings", "Physics2DSettings.asset");
+                Assert.True(File.Exists(dynPath));
+                Assert.True(File.Exists(p2dPath));
+                string dynYaml = File.ReadAllText(dynPath);
+                string p2dYaml = File.ReadAllText(p2dPath);
+                Assert.Contains("m_Gravity: {x: 0, y: -15, z: 0}", dynYaml);
+                Assert.Contains("m_DefaultSolverIterations: 10", dynYaml);
+                Assert.Contains("m_Gravity: {x: 0, y: -12}", p2dYaml);
+                Assert.Contains("m_VelocityIterations: 10", p2dYaml);
+
+                // Reset live statics and verify YAML reloads the exact collision matrix & settings!
+                Physics.gravity = Vector3.zero;
+                Physics.IgnoreLayerCollision(8, 9, false);
+                Assert.False(Physics.GetIgnoreLayerCollision(8, 9));
+                Physics.ReadSettings(UnityYamlText.Parse(dynYaml)[0].Body.ToNode());
+                Assert.Equal(-15f, Physics.gravity.y, 3);
+                Assert.True(Physics.GetIgnoreLayerCollision(8, 9));
+
+                Physics2D.gravity = Vector2.zero;
+                Physics2D.IgnoreLayerCollision(8, 9, false);
+                Assert.False(Physics2D.GetIgnoreLayerCollision(8, 9));
+                Physics2D.ReadSettings(UnityYamlText.Parse(p2dYaml)[0].Body.ToNode());
+                Assert.Equal(-12f, Physics2D.gravity.y, 3);
+                Assert.True(Physics2D.GetIgnoreLayerCollision(8, 9));
+            }
+            finally
+            {
+                Array.Copy(prevMatrix3d, Physics.s_LayerCollisionMatrix, 32);
+                Physics.gravity = prevGravity3d;
+                Physics.defaultSolverIterations = prevSolverIter;
+                Physics.defaultSolverVelocityIterations = prevSolverVelIter;
+                Physics.defaultContactOffset = prevContactOffset3d;
+                Array.Copy(prevMatrix2d, Physics2D.s_LayerCollisionMatrix, 32);
+                Physics2D.gravity = prevGravity2d;
+                Physics2D.velocityIterations = prevVel2d;
+                Physics2D.positionIterations = prevPos2d;
+                Physics2D.defaultContactOffset = prevContactOffset2d;
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ReadOnly = prevReadOnly;
+                SettingsAssets.Reset();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
     }
