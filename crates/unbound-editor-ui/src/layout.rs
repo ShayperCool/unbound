@@ -1,0 +1,348 @@
+//! Unity-style docking layout manager (`egui_dock`), built-in layout presets
+//! (`Default`, `2 by 3`, `4 Split`, `Tall`, `Wide`), `Shift+Space` tab maximization,
+//! and JSON persistence in user config.
+
+use egui_dock::{DockState, NodeIndex};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Every standard Unity Editor window + arbitrary custom C# `EditorWindow` tabs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EditorTab {
+    // General
+    Hierarchy,
+    Scene,
+    Game,
+    Inspector,
+    Project,
+    Console,
+    Search,
+    // Rendering
+    Lighting,
+    LightExplorer,
+    FrameDebugger,
+    // Animation
+    Animation,
+    Animator,
+    // Audio & AI
+    AudioMixer,
+    Navigation,
+    // Analysis
+    Profiler,
+    // Project / Build / Packages / Validation / Preferences
+    ProjectSettings,
+    BuildSettings,
+    PackageManager,
+    SceneValidator,
+    ThemePreferences,
+    // Dynamic C# EditorWindow subclass tab (keyed by window_id)
+    CustomWindow { window_id: String, title: String },
+}
+
+impl EditorTab {
+    pub fn title(&self) -> String {
+        match self {
+            Self::Hierarchy => "Hierarchy".into(),
+            Self::Scene => "Scene".into(),
+            Self::Game => "Game".into(),
+            Self::Inspector => "Inspector".into(),
+            Self::Project => "Project".into(),
+            Self::Console => "Console".into(),
+            Self::Search => "Search".into(),
+            Self::Lighting => "Lighting".into(),
+            Self::LightExplorer => "Light Explorer".into(),
+            Self::FrameDebugger => "Frame Debugger".into(),
+            Self::Animation => "Animation".into(),
+            Self::Animator => "Animator".into(),
+            Self::AudioMixer => "Audio Mixer".into(),
+            Self::Navigation => "Navigation".into(),
+            Self::Profiler => "Profiler".into(),
+            Self::ProjectSettings => "Project Settings".into(),
+            Self::BuildSettings => "Build Settings".into(),
+            Self::PackageManager => "Package Manager".into(),
+            Self::SceneValidator => "Scene Validator".into(),
+            Self::ThemePreferences => "Theme Preferences".into(),
+            Self::CustomWindow { title, .. } => title.clone(),
+        }
+    }
+}
+
+/// Standard Unity Editor layout presets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutPreset {
+    #[default]
+    Default,
+    TwoByThree,
+    FourSplit,
+    Tall,
+    Wide,
+}
+
+impl LayoutPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::TwoByThree,
+        Self::FourSplit,
+        Self::Tall,
+        Self::Wide,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::TwoByThree => "2 by 3",
+            Self::FourSplit => "4 Split",
+            Self::Tall => "Tall",
+            Self::Wide => "Wide",
+        }
+    }
+}
+
+/// Manages the live `egui_dock::DockState<EditorTab>`, maximize-on-hover state, and disk persistence.
+pub struct EditorDockLayout {
+    pub dock_state: DockState<EditorTab>,
+    pub active_preset: LayoutPreset,
+    pub maximized_tab: Option<EditorTab>,
+    pub saved_before_maximize: Option<DockState<EditorTab>>,
+    pub hovered_tab: Option<EditorTab>,
+}
+
+impl Default for EditorDockLayout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorDockLayout {
+    pub fn new() -> Self {
+        if let Some(loaded) = Self::load_from_disk() {
+            return Self {
+                dock_state: loaded,
+                active_preset: LayoutPreset::Default,
+                maximized_tab: None,
+                saved_before_maximize: None,
+                hovered_tab: None,
+            };
+        }
+        Self {
+            dock_state: build_preset(LayoutPreset::Default),
+            active_preset: LayoutPreset::Default,
+            maximized_tab: None,
+            saved_before_maximize: None,
+            hovered_tab: None,
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset: LayoutPreset) {
+        self.maximized_tab = None;
+        self.saved_before_maximize = None;
+        self.active_preset = preset;
+        self.dock_state = build_preset(preset);
+    }
+
+    /// Focuses `tab` if it is already open, or opens it into the appropriate dock leaf.
+    pub fn focus_or_open(&mut self, tab: EditorTab) {
+        if self.maximized_tab.is_some() {
+            self.restore_from_maximize();
+        }
+        if let Some(path) = self.dock_state.find_tab(&tab) {
+            let _ = self.dock_state.set_active_tab(path);
+            return;
+        }
+        self.dock_state.push_to_focused_leaf(tab);
+    }
+
+    /// Closes any `CustomWindow` tab matching `window_id`.
+    pub fn close_custom_window(&mut self, window_id: &str) {
+        let mut to_remove = None;
+        for (surface_idx, surface) in self.dock_state.iter_surfaces().enumerate() {
+            if let Some(tree) = surface.node_tree() {
+                for (node_idx, node) in tree.iter().enumerate() {
+                    if let egui_dock::Node::Leaf(leaf) = node {
+                        for (tab_idx, t) in leaf.tabs().iter().enumerate() {
+                            if let EditorTab::CustomWindow { window_id: id, .. } = t
+                                && id == window_id
+                            {
+                                to_remove = Some(egui_dock::TabPath {
+                                    surface: egui_dock::SurfaceIndex(surface_idx),
+                                    node: NodeIndex(node_idx),
+                                    tab: egui_dock::TabIndex(tab_idx),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(loc) = to_remove {
+            self.dock_state.remove_tab(loc);
+        }
+    }
+
+    /// Toggles `Shift+Space` maximization for the currently hovered (or focused) tab.
+    pub fn toggle_maximize_hovered(&mut self) {
+        if self.maximized_tab.is_some() {
+            self.restore_from_maximize();
+            return;
+        }
+        let target = self
+            .hovered_tab
+            .clone()
+            .or_else(|| {
+                self.dock_state
+                    .find_active_focused()
+                    .map(|(_, t)| t.clone())
+            })
+            .unwrap_or(EditorTab::Scene);
+        let prev = std::mem::replace(&mut self.dock_state, DockState::new(vec![target.clone()]));
+        self.saved_before_maximize = Some(prev);
+        self.maximized_tab = Some(target);
+    }
+
+    pub fn restore_from_maximize(&mut self) {
+        if let Some(prev) = self.saved_before_maximize.take() {
+            self.dock_state = prev;
+        }
+        self.maximized_tab = None;
+    }
+
+    pub fn layout_file_path() -> PathBuf {
+        crate::theme::ThemeSpec::default_config_dir().join("layout.json")
+    }
+
+    pub fn save_to_disk(&self) -> anyhow::Result<()> {
+        let state_to_save = self
+            .saved_before_maximize
+            .as_ref()
+            .unwrap_or(&self.dock_state);
+        let mut json_val = serde_json::to_value(state_to_save)?;
+        // egui_dock leaves unrendered leaf rects as Rect::NOTHING (+/-inf), which JSON encodes as null.
+        // Replace any null rect coordinates with 0.0 so layout files always deserialize cleanly.
+        sanitize_dock_json(&mut json_val);
+        let path = Self::layout_file_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&json_val)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    pub fn load_from_disk() -> Option<DockState<EditorTab>> {
+        let path = Self::layout_file_path();
+        let raw = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+}
+
+fn sanitize_dock_json(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if (k == "x" || k == "y") && v.is_null() {
+                    *v = serde_json::json!(0.0);
+                } else {
+                    sanitize_dock_json(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                sanitize_dock_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds one of Unity's 5 canonical Editor layouts.
+pub fn build_preset(preset: LayoutPreset) -> DockState<EditorTab> {
+    match preset {
+        LayoutPreset::Default => {
+            // Top: [ Hierarchy (19%) | Scene + Game (56%) | Inspector (25%) ]
+            // Bottom: [ Project (56%) | Console (44%) ]
+            let mut dock = DockState::new(vec![EditorTab::Scene, EditorTab::Game]);
+            let surface = dock.main_surface_mut();
+            let [top, bottom] =
+                surface.split_below(NodeIndex::root(), 0.70, vec![EditorTab::Project]);
+            let [_proj, _console] = surface.split_right(bottom, 0.56, vec![EditorTab::Console]);
+            let [_left_mid, _inspector] =
+                surface.split_right(top, 0.76, vec![EditorTab::Inspector]);
+            let [_hierarchy, _center] =
+                surface.split_left(_left_mid, 0.24, vec![EditorTab::Hierarchy]);
+            dock
+        }
+        LayoutPreset::TwoByThree => {
+            // Left: Scene (top) + Game (bottom); Mid: Hierarchy (top) + Project (bottom); Right: Inspector + Console
+            let mut dock = DockState::new(vec![EditorTab::Scene]);
+            let surface = dock.main_surface_mut();
+            let [left, right] =
+                surface.split_right(NodeIndex::root(), 0.52, vec![EditorTab::Hierarchy]);
+            let [_scene, _game] = surface.split_below(left, 0.50, vec![EditorTab::Game]);
+            let [mid, far_right] = surface.split_right(right, 0.44, vec![EditorTab::Inspector]);
+            let [_hier, _proj] = surface.split_below(mid, 0.50, vec![EditorTab::Project]);
+            let [_insp, _con] = surface.split_below(far_right, 0.72, vec![EditorTab::Console]);
+            dock
+        }
+        LayoutPreset::FourSplit => {
+            let mut dock = DockState::new(vec![EditorTab::Scene]);
+            let surface = dock.main_surface_mut();
+            let [left, insp] =
+                surface.split_right(NodeIndex::root(), 0.75, vec![EditorTab::Inspector]);
+            let [top, bot] = surface.split_below(left, 0.55, vec![EditorTab::Project]);
+            let [_scene, _game] = surface.split_right(top, 0.50, vec![EditorTab::Game]);
+            let [_proj, _hier] =
+                surface.split_right(bot, 0.50, vec![EditorTab::Hierarchy, EditorTab::Console]);
+            let _ = insp;
+            dock
+        }
+        LayoutPreset::Tall => {
+            let mut dock = DockState::new(vec![EditorTab::Scene, EditorTab::Game]);
+            let surface = dock.main_surface_mut();
+            let [_vp, right] =
+                surface.split_right(NodeIndex::root(), 0.62, vec![EditorTab::Hierarchy]);
+            let [mid, _insp] = surface.split_right(right, 0.44, vec![EditorTab::Inspector]);
+            let [_hier, _proj] =
+                surface.split_below(mid, 0.50, vec![EditorTab::Project, EditorTab::Console]);
+            dock
+        }
+        LayoutPreset::Wide => {
+            let mut dock = DockState::new(vec![EditorTab::Scene, EditorTab::Game]);
+            let surface = dock.main_surface_mut();
+            let [top, bottom] = surface.split_below(
+                NodeIndex::root(),
+                0.66,
+                vec![EditorTab::Project, EditorTab::Console],
+            );
+            let [_vp, _insp] = surface.split_right(top, 0.75, vec![EditorTab::Inspector]);
+            let [_proj, _hier] = surface.split_left(bottom, 0.28, vec![EditorTab::Hierarchy]);
+            dock
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_layout_presets_serialize_and_maximize_restores() {
+        for preset in LayoutPreset::ALL {
+            let dock = build_preset(preset);
+            let mut val = serde_json::to_value(&dock).unwrap();
+            sanitize_dock_json(&mut val);
+            let _: DockState<EditorTab> = serde_json::from_value(val).unwrap();
+        }
+        let mut layout = EditorDockLayout {
+            dock_state: build_preset(LayoutPreset::Default),
+            active_preset: LayoutPreset::Default,
+            maximized_tab: None,
+            saved_before_maximize: None,
+            hovered_tab: Some(EditorTab::Inspector),
+        };
+        layout.toggle_maximize_hovered();
+        assert_eq!(layout.maximized_tab, Some(EditorTab::Inspector));
+        layout.toggle_maximize_hovered();
+        assert!(layout.maximized_tab.is_none());
+    }
+}
