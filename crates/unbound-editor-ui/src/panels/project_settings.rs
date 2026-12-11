@@ -12,81 +12,90 @@ use egui::{Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Ui, v
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+fn category_icon(section: ProjectSettingsSection) -> IconKind {
+    use ProjectSettingsSection::*;
+    match section {
+        Audio => IconKind::Audio,
+        Physics | Physics2D => IconKind::Cube,
+        Editor => IconKind::Layout,
+        Player => IconKind::Game,
+        ScriptExecutionOrder => IconKind::Script,
+        Graphics => IconKind::Light,
+        Quality => IconKind::Star,
+        Time => IconKind::Progress,
+        TagsAndLayers => IconKind::Layers,
+        Input => IconKind::MoveTool,
+        Memory => IconKind::Profiler,
+        Vfx => IconKind::Effects,
+        VersionControl => IconKind::Asset,
+        Navigation => IconKind::Navigation,
+        Theme => IconKind::Settings,
+    }
+}
+
+fn matches_section(section: ProjectSettingsSection, query: &str) -> bool {
+    use ProjectSettingsSection::*;
+    if query.is_empty() || section.display_name().to_ascii_lowercase().contains(query) {
+        return true;
+    }
+    match section {
+        Player=>"android ios macos linux webgl server windows scripting defines version company resolution color space fullscreen",
+        Editor=>"enter play mode reload domain scene",
+        Audio=>"volume voices sound speaker doppler",
+        Time=>"fixed timestep scale particle",
+        Graphics=>"ambient fog lighting",
+        Input=>"axes button keys sensitivity",
+        Physics|Physics2D=>"gravity collision layer",
+        TagsAndLayers=>"sorting layers",
+        _=>""
+    }.contains(query)
+}
+
 pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
-
-    egui::Panel::left("project_settings_sidebar")
-        .exact_size(182.0)
-        .resizable(false)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme.panel_alt)
-                .stroke(Stroke::new(1.0, theme.border))
-                .inner_margin(Margin::same(8)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                widgets::icon_widget(ui, 13.0, IconKind::Settings, theme.text_2);
-                ui.label(
-                    RichText::new("Project Settings")
-                        .size(11.5)
-                        .strong()
-                        .color(theme.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Refresh").size(10.5).color(theme.text_2),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text("Reload Settings")
-                        .clicked()
-                    {
-                        state.settings_dirty = true;
-                    }
-                });
+    let wide = ui.available_width() >= 520.;
+    if wide {
+        egui::Panel::left("project_settings_sidebar")
+            .exact_size(204.)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.panel_alt)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                widgets::search_field(ui, &theme, &mut state.settings_search, "Find settings");
+                ui.add_space(4.);
+                let q = state.settings_search.trim().to_ascii_lowercase();
+                egui::ScrollArea::vertical()
+                    .id_salt("project_settings_nav_scroll")
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        let mut found = false;
+                        for section in ProjectSettingsSection::ALL {
+                            if !matches_section(section, &q) {
+                                continue;
+                            }
+                            if !found && !matches_section(state.settings_active_section, &q) {
+                                state.settings_active_section = section;
+                            }
+                            found = true;
+                            if super::build_profiles::nav_item(
+                                ui,
+                                &theme,
+                                category_icon(section),
+                                section.display_name(),
+                                state.settings_active_section == section,
+                            ) {
+                                state.settings_active_section = section;
+                            }
+                        }
+                        if !found {
+                            ui.label("No matching settings");
+                        }
+                    });
             });
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            egui::ScrollArea::vertical()
-                .id_salt("project_settings_nav_scroll")
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    for section in ProjectSettingsSection::ALL {
-                        let active = state.settings_active_section == section;
-                        let fill = if active {
-                            theme.selected_strong
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let fg = if active { theme.text } else { theme.text_2 };
-                        let resp = egui::Frame::NONE
-                            .fill(fill)
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(section.display_name()).size(11.5).color(fg),
-                                );
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if resp.hovered() && !active {
-                            ui.painter()
-                                .rect_filled(resp.rect, theme.small_radius(), theme.hover);
-                        }
-                        if resp.clicked() {
-                            state.settings_active_section = section;
-                        }
-                    }
-                });
-        });
-
+    }
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
@@ -99,6 +108,51 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.set_max_width(ui.available_width().min(780.));
+                    ui.horizontal(|ui| {
+                        let section = state.settings_active_section;
+                        widgets::icon_widget(ui, 18., category_icon(section), theme.sem_prefab);
+                        if wide {
+                            ui.label(
+                                RichText::new(section.display_name())
+                                    .size(16.)
+                                    .strong()
+                                    .color(theme.text),
+                            );
+                        } else {
+                            egui::ComboBox::from_id_salt("section")
+                                .width((ui.available_width() - 36.).clamp(65., 220.))
+                                .icon(widgets::combo_arrow)
+                                .truncate()
+                                .selected_text(section.display_name())
+                                .show_ui(ui, |ui| {
+                                    for section in ProjectSettingsSection::ALL {
+                                        ui.selectable_value(
+                                            &mut state.settings_active_section,
+                                            section,
+                                            section.display_name(),
+                                        );
+                                    }
+                                });
+                        }
+                        if widgets::small_action(
+                            ui,
+                            &theme,
+                            IconKind::Refresh,
+                            "Reload project settings",
+                            false,
+                        )
+                        .clicked()
+                        {
+                            state.settings_dirty = true;
+                        }
+                    });
+                    if state.status.is_playing
+                        && state.settings_active_section != ProjectSettingsSection::Theme
+                    {
+                        ui.label("Return to Edit mode to change project settings.");
+                        ui.disable();
+                    }
                     match state.settings_active_section {
                         ProjectSettingsSection::TagsAndLayers => {
                             show_tags_and_layers(ui, state, bridge, &theme);
@@ -118,17 +172,18 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         ProjectSettingsSection::Graphics => {
                             show_graphics(ui, state, bridge, &theme);
                         }
-                        ProjectSettingsSection::Time => {
-                            show_time(ui, state, bridge, &theme);
-                        }
-                        ProjectSettingsSection::Audio => {
-                            show_audio(ui, state, bridge, &theme);
-                        }
                         ProjectSettingsSection::ScriptExecutionOrder => {
                             show_script_execution_order(ui, state, bridge, &theme);
                         }
-                        ProjectSettingsSection::Editor => {
-                            show_editor_settings(ui, state, bridge, &theme);
+                        ProjectSettingsSection::Editor
+                        | ProjectSettingsSection::Time
+                        | ProjectSettingsSection::Audio
+                        | ProjectSettingsSection::Memory
+                        | ProjectSettingsSection::Input
+                        | ProjectSettingsSection::VersionControl
+                        | ProjectSettingsSection::Vfx
+                        | ProjectSettingsSection::Navigation => {
+                            super::settings_assets::show(ui, state, bridge, &theme)
                         }
                         ProjectSettingsSection::Theme => {
                             show_theme_preferences(ui, state);
@@ -1376,6 +1431,7 @@ fn show_player(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
             s.open_tab(crate::layout::EditorTab::BuildSettings);
         }
     });
+    super::settings_assets::show(ui, s, b, t);
     let pl = &s.player_settings_raw;
     settings_card(ui, t, "Shared Player Settings", |ui| {
         for (label, key, options) in [
@@ -1639,249 +1695,6 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
     });
 }
 
-// ── Time ─────────────────────────────────────────────────────────────────────────────────────────
-
-fn show_time(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, theme: &Theme) {
-    section_heading(
-        ui,
-        theme,
-        "Time",
-        "Configure Fixed Timestep, Maximum Allowed Timestep, and Time Scale in TimeManager.asset.",
-    );
-
-    settings_card(ui, theme, "TimeManager", |ui| {
-        widgets::property_row(ui, theme, "Fixed Timestep", false, |ui| {
-            if ui
-                .add(
-                    egui::DragValue::new(&mut state.time_fixed_delta)
-                        .speed(0.001)
-                        .range(0.0001..=1.0)
-                        .max_decimals(4),
-                )
-                .changed()
-            {
-                let ticks = (f64::from(state.time_fixed_delta) * 141_120_000.0).round() as i64;
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "TimeManager",
-                        "propertyPath": "Fixed Timestep.m_Count",
-                        "value": ticks,
-                    }),
-                    "Set Fixed Timestep",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-
-        widgets::property_row(ui, theme, "Maximum Allowed Timestep", false, |ui| {
-            if ui
-                .add(
-                    egui::DragValue::new(&mut state.time_max_delta)
-                        .speed(0.01)
-                        .range(0.01..=5.0)
-                        .max_decimals(4),
-                )
-                .changed()
-            {
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "TimeManager",
-                        "propertyPath": "Maximum Allowed Timestep",
-                        "value": state.time_max_delta,
-                    }),
-                    "Set Max Allowed Timestep",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-
-        widgets::property_row(ui, theme, "Time Scale", false, |ui| {
-            if ui
-                .add(egui::Slider::new(&mut state.time_scale, 0.0..=10.0).max_decimals(2))
-                .changed()
-            {
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "TimeManager",
-                        "propertyPath": "m_TimeScale",
-                        "value": state.time_scale,
-                    }),
-                    "Set Time Scale",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-    });
-}
-
-// ── Audio ────────────────────────────────────────────────────────────────────────────────────────
-
-fn show_audio(ui: &mut Ui, _state: &mut EditorState, bridge: &EditorBridge, theme: &Theme) {
-    section_heading(
-        ui,
-        theme,
-        "Audio",
-        "Configure global AudioManager volume, Doppler factor, rolloff scale, and voice limits.",
-    );
-
-    let vol_id = egui::Id::NULL.with("ps_audio_vol");
-    let doppler_id = egui::Id::NULL.with("ps_audio_doppler");
-    let rolloff_id = egui::Id::NULL.with("ps_audio_rolloff");
-    let disable_id = egui::Id::NULL.with("ps_audio_disable");
-    let real_voices_id = egui::Id::NULL.with("ps_audio_real_voices");
-    let virt_voices_id = egui::Id::NULL.with("ps_audio_virt_voices");
-
-    let mut volume = ui.data_mut(|d| d.get_temp::<f32>(vol_id).unwrap_or(1.0));
-    let mut doppler = ui.data_mut(|d| d.get_temp::<f32>(doppler_id).unwrap_or(1.0));
-    let mut rolloff = ui.data_mut(|d| d.get_temp::<f32>(rolloff_id).unwrap_or(1.0));
-    let mut disable_audio = ui.data_mut(|d| d.get_temp::<bool>(disable_id).unwrap_or(false));
-    let mut real_voices = ui.data_mut(|d| d.get_temp::<i32>(real_voices_id).unwrap_or(32));
-    let mut virt_voices = ui.data_mut(|d| d.get_temp::<i32>(virt_voices_id).unwrap_or(512));
-
-    settings_card(ui, theme, "AudioManager", |ui| {
-        widgets::property_row(ui, theme, "Global Volume", false, |ui| {
-            if ui.add(egui::Slider::new(&mut volume, 0.0..=1.0)).changed() {
-                ui.data_mut(|d| d.insert_temp(vol_id, volume));
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "AudioManager",
-                        "propertyPath": "m_Volume",
-                        "value": volume,
-                    }),
-                    "Set Global Volume",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-        widgets::property_row(ui, theme, "Rolloff Scale", false, |ui| {
-            if ui
-                .add(
-                    egui::DragValue::new(&mut rolloff)
-                        .speed(0.05)
-                        .range(0.0..=100.0),
-                )
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(rolloff_id, rolloff));
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "AudioManager",
-                        "propertyPath": "Rolloff Scale",
-                        "value": rolloff,
-                    }),
-                    "Set Rolloff Scale",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-        widgets::property_row(ui, theme, "Doppler Factor", false, |ui| {
-            if ui
-                .add(
-                    egui::DragValue::new(&mut doppler)
-                        .speed(0.05)
-                        .range(0.0..=10.0),
-                )
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(doppler_id, doppler));
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "AudioManager",
-                        "propertyPath": "Doppler Factor",
-                        "value": doppler,
-                    }),
-                    "Set Doppler Factor",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-        widgets::property_row(ui, theme, "Max Real Voices", false, |ui| {
-            if ui
-                .add(egui::DragValue::new(&mut real_voices).range(1..=255))
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(real_voices_id, real_voices));
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "AudioManager",
-                        "propertyPath": "m_RealVoiceCount",
-                        "value": real_voices,
-                    }),
-                    "Set Real Voices",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-        widgets::property_row(ui, theme, "Max Virtual Voices", false, |ui| {
-            if ui
-                .add(egui::DragValue::new(&mut virt_voices).range(1..=4095))
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(virt_voices_id, virt_voices));
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "AudioManager",
-                        "propertyPath": "m_VirtualVoiceCount",
-                        "value": virt_voices,
-                    }),
-                    "Set Virtual Voices",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-        widgets::property_row(ui, theme, "Disable Unity Audio", false, |ui| {
-            if ui.checkbox(&mut disable_audio, "").changed() {
-                ui.data_mut(|d| d.insert_temp(disable_id, disable_audio));
-                bridge.mutate(
-                    "project_settings_set",
-                    json!({
-                        "section": "asset",
-                        "assetName": "AudioManager",
-                        "propertyPath": "m_DisableAudio",
-                        "value": disable_audio,
-                    }),
-                    "Toggle Disable Audio",
-                    false,
-                    false,
-                    false,
-                );
-            }
-        });
-    });
-}
-
 // ── Script Execution Order ───────────────────────────────────────────────────────────────────────
 
 fn show_script_execution_order(
@@ -1957,72 +1770,6 @@ fn show_script_execution_order(
     });
 }
 
-// ── Editor Settings ──────────────────────────────────────────────────────────────────────────────
-
-fn show_editor_settings(
-    ui: &mut Ui,
-    _state: &mut EditorState,
-    bridge: &EditorBridge,
-    theme: &Theme,
-) {
-    section_heading(
-        ui,
-        theme,
-        "Editor",
-        "Configure Enter Play Mode Options (Domain Reload and Scene Reload behavior).",
-    );
-
-    let epm_enabled_id = egui::Id::NULL.with("ps_epm_enabled");
-    let epm_no_domain_id = egui::Id::NULL.with("ps_epm_no_domain");
-    let epm_no_scene_id = egui::Id::NULL.with("ps_epm_no_scene");
-
-    let mut epm_enabled = ui.data_mut(|d| d.get_temp::<bool>(epm_enabled_id).unwrap_or(false));
-    let mut disable_domain = ui.data_mut(|d| d.get_temp::<bool>(epm_no_domain_id).unwrap_or(false));
-    let mut disable_scene = ui.data_mut(|d| d.get_temp::<bool>(epm_no_scene_id).unwrap_or(false));
-
-    settings_card(ui, theme, "Enter Play Mode Settings", |ui| {
-        let mut changed = false;
-        widgets::property_row(ui, theme, "Enter Play Mode Options", false, |ui| {
-            if ui.checkbox(&mut epm_enabled, "").changed() {
-                ui.data_mut(|d| d.insert_temp(epm_enabled_id, epm_enabled));
-                changed = true;
-            }
-        });
-        ui.add_enabled_ui(epm_enabled, |ui| {
-            widgets::property_row(ui, theme, "Disable Domain Reload", false, |ui| {
-                if ui.checkbox(&mut disable_domain, "").changed() {
-                    ui.data_mut(|d| d.insert_temp(epm_no_domain_id, disable_domain));
-                    changed = true;
-                }
-            });
-            widgets::property_row(ui, theme, "Disable Scene Reload", false, |ui| {
-                if ui.checkbox(&mut disable_scene, "").changed() {
-                    ui.data_mut(|d| d.insert_temp(epm_no_scene_id, disable_scene));
-                    changed = true;
-                }
-            });
-        });
-
-        if changed {
-            let flags = (if disable_domain { 1 } else { 0 }) | (if disable_scene { 2 } else { 0 });
-            bridge.mutate(
-                "project_settings_set",
-                json!({
-                    "section": "editor",
-                    "values": {
-                        "enterPlayModeOptionsEnabled": epm_enabled,
-                        "enterPlayModeOptions": flags,
-                    }
-                }),
-                "Update Editor Settings",
-                false,
-                false,
-                false,
-            );
-        }
-    });
-}
-
 // ── Shared UI Helpers ────────────────────────────────────────────────────────────────────────────
 
 fn section_heading(ui: &mut Ui, theme: &Theme, title: &str, subtitle: &str) {
@@ -2039,16 +1786,14 @@ pub(super) fn settings_card(ui: &mut Ui, theme: &Theme, title: &str, body: impl 
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(12.0).strong().color(theme.text));
-            ui.add_space(4.0);
+            ui.label(RichText::new(title).size(13.0).strong().color(theme.text));
             ui.separator();
-            ui.add_space(4.0);
             ui.spacing_mut().item_spacing.y = 5.0;
             body(ui);
         });
 }
 
-fn commit_text_row(
+pub(super) fn commit_text_row(
     ui: &mut Ui,
     theme: &Theme,
     salt: &str,

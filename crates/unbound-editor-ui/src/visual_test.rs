@@ -457,6 +457,14 @@ fn profile_fixture(tab: EditorTab) -> EditorApp {
     let s = &mut app.state;
     s.settings_active_section = crate::state::ProjectSettingsSection::Player;
     s.build_selected_platform = "Android".into();
+    s.settings_page = Some(crate::panels::settings_assets::Page {
+        key: "PlayerSettings",
+        data: Some(Ok(json!({
+            "AndroidBundleVersionCode":12,"androidStartInFullscreen":true,"androidResizeableActivity":true,
+            "androidUseSwappy":true,"AndroidFilterTouchesWhenObscured":false,"androidRenderOutsideSafeArea":false
+        }))),
+    });
+
     s.build_settings_raw = json!({"scenes":[
         {"path":"Assets/Scenes/Intro.unity","exists":true,"enabled":true,"buildIndex":0},
         {"path":"Assets/Scenes/Main.unity","exists":true,"enabled":true,"buildIndex":1},
@@ -543,4 +551,118 @@ fn editor_windows() {
             output.textures_delta.clear();
         }
     }
+}
+
+fn interact_at(app: &mut EditorApp, p: egui::Pos2) {
+    for pressed in [true, false] {
+        let mut raw = input(2);
+        raw.events.extend([
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        app.ui_frame(raw).textures_delta.clear();
+    }
+}
+
+fn type_and_commit(app: &mut EditorApp, text: &str) {
+    let mut raw = input(2);
+    raw.events.push(egui::Event::Text(text.into()));
+    app.ui_frame(raw).textures_delta.clear();
+    let mut raw = input(2);
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    app.ui_frame(raw).textures_delta.clear();
+}
+
+fn stable_frame(app: &mut EditorApp) -> egui::FullOutput {
+    frame(app, 2).textures_delta.clear();
+    let mut out = frame(app, 2);
+    out.textures_delta.clear();
+    out
+}
+
+#[test]
+fn build_scene_and_target_edits_are_scoped_to_the_clicked_row() {
+    let mut app = profile_fixture(EditorTab::BuildSettings);
+    let out = stable_frame(&mut app);
+    let scene = label_rect(&out, "Scenes/Main.unity");
+    interact_at(&mut app, pos2(scene.left() - 30., scene.center().y));
+    let req = app.bridge.pop_request().expect("toggle scene");
+    assert_eq!(
+        req.arguments,
+        json!({"setEnabled":[{"path":"Assets/Scenes/Main.unity","enabled":false}]})
+    );
+    interact_at(&mut app, label_rect(&out, "iOS").center());
+    let out = stable_frame(&mut app);
+    interact_at(
+        &mut app,
+        label_rect(&out, "TOUCH").right_center() + vec2(5., 0.),
+    );
+    type_and_commit(&mut app, ";DEBUG");
+    let req = app.bridge.pop_request().expect("change target setting");
+    assert_eq!(
+        req.arguments,
+        json!({"buildTarget":"iOS","scriptingDefineSymbols":"TOUCH;DEBUG"})
+    );
+    assert!(app.bridge.pop_request().is_none());
+}
+
+#[test]
+fn serialized_settings_load_once_and_reject_stale_responses() {
+    use crate::state::ProjectSettingsSection;
+    let mut app = profile_fixture(EditorTab::ProjectSettings);
+    app.state.settings_search = "volume".into();
+    stable_frame(&mut app);
+    assert_eq!(
+        app.state.settings_active_section,
+        ProjectSettingsSection::Audio
+    );
+    let req = app.bridge.pop_request().unwrap();
+    assert_eq!(
+        req.arguments,
+        json!({"section":"asset","assetName":"AudioManager"})
+    );
+    assert!(app.bridge.pop_request().is_none());
+    for key in ["AudioManager", "TimeManager"] {
+        let data = if key == "AudioManager" {
+            json!({"properties":[{"propertyPath":"m_Volume","propertyType":"Float","value":1}]})
+        } else {
+            json!({})
+        };
+        app.apply_response(GuiToolResponse {
+            tool: req.tool.clone(),
+            tag: RequestTag::SettingsPage(key),
+            output: ToolOutput::Json(data),
+        });
+    }
+    let out = stable_frame(&mut app);
+    let rect = label_rect(&out, "1.0");
+    interact_at(&mut app, rect.center());
+    let mut raw = input(2);
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    });
+    app.ui_frame(raw).textures_delta.clear();
+    type_and_commit(&mut app, "0.5");
+    let req = app.bridge.pop_request().expect("volume edit");
+    assert_eq!(req.tool, "project_settings_set");
+    assert_eq!(
+        req.arguments,
+        json!({"section":"asset","assetName":"AudioManager","propertyPath":"m_Volume","value":0.5})
+    );
+    assert!(app.bridge.pop_request().is_none());
 }

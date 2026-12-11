@@ -271,28 +271,43 @@ pub enum ProjectSettingsSection {
     Graphics,
     Time,
     Audio,
+    Memory,
+    Navigation,
+    Input,
+    VersionControl,
+    Vfx,
     ScriptExecutionOrder,
     Editor,
     Theme,
 }
 
 impl ProjectSettingsSection {
-    pub const ALL: [Self; 11] = [
-        Self::TagsAndLayers,
+    pub const ALL: [Self; 16] = [
+        Self::Audio,
+        Self::Editor,
+        Self::Graphics,
+        Self::Input,
+        Self::Memory,
+        Self::Navigation,
         Self::Physics,
         Self::Physics2D,
-        Self::Quality,
         Self::Player,
-        Self::Graphics,
-        Self::Time,
-        Self::Audio,
+        Self::Quality,
         Self::ScriptExecutionOrder,
-        Self::Editor,
+        Self::TagsAndLayers,
+        Self::Time,
+        Self::VersionControl,
+        Self::Vfx,
         Self::Theme,
     ];
 
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Memory => "Memory",
+            Self::Input => "Input Manager",
+            Self::VersionControl => "Version Control",
+            Self::Vfx => "VFX",
+            Self::Navigation => "Navigation",
             Self::TagsAndLayers => "Tags and Layers",
             Self::Physics => "Physics",
             Self::Physics2D => "Physics 2D",
@@ -604,9 +619,7 @@ pub struct EditorState {
     pub build_job: Option<crate::build_job::Job>,
     pub build_scene_search: String,
     pub settings_search: String,
-    pub time_fixed_delta: f32,
-    pub time_scale: f32,
-    pub time_max_delta: f32,
+    pub(crate) settings_page: Option<crate::panels::settings_assets::Page>,
 
     // Standard Unity Windows (Animation, Animator, Audio Mixer, Navigation, Profiler, Frame Debugger)
     pub animation_clip_path: String,
@@ -805,9 +818,7 @@ impl EditorState {
             } else {
                 "Linux".into()
             },
-            time_fixed_delta: 0.02,
-            time_scale: 1.0,
-            time_max_delta: 0.3333333,
+            settings_page: None,
             animation_clip_path: String::new(),
             animation_clip_raw: Value::Null,
             animation_selected_curve: 0,

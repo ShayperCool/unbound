@@ -43,6 +43,8 @@ pub enum RequestTag {
     BuildSettings,
     QualitySettings,
     PlayerSettings,
+    SettingsPage(&'static str),
+    SettingsWritten(&'static str),
     RenderSettings,
     PackagesList,
     SceneValidate,

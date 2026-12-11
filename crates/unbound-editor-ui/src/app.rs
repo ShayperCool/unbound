@@ -193,6 +193,7 @@ impl EditorApp {
         let gen_changed = snap.session_generation != self.state.last_seen_generation;
         if gen_changed {
             self.state.last_seen_generation = snap.session_generation;
+            self.state.settings_dirty = true;
             self.state.hierarchy_dirty = true;
             self.state.inspector_dirty = true;
             self.state.dynamic_menus_dirty = true;
@@ -376,6 +377,7 @@ impl EditorApp {
 
         if self.state.settings_dirty {
             self.state.settings_dirty = false;
+            self.state.settings_page = None;
             self.bridge
                 .request("tags_layers_get", json!({}), RequestTag::TagsLayers);
             self.bridge
@@ -540,6 +542,12 @@ impl EditorApp {
         let val = match resp.output {
             ToolOutput::Json(v) => v,
             ToolOutput::Error { message, .. } => {
+                if let RequestTag::SettingsPage(key) = &resp.tag
+                    && let Some(page) = self.state.settings_page.as_mut()
+                    && page.key == *key
+                {
+                    page.data = Some(Err(message.clone()));
+                }
                 // Non-fatal custom GUI probes on older/unsupported components stay silent.
                 if !matches!(
                     resp.tag,
@@ -658,6 +666,45 @@ impl EditorApp {
             RequestTag::BuildSettings => self.state.build_settings_raw = val,
             RequestTag::QualitySettings => self.state.quality_settings_raw = val,
             RequestTag::PlayerSettings => self.state.player_settings_raw = val,
+            RequestTag::SettingsPage(key) => {
+                if let Some(page) = self.state.settings_page.as_mut()
+                    && page.key == key
+                {
+                    page.data = Some(if key == "editor" {
+                        val.get("editor")
+                            .cloned()
+                            .ok_or_else(|| "Editor settings unavailable".to_string())
+                    } else if let Some(props) = val.get("properties").and_then(Value::as_array) {
+                        let mut map = serde_json::Map::new();
+                        for p in props {
+                            if let Some(path) = p["propertyPath"].as_str() {
+                                // Managed JSON can encode a floating-point value as an integer literal.
+                                let value = if p["propertyType"] == "Float"
+                                    && let Some(v) = p["value"].as_f64()
+                                {
+                                    json!(v)
+                                } else {
+                                    p["value"].clone()
+                                };
+                                map.insert(path.to_string(), value);
+                            }
+                        }
+                        Ok(Value::Object(map))
+                    } else {
+                        Err(format!("No settings found for {key}"))
+                    });
+                }
+            }
+            RequestTag::SettingsWritten(key) => {
+                if self
+                    .state
+                    .settings_page
+                    .as_ref()
+                    .is_some_and(|p| p.key == key)
+                {
+                    self.state.settings_page = None;
+                }
+            }
             RequestTag::RenderSettings => self.state.render_settings_raw = val,
             RequestTag::PackagesList => self.state.packages_raw = val,
             RequestTag::SceneValidate => self.state.validation_report_raw = val,
@@ -716,7 +763,11 @@ impl EditorApp {
                 self.state.runtime_stats_raw = val;
             }
             RequestTag::AnimationClip { .. } => self.state.animation_clip_raw = val,
-            RequestTag::AnimatorController { .. } => self.state.animator_controller_raw = val,
+            RequestTag::AnimatorController { path } => {
+                if path == self.state.animator_controller_path {
+                    self.state.animator_controller_raw = val;
+                }
+            }
             RequestTag::DynamicMenus => {
                 self.state.dynamic_menus = parse_dynamic_menus(&val);
                 self.state.dynamic_menus_by_root =

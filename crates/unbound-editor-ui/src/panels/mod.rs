@@ -11,5 +11,6 @@ pub mod project;
 pub mod project_settings;
 pub mod property_drawers;
 pub mod search;
+pub(crate) mod settings_assets;
 pub mod unity_windows;
 pub mod viewport;
