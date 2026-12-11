@@ -1306,7 +1306,7 @@ pub fn mesh_json(mesh: &ModelMesh) -> Json {
             base64(&bytes)
         })
         .collect();
-    let mut weights = Vec::with_capacity(mesh.bone_weights.len() * 24);
+    let mut weights = Vec::with_capacity(mesh.bone_weights.len() * 32);
     for w in &mesh.bone_weights {
         for b in w.bones {
             weights.extend_from_slice(&(b as i32).to_le_bytes());
