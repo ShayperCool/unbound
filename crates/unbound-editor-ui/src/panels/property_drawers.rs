@@ -1845,7 +1845,7 @@ pub fn show_object_picker_modal(
                                     ui.painter().rect_filled(
                                         resp.rect,
                                         theme.small_radius(),
-                                        theme.hover,
+                                        theme.sem_prefab.linear_multiply(0.12),
                                     );
                                 }
                                 if resp.clicked() {
@@ -1894,8 +1894,11 @@ pub fn show_object_picker_modal(
                             .response
                             .interact(Sense::click());
                         if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(resp.rect, theme.small_radius(), theme.hover);
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                theme.small_radius(),
+                                theme.sem_prefab.linear_multiply(0.12),
+                            );
                         }
                         if resp.clicked() {
                             picked_value = Some(json!(asset.path));

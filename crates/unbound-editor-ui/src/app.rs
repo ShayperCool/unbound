@@ -243,6 +243,15 @@ impl EditorApp {
             if let Some(grid) = cam.get("showGrid").and_then(|v| v.as_bool()) {
                 self.state.scene_show_grid = grid;
             }
+            if let Some(on) = cam.get("showSelectionWire").and_then(|v| v.as_bool()) {
+                self.state.scene_show_selection_wire = on;
+            }
+            if let Some(on) = cam.get("showColliders").and_then(|v| v.as_bool()) {
+                self.state.scene_show_colliders = on;
+            }
+            if let Some(on) = cam.get("showMarkers").and_then(|v| v.as_bool()) {
+                self.state.scene_show_markers = on;
+            }
             if let Some(gizmos) = cam.get("showGizmos").and_then(|v| v.as_bool()) {
                 self.state.scene_show_gizmos = gizmos;
             }
@@ -1044,7 +1053,7 @@ impl TabViewer for EditorTabViewer<'_> {
         let mut job = egui::text::LayoutJob::default();
         job.append(
             &tab.title(),
-            21.,
+            26.,
             egui::TextFormat {
                 font_id: egui::FontId::proportional(12.5),
                 color: egui::Color32::PLACEHOLDER,
@@ -1078,12 +1087,19 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::PackageManager => I::Package,
             EditorTab::CustomWindow { .. } => I::Layout,
         };
+        // The dock supplies the tab button before laying out its active body.
+        response.ctx.data_mut(|d| {
+            d.insert_temp(
+                self.id(tab).with("button"),
+                (response.rect, response.interact_rect, icon),
+            )
+        });
         let painter = response
             .ctx
             .layer_painter(response.layer_id)
             .with_clip_rect(response.interact_rect);
         let icon_rect = egui::Rect::from_center_size(
-            response.rect.left_center() + egui::vec2(16., 0.),
+            response.rect.left_center() + egui::vec2(19., 0.),
             egui::vec2(15., 15.),
         );
         paint_icon(
@@ -1099,6 +1115,28 @@ impl TabViewer for EditorTabViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        let button = self.id(tab).with("button");
+        if let Some((rect, clip, icon)) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(egui::Rect, egui::Rect, crate::widgets::IconKind)>(button))
+        {
+            let painter = ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(clip);
+            let accent = self.state.theme.sem_prefab;
+            painter.rect_filled(
+                egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.)),
+                0.,
+                accent,
+            );
+            crate::widgets::paint_icon(
+                &painter,
+                egui::Rect::from_center_size(
+                    rect.left_center() + egui::vec2(19., 0.),
+                    egui::vec2(15., 15.),
+                ),
+                icon,
+                accent,
+            );
+        }
         if ui.rect_contains_pointer(ui.max_rect()) {
             *self.hovered_tab = Some(tab.clone());
         }

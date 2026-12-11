@@ -125,40 +125,31 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 }
 
                 // Effects (FX) dropdown
-                ui.menu_button(
-                    RichText::new("FX")
-                        .size(11.0)
-                        .color(if state.scene_effects_enabled {
-                            theme.text
-                        } else {
-                            theme.text_3
-                        }),
-                    |ui| {
-                        ui.set_min_width(170.0);
-                        ui.checkbox(&mut state.scene_effects_enabled, "Effects Enabled");
-                        ui.separator();
-                        if ui
-                            .checkbox(&mut state.scene_effect_skybox, "Skybox")
-                            .changed()
-                        {
-                            bridge.mutate(
-                                "editor_camera_set",
-                                json!({ "showSkybox": state.scene_effect_skybox }),
-                                "Toggle Skybox",
-                                false,
-                                false,
-                                false,
-                            );
-                        }
-                        ui.checkbox(&mut state.scene_effect_fog, "Fog");
-                        ui.checkbox(&mut state.scene_effect_flares, "Flares");
-                        ui.checkbox(&mut state.scene_effect_particles, "Particle Systems");
-                        ui.checkbox(
-                            &mut state.scene_effect_animated_materials,
-                            "Animated Materials",
+                widgets::icon_menu(ui, &theme, IconKind::Effects, "Effects", true, |ui| {
+                    ui.set_min_width(170.0);
+                    ui.checkbox(&mut state.scene_effects_enabled, "Effects Enabled");
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut state.scene_effect_skybox, "Skybox")
+                        .changed()
+                    {
+                        bridge.mutate(
+                            "editor_camera_set",
+                            json!({ "showSkybox": state.scene_effect_skybox }),
+                            "Toggle Skybox",
+                            false,
+                            false,
+                            false,
                         );
-                    },
-                )
+                    }
+                    ui.checkbox(&mut state.scene_effect_fog, "Fog");
+                    ui.checkbox(&mut state.scene_effect_flares, "Flares");
+                    ui.checkbox(&mut state.scene_effect_particles, "Particle Systems");
+                    ui.checkbox(
+                        &mut state.scene_effect_animated_materials,
+                        "Animated Materials",
+                    );
+                })
                 .response
                 .on_hover_text("Toggle Skybox, Fog, Flares, and Always Refresh");
 
@@ -186,14 +177,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     );
                 }
 
-                ui.menu_button(
-                    RichText::new("Snap")
-                        .size(11.0)
-                        .color(if state.scene_snap_enabled {
-                            theme.sem_prefab
-                        } else {
-                            theme.text_2
-                        }),
+                widgets::icon_menu(
+                    ui,
+                    &theme,
+                    IconKind::Snap,
+                    "Grid and snap settings",
+                    true,
                     |ui| {
                         ui.set_min_width(195.0);
                         let mut changed = false;
@@ -255,10 +244,73 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .response
                 .on_hover_text("Incremental Grid & Snap Settings");
 
-                // Scene Camera settings popover
-                ui.menu_button(
-                    RichText::new("Camera").size(11.0).color(theme.text_2),
-                    |ui| {
+                let wide = ui.available_width() > 174.;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    widgets::icon_menu(
+                        ui,
+                        &theme,
+                        IconKind::ChevronDown,
+                        "Gizmo visibility",
+                        false,
+                        |ui| {
+                            ui.set_min_width(195.);
+                            ui.label("Scene guides");
+                            ui.separator();
+                            let mut changed = false;
+                            changed |= ui
+                                .checkbox(
+                                    &mut state.scene_show_selection_wire,
+                                    "Selection bounds and mesh",
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut state.scene_show_colliders, "Colliders")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut state.scene_show_markers, "Cameras and lights")
+                                .changed();
+                            if changed {
+                                state.scene_show_gizmos = true;
+                                bridge.mutate(
+                                    "editor_camera_set",
+                                    json!({"showGizmos":true,
+                                    "showSelectionWire":state.scene_show_selection_wire,
+                                    "showColliders":state.scene_show_colliders,
+                                    "showMarkers":state.scene_show_markers,
+                                    }),
+                                    "Scene guides",
+                                    false,
+                                    false,
+                                    false,
+                                );
+                            }
+                        },
+                    );
+                    // Gizmos toggle
+                    if widgets::toolbar_label(
+                        ui,
+                        &theme,
+                        state.scene_show_gizmos,
+                        Some(IconKind::Gizmo),
+                        if wide { "Gizmos" } else { "" },
+                        "Toggle Scene gizmos",
+                    )
+                    .clicked()
+                    {
+                        state.scene_show_gizmos = !state.scene_show_gizmos;
+                        bridge.mutate(
+                            "editor_camera_set",
+                            json!({ "showGizmos": state.scene_show_gizmos }),
+                            "Toggle Gizmos",
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+
+                    // Scene Camera settings popover
+                    widgets::icon_menu(ui, &theme, IconKind::Camera, "Scene Camera", true, |ui| {
                         ui.set_min_width(210.0);
                         ui.label(
                             RichText::new("Scene Camera")
@@ -349,46 +401,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             );
                             ui.close();
                         }
-                    },
-                );
-
-                // Gizmos toggle
-                if widgets::toolbar_icon_btn(
-                    ui,
-                    &theme,
-                    state.scene_show_gizmos,
-                    false,
-                    IconKind::Gizmo,
-                    "Toggle Scene gizmos",
-                )
-                .clicked()
-                {
-                    state.scene_show_gizmos = !state.scene_show_gizmos;
-                    bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "showGizmos": state.scene_show_gizmos }),
-                        "Toggle Gizmos",
-                        false,
-                        false,
-                        false,
-                    );
-                }
-
-                // Right-aligned projection & FOV indicator
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let proj = if state.scene_2d_mode {
-                        "2D"
-                    } else if state.scene_orthographic {
-                        "Iso"
-                    } else {
-                        "Persp"
-                    };
-                    ui.label(
-                        RichText::new(format!("{proj} · FOV {:.0}°", state.scene_fov))
-                            .size(10.5)
-                            .monospace()
-                            .color(theme.text_3),
-                    );
+                    });
                 });
             });
         });

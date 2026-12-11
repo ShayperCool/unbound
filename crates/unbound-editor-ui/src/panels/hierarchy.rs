@@ -103,10 +103,10 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // Top subbar: `+` create dropdown + search field.
     egui::Panel::top(ui.scope_id().with("hierarchy_subbar"))
-        .exact_size(28.0)
+        .exact_size(33.0)
         .frame(
             egui::Frame::NONE
-                .fill(theme.chrome)
+                .fill(theme.panel_alt)
                 .stroke(Stroke::new(1.0, theme.border))
                 .inner_margin(Margin::symmetric(6, 3)),
         )
@@ -577,11 +577,7 @@ fn draw_nodes(
                 }
                 let galley = painter.layout_no_wrap(
                     node.name.clone(),
-                    FontId::proportional(if node.has_prefab_overrides {
-                        12.0
-                    } else {
-                        11.5
-                    }),
+                    FontId::proportional(12.5),
                     label_col,
                 );
                 let text_pos = pos2(

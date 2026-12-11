@@ -94,25 +94,25 @@ impl ThemeSpec {
                 name: "Noir".into(),
                 dark_mode: true,
                 radius: 6.0,
-                bg: "#08080A".into(),
-                chrome: "#0C0C0F".into(),
-                panel: "#111114".into(),
-                panel_alt: "#1C1D22".into(),
-                elevated: "#25262D".into(),
-                input: "#0D0E12".into(),
+                bg: "#070709".into(),
+                chrome: "#101013".into(),
+                panel: "#18191E".into(),
+                panel_alt: "#202127".into(),
+                elevated: "#24252C".into(),
+                input: "#101115".into(),
                 hover: "#FFFFFF0D".into(),
                 selected: "#213A57".into(),
-                selected_strong: "#294F78".into(),
-                border: "#222228".into(),
-                border_subtle: "#1A1A20".into(),
-                border_strong: "#373943".into(),
-                text: "#F2F2F4".into(),
-                text_2: "#BEC1CC".into(),
-                text_3: "#9094A0".into(),
+                selected_strong: "#254972".into(),
+                border: "#32333A".into(),
+                border_subtle: "#202127".into(),
+                border_strong: "#32343C".into(),
+                text: "#DDE1E9".into(),
+                text_2: "#B6BBC8".into(),
+                text_3: "#9CA3B1".into(),
                 sem_x: "#E5484D".into(),
                 sem_y: "#30A46C".into(),
                 sem_z: "#3B82F6".into(),
-                sem_prefab: "#63A4FF".into(),
+                sem_prefab: "#80B8FF".into(),
                 sem_prefab_bg: "#63A4FF1A".into(),
                 sem_override: "#63A4FF".into(),
                 sem_play: "#3B82F6".into(),
@@ -466,10 +466,10 @@ impl Theme {
             .insert(TextStyle::Small, FontId::proportional(11.0));
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::proportional(12.5));
+            .insert(TextStyle::Body, FontId::proportional(13.));
         style
             .text_styles
-            .insert(TextStyle::Button, FontId::proportional(12.0));
+            .insert(TextStyle::Button, FontId::proportional(12.5));
         style
             .text_styles
             .insert(TextStyle::Heading, FontId::proportional(15.0));
@@ -491,37 +491,26 @@ impl Theme {
         s.main_surface_border_stroke = Stroke::new(1.0, self.border);
         s.dock_area_padding = Some(Margin::same(0));
 
-        s.separator.width = 1.0;
+        s.separator.width = 2.0;
         s.separator.extra_interact_width = 4.0;
-        s.separator.color_idle = self.border;
+        s.separator.color_idle = self.bg;
         s.separator.color_hovered = self.border_strong;
         s.separator.color_dragged = self.sem_prefab;
 
         s.tab_bar.bg_fill = self.chrome;
         s.tab_bar.height = 30.0;
-        s.tab_bar.hline_color = self.border;
-        s.tab_bar.inner_margin = Margin {
-            left: 4,
-            right: 6,
-            top: 3,
-            bottom: 0,
-        };
-
-        let tab_r = CornerRadius {
-            nw: 3,
-            ne: 3,
-            sw: 0,
-            se: 0,
-        };
+        s.tab_bar.hline_color = self.chrome;
+        s.tab_bar.inner_margin = Margin::ZERO;
+        let tab_r = CornerRadius::ZERO;
         s.tab.spacing = 1.0;
         s.tab.active.bg_fill = self.panel_alt;
         s.tab.active.text_color = self.text;
-        s.tab.active.outline_color = self.border;
+        s.tab.active.outline_color = Color32::TRANSPARENT;
         s.tab.active.corner_radius = tab_r;
 
-        s.tab.focused.bg_fill = self.elevated;
+        s.tab.focused.bg_fill = self.panel_alt;
         s.tab.focused.text_color = self.text;
-        s.tab.focused.outline_color = self.sem_prefab;
+        s.tab.focused.outline_color = Color32::TRANSPARENT;
         s.tab.focused.corner_radius = tab_r;
 
         s.tab.inactive.bg_fill = Color32::TRANSPARENT;

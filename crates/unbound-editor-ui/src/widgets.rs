@@ -91,7 +91,7 @@ pub fn object_field(
     if label.width() > 0. {
         ui.place(
             label,
-            egui::Label::new(egui::RichText::new(name).size(11.5).color(fg))
+            egui::Label::new(egui::RichText::new(name).size(12.).color(fg))
                 .truncate()
                 .sense(Sense::hover()),
         );
@@ -128,7 +128,20 @@ pub fn toolbar_icon_btn(
     icon: IconKind,
     tooltip: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(
+            if matches!(
+                icon,
+                IconKind::Play | IconKind::Stop | IconKind::Pause | IconKind::Step
+            ) {
+                42.
+            } else {
+                31.
+            },
+            25.,
+        ),
+        Sense::click(),
+    );
     if ui.is_rect_visible(rect) {
         let fill = if active && play_tint {
             theme.sem_play
@@ -137,20 +150,58 @@ pub fn toolbar_icon_btn(
         } else if resp.hovered() {
             theme.hover
         } else {
-            Color32::TRANSPARENT
+            theme.elevated
         };
         let fg = if active && play_tint {
             Color32::WHITE
         } else if active || resp.hovered() {
             theme.text
         } else {
-            theme.text_2
+            theme.text
         };
         ui.painter().rect_filled(rect, theme.small_radius(), fill);
         let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
         paint_icon(ui.painter(), icon_rect, icon, fg);
     }
     resp.on_hover_text(tooltip)
+}
+
+pub fn icon_menu(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: IconKind,
+    tip: &str,
+    arrow: bool,
+    contents: impl FnOnce(&mut Ui),
+) -> egui::InnerResponse<Option<()>> {
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(if arrow { 40. } else { 18. }, 25.), Sense::click());
+    let resp = resp.on_hover_text(tip);
+    let popup = egui::Popup::menu(&resp);
+    if resp.hovered() || popup.is_open() {
+        ui.painter()
+            .rect_filled(rect, theme.small_radius(), theme.hover);
+    }
+    let center = rect.center();
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(
+            center - vec2(if arrow { 7. } else { 0. }, 0.),
+            vec2(16., 16.),
+        ),
+        icon,
+        theme.text,
+    );
+    if arrow {
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(center + vec2(10., 0.), vec2(12., 12.)),
+            IconKind::ChevronDown,
+            theme.text_2,
+        );
+    }
+    let inner = popup.show(contents).map(|x| x.inner);
+    egui::InnerResponse::new(inner, resp)
 }
 
 /// Toolbar text toggle button (e.g. `Pivot` / `Center`, `Local` / `Global`).
@@ -161,12 +212,24 @@ pub fn toolbar_text_btn(
     label: &str,
     tooltip: &str,
 ) -> Response {
+    toolbar_label(ui, theme, active, None, label, tooltip)
+}
+
+pub fn toolbar_label(
+    ui: &mut Ui,
+    theme: &Theme,
+    active: bool,
+    icon: Option<IconKind>,
+    label: &str,
+    tooltip: &str,
+) -> Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
-        FontId::proportional(11.5),
+        FontId::proportional(12.0),
         if active { theme.text } else { theme.text_2 },
     );
-    let desired = vec2(galley.size().x + 16.0, 24.0);
+    let extra = if icon.is_some() { 21. } else { 0. };
+    let desired = vec2(galley.size().x + 16.0 + extra, 25.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if active {
@@ -174,7 +237,11 @@ pub fn toolbar_text_btn(
         } else if resp.hovered() {
             theme.hover
         } else {
-            Color32::TRANSPARENT
+            if icon.is_some() {
+                theme.elevated
+            } else {
+                Color32::TRANSPARENT
+            }
         };
         ui.painter().rect_filled(rect, theme.small_radius(), fill);
         let text_color = if active || resp.hovered() {
@@ -182,11 +249,19 @@ pub fn toolbar_text_btn(
         } else {
             theme.text_2
         };
+        if let Some(icon) = icon {
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.left_center() + vec2(15., 0.), vec2(15., 15.)),
+                icon,
+                text_color,
+            );
+        }
         ui.painter().text(
-            rect.center(),
+            rect.center() + vec2(extra * 0.5, 0.),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(11.5),
+            FontId::proportional(12.0),
             text_color,
         );
     }
@@ -212,7 +287,7 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
                 let edit_w = (ui.available_width() - clear_reserve).max(24.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(text)
-                        .hint_text(egui::RichText::new(hint).color(theme.text_3).size(11.5))
+                        .hint_text(egui::RichText::new(hint).color(theme.text_3).size(12.))
                         .frame(egui::Frame::NONE)
                         .font(FontId::proportional(11.5))
                         .clip_text(true)
@@ -774,7 +849,7 @@ pub fn property_row(
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
     let gap = 8.0;
-    let label_w = (avail_w * 0.38)
+    let label_w = (avail_w * 0.32)
         .clamp(80.0, 145.0)
         .min((avail_w - 68.0).max(40.0));
     let val_w = (avail_w - label_w - gap).max(60.0);
@@ -789,11 +864,11 @@ pub fn property_row(
                 ui.set_width(label_w);
                 let lbl_text = if is_overridden {
                     egui::RichText::new(label)
-                        .size(11.5)
+                        .size(12.)
                         .strong()
                         .color(theme.text)
                 } else {
-                    egui::RichText::new(label).size(11.5).color(theme.text_2)
+                    egui::RichText::new(label).size(12.).color(theme.text_2)
                 };
                 ui.add(egui::Label::new(lbl_text).truncate())
                     .on_hover_text(label);

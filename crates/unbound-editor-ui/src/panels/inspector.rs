@@ -164,41 +164,39 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .show(ui, |ui| {
             let avail_w = ui.available_width().max(120.0);
             ui.set_max_width(avail_w);
-            egui::Frame::NONE
-                .inner_margin(Margin::same(4))
-                .show(ui, |ui| {
-                    let inner_w = (avail_w - 8.0).max(120.0);
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    if let Some(node) = inspected_go {
-                        show_gameobject_inspector(ui, state, bridge, &theme, &node);
-                    } else if let Some(asset_path) = state.selected_asset_path.clone() {
-                        show_asset_inspector(ui, state, bridge, &theme, &asset_path);
-                    } else {
-                        ui.add_space(36.0);
-                        ui.vertical_centered(|ui| {
-                            widgets::icon_widget(ui, 28.0, IconKind::Cube, theme.text_3);
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Nothing Selected")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme.text_2),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "Select a GameObject in Hierarchy or an Asset in Project.",
-                                    )
-                                    .size(11.0)
-                                    .color(theme.text_3),
+            egui::Frame::NONE.inner_margin(Margin::ZERO).show(ui, |ui| {
+                let inner_w = avail_w;
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if let Some(node) = inspected_go {
+                    show_gameobject_inspector(ui, state, bridge, &theme, &node);
+                } else if let Some(asset_path) = state.selected_asset_path.clone() {
+                    show_asset_inspector(ui, state, bridge, &theme, &asset_path);
+                } else {
+                    ui.add_space(36.0);
+                    ui.vertical_centered(|ui| {
+                        widgets::icon_widget(ui, 28.0, IconKind::Cube, theme.text_3);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Nothing Selected")
+                                .size(12.5)
+                                .strong()
+                                .color(theme.text_2),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Select a GameObject in Hierarchy or an Asset in Project.",
                                 )
-                                .wrap(),
-                            );
-                        });
-                    }
-                });
+                                .size(11.0)
+                                .color(theme.text_3),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+            });
         });
 }
 
@@ -215,11 +213,9 @@ fn show_gameobject_inspector(
     let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(theme.panel_alt)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(theme.small_radius())
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            let inner_w = (card_avail_w - 18.0).max(100.0);
+            let inner_w = (card_avail_w - 16.0).max(100.0);
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -805,209 +801,200 @@ fn show_component_card(
     let mut action_reset = false;
 
     let card_avail_w = ui.available_width().max(120.0);
-    egui::Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(theme.small_radius())
-        .show(ui, |ui| {
-            let card_inner_w = (card_avail_w - 2.0).max(118.0);
-            ui.set_min_width(card_inner_w);
-            ui.set_max_width(card_inner_w);
-            // Component Card Header
-            egui::Frame::NONE
-                .fill(theme.panel_alt)
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    let hdr_w = (card_inner_w - 16.0).max(100.0);
-                    ui.set_min_width(hdr_w);
-                    ui.set_max_width(hdr_w);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let chev = if collapsed {
-                            IconKind::ChevronRight
-                        } else {
-                            IconKind::ChevronDown
-                        };
-                        let chev_resp = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
-                            .interact(Sense::click());
-                        let (c_ico, c_col) = component_icon(&comp.short_name, theme);
-                        widgets::icon_widget(ui, 16.0, c_ico, c_col);
+    egui::Frame::NONE.fill(theme.panel).show(ui, |ui| {
+        let card_inner_w = card_avail_w;
+        ui.set_min_width(card_inner_w);
+        ui.set_max_width(card_inner_w);
+        // Component Card Header
+        egui::Frame::NONE
+            .fill(theme.elevated)
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                let hdr_w = (card_inner_w - 16.0).max(100.0);
+                ui.set_min_width(hdr_w);
+                ui.set_max_width(hdr_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let chev = if collapsed {
+                        IconKind::ChevronRight
+                    } else {
+                        IconKind::ChevronDown
+                    };
+                    let chev_resp =
+                        widgets::icon_widget(ui, 12.0, chev, theme.text_3).interact(Sense::click());
+                    let (c_ico, c_col) = component_icon(&comp.short_name, theme);
+                    widgets::icon_widget(ui, 16.0, c_ico, c_col);
 
-                        if let Some(mut enabled) = comp.enabled
-                            && ui.checkbox(&mut enabled, "").changed()
-                        {
-                            bridge.mutate(
-                                "component_set_enabled",
-                                json!({ "id": comp_id, "enabled": enabled }),
-                                format!("Toggle {}", comp.short_name),
-                                true,
-                                true,
-                                false,
-                            );
-                        }
+                    if let Some(mut enabled) = comp.enabled
+                        && ui.checkbox(&mut enabled, "").changed()
+                    {
+                        bridge.mutate(
+                            "component_set_enabled",
+                            json!({ "id": comp_id, "enabled": enabled }),
+                            format!("Toggle {}", comp.short_name),
+                            true,
+                            true,
+                            false,
+                        );
+                    }
 
-                        let title_max_w =
-                            (ui.available_width() - if has_custom { 82.0 } else { 36.0 }).max(40.0);
-                        let title_resp = ui
-                            .allocate_ui_with_layout(
-                                vec2(title_max_w, 18.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_max_width(title_max_w);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&comp.short_name)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(theme.text),
-                                        )
-                                        .truncate()
-                                        .sense(Sense::click()),
+                    let title_max_w =
+                        (ui.available_width() - if has_custom { 82.0 } else { 36.0 }).max(40.0);
+                    let title_resp = ui
+                        .allocate_ui_with_layout(
+                            vec2(title_max_w, 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(title_max_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&comp.short_name)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(theme.text),
                                     )
-                                },
-                            )
-                            .inner;
-                        if chev_resp.clicked() || title_resp.clicked() {
-                            toggle_collapse = true;
-                        }
+                                    .truncate()
+                                    .sense(Sense::click()),
+                                )
+                            },
+                        )
+                        .inner;
+                    if chev_resp.clicked() || title_resp.clicked() {
+                        toggle_collapse = true;
+                    }
 
-                        if has_custom {
-                            ui.label(RichText::new("Custom").size(9.5).color(theme.sem_prefab));
-                        }
+                    if has_custom {
+                        ui.label(RichText::new("Custom").size(9.5).color(theme.sem_prefab));
+                    }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button(
-                                RichText::new("...").size(11.0).color(theme.text_2),
-                                |ui| {
-                                    if ui.button("Reset").clicked() {
-                                        action_reset = true;
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Remove Component").clicked() {
-                                        action_remove = true;
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .add_enabled(can_move_up, egui::Button::new("Move Up"))
-                                        .clicked()
-                                    {
-                                        action_move_up = true;
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .add_enabled(can_move_down, egui::Button::new("Move Down"))
-                                        .clicked()
-                                    {
-                                        action_move_down = true;
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Copy Component").clicked() {
-                                        action_copy = true;
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            can_paste,
-                                            egui::Button::new("Paste Component Values"),
-                                        )
-                                        .clicked()
-                                    {
-                                        action_paste = true;
-                                        ui.close();
-                                    }
-                                },
-                            );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button =
+                            widgets::icon_widget(ui, 16., IconKind::DotsVertical, theme.text_2)
+                                .interact(Sense::click());
+                        egui::Popup::menu(&button).show(|ui| {
+                            if ui.button("Reset").clicked() {
+                                action_reset = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Remove Component").clicked() {
+                                action_remove = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(can_move_up, egui::Button::new("Move Up"))
+                                .clicked()
+                            {
+                                action_move_up = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(can_move_down, egui::Button::new("Move Down"))
+                                .clicked()
+                            {
+                                action_move_down = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Copy Component").clicked() {
+                                action_copy = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(can_paste, egui::Button::new("Paste Component Values"))
+                                .clicked()
+                            {
+                                action_paste = true;
+                                ui.close();
+                            }
                         });
                     });
                 });
+            });
 
-            // Component Card Body
-            if !collapsed {
-                egui::Frame::NONE
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        let body_w = (card_inner_w - 20.0).max(100.0);
-                        ui.set_min_width(body_w);
-                        ui.set_max_width(body_w);
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        if let Some(stream) = custom_gui {
-                            if let Some(err) = &stream.error {
-                                ui.colored_label(theme.sem_err, err);
-                            }
-                            let mut events = imgui_stream::render_gui_stream(
-                                ui,
-                                theme,
-                                &comp_id,
-                                &stream.commands,
-                                &mut state.inspector_custom_foldouts,
-                            );
-                            property_drawers::handle_picker_event(
-                                &mut events,
-                                &mut state.object_picker,
-                                bridge,
-                                || crate::state::PickerTarget::Inspector {
+        // Component Card Body
+        if !collapsed {
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(10, 3))
+                .show(ui, |ui| {
+                    let body_w = (card_inner_w - 20.0).max(100.0);
+                    ui.set_min_width(body_w);
+                    ui.set_max_width(body_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    if let Some(stream) = custom_gui {
+                        if let Some(err) = &stream.error {
+                            ui.colored_label(theme.sem_err, err);
+                        }
+                        let mut events = imgui_stream::render_gui_stream(
+                            ui,
+                            theme,
+                            &comp_id,
+                            &stream.commands,
+                            &mut state.inspector_custom_foldouts,
+                        );
+                        property_drawers::handle_picker_event(
+                            &mut events,
+                            &mut state.object_picker,
+                            bridge,
+                            || crate::state::PickerTarget::Inspector {
+                                go_id: go_id.to_string(),
+                                comp_id: comp_id.clone(),
+                            },
+                        );
+                        if !events.is_empty() {
+                            bridge.mutate_tagged(
+                                "_editor_gui_inspector",
+                                json!({
+                                    "targetId": comp_id,
+                                    "events": events,
+                                }),
+                                RequestTag::InspectorCustomGui {
                                     go_id: go_id.to_string(),
                                     comp_id: comp_id.clone(),
                                 },
                             );
-                            if !events.is_empty() {
-                                bridge.mutate_tagged(
-                                    "_editor_gui_inspector",
-                                    json!({
-                                        "targetId": comp_id,
-                                        "events": events,
-                                    }),
-                                    RequestTag::InspectorCustomGui {
-                                        go_id: go_id.to_string(),
-                                        comp_id: comp_id.clone(),
-                                    },
-                                );
-                            }
-                        } else if let Some(props) =
-                            state.inspected_component_props.get_mut(&comp_id)
-                        {
-                            if props.is_empty() {
-                                ui.label(
-                                    RichText::new("No serialized properties.")
-                                        .size(10.5)
-                                        .italics()
-                                        .color(theme.text_3),
-                                );
-                            } else {
-                                let target = PropTarget::Component {
-                                    go_id,
-                                    comp_id: &comp_id,
-                                    is_prefab_instance,
-                                };
-                                for prop in props.iter_mut() {
-                                    if prop.name == "m_Enabled" || prop.name == "m_GameObject" {
-                                        continue;
-                                    }
-                                    property_drawers::draw_serialized_prop(
-                                        ui,
-                                        theme,
-                                        prop,
-                                        target,
-                                        overridden_paths,
-                                        available_layers,
-                                        &mut state.object_picker,
-                                        bridge,
-                                    );
-                                }
-                            }
-                        } else {
+                        }
+                    } else if let Some(props) = state.inspected_component_props.get_mut(&comp_id) {
+                        if props.is_empty() {
                             ui.label(
-                                RichText::new("Loading properties...")
+                                RichText::new("No serialized properties.")
                                     .size(10.5)
+                                    .italics()
                                     .color(theme.text_3),
                             );
+                        } else {
+                            let target = PropTarget::Component {
+                                go_id,
+                                comp_id: &comp_id,
+                                is_prefab_instance,
+                            };
+                            for prop in props.iter_mut() {
+                                if prop.name == "m_Enabled" || prop.name == "m_GameObject" {
+                                    continue;
+                                }
+                                property_drawers::draw_serialized_prop(
+                                    ui,
+                                    theme,
+                                    prop,
+                                    target,
+                                    overridden_paths,
+                                    available_layers,
+                                    &mut state.object_picker,
+                                    bridge,
+                                );
+                            }
                         }
-                    });
-            }
-        });
+                    } else {
+                        ui.label(
+                            RichText::new("Loading properties...")
+                                .size(10.5)
+                                .color(theme.text_3),
+                        );
+                    }
+                });
+        }
+    });
 
     if toggle_collapse {
         if collapsed {
@@ -1533,8 +1520,10 @@ fn collect_all_tags(state: &EditorState) -> Vec<String> {
 
 fn component_icon(short_name: &str, theme: &Theme) -> (IconKind, Color32) {
     let lower = short_name.to_ascii_lowercase();
-    if lower.contains("camera") {
-        (IconKind::Camera, theme.text)
+    if lower == "transform" {
+        (IconKind::TransformTool, theme.sem_prefab)
+    } else if lower.contains("camera") {
+        (IconKind::Camera, theme.sem_prefab)
     } else if lower.contains("light") {
         (IconKind::Light, theme.sem_warn)
     } else if lower.contains("audio") {
@@ -1546,7 +1535,7 @@ fn component_icon(short_name: &str, theme: &Theme) -> (IconKind, Color32) {
     } else if lower.contains("mesh") || lower.contains("renderer") {
         (IconKind::Mesh, theme.sem_y)
     } else if lower.contains("collider") || lower.contains("rigidbody") || lower.contains("joint") {
-        (IconKind::Cube, theme.sem_y)
+        (IconKind::Cube, theme.sem_prefab)
     } else if lower.contains("canvas")
         || lower.contains("image")
         || lower.contains("button")

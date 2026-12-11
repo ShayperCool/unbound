@@ -219,10 +219,10 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // 1. Top subbar: `+` create menu, Refresh, breadcrumbs, Type filter, Search, Layout toggle, `...`.
     egui::Panel::top(ui.scope_id().with("project_subbar"))
-        .exact_size(28.0)
+        .exact_size(33.0)
         .frame(
             egui::Frame::NONE
-                .fill(theme.chrome)
+                .fill(theme.panel_alt)
                 .stroke(Stroke::new(1.0, theme.border))
                 .inner_margin(Margin::symmetric(6, 3)),
         )
@@ -244,19 +244,15 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .on_hover_text("Create Asset");
 
                 // Refresh button
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("Refresh")
-                                .size(11.0)
-                                .color(theme.text_2),
-                        )
-                        .fill(theme.elevated)
-                        .stroke(Stroke::new(1.0, theme.border))
-                        .corner_radius(theme.small_radius()),
-                    )
-                    .on_hover_text("Refresh AssetDatabase")
-                    .clicked()
+                if widgets::toolbar_icon_btn(
+                    ui,
+                    &theme,
+                    false,
+                    false,
+                    widgets::IconKind::Refresh,
+                    "Refresh AssetDatabase",
+                )
+                .clicked()
                 {
                     actions.push(ProjectAction::RefreshAssets);
                 }
@@ -321,14 +317,14 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     }
 
                     ui.allocate_ui_with_layout(
-                        vec2(150.0, 20.0),
+                        vec2((ui.available_width() * 0.26).clamp(120., 240.), 22.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             widgets::search_field(
                                 ui,
                                 &theme,
                                 &mut state.project_search,
-                                "Search (e.g. t:Scene)...",
+                                "Search Project",
                             );
                         },
                     );
@@ -681,7 +677,7 @@ fn show_two_column_body(
     // Left sidebar: Favorites + collapsible `Assets/` and `Packages/` folder tree.
     egui::Panel::left(ui.scope_id().with("project_sidebar"))
         .resizable(true)
-        .default_size(168.0)
+        .default_size((ui.available_width() * 0.247).clamp(150., 300.))
         .min_size(120.0)
         .max_size(320.0)
         .frame(
@@ -697,53 +693,55 @@ fn show_two_column_body(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    sidebar_section_header(ui, theme, "Favorites");
+                    egui::CollapsingHeader::new("Favorites")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for (key, label, icon) in [
+                                (FAV_PREFABS, "All Prefabs", ProjectIconKind::Prefab),
+                                (FAV_MATERIALS, "All Materials", ProjectIconKind::Material),
+                                (FAV_SCRIPTS, "All Scripts", ProjectIconKind::Script),
+                                (FAV_SCENES, "All Scenes", ProjectIconKind::Scene),
+                            ] {
+                                let selected = state.project_current_folder == key;
+                                let resp = paint_sidebar_row(
+                                    ui, theme, 0, false, false, selected, false, icon, label,
+                                );
+                                if resp.clicked() {
+                                    actions.push(ProjectAction::NavigateFolder(key.to_string()));
+                                }
+                            }
 
-                    for (key, label, icon) in [
-                        (FAV_PREFABS, "All Prefabs", ProjectIconKind::Prefab),
-                        (FAV_MATERIALS, "All Materials", ProjectIconKind::Material),
-                        (FAV_SCRIPTS, "All Scripts", ProjectIconKind::Script),
-                        (FAV_SCENES, "All Scenes", ProjectIconKind::Scene),
-                    ] {
-                        let selected = state.project_current_folder == key;
-                        let resp = paint_sidebar_row(
-                            ui, theme, 0, false, false, selected, false, icon, label,
-                        );
-                        if resp.clicked() {
-                            actions.push(ProjectAction::NavigateFolder(key.to_string()));
-                        }
-                    }
-
-                    for fav_folder in &state.project_favorites {
-                        let selected = state.project_current_folder == *fav_folder;
-                        let label = fav_folder.rsplit('/').next().unwrap_or(fav_folder);
-                        let resp = paint_sidebar_row(
-                            ui,
-                            theme,
-                            0,
-                            false,
-                            false,
-                            selected,
-                            false,
-                            ProjectIconKind::FolderFavorite,
-                            label,
-                        )
-                        .on_hover_text(fav_folder);
-                        if resp.hovered() {
-                            *hovered_this_frame = Some(fav_folder.clone());
-                        }
-                        if resp.clicked() {
-                            actions.push(ProjectAction::NavigateFolder(fav_folder.clone()));
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Unpin from Favorites").clicked() {
-                                actions
-                                    .push(ProjectAction::ToggleFavoriteFolder(fav_folder.clone()));
-                                ui.close();
+                            for fav_folder in &state.project_favorites {
+                                let selected = state.project_current_folder == *fav_folder;
+                                let label = fav_folder.rsplit('/').next().unwrap_or(fav_folder);
+                                let resp = paint_sidebar_row(
+                                    ui,
+                                    theme,
+                                    0,
+                                    false,
+                                    false,
+                                    selected,
+                                    false,
+                                    ProjectIconKind::FolderFavorite,
+                                    label,
+                                )
+                                .on_hover_text(fav_folder);
+                                if resp.hovered() {
+                                    *hovered_this_frame = Some(fav_folder.clone());
+                                }
+                                if resp.clicked() {
+                                    actions.push(ProjectAction::NavigateFolder(fav_folder.clone()));
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Unpin from Favorites").clicked() {
+                                        actions.push(ProjectAction::ToggleFavoriteFolder(
+                                            fav_folder.clone(),
+                                        ));
+                                        ui.close();
+                                    }
+                                });
                             }
                         });
-                    }
-
                     ui.add_space(6.0);
                     ui.painter().line_segment(
                         [
@@ -1782,20 +1780,6 @@ fn show_breadcrumbs(
         if resp.clicked() && !is_last {
             actions.push(ProjectAction::NavigateFolder(accum.clone()));
         }
-    }
-}
-
-fn sidebar_section_header(ui: &mut Ui, theme: &Theme, title: &str) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 20.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().text(
-            pos2(rect.left() + 10.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(10.0),
-            theme.text_3,
-        );
     }
 }
 
@@ -3126,18 +3110,60 @@ fn paint_asset_icon(painter: &egui::Painter, rect: Rect, kind: ProjectIconKind, 
     use ProjectIconKind as P;
     use widgets::IconKind as I;
     let (icon, tint) = match kind {
-        P::Folder => (I::Folder, theme.text_2),
-        P::FolderOpen => (I::FolderOpen, theme.text_2),
+        P::Folder => (
+            I::Folder,
+            if theme.dark_mode {
+                Color32::from_rgb(0x96, 0xa9, 0xc0)
+            } else {
+                theme.text_2
+            },
+        ),
+        P::FolderOpen => (
+            I::FolderOpen,
+            if theme.dark_mode {
+                Color32::from_rgb(0x96, 0xa9, 0xc0)
+            } else {
+                theme.text_2
+            },
+        ),
         P::FolderFavorite => (I::Folder, theme.sem_warn),
         P::Prefab => (I::Prefab, theme.sem_prefab),
         P::Scene => (I::Scene, theme.sem_prefab),
         P::Audio => (I::Audio, theme.sem_warn),
-        P::Material => (I::Material, theme.text),
-        P::Script => (I::Script, theme.sem_ok),
+        P::Material => (
+            I::Material,
+            if theme.dark_mode {
+                Color32::from_rgb(0xd3, 0xb4, 0x95)
+            } else {
+                theme.text
+            },
+        ),
+        P::Script => (
+            I::Script,
+            if theme.dark_mode {
+                Color32::from_rgb(0x76, 0xd9, 0xad)
+            } else {
+                theme.sem_ok
+            },
+        ),
         P::Mesh => (I::Mesh, theme.sem_y),
         P::Animator => (I::Animator, theme.sem_warn),
-        P::Animation => (I::Animation, theme.sem_prefab),
-        P::Texture => (I::Texture, theme.sem_ok),
+        P::Animation => (
+            I::Animation,
+            if theme.dark_mode {
+                Color32::from_rgb(0x9e, 0xb7, 0xfc)
+            } else {
+                theme.sem_prefab
+            },
+        ),
+        P::Texture => (
+            I::Texture,
+            if theme.dark_mode {
+                Color32::from_rgb(0x83, 0xcc, 0xdd)
+            } else {
+                theme.sem_ok
+            },
+        ),
         P::Shader => (I::Shader, theme.text_2),
         P::ScriptableObject => (I::ScriptableObject, theme.sem_ok),
         P::Font => (I::Font, theme.text),

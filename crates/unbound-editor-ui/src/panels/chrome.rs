@@ -841,10 +841,11 @@ pub fn show_toolbar(
 
                 // Segmented Pivot Mode & Coordinate Space
                 segmented_pill(ui, &theme, |ui| {
-                    if widgets::toolbar_text_btn(
+                    if widgets::toolbar_label(
                         ui,
                         &theme,
                         false,
+                        (full_rect.width() > 900.).then_some(IconKind::Pivot),
                         state.pivot_mode.display_name(),
                         "Toggle Pivot / Center handle position (Z)",
                     )
@@ -860,10 +861,11 @@ pub fn show_toolbar(
                             false,
                         );
                     }
-                    if widgets::toolbar_text_btn(
+                    if widgets::toolbar_label(
                         ui,
                         &theme,
                         false,
+                        (full_rect.width() > 900.).then_some(IconKind::Global),
                         state.pivot_space.display_name(),
                         "Toggle Local / Global handle orientation (X)",
                     )
@@ -912,19 +914,15 @@ pub fn show_toolbar(
 
                     // Layout preset dropdown
                     ui.menu_button(
-                        RichText::new(format!("{} v", layout.active_preset.display_name()))
+                        RichText::new(layout.active_preset.display_name())
                             .size(11.0)
                             .color(theme.text),
                         |ui| {
                             ui.set_min_width(140.0);
                             for preset in LayoutPreset::ALL {
                                 let active = layout.active_preset == preset;
-                                let label = if active {
-                                    format!("[x] {}", preset.display_name())
-                                } else {
-                                    format!("   {}", preset.display_name())
-                                };
-                                if ui.button(label).clicked() {
+                                let label = preset.display_name();
+                                if ui.selectable_label(active, label).clicked() {
                                     state.pending_layout_preset = Some(preset);
                                     ui.close();
                                 }
@@ -947,17 +945,21 @@ pub fn show_toolbar(
                         .fill(theme.input)
                         .stroke(Stroke::new(1.0, theme.border))
                         .corner_radius(theme.small_radius())
-                        .inner_margin(Margin::symmetric(8, 3))
+                        .inner_margin(Margin::symmetric(8, 1))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                widgets::icon_widget(ui, 12.0, IconKind::Search, theme.text_3);
-                                ui.label(
-                                    RichText::new(format!("Search  {cmd}+K"))
-                                        .size(11.0)
-                                        .color(theme.text_3),
-                                );
-                            });
+                            ui.allocate_ui_with_layout(
+                                vec2(100., 22.),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    widgets::icon_widget(ui, 12.0, IconKind::Search, theme.text_3);
+                                    ui.label(
+                                        RichText::new(format!("Search  {cmd}+K"))
+                                            .size(11.0)
+                                            .color(theme.text_3),
+                                    );
+                                },
+                            );
                         })
                         .response
                         .interact(Sense::click())
@@ -970,7 +972,7 @@ pub fn show_toolbar(
             });
 
             // ── Center Zone: Play / Pause / Step segmented control ────────────────────────────
-            let center_w = 100.0;
+            let center_w = 132.0;
             let center_rect =
                 egui::Rect::from_center_size(full_rect.center(), vec2(center_w, 28.0));
             let mut center_ui = ui.new_child(
@@ -1037,7 +1039,7 @@ pub fn show_toolbar(
 
 /// Renders the bottom Status Bar:
 /// - Left: Latest Console log line (clickable to focus Console) or brief status toast
-/// - Right: EMPTY when idle; ONLY subtle spinner + status label when `state.status.phase.is_busy()`
+/// - Right: console counts or the current background operation.
 pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut EditorDockLayout) {
     let theme = state.theme.clone();
 
@@ -1060,44 +1062,58 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Left: brief toast OR latest Console log line (clickable to focus Console)
-                if let Some((toast_msg, _)) = &state.status_toast {
-                    widgets::icon_widget(ui, 12.0, IconKind::Info, theme.sem_prefab);
-                    ui.add(
-                        egui::Label::new(RichText::new(toast_msg).size(11.0).color(theme.text_2))
-                            .truncate(),
-                    );
-                } else if let Some(entry) = state.console_entries.last() {
-                    let (icon, color) = match entry.level {
-                        ConsoleLevel::Log => (IconKind::Info, theme.text_3),
-                        ConsoleLevel::Warning => (IconKind::Warning, theme.sem_warn),
-                        ConsoleLevel::Error | ConsoleLevel::Assert | ConsoleLevel::Exception => {
-                            (IconKind::Error, theme.sem_err)
-                        }
-                    };
-                    let single_line = entry.message.lines().next().unwrap_or(&entry.message);
-                    let entry_seq = entry.seq;
-                    let resp = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            widgets::icon_widget(ui, 12.0, icon, color);
+                let message_w = (ui.available_width() - 166.).max(40.);
+                ui.allocate_ui_with_layout(
+                    vec2(message_w, 20.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(message_w);
+                        // Left: brief toast OR latest Console log line (clickable to focus Console)
+                        if let Some((toast_msg, _)) = &state.status_toast {
+                            widgets::icon_widget(ui, 12.0, IconKind::Info, theme.sem_prefab);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(single_line).size(11.0).color(theme.text_2),
+                                    RichText::new(toast_msg).size(11.0).color(theme.text_2),
                                 )
-                                .truncate()
-                                .sense(Sense::click()),
-                            )
-                        })
-                        .inner;
-                    if resp.clicked() {
-                        state.console_selected_seq = Some(entry_seq);
-                        layout.focus_or_open(EditorTab::Console);
-                    }
-                    resp.on_hover_text("Click to open Console");
-                }
-
-                // Right: EMPTY when idle; ONLY subtle busy indicator when phase.is_busy()
+                                .truncate(),
+                            );
+                        } else if let Some(entry) = state.console_entries.last() {
+                            let (icon, color) = match entry.level {
+                                ConsoleLevel::Log => (IconKind::Info, theme.text_3),
+                                ConsoleLevel::Warning => (IconKind::Warning, theme.sem_warn),
+                                ConsoleLevel::Error
+                                | ConsoleLevel::Assert
+                                | ConsoleLevel::Exception => (IconKind::Error, theme.sem_err),
+                            };
+                            let single_line =
+                                entry.message.lines().next().unwrap_or(&entry.message);
+                            let entry_seq = entry.seq;
+                            let resp = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    widgets::icon_widget(ui, 12.0, icon, color);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(single_line)
+                                                .size(11.0)
+                                                .color(theme.text_2),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                })
+                                .inner;
+                            if resp.clicked() {
+                                state.console_selected_seq = Some(entry_seq);
+                                layout.focus_or_open(EditorTab::Console);
+                            }
+                            resp.on_hover_text("Click to open Console");
+                        } else {
+                            widgets::icon_widget(ui, 14., IconKind::Check, theme.sem_ok);
+                            ui.add(egui::Label::new(state.active_scene_label()).truncate());
+                        }
+                    },
+                );
                 if state.status.phase.is_busy() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1112,6 +1128,43 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                         ui.label(RichText::new(busy_text).size(11.0).color(theme.text_2));
                         ui.add(egui::Spinner::new().size(12.0));
                     });
+                } else {
+                    let counts = &state.console_counts;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.;
+                        for (icon, count, color) in [
+                            (
+                                IconKind::Error,
+                                counts.errors + counts.exceptions,
+                                theme.sem_err,
+                            ),
+                            (IconKind::Warning, counts.warnings, theme.sem_warn),
+                            (IconKind::Info, counts.logs, theme.text_2),
+                        ] {
+                            let resp = ui
+                                .allocate_ui_with_layout(
+                                    vec2(44., 20.),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(if count > 999 {
+                                                "999+".into()
+                                            } else {
+                                                count.to_string()
+                                            })
+                                            .size(11.5)
+                                            .color(theme.text_2),
+                                        );
+                                        widgets::icon_widget(ui, 14., icon, color);
+                                    },
+                                )
+                                .response
+                                .interact(Sense::click());
+                            if resp.clicked() {
+                                layout.focus_or_open(EditorTab::Console);
+                            }
+                        }
+                    });
                 }
             });
         });
@@ -1119,14 +1172,12 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────────────────────
 
-fn segmented_pill(ui: &mut Ui, theme: &Theme, content: impl FnOnce(&mut Ui)) {
+fn segmented_pill(ui: &mut Ui, _theme: &Theme, content: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
-        .fill(theme.panel_alt)
         .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 3.;
                 content(ui);
             });
         });
