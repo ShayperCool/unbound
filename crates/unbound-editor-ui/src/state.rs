@@ -553,6 +553,7 @@ pub struct EditorState {
     // Project Browser
     pub assets: Vec<AssetEntry>,
     pub project_layout: ProjectBrowserLayout,
+    pub project_show_path: bool,
     pub project_search_scope: ProjectSearchScope,
     pub project_current_folder: String,
     pub project_expanded_folders: HashSet<String>,
@@ -751,6 +752,7 @@ impl EditorState {
             inspector_dirty: true,
             assets: Vec::new(),
             project_layout: ProjectBrowserLayout::TwoColumn,
+            project_show_path: false,
             project_search_scope: ProjectSearchScope::All,
             project_current_folder: "Assets".into(),
             project_expanded_folders: expanded_folders,

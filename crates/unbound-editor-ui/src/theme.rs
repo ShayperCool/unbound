@@ -500,7 +500,10 @@ impl Theme {
         s.tab_bar.bg_fill = self.chrome;
         s.tab_bar.height = 30.0;
         s.tab_bar.hline_color = self.chrome;
-        s.tab_bar.inner_margin = Margin::ZERO;
+        s.tab_bar.inner_margin = Margin {
+            right: 28,
+            ..Margin::ZERO
+        };
         let tab_r = CornerRadius::ZERO;
         s.tab.spacing = 1.0;
         s.tab.active.bg_fill = self.panel_alt;
@@ -564,8 +567,8 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
 
     #[cfg(target_os = "macos")]
     const PROPORTIONAL_CANDIDATES: &[(&str, u32)] = &[
-        ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
         ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
+        ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
         ("/System/Library/Fonts/SFNS.ttf", 0),
     ];
     #[cfg(target_os = "macos")]
@@ -610,7 +613,6 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
     const MONOSPACE_CANDIDATES: &[(&str, u32)] = &[];
 
     let mut fonts = FontDefinitions::default();
-    let mut loaded_any = false;
 
     if let Some(sans) = load_first_system_font(PROPORTIONAL_CANDIDATES) {
         let key = "unbound_system_sans".to_owned();
@@ -620,9 +622,28 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, key);
-        loaded_any = true;
     }
 
+    #[cfg(target_os = "macos")]
+    let bold = load_first_system_font(&[("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0)]);
+    #[cfg(target_os = "linux")]
+    let bold = load_first_system_font(&[
+        ("/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", 0),
+        (
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            0,
+        ),
+    ]);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let bold: Option<FontData> = None;
+    let mut headings = fonts.families[&FontFamily::Proportional].clone();
+    if let Some(face) = bold {
+        let name = "unbound_bold".to_owned();
+        fonts.font_data.insert(name.clone(), Arc::new(face));
+        headings.insert(0, name);
+    }
+    fonts.families.insert(heading_family(), headings);
     if let Some(mono) = load_first_system_font(MONOSPACE_CANDIDATES) {
         let key = "unbound_system_mono".to_owned();
         fonts.font_data.insert(key.clone(), Arc::new(mono));
@@ -631,12 +652,18 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
             .entry(FontFamily::Monospace)
             .or_default()
             .insert(0, key);
-        loaded_any = true;
     }
 
-    if loaded_any {
-        ctx.set_fonts(fonts);
-    }
+    ctx.set_fonts(fonts);
+}
+
+fn heading_family() -> FontFamily {
+    FontFamily::Name("Editor heading".into())
+}
+pub fn heading(text: &str) -> egui::RichText {
+    egui::RichText::new(text)
+        .family(heading_family())
+        .size(12.5)
 }
 
 fn load_first_system_font(candidates: &[(&str, u32)]) -> Option<FontData> {

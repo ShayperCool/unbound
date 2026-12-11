@@ -183,131 +183,123 @@ pub fn draw_transform_card(
     let mut scale_changed = false;
 
     let card_avail_w = ui.available_width().max(120.0);
-    egui::Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(theme.small_radius())
-        .show(ui, |ui| {
-            let card_inner_w = (card_avail_w - 2.0).max(118.0);
-            ui.set_min_width(card_inner_w);
-            ui.set_max_width(card_inner_w);
-            // Card Header
-            egui::Frame::NONE
-                .fill(theme.panel_alt)
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    let hdr_w = (card_inner_w - 16.0).max(100.0);
-                    ui.set_min_width(hdr_w);
-                    ui.set_max_width(hdr_w);
-                    ui.horizontal(|ui| {
-                        let chev = if collapsed {
-                            IconKind::ChevronRight
-                        } else {
-                            IconKind::ChevronDown
-                        };
-                        let chev_resp = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
-                            .interact(Sense::click());
-                        widgets::icon_widget(ui, 13.0, IconKind::TransformTool, theme.text_2);
-                        let title_resp = ui.add(
-                            egui::Label::new(
-                                RichText::new("Transform")
-                                    .size(12.0)
-                                    .strong()
-                                    .color(theme.text),
-                            )
+    egui::Frame::NONE.fill(theme.panel).show(ui, |ui| {
+        let card_inner_w = card_avail_w;
+        ui.set_min_width(card_inner_w);
+        ui.set_max_width(card_inner_w);
+        // Card Header
+        egui::Frame::NONE
+            .fill(theme.elevated)
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                let hdr_w = (card_inner_w - 16.0).max(100.0);
+                ui.set_min_width(hdr_w);
+                ui.set_max_width(hdr_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    let chev = if collapsed {
+                        IconKind::ChevronRight
+                    } else {
+                        IconKind::ChevronDown
+                    };
+                    let chev_resp =
+                        widgets::icon_widget(ui, 12.0, chev, theme.text_3).interact(Sense::click());
+                    widgets::icon_widget(ui, 16.0, IconKind::TransformTool, theme.sem_prefab);
+                    let title_resp = ui.add(
+                        egui::Label::new(crate::theme::heading("Transform").color(theme.text))
                             .sense(Sense::click()),
-                        );
-                        if chev_resp.clicked() || title_resp.clicked() {
-                            toggle_collapse = true;
-                        }
+                    );
+                    if chev_resp.clicked() || title_resp.clicked() {
+                        toggle_collapse = true;
+                    }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button(
-                                RichText::new("...").size(11.0).color(theme.text_2),
-                                |ui| {
-                                    if ui.button("Reset").clicked() {
-                                        reset_action = Some("all");
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Reset Position").clicked() {
-                                        reset_action = Some("pos");
-                                        ui.close();
-                                    }
-                                    if ui.button("Reset Rotation").clicked() {
-                                        reset_action = Some("rot");
-                                        ui.close();
-                                    }
-                                    if ui.button("Reset Scale").clicked() {
-                                        reset_action = Some("scale");
-                                        ui.close();
-                                    }
-                                },
-                            );
-                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        widgets::icon_menu(
+                            ui,
+                            &theme,
+                            IconKind::DotsVertical,
+                            "Transform settings",
+                            false,
+                            |ui| {
+                                if ui.button("Reset").clicked() {
+                                    reset_action = Some("all");
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Reset Position").clicked() {
+                                    reset_action = Some("pos");
+                                    ui.close();
+                                }
+                                if ui.button("Reset Rotation").clicked() {
+                                    reset_action = Some("rot");
+                                    ui.close();
+                                }
+                                if ui.button("Reset Scale").clicked() {
+                                    reset_action = Some("scale");
+                                    ui.close();
+                                }
+                            },
+                        );
                     });
                 });
+            });
 
-            if !collapsed {
-                egui::Frame::NONE
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        let body_w = (card_inner_w - 20.0).max(100.0);
-                        ui.set_min_width(body_w);
-                        ui.set_max_width(body_w);
-                        ui.spacing_mut().item_spacing.y = 5.0;
+        if !collapsed {
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(10, 3))
+                .show(ui, |ui| {
+                    let body_w = (card_inner_w - 20.0).max(100.0);
+                    ui.set_min_width(body_w);
+                    ui.set_max_width(body_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
 
-                        let pos_row = ui.scope(|ui| {
-                            widgets::property_row(ui, &theme, "Position", pos_overridden, |ui| {
-                                pos_changed =
-                                    widgets::vec3_editor(ui, &theme, &mut tf.local_position, 0.05);
-                            });
+                    let pos_row = ui.scope(|ui| {
+                        widgets::property_row(ui, &theme, "Position", pos_overridden, |ui| {
+                            pos_changed =
+                                widgets::vec3_editor(ui, &theme, &mut tf.local_position, 0.05);
                         });
-                        if pos_overridden {
-                            pos_row.response.context_menu(|ui| {
-                                if ui.button("Revert Position Override").clicked() {
-                                    revert_prop = Some("m_LocalPosition");
-                                    ui.close();
-                                }
-                            });
-                        }
-
-                        let rot_row = ui.scope(|ui| {
-                            widgets::property_row(ui, &theme, "Rotation", rot_overridden, |ui| {
-                                rot_changed = widgets::vec3_editor(
-                                    ui,
-                                    &theme,
-                                    &mut tf.local_euler_angles,
-                                    0.5,
-                                );
-                            });
-                        });
-                        if rot_overridden {
-                            rot_row.response.context_menu(|ui| {
-                                if ui.button("Revert Rotation Override").clicked() {
-                                    revert_prop = Some("m_LocalRotation");
-                                    ui.close();
-                                }
-                            });
-                        }
-
-                        let scale_row = ui.scope(|ui| {
-                            widgets::property_row(ui, &theme, "Scale", scale_overridden, |ui| {
-                                scale_changed =
-                                    widgets::vec3_editor(ui, &theme, &mut tf.local_scale, 0.02);
-                            });
-                        });
-                        if scale_overridden {
-                            scale_row.response.context_menu(|ui| {
-                                if ui.button("Revert Scale Override").clicked() {
-                                    revert_prop = Some("m_LocalScale");
-                                    ui.close();
-                                }
-                            });
-                        }
                     });
-            }
-        });
+                    if pos_overridden {
+                        pos_row.response.context_menu(|ui| {
+                            if ui.button("Revert Position Override").clicked() {
+                                revert_prop = Some("m_LocalPosition");
+                                ui.close();
+                            }
+                        });
+                    }
+
+                    let rot_row = ui.scope(|ui| {
+                        widgets::property_row(ui, &theme, "Rotation", rot_overridden, |ui| {
+                            rot_changed =
+                                widgets::vec3_editor(ui, &theme, &mut tf.local_euler_angles, 0.5);
+                        });
+                    });
+                    if rot_overridden {
+                        rot_row.response.context_menu(|ui| {
+                            if ui.button("Revert Rotation Override").clicked() {
+                                revert_prop = Some("m_LocalRotation");
+                                ui.close();
+                            }
+                        });
+                    }
+
+                    let scale_row = ui.scope(|ui| {
+                        widgets::property_row(ui, &theme, "Scale", scale_overridden, |ui| {
+                            scale_changed =
+                                widgets::vec3_editor(ui, &theme, &mut tf.local_scale, 0.02);
+                        });
+                    });
+                    if scale_overridden {
+                        scale_row.response.context_menu(|ui| {
+                            if ui.button("Revert Scale Override").clicked() {
+                                revert_prop = Some("m_LocalScale");
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+        }
+    });
 
     if toggle_collapse {
         if collapsed {

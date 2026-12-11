@@ -154,8 +154,6 @@ pub fn toolbar_icon_btn(
         };
         let fg = if active && play_tint {
             Color32::WHITE
-        } else if active || resp.hovered() {
-            theme.text
         } else {
             theme.text
         };
@@ -236,12 +234,10 @@ pub fn toolbar_label(
             theme.selected_strong
         } else if resp.hovered() {
             theme.hover
+        } else if icon.is_some() {
+            theme.elevated
         } else {
-            if icon.is_some() {
-                theme.elevated
-            } else {
-                Color32::TRANSPARENT
-            }
+            Color32::TRANSPARENT
         };
         ui.painter().rect_filled(rect, theme.small_radius(), fill);
         let text_color = if active || resp.hovered() {
@@ -268,50 +264,102 @@ pub fn toolbar_label(
     resp.on_hover_text(tooltip)
 }
 
-/// Compact search input with leading magnifying glass icon and trailing clear `x`.
+pub fn small_action(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: IconKind,
+    tip: &str,
+    active: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(21., 22.), Sense::click());
+    if resp.hovered() || active {
+        ui.painter().rect_filled(
+            rect,
+            theme.small_radius(),
+            if active {
+                theme.selected_strong
+            } else {
+                theme.hover
+            },
+        );
+    }
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(15., 15.)),
+        icon,
+        theme.text_2,
+    );
+    resp.on_hover_text(tip)
+}
+
+/// Align the editing baseline, placeholder, magnifier and clear action to one centerline.
 pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -> bool {
-    let mut changed = false;
-    let max_w = ui.available_width();
-    egui::Frame::NONE
-        .fill(theme.input)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(theme.small_radius())
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            let inner_w = (max_w - 14.0).max(40.0);
-            ui.set_max_width(inner_w);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                icon_widget(ui, 12.0, IconKind::Search, theme.text_3);
-                let clear_reserve = if text.is_empty() { 2.0 } else { 20.0 };
-                let edit_w = (ui.available_width() - clear_reserve).max(24.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(text)
-                        .hint_text(egui::RichText::new(hint).color(theme.text_3).size(12.))
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::proportional(11.5))
-                        .clip_text(true)
-                        .desired_width(edit_w),
-                );
-                if resp.changed() {
-                    changed = true;
-                }
-                if !text.is_empty()
-                    && ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("x").size(10.5).color(theme.text_3),
-                            )
-                            .frame(false),
-                        )
-                        .clicked()
-                {
-                    text.clear();
-                    changed = true;
-                }
-            });
-        });
-    changed
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(42.), 22.), Sense::hover());
+    ui.painter().rect(
+        rect,
+        theme.small_radius(),
+        theme.input,
+        Stroke::new(1., theme.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.center().y;
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(pos2(rect.left() + 13., center), vec2(14., 14.)),
+        IconKind::Search,
+        theme.text_3,
+    );
+    let clear = !text.is_empty() && rect.width() > 65.;
+    let edit = Rect::from_min_max(
+        rect.min + vec2(25., 1.),
+        rect.max - vec2(if clear { 23. } else { 5. }, 1.),
+    );
+    let mut field = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(edit)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    field.set_clip_rect(edit.intersect(ui.clip_rect()));
+    let resp = field.add(
+        egui::TextEdit::singleline(text)
+            .font(FontId::proportional(12.))
+            .margin(egui::Margin::ZERO)
+            .vertical_align(egui::Align::Center)
+            .frame(egui::Frame::NONE)
+            .desired_width(edit.width())
+            .min_size(edit.size())
+            .clip_text(true),
+    );
+    if text.is_empty() && !resp.has_focus() {
+        field.painter().text(
+            edit.left_center(),
+            Align2::LEFT_CENTER,
+            hint,
+            FontId::proportional(12.),
+            theme.text_3,
+        );
+    }
+    if clear {
+        let x = Rect::from_center_size(rect.right_center() - vec2(12., 0.), vec2(20., 20.));
+        let r = ui.interact(x, resp.id.with("clear"), Sense::click());
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(x.center(), vec2(13., 13.)),
+            IconKind::Close,
+            if r.hovered() {
+                theme.text
+            } else {
+                theme.text_3
+            },
+        );
+        if r.clicked() {
+            text.clear();
+            resp.request_focus();
+            return true;
+        }
+    }
+    resp.changed()
 }
 
 /// W-axis purple accent matching the editor palette (`#8B5CF6`).
@@ -335,7 +383,7 @@ fn apply_borderless_drag_style(
         CornerRadius::same(3)
     };
     let style = child.style_mut();
-    style.drag_value_text_style = egui::TextStyle::Monospace;
+    style.drag_value_text_style = egui::TextStyle::Button;
     style.spacing.button_padding = vec2(5.0, 0.0);
     style.spacing.interact_size = vec2(field_rect.width().max(1.0), field_rect.height().max(1.0));
     let v = &mut style.visuals;

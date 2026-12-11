@@ -98,6 +98,12 @@ impl LayoutPreset {
     }
 }
 
+pub(crate) enum DockAction {
+    Float(EditorTab, egui::Rect),
+    Join(EditorTab, EditorTab),
+    Split(EditorTab, egui_dock::Split),
+}
+
 /// Manages the live `egui_dock::DockState<EditorTab>`, maximize-on-hover state, and disk persistence.
 pub struct EditorDockLayout {
     pub dock_state: DockState<EditorTab>,
@@ -186,6 +192,49 @@ impl EditorDockLayout {
         }
         if let Some(loc) = self.dock_state.find_tab(tab) {
             self.dock_state.remove_tab(loc);
+        }
+    }
+
+    /// Resolve paths after the dock pass. A drag or a close can invalidate node indices.
+    pub(crate) fn rearrange(&mut self, action: DockAction) {
+        use egui_dock::{TabDestination, TabInsert};
+        if self.maximized_tab.is_some() {
+            return;
+        }
+        let dock = &mut self.dock_state;
+        let tab = match &action {
+            DockAction::Float(t, _) | DockAction::Join(t, _) | DockAction::Split(t, _) => t,
+        };
+        let Some(from) = dock.find_tab(tab) else {
+            return;
+        };
+        let dst = match &action {
+            DockAction::Float(_, rect) => {
+                if !from.surface.is_main() && dock[from.node_path()].tabs_count() == 1 {
+                    return;
+                }
+                TabDestination::Window(*rect)
+            }
+            DockAction::Join(_, other) => {
+                let Some(to) = dock.find_tab(other) else {
+                    return;
+                };
+                if from.node_path() == to.node_path() {
+                    return;
+                }
+                TabDestination::Node(to.node_path(), TabInsert::Append)
+            }
+            DockAction::Split(_, side) => {
+                if dock[from.node_path()].tabs_count() < 2 {
+                    return;
+                }
+                TabDestination::Node(from.node_path(), TabInsert::Split(*side))
+            }
+        };
+        dock.move_tab(from, dst);
+        if let Some(path) = dock.find_tab(tab) {
+            let _ = dock.set_active_tab(path);
+            dock.set_focused_node_and_surface(path.node_path());
         }
     }
 

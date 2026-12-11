@@ -175,6 +175,53 @@ enum ProjectAction {
     Delete(String),
 }
 
+pub(crate) fn panel_menu(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
+    let mut actions = Vec::new();
+    ui.checkbox(&mut state.project_show_path, "Show path bar");
+    if state.project_layout == ProjectBrowserLayout::TwoColumn {
+        ui.add(egui::Slider::new(&mut state.project_icon_size, 16.0..=96.0).text("Icon size"));
+    }
+    ui.set_min_width(156.0);
+    if ui
+        .radio_value(
+            &mut state.project_layout,
+            ProjectBrowserLayout::OneColumn,
+            "One Column Layout",
+        )
+        .clicked()
+    {
+        ui.close();
+    }
+    if ui
+        .radio_value(
+            &mut state.project_layout,
+            ProjectBrowserLayout::TwoColumn,
+            "Two Column Layout",
+        )
+        .clicked()
+    {
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Expand All Folders").clicked() {
+        actions.push(ProjectAction::ExpandAllFolders);
+        ui.close();
+    }
+    if ui.button("Collapse All Folders").clicked() {
+        actions.push(ProjectAction::CollapseAllFolders);
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Refresh").clicked() {
+        actions.push(ProjectAction::RefreshAssets);
+        ui.close();
+    }
+
+    for action in actions {
+        apply_project_action(action, ui.ctx(), state, bridge, &mut None);
+    }
+}
+
 pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
     let mut actions: Vec<ProjectAction> = Vec::new();
@@ -260,53 +307,6 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 // Right-aligned controls: `...` menu, 1-Col/2-Col toggle, Search box, Type filter
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-
-                    // `...` overflow menu with One Column / Two Column radio items
-                    ui.menu_button(
-                        egui::RichText::new("...")
-                            .size(11.5)
-                            .strong()
-                            .color(theme.text_2),
-                        |ui| {
-                            ui.set_min_width(156.0);
-                            if ui
-                                .radio_value(
-                                    &mut state.project_layout,
-                                    ProjectBrowserLayout::OneColumn,
-                                    "One Column Layout",
-                                )
-                                .clicked()
-                            {
-                                ui.close();
-                            }
-                            if ui
-                                .radio_value(
-                                    &mut state.project_layout,
-                                    ProjectBrowserLayout::TwoColumn,
-                                    "Two Column Layout",
-                                )
-                                .clicked()
-                            {
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Expand All Folders").clicked() {
-                                actions.push(ProjectAction::ExpandAllFolders);
-                                ui.close();
-                            }
-                            if ui.button("Collapse All Folders").clicked() {
-                                actions.push(ProjectAction::CollapseAllFolders);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Refresh").clicked() {
-                                actions.push(ProjectAction::RefreshAssets);
-                                ui.close();
-                            }
-                        },
-                    )
-                    .response
-                    .on_hover_text("Project Browser Options");
 
                     // Compact vector layout toggle button (1-Col / 2-Col)
                     if paint_layout_toggle_button(ui, &theme, state.project_layout).clicked() {
@@ -463,88 +463,95 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
     }
 
-    // 2. Bottom bar: selected/hovered asset full relative path on left + icon size slider on right.
-    egui::Panel::bottom(ui.scope_id().with("project_bottombar"))
-        .exact_size(24.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme.chrome)
-                .stroke(Stroke::new(1.0, theme.border))
-                .inner_margin(Margin::symmetric(8, 2)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if state.project_layout == ProjectBrowserLayout::TwoColumn {
-                        ui.spacing_mut().slider_width = 92.0;
-                        ui.add(
-                            egui::Slider::new(&mut state.project_icon_size, 16.0..=96.0)
-                                .show_value(false),
-                        )
-                        .on_hover_text("Icon size (<= 22 switches to compact list view)");
-
-                        let mode_label = if state.project_icon_size <= LIST_VIEW_THRESHOLD {
-                            "List"
-                        } else {
-                            "Grid"
-                        };
-                        ui.label(
-                            egui::RichText::new(mode_label)
-                                .size(10.0)
-                                .color(theme.text_3),
-                        );
-                    } else {
-                        let mode_label = if search_active { "Search" } else { "Tree" };
-                        ui.label(
-                            egui::RichText::new(mode_label)
-                                .size(10.0)
-                                .color(theme.text_3),
-                        );
-                    }
-
-                    // Left side: hovered or selected asset's full relative path (with tooltip)
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let active_path = prev_hovered_asset
-                            .as_deref()
-                            .or(state.selected_asset_path.as_deref());
-                        let display_path = active_path.unwrap_or_else(|| {
-                            favorite_display_name(&state.project_current_folder)
-                        });
-                        let icon_kind = if let Some(p) = active_path {
-                            if let Some(entry) = state.assets.iter().find(|a| a.path == p) {
-                                classify_asset_icon(&entry.asset_type, &entry.path, entry.is_folder)
-                            } else if state.project_folder_children.contains_key(p)
-                                || is_root_folder(p)
-                            {
-                                ProjectIconKind::Folder
-                            } else {
-                                classify_asset_icon("", p, false)
-                            }
-                        } else {
-                            ProjectIconKind::Folder
-                        };
-                        let (ic_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        if ui.is_rect_visible(ic_rect) {
-                            paint_asset_icon(ui.painter(), ic_rect, icon_kind, &theme);
-                        }
-                        let text_col = if prev_hovered_asset.is_some() {
-                            theme.text
-                        } else {
-                            theme.text_2
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(display_path).size(11.0).color(text_col),
+    // The optional path strip and icon sizing are controlled by the panel menu.
+    if state.project_show_path {
+        // 2. Bottom bar: selected/hovered asset full relative path on left + icon size slider on right.
+        egui::Panel::bottom(ui.scope_id().with("project_bottombar"))
+            .exact_size(24.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.chrome)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .inner_margin(Margin::symmetric(8, 2)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if state.project_layout == ProjectBrowserLayout::TwoColumn {
+                            ui.spacing_mut().slider_width = 92.0;
+                            ui.add(
+                                egui::Slider::new(&mut state.project_icon_size, 16.0..=96.0)
+                                    .show_value(false),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(display_path);
+                            .on_hover_text("Icon size (<= 22 switches to compact list view)");
+
+                            let mode_label = if state.project_icon_size <= LIST_VIEW_THRESHOLD {
+                                "List"
+                            } else {
+                                "Grid"
+                            };
+                            ui.label(
+                                egui::RichText::new(mode_label)
+                                    .size(10.0)
+                                    .color(theme.text_3),
+                            );
+                        } else {
+                            let mode_label = if search_active { "Search" } else { "Tree" };
+                            ui.label(
+                                egui::RichText::new(mode_label)
+                                    .size(10.0)
+                                    .color(theme.text_3),
+                            );
+                        }
+
+                        // Left side: hovered or selected asset's full relative path (with tooltip)
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let active_path = prev_hovered_asset
+                                .as_deref()
+                                .or(state.selected_asset_path.as_deref());
+                            let display_path = active_path.unwrap_or_else(|| {
+                                favorite_display_name(&state.project_current_folder)
+                            });
+                            let icon_kind = if let Some(p) = active_path {
+                                if let Some(entry) = state.assets.iter().find(|a| a.path == p) {
+                                    classify_asset_icon(
+                                        &entry.asset_type,
+                                        &entry.path,
+                                        entry.is_folder,
+                                    )
+                                } else if state.project_folder_children.contains_key(p)
+                                    || is_root_folder(p)
+                                {
+                                    ProjectIconKind::Folder
+                                } else {
+                                    classify_asset_icon("", p, false)
+                                }
+                            } else {
+                                ProjectIconKind::Folder
+                            };
+                            let (ic_rect, _) =
+                                ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            if ui.is_rect_visible(ic_rect) {
+                                paint_asset_icon(ui.painter(), ic_rect, icon_kind, &theme);
+                            }
+                            let text_col = if prev_hovered_asset.is_some() {
+                                theme.text
+                            } else {
+                                theme.text_2
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(display_path).size(11.0).color(text_col),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(display_path);
+                        });
                     });
                 });
             });
-        });
-
+    }
     // 3. Layout body: Two Column vs One Column.
     match state.project_layout {
         ProjectBrowserLayout::TwoColumn => {

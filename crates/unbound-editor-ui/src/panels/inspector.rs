@@ -87,71 +87,40 @@ const ADD_COMPONENT_CATALOG: &[(&str, &[&str])] = &[
     ),
 ];
 
+pub(crate) fn toggle_lock(state: &mut EditorState) {
+    state.inspector_locked_id = if state.inspector_lock {
+        None
+    } else {
+        state.effective_inspected_go_id().map(str::to_owned)
+    };
+    state.inspector_lock = state.inspector_locked_id.is_some();
+    state.inspector_dirty = true;
+}
+
+pub(crate) fn header_controls(ui: &mut Ui, state: &mut EditorState) {
+    let theme = state.theme.clone();
+    if widgets::small_action(
+        ui,
+        &theme,
+        if state.inspector_lock {
+            IconKind::Lock
+        } else {
+            IconKind::Unlock
+        },
+        "Lock Inspector to selection",
+        state.inspector_lock,
+    )
+    .clicked()
+    {
+        toggle_lock(state);
+    }
+    if widgets::small_action(ui, &theme, IconKind::Refresh, "Refresh Inspector", false).clicked() {
+        state.inspector_dirty = true;
+    }
+}
+
 pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
-
-    // Top Inspector subbar with Lock toggle and Refresh.
-    egui::Frame::NONE
-        .fill(theme.panel_alt)
-        .stroke(Stroke::new(1.0, theme.border))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            let subbar_w = ui.available_width().max(120.0);
-            ui.set_max_width(subbar_w);
-            ui.horizontal(|ui| {
-                let context = if state.inspector_lock {
-                    "Locked"
-                } else if state.selected_asset_path.is_some() {
-                    "Asset"
-                } else if state.selected_ids.len() > 1 {
-                    "Multiple objects"
-                } else {
-                    "GameObject"
-                };
-                ui.label(RichText::new(context).size(11.5).color(theme.text_2));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::toolbar_icon_btn(
-                        ui,
-                        &theme,
-                        state.inspector_lock,
-                        false,
-                        if state.inspector_lock {
-                            IconKind::Lock
-                        } else {
-                            IconKind::Unlock
-                        },
-                        "Lock Inspector to the current selection",
-                    )
-                    .clicked()
-                    {
-                        if state.inspector_lock {
-                            state.inspector_lock = false;
-                            state.inspector_locked_id = None;
-                            state.inspector_dirty = true;
-                        } else {
-                            let target_id = state
-                                .active_selection_id
-                                .clone()
-                                .or_else(|| state.selected_ids.first().cloned());
-                            state.inspector_locked_id = target_id;
-                            state.inspector_lock = true;
-                        }
-                    }
-                    if widgets::toolbar_icon_btn(
-                        ui,
-                        &theme,
-                        false,
-                        false,
-                        IconKind::Refresh,
-                        "Refresh Inspector",
-                    )
-                    .clicked()
-                    {
-                        state.inspector_dirty = true;
-                    }
-                });
-            });
-        });
 
     let inspected_go = state
         .effective_inspected_go_id()
@@ -220,10 +189,17 @@ fn show_gameobject_inspector(
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 6.0;
 
-            // Row 1: Active checkbox | Icon | Name field | Static checkbox
+            // Row 1: Icon | Active checkbox | Name field | Static checkbox
             ui.horizontal(|ui| {
                 ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let (ico, ico_col) = if node.is_prefab_instance {
+                    (IconKind::Prefab, theme.sem_prefab)
+                } else {
+                    (IconKind::Cube, theme.text_2)
+                };
+                widgets::icon_widget(ui, 21.0, ico, ico_col);
+
                 let mut active = node.active_self;
                 if ui
                     .checkbox(&mut active, "")
@@ -239,13 +215,6 @@ fn show_gameobject_inspector(
                         false,
                     );
                 }
-
-                let (ico, ico_col) = if node.is_prefab_instance {
-                    (IconKind::Prefab, theme.sem_prefab)
-                } else {
-                    (IconKind::Cube, theme.text_2)
-                };
-                widgets::icon_widget(ui, 16.0, ico, ico_col);
 
                 let needs_sync = state
                     .inspector_name_edit
@@ -848,10 +817,7 @@ fn show_component_card(
                                 ui.set_max_width(title_max_w);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&comp.short_name)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(theme.text),
+                                        crate::theme::heading(&comp.short_name).color(theme.text),
                                     )
                                     .truncate()
                                     .sense(Sense::click()),

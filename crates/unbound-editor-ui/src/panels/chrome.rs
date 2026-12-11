@@ -62,7 +62,7 @@ pub fn show_menu_bar(
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 widgets::icon_widget(ui, 18., IconKind::Brand, theme.sem_prefab);
-                ui.label(RichText::new("Unbound").strong());
+                ui.label(crate::theme::heading("Unbound"));
                 ui.add_space(6.);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;

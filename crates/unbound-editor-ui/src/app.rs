@@ -3,7 +3,7 @@
 use crate::{
     bridge::{EditorBridge, GuiToolResponse, RequestTag},
     imgui_stream::{self, GuiStreamSnapshot},
-    layout::{EditorDockLayout, EditorTab},
+    layout::{DockAction, EditorDockLayout, EditorTab},
     panels,
     shortcuts::{self, ShortcutAction},
     state::{
@@ -47,6 +47,8 @@ pub struct EditorApp {
     game_viewport_target: Option<ViewportGpuTarget>,
     state: EditorState,
     layout: EditorDockLayout,
+    lock_tabs: bool,
+    dock_targets: Vec<(EditorTab, usize, bool)>,
     bridge: Arc<EditorBridge>,
     response_scratch: Vec<GuiToolResponse>,
     last_runtime_stats_poll: Instant,
@@ -78,6 +80,8 @@ impl EditorApp {
             game_viewport_target: None,
             state,
             layout: EditorDockLayout::new(),
+            lock_tabs: false,
+            dock_targets: Vec::new(),
             bridge,
             response_scratch: Vec::with_capacity(32),
             last_runtime_stats_poll: now - Duration::from_secs(5),
@@ -1040,8 +1044,162 @@ struct EditorTabViewer<'a> {
     closed_custom_windows: &'a mut Vec<String>,
     tabs_to_close: &'a mut Vec<EditorTab>,
     tab_to_maximize: &'a mut Option<EditorTab>,
+    dock_targets: &'a [(EditorTab, usize, bool)],
+    lock_tabs: &'a mut bool,
+    maximized: bool,
+    dock_action: &'a mut Option<DockAction>,
 }
 
+impl EditorTabViewer<'_> {
+    fn window_menu(&mut self, ui: &mut egui::Ui, tab: &EditorTab) {
+        use crate::layout::EditorTab::*;
+        ui.set_min_width(182.);
+        match tab {
+            Inspector => {
+                let mut lock = self.state.inspector_lock;
+                if ui.checkbox(&mut lock, "Lock Inspector").changed() {
+                    panels::inspector::toggle_lock(self.state);
+                }
+                if ui.button("Refresh Inspector").clicked() {
+                    self.state.inspector_dirty = true;
+                    ui.close();
+                }
+            }
+            Project => panels::project::panel_menu(ui, self.state, self.bridge),
+            Hierarchy => {
+                if ui.button("Collapse All").clicked() {
+                    self.state.hierarchy_expanded.clear();
+                    ui.close();
+                }
+                if ui.button("Refresh Hierarchy").clicked() {
+                    self.state.hierarchy_dirty = true;
+                    ui.close();
+                }
+            }
+            Scene => {
+                if ui
+                    .checkbox(&mut self.state.scene_show_grid, "Show grid")
+                    .changed()
+                {
+                    self.bridge.mutate(
+                        "editor_camera_set",
+                        json!({"showGrid":self.state.scene_show_grid}),
+                        "Toggle grid",
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                if ui
+                    .checkbox(&mut self.state.scene_show_gizmos, "Show gizmos")
+                    .changed()
+                {
+                    self.bridge.mutate(
+                        "editor_camera_set",
+                        json!({"showGizmos":self.state.scene_show_gizmos}),
+                        "Toggle gizmos",
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+            Game => {
+                ui.checkbox(&mut self.state.game_show_stats, "Statistics");
+            }
+            Console => {
+                ui.checkbox(&mut self.state.console_collapse, "Collapse");
+                ui.checkbox(&mut self.state.console_clear_on_play, "Clear on Play");
+            }
+            _ => {}
+        }
+        ui.separator();
+        if ui
+            .button(if self.maximized {
+                "Restore"
+            } else {
+                "Maximize"
+            })
+            .clicked()
+        {
+            *self.tab_to_maximize = Some(tab.clone());
+            ui.close();
+        }
+        ui.checkbox(self.lock_tabs, "Lock tabs")
+            .on_hover_text("Prevent moving and closing tabs in this workspace");
+        ui.add_enabled_ui(!*self.lock_tabs && !self.maximized, |ui| {
+            ui.menu_button("Dock with", |ui| {
+                for (target, _, _) in self.dock_targets {
+                    if target != tab && ui.button(target.title()).clicked() {
+                        *self.dock_action = Some(DockAction::Join(tab.clone(), target.clone()));
+                        ui.close();
+                    }
+                }
+            });
+            if self.dock_targets.iter().any(|(t, n, _)| t == tab && *n > 1) {
+                ui.menu_button("Split", |ui| {
+                    use egui_dock::Split::*;
+                    for (title, side) in [
+                        ("Left", Left),
+                        ("Right", Right),
+                        ("Above", Above),
+                        ("Below", Below),
+                    ] {
+                        if ui.button(title).clicked() {
+                            *self.dock_action = Some(DockAction::Split(tab.clone(), side));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if !self
+                .dock_targets
+                .iter()
+                .any(|(t, n, main)| t == tab && *n == 1 && !main)
+                && ui.button("Undock").clicked()
+            {
+                let screen = ui.ctx().content_rect();
+                let rect = egui::Rect::from_center_size(screen.center(), screen.size() * 0.62);
+                *self.dock_action = Some(DockAction::Float(tab.clone(), rect));
+                ui.close();
+            }
+            ui.menu_button("Add Tab", |ui| {
+                for t in [
+                    Hierarchy,
+                    Scene,
+                    Game,
+                    Inspector,
+                    Project,
+                    Console,
+                    Search,
+                    Lighting,
+                    Animator,
+                    Profiler,
+                    AudioMixer,
+                    PackageManager,
+                ] {
+                    if ui.button(t.title()).clicked() {
+                        self.state.open_tab(t);
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button("Close Tab").clicked() {
+                self.tabs_to_close.push(tab.clone());
+                ui.close();
+            }
+        });
+        ui.separator();
+        if ui.button("Save Layout").clicked() {
+            self.state.pending_save_layout = true;
+            ui.close();
+        }
+        if ui.button("Preferences…").clicked() {
+            self.state.open_tab(ThemePreferences);
+            ui.close();
+        }
+    }
+}
 impl TabViewer for EditorTabViewer<'_> {
     type Tab = EditorTab;
 
@@ -1136,6 +1294,43 @@ impl TabViewer for EditorTabViewer<'_> {
                 icon,
                 accent,
             );
+        }
+        // The right tab-bar gutter is reserved for this active window, even when tabs scroll.
+        let bounds = ui.max_rect();
+        let top = bounds.top() - 30.;
+        let mut bar = egui::Rect::from_min_max(
+            egui::pos2(bounds.right() - 27., top),
+            egui::pos2(bounds.right() - 3., bounds.top()),
+        );
+        let inspector = matches!(tab, EditorTab::Inspector);
+        let inline = inspector
+            && self
+                .dock_targets
+                .iter()
+                .any(|(t, n, _)| t == tab && *n == 1)
+            && bounds.width() > 202.;
+        if inline {
+            bar.min.x -= 46.;
+        }
+        let mut controls = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(button)
+                .max_rect(bar)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        controls.set_clip_rect(bar);
+        controls.spacing_mut().item_spacing.x = 1.;
+        let theme = self.state.theme.clone();
+        crate::widgets::icon_menu(
+            &mut controls,
+            &theme,
+            crate::widgets::IconKind::DotsVertical,
+            "Window options",
+            false,
+            |ui| self.window_menu(ui, tab),
+        );
+        if inline {
+            panels::inspector::header_controls(&mut controls, self.state);
         }
         if ui.rect_contains_pointer(ui.max_rect()) {
             *self.hovered_tab = Some(tab.clone());
@@ -1262,15 +1457,11 @@ impl TabViewer for EditorTabViewer<'_> {
         [false, false]
     }
 
+    fn is_closeable(&self, _tab: &Self::Tab) -> bool {
+        !*self.lock_tabs
+    }
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab, _path: egui_dock::NodePath) {
-        if ui.button("Maximize / Restore").clicked() {
-            *self.tab_to_maximize = Some(tab.clone());
-            ui.close();
-        }
-        if ui.button("Close Tab").clicked() {
-            self.tabs_to_close.push(tab.clone());
-            ui.close();
-        }
+        self.window_menu(ui, tab);
     }
 
     fn clear_background(&self, tab: &Self::Tab) -> bool {
@@ -1486,6 +1677,7 @@ impl EditorOverlay for EditorApp {
         let mut closed_custom_windows = Vec::new();
         let mut tabs_to_close = Vec::new();
         let mut tab_to_maximize = None;
+        let mut dock_action = None;
         let full_output = self.ctx.run_ui(raw_input, |ui| {
             let egui_ctx = ui.ctx().clone();
             let hier_focused = matches!(self.layout.hovered_tab, Some(EditorTab::Hierarchy));
@@ -1510,7 +1702,21 @@ impl EditorOverlay for EditorApp {
                 .show(ui, |ui| {
                     let mut hovered_tab = None;
                     {
+                        self.dock_targets.clear();
+                        self.dock_targets
+                            .extend(self.layout.dock_state.iter_leaves().filter_map(
+                                |(path, leaf)| {
+                                    leaf.tabs.get(leaf.active.0).map(|t| {
+                                        (t.clone(), leaf.tabs.len(), path.surface.is_main())
+                                    })
+                                },
+                            ));
+                        let draggable = !self.lock_tabs;
                         let mut viewer = EditorTabViewer {
+                            dock_action: &mut dock_action,
+                            dock_targets: &self.dock_targets,
+                            lock_tabs: &mut self.lock_tabs,
+                            maximized: self.layout.maximized_tab.is_some(),
                             state: &mut self.state,
                             bridge: &self.bridge,
                             hovered_tab: &mut hovered_tab,
@@ -1520,6 +1726,8 @@ impl EditorOverlay for EditorApp {
                         };
                         DockArea::new(&mut self.layout.dock_state)
                             .style(dock_style)
+                            .draggable_tabs(draggable)
+                            .show_window_close_buttons(draggable)
                             .show_close_buttons(false)
                             .show_leaf_close_all_buttons(false)
                             .show_leaf_collapse_buttons(false)
@@ -1538,6 +1746,9 @@ impl EditorOverlay for EditorApp {
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
         });
 
+        if let Some(action) = dock_action {
+            self.layout.rearrange(action);
+        }
         for tab in tabs_to_close {
             if let EditorTab::CustomWindow { window_id, .. } = &tab {
                 closed_custom_windows.push(window_id.clone());
