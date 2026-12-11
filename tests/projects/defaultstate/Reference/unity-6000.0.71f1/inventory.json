@@ -4226,6 +4226,84 @@
     },
     {
       "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "static",
+      "type": "UnityEditor.iOS.Xcode.Extensions.PBXProjectExtensions"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.PBXCapabilityType"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "candidate",
+      "type": "UnityEditor.iOS.Xcode.PBXProject"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "candidate",
+      "type": "UnityEditor.iOS.Xcode.PlistDocument"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.PlistElement"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "candidate",
+      "type": "UnityEditor.iOS.Xcode.PlistElementArray"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.PlistElementBoolean"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.PlistElementDate"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "candidate",
+      "type": "UnityEditor.iOS.Xcode.PlistElementDict"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.PlistElementInteger"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.PlistElementReal"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.PlistElementString"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.iOS.Extensions.Xcode",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.iOS.Xcode.ProjectCapabilityManager"
+    },
+    {
+      "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditorInternal.AssemblyDefinitionImporter"

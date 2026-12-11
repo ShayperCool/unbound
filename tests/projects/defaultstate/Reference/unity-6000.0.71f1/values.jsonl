@@ -18696,4 +18696,24 @@
 {"key":"UnityEditor.Build.Reporting.BuildSummary/Property/UnityEditor.Build.Reporting.BuildSummary/totalWarnings","status":"value","value":"0"}
 {"key":"UnityEditor.Callbacks.PostProcessBuildAttribute/@factory","status":"value","value":"class"}
 {"key":"UnityEditor.Callbacks.PostProcessBuildAttribute/Property/System.Attribute/TypeId","status":"value","value":"type:UnityEditor.Callbacks.PostProcessBuildAttribute"}
+{"key":"UnityEditor.iOS.Xcode.Extensions.PBXProjectExtensions/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.iOS.Xcode.PBXCapabilityType/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.iOS.Xcode.PBXProject/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.iOS.Xcode.PBXProject/Property/UnityEditor.iOS.Xcode.PBXProject/unityPostprocessTargetPhonyBuildPhaseName","status":"value","value":"string:Unity Phony Postprocess Target"}
+{"key":"UnityEditor.iOS.Xcode.PlistDocument/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.iOS.Xcode.PlistDocument/Field/UnityEditor.iOS.Xcode.PlistDocument/root","status":"value","value":"UnityEditor.iOS.Xcode.PlistElementDict{values=[]}"}
+{"key":"UnityEditor.iOS.Xcode.PlistDocument/Field/UnityEditor.iOS.Xcode.PlistDocument/version","status":"value","value":"string:1.0"}
+{"key":"UnityEditor.iOS.Xcode.PlistElement/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementArray/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementArray/Property/UnityEditor.iOS.Xcode.PlistElement/Item(System.String)","status":"not-readable","value":"indexer-requires-arguments"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementArray/Field/UnityEditor.iOS.Xcode.PlistElementArray/values","status":"value","value":"[]"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementBoolean/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementDate/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementDict/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementDict/Property/UnityEditor.iOS.Xcode.PlistElementDict/Item(System.String)","status":"not-readable","value":"indexer-requires-arguments"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementDict/Property/UnityEditor.iOS.Xcode.PlistElementDict/values","status":"value","value":"[]"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementInteger/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementReal/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.iOS.Xcode.PlistElementString/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.iOS.Xcode.ProjectCapabilityManager/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"complete","status":"value","value":"1"}

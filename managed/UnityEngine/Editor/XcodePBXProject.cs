@@ -470,6 +470,9 @@ namespace UnityEditor.iOS.Xcode
 
     public partial class PBXProject
     {
+        [Unbound.EditorFaithful("matches the Unity 6000.0.71f1 Editor, tests/projects/defaultstate")]
+        public string unityPostprocessTargetPhonyBuildPhaseName => "Unity Phony Postprocess Target";
+
         PbxDict m_Root;
         string m_UnityMainTargetGuid;
         string m_UnityFrameworkTargetGuid;
