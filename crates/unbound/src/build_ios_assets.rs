@@ -462,19 +462,23 @@ fn collect_reachable_assets(project: &Project) -> ReachableAssetWalk {
         if !visited.insert(path.clone()) {
             continue;
         }
+        found_guids.clear();
+        // Scan companion `.meta` files for external references (e.g. `ModelImporter.externalObjects`
+        // remapped `.mat` assets on `.fbx`/`.obj` models, or `ScriptedImporter` dependencies).
+        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+        if let Ok(meta_bytes) = fs::read(&meta_path) {
+            scan_guid_references(&meta_bytes, &mut found_guids);
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if ext != "unity" && !is_yaml_doc_asset_ext(&ext) {
-            continue;
+        if (ext == "unity" || is_yaml_doc_asset_ext(&ext))
+            && let Ok(bytes) = fs::read(&path)
+        {
+            scan_guid_references(&bytes, &mut found_guids);
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        found_guids.clear();
-        scan_guid_references(&bytes, &mut found_guids);
         for guid in &found_guids {
             reachable_guids.insert(guid.clone());
             if let Some(target) = guid_to_path.get(guid)
@@ -2542,5 +2546,42 @@ TextureImporter:
         assert!(g > 150, "expected XYZ tangent normal G (~192), got {g}");
         assert!(b > 180, "expected XYZ tangent normal B (~240), got {b}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_reachability_scans_model_external_materials_and_transitive_textures() {
+        let model_meta = "\
+fileFormatVersion: 2
+guid: b44f3940c4940544a8c2c6aee5fa086f
+ModelImporter:
+  externalObjects:
+  - first:
+      type: UnityEngine:Material
+      name: CharacterMat
+    second: {fileID: 2100000, guid: a0f36fc0d25b946499ac2f95f2b6ab9b, type: 2}
+";
+        let mat_yaml = "\
+Material:
+  m_SavedProperties:
+    m_TexEnvs:
+    - Texture2D_D7D2919C:
+        m_Texture: {fileID: 2800000, guid: e20889403221e4d4a939367b675af181, type: 3}
+";
+        let mut model_refs = Vec::new();
+        scan_guid_references(model_meta.as_bytes(), &mut model_refs);
+        assert!(
+            model_refs
+                .iter()
+                .any(|g| g == "a0f36fc0d25b946499ac2f95f2b6ab9b"),
+            "ModelImporter.externalObjects material GUID must be discovered from .fbx.meta"
+        );
+        let mut mat_refs = Vec::new();
+        scan_guid_references(mat_yaml.as_bytes(), &mut mat_refs);
+        assert!(
+            mat_refs
+                .iter()
+                .any(|g| g == "e20889403221e4d4a939367b675af181"),
+            "ShaderGraph texture GUID must be discovered from remapped .mat"
+        );
     }
 }
