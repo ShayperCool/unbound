@@ -1,0 +1,309 @@
+//! Render the actual editor without a project, window server, or managed domain.
+//! Set UNBOUND_UI_CAPTURE to a PNG path in the run cache to also exercise the GPU pass.
+//! UNBOUND_UI_SCENE supplies an optional viewport PNG. UI assets always come from the editor.
+use super::*;
+use crate::layout::LayoutPreset;
+use egui::{ColorImage, RawInput, Rect, TextureOptions, pos2, vec2};
+
+fn node(name: &str, children: Vec<GameObjectNode>) -> GameObjectNode {
+    GameObjectNode {
+        name: name.into(),
+        id: name.into(),
+        children,
+        active_self: true,
+        active_in_hierarchy: true,
+        tag: "Untagged".into(),
+        ..Default::default()
+    }
+}
+
+fn component(name: &str) -> ComponentSummary {
+    ComponentSummary {
+        id: name.into(),
+        short_name: name.into(),
+        type_name: format!("UnityEngine.{name}"),
+        ..Default::default()
+    }
+}
+
+fn fixture() -> EditorApp {
+    let mut app = EditorApp::new(
+        EditorBridge::new(Arc::default()),
+        ThemePreset::Noir,
+        Arc::default(),
+    );
+    app.layout.apply_preset(LayoutPreset::Default);
+    let s = &mut app.state;
+    s.status.phase = unbound_mcp::SessionPhase::Edit;
+    s.pivot_mode = PivotMode::Center;
+    s.pivot_space = PivotSpace::Global;
+    s.console_counts.logs = 1;
+    let leaf = |name: &str| node(name, vec![]);
+    let group = |name: &str| node(name, vec![leaf("Child")]);
+    let object = |name: &str, ty: &str| GameObjectNode {
+        components: vec![component(ty)],
+        ..leaf(name)
+    };
+    let mut player = node("Player", vec![group("Armature"), leaf("Player Mesh")]);
+    player.tag = "Player".into();
+    player.components = [
+        "Transform",
+        "Animator",
+        "CapsuleCollider",
+        "PlayerMovement",
+        "Rigidbody",
+        "AudioSource",
+    ]
+    .map(component)
+    .into();
+    s.scenes = vec![SceneTree {
+        name: "DemoScene".into(),
+        is_active: true,
+        is_loaded: true,
+        roots: vec![
+            object("Main Camera", "Camera"),
+            node(
+                "Lighting",
+                vec![
+                    object("Directional Light", "Light"),
+                    object("Point Light", "Light"),
+                ],
+            ),
+            node(
+                "Level A",
+                vec![group("Room Start"), group("Room Finish"), group("Hallway")],
+            ),
+            player,
+            object("Follow Camera", "Camera"),
+            leaf("GameEnding"),
+            group("FaderCanvas"),
+            leaf("EventSystem"),
+            group("Enemies"),
+            group("Waypoints"),
+            object("Audio", "AudioSource"),
+            group("Key&Door"),
+        ],
+        ..Default::default()
+    }];
+    s.hierarchy_expanded = ["Lighting", "Level A", "Player"].map(String::from).into();
+    s.active_selection_id = Some("Player".into());
+    s.selected_ids = vec!["Player".into()];
+    s.inspected_transform = Some(TransformData {
+        go_id: "Player".into(),
+        local_position: [1.24, 0., -4.25],
+        local_euler_angles: [0., 135., 0.],
+        local_scale: [1.; 3],
+        ..Default::default()
+    });
+    s.inspector_collapsed_comps = ["Rigidbody", "AudioSource"].map(String::from).into();
+    let field = |name: &str, kind: &str, value: Value| SerializedProp {
+        name: name.into(),
+        property_path: name.into(),
+        property_type: kind.into(),
+        value,
+        ..Default::default()
+    };
+    let asset =
+        |name: &str, reference: &str| field(name, "ObjectReference", json!({"name":reference}));
+    s.inspected_component_props.insert(
+        "Animator".into(),
+        vec![
+            asset("m_Controller", "Player"),
+            asset("m_Avatar", "PlayerAvatar"),
+            field("m_ApplyRootMotion", "Boolean", json!(true)),
+        ],
+    );
+    s.inspected_component_props.insert(
+        "CapsuleCollider".into(),
+        vec![
+            field("m_IsTrigger", "Boolean", json!(false)),
+            field("m_Radius", "Float", json!(0.45)),
+            field("m_Height", "Float", json!(1.86)),
+            field("m_Direction", "Integer", json!(1)),
+        ],
+    );
+    s.inspected_component_props.insert(
+        "PlayerMovement".into(),
+        vec![
+            field("speed", "Float", json!(4.5)),
+            field("turnSpeed", "Float", json!(12)),
+            asset("footsteps", "Wood_Footstep"),
+        ],
+    );
+    s.project_current_folder = "Assets/Gameplay".into();
+    s.assets = parse_assets(&json!({"assets":[
+        {"path":"Assets/Gameplay","isFolder":true},{"path":"Assets/Materials","isFolder":true},
+        {"path":"Assets/Scenes","isFolder":true},{"path":"Packages","isFolder":true},
+        {"path":"Assets/Gameplay/Audio","isFolder":true},{"path":"Assets/Gameplay/Prefabs","isFolder":true},
+        {"path":"Assets/Gameplay/Player.prefab","type":"GameObject"},
+        {"path":"Assets/Gameplay/Movement.cs","type":"MonoScript"},
+        {"path":"Assets/Gameplay/Wood.mat","type":"Material"},
+        {"path":"Assets/Gameplay/Floor.png","type":"Texture2D"},
+        {"path":"Assets/Gameplay/Walk.anim","type":"AnimationClip"},
+        {"path":"Assets/Gameplay/Main.unity","type":"SceneAsset"}
+    ]}));
+    s.project_folder_children = build_project_folder_children(&s.assets);
+    app
+}
+
+fn frame(app: &mut EditorApp, scale: u32) -> egui::FullOutput {
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1344., 840.))),
+        time: Some(1.),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(scale as f32);
+    app.ui_frame(input)
+}
+
+#[test]
+fn default_workspace() {
+    let mut app = fixture();
+    let scale = std::env::var("UNBOUND_UI_SCALE").map_or(2, |s| s.parse::<u32>().unwrap());
+    assert!((1..=3).contains(&scale));
+    let scene = std::env::var_os("UNBOUND_UI_SCENE").map(|file| {
+        let pixels = image::open(file).unwrap().into_rgba8();
+        let image = ColorImage::from_rgba_unmultiplied(
+            [pixels.width() as usize, pixels.height() as usize],
+            pixels.as_raw(),
+        );
+        app.ctx.load_texture("scene", image, TextureOptions::LINEAR)
+    });
+    app.state.scene_viewport_texture_id = scene.as_ref().map(|texture| texture.id());
+    let mut output = frame(&mut app, scale);
+    for _ in 0..2 {
+        output.append(frame(&mut app, scale));
+    }
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((
+                t.galley.text(),
+                t.pos.x,
+                t.pos.y,
+                t.galley.size().x,
+                t.galley.size().y,
+            )),
+            _ => None,
+        })
+        .collect();
+    let vp = app.state.scene_viewport_rect.unwrap();
+    assert!(
+        (vp.left() - 250.).abs() < 3. && (vp.bottom() - 599.).abs() < 6.,
+        "{vp:?}"
+    );
+    for label in [
+        "Hierarchy",
+        "Scene",
+        "Inspector",
+        "Transform",
+        "Project",
+        "Search Project",
+        "Gameplay",
+        "PlayerAvatar",
+        "Turn Speed",
+        "Y-Axis",
+    ] {
+        assert!(labels.iter().any(|l| l.0 == label), "missing {label}");
+    }
+    if let Some(path) = std::env::var_os("UNBOUND_UI_CAPTURE").map(std::path::PathBuf::from) {
+        std::fs::write(
+            path.with_extension("json"),
+            serde_json::to_vec(
+                &json!({"viewport":[vp.left(),vp.top(),vp.right(),vp.bottom()],"labels":labels}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        capture(&mut app, output, 1344 * scale, 840 * scale, &path);
+    } else {
+        output.textures_delta.clear();
+    }
+}
+
+fn capture(
+    app: &mut EditorApp,
+    output: egui::FullOutput,
+    width: u32,
+    height: u32,
+    path: &std::path::Path,
+) {
+    // Native wgpu adapters and devices are returned synchronously.
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("expected a native GPU backend"),
+        }
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    app.renderer = Some(EditorApp::renderer(&device, format));
+    app.paint_frame(
+        &device,
+        &queue,
+        device.create_command_encoder(&Default::default()),
+        &view,
+        (width, height),
+        output,
+    );
+    let stride = width * 4;
+    assert!(stride.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(stride) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(height),
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    image::save_buffer(
+        path,
+        &buffer.slice(..).get_mapped_range().unwrap(),
+        width,
+        height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}

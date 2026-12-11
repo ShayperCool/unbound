@@ -1482,16 +1482,7 @@ impl EditorOverlay for EditorApp {
             None,
             None,
         );
-        let renderer = egui_wgpu::Renderer::new(
-            device,
-            surface_format,
-            egui_wgpu::RendererOptions {
-                msaa_samples: 1,
-                depth_stencil_format: None,
-                dithering: false,
-                predictable_texture_filtering: false,
-            },
-        );
+        let renderer = Self::renderer(device, surface_format);
         self.winit_state = Some(winit_state);
         self.renderer = Some(renderer);
         self.state.theme.apply_to_egui(&self.ctx);
@@ -1664,6 +1655,52 @@ impl EditorOverlay for EditorApp {
         };
         let raw_input = ws.take_egui_input(ctx.window);
 
+        let mut full_output = self.ui_frame(raw_input);
+        if let Some(ws) = self.winit_state.as_mut() {
+            ws.handle_platform_output(ctx.window, std::mem::take(&mut full_output.platform_output));
+        }
+        self.paint_frame(
+            ctx.device,
+            ctx.queue,
+            encoder,
+            ctx.target_view,
+            ctx.target_size,
+            full_output,
+        );
+
+        let ui_ms = ui_start.elapsed().as_secs_f32() * 1000.0;
+        self.state.ui_ms_smoothed = self.state.ui_ms_smoothed * 0.9 + ui_ms * 0.1;
+    }
+
+    fn on_resize(&mut self, _width: u32, _height: u32) {}
+
+    fn shutdown(&mut self) {
+        if self.state.reopen_launcher_requested {
+            self.reopen_launcher_flag.store(true, Ordering::SeqCst);
+        }
+        let _ = self.layout.save_to_disk();
+        self.scene_viewport_target = None;
+        self.game_viewport_target = None;
+        self.renderer = None;
+        self.winit_state = None;
+    }
+}
+
+impl EditorApp {
+    fn renderer(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> egui_wgpu::Renderer {
+        egui_wgpu::Renderer::new(
+            device,
+            surface_format,
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                dithering: false,
+                predictable_texture_filtering: false,
+            },
+        )
+    }
+
+    fn ui_frame(&mut self, raw_input: egui::RawInput) -> egui::FullOutput {
         self.state.scene_viewport_rect = None;
         self.state.game_viewport_rect = None;
         self.state.scene_viewport_hovered = false;
@@ -1779,15 +1816,23 @@ impl EditorOverlay for EditorApp {
         self.execute_shortcuts(shortcut_actions);
         self.apply_pending_layout_actions();
 
-        if let Some(ws) = self.winit_state.as_mut() {
-            ws.handle_platform_output(ctx.window, full_output.platform_output);
-        }
+        full_output
+    }
 
+    fn paint_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        full_output: egui::FullOutput,
+    ) {
         let pixels_per_point = full_output.pixels_per_point;
         let tris = self.ctx.tessellate(full_output.shapes, pixels_per_point);
 
         let screen_desc = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [ctx.target_size.0.max(1), ctx.target_size.1.max(1)],
+            size_in_pixels: [target_size.0.max(1), target_size.1.max(1)],
             pixels_per_point,
         };
 
@@ -1796,18 +1841,17 @@ impl EditorOverlay for EditorApp {
         };
         for (id, deltas) in &full_output.textures_delta.set {
             for delta in deltas {
-                renderer.update_texture(ctx.device, ctx.queue, *id, delta);
+                renderer.update_texture(device, queue, *id, delta);
             }
         }
-        let extra_cmds =
-            renderer.update_buffers(ctx.device, ctx.queue, &mut encoder, &tris, &screen_desc);
+        let extra_cmds = renderer.update_buffers(device, queue, &mut encoder, &tris, &screen_desc);
 
         {
             let clear = self.state.theme.bg;
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("unbound editor egui pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: ctx.target_view,
+                    view: target_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1830,29 +1874,17 @@ impl EditorOverlay for EditorApp {
 
         let mut submits = extra_cmds;
         submits.push(encoder.finish());
-        ctx.queue.submit(submits);
+        queue.submit(submits);
 
         for id in &full_output.textures_delta.free {
             renderer.free_texture(id);
         }
-
-        let ui_ms = ui_start.elapsed().as_secs_f32() * 1000.0;
-        self.state.ui_ms_smoothed = self.state.ui_ms_smoothed * 0.9 + ui_ms * 0.1;
-    }
-
-    fn on_resize(&mut self, _width: u32, _height: u32) {}
-
-    fn shutdown(&mut self) {
-        if self.state.reopen_launcher_requested {
-            self.reopen_launcher_flag.store(true, Ordering::SeqCst);
-        }
-        let _ = self.layout.save_to_disk();
-        self.scene_viewport_target = None;
-        self.game_viewport_target = None;
-        self.renderer = None;
-        self.winit_state = None;
     }
 }
+
+#[cfg(test)]
+#[path = "visual_test.rs"]
+mod visual_test;
 
 // ── JSON response parsers ────────────────────────────────────────────────────────────────────────
 
