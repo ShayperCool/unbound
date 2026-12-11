@@ -125,6 +125,7 @@ namespace Unbound.Runtime
             bool stoppedOnError = false;
 
             int? prevExplicitUndoGroup = s_ExplicitUndoGroup;
+            string prevExplicitUndoGroupName = s_ExplicitUndoGroupName;
             int managedGroup = -1;
             if (manageUndoGroup && !s_ExplicitUndoGroup.HasValue)
             {
@@ -132,6 +133,7 @@ namespace Unbound.Runtime
                 managedGroup = Undo.GetCurrentGroup();
                 Undo.SetCurrentGroupName(undoGroupName);
                 s_ExplicitUndoGroup = managedGroup;
+                s_ExplicitUndoGroupName = undoGroupName;
             }
 
             s_InBatchExecute = true;
@@ -252,6 +254,7 @@ namespace Unbound.Runtime
                 if (managedGroup >= 0)
                 {
                     s_ExplicitUndoGroup = prevExplicitUndoGroup;
+                    s_ExplicitUndoGroupName = prevExplicitUndoGroupName;
                     Undo.CollapseUndoOperations(managedGroup);
                 }
             }

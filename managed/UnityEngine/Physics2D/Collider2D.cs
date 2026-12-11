@@ -766,6 +766,7 @@ namespace UnityEngine
         {
             ReadColliderData(body, resolver);
             m_Radius = body.Float("m_Radius", 0.5f);
+            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)
@@ -871,6 +872,7 @@ namespace UnityEngine
             m_Size = body.Get("m_Size") != null ? body.Vector2("m_Size") : Vector2.one;
             m_EdgeRadius = body.Float("m_EdgeRadius");
             m_AutoTiling = body.Bool("m_AutoTiling");
+            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)
@@ -1006,6 +1008,7 @@ namespace UnityEngine
             ReadColliderData(body, resolver);
             m_Size = body.Get("m_Size") != null ? body.Vector2("m_Size") : new Vector2(0.5f, 1f);
             m_Direction = (CapsuleDirection2D)body.Int("m_Direction");
+            if (m_Registered) { OnEngineDisable(); OnEngineEnable(); }
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)

@@ -1708,7 +1708,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "offsetY": { "type": "integer", "minimum": 0, "default": 0 },
                         "paddingX": { "type": "integer", "minimum": 0, "default": 0 },
                         "paddingY": { "type": "integer", "minimum": 0, "default": 0 },
-                        "namePrefix": { "type": "string" },
+                        "namePrefix": { "type": "string", "description": "Slice name prefix (default: texture filename). Slices are named '<prefix>_0', '<prefix>_1', ... (without doubling a trailing underscore)." },
                         "pivot": vec2_schema(),
                         "skipEmpty": { "type": "boolean", "default": false }
                     },
@@ -1736,7 +1736,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "tilemap_create",
-            "Creates a Grid (or attaches to an existing Grid) with a child Tilemap + TilemapRenderer (and optional TilemapCollider2D) with grouped Undo and standard Unity scene YAML persistence.",
+            "Creates a Grid (or attaches to an existing Grid) with a child Tilemap + TilemapRenderer (and optional TilemapCollider2D) with grouped Undo and standard Unity scene YAML persistence. Returns both 'id' and 'tilemapId' for the created Tilemap GameObject.",
             json!({
                 "name": { "type": "string", "default": "Tilemap", "description": "Tilemap GameObject name." },
                 "gridName": { "type": "string", "default": "Grid", "description": "Grid GameObject name when creating a new Grid." },

@@ -13,10 +13,16 @@ namespace Unbound.Runtime
     internal static partial class EditMcpBridge
     {
         static int? s_ExplicitUndoGroup;
+        static string s_ExplicitUndoGroupName;
+
+        static string EffectiveUndoName(JsonElement args, string defaultName) =>
+            !string.IsNullOrEmpty(s_ExplicitUndoGroupName)
+                ? s_ExplicitUndoGroupName
+                : GetString(args, "undoGroupName", defaultName);
 
         static int BeginToolUndo(JsonElement args, string defaultName)
         {
-            string groupName = GetString(args, "undoGroupName", defaultName);
+            string groupName = EffectiveUndoName(args, defaultName);
             if (!s_ExplicitUndoGroup.HasValue)
             {
                 Undo.IncrementCurrentGroup();
@@ -78,7 +84,7 @@ namespace Unbound.Runtime
             if (tagVal != null) go.tag = tagVal;
             if (layerVal.HasValue) go.layer = layerVal.Value;
 
-            Undo.RegisterCreatedObjectUndo(go, GetString(args, "undoGroupName", "Create GameObject"));
+            Undo.RegisterCreatedObjectUndo(go, EffectiveUndoName(args, "Create GameObject"));
             EndToolUndo(undoGroup);
             MarkObjectSceneDirty(go);
             return SerializeGameObjectSummary(go);
@@ -96,7 +102,7 @@ namespace Unbound.Runtime
             clone.name = !string.IsNullOrEmpty(newName) ? newName : src.name;
             if (parentGo == null && SceneRegistry.Get(src.m_Scene) is SceneData srcScene && clone.m_Scene != srcScene.Handle)
                 SceneRegistry.MoveToScene(clone, srcScene);
-            Undo.RegisterCreatedObjectUndo(clone, GetString(args, "undoGroupName", "Duplicate GameObject"));
+            Undo.RegisterCreatedObjectUndo(clone, EffectiveUndoName(args, "Duplicate GameObject"));
             EndToolUndo(undoGroup);
             MarkObjectSceneDirty(clone);
             return SerializeGameObjectSummary(clone);
@@ -415,6 +421,7 @@ namespace Unbound.Runtime
             int groupId = Undo.GetCurrentGroup();
             Undo.SetCurrentGroupName(name);
             s_ExplicitUndoGroup = groupId;
+            s_ExplicitUndoGroupName = name;
             return new JsonObject
             {
                 ["groupId"] = groupId,
@@ -428,6 +435,7 @@ namespace Unbound.Runtime
             bool collapse = GetBool(args, "collapse") ?? true;
             if (collapse) Undo.CollapseUndoOperations(groupId);
             s_ExplicitUndoGroup = null;
+            s_ExplicitUndoGroupName = null;
             return new JsonObject
             {
                 ["groupId"] = groupId,

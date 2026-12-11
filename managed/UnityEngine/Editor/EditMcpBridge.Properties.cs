@@ -601,6 +601,28 @@ namespace Unbound.Runtime
             return main;
         }
 
+        static Object CoerceObjectReferenceForExpectedType(Object resolved, Type expectedType, string propPath)
+        {
+            if (resolved == null || expectedType == null || expectedType == typeof(Object))
+                return resolved;
+            if (expectedType.IsInstanceOfType(resolved))
+                return resolved;
+            if (resolved is GameObject go && typeof(Component).IsAssignableFrom(expectedType))
+            {
+                var comp = go.GetComponent(expectedType);
+                if (comp != null && !comp.m_Destroyed)
+                    return comp;
+                throw new McpError(
+                    "type_mismatch",
+                    $"Property '{propPath}' expects '{expectedType.Name}', but GameObject '{go.name}' does not have a '{expectedType.Name}' component.");
+            }
+            if (resolved is Component srcComp && expectedType == typeof(GameObject) && srcComp.gameObject != null)
+                return srcComp.gameObject;
+            throw new McpError(
+                "type_mismatch",
+                $"Property '{propPath}' expects '{expectedType.Name}', but resolved value is '{resolved.GetType().Name}'.");
+        }
+
         static Object ResolveObjectReferenceValue(JsonElement val, string path, Type expectedType = null)
         {
             if (val.ValueKind == JsonValueKind.Null) return null;
@@ -610,27 +632,27 @@ namespace Unbound.Runtime
                 if (string.IsNullOrEmpty(s)) return null;
                 if (s.StartsWith("go:", StringComparison.Ordinal) || s.StartsWith("comp:", StringComparison.Ordinal)
                     || s.StartsWith("obj:", StringComparison.Ordinal) || s.StartsWith("GlobalObjectId_V1-", StringComparison.Ordinal))
-                    return RequireObject(s, path);
+                    return CoerceObjectReferenceForExpectedType(RequireObject(s, path), expectedType, path);
                 if (s.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) || s.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
                 {
                     SplitAssetAndSubAssetSpec(s, out string assetPath, out string subName);
-                    return LoadAssetForReference(assetPath, subName, expectedType, path);
+                    return CoerceObjectReferenceForExpectedType(LoadAssetForReference(assetPath, subName, expectedType, path), expectedType, path);
                 }
                 // Try GUID lookup.
                 var guidPath = AssetDatabase.GUIDToAssetPath(s);
                 if (!string.IsNullOrEmpty(guidPath))
-                    return LoadAssetForReference(guidPath, null, expectedType, path);
-                return RequireObject(s, path);
+                    return CoerceObjectReferenceForExpectedType(LoadAssetForReference(guidPath, null, expectedType, path), expectedType, path);
+                return CoerceObjectReferenceForExpectedType(RequireObject(s, path), expectedType, path);
             }
             if (val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out int id))
             {
                 if (id == 0) return null;
-                return RequireObject(id.ToString(CultureInfo.InvariantCulture), path);
+                return CoerceObjectReferenceForExpectedType(RequireObject(id.ToString(CultureInfo.InvariantCulture), path), expectedType, path);
             }
             if (val.ValueKind == JsonValueKind.Object)
             {
                 if (GetString(val, "id") is string handle && !string.IsNullOrEmpty(handle))
-                    return RequireObject(handle, path);
+                    return CoerceObjectReferenceForExpectedType(RequireObject(handle, path), expectedType, path);
                 string assetPath = GetString(val, "assetPath");
                 string subName = GetString(val, "subAssetName");
                 if (string.IsNullOrEmpty(assetPath) && GetString(val, "guid") is string guid && !string.IsNullOrEmpty(guid))
@@ -643,7 +665,7 @@ namespace Unbound.Runtime
                     Type reqType = !string.IsNullOrEmpty(subTypeName)
                         ? ResolveType(subTypeName, typeof(Object))
                         : expectedType;
-                    return LoadAssetForReference(assetPath, subName, reqType, path);
+                    return CoerceObjectReferenceForExpectedType(LoadAssetForReference(assetPath, subName, reqType, path), expectedType, path);
                 }
                 throw new McpError("invalid_argument", $"ObjectReference for '{path}' must specify 'id', 'assetPath', or 'guid'.");
             }

@@ -1026,6 +1026,21 @@ namespace UnityEngine.Tests
                 Assert.True(srGo.GetComponent<SpriteRenderer>().flipX);
                 Assert.Equal(7, srGo.GetComponent<SpriteRenderer>().sortingOrder);
 
+                // Verify property_set rejects incompatible ObjectReference types cleanly instead of silently ignoring.
+                using var srBadRef = Exec("property_set", new { targetId = srCompId, propertyPath = "m_Sprite", value = EditMcpBridge.MakeHandle(sunGo) });
+                Assert.False(srBadRef.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("type_mismatch", srBadRef.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // Verify property_set auto-resolves a GameObject handle for a Component-typed ObjectReference (Canvas.worldCamera).
+                var camGo = new GameObject("UiCam", typeof(Camera));
+                string canvasCompId = EditMcpBridge.MakeHandle(canvasGo.GetComponent<Canvas>());
+                using var camRefOk = Exec("property_set", new { targetId = canvasCompId, propertyPath = "m_Camera", value = EditMcpBridge.MakeHandle(camGo) });
+                Assert.True(camRefOk.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Same(camGo.GetComponent<Camera>(), canvasGo.GetComponent<Canvas>().worldCamera);
+
+                // Verify tilemap_create exposes both 'id' and 'tilemapId'.
+                Assert.Equal(tmId, tmInfo.GetProperty("id").GetString());
+
                 // Verify SceneFiles.Write writes RenderSettings (including m_Sun), Grid, Tilemap, and TilemapRenderer cleanly!
                 string sceneYaml = SceneFiles.Write(SceneRegistry.Active);
                 Assert.NotNull(sceneYaml);

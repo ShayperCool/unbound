@@ -884,7 +884,7 @@ namespace Unbound.Runtime
                     createdRoots.Add(createdGo);
             }
 
-            string undoLabel = GetString(args, "undoGroupName", $"Create UI {kind}");
+            string undoLabel = EffectiveUndoName(args, $"Create UI {kind}");
             foreach (var rootObj in createdRoots)
                 Undo.RegisterCreatedObjectUndo(rootObj, undoLabel);
             EndToolUndo(undoGroup);
