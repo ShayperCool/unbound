@@ -879,6 +879,18 @@ namespace Unbound.Runtime
                 }
             }
 
+            internal void AnimationCurveField(string key, AnimationCurve curve, int level = 1)
+            {
+                Key(key, level);
+                Curve(curve ?? new AnimationCurve(), level + 1);
+            }
+
+            internal void GradientField(string key, Gradient gradient, int level = 1)
+            {
+                Key(key, level);
+                GradientBlock(gradient ?? new Gradient(), level + 1);
+            }
+
             static int Infinity(WrapMode mode) => BuiltinLayout.Infinity(mode);
 
             void Curve(AnimationCurve curve, int level)

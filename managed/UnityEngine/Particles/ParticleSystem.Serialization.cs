@@ -587,10 +587,224 @@ namespace UnityEngine
             m_Trails.colorOverLifetime = s.m_Trails.colorOverLifetime.Clone();
             m_Trails.colorOverTrail = s.m_Trails.colorOverTrail.Clone();
         }
+
+        // ------------------------------------------------------------------ writing
+
+        static readonly AnimationCurve s_DefaultConstantCurve = DefaultConstantCurve();
+        static readonly Gradient s_DefaultWhiteGradient = new Gradient();
+
+        static AnimationCurve DefaultConstantCurve()
+        {
+            const float DefaultWeight = 1f / 3f;
+            var k0 = new Keyframe(0f, 1f) { inWeight = DefaultWeight, outWeight = DefaultWeight };
+            var k1 = new Keyframe(1f, 1f) { inWeight = DefaultWeight, outWeight = DefaultWeight };
+            return new AnimationCurve(k0, k1);
+        }
+
+        static void WriteModuleCurve(UnityYamlWriter.Writer w, string key, in ModuleCurve c, int level)
+        {
+            w.Key(key, level);
+            int inner = level + 1;
+            w.Int("serializedVersion", 2, inner);
+            w.Int("minMaxState", (int)c.mode, inner);
+            w.Float("scalar", c.scalar, inner);
+            w.Float("minScalar", c.minScalar, inner);
+            w.AnimationCurveField("maxCurve", c.maxCurve ?? s_DefaultConstantCurve, inner);
+            w.AnimationCurveField("minCurve", c.minCurve ?? s_DefaultConstantCurve, inner);
+        }
+
+        static void WriteMinMaxGradient(UnityYamlWriter.Writer w, string key, in MinMaxGradient g, int level)
+        {
+            w.Key(key, level);
+            int inner = level + 1;
+            w.Int("serializedVersion", 2, inner);
+            w.Int("minMaxState", (int)g.m_Mode, inner);
+            w.Color("minColor", g.m_ColorMin, inner);
+            w.Color("maxColor", g.m_ColorMax, inner);
+            w.GradientField("maxGradient", g.m_GradientMax ?? s_DefaultWhiteGradient, inner);
+            w.GradientField("minGradient", g.m_GradientMin ?? s_DefaultWhiteGradient, inner);
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            var M = m_Main;
+            w.Float("lengthInSec", M.duration);
+            w.Float("simulationSpeed", M.simulationSpeed);
+            w.Int("stopAction", (int)M.stopAction);
+            w.Int("cullingMode", (int)M.cullingMode);
+            w.Int("ringBufferMode", (int)M.ringBufferMode);
+            w.Vector2("ringBufferLoopRange", M.ringBufferLoopRange);
+            w.Int("emitterVelocityMode", (int)M.emitterVelocityMode);
+            w.Bool("looping", M.loop);
+            w.Bool("prewarm", M.prewarm);
+            w.Bool("playOnAwake", M.playOnAwake);
+            w.Bool("useUnscaledTime", M.useUnscaledTime);
+            w.Bool("autoRandomSeed", M.autoRandomSeed);
+            WriteModuleCurve(w, "startDelay", in M.startDelay, 1);
+            w.Int("moveWithTransform", (int)M.simulationSpace);
+            w.Ref("moveWithCustomTransform", M.customSimulationSpace);
+            w.Int("scalingMode", (int)M.scalingMode);
+            w.Int("randomSeed", M.randomSeed);
+
+            w.Key("InitialModule", 1);
+            WriteModuleCurve(w, "startLifetime", in M.startLifetime, 2);
+            WriteModuleCurve(w, "startSpeed", in M.startSpeed, 2);
+            WriteMinMaxGradient(w, "startColor", in M.startColor, 2);
+            WriteModuleCurve(w, "startSize", in M.startSizeX, 2);
+            WriteModuleCurve(w, "startSizeY", in M.startSizeY, 2);
+            WriteModuleCurve(w, "startSizeZ", in M.startSizeZ, 2);
+            WriteModuleCurve(w, "startRotationX", in M.startRotationX, 2);
+            WriteModuleCurve(w, "startRotationY", in M.startRotationY, 2);
+            WriteModuleCurve(w, "startRotation", in M.startRotationZ, 2);
+            w.Float("randomizeRotationDirection", M.flipRotation, 2);
+            w.Int("maxNumParticles", M.maxParticles, 2);
+            w.Vector3("customEmitterVelocity", M.customEmitterVelocity, 2);
+            w.Bool("size3D", M.startSize3D, 2);
+            w.Bool("rotation3D", M.startRotation3D, 2);
+            WriteModuleCurve(w, "gravityModifier", in M.gravityModifier, 2);
+            w.Int("gravitySource", (int)M.gravitySource, 2);
+
+            var S = m_Shape;
+            w.Key("ShapeModule", 1);
+            w.Bool("enabled", S.enabled, 2);
+            w.Int("type", (int)S.shapeType, 2);
+            w.Float("angle", S.angle, 2);
+            w.Float("length", S.length, 2);
+            w.Vector3("boxThickness", S.boxThickness, 2);
+            w.Float("radiusThickness", S.radiusThickness, 2);
+            w.Float("donutRadius", S.donutRadius, 2);
+            w.Vector3("m_Position", S.position, 2);
+            w.Vector3("m_Rotation", S.rotation, 2);
+            w.Vector3("m_Scale", S.scale, 2);
+            w.Int("placementMode", (int)S.meshShapeType, 2);
+            w.Int("m_MeshMaterialIndex", S.meshMaterialIndex, 2);
+            w.Float("m_MeshNormalOffset", S.normalOffset, 2);
+            w.Key("m_MeshSpawn", 2);
+            w.Int("mode", (int)S.meshSpawnMode, 3);
+            w.Float("spread", S.meshSpawnSpread, 3);
+            WriteModuleCurve(w, "speed", in S.meshSpawnSpeed, 3);
+            w.Ref("m_Mesh", S.mesh, 2);
+            w.Ref("m_MeshRenderer", S.meshRenderer, 2);
+            w.Ref("m_SkinnedMeshRenderer", S.skinnedMeshRenderer, 2);
+            w.Ref("m_Sprite", S.sprite, 2);
+            w.Ref("m_SpriteRenderer", S.spriteRenderer, 2);
+            w.Bool("m_UseMeshMaterialIndex", S.useMeshMaterialIndex, 2);
+            w.Bool("m_UseMeshColors", S.useMeshColors, 2);
+            w.Bool("alignToDirection", S.alignToDirection, 2);
+            w.Ref("m_Texture", S.texture, 2);
+            w.Int("m_TextureClipChannel", (int)S.textureClipChannel, 2);
+            w.Float("m_TextureClipThreshold", S.textureClipThreshold, 2);
+            w.Int("m_TextureUVChannel", S.textureUVChannel, 2);
+            w.Bool("m_TextureColorAffectsParticles", S.textureColorAffectsParticles, 2);
+            w.Bool("m_TextureAlphaAffectsParticles", S.textureAlphaAffectsParticles, 2);
+            w.Bool("m_TextureBilinearFiltering", S.textureBilinearFiltering, 2);
+            w.Float("randomDirectionAmount", S.randomDirectionAmount, 2);
+            w.Float("sphericalDirectionAmount", S.sphericalDirectionAmount, 2);
+            w.Float("randomPositionAmount", S.randomPositionAmount, 2);
+            w.Key("radius", 2);
+            w.Float("value", S.radius, 3);
+            w.Int("mode", (int)S.radiusMode, 3);
+            w.Float("spread", S.radiusSpread, 3);
+            WriteModuleCurve(w, "speed", in S.radiusSpeed, 3);
+            w.Key("arc", 2);
+            w.Float("value", S.arc, 3);
+            w.Int("mode", (int)S.arcMode, 3);
+            w.Float("spread", S.arcSpread, 3);
+            WriteModuleCurve(w, "speed", in S.arcSpeed, 3);
+
+            var E = m_Emission;
+            w.Key("EmissionModule", 1);
+            w.Bool("enabled", E.enabled, 2);
+            WriteModuleCurve(w, "rateOverTime", in E.rateOverTime, 2);
+            WriteModuleCurve(w, "rateOverDistance", in E.rateOverDistance, 2);
+            w.Int("m_BurstCount", E.bursts.Count, 2);
+            if (E.bursts.Count == 0)
+            {
+                w.Raw("m_Bursts", "[]", 2);
+            }
+            else
+            {
+                w.Key("m_Bursts", 2);
+                for (int i = 0; i < E.bursts.Count; i++)
+                {
+                    var b = E.bursts[i];
+                    w.Item("serializedVersion", "2", 2);
+                    w.Float("time", b.m_Time, 3);
+                    var countCurve = ModuleCurve.Constant(30f, CurveRange.NonNegative);
+                    countCurve.Set(b.m_Count);
+                    WriteModuleCurve(w, "countCurve", in countCurve, 3);
+                    w.Int("cycleCount", b.cycleCount, 3);
+                    w.Float("repeatInterval", b.repeatInterval, 3);
+                    w.Float("probability", b.probability, 3);
+                }
+            }
+
+            w.Key("SizeModule", 1);
+            w.Bool("enabled", m_Size.enabled, 2);
+            WriteModuleCurve(w, "curve", in m_Size.x, 2);
+            WriteModuleCurve(w, "y", in m_Size.y, 2);
+            WriteModuleCurve(w, "z", in m_Size.z, 2);
+            w.Bool("separateAxes", m_Size.separateAxes, 2);
+
+            w.Key("ColorModule", 1);
+            w.Bool("enabled", m_Color.enabled, 2);
+            WriteMinMaxGradient(w, "gradient", in m_Color.color, 2);
+        }
     }
 
     public sealed partial class ParticleSystemRenderer
     {
+        static string FormatStreamHex(List<ParticleSystemVertexStream> streams)
+        {
+            if (streams == null || streams.Count == 0) return "";
+            var chars = new char[streams.Count * 2];
+            const string Hex = "0123456789abcdef";
+            for (int i = 0; i < streams.Count; i++)
+            {
+                byte v = (byte)streams[i];
+                chars[i * 2] = Hex[v >> 4];
+                chars[i * 2 + 1] = Hex[v & 0xF];
+            }
+            return new string(chars);
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            WriteRendererData(w);
+            w.Int("m_RenderMode", (int)m_RenderMode);
+            w.Int("m_MeshDistribution", (int)m_MeshDistribution);
+            w.Int("m_SortMode", (int)m_SortMode);
+            w.Float("m_MinParticleSize", m_MinParticleSize);
+            w.Float("m_MaxParticleSize", m_MaxParticleSize);
+            w.Float("m_CameraVelocityScale", m_CameraVelocityScale);
+            w.Float("m_VelocityScale", m_VelocityScale);
+            w.Float("m_LengthScale", m_LengthScale);
+            w.Float("m_SortingFudge", m_SortingFudge);
+            w.Float("m_NormalDirection", m_NormalDirection);
+            w.Float("m_ShadowBias", m_ShadowBias);
+            w.Int("m_RenderAlignment", (int)m_RenderAlignment);
+            w.Vector3("m_Pivot", m_Pivot);
+            w.Vector3("m_Flip", m_Flip);
+            w.Bool("m_EnableGPUInstancing", m_EnableGPUInstancing);
+            w.Bool("m_AllowRoll", m_AllowRoll);
+            w.Bool("m_FreeformStretching", m_FreeformStretching);
+            w.Bool("m_RotateWithStretchDirection", m_RotateWithStretchDirection);
+            w.Bool("m_UseCustomVertexStreams", m_CustomVertexStreams);
+            w.Raw("m_VertexStreams", FormatStreamHex(m_VertexStreams));
+            w.Bool("m_UseCustomTrailVertexStreams", m_CustomTrailStreams);
+            w.Raw("m_TrailVertexStreams", FormatStreamHex(m_TrailVertexStreams));
+            for (int i = 0; i < 4; i++)
+            {
+                string suffix = i == 0 ? "" : i.ToString(global::System.Globalization.CultureInfo.InvariantCulture);
+                w.Ref("m_Mesh" + suffix, i < m_Meshes.Count ? m_Meshes[i] : null);
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                string suffix = i == 0 ? "" : i.ToString(global::System.Globalization.CultureInfo.InvariantCulture);
+                w.Float("m_MeshWeighting" + suffix, i < m_MeshWeightings.Count ? m_MeshWeightings[i] : 1f);
+            }
+            w.Int("m_MaskInteraction", (int)m_MaskInteraction);
+        }
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             ReadRendererData(body, resolver);
