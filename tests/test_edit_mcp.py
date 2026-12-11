@@ -586,7 +586,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         tools_list = client.request("tools/list")
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 133, f"Expected 133 tools, got {len(tool_names)}"
+        assert len(tool_names) == 148, f"Expected 148 tools, got {len(tool_names)}"
         for required_superpower in (
             "type_inspect",
             "shader_properties_list",
@@ -2141,10 +2141,290 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         bt5_errors = client.call_tool("console_read", {"levels": ["error", "exception", "assert"]})
         assert bt5_errors["filtered"] == 0, f"Battle-Test #5 produced console errors: {bt5_errors}"
 
-        # Cleanly return to Main.unity for Section [7/10] (Play mode restore test).
+        # Cleanly return to Main.unity after Battle-Test #5.
         client.call_tool("navmesh_clear", {"all": True})
-        client.call_tool("scene_open", {"path": "Assets/Scenes/Main.unity", "mode": "Single"})
         print("      Battle-Test #5 verified (NavMesh, ScriptableObject, Material/Shader, Light/Camera, Undo/Redo, reload, 0 errors).")
+
+        # ── Battle-Test #6: Terrain, Physics/Colliders/Rigidbodies, Diagnostics, Scripts & SpriteAtlas ──
+        print("[6f/10] Battle-Test #6 (Terrain, Physics/Colliders/RB, Diagnostics, Scripts, Component Copy & SpriteAtlas)...")
+        client.call_tool("console_clear")
+
+        client.call_tool("scene_new", {"setup": "DefaultGameObjects", "mode": "Single"})
+        client.call_tool("scene_save", {"path": "Assets/Scenes/BattleTest6.unity"})
+
+        # 1) Create Terrain + sculpt a hill + configure TerrainLayers & paint alphamap splat weights + Undo/Redo!
+        bt6_terrain = client.call_tool(
+            "terrain_create",
+            {
+                "name": "BattleTerrain",
+                "assetPath": "Assets/Terrain/BattleTerrainData.asset",
+                "width": 64.0,
+                "length": 64.0,
+                "height": 30.0,
+                "heightmapResolution": 33,
+                "alphamapResolution": 32,
+                "baseMapResolution": 64,
+                "position": [-32.0, 0.0, -32.0],
+                "addCollider": True,
+            },
+        )
+        bt6_terrain_id = bt6_terrain["id"]
+        assert bt6_terrain["heightmapResolution"] == 33
+        assert (project_dir / "Assets/Terrain/BattleTerrainData.asset").exists()
+        assert (project_dir / "Assets/Terrain/BattleTerrainData.asset.meta").exists()
+
+        # Sculpt a central hill using radial brush + verify Undo/Redo rollback!
+        hill_res = client.call_tool(
+            "terrain_heights_set",
+            {
+                "id": bt6_terrain_id,
+                "mode": "brush",
+                "brushOp": "raise",
+                "center": [0.5, 0.5],
+                "radius": 0.35,
+                "strength": 0.45,
+                "falloff": "smooth",
+                "undoGroupName": "BT6 Sculpt Hill",
+            },
+        )
+        assert hill_res["max"] > 0.40 and hill_res["saved"] is True
+        h_sample = client.call_tool("terrain_heights_get", {"id": bt6_terrain_id, "maxGridSize": 17, "worldSpace": True})
+        assert h_sample["worldMax"] > 12.0 and h_sample["gridWidth"] == 17
+
+        # Undo hill sculpt -> back to flat 0 -> Redo -> hill restored!
+        client.call_tool("undo_redo", {"action": "undo", "steps": 1})
+        assert client.call_tool("terrain_heights_get", {"id": bt6_terrain_id, "includeGrid": False})["max"] < 0.01
+        client.call_tool("undo_redo", {"action": "redo", "steps": 1})
+        assert client.call_tool("terrain_heights_get", {"id": bt6_terrain_id, "includeGrid": False})["max"] > 0.40
+
+        # Configure 2 TerrainLayers with tilesheet diffuse texture + paint alphamap splat region
+        tl_res = client.call_tool(
+            "terrain_layers_set",
+            {
+                "id": bt6_terrain_id,
+                "layers": [
+                    {
+                        "assetPath": "Assets/Terrain/GrassLayer.terrainlayer",
+                        "diffuseTexture": "Assets/Art/tilesheet.png",
+                        "tileSize": [8.0, 8.0],
+                        "smoothness": 0.25,
+                    },
+                    {
+                        "assetPath": "Assets/Terrain/StoneLayer.terrainlayer",
+                        "tileSize": [4.0, 4.0],
+                        "metallic": 0.1,
+                    },
+                ],
+                "paint": {
+                    "layerIndex": 1,
+                    "center": [0.5, 0.5],
+                    "radius": 0.3,
+                    "weight": 0.85,
+                    "falloff": "smooth",
+                },
+                "undoGroupName": "BT6 Terrain Layers",
+            },
+        )
+        assert tl_res["layerCount"] == 2 and tl_res["paintedOps"] == 1 and tl_res["saved"] is True
+        assert (project_dir / "Assets/Terrain/GrassLayer.terrainlayer").exists()
+
+        # 2) Physics materials (3D + 2D) + dynamic prop with Rigidbody + Collider + component_copy_values!
+        pm3d = client.call_tool(
+            "physics_material_create",
+            {
+                "path": "Assets/Physics/BouncyBall.physicMaterial",
+                "dynamicFriction": 0.2,
+                "staticFriction": 0.35,
+                "bounciness": 0.85,
+                "frictionCombine": "Minimum",
+                "bounceCombine": "Maximum",
+            },
+        )
+        assert pm3d["created"] is True and pm3d["dimension"] == "3d"
+
+        pm2d = client.call_tool(
+            "physics_material_create",
+            {
+                "path": "Assets/Physics/Slippery2D.physicsMaterial2D",
+                "friction": 0.05,
+                "bounciness": 0.4,
+                "frictionCombine": "Minimum",
+                "bounceCombine": "Maximum",
+            },
+        )
+        assert pm2d["created"] is True and pm2d["dimension"] == "2d"
+
+        bt6_prop = client.call_tool(
+            "gameobject_create",
+            {"name": "DynamicCrate", "primitive": "Cube", "position": [0, 18, 0]},
+        )
+        bt6_prop_id = bt6_prop["id"]
+        client.call_tool("component_add", {"gameObjectId": bt6_prop_id, "type": "Rigidbody"})
+
+        col_cfg = client.call_tool(
+            "collider_configure",
+            {
+                "id": bt6_prop_id,
+                "colliderType": "BoxCollider",
+                "isTrigger": False,
+                "center": [0, 0.1, 0],
+                "size": [1.5, 1.5, 1.5],
+                "sharedMaterial": "Assets/Physics/BouncyBall.physicMaterial",
+                "undoGroupName": "BT6 Configure Crate Collider",
+            },
+        )
+        assert col_cfg["modified"] is True and abs(col_cfg["size"][0] - 1.5) < 1e-3
+        assert col_cfg["sharedMaterial"]["assetPath"] == "Assets/Physics/BouncyBall.physicMaterial"
+
+        rb_cfg = client.call_tool(
+            "rigidbody_configure",
+            {
+                "id": bt6_prop_id,
+                "mass": 8.5,
+                "linearDamping": 0.3,
+                "angularDamping": 0.15,
+                "useGravity": True,
+                "interpolation": "Interpolate",
+                "collisionDetectionMode": "ContinuousDynamic",
+                "constraints": ["FreezeRotationX", "FreezeRotationZ"],
+                "undoGroupName": "BT6 Configure Crate RB",
+            },
+        )
+        assert rb_cfg["modified"] is True and abs(rb_cfg["mass"] - 8.5) < 1e-3
+        assert rb_cfg["interpolation"] == "Interpolate"
+
+        # Undo + Redo rigidbody_configure!
+        client.call_tool("undo_redo", {"action": "undo", "steps": 1})
+        assert abs(client.call_tool("rigidbody_configure", {"id": bt6_prop_id})["mass"] - 1.0) < 1e-3
+        client.call_tool("undo_redo", {"action": "redo", "steps": 1})
+        assert abs(client.call_tool("rigidbody_configure", {"id": bt6_prop_id})["mass"] - 8.5) < 1e-3
+
+        # Clone values to a second prop using component_copy_values + verify Undo!
+        bt6_prop2 = client.call_tool(
+            "gameobject_create",
+            {"name": "DynamicCrateClone", "primitive": "Cube", "position": [3, 18, 0]},
+        )
+        bt6_prop2_id = bt6_prop2["id"]
+        client.call_tool("component_add", {"gameObjectId": bt6_prop2_id, "type": "Rigidbody"})
+        copy_rb = client.call_tool(
+            "component_copy_values",
+            {
+                "sourceId": bt6_prop_id,
+                "targetId": bt6_prop2_id,
+                "componentType": "Rigidbody",
+                "undoGroupName": "BT6 Copy RB",
+            },
+        )
+        assert copy_rb["copied"] is True and copy_rb["copiedCount"] > 0
+        assert abs(client.call_tool("rigidbody_configure", {"id": bt6_prop2_id})["mass"] - 8.5) < 1e-3
+        client.call_tool("undo_redo", {"action": "undo", "steps": 1})
+        assert abs(client.call_tool("rigidbody_configure", {"id": bt6_prop2_id})["mass"] - 1.0) < 1e-3
+        client.call_tool("undo_redo", {"action": "redo", "steps": 1})
+        assert abs(client.call_tool("rigidbody_configure", {"id": bt6_prop2_id})["mass"] - 8.5) < 1e-3
+
+        # 3) script_create with immediate compile=True verification!
+        sc_res = client.call_tool(
+            "script_create",
+            {
+                "path": "Assets/Scripts/Wave6CrateBehaviour.cs",
+                "template": "MonoBehaviour",
+                "namespace": "Wave6",
+                "body": "public float bounceBoost = 2.5f;\npublic static int Version() => 6;",
+                "compile": True,
+                "reload": True,
+            },
+        )
+        assert sc_res["created"] is True and sc_res["compiled"] is True, f"script_create compile failed: {sc_res}"
+        assert sc_res["compile"]["errorCount"] == 0
+        ver = client.call_tool("editor_invoke", {"typeName": "Wave6.Wave6CrateBehaviour", "methodName": "Version"})
+        assert ver["result"] == 6, f"Expected compiled script method to return 6, got {ver}"
+
+        # Re-query DynamicCrate after domain reload and attach our newly compiled MonoBehaviour!
+        bt6_prop_id = client.call_tool("scene_find", {"name": "DynamicCrate", "matchMode": "exact"})["results"][0]["id"]
+        client.call_tool("component_add", {"gameObjectId": bt6_prop_id, "type": "Wave6.Wave6CrateBehaviour"})
+
+        # 4) sprite_atlas_create + sprite_atlas_configure (V2 with packable texture + Undo!)
+        atlas_created = client.call_tool(
+            "sprite_atlas_create",
+            {
+                "path": "Assets/Art/Wave6Atlas.spriteatlasv2",
+                "packables": ["Assets/Art/tilesheet.png"],
+                "padding": 4,
+                "allowRotation": True,
+                "tightPacking": True,
+                "sRGB": True,
+                "filterMode": "Point",
+            },
+        )
+        assert atlas_created["created"] is True and atlas_created["version"] == "v2"
+        assert atlas_created["packableCount"] == 1
+        assert atlas_created["packingSettings"]["padding"] == 4
+
+        atlas_cfg = client.call_tool(
+            "sprite_atlas_configure",
+            {
+                "path": "Assets/Art/Wave6Atlas.spriteatlasv2",
+                "padding": 8,
+                "allowRotation": False,
+                "tightPacking": False,
+                "filterMode": "Bilinear",
+                "undoGroupName": "BT6 Tune Atlas",
+            },
+        )
+        assert atlas_cfg["modified"] is True and atlas_cfg["packingSettings"]["padding"] == 8
+        assert atlas_cfg["packingSettings"]["allowRotation"] is False
+        assert atlas_cfg["textureSettings"]["filterMode"] == "Bilinear"
+        client.call_tool("undo_redo", {"action": "undo", "steps": 1})
+        assert client.call_tool("sprite_atlas_configure", {"path": "Assets/Art/Wave6Atlas.spriteatlasv2"})["packingSettings"]["padding"] == 4
+        client.call_tool("undo_redo", {"action": "redo", "steps": 1})
+        assert client.call_tool("sprite_atlas_configure", {"path": "Assets/Art/Wave6Atlas.spriteatlasv2"})["packingSettings"]["padding"] == 8
+
+        # 5) Save BattleTest6.unity, verify diagnostics (scene_dependencies, asset_references_find, mesh_info, texture_info), reload & verify persistence!
+        client.call_tool("scene_save", {"scene": "Assets/Scenes/BattleTest6.unity"})
+
+        bt6_deps = client.call_tool("scene_dependencies", {"scene": "Assets/Scenes/BattleTest6.unity", "recursive": True})
+        assert bt6_deps["ok"] is True, f"BattleTest6.unity had broken deps/missing scripts: {bt6_deps}"
+        bt6_dep_paths = {d["path"] for d in bt6_deps["dependencies"] if d["exists"]}
+        assert "Assets/Terrain/BattleTerrainData.asset" in bt6_dep_paths, f"Missing TerrainData in deps: {bt6_dep_paths}"
+        assert "Assets/Physics/BouncyBall.physicMaterial" in bt6_dep_paths, f"Missing PhysicsMaterial in deps: {bt6_dep_paths}"
+
+        # Reverse reference lookup (fast Rust scan!)
+        pm_refs = client.call_tool("asset_references_find", {"path": "Assets/Physics/BouncyBall.physicMaterial"})
+        assert pm_refs["count"] >= 1, f"Expected BattleTest6.unity to reference BouncyBall.physicMaterial: {pm_refs}"
+        assert any(r["path"] == "Assets/Scenes/BattleTest6.unity" for r in pm_refs["references"]), f"Missing scene ref: {pm_refs}"
+
+        tile_refs = client.call_tool("asset_references_find", {"path": "Assets/Art/tilesheet.png"})
+        tile_ref_paths = {r["path"] for r in tile_refs["references"]}
+        assert "Assets/Terrain/GrassLayer.terrainlayer" in tile_ref_paths, f"Missing GrassLayer in tilesheet refs: {tile_ref_paths}"
+        assert "Assets/Art/Wave6Atlas.spriteatlasv2" in tile_ref_paths, f"Missing Wave6Atlas in tilesheet refs: {tile_ref_paths}"
+
+        # mesh_info (on DynamicCrate's Cube MeshFilter) & texture_info (on tilesheet.png)
+        mesh_diag = client.call_tool("mesh_info", {"id": bt6_prop_id})
+        assert mesh_diag["vertexCount"] > 0 and mesh_diag["triangleCount"] > 0 and mesh_diag["subMeshCount"] >= 1
+        assert mesh_diag["channels"]["positions"] is True and mesh_diag["channels"]["normals"] is True
+
+        tex_diag = client.call_tool("texture_info", {"path": "Assets/Art/tilesheet.png"})
+        assert tex_diag["width"] > 0 and tex_diag["height"] > 0
+        assert tex_diag["importer"] is not None and tex_diag["importer"]["spriteImportMode"] == "Multiple"
+        assert len(tex_diag["importer"]["platformOverrides"]) >= 1
+
+        # Reload BattleTest6.unity from disk and verify Terrain + Rigidbody + Collider persisted cleanly!
+        client.call_tool("scene_open", {"path": "Assets/Scenes/BattleTest6.unity", "mode": "Single"})
+        reloaded_terrain_id = client.call_tool("scene_find", {"name": "BattleTerrain", "matchMode": "exact"})["results"][0]["id"]
+        reloaded_h = client.call_tool("terrain_heights_get", {"id": reloaded_terrain_id, "includeGrid": False})
+        assert reloaded_h["max"] > 0.40, f"Terrain hill height did not persist across reload: {reloaded_h}"
+        reloaded_crate_id = client.call_tool("scene_find", {"name": "DynamicCrate", "matchMode": "exact"})["results"][0]["id"]
+        reloaded_rb = client.call_tool("rigidbody_configure", {"id": reloaded_crate_id})
+        assert abs(reloaded_rb["mass"] - 8.5) < 1e-3, f"Rigidbody mass did not persist: {reloaded_rb}"
+        reloaded_col = client.call_tool("collider_configure", {"id": reloaded_crate_id, "colliderType": "BoxCollider"})
+        assert reloaded_col["sharedMaterial"]["assetPath"] == "Assets/Physics/BouncyBall.physicMaterial"
+
+        bt6_errors = client.call_tool("console_read", {"levels": ["error", "exception", "assert"]})
+        assert bt6_errors["filtered"] == 0, f"Battle-Test #6 produced console errors: {bt6_errors}"
+
+        # Cleanly return to Main.unity for Section [7/10] (Play mode restore test).
+        client.call_tool("scene_open", {"path": "Assets/Scenes/Main.unity", "mode": "Single"})
+        print("      Battle-Test #6 verified (Terrain, Physics/Colliders/RB, Diagnostics, Scripts, Component Copy, SpriteAtlas, reload, 0 errors).")
 
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
         print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
@@ -78,6 +78,23 @@ fn color_schema() -> Value {
                 }
             },
             { "type": "string" }
+        ]
+    })
+}
+
+fn strict_vec2_schema() -> Value {
+    json!({
+        "description": "[x, y] array or {x, y} object.",
+        "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+            {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
+                },
+                "additionalProperties": false
+            }
         ]
     })
 }
@@ -2943,6 +2960,382 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             }),
             &[],
         ),
+        // ── Section 25: Terrain Authoring ─────────────────────────────────────────────────────
+        main_tool(
+            "terrain_create",
+            "Creates a TerrainData .asset + .meta and a Terrain (+ optional TerrainCollider) GameObject with configurable dimensions and resolutions.",
+            json!({
+                "name": { "type": "string", "default": "Terrain" },
+                "assetPath": { "type": "string", "description": "Destination .asset path under Assets/ (defaults to Assets/<name>Data.asset)." },
+                "parentId": { "type": "string", "description": "Optional parent GameObject handle." },
+                "position": strict_vec3_schema(),
+                "width": { "type": "number", "exclusiveMinimum": 0, "default": 100 },
+                "length": { "type": "number", "exclusiveMinimum": 0, "default": 100 },
+                "height": { "type": "number", "exclusiveMinimum": 0, "default": 50 },
+                "heightmapResolution": { "type": "integer", "minimum": 33, "maximum": 4097, "default": 129 },
+                "alphamapResolution": { "type": "integer", "minimum": 16, "maximum": 4096, "default": 128 },
+                "baseMapResolution": { "type": "integer", "minimum": 16, "maximum": 2048, "default": 256 },
+                "addCollider": { "type": "boolean", "default": true },
+                "overwrite": { "type": "boolean", "default": false },
+                "undoGroupName": { "type": "string" }
+            }),
+            &[],
+        ),
+        main_tool(
+            "terrain_heights_get",
+            "Samples a Terrain heightmap region and returns min/max/avg statistics plus an optional (downsampled) 2D height grid.",
+            json!({
+                "id": { "type": "string", "description": "GameObject or Terrain component handle." },
+                "x": { "type": "integer", "minimum": 0, "default": 0 },
+                "y": { "type": "integer", "minimum": 0, "default": 0 },
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 },
+                "maxGridSize": { "type": "integer", "minimum": 1, "maximum": 128, "default": 33 },
+                "includeGrid": { "type": "boolean", "default": true },
+                "worldSpace": { "type": "boolean", "default": false }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "terrain_heights_set",
+            "Writes Terrain heightmap heights via flat fill, radial brush (raise/lower/smooth/set), or explicit 2D grid patch with Undo and TerrainData save.",
+            json!({
+                "id": { "type": "string", "description": "GameObject or Terrain component handle." },
+                "mode": { "type": "string", "enum": ["flat", "brush", "patch"], "description": "Sculpt mode (inferred from parameters when omitted)." },
+                "value": { "type": "number", "description": "Target height for mode='flat'." },
+                "brushOp": { "type": "string", "enum": ["raise", "lower", "smooth", "set"], "default": "raise" },
+                "coordSpace": { "type": "string", "enum": ["normalized", "samples", "world"], "default": "normalized" },
+                "center": strict_vec2_schema(),
+                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                "strength": { "type": "number", "minimum": 0 },
+                "falloff": { "type": "string", "enum": ["smooth", "linear", "hard"], "default": "smooth" },
+                "x": { "type": "integer", "minimum": 0, "default": 0 },
+                "y": { "type": "integer", "minimum": 0, "default": 0 },
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 },
+                "heights": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "2D [row][col] height grid for mode='patch'." },
+                "worldSpace": { "type": "boolean", "default": false },
+                "save": { "type": "boolean", "default": true },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "terrain_layers_set",
+            "Configures TerrainLayer assets (diffuse/normal/mask textures, tileSize) on a Terrain and paints alphamap splat weights on regions with Undo.",
+            json!({
+                "id": { "type": "string", "description": "GameObject or Terrain component handle." },
+                "layers": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "assetPath": { "type": "string", "description": "Existing or new Assets/.../*.terrainlayer path." },
+                            "name": { "type": "string" },
+                            "diffuseTexture": { "type": ["string", "null"] },
+                            "normalMapTexture": { "type": ["string", "null"] },
+                            "maskMapTexture": { "type": ["string", "null"] },
+                            "tileSize": strict_vec2_schema(),
+                            "tileOffset": strict_vec2_schema(),
+                            "metallic": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "smoothness": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "normalScale": { "type": "number" }
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "paint": {
+                    "description": "Single alphamap paint op object or array of paint ops.",
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "layerIndex": { "type": "integer", "minimum": 0 },
+                                "weight": { "type": "number", "minimum": 0, "maximum": 1 },
+                                "weights": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+                                "x": { "type": "integer", "minimum": 0 },
+                                "y": { "type": "integer", "minimum": 0 },
+                                "width": { "type": "integer", "minimum": 1 },
+                                "height": { "type": "integer", "minimum": 1 },
+                                "center": strict_vec2_schema(),
+                                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                                "falloff": { "type": "string", "enum": ["smooth", "linear", "hard"] }
+                            },
+                            "additionalProperties": false
+                        },
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "layerIndex": { "type": "integer", "minimum": 0 },
+                                    "weight": { "type": "number", "minimum": 0, "maximum": 1 },
+                                    "weights": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+                                    "x": { "type": "integer", "minimum": 0 },
+                                    "y": { "type": "integer", "minimum": 0 },
+                                    "width": { "type": "integer", "minimum": 1 },
+                                    "height": { "type": "integer", "minimum": 1 },
+                                    "center": strict_vec2_schema(),
+                                    "radius": { "type": "number", "exclusiveMinimum": 0 },
+                                    "falloff": { "type": "string", "enum": ["smooth", "linear", "hard"] }
+                                },
+                                "additionalProperties": false
+                            }
+                        }
+                    ]
+                },
+                "save": { "type": "boolean", "default": true },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        // ── Section 26: Physics & Colliders Authoring ─────────────────────────────────────────
+        main_tool(
+            "collider_configure",
+            "One-call read/write configuration for 3D (Box/Sphere/Capsule/Mesh) and 2D (Box/Circle/Capsule/Polygon) colliders with Undo.",
+            json!({
+                "id": { "type": "string", "description": "GameObject or Collider/Collider2D component handle." },
+                "colliderType": { "type": "string", "enum": ["BoxCollider", "SphereCollider", "CapsuleCollider", "MeshCollider", "BoxCollider2D", "CircleCollider2D", "CapsuleCollider2D", "PolygonCollider2D"] },
+                "index": { "type": "integer", "minimum": 0, "description": "Collider index when multiple matching colliders exist on a GameObject." },
+                "enabled": { "type": "boolean" },
+                "isTrigger": { "type": "boolean" },
+                "center": { "oneOf": [strict_vec3_schema(), strict_vec2_schema()] },
+                "offset": strict_vec2_schema(),
+                "size": { "oneOf": [strict_vec3_schema(), strict_vec2_schema()] },
+                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                "height": { "type": "number", "minimum": 0 },
+                "direction": { "oneOf": [{ "type": "string", "enum": ["X", "Y", "Z", "Vertical", "Horizontal"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "convex": { "type": "boolean" },
+                "sharedMesh": { "type": ["string", "null"], "description": "Mesh asset path, GUID, built-in primitive name, or null/empty to clear." },
+                "points": { "type": "array", "minItems": 3, "items": strict_vec2_schema(), "description": "PolygonCollider2D path 0 vertices." },
+                "paths": { "type": "array", "minItems": 1, "items": { "type": "array", "minItems": 3, "items": strict_vec2_schema() }, "description": "PolygonCollider2D multi-path vertices." },
+                "sharedMaterial": { "type": ["string", "null"], "description": "PhysicsMaterial / PhysicsMaterial2D asset path, GUID, or null/empty to clear." },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "rigidbody_configure",
+            "One-call read/write configuration for Rigidbody (3D) and Rigidbody2D (2D) components with Undo.",
+            json!({
+                "id": { "type": "string", "description": "GameObject, Rigidbody, or Rigidbody2D handle." },
+                "mode": { "type": "string", "enum": ["3d", "2d"] },
+                "mass": { "type": "number", "exclusiveMinimum": 0 },
+                "linearDamping": { "type": "number", "minimum": 0 },
+                "drag": { "type": "number", "minimum": 0 },
+                "angularDamping": { "type": "number", "minimum": 0 },
+                "angularDrag": { "type": "number", "minimum": 0 },
+                "useGravity": { "type": "boolean" },
+                "gravityScale": { "type": "number" },
+                "isKinematic": { "type": "boolean" },
+                "bodyType": { "oneOf": [{ "type": "string", "enum": ["Dynamic", "Kinematic", "Static"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "simulated": { "type": "boolean" },
+                "interpolation": { "oneOf": [{ "type": "string", "enum": ["None", "Interpolate", "Extrapolate"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "collisionDetectionMode": { "oneOf": [{ "type": "string", "enum": ["Discrete", "Continuous", "ContinuousDynamic", "ContinuousSpeculative"] }, { "type": "integer", "minimum": 0, "maximum": 3 }] },
+                "constraints": {
+                    "oneOf": [
+                        { "type": "integer" },
+                        { "type": "string" },
+                        { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer" }] } }
+                    ]
+                },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "physics_material_create",
+            "Creates a 3D PhysicsMaterial (.physicMaterial/.physicsMaterial) or 2D PhysicsMaterial2D (.physicsMaterial2D) asset in Unity YAML + .meta.",
+            json!({
+                "path": { "type": "string", "description": "Destination path under Assets/ ending in '.physicMaterial', '.physicsMaterial', or '.physicsMaterial2D'." },
+                "dimension": { "type": "string", "enum": ["3d", "2d"] },
+                "friction": { "type": "number", "minimum": 0 },
+                "dynamicFriction": { "type": "number", "minimum": 0 },
+                "staticFriction": { "type": "number", "minimum": 0 },
+                "bounciness": { "type": "number", "minimum": 0 },
+                "frictionCombine": { "oneOf": [{ "type": "string", "enum": ["Average", "Mean", "Minimum", "Multiply", "Maximum"] }, { "type": "integer", "minimum": 0, "maximum": 4 }] },
+                "bounceCombine": { "oneOf": [{ "type": "string", "enum": ["Average", "Mean", "Minimum", "Multiply", "Maximum"] }, { "type": "integer", "minimum": 0, "maximum": 4 }] },
+                "overwrite": { "type": "boolean", "default": false }
+            }),
+            &["path"],
+        ),
+        // ── Section 27: Asset, Scene, Mesh & Texture Diagnostics ──────────────────────────────
+        main_tool(
+            "scene_dependencies",
+            "Inspects a scene's direct and transitive asset dependencies, missing scripts, and broken object/prefab GUID references.",
+            json!({
+                "scene": { "type": "string", "description": "Loaded scene path/name or .unity asset path (defaults to active scene)." },
+                "recursive": { "type": "boolean", "default": true },
+                "maxResults": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 }
+            }),
+            &[],
+        ),
+        main_tool(
+            "asset_references_find",
+            "Reverse reference lookup: given an asset path or GUID, finds every .unity, .prefab, .mat, .asset, .controller (and other YAML assets) under Assets/ referencing it.",
+            json!({
+                "path": { "type": "string", "description": "Target asset path under Assets/ or Packages/." },
+                "guid": { "type": "string", "description": "Target 32-char asset GUID." },
+                "folder": { "type": "string", "default": "Assets", "description": "Root folder under Assets/ to scan." },
+                "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional extension filter (e.g. ['.unity', '.prefab', '.mat'])." },
+                "includeMeta": { "type": "boolean", "default": true },
+                "maxResults": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 },
+                "maxScanFiles": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 50000 }
+            }),
+            &[],
+        ),
+        main_tool(
+            "mesh_info",
+            "Inspects a Mesh asset, imported model (.fbx/.obj), or scene mesh handle (submeshes, vertex/triangle counts, bounds, attribute channels, blendshapes).",
+            json!({
+                "path": { "type": "string", "description": "Mesh or model asset path under Assets/ or Packages/." },
+                "guid": { "type": "string", "description": "32-char asset GUID." },
+                "id": { "type": "string", "description": "Mesh, MeshFilter, SkinnedMeshRenderer, MeshCollider, or GameObject handle." },
+                "meshName": { "type": "string", "description": "Optional sub-mesh name filter for multi-mesh model assets." },
+                "includeSubMeshes": { "type": "boolean", "default": true },
+                "includeBlendShapes": { "type": "boolean", "default": true }
+            }),
+            &[],
+        ),
+        main_tool(
+            "texture_info",
+            "Inspects a Texture asset or handle (dimensions, format, mipmaps, sRGB, filter/wrap modes, sprite settings, and TextureImporter platform overrides).",
+            json!({
+                "path": { "type": "string", "description": "Texture asset path under Assets/ or Packages/." },
+                "guid": { "type": "string", "description": "32-char texture asset GUID." },
+                "id": { "type": "string", "description": "Texture or Sprite handle." },
+                "includePlatformOverrides": { "type": "boolean", "default": true }
+            }),
+            &[],
+        ),
+        // ── Section 28: C# Script, Component & SpriteAtlas Authoring ──────────────────────────
+        main_tool(
+            "script_create",
+            "Generates a Unity C# script (MonoBehaviour, ScriptableObject, Editor, EditorWindow, or PlainClass) at Assets/.../*.cs with .meta and optional immediate scripts_compile.",
+            json!({
+                "path": { "type": "string", "description": "Destination path under Assets/ ending in '.cs'." },
+                "template": { "type": "string", "enum": ["MonoBehaviour", "ScriptableObject", "Editor", "EditorWindow", "PlainClass"], "default": "MonoBehaviour" },
+                "className": { "type": "string", "description": "C# class name (defaults to file stem)." },
+                "namespace": { "type": "string" },
+                "targetType": { "type": "string", "description": "Target type for [CustomEditor(typeof(...))] when template='Editor'." },
+                "menuName": { "type": "string", "description": "Menu path for [CreateAssetMenu] or [MenuItem]." },
+                "body": { "type": "string", "description": "Optional member code inserted inside the generated class body." },
+                "contents": { "type": "string", "description": "Optional full explicit C# source (mutually exclusive with body)." },
+                "compile": { "type": "boolean", "default": false, "description": "If true, immediately runs scripts_compile and returns diagnostics." },
+                "reload": { "type": "boolean", "default": true, "description": "Whether to domain-reload when compile=true." },
+                "overwrite": { "type": "boolean", "default": false }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "component_copy_values",
+            "Copies serialized field values from one component instance to another component of the same type with Undo.",
+            json!({
+                "sourceId": { "type": "string", "description": "Source Component handle (or GameObject handle when componentType is specified)." },
+                "targetId": { "type": "string", "description": "Target Component handle (or GameObject handle when componentType is specified)." },
+                "componentType": { "type": "string", "description": "Component type name (required when sourceId/targetId are GameObject handles)." },
+                "excludeFields": { "type": "array", "items": { "type": "string" }, "description": "Optional serialized property names/paths to exclude." },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["sourceId", "targetId"],
+        ),
+        main_tool(
+            "sprite_atlas_create",
+            "Creates a .spriteatlasv2 or .spriteatlas Unity YAML asset + .meta with optional initial packables, packing settings, and texture settings.",
+            json!({
+                "path": { "type": "string", "description": "Destination path under Assets/ ending in '.spriteatlasv2' or '.spriteatlas'." },
+                "packables": { "type": "array", "items": { "type": "string" }, "description": "Initial sprite, texture, or folder asset paths/GUIDs." },
+                "includeInBuild": { "type": "boolean", "default": true },
+                "padding": { "type": "integer", "minimum": 0, "maximum": 64 },
+                "blockOffset": { "type": "integer", "minimum": 0 },
+                "allowRotation": { "type": "boolean" },
+                "enableRotation": { "type": "boolean" },
+                "tightPacking": { "type": "boolean" },
+                "enableTightPacking": { "type": "boolean" },
+                "enableAlphaDilation": { "type": "boolean" },
+                "sRGB": { "type": "boolean" },
+                "filterMode": { "oneOf": [{ "type": "string", "enum": ["Point", "Bilinear", "Trilinear"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "generateMipMaps": { "type": "boolean" },
+                "readable": { "type": "boolean" },
+                "anisoLevel": { "type": "integer", "minimum": 0, "maximum": 16 },
+                "packingSettings": {
+                    "type": "object",
+                    "properties": {
+                        "padding": { "type": "integer", "minimum": 0, "maximum": 64 },
+                        "blockOffset": { "type": "integer", "minimum": 0 },
+                        "allowRotation": { "type": "boolean" },
+                        "enableRotation": { "type": "boolean" },
+                        "tightPacking": { "type": "boolean" },
+                        "enableTightPacking": { "type": "boolean" },
+                        "enableAlphaDilation": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                },
+                "textureSettings": {
+                    "type": "object",
+                    "properties": {
+                        "sRGB": { "type": "boolean" },
+                        "filterMode": { "oneOf": [{ "type": "string", "enum": ["Point", "Bilinear", "Trilinear"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                        "generateMipMaps": { "type": "boolean" },
+                        "readable": { "type": "boolean" },
+                        "anisoLevel": { "type": "integer", "minimum": 0, "maximum": 16 }
+                    },
+                    "additionalProperties": false
+                },
+                "overwrite": { "type": "boolean", "default": false }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "sprite_atlas_configure",
+            "Reads or updates an existing .spriteatlasv2/.spriteatlas asset's packables (add/remove/replace), packing settings, and texture settings with Undo.",
+            json!({
+                "path": { "type": "string", "description": "SpriteAtlas asset path under Assets/." },
+                "guid": { "type": "string", "description": "32-char SpriteAtlas asset GUID." },
+                "packables": { "type": "array", "items": { "type": "string" }, "description": "Full replacement packable list (mutually exclusive with addPackables/removePackables)." },
+                "addPackables": { "type": "array", "items": { "type": "string" } },
+                "removePackables": { "type": "array", "items": { "type": "string" } },
+                "includeInBuild": { "type": "boolean" },
+                "padding": { "type": "integer", "minimum": 0, "maximum": 64 },
+                "blockOffset": { "type": "integer", "minimum": 0 },
+                "allowRotation": { "type": "boolean" },
+                "enableRotation": { "type": "boolean" },
+                "tightPacking": { "type": "boolean" },
+                "enableTightPacking": { "type": "boolean" },
+                "enableAlphaDilation": { "type": "boolean" },
+                "sRGB": { "type": "boolean" },
+                "filterMode": { "oneOf": [{ "type": "string", "enum": ["Point", "Bilinear", "Trilinear"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "generateMipMaps": { "type": "boolean" },
+                "readable": { "type": "boolean" },
+                "anisoLevel": { "type": "integer", "minimum": 0, "maximum": 16 },
+                "packingSettings": {
+                    "type": "object",
+                    "properties": {
+                        "padding": { "type": "integer", "minimum": 0, "maximum": 64 },
+                        "blockOffset": { "type": "integer", "minimum": 0 },
+                        "allowRotation": { "type": "boolean" },
+                        "enableRotation": { "type": "boolean" },
+                        "tightPacking": { "type": "boolean" },
+                        "enableTightPacking": { "type": "boolean" },
+                        "enableAlphaDilation": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                },
+                "textureSettings": {
+                    "type": "object",
+                    "properties": {
+                        "sRGB": { "type": "boolean" },
+                        "filterMode": { "oneOf": [{ "type": "string", "enum": ["Point", "Bilinear", "Trilinear"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                        "generateMipMaps": { "type": "boolean" },
+                        "readable": { "type": "boolean" },
+                        "anisoLevel": { "type": "integer", "minimum": 0, "maximum": 16 }
+                    },
+                    "additionalProperties": false
+                },
+                "undoGroupName": { "type": "string" }
+            }),
+            &[],
+        ),
     ]
 }
 
@@ -2966,9 +3359,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn tool_catalog_has_133_unique_valid_schemas() {
+    fn tool_catalog_has_148_unique_valid_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 133, "expected 133 MCP tools");
+        assert_eq!(tools.len(), 148, "expected 148 MCP tools");
 
         let mut seen = HashSet::new();
         for tool in tools {
@@ -3170,6 +3563,40 @@ mod tests {
             "camera_configure",
             "undo_redo",
             "undo_history_get",
+        ];
+        for name in expected {
+            let def = all_tools()
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool definition '{name}'"));
+            assert_strict_object_schemas(name, &def.input_schema);
+            let serialized = serde_json::to_string(&def.input_schema).unwrap();
+            assert!(
+                serialized.len() < 8_000,
+                "tool '{name}' schema too large: {} bytes",
+                serialized.len()
+            );
+        }
+    }
+
+    #[test]
+    fn wave6_terrain_physics_diag_scripts_tools_have_strict_compact_schemas() {
+        let expected = [
+            "terrain_create",
+            "terrain_heights_get",
+            "terrain_heights_set",
+            "terrain_layers_set",
+            "collider_configure",
+            "rigidbody_configure",
+            "physics_material_create",
+            "scene_dependencies",
+            "asset_references_find",
+            "mesh_info",
+            "texture_info",
+            "script_create",
+            "component_copy_values",
+            "sprite_atlas_create",
+            "sprite_atlas_configure",
         ];
         for name in expected {
             let def = all_tools()
