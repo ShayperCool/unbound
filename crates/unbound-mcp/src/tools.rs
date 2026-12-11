@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
@@ -960,7 +960,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "prefab_overrides_get",
-            "Lists property modifications, object overrides, added/removed components, and added GameObjects on a prefab instance.",
+            "Lists source prefab asset path/GUID, property modifications (with instanceValue vs prefabValue), object overrides, added/removed components, and added GameObjects on a prefab instance.",
             json!({
                 "id": { "type": "string", "description": "Prefab instance GameObject handle." }
             }),
@@ -968,21 +968,23 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "prefab_override_apply",
-            "Applies overrides from a prefab instance (whole instance, one object, or one property) back to its source prefab asset.",
+            "Applies overrides from a prefab instance (whole instance, one object, or one property) back to its source prefab asset with Undo/Redo and dirty-asset save.",
             json!({
                 "id": { "type": "string", "description": "Prefab instance GameObject handle." },
                 "targetId": { "type": "string", "description": "Optional specific object/component handle inside the instance." },
-                "propertyPath": { "type": "string", "description": "Optional specific SerializedProperty path (requires targetId)." }
+                "propertyPath": { "type": "string", "description": "Optional specific SerializedProperty path (requires targetId)." },
+                "undoGroupName": { "type": "string" }
             }),
             &["id"],
         ),
         main_tool(
             "prefab_override_revert",
-            "Reverts overrides on a prefab instance (whole instance, one object, or one property).",
+            "Reverts overrides on a prefab instance (whole instance, one object, or one property) with Undo/Redo.",
             json!({
                 "id": { "type": "string", "description": "Prefab instance GameObject handle." },
                 "targetId": { "type": "string", "description": "Optional specific object/component handle inside the instance." },
-                "propertyPath": { "type": "string", "description": "Optional specific SerializedProperty path (requires targetId)." }
+                "propertyPath": { "type": "string", "description": "Optional specific SerializedProperty path (requires targetId)." },
+                "undoGroupName": { "type": "string" }
             }),
             &["id"],
         ),
@@ -998,14 +1000,19 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "prefab_unpack",
-            "Unpacks a prefab instance into plain scene GameObjects.",
+            "Unpacks a prefab instance into plain scene GameObjects with Undo/Redo (outermost root or completely nested).",
             json!({
                 "id": { "type": "string", "description": "Prefab instance GameObject handle." },
                 "mode": {
                     "type": "string",
                     "enum": ["OutermostRoot", "Completely"],
-                    "default": "OutermostRoot"
-                }
+                    "description": "Unpack mode ('OutermostRoot' or 'Completely')."
+                },
+                "completely": {
+                    "type": "boolean",
+                    "description": "Shorthand for mode: false => OutermostRoot, true => Completely."
+                },
+                "undoGroupName": { "type": "string" }
             }),
             &["id"],
         ),
@@ -2242,6 +2249,346 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             }),
             &["path"],
         ),
+        // ── Section 18: Dedicated Project Settings (Tags/Layers, Build, Quality, Player) ───────
+        main_tool(
+            "tags_layers_get",
+            "Reads built-in and custom Tags, Layers (0..31), Sorting Layers, and Rendering Layers from ProjectSettings/TagManager.asset.",
+            json!({
+                "includeUnnamed": { "type": "boolean", "default": false, "description": "Include empty layer slots (0..31)." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "tags_layers_set",
+            "Adds, renames, or removes custom Tags, Sorting Layers, and User Layers (indices 8..31; never modifies built-in layers 0..7 or Default sorting layer), persisted in ProjectSettings/TagManager.asset.",
+            json!({
+                "tags": {
+                    "type": "object",
+                    "properties": {
+                        "add": { "type": "array", "items": { "type": "string" } },
+                        "rename": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "from": { "type": "string" },
+                                    "to": { "type": "string" }
+                                },
+                                "required": ["from", "to"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "remove": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "additionalProperties": false
+                },
+                "layers": {
+                    "type": "object",
+                    "properties": {
+                        "add": { "type": "array", "items": { "type": "string" }, "description": "Assign each layer name to the first free user layer slot (8..31)." },
+                        "set": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "index": { "type": "integer", "minimum": 8, "maximum": 31 },
+                                    "name": { "oneOf": [{ "type": "string" }, { "type": "null" }] }
+                                },
+                                "required": ["index", "name"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "rename": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "from": { "oneOf": [{ "type": "integer", "minimum": 8, "maximum": 31 }, { "type": "string" }] },
+                                    "to": { "type": "string" }
+                                },
+                                "required": ["from", "to"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "remove": {
+                            "type": "array",
+                            "items": { "oneOf": [{ "type": "integer", "minimum": 8, "maximum": 31 }, { "type": "string" }] }
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "sortingLayers": {
+                    "type": "object",
+                    "properties": {
+                        "add": {
+                            "type": "array",
+                            "items": {
+                                "oneOf": [
+                                    { "type": "string" },
+                                    {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": { "type": "string" },
+                                            "locked": { "type": "boolean" }
+                                        },
+                                        "required": ["name"],
+                                        "additionalProperties": false
+                                    }
+                                ]
+                            }
+                        },
+                        "rename": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "from": { "type": "string" },
+                                    "to": { "type": "string" }
+                                },
+                                "required": ["from", "to"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "setLocked": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "locked": { "type": "boolean" }
+                                },
+                                "required": ["name", "locked"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "remove": { "type": "array", "items": { "type": "string" } },
+                        "reorder": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            &[],
+        ),
+        main_tool(
+            "build_settings_get",
+            "Reads ProjectSettings/EditorBuildSettings.asset scene list (path, guid, enabled, buildIndex, exists) alongside currently open scenes.",
+            json!({}),
+            &[],
+        ),
+        main_tool(
+            "build_settings_set",
+            "Updates ProjectSettings/EditorBuildSettings.asset scene list (full replacement via 'scenes' or incremental add/remove/setEnabled/reorder) and refreshes open scene build indices.",
+            json!({
+                "scenes": {
+                    "type": "array",
+                    "description": "Full replacement scene list. Mutually exclusive with add/remove/setEnabled/reorder.",
+                    "items": {
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "enabled": { "type": "boolean", "default": true },
+                                    "guid": { "type": "string" }
+                                },
+                                "required": ["path"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                },
+                "add": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "enabled": { "type": "boolean", "default": true },
+                                    "guid": { "type": "string" },
+                                    "index": { "type": "integer", "minimum": 0 }
+                                },
+                                "required": ["path"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                },
+                "remove": { "type": "array", "items": { "type": "string" } },
+                "setEnabled": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "enabled": { "type": "boolean" }
+                        },
+                        "required": ["path", "enabled"],
+                        "additionalProperties": false
+                    }
+                },
+                "reorder": { "type": "array", "items": { "type": "string" } },
+                "requireExisting": { "type": "boolean", "default": true, "description": "Verify each scene file exists before adding." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "quality_settings_get",
+            "Reads ProjectSettings/QualitySettings.asset active quality level and settings (vSyncCount, shadows, shadowResolution, shadowDistance, shadowCascades, antiAliasing, pixelLightCount, anisotropicFiltering).",
+            json!({
+                "level": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }], "description": "Optional quality level index or name to inspect (defaults to active level)." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "quality_settings_set",
+            "Updates active quality level and/or patches quality settings persisted in ProjectSettings/QualitySettings.asset.",
+            json!({
+                "currentLevel": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }], "description": "Switch active quality level by index or name." },
+                "level": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }], "description": "Target quality level to patch (defaults to currentLevel / active level)." },
+                "vSyncCount": { "type": "integer", "minimum": 0, "maximum": 4 },
+                "shadows": { "oneOf": [{ "type": "string", "enum": ["Disable", "HardOnly", "All"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "shadowResolution": { "oneOf": [{ "type": "string", "enum": ["Low", "Medium", "High", "VeryHigh"] }, { "type": "integer", "minimum": 0, "maximum": 3 }] },
+                "shadowProjection": { "oneOf": [{ "type": "string", "enum": ["CloseFit", "StableFit"] }, { "type": "integer", "minimum": 0, "maximum": 1 }] },
+                "shadowDistance": { "type": "number", "minimum": 0 },
+                "shadowCascades": { "type": "integer", "enum": [1, 2, 4] },
+                "antiAliasing": { "type": "integer", "enum": [0, 2, 4, 8] },
+                "pixelLightCount": { "type": "integer", "minimum": 0 },
+                "anisotropicFiltering": { "oneOf": [{ "type": "string", "enum": ["Disable", "Enable", "ForceEnable"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "lodBias": { "type": "number", "exclusiveMinimum": 0 },
+                "maximumLODLevel": { "type": "integer", "minimum": 0 },
+                "softParticles": { "type": "boolean" },
+                "softVegetation": { "type": "boolean" },
+                "realtimeReflectionProbes": { "type": "boolean" },
+                "globalTextureMipmapLimit": { "type": "integer", "minimum": 0 }
+            }),
+            &[],
+        ),
+        main_tool(
+            "player_settings_get",
+            "Reads Player Settings (productName, companyName, bundleVersion, defaultScreenWidth/Height, fullScreenMode, runInBackground, colorSpace, scriptingDefineSymbols).",
+            json!({}),
+            &[],
+        ),
+        main_tool(
+            "player_settings_set",
+            "Updates Player Settings persisted in ProjectSettings/ProjectSettings.asset.",
+            json!({
+                "productName": { "type": "string" },
+                "companyName": { "type": "string" },
+                "bundleVersion": { "type": "string" },
+                "defaultScreenWidth": { "type": "integer", "minimum": 1 },
+                "defaultScreenHeight": { "type": "integer", "minimum": 1 },
+                "runInBackground": { "type": "boolean" },
+                "fullScreenMode": { "type": "string", "enum": ["ExclusiveFullScreen", "FullScreenWindow", "MaximizedWindow", "Windowed"] },
+                "colorSpace": { "type": "string", "enum": ["Gamma", "Linear"] },
+                "buildTarget": { "type": "string", "enum": ["Standalone", "Android", "iOS", "WebGL", "Server"], "default": "Standalone" },
+                "scriptingDefineSymbols": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }
+            }),
+            &[],
+        ),
+        // ── Section 19: Audio Authoring & Inspection ──────────────────────────────────────────
+        main_tool(
+            "audio_source_get",
+            "Inspects an AudioSource component (clip with length/frequency/channels metadata, volume, pitch, loop, playOnAwake, mute, spatialBlend, minDistance, maxDistance, rolloffMode, dopplerLevel, priority).",
+            json!({
+                "id": { "type": "string", "description": "GameObject or AudioSource component handle." }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "audio_source_set",
+            "Atomically configures an AudioSource component with Undo/Redo and standard Unity scene YAML persistence.",
+            json!({
+                "id": { "type": "string", "description": "GameObject or AudioSource component handle." },
+                "clip": { "oneOf": [{ "type": "string" }, { "type": "null" }], "description": "AudioClip asset path, 32-char GUID, or null to clear." },
+                "volume": { "type": "number", "minimum": 0, "maximum": 1 },
+                "pitch": { "type": "number", "minimum": -3, "maximum": 3 },
+                "loop": { "type": "boolean" },
+                "playOnAwake": { "type": "boolean" },
+                "mute": { "type": "boolean" },
+                "spatialBlend": { "type": "number", "minimum": 0, "maximum": 1 },
+                "minDistance": { "type": "number", "minimum": 0 },
+                "maxDistance": { "type": "number", "exclusiveMinimum": 0 },
+                "rolloffMode": { "oneOf": [{ "type": "string", "enum": ["Logarithmic", "Linear", "Custom"] }, { "type": "integer", "minimum": 0, "maximum": 2 }] },
+                "dopplerLevel": { "type": "number", "minimum": 0, "maximum": 5 },
+                "priority": { "type": "integer", "minimum": 0, "maximum": 256 },
+                "panStereo": { "type": "number", "minimum": -1, "maximum": 1 },
+                "bypassEffects": { "type": "boolean" },
+                "bypassListenerEffects": { "type": "boolean" },
+                "bypassReverbZones": { "type": "boolean" },
+                "enabled": { "type": "boolean" },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "audio_import_get",
+            "Reads AudioImporter settings (forceToMono, loadInBackground, ambisonic, defaultSampleSettings) from an audio asset's .meta.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative audio asset path under Assets/." }
+            }),
+            &["path"],
+        ),
+        main_tool(
+            "audio_import_set",
+            "Updates AudioImporter .meta settings (forceToMono, loadInBackground, ambisonic, loadType, compressionFormat, quality, sampleRateSetting, sampleRateOverride, preloadAudioData) in Unity 6000.0.71f1 .meta YAML format.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative audio asset path under Assets/." },
+                "forceToMono": { "type": "boolean" },
+                "loadInBackground": { "type": "boolean" },
+                "ambisonic": { "type": "boolean" },
+                "loadType": { "type": "string", "enum": ["DecompressOnLoad", "CompressedInMemory", "Streaming"] },
+                "compressionFormat": { "type": "string", "enum": ["PCM", "Vorbis", "ADPCM", "MP3", "VAG", "HEVAG", "XMA", "AAC", "GCADPCM", "ATRAC9"] },
+                "quality": { "type": "number", "minimum": 0, "maximum": 1 },
+                "sampleRateSetting": { "type": "string", "enum": ["PreserveSampleRate", "OptimizeSampleRate", "OverrideSampleRate"] },
+                "sampleRateOverride": { "type": "integer", "minimum": 1 },
+                "preloadAudioData": { "type": "boolean" },
+                "conversionMode": { "type": "integer", "minimum": 0 },
+                "defaultSampleSettings": {
+                    "type": "object",
+                    "properties": {
+                        "loadType": { "type": "string", "enum": ["DecompressOnLoad", "CompressedInMemory", "Streaming"] },
+                        "compressionFormat": { "type": "string", "enum": ["PCM", "Vorbis", "ADPCM", "MP3", "VAG", "HEVAG", "XMA", "AAC", "GCADPCM", "ATRAC9"] },
+                        "quality": { "type": "number", "minimum": 0, "maximum": 1 },
+                        "sampleRateSetting": { "type": "string", "enum": ["PreserveSampleRate", "OptimizeSampleRate", "OverrideSampleRate"] },
+                        "sampleRateOverride": { "type": "integer", "minimum": 1 },
+                        "preloadAudioData": { "type": "boolean" },
+                        "conversionMode": { "type": "integer", "minimum": 0 }
+                    },
+                    "additionalProperties": false
+                },
+                "reimport": { "type": "boolean", "default": true }
+            }),
+            &["path"],
+        ),
+        // ── Section 20: Scene Validation & Asset Dependencies ─────────────────────────────────
+        main_tool(
+            "scene_validate",
+            "Scans open scene(s) or a specific .unity/.prefab asset for missing scripts, missing asset references, duplicate active EventSystem/AudioListener, active scene missing from EditorBuildSettings, and invalid collider scales or missing MeshCollider.sharedMesh.",
+            json!({
+                "scene": { "type": "string", "description": "Optional open scene selector (path, name, index, or 'handle:<id>'). Mutually exclusive with assetPath." },
+                "assetPath": { "type": "string", "description": "Optional .unity or .prefab asset path under Assets/ to validate directly." },
+                "checkBuildSettings": { "type": "boolean", "description": "Check whether the active/target scene is enabled in EditorBuildSettings (defaults to true for open scenes, false for assetPath)." },
+                "maxIssues": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 }
+            }),
+            &[],
+        ),
+        main_tool(
+            "asset_dependencies",
+            "Returns direct and optional recursive dependencies (GUID, path, type, exists) for an asset under Assets/, plus optional bounded reverse referencers.",
+            json!({
+                "path": { "type": "string", "description": "Project-relative asset path under Assets/ or Packages/." },
+                "recursive": { "type": "boolean", "default": true },
+                "includeReferencers": { "type": "boolean", "default": false, "description": "Scan Assets/ for assets/scenes referencing this asset's GUID." },
+                "maxResults": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 500 },
+                "maxScanAssets": { "type": "integer", "minimum": 1, "maximum": 50000, "default": 5000 }
+            }),
+            &["path"],
+        ),
     ]
 }
 
@@ -2265,9 +2612,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn tool_catalog_has_103_unique_valid_schemas() {
+    fn tool_catalog_has_117_unique_valid_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 103, "expected 103 MCP tools");
+        assert_eq!(tools.len(), 117, "expected 117 MCP tools");
 
         let mut seen = HashSet::new();
         for tool in tools {
@@ -2382,5 +2729,71 @@ mod tests {
             serialized.len()
         );
         assert!(ps_set.input_schema.get("$defs").is_some());
+    }
+
+    fn assert_strict_object_schemas(tool_name: &str, node: &Value) {
+        if let Some(obj) = node.as_object() {
+            if obj.get("type").and_then(Value::as_str) == Some("object")
+                && obj.contains_key("properties")
+            {
+                assert_eq!(
+                    obj.get("additionalProperties").and_then(Value::as_bool),
+                    Some(false),
+                    "tool '{tool_name}' has an object schema without additionalProperties=false: {node}"
+                );
+            }
+            for (k, v) in obj {
+                if k == "properties" {
+                    if let Some(props) = v.as_object() {
+                        for prop_schema in props.values() {
+                            assert_strict_object_schemas(tool_name, prop_schema);
+                        }
+                    }
+                } else {
+                    assert_strict_object_schemas(tool_name, v);
+                }
+            }
+        } else if let Some(arr) = node.as_array() {
+            for item in arr {
+                assert_strict_object_schemas(tool_name, item);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_audio_prefabs_validate_tools_have_strict_compact_schemas() {
+        let expected = [
+            "tags_layers_get",
+            "tags_layers_set",
+            "build_settings_get",
+            "build_settings_set",
+            "quality_settings_get",
+            "quality_settings_set",
+            "player_settings_get",
+            "player_settings_set",
+            "audio_source_get",
+            "audio_source_set",
+            "audio_import_get",
+            "audio_import_set",
+            "prefab_overrides_get",
+            "prefab_override_apply",
+            "prefab_override_revert",
+            "prefab_unpack",
+            "scene_validate",
+            "asset_dependencies",
+        ];
+        for name in expected {
+            let def = all_tools()
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool definition '{name}'"));
+            assert_strict_object_schemas(name, &def.input_schema);
+            let serialized = serde_json::to_string(&def.input_schema).unwrap();
+            assert!(
+                serialized.len() < 8_000,
+                "tool '{name}' schema too large: {} bytes",
+                serialized.len()
+            );
+        }
     }
 }

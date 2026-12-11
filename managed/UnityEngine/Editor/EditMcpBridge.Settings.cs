@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using UnityEditor;
@@ -11,6 +14,18 @@ namespace Unbound.Runtime
 {
     internal static partial class EditMcpBridge
     {
+        static readonly string[] s_BuiltinTags =
+        {
+            "Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController",
+        };
+
+        static bool IsBuiltinTagName(string tag)
+        {
+            for (int i = 0; i < s_BuiltinTags.Length; i++)
+                if (string.Equals(s_BuiltinTags[i], tag, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         // ── Section 6b: Project Settings ──────────────────────────────────────────────────────
 
         static JsonNode HandleProjectSettingsGet(JsonElement args)
@@ -55,6 +70,7 @@ namespace Unbound.Runtime
         static JsonNode HandleProjectSettingsSet(JsonElement args)
         {
             RequireEditMode("project_settings_set");
+            RequireWritableProject("project_settings_set");
             string section = RequireString(args, "section").ToLowerInvariant();
             switch (section)
             {
@@ -323,5 +339,1394 @@ namespace Unbound.Runtime
             "server" => NamedBuildTarget.Server,
             _ => NamedBuildTarget.Standalone,
         };
+
+        internal static void RequireWritableProject(string toolName)
+        {
+            if (ProjectInfo.ReadOnly)
+                throw new McpError("invalid_operation", $"Cannot run '{toolName}' in a read-only project.");
+            if (string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                throw new McpError("invalid_operation", $"Project path is not set for '{toolName}'.");
+        }
+
+        // ── Section 18: Dedicated Tags/Layers, Build, Quality & Player Settings ──────────────
+
+        static JsonNode HandleTagsLayersGet(JsonElement args)
+        {
+            bool includeUnnamed = GetBool(args, "includeUnnamed") ?? false;
+            var body = SettingsAssets.ReadBody("TagManager");
+
+            List<string> customTags;
+            string[] layers;
+            List<(string Name, uint UniqueId, bool Locked)> sortingLayers;
+            string[] renderingLayers;
+
+            if (body != null)
+            {
+                ReadTagManagerState(body, out customTags, out layers, out sortingLayers, out renderingLayers);
+            }
+            else
+            {
+                customTags = new List<string>();
+                foreach (var t in InternalEditorUtility.tags)
+                    if (!IsBuiltinTagName(t)) customTags.Add(t);
+                layers = (string[])TagManager.Layers.Clone();
+                sortingLayers = new List<(string, uint, bool)>();
+                foreach (var sl in SortingLayer.s_Layers)
+                    sortingLayers.Add((sl.Name, unchecked((uint)sl.Id), sl.Locked));
+                if (sortingLayers.Count == 0)
+                    sortingLayers.Add(("Default", 0u, false));
+                renderingLayers = RenderingLayerMask.s_Names != null && RenderingLayerMask.s_Names.Length > 0
+                    ? (string[])RenderingLayerMask.s_Names.Clone()
+                    : new[] { "Default" };
+            }
+
+            return BuildTagsLayersResponse(customTags, layers, sortingLayers, renderingLayers, includeUnnamed);
+        }
+
+        static JsonNode HandleTagsLayersSet(JsonElement args)
+        {
+            RequireEditMode("tags_layers_set");
+            RequireWritableProject("tags_layers_set");
+
+            bool hasTags = TryProp(args, "tags", out var tagsEl) && tagsEl.ValueKind != JsonValueKind.Null;
+            bool hasLayers = TryProp(args, "layers", out var layersEl) && layersEl.ValueKind != JsonValueKind.Null;
+            bool hasSorting = TryProp(args, "sortingLayers", out var sortingEl) && sortingEl.ValueKind != JsonValueKind.Null;
+            if (!hasTags && !hasLayers && !hasSorting)
+                throw new McpError("invalid_argument", "tags_layers_set requires at least one of 'tags', 'layers', or 'sortingLayers'.");
+
+            EnsureTagManagerExists();
+            var settingsFile = SettingsAssets.AtPath("ProjectSettings/TagManager.asset");
+            if (settingsFile?.Body == null)
+                throw new McpError("not_found", "ProjectSettings/TagManager.asset could not be loaded.");
+
+            ReadTagManagerState(settingsFile.Body, out var customTags, out var layers, out var sortingLayers, out var renderingLayers);
+
+            // Apply all edits to cloned working copies first so any validation failure leaves state untouched.
+            var nextCustomTags = new List<string>(customTags);
+            var nextLayers = (string[])layers.Clone();
+            var nextSorting = new List<(string Name, uint UniqueId, bool Locked)>(sortingLayers);
+
+            if (hasTags)
+                ApplyTagEdits(RequireObjectArg(tagsEl, "tags"), nextCustomTags);
+            if (hasLayers)
+                ApplyLayerEdits(RequireObjectArg(layersEl, "layers"), nextLayers);
+            if (hasSorting)
+                ApplySortingLayerEdits(RequireObjectArg(sortingEl, "sortingLayers"), nextSorting);
+
+            WriteTagManagerState(settingsFile.Body, nextCustomTags, nextLayers, nextSorting, renderingLayers);
+            SettingsAssets.Applied(settingsFile);
+            SettingsAssets.Save(settingsFile);
+
+            var resp = BuildTagsLayersResponse(nextCustomTags, nextLayers, nextSorting, renderingLayers, includeUnnamed: false);
+            resp["saved"] = true;
+            return resp;
+        }
+
+        static void ReadTagManagerState(
+            YText body,
+            out List<string> customTags,
+            out string[] layers,
+            out List<(string Name, uint UniqueId, bool Locked)> sortingLayers,
+            out string[] renderingLayers)
+        {
+            var node = body.ToNode();
+            customTags = new List<string>();
+            var seenTags = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var t in node.Get("tags")?.Seq() ?? Array.Empty<YNode>())
+            {
+                string s = t.AsString();
+                if (!string.IsNullOrEmpty(s) && !IsBuiltinTagName(s) && seenTags.Add(s))
+                    customTags.Add(s);
+            }
+
+            layers = TagManager.DefaultLayers();
+            var layerSeq = node.Get("layers")?.Seq();
+            if (layerSeq != null)
+            {
+                int idx = 0;
+                foreach (var entry in layerSeq)
+                {
+                    if (idx >= 32) break;
+                    if (idx >= 8) layers[idx] = entry.AsString() ?? "";
+                    idx++;
+                }
+            }
+
+            sortingLayers = new List<(string, uint, bool)>();
+            bool hasDefault = false;
+            foreach (var sl in node.Get("m_SortingLayers")?.Seq() ?? Array.Empty<YNode>())
+            {
+                uint uid = unchecked((uint)sl.Long("uniqueID"));
+                string name = uid == 0 ? "Default" : (sl.Str("name") ?? "");
+                bool locked = sl.Long("locked") != 0;
+                if (uid == 0) hasDefault = true;
+                sortingLayers.Add((name, uid, locked));
+            }
+            if (!hasDefault)
+                sortingLayers.Insert(0, ("Default", 0u, false));
+
+            var rlList = new List<string>();
+            foreach (var rl in node.Get("m_RenderingLayers")?.Seq() ?? Array.Empty<YNode>())
+                rlList.Add(rl.AsString() ?? "");
+            renderingLayers = rlList.Count > 0 ? rlList.ToArray() : new[] { "Default" };
+        }
+
+        static void ApplyTagEdits(JsonElement tagsObj, List<string> customTags)
+        {
+            if (TryProp(tagsObj, "add", out var addEl) && addEl.ValueKind != JsonValueKind.Null)
+            {
+                if (addEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "tags.add must be an array of tag strings.");
+                foreach (var item in addEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                        throw new McpError("type_mismatch", "Each entry in tags.add must be a string.");
+                    string tag = item.GetString() ?? "";
+                    if (string.IsNullOrWhiteSpace(tag))
+                        throw new McpError("invalid_argument", "Tag names cannot be empty or whitespace.");
+                    if (!IsBuiltinTagName(tag) && !customTags.Contains(tag))
+                        customTags.Add(tag);
+                }
+            }
+
+            if (TryProp(tagsObj, "rename", out var renEl) && renEl.ValueKind != JsonValueKind.Null)
+            {
+                if (renEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "tags.rename must be an array of {from, to} objects.");
+                foreach (var item in renEl.EnumerateArray())
+                {
+                    var obj = RequireObjectArg(item, "tags.rename[]");
+                    string from = RequireString(obj, "from");
+                    string to = RequireString(obj, "to");
+                    if (string.IsNullOrWhiteSpace(to))
+                        throw new McpError("invalid_argument", "Renamed tag 'to' cannot be empty or whitespace.");
+                    if (IsBuiltinTagName(from))
+                        throw new McpError("invalid_argument", $"Built-in tag '{from}' cannot be renamed.");
+                    if (IsBuiltinTagName(to))
+                        throw new McpError("invalid_argument", $"Cannot rename tag '{from}' to built-in tag '{to}'.");
+                    int idx = customTags.IndexOf(from);
+                    if (idx < 0)
+                        throw new McpError("not_found", $"Custom tag '{from}' was not found.");
+                    if (!string.Equals(from, to, StringComparison.Ordinal) && customTags.Contains(to))
+                        throw new McpError("invalid_argument", $"Tag '{to}' already exists.");
+                    customTags[idx] = to;
+                }
+            }
+
+            if (TryProp(tagsObj, "remove", out var remEl) && remEl.ValueKind != JsonValueKind.Null)
+            {
+                if (remEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "tags.remove must be an array of tag strings.");
+                foreach (var item in remEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                        throw new McpError("type_mismatch", "Each entry in tags.remove must be a string.");
+                    string tag = item.GetString() ?? "";
+                    if (IsBuiltinTagName(tag))
+                        throw new McpError("invalid_argument", $"Built-in tag '{tag}' cannot be removed.");
+                    customTags.Remove(tag);
+                }
+            }
+        }
+
+        static void ApplyLayerEdits(JsonElement layersObj, string[] layers)
+        {
+            static void EnsureNoDuplicateLayerName(string[] arr, int targetIndex, string name)
+            {
+                if (string.IsNullOrEmpty(name)) return;
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    if (i != targetIndex && string.Equals(arr[i], name, StringComparison.Ordinal))
+                        throw new McpError("invalid_argument", $"Layer name '{name}' is already assigned to layer {i}.");
+                }
+            }
+
+            if (TryProp(layersObj, "set", out var setEl) && setEl.ValueKind != JsonValueKind.Null)
+            {
+                if (setEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "layers.set must be an array of {index, name} objects.");
+                foreach (var item in setEl.EnumerateArray())
+                {
+                    var obj = RequireObjectArg(item, "layers.set[]");
+                    int idx = RequireIntArg(obj, "index");
+                    if (idx < 0 || idx > 31)
+                        throw new McpError("invalid_argument", $"Layer index {idx} is out of range (must be 0..31).");
+                    if (idx < 8)
+                        throw new McpError("invalid_argument", $"Built-in layer index {idx} cannot be modified (user layers are 8..31).");
+                    string name = "";
+                    if (TryProp(obj, "name", out var nameEl) && nameEl.ValueKind != JsonValueKind.Null)
+                    {
+                        if (nameEl.ValueKind != JsonValueKind.String)
+                            throw new McpError("type_mismatch", $"Layer {idx} 'name' must be a string or null.");
+                        name = nameEl.GetString() ?? "";
+                    }
+                    EnsureNoDuplicateLayerName(layers, idx, name);
+                    layers[idx] = name;
+                }
+            }
+
+            if (TryProp(layersObj, "add", out var addEl) && addEl.ValueKind != JsonValueKind.Null)
+            {
+                if (addEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "layers.add must be an array of layer name strings.");
+                foreach (var item in addEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                        throw new McpError("type_mismatch", "Each entry in layers.add must be a string.");
+                    string name = item.GetString() ?? "";
+                    if (string.IsNullOrWhiteSpace(name))
+                        throw new McpError("invalid_argument", "Layer names in layers.add cannot be empty or whitespace.");
+                    bool exists = false;
+                    for (int i = 0; i < layers.Length; i++)
+                        if (string.Equals(layers[i], name, StringComparison.Ordinal)) { exists = true; break; }
+                    if (exists) continue;
+                    int freeSlot = -1;
+                    for (int i = 8; i < 32; i++)
+                        if (string.IsNullOrEmpty(layers[i])) { freeSlot = i; break; }
+                    if (freeSlot < 0)
+                        throw new McpError("invalid_operation", $"Cannot add layer '{name}': all user layer slots (8..31) are occupied.");
+                    layers[freeSlot] = name;
+                }
+            }
+
+            if (TryProp(layersObj, "rename", out var renEl) && renEl.ValueKind != JsonValueKind.Null)
+            {
+                if (renEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "layers.rename must be an array of {from, to} objects.");
+                foreach (var item in renEl.EnumerateArray())
+                {
+                    var obj = RequireObjectArg(item, "layers.rename[]");
+                    string to = RequireString(obj, "to");
+                    if (string.IsNullOrWhiteSpace(to))
+                        throw new McpError("invalid_argument", "Renamed layer 'to' cannot be empty or whitespace.");
+                    int targetIdx = ResolveUserLayerTarget(obj, layers, "from");
+                    EnsureNoDuplicateLayerName(layers, targetIdx, to);
+                    layers[targetIdx] = to;
+                }
+            }
+
+            if (TryProp(layersObj, "remove", out var remEl) && remEl.ValueKind != JsonValueKind.Null)
+            {
+                if (remEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "layers.remove must be an array of user layer indices (8..31) or names.");
+                foreach (var item in remEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out int idx))
+                    {
+                        if (idx < 0 || idx > 31)
+                            throw new McpError("invalid_argument", $"Layer index {idx} is out of range (must be 0..31).");
+                        if (idx < 8)
+                            throw new McpError("invalid_argument", $"Built-in layer index {idx} cannot be removed (user layers are 8..31).");
+                        layers[idx] = "";
+                    }
+                    else if (item.ValueKind == JsonValueKind.String)
+                    {
+                        string name = item.GetString() ?? "";
+                        int found = -1;
+                        for (int i = 0; i < layers.Length; i++)
+                            if (string.Equals(layers[i], name, StringComparison.Ordinal)) { found = i; break; }
+                        if (found >= 0 && found < 8)
+                            throw new McpError("invalid_argument", $"Built-in layer '{name}' (index {found}) cannot be removed.");
+                        if (found >= 8)
+                            layers[found] = "";
+                    }
+                    else
+                    {
+                        throw new McpError("type_mismatch", "Each entry in layers.remove must be a layer index (8..31) or layer name string.");
+                    }
+                }
+            }
+        }
+
+        static int ResolveUserLayerTarget(JsonElement obj, string[] layers, string propName)
+        {
+            if (!TryProp(obj, propName, out var el))
+                throw new McpError("invalid_argument", $"Missing required '{propName}' on layer rename entry.");
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int idx))
+            {
+                if (idx < 0 || idx > 31)
+                    throw new McpError("invalid_argument", $"Layer index {idx} is out of range (must be 0..31).");
+                if (idx < 8)
+                    throw new McpError("invalid_argument", $"Built-in layer index {idx} cannot be renamed (user layers are 8..31).");
+                return idx;
+            }
+            if (el.ValueKind == JsonValueKind.String)
+            {
+                string name = el.GetString() ?? "";
+                for (int i = 0; i < layers.Length; i++)
+                {
+                    if (string.Equals(layers[i], name, StringComparison.Ordinal))
+                    {
+                        if (i < 8)
+                            throw new McpError("invalid_argument", $"Built-in layer '{name}' (index {i}) cannot be renamed.");
+                        return i;
+                    }
+                }
+                throw new McpError("not_found", $"User layer '{name}' was not found.");
+            }
+            throw new McpError("type_mismatch", $"'{propName}' must be a user layer index (8..31) or name string.");
+        }
+
+        static uint GenerateSortingLayerUniqueId(string name, List<(string Name, uint UniqueId, bool Locked)> existing)
+        {
+            uint hash = 2166136261u;
+            for (int i = 0; i < name.Length; i++)
+            {
+                hash ^= name[i];
+                hash *= 16777619u;
+            }
+            if (hash == 0) hash = 1u;
+            while (true)
+            {
+                bool collision = false;
+                for (int i = 0; i < existing.Count; i++)
+                    if (existing[i].UniqueId == hash) { collision = true; break; }
+                if (!collision) return hash;
+                hash++;
+                if (hash == 0) hash = 1u;
+            }
+        }
+
+        static void ApplySortingLayerEdits(JsonElement slObj, List<(string Name, uint UniqueId, bool Locked)> sortingLayers)
+        {
+            if (TryProp(slObj, "add", out var addEl) && addEl.ValueKind != JsonValueKind.Null)
+            {
+                if (addEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "sortingLayers.add must be an array of layer names or {name, locked?} objects.");
+                foreach (var item in addEl.EnumerateArray())
+                {
+                    string name;
+                    bool locked = false;
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        name = item.GetString() ?? "";
+                    }
+                    else if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        name = RequireString(item, "name");
+                        locked = GetBool(item, "locked") ?? false;
+                    }
+                    else
+                    {
+                        throw new McpError("type_mismatch", "Each entry in sortingLayers.add must be a string or {name, locked?}.");
+                    }
+                    if (string.IsNullOrWhiteSpace(name))
+                        throw new McpError("invalid_argument", "Sorting layer name cannot be empty or whitespace.");
+                    bool exists = false;
+                    for (int i = 0; i < sortingLayers.Count; i++)
+                        if (string.Equals(sortingLayers[i].Name, name, StringComparison.Ordinal)) { exists = true; break; }
+                    if (!exists)
+                        sortingLayers.Add((name, GenerateSortingLayerUniqueId(name, sortingLayers), locked));
+                }
+            }
+
+            if (TryProp(slObj, "rename", out var renEl) && renEl.ValueKind != JsonValueKind.Null)
+            {
+                if (renEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "sortingLayers.rename must be an array of {from, to} objects.");
+                foreach (var item in renEl.EnumerateArray())
+                {
+                    var obj = RequireObjectArg(item, "sortingLayers.rename[]");
+                    string from = RequireString(obj, "from");
+                    string to = RequireString(obj, "to");
+                    if (string.IsNullOrWhiteSpace(to))
+                        throw new McpError("invalid_argument", "Renamed sorting layer 'to' cannot be empty or whitespace.");
+                    int idx = -1;
+                    for (int i = 0; i < sortingLayers.Count; i++)
+                        if (string.Equals(sortingLayers[i].Name, from, StringComparison.Ordinal)) { idx = i; break; }
+                    if (idx < 0)
+                        throw new McpError("not_found", $"Sorting layer '{from}' was not found.");
+                    if (sortingLayers[idx].UniqueId == 0)
+                        throw new McpError("invalid_argument", "Built-in sorting layer 'Default' cannot be renamed.");
+                    for (int i = 0; i < sortingLayers.Count; i++)
+                        if (i != idx && string.Equals(sortingLayers[i].Name, to, StringComparison.Ordinal))
+                            throw new McpError("invalid_argument", $"Sorting layer '{to}' already exists.");
+                    sortingLayers[idx] = (to, sortingLayers[idx].UniqueId, sortingLayers[idx].Locked);
+                }
+            }
+
+            if (TryProp(slObj, "setLocked", out var lockEl) && lockEl.ValueKind != JsonValueKind.Null)
+            {
+                if (lockEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "sortingLayers.setLocked must be an array of {name, locked} objects.");
+                foreach (var item in lockEl.EnumerateArray())
+                {
+                    var obj = RequireObjectArg(item, "sortingLayers.setLocked[]");
+                    string name = RequireString(obj, "name");
+                    bool locked = GetBool(obj, "locked") ?? throw new McpError("invalid_argument", "sortingLayers.setLocked[] requires boolean 'locked'.");
+                    int idx = -1;
+                    for (int i = 0; i < sortingLayers.Count; i++)
+                        if (string.Equals(sortingLayers[i].Name, name, StringComparison.Ordinal)) { idx = i; break; }
+                    if (idx < 0)
+                        throw new McpError("not_found", $"Sorting layer '{name}' was not found.");
+                    sortingLayers[idx] = (sortingLayers[idx].Name, sortingLayers[idx].UniqueId, locked);
+                }
+            }
+
+            if (TryProp(slObj, "remove", out var remEl) && remEl.ValueKind != JsonValueKind.Null)
+            {
+                if (remEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "sortingLayers.remove must be an array of sorting layer names.");
+                foreach (var item in remEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                        throw new McpError("type_mismatch", "Each entry in sortingLayers.remove must be a string.");
+                    string name = item.GetString() ?? "";
+                    int idx = -1;
+                    for (int i = 0; i < sortingLayers.Count; i++)
+                        if (string.Equals(sortingLayers[i].Name, name, StringComparison.Ordinal)) { idx = i; break; }
+                    if (idx < 0) continue;
+                    if (sortingLayers[idx].UniqueId == 0)
+                        throw new McpError("invalid_argument", "Built-in sorting layer 'Default' cannot be removed.");
+                    sortingLayers.RemoveAt(idx);
+                }
+            }
+
+            if (TryProp(slObj, "reorder", out var reorderEl) && reorderEl.ValueKind != JsonValueKind.Null)
+            {
+                if (reorderEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "sortingLayers.reorder must be an array of all sorting layer names.");
+                var desired = new List<string>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var item in reorderEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                        throw new McpError("type_mismatch", "Each entry in sortingLayers.reorder must be a string.");
+                    string name = item.GetString() ?? "";
+                    if (!seen.Add(name))
+                        throw new McpError("invalid_argument", $"Duplicate sorting layer '{name}' in sortingLayers.reorder.");
+                    desired.Add(name);
+                }
+                if (desired.Count != sortingLayers.Count)
+                    throw new McpError("invalid_argument", $"sortingLayers.reorder must include all {sortingLayers.Count} sorting layers (got {desired.Count}).");
+                var reordered = new List<(string Name, uint UniqueId, bool Locked)>(sortingLayers.Count);
+                foreach (var name in desired)
+                {
+                    int idx = -1;
+                    for (int i = 0; i < sortingLayers.Count; i++)
+                        if (string.Equals(sortingLayers[i].Name, name, StringComparison.Ordinal)) { idx = i; break; }
+                    if (idx < 0)
+                        throw new McpError("not_found", $"Sorting layer '{name}' in sortingLayers.reorder does not exist.");
+                    reordered.Add(sortingLayers[idx]);
+                }
+                sortingLayers.Clear();
+                sortingLayers.AddRange(reordered);
+            }
+        }
+
+        static void WriteTagManagerState(
+            YText body,
+            List<string> customTags,
+            string[] layers,
+            List<(string Name, uint UniqueId, bool Locked)> sortingLayers,
+            string[] renderingLayers)
+        {
+            var tagsSeq = YText.Seq();
+            foreach (var t in customTags)
+                tagsSeq.Items.Add(YText.Scalar(SettingsAssets.SerializeTagManagerName(t, 5, 4)));
+            tagsSeq.Flow = tagsSeq.Items.Count == 0;
+            body.Set("tags", tagsSeq);
+
+            var layersSeq = YText.Seq();
+            for (int i = 0; i < 32; i++)
+                layersSeq.Items.Add(YText.Scalar(SettingsAssets.SerializeTagManagerName(layers[i] ?? "", 5, 4)));
+            body.Set("layers", layersSeq);
+
+            var slSeq = YText.Seq();
+            foreach (var sl in sortingLayers)
+            {
+                var entry = YText.Map();
+                entry.Add("name", YText.Scalar(SettingsAssets.SerializeTagManagerName(sl.Name ?? "", 11, 6)));
+                entry.Add("uniqueID", YText.Scalar(sl.UniqueId.ToString(CultureInfo.InvariantCulture)));
+                entry.Add("locked", YText.Scalar(sl.Locked ? "1" : "0"));
+                slSeq.Items.Add(entry);
+            }
+            body.Set("m_SortingLayers", slSeq);
+
+            var rlSeq = YText.Seq();
+            foreach (var rl in renderingLayers)
+                rlSeq.Items.Add(YText.Scalar(SettingsAssets.SerializeTagManagerName(rl ?? "", 5, 4)));
+            body.Set("m_RenderingLayers", rlSeq);
+        }
+
+        static JsonObject BuildTagsLayersResponse(
+            List<string> customTags,
+            string[] layers,
+            List<(string Name, uint UniqueId, bool Locked)> sortingLayers,
+            string[] renderingLayers,
+            bool includeUnnamed)
+        {
+            var builtinTagsArr = new JsonArray();
+            var allTagsArr = new JsonArray();
+            foreach (var t in s_BuiltinTags)
+            {
+                builtinTagsArr.Add(t);
+                allTagsArr.Add(t);
+            }
+            var customTagsArr = new JsonArray();
+            foreach (var t in customTags)
+            {
+                customTagsArr.Add(t);
+                allTagsArr.Add(t);
+            }
+
+            var layersArr = new JsonArray();
+            for (int i = 0; i < 32; i++)
+            {
+                string name = i < layers.Length ? (layers[i] ?? "") : "";
+                if (!includeUnnamed && string.IsNullOrEmpty(name)) continue;
+                layersArr.Add(new JsonObject
+                {
+                    ["index"] = i,
+                    ["name"] = name,
+                    ["builtin"] = i < 8,
+                });
+            }
+
+            int defaultIdx = 0;
+            for (int i = 0; i < sortingLayers.Count; i++)
+                if (sortingLayers[i].UniqueId == 0) { defaultIdx = i; break; }
+
+            var slArr = new JsonArray();
+            for (int i = 0; i < sortingLayers.Count; i++)
+            {
+                var sl = sortingLayers[i];
+                slArr.Add(new JsonObject
+                {
+                    ["index"] = i,
+                    ["name"] = sl.Name,
+                    ["id"] = unchecked((int)sl.UniqueId),
+                    ["uniqueId"] = sl.UniqueId,
+                    ["value"] = i - defaultIdx,
+                    ["locked"] = sl.Locked,
+                    ["builtin"] = sl.UniqueId == 0,
+                });
+            }
+
+            var rlArr = new JsonArray();
+            foreach (var rl in renderingLayers)
+                rlArr.Add(rl);
+
+            return new JsonObject
+            {
+                ["tags"] = new JsonObject
+                {
+                    ["builtin"] = builtinTagsArr,
+                    ["custom"] = customTagsArr,
+                    ["all"] = allTagsArr,
+                },
+                ["layers"] = layersArr,
+                ["sortingLayers"] = slArr,
+                ["renderingLayers"] = rlArr,
+            };
+        }
+
+        // ── Build Settings ────────────────────────────────────────────────────────────────────
+
+        static JsonNode HandleBuildSettingsGet(JsonElement args)
+        {
+            return BuildBuildSettingsResponse();
+        }
+
+        static JsonNode HandleBuildSettingsSet(JsonElement args)
+        {
+            RequireEditMode("build_settings_set");
+            RequireWritableProject("build_settings_set");
+
+            bool hasScenes = TryProp(args, "scenes", out var scenesEl) && scenesEl.ValueKind != JsonValueKind.Null;
+            bool hasAdd = TryProp(args, "add", out var addEl) && addEl.ValueKind != JsonValueKind.Null;
+            bool hasRemove = TryProp(args, "remove", out var removeEl) && removeEl.ValueKind != JsonValueKind.Null;
+            bool hasSetEnabled = TryProp(args, "setEnabled", out var setEnabledEl) && setEnabledEl.ValueKind != JsonValueKind.Null;
+            bool hasReorder = TryProp(args, "reorder", out var reorderEl) && reorderEl.ValueKind != JsonValueKind.Null;
+            bool requireExisting = GetBool(args, "requireExisting") ?? true;
+
+            if (!hasScenes && !hasAdd && !hasRemove && !hasSetEnabled && !hasReorder)
+                throw new McpError("invalid_argument", "build_settings_set requires 'scenes' or at least one of 'add', 'remove', 'setEnabled', or 'reorder'.");
+            if (hasScenes && (hasAdd || hasRemove || hasSetEnabled || hasReorder))
+                throw new McpError("invalid_argument", "'scenes' replaces the full list and cannot be combined with 'add', 'remove', 'setEnabled', or 'reorder'.");
+
+            List<EditorBuildSettingsScene> next;
+            if (hasScenes)
+            {
+                if (scenesEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "'scenes' must be an array of {path, enabled?, guid?} objects or path strings.");
+                next = new List<EditorBuildSettingsScene>();
+                foreach (var item in scenesEl.EnumerateArray())
+                    next.Add(ParseBuildSceneEntry(item, requireExisting));
+            }
+            else
+            {
+                next = new List<EditorBuildSettingsScene>(EditorBuildSettings.scenes);
+
+                if (hasAdd)
+                {
+                    if (addEl.ValueKind != JsonValueKind.Array)
+                        throw new McpError("type_mismatch", "'add' must be an array of {path, enabled?, guid?, index?} objects or path strings.");
+                    foreach (var item in addEl.EnumerateArray())
+                    {
+                        var entry = ParseBuildSceneEntry(item, requireExisting);
+                        int? insertAt = item.ValueKind == JsonValueKind.Object ? GetInt(item, "index") : null;
+                        int existingIdx = next.FindIndex(s => string.Equals(s.path, entry.path, StringComparison.OrdinalIgnoreCase));
+                        if (existingIdx >= 0)
+                        {
+                            next[existingIdx] = entry;
+                        }
+                        else if (insertAt.HasValue)
+                        {
+                            if (insertAt.Value < 0 || insertAt.Value > next.Count)
+                                throw new McpError("invalid_argument", $"Build scene insert index {insertAt.Value} is out of range (0..{next.Count}).");
+                            next.Insert(insertAt.Value, entry);
+                        }
+                        else
+                        {
+                            next.Add(entry);
+                        }
+                    }
+                }
+
+                if (hasRemove)
+                {
+                    if (removeEl.ValueKind != JsonValueKind.Array)
+                        throw new McpError("type_mismatch", "'remove' must be an array of scene asset paths.");
+                    foreach (var item in removeEl.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.String)
+                            throw new McpError("type_mismatch", "Each entry in 'remove' must be a scene path string.");
+                        string p = NormalizeSceneBuildPath(item.GetString());
+                        next.RemoveAll(s => string.Equals(s.path, p, StringComparison.OrdinalIgnoreCase));
+                    }
+                }
+
+                if (hasSetEnabled)
+                {
+                    if (setEnabledEl.ValueKind != JsonValueKind.Array)
+                        throw new McpError("type_mismatch", "'setEnabled' must be an array of {path, enabled} objects.");
+                    foreach (var item in setEnabledEl.EnumerateArray())
+                    {
+                        var obj = RequireObjectArg(item, "setEnabled[]");
+                        string p = NormalizeSceneBuildPath(RequireString(obj, "path"));
+                        bool enabled = GetBool(obj, "enabled") ?? throw new McpError("invalid_argument", "setEnabled[] requires boolean 'enabled'.");
+                        int idx = next.FindIndex(s => string.Equals(s.path, p, StringComparison.OrdinalIgnoreCase));
+                        if (idx < 0)
+                            throw new McpError("not_found", $"Scene '{p}' is not in EditorBuildSettings.");
+                        next[idx].enabled = enabled;
+                    }
+                }
+
+                if (hasReorder)
+                {
+                    if (reorderEl.ValueKind != JsonValueKind.Array)
+                        throw new McpError("type_mismatch", "'reorder' must be an array of scene paths.");
+                    var reordered = new List<EditorBuildSettingsScene>(next.Count);
+                    var used = new HashSet<int>();
+                    foreach (var item in reorderEl.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.String)
+                            throw new McpError("type_mismatch", "Each entry in 'reorder' must be a scene path string.");
+                        string p = NormalizeSceneBuildPath(item.GetString());
+                        int idx = next.FindIndex(s => string.Equals(s.path, p, StringComparison.OrdinalIgnoreCase));
+                        if (idx < 0)
+                            throw new McpError("not_found", $"Scene '{p}' in 'reorder' is not in EditorBuildSettings.");
+                        if (!used.Add(idx))
+                            throw new McpError("invalid_argument", $"Duplicate scene '{p}' in 'reorder'.");
+                        reordered.Add(next[idx]);
+                    }
+                    if (reordered.Count != next.Count)
+                        throw new McpError("invalid_argument", $"'reorder' must list all {next.Count} scenes currently in EditorBuildSettings (got {reordered.Count}).");
+                    next = reordered;
+                }
+            }
+
+            EnsureEditorBuildSettingsExists();
+            EditorBuildSettings.scenes = next.ToArray();
+            EditorBuildSettings.RefreshOpenSceneIndices();
+            SettingsAssets.Save();
+
+            var resp = BuildBuildSettingsResponse();
+            resp["saved"] = true;
+            return resp;
+        }
+
+        static string NormalizeSceneBuildPath(string rawPath)
+        {
+            string normalized = ValidateProjectAssetPath(rawPath, "path");
+            if (!normalized.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                throw new McpError("invalid_argument", $"Build scene path '{normalized}' must end with '.unity'.");
+            return normalized;
+        }
+
+        static string ResolveAssetGuidOrDiskMeta(string assetPath)
+        {
+            string guid = AssetDatabase.AssetPathToGUID(assetPath);
+            if (!string.IsNullOrEmpty(guid)) return guid;
+            if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            {
+                string metaPath = Path.Combine(ProjectInfo.ProjectPath, assetPath.Replace('/', Path.DirectorySeparatorChar)) + ".meta";
+                if (File.Exists(metaPath))
+                {
+                    foreach (var line in File.ReadLines(metaPath))
+                    {
+                        if (line.StartsWith("guid:", StringComparison.Ordinal))
+                        {
+                            string candidate = line.Substring(5).Trim();
+                            if (candidate.Length == 32) return candidate;
+                        }
+                    }
+                }
+            }
+            return "";
+        }
+
+        static bool SceneAssetExists(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return false;
+            if (AssetDatabase.AssetPathExists(assetPath)) return true;
+            if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            {
+                string full = Path.Combine(ProjectInfo.ProjectPath, assetPath.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(full)) return true;
+            }
+            return false;
+        }
+
+        static EditorBuildSettingsScene ParseBuildSceneEntry(JsonElement item, bool requireExisting)
+        {
+            string path;
+            bool enabled = true;
+            string explicitGuid = null;
+            if (item.ValueKind == JsonValueKind.String)
+            {
+                path = NormalizeSceneBuildPath(item.GetString());
+            }
+            else if (item.ValueKind == JsonValueKind.Object)
+            {
+                path = NormalizeSceneBuildPath(RequireString(item, "path"));
+                enabled = GetBool(item, "enabled") ?? true;
+                explicitGuid = GetString(item, "guid");
+            }
+            else
+            {
+                throw new McpError("type_mismatch", "Each build scene entry must be a scene path string or {path, enabled?, guid?}.");
+            }
+
+            if (requireExisting && !SceneAssetExists(path))
+                throw new McpError("not_found", $"Scene asset '{path}' does not exist (pass requireExisting: false to allow missing entries).");
+
+            string guidStr = !string.IsNullOrEmpty(explicitGuid) ? explicitGuid : ResolveAssetGuidOrDiskMeta(path);
+            if (!string.IsNullOrEmpty(guidStr) && !GUID.TryParse(guidStr, out _))
+                throw new McpError("invalid_argument", $"Invalid GUID '{guidStr}' for scene '{path}'.");
+
+            var entry = new EditorBuildSettingsScene
+            {
+                path = path,
+                enabled = enabled,
+                guid = string.IsNullOrEmpty(guidStr) ? new GUID() : new GUID(guidStr),
+            };
+            return entry;
+        }
+
+        static JsonObject BuildBuildSettingsResponse()
+        {
+            var scenes = EditorBuildSettings.scenes;
+            var scenesArr = new JsonArray();
+            int enabledCount = 0;
+            for (int i = 0; i < scenes.Length; i++)
+            {
+                int? buildIndex = scenes[i].enabled ? enabledCount++ : null;
+                string p = scenes[i].path ?? "";
+                scenesArr.Add(new JsonObject
+                {
+                    ["index"] = i,
+                    ["buildIndex"] = buildIndex,
+                    ["path"] = p,
+                    ["guid"] = scenes[i].guid.ToString(),
+                    ["enabled"] = scenes[i].enabled,
+                    ["exists"] = SceneAssetExists(p),
+                });
+            }
+
+            var openArr = new JsonArray();
+            var activeScene = SceneRegistry.Active;
+            foreach (var s in SceneRegistry.Loaded)
+            {
+                if (s == null || SceneRegistry.IsDontDestroyOnLoad(s)) continue;
+                string sp = s.Path ?? "";
+                bool listed = false;
+                bool enabledInBuild = false;
+                int enabledIdx = -1;
+                int curEnabled = 0;
+                for (int i = 0; i < scenes.Length; i++)
+                {
+                    if (!string.IsNullOrEmpty(sp) && string.Equals(scenes[i].path, sp, StringComparison.OrdinalIgnoreCase))
+                    {
+                        listed = true;
+                        if (scenes[i].enabled)
+                        {
+                            enabledInBuild = true;
+                            enabledIdx = curEnabled;
+                        }
+                    }
+                    if (scenes[i].enabled) curEnabled++;
+                }
+                openArr.Add(new JsonObject
+                {
+                    ["name"] = s.Name ?? "",
+                    ["path"] = sp,
+                    ["isActive"] = ReferenceEquals(s, activeScene),
+                    ["inBuildSettings"] = listed,
+                    ["enabledInBuildSettings"] = enabledInBuild,
+                    ["buildIndex"] = enabledIdx,
+                });
+            }
+
+            return new JsonObject
+            {
+                ["count"] = scenes.Length,
+                ["enabledCount"] = enabledCount,
+                ["scenes"] = scenesArr,
+                ["openScenes"] = openArr,
+            };
+        }
+
+        // ── Quality Settings ──────────────────────────────────────────────────────────────────
+
+        static JsonNode HandleQualitySettingsGet(JsonElement args)
+        {
+            var body = SettingsAssets.ReadBody("QualitySettings");
+            if (body == null)
+                return BuildLiveQualitySettingsFallback();
+
+            int currentLevel = Math.Max(0, body.ToNode().Int("m_CurrentQuality", 0));
+            var levelsSeq = body.Get("m_QualitySettings");
+            if (levelsSeq == null || levelsSeq.Kind != YKind.Seq || levelsSeq.Items.Count == 0)
+                return BuildLiveQualitySettingsFallback();
+
+            currentLevel = Math.Clamp(currentLevel, 0, levelsSeq.Items.Count - 1);
+            int selectedLevel = ResolveQualityLevelArg(args, "level", levelsSeq, currentLevel);
+            return BuildQualitySettingsResponse(levelsSeq, currentLevel, selectedLevel);
+        }
+
+        static JsonNode HandleQualitySettingsSet(JsonElement args)
+        {
+            RequireEditMode("quality_settings_set");
+            RequireWritableProject("quality_settings_set");
+
+            // Validate every setting parameter up front before creating/mutating QualitySettings.asset.
+            int? vSyncCount = GetInt(args, "vSyncCount");
+            if (vSyncCount.HasValue && (vSyncCount.Value < 0 || vSyncCount.Value > 4))
+                throw new McpError("invalid_argument", $"vSyncCount must be 0..4, got {vSyncCount.Value}.");
+
+            ShadowQuality? shadows = ParseOptionalEnumArg<ShadowQuality>(args, "shadows");
+            ShadowResolution? shadowResolution = ParseOptionalEnumArg<ShadowResolution>(args, "shadowResolution");
+            ShadowProjection? shadowProjection = ParseOptionalEnumArg<ShadowProjection>(args, "shadowProjection");
+            AnisotropicFiltering? anisotropicFiltering = ParseOptionalEnumArg<AnisotropicFiltering>(args, "anisotropicFiltering");
+
+            float? shadowDistance = GetFloat(args, "shadowDistance");
+            if (shadowDistance.HasValue && (!float.IsFinite(shadowDistance.Value) || shadowDistance.Value < 0f))
+                throw new McpError("invalid_argument", $"shadowDistance must be a finite number >= 0, got {shadowDistance.Value}.");
+
+            int? shadowCascades = GetInt(args, "shadowCascades");
+            if (shadowCascades.HasValue && shadowCascades.Value != 1 && shadowCascades.Value != 2 && shadowCascades.Value != 4)
+                throw new McpError("invalid_argument", $"shadowCascades must be 1, 2, or 4, got {shadowCascades.Value}.");
+
+            int? antiAliasing = GetInt(args, "antiAliasing");
+            if (antiAliasing.HasValue && antiAliasing.Value != 0 && antiAliasing.Value != 2 && antiAliasing.Value != 4 && antiAliasing.Value != 8)
+                throw new McpError("invalid_argument", $"antiAliasing must be 0, 2, 4, or 8, got {antiAliasing.Value}.");
+
+            int? pixelLightCount = GetInt(args, "pixelLightCount");
+            if (pixelLightCount.HasValue && pixelLightCount.Value < 0)
+                throw new McpError("invalid_argument", $"pixelLightCount must be >= 0, got {pixelLightCount.Value}.");
+
+            float? lodBias = GetFloat(args, "lodBias");
+            if (lodBias.HasValue && (!float.IsFinite(lodBias.Value) || lodBias.Value <= 0f))
+                throw new McpError("invalid_argument", $"lodBias must be a finite number > 0, got {lodBias.Value}.");
+
+            int? maximumLODLevel = GetInt(args, "maximumLODLevel");
+            if (maximumLODLevel.HasValue && maximumLODLevel.Value < 0)
+                throw new McpError("invalid_argument", $"maximumLODLevel must be >= 0, got {maximumLODLevel.Value}.");
+
+            bool? softParticles = GetBool(args, "softParticles");
+            bool? softVegetation = GetBool(args, "softVegetation");
+            bool? realtimeReflectionProbes = GetBool(args, "realtimeReflectionProbes");
+            int? globalTextureMipmapLimit = GetInt(args, "globalTextureMipmapLimit");
+            if (globalTextureMipmapLimit.HasValue && globalTextureMipmapLimit.Value < 0)
+                throw new McpError("invalid_argument", $"globalTextureMipmapLimit must be >= 0, got {globalTextureMipmapLimit.Value}.");
+
+            bool hasCurrentLevel = TryProp(args, "currentLevel", out var curLevelEl) && curLevelEl.ValueKind != JsonValueKind.Null;
+            bool hasPatch = vSyncCount.HasValue || shadows.HasValue || shadowResolution.HasValue || shadowProjection.HasValue
+                || shadowDistance.HasValue || shadowCascades.HasValue || antiAliasing.HasValue || pixelLightCount.HasValue
+                || anisotropicFiltering.HasValue || lodBias.HasValue || maximumLODLevel.HasValue
+                || softParticles.HasValue || softVegetation.HasValue || realtimeReflectionProbes.HasValue
+                || globalTextureMipmapLimit.HasValue;
+
+            if (!hasCurrentLevel && !hasPatch)
+                throw new McpError("invalid_argument", "quality_settings_set requires 'currentLevel' or at least one quality setting to update.");
+
+            EnsureQualitySettingsExists();
+            var settingsFile = SettingsAssets.AtPath("ProjectSettings/QualitySettings.asset");
+            if (settingsFile?.Body == null)
+                throw new McpError("not_found", "ProjectSettings/QualitySettings.asset could not be loaded.");
+
+            var levelsSeq = settingsFile.Body.Get("m_QualitySettings");
+            if (levelsSeq == null || levelsSeq.Kind != YKind.Seq || levelsSeq.Items.Count == 0)
+                throw new McpError("invalid_operation", "QualitySettings.asset contains no m_QualitySettings entries.");
+
+            int existingCurrent = Math.Clamp(settingsFile.Body.ToNode().Int("m_CurrentQuality", 0), 0, levelsSeq.Items.Count - 1);
+            int targetCurrent = hasCurrentLevel ? ResolveQualityLevelArg(args, "currentLevel", levelsSeq, existingCurrent) : existingCurrent;
+            int patchLevelIdx = ResolveQualityLevelArg(args, "level", levelsSeq, targetCurrent);
+
+            SettingsAssets.Edit("QualitySettings", body =>
+            {
+                if (hasCurrentLevel)
+                    body.Set("m_CurrentQuality", YText.Scalar(targetCurrent.ToString(CultureInfo.InvariantCulture)));
+                if (hasPatch)
+                {
+                    var lvl = body.Get("m_QualitySettings").Items[patchLevelIdx];
+                    if (vSyncCount.HasValue) lvl.Set("vSyncCount", YText.Scalar(vSyncCount.Value.ToString(CultureInfo.InvariantCulture)));
+                    if (shadows.HasValue) lvl.Set("shadows", YText.Scalar(((int)shadows.Value).ToString(CultureInfo.InvariantCulture)));
+                    if (shadowResolution.HasValue) lvl.Set("shadowResolution", YText.Scalar(((int)shadowResolution.Value).ToString(CultureInfo.InvariantCulture)));
+                    if (shadowProjection.HasValue) lvl.Set("shadowProjection", YText.Scalar(((int)shadowProjection.Value).ToString(CultureInfo.InvariantCulture)));
+                    if (shadowDistance.HasValue) lvl.Set("shadowDistance", YText.Scalar(FormatPhysicsFloat(shadowDistance.Value)));
+                    if (shadowCascades.HasValue) lvl.Set("shadowCascades", YText.Scalar(shadowCascades.Value.ToString(CultureInfo.InvariantCulture)));
+                    if (antiAliasing.HasValue) lvl.Set("antiAliasing", YText.Scalar(antiAliasing.Value.ToString(CultureInfo.InvariantCulture)));
+                    if (pixelLightCount.HasValue) lvl.Set("pixelLightCount", YText.Scalar(pixelLightCount.Value.ToString(CultureInfo.InvariantCulture)));
+                    if (anisotropicFiltering.HasValue) lvl.Set("anisotropicTextures", YText.Scalar(((int)anisotropicFiltering.Value).ToString(CultureInfo.InvariantCulture)));
+                    if (lodBias.HasValue) lvl.Set("lodBias", YText.Scalar(FormatPhysicsFloat(lodBias.Value)));
+                    if (maximumLODLevel.HasValue) lvl.Set("maximumLODLevel", YText.Scalar(maximumLODLevel.Value.ToString(CultureInfo.InvariantCulture)));
+                    if (softParticles.HasValue) lvl.Set("softParticles", YText.Scalar(softParticles.Value ? "1" : "0"));
+                    if (softVegetation.HasValue) lvl.Set("softVegetation", YText.Scalar(softVegetation.Value ? "1" : "0"));
+                    if (realtimeReflectionProbes.HasValue) lvl.Set("realtimeReflectionProbes", YText.Scalar(realtimeReflectionProbes.Value ? "1" : "0"));
+                    if (globalTextureMipmapLimit.HasValue) lvl.Set("globalTextureMipmapLimit", YText.Scalar(globalTextureMipmapLimit.Value.ToString(CultureInfo.InvariantCulture)));
+                }
+            });
+
+            SettingsAssets.Save(settingsFile);
+            SyncLiveQualitySettingsFromBody(settingsFile.Body);
+
+            var resp = BuildQualitySettingsResponse(settingsFile.Body.Get("m_QualitySettings"), targetCurrent, patchLevelIdx);
+            resp["saved"] = true;
+            return resp;
+        }
+
+        static T? ParseOptionalEnumArg<T>(JsonElement args, string name) where T : struct, Enum
+        {
+            if (!TryProp(args, name, out var el) || el.ValueKind == JsonValueKind.Null) return null;
+            if (el.ValueKind == JsonValueKind.String)
+            {
+                string s = el.GetString() ?? "";
+                if (Enum.TryParse<T>(s, true, out var parsed) && Enum.IsDefined(typeof(T), parsed))
+                    return parsed;
+                throw new McpError("invalid_argument", $"Invalid {name} value '{s}'. Valid values: {string.Join(", ", Enum.GetNames(typeof(T)))}.");
+            }
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int raw))
+            {
+                var boxed = (T)Enum.ToObject(typeof(T), raw);
+                if (Enum.IsDefined(typeof(T), boxed)) return boxed;
+                throw new McpError("invalid_argument", $"Invalid {name} enum integer {raw}.");
+            }
+            throw new McpError("type_mismatch", $"'{name}' must be a string enum name or integer.");
+        }
+
+        static int ResolveQualityLevelArg(JsonElement args, string propName, YText levelsSeq, int defaultIndex)
+        {
+            if (!TryProp(args, propName, out var el) || el.ValueKind == JsonValueKind.Null)
+                return defaultIndex;
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int idx))
+            {
+                if (idx < 0 || idx >= levelsSeq.Items.Count)
+                    throw new McpError("invalid_argument", $"Quality level index {idx} is out of range (0..{levelsSeq.Items.Count - 1}).");
+                return idx;
+            }
+            if (el.ValueKind == JsonValueKind.String)
+            {
+                string name = el.GetString() ?? "";
+                for (int i = 0; i < levelsSeq.Items.Count; i++)
+                {
+                    string lvlName = levelsSeq.Items[i].Get("name")?.Text ?? "";
+                    if (string.Equals(lvlName, name, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+                throw new McpError("not_found", $"Quality level '{name}' was not found.");
+            }
+            throw new McpError("type_mismatch", $"'{propName}' must be a quality level index or name string.");
+        }
+
+        static JsonObject QualityLevelNodeToJson(YNode n, int index)
+        {
+            return new JsonObject
+            {
+                ["index"] = index,
+                ["name"] = n.Str("name", $"Level {index}"),
+                ["vSyncCount"] = n.Int("vSyncCount", 1),
+                ["shadows"] = ((ShadowQuality)n.Int("shadows", (int)ShadowQuality.All)).ToString(),
+                ["shadowResolution"] = ((ShadowResolution)n.Int("shadowResolution", (int)ShadowResolution.High)).ToString(),
+                ["shadowProjection"] = ((ShadowProjection)n.Int("shadowProjection", (int)ShadowProjection.StableFit)).ToString(),
+                ["shadowDistance"] = SafeFiniteFloat(n.Float("shadowDistance", 50f)),
+                ["shadowCascades"] = n.Int("shadowCascades", 4),
+                ["antiAliasing"] = n.Int("antiAliasing", 0),
+                ["pixelLightCount"] = n.Int("pixelLightCount", 4),
+                ["anisotropicFiltering"] = ((AnisotropicFiltering)n.Int("anisotropicTextures", (int)AnisotropicFiltering.Enable)).ToString(),
+                ["lodBias"] = SafeFiniteFloat(n.Float("lodBias", 1f)),
+                ["maximumLODLevel"] = n.Int("maximumLODLevel", 0),
+                ["softParticles"] = n.Bool("softParticles", false),
+                ["softVegetation"] = n.Bool("softVegetation", false),
+                ["realtimeReflectionProbes"] = n.Bool("realtimeReflectionProbes", false),
+                ["globalTextureMipmapLimit"] = n.Int("globalTextureMipmapLimit", 0),
+                ["skinWeights"] = ((SkinWeights)n.Int("skinWeights", (int)SkinWeights.FourBones)).ToString(),
+            };
+        }
+
+        static JsonObject BuildQualitySettingsResponse(YText levelsSeq, int currentLevel, int selectedLevel)
+        {
+            var namesArr = new JsonArray();
+            var levelsArr = new JsonArray();
+            JsonObject selectedSettings = null;
+            string currentName = "";
+            string selectedName = "";
+
+            for (int i = 0; i < levelsSeq.Items.Count; i++)
+            {
+                var node = levelsSeq.Items[i].ToNode();
+                string name = node.Str("name", $"Level {i}");
+                namesArr.Add(name);
+                if (i == currentLevel) currentName = name;
+                if (i == selectedLevel)
+                {
+                    selectedName = name;
+                    selectedSettings = QualityLevelNodeToJson(node, i);
+                }
+                levelsArr.Add(new JsonObject
+                {
+                    ["index"] = i,
+                    ["name"] = name,
+                    ["vSyncCount"] = node.Int("vSyncCount", 1),
+                    ["shadows"] = ((ShadowQuality)node.Int("shadows", (int)ShadowQuality.All)).ToString(),
+                    ["shadowResolution"] = ((ShadowResolution)node.Int("shadowResolution", (int)ShadowResolution.High)).ToString(),
+                    ["shadowDistance"] = SafeFiniteFloat(node.Float("shadowDistance", 50f)),
+                    ["shadowCascades"] = node.Int("shadowCascades", 4),
+                    ["antiAliasing"] = node.Int("antiAliasing", 0),
+                    ["pixelLightCount"] = node.Int("pixelLightCount", 4),
+                    ["anisotropicFiltering"] = ((AnisotropicFiltering)node.Int("anisotropicTextures", (int)AnisotropicFiltering.Enable)).ToString(),
+                });
+            }
+
+            return new JsonObject
+            {
+                ["currentLevelIndex"] = currentLevel,
+                ["currentLevelName"] = currentName,
+                ["selectedLevelIndex"] = selectedLevel,
+                ["selectedLevelName"] = selectedName,
+                ["levelCount"] = levelsSeq.Items.Count,
+                ["levelNames"] = namesArr,
+                ["settings"] = selectedSettings ?? new JsonObject(),
+                ["levels"] = levelsArr,
+            };
+        }
+
+        static JsonObject BuildLiveQualitySettingsFallback()
+        {
+            int cur = QualitySettings.GetQualityLevel();
+            var names = QualitySettings.names;
+            string curName = cur >= 0 && cur < names.Length ? names[cur] : "Default";
+            var namesArr = new JsonArray();
+            foreach (var n in names) namesArr.Add(n);
+            var settings = new JsonObject
+            {
+                ["index"] = cur,
+                ["name"] = curName,
+                ["vSyncCount"] = QualitySettings.vSyncCount,
+                ["shadows"] = QualitySettings.shadows.ToString(),
+                ["shadowResolution"] = QualitySettings.shadowResolution.ToString(),
+                ["shadowProjection"] = QualitySettings.shadowProjection.ToString(),
+                ["shadowDistance"] = SafeFiniteFloat(QualitySettings.shadowDistance),
+                ["shadowCascades"] = QualitySettings.shadowCascades,
+                ["antiAliasing"] = QualitySettings.antiAliasing,
+                ["pixelLightCount"] = QualitySettings.pixelLightCount,
+                ["anisotropicFiltering"] = QualitySettings.anisotropicFiltering.ToString(),
+                ["lodBias"] = SafeFiniteFloat(QualitySettings.lodBias),
+                ["maximumLODLevel"] = QualitySettings.maximumLODLevel,
+                ["softParticles"] = QualitySettings.softParticles,
+                ["softVegetation"] = QualitySettings.softVegetation,
+                ["realtimeReflectionProbes"] = QualitySettings.realtimeReflectionProbes,
+                ["globalTextureMipmapLimit"] = QualitySettings.globalTextureMipmapLimit,
+                ["skinWeights"] = QualitySettings.skinWeights.ToString(),
+            };
+            return new JsonObject
+            {
+                ["currentLevelIndex"] = cur,
+                ["currentLevelName"] = curName,
+                ["selectedLevelIndex"] = cur,
+                ["selectedLevelName"] = curName,
+                ["levelCount"] = names.Length,
+                ["levelNames"] = namesArr,
+                ["settings"] = settings,
+                ["levels"] = new JsonArray { settings.DeepClone() },
+            };
+        }
+
+        static void SyncLiveQualitySettingsFromBody(YText body)
+        {
+            if (body == null) return;
+            var rootNode = body.ToNode();
+            var seq = rootNode.Get("m_QualitySettings")?.Seq();
+            if (seq == null) return;
+
+            var names = new List<string>();
+            var levelDicts = new List<Dictionary<string, JsonElement>>();
+            foreach (var lvl in seq)
+            {
+                names.Add(lvl.Str("name", "Default"));
+                var d = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+                {
+                    ["pixelLightCount"] = JsonSerializer.SerializeToElement(lvl.Int("pixelLightCount", 4)),
+                    ["shadows"] = JsonSerializer.SerializeToElement(lvl.Int("shadows", 2)),
+                    ["shadowResolution"] = JsonSerializer.SerializeToElement(lvl.Int("shadowResolution", 2)),
+                    ["shadowProjection"] = JsonSerializer.SerializeToElement(lvl.Int("shadowProjection", 1)),
+                    ["shadowCascades"] = JsonSerializer.SerializeToElement(lvl.Int("shadowCascades", 4)),
+                    ["shadowDistance"] = JsonSerializer.SerializeToElement(lvl.Float("shadowDistance", 50f)),
+                    ["anisotropicTextures"] = JsonSerializer.SerializeToElement(lvl.Int("anisotropicTextures", 1)),
+                    ["antiAliasing"] = JsonSerializer.SerializeToElement(lvl.Int("antiAliasing", 0)),
+                    ["vSyncCount"] = JsonSerializer.SerializeToElement(lvl.Int("vSyncCount", 1)),
+                    ["lodBias"] = JsonSerializer.SerializeToElement(lvl.Float("lodBias", 1f)),
+                    ["maximumLODLevel"] = JsonSerializer.SerializeToElement(lvl.Int("maximumLODLevel", 0)),
+                    ["softParticles"] = JsonSerializer.SerializeToElement(lvl.Bool("softParticles", false) ? 1 : 0),
+                    ["softVegetation"] = JsonSerializer.SerializeToElement(lvl.Bool("softVegetation", false) ? 1 : 0),
+                    ["realtimeReflectionProbes"] = JsonSerializer.SerializeToElement(lvl.Bool("realtimeReflectionProbes", false) ? 1 : 0),
+                    ["globalTextureMipmapLimit"] = JsonSerializer.SerializeToElement(lvl.Int("globalTextureMipmapLimit", 0)),
+                    ["skinWeights"] = JsonSerializer.SerializeToElement(lvl.Int("skinWeights", 4)),
+                };
+                levelDicts.Add(d);
+            }
+            if (names.Count == 0) return;
+
+            QualitySettings.Internal_SetNames(names.ToArray());
+            QualitySettings.s_LevelSettings = levelDicts;
+            int current = Math.Clamp(rootNode.Int("m_CurrentQuality", 0), 0, names.Count - 1);
+            QualitySettings.SetQualityLevel(current, applyExpensiveChanges: true);
+        }
+
+        static void EnsureQualitySettingsExists()
+        {
+            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
+            var path = Path.Combine(dir, "QualitySettings.asset");
+            if (File.Exists(path)) return;
+            Directory.CreateDirectory(dir);
+            var sb = new StringBuilder();
+            sb.Append("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 5\n  m_CurrentQuality: 5\n  m_QualitySettings:\n");
+            var presets = new (string Name, int PixelLights, int Shadows, int Res, int Cascades, float Dist, int Aniso, int Aa, int Vsync, float Lod, int Skin, int Soft)[]
+            {
+                ("Very Low", 0, 0, 0, 1, 15f, 0, 0, 0, 0.3f, 1, 0),
+                ("Low",      0, 0, 0, 1, 20f, 0, 0, 0, 0.4f, 2, 0),
+                ("Medium",   1, 1, 1, 2, 40f, 1, 0, 1, 0.7f, 2, 0),
+                ("High",     2, 2, 1, 2, 40f, 1, 0, 1, 1f,   4, 0),
+                ("Very High",3, 2, 2, 4, 70f, 2, 2, 1, 1.5f, 4, 1),
+                ("Ultra",    4, 2, 3, 4, 150f,2, 2, 1, 2f,   4, 1),
+            };
+            foreach (var p in presets)
+            {
+                sb.Append("  - serializedVersion: 4\n");
+                sb.Append("    name: ").Append(p.Name).Append('\n');
+                sb.Append("    pixelLightCount: ").Append(p.PixelLights).Append('\n');
+                sb.Append("    shadows: ").Append(p.Shadows).Append('\n');
+                sb.Append("    shadowResolution: ").Append(p.Res).Append('\n');
+                sb.Append("    shadowProjection: 1\n");
+                sb.Append("    shadowCascades: ").Append(p.Cascades).Append('\n');
+                sb.Append("    shadowDistance: ").Append(p.Dist.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("    shadowNearPlaneOffset: 3\n");
+                sb.Append("    shadowCascade2Split: 0.33333334\n");
+                sb.Append("    shadowCascade4Split: {x: 0.06666667, y: 0.2, z: 0.46666667}\n");
+                sb.Append("    shadowmaskMode: 0\n");
+                sb.Append("    skinWeights: ").Append(p.Skin).Append('\n');
+                sb.Append("    globalTextureMipmapLimit: 0\n");
+                sb.Append("    textureMipmapLimitSettings: []\n");
+                sb.Append("    anisotropicTextures: ").Append(p.Aniso).Append('\n');
+                sb.Append("    antiAliasing: ").Append(p.Aa).Append('\n');
+                sb.Append("    softParticles: ").Append(p.Soft).Append('\n');
+                sb.Append("    softVegetation: ").Append(p.Soft).Append('\n');
+                sb.Append("    realtimeReflectionProbes: ").Append(p.Soft).Append('\n');
+                sb.Append("    billboardsFaceCameraPosition: ").Append(p.Soft).Append('\n');
+                sb.Append("    useLegacyDetailDistribution: 0\n");
+                sb.Append("    adaptiveVsync: 0\n");
+                sb.Append("    vSyncCount: ").Append(p.Vsync).Append('\n');
+                sb.Append("    realtimeGICPUUsage: 25\n");
+                sb.Append("    adaptiveVsyncExtraA: 0\n");
+                sb.Append("    adaptiveVsyncExtraB: 0\n");
+                sb.Append("    lodBias: ").Append(p.Lod.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("    maximumLODLevel: 0\n");
+                sb.Append("    enableLODCrossFade: 1\n");
+                sb.Append("    streamingMipmapsActive: 0\n");
+                sb.Append("    streamingMipmapsAddAllCameras: 1\n");
+                sb.Append("    streamingMipmapsMemoryBudget: 512\n");
+                sb.Append("    streamingMipmapsRenderersPerFrame: 512\n");
+                sb.Append("    streamingMipmapsMaxLevelReduction: 2\n");
+                sb.Append("    streamingMipmapsMaxFileIORequests: 1024\n");
+                sb.Append("    particleRaycastBudget: 4096\n");
+                sb.Append("    asyncUploadTimeSlice: 2\n");
+                sb.Append("    asyncUploadBufferSize: 16\n");
+                sb.Append("    asyncUploadPersistentBuffer: 1\n");
+                sb.Append("    resolutionScalingFixedDPIFactor: 1\n");
+                sb.Append("    customRenderPipeline: {fileID: 0}\n");
+                sb.Append("    terrainQualityOverrides: 0\n");
+                sb.Append("    terrainPixelError: 1\n");
+                sb.Append("    terrainDetailDensityScale: 1\n");
+                sb.Append("    terrainBasemapDistance: 1000\n");
+                sb.Append("    terrainDetailDistance: 80\n");
+                sb.Append("    terrainTreeDistance: 5000\n");
+                sb.Append("    terrainBillboardStart: 50\n");
+                sb.Append("    terrainFadeLength: 5\n");
+                sb.Append("    terrainMaxTrees: 50\n");
+                sb.Append("    excludedTargetPlatforms: []\n");
+            }
+            File.WriteAllText(path, sb.ToString());
+        }
+
+        // ── Player Settings ───────────────────────────────────────────────────────────────────
+
+        static JsonNode HandlePlayerSettingsGet(JsonElement args)
+        {
+            var res = PlayerSettingsJson();
+            res["runInBackground"] = PlayerSettings.runInBackground;
+            res["fullScreenMode"] = PlayerSettings.fullScreenMode.ToString();
+            res["colorSpace"] = QualitySettings.activeColorSpace.ToString();
+            return res;
+        }
+
+        static JsonNode HandlePlayerSettingsSet(JsonElement args)
+        {
+            RequireEditMode("player_settings_set");
+            RequireWritableProject("player_settings_set");
+
+            string productName = GetString(args, "productName");
+            string companyName = GetString(args, "companyName");
+            string bundleVersion = GetString(args, "bundleVersion");
+            int? width = GetInt(args, "defaultScreenWidth");
+            int? height = GetInt(args, "defaultScreenHeight");
+            if (width.HasValue && width.Value <= 0)
+                throw new McpError("invalid_argument", $"defaultScreenWidth must be > 0, got {width.Value}.");
+            if (height.HasValue && height.Value <= 0)
+                throw new McpError("invalid_argument", $"defaultScreenHeight must be > 0, got {height.Value}.");
+
+            bool? runInBackground = GetBool(args, "runInBackground");
+            FullScreenMode? fullScreenMode = ParseOptionalEnumArg<FullScreenMode>(args, "fullScreenMode");
+            ColorSpace? colorSpace = ParseOptionalEnumArg<ColorSpace>(args, "colorSpace");
+            if (colorSpace.HasValue && colorSpace.Value == ColorSpace.Uninitialized)
+                throw new McpError("invalid_argument", "colorSpace must be 'Gamma' or 'Linear'.");
+
+            bool hasDefines = TryProp(args, "scriptingDefineSymbols", out var defsEl) && defsEl.ValueKind != JsonValueKind.Null;
+            string definesStr = null;
+            if (hasDefines)
+            {
+                if (defsEl.ValueKind == JsonValueKind.String)
+                {
+                    definesStr = defsEl.GetString() ?? "";
+                }
+                else if (defsEl.ValueKind == JsonValueKind.Array)
+                {
+                    var syms = new List<string>();
+                    foreach (var s in defsEl.EnumerateArray())
+                    {
+                        if (s.ValueKind != JsonValueKind.String)
+                            throw new McpError("type_mismatch", "scriptingDefineSymbols array entries must be strings.");
+                        if (!string.IsNullOrEmpty(s.GetString())) syms.Add(s.GetString());
+                    }
+                    definesStr = string.Join(";", syms);
+                }
+                else
+                {
+                    throw new McpError("type_mismatch", "'scriptingDefineSymbols' must be a semicolon-separated string or string array.");
+                }
+            }
+
+            if (productName == null && companyName == null && bundleVersion == null
+                && !width.HasValue && !height.HasValue && !runInBackground.HasValue
+                && !fullScreenMode.HasValue && !colorSpace.HasValue && !hasDefines)
+            {
+                throw new McpError("invalid_argument", "player_settings_set requires at least one setting to update.");
+            }
+
+            EnsureProjectSettingsExists();
+
+            if (productName != null) PlayerSettings.productName = productName;
+            if (companyName != null) PlayerSettings.companyName = companyName;
+            if (bundleVersion != null)
+            {
+                PlayerSettings.bundleVersion = bundleVersion;
+                SettingsAssets.Edit("ProjectSettings", body => body.Set("bundleVersion", YText.Scalar(UnityYamlWriter.Scalar(bundleVersion))));
+            }
+            if (width.HasValue)
+            {
+                PlayerSettings.defaultScreenWidth = width.Value;
+                SettingsAssets.Edit("ProjectSettings", body => body.Set("defaultScreenWidth", YText.Scalar(width.Value.ToString(CultureInfo.InvariantCulture))));
+            }
+            if (height.HasValue)
+            {
+                PlayerSettings.defaultScreenHeight = height.Value;
+                SettingsAssets.Edit("ProjectSettings", body => body.Set("defaultScreenHeight", YText.Scalar(height.Value.ToString(CultureInfo.InvariantCulture))));
+            }
+            if (runInBackground.HasValue)
+            {
+                Application.Internal_SyncRunInBackground(runInBackground.Value);
+                SettingsAssets.Edit("ProjectSettings", body => body.Set("runInBackground", YText.Scalar(runInBackground.Value ? "1" : "0")));
+            }
+            if (fullScreenMode.HasValue)
+            {
+                PlayerSettings.fullScreenMode = fullScreenMode.Value;
+                SettingsAssets.Edit("ProjectSettings", body => body.Set("fullscreenMode", YText.Scalar(((int)fullScreenMode.Value).ToString(CultureInfo.InvariantCulture))));
+            }
+            if (colorSpace.HasValue)
+            {
+                QualitySettings.s_ColorSpace = colorSpace.Value;
+                SettingsAssets.Edit("ProjectSettings", body => body.Set("m_ActiveColorSpace", YText.Scalar(((int)colorSpace.Value).ToString(CultureInfo.InvariantCulture))));
+            }
+            if (hasDefines)
+            {
+                var target = ResolveNamedBuildTarget(GetString(args, "buildTarget", "Standalone"));
+                PlayerSettings.SetScriptingDefineSymbols(target, definesStr ?? "");
+            }
+
+            SettingsAssets.Save();
+
+            var res = (JsonObject)HandlePlayerSettingsGet(args);
+            res["saved"] = true;
+            return res;
+        }
+
+        static void EnsureProjectSettingsExists()
+        {
+            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
+            var path = Path.Combine(dir, "ProjectSettings.asset");
+            if (File.Exists(path)) return;
+            Directory.CreateDirectory(dir);
+            string guid = Guid.NewGuid().ToString("N");
+            string content =
+                "%YAML 1.1\n" +
+                "%TAG !u! tag:unity3d.com,2011:\n" +
+                "--- !u!129 &1\n" +
+                "PlayerSettings:\n" +
+                "  m_ObjectHideFlags: 0\n" +
+                "  serializedVersion: 28\n" +
+                $"  productGUID: {guid}\n" +
+                $"  companyName: {UnityYamlWriter.Scalar(ProjectInfo.CompanyName ?? "DefaultCompany")}\n" +
+                $"  productName: {UnityYamlWriter.Scalar(ProjectInfo.ProductName ?? "UnboundProject")}\n" +
+                $"  bundleVersion: {UnityYamlWriter.Scalar(ProjectInfo.BundleVersion ?? "0.1")}\n" +
+                "  defaultScreenWidth: 1024\n" +
+                "  defaultScreenHeight: 768\n" +
+                "  runInBackground: 1\n" +
+                "  fullscreenMode: 1\n" +
+                "  m_ActiveColorSpace: 0\n" +
+                "  scriptingDefineSymbols: {}\n";
+            File.WriteAllText(path, content);
+        }
+
+        static int RequireIntArg(JsonElement obj, string name)
+        {
+            if (!TryProp(obj, name, out var el))
+                throw new McpError("invalid_argument", $"Missing required integer parameter '{name}'.");
+            if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out int val))
+                throw new McpError("type_mismatch", $"Parameter '{name}' must be an integer.");
+            return val;
+        }
     }
 }

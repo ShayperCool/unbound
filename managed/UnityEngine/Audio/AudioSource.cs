@@ -1405,5 +1405,34 @@ namespace UnityEngine
             m_Dirty = true;
             m_CurvesDirty = true;
         }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_Enabled", m_Enabled);
+            w.Int("serializedVersion", 4);
+            w.Ref("OutputAudioMixerGroup", m_OutputGroup);
+            w.Ref("m_audioClip", m_Clip);
+            w.Ref("m_Resource", m_Resource ?? m_Clip);
+            w.Bool("m_PlayOnAwake", m_PlayOnAwake);
+            w.Float("m_Volume", m_Volume);
+            w.Float("m_Pitch", m_Pitch);
+            w.Bool("Loop", m_Loop);
+            w.Bool("Mute", m_Mute);
+            w.Bool("Spatialize", m_Spatialize);
+            w.Bool("SpatializePostEffects", m_SpatializePostEffects);
+            w.Int("Priority", m_Priority);
+            w.Float("DopplerLevel", m_DopplerLevel);
+            w.Float("MinDistance", m_MinDistance);
+            w.Float("MaxDistance", m_MaxDistance);
+            w.Float("Pan2D", m_PanStereo);
+            w.Int("rolloffMode", (int)m_RolloffMode);
+            w.Bool("BypassEffects", m_BypassEffects);
+            w.Bool("BypassListenerEffects", m_BypassListenerEffects);
+            w.Bool("BypassReverbZones", m_BypassReverbZones);
+            w.AnimationCurveField("rolloffCustomCurve", m_RolloffCurve);
+            w.AnimationCurveField("panLevelCustomCurve", m_SpatialBlendCurve);
+            w.AnimationCurveField("spreadCustomCurve", m_SpreadCurve);
+            w.AnimationCurveField("reverbZoneMixCustomCurve", m_ReverbZoneMixCurve);
+        }
     }
 }

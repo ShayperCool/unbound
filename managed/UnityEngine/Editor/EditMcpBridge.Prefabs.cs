@@ -83,116 +83,227 @@ namespace Unbound.Runtime
                 throw new McpError("invalid_argument", $"GameObject '{go.name}' is not part of a prefab instance.");
 
             var root = PrefabUtility.GetNearestPrefabInstanceRoot(go) ?? go;
-            string assetPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(root);
+            string assetPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(root) ?? "";
+            string assetGuid = !string.IsNullOrEmpty(assetPath) ? (AssetDatabase.AssetPathToGUID(assetPath) ?? "") : "";
+            bool isMissing = PrefabUtility.IsPrefabAssetMissing(root);
             bool hasOverrides = PrefabUtility.HasPrefabInstanceAnyOverrides(root, includeDefaultOverrides: false);
 
-            var propMods = new JsonArray();
-            var mods = PrefabUtility.GetPropertyModifications(root);
-            if (mods != null)
+            // Build source->instance map once so propertyModifications can report both instanceValue and prefabValue.
+            var sourceToInstance = BuildPrefabSourceToInstanceMap(root);
+            var sourceSoCache = new Dictionary<Object, SerializedObject>(ReferenceEqualityComparer.Instance);
+            var instanceSoCache = new Dictionary<Object, SerializedObject>(ReferenceEqualityComparer.Instance);
+
+            try
             {
-                foreach (var m in mods)
+                var propMods = new JsonArray();
+                var mods = PrefabUtility.GetPropertyModifications(root);
+                if (mods != null)
                 {
-                    if (m == null) continue;
-                    propMods.Add(new JsonObject
+                    foreach (var m in mods)
                     {
-                        ["targetName"] = m.target != null ? m.target.name : null,
-                        ["targetType"] = m.target != null ? m.target.GetType().Name : null,
-                        ["propertyPath"] = m.propertyPath ?? "",
-                        ["value"] = m.value,
-                        ["objectReference"] = SerializeObjectReference(m.objectReference),
+                        if (m == null) continue;
+                        string path = m.propertyPath ?? "";
+                        JsonNode prefabVal = null;
+                        JsonNode instanceVal = null;
+                        string instanceObjId = null;
+
+                        if (m.target != null && !string.IsNullOrEmpty(path))
+                        {
+                            prefabVal = TryReadSerializedPropertyValue(m.target, path, sourceSoCache);
+                            if (sourceToInstance.TryGetValue(m.target, out var instObj) && instObj != null && !instObj.m_Destroyed)
+                            {
+                                instanceObjId = MakeHandle(instObj);
+                                instanceVal = TryReadSerializedPropertyValue(instObj, path, instanceSoCache);
+                            }
+                        }
+
+                        if (instanceVal == null)
+                        {
+                            instanceVal = m.objectReference != null
+                                ? SerializeObjectReference(m.objectReference)
+                                : (m.value != null ? JsonValue.Create(m.value) : null);
+                        }
+
+                        propMods.Add(new JsonObject
+                        {
+                            ["targetName"] = m.target != null ? m.target.name : null,
+                            ["targetType"] = m.target != null ? m.target.GetType().Name : null,
+                            ["componentType"] = m.target != null ? m.target.GetType().FullName : null,
+                            ["instanceObjectId"] = instanceObjId,
+                            ["propertyPath"] = path,
+                            ["value"] = m.value,
+                            ["instanceValue"] = instanceVal,
+                            ["prefabValue"] = prefabVal,
+                            ["objectReference"] = SerializeObjectReference(m.objectReference),
+                        });
+                    }
+                }
+
+                var objOverrides = new JsonArray();
+                foreach (var ov in PrefabUtility.GetObjectOverrides(root, includeDefaultOverrides: false))
+                {
+                    objOverrides.Add(new JsonObject
+                    {
+                        ["instanceObjectId"] = MakeHandle(ov.instanceObject),
+                        ["instanceObjectName"] = ov.instanceObject?.name ?? "",
+                        ["instanceObjectType"] = ov.instanceObject?.GetType().Name ?? "",
                     });
                 }
-            }
 
-            var objOverrides = new JsonArray();
-            foreach (var ov in PrefabUtility.GetObjectOverrides(root, includeDefaultOverrides: false))
-            {
-                objOverrides.Add(new JsonObject
+                var addedComps = new JsonArray();
+                foreach (var ac in PrefabUtility.GetAddedComponents(root))
                 {
-                    ["instanceObjectId"] = MakeHandle(ov.instanceObject),
-                    ["instanceObjectName"] = ov.instanceObject?.name ?? "",
-                    ["instanceObjectType"] = ov.instanceObject?.GetType().Name ?? "",
-                });
-            }
+                    addedComps.Add(new JsonObject
+                    {
+                        ["componentId"] = MakeHandle(ac.instanceComponent),
+                        ["type"] = ac.instanceComponent?.GetType().FullName ?? "",
+                        ["gameObjectId"] = MakeHandle(ac.instanceComponent?.gameObject),
+                        ["gameObjectPath"] = ac.instanceComponent?.gameObject != null ? HierarchyPath(ac.instanceComponent.gameObject.transform) : "",
+                    });
+                }
 
-            var addedComps = new JsonArray();
-            foreach (var ac in PrefabUtility.GetAddedComponents(root))
-            {
-                addedComps.Add(new JsonObject
+                var removedComps = new JsonArray();
+                foreach (var rc in PrefabUtility.GetRemovedComponents(root))
                 {
-                    ["componentId"] = MakeHandle(ac.instanceComponent),
-                    ["type"] = ac.instanceComponent?.GetType().FullName ?? "",
-                    ["gameObjectId"] = MakeHandle(ac.instanceComponent?.gameObject),
-                });
-            }
+                    removedComps.Add(new JsonObject
+                    {
+                        ["containingGameObjectId"] = MakeHandle(rc.containingInstanceGameObject),
+                        ["containingGameObjectPath"] = rc.containingInstanceGameObject != null ? HierarchyPath(rc.containingInstanceGameObject.transform) : "",
+                        ["assetComponentType"] = rc.assetComponent?.GetType().FullName ?? "",
+                    });
+                }
 
-            var removedComps = new JsonArray();
-            foreach (var rc in PrefabUtility.GetRemovedComponents(root))
-            {
-                removedComps.Add(new JsonObject
+                var addedGos = new JsonArray();
+                foreach (var ago in PrefabUtility.GetAddedGameObjects(root))
                 {
-                    ["containingGameObjectId"] = MakeHandle(rc.containingInstanceGameObject),
-                    ["assetComponentType"] = rc.assetComponent?.GetType().FullName ?? "",
-                });
-            }
+                    addedGos.Add(new JsonObject
+                    {
+                        ["gameObjectId"] = MakeHandle(ago.instanceGameObject),
+                        ["name"] = ago.instanceGameObject?.name ?? "",
+                        ["path"] = ago.instanceGameObject != null ? HierarchyPath(ago.instanceGameObject.transform) : "",
+                        ["parentGameObjectId"] = MakeHandle(ago.instanceGameObject?.transform?.parent?.gameObject),
+                    });
+                }
 
-            var addedGos = new JsonArray();
-            foreach (var ago in PrefabUtility.GetAddedGameObjects(root))
-            {
-                addedGos.Add(new JsonObject
+                return new JsonObject
                 {
-                    ["gameObjectId"] = MakeHandle(ago.instanceGameObject),
-                    ["name"] = ago.instanceGameObject?.name ?? "",
-                });
+                    ["rootId"] = MakeHandle(root),
+                    ["prefabAssetPath"] = assetPath,
+                    ["prefabAssetGuid"] = assetGuid,
+                    ["isPrefabAssetMissing"] = isMissing,
+                    ["hasOverrides"] = hasOverrides,
+                    ["propertyModifications"] = propMods,
+                    ["objectOverrides"] = objOverrides,
+                    ["addedComponents"] = addedComps,
+                    ["removedComponents"] = removedComps,
+                    ["addedGameObjects"] = addedGos,
+                };
             }
-
-            return new JsonObject
+            finally
             {
-                ["rootId"] = MakeHandle(root),
-                ["prefabAssetPath"] = assetPath,
-                ["hasOverrides"] = hasOverrides,
-                ["propertyModifications"] = propMods,
-                ["objectOverrides"] = objOverrides,
-                ["addedComponents"] = addedComps,
-                ["removedComponents"] = removedComps,
-                ["addedGameObjects"] = addedGos,
-            };
+                foreach (var so in sourceSoCache.Values) so.Dispose();
+                foreach (var so in instanceSoCache.Values) so.Dispose();
+            }
+        }
+
+        static Dictionary<Object, Object> BuildPrefabSourceToInstanceMap(GameObject root)
+        {
+            var map = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+            void Walk(Transform t)
+            {
+                if (t == null) return;
+                var go = t.gameObject;
+                if (go == null || go.m_Destroyed) return;
+                var srcGo = PrefabUtility.GetCorrespondingObjectFromSource(go);
+                if (srcGo != null) map[srcGo] = go;
+                foreach (var c in go.m_Components)
+                {
+                    if (c == null || c.m_Destroyed) continue;
+                    var srcComp = PrefabUtility.GetCorrespondingObjectFromSource(c);
+                    if (srcComp != null) map[srcComp] = c;
+                }
+                for (int i = 0; i < t.childCount; i++)
+                    Walk(t.GetChild(i));
+            }
+            Walk(root.transform);
+            return map;
+        }
+
+        static JsonNode TryReadSerializedPropertyValue(Object target, string propertyPath, Dictionary<Object, SerializedObject> cache)
+        {
+            if (target == null || target.m_Destroyed || string.IsNullOrEmpty(propertyPath)) return null;
+            try
+            {
+                if (!cache.TryGetValue(target, out var so))
+                {
+                    so = new SerializedObject(target);
+                    so.Update();
+                    cache[target] = so;
+                }
+                var prop = so.FindProperty(propertyPath);
+                if (prop != null) return SerializePropertyValue(prop);
+            }
+            catch
+            {
+                // Fall back cleanly when a modified property path is not exposed through SerializedObject.
+            }
+            return null;
         }
 
         static JsonNode HandlePrefabOverrideApply(JsonElement args)
         {
             RequireEditMode("prefab_override_apply");
+            RequireWritableProject("prefab_override_apply");
             var go = RequireGameObject(RequireString(args, "id"));
             if (!PrefabUtility.IsPartOfPrefabInstance(go))
                 throw new McpError("invalid_argument", $"GameObject '{go.name}' is not part of a prefab instance.");
 
             var root = PrefabUtility.GetNearestPrefabInstanceRoot(go) ?? go;
+            if (PrefabUtility.IsPrefabAssetMissing(root))
+                throw new McpError("not_found", $"Source prefab asset for '{root.name}' is missing.");
+            if (PrefabUtility.IsPartOfImmutablePrefab(root))
+                throw new McpError("invalid_operation", $"Cannot apply overrides to immutable prefab '{root.name}'.");
+
             string assetPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(root);
             string targetId = GetString(args, "targetId");
             string propPath = GetString(args, "propertyPath");
+            if (!string.IsNullOrEmpty(propPath) && string.IsNullOrEmpty(targetId))
+                throw new McpError("invalid_argument", "'propertyPath' requires 'targetId'.");
 
-            if (!string.IsNullOrEmpty(targetId) && !string.IsNullOrEmpty(propPath))
+            int undoGroup = BeginToolUndo(args, $"Apply Prefab Overrides {root.name}");
+            try
             {
-                var targetObj = RequireObject(targetId, "targetId");
-                using var so = new SerializedObject(targetObj);
-                so.Update();
-                var prop = so.FindProperty(propPath);
-                if (prop == null)
-                    throw new McpError("not_found", $"Property '{propPath}' not found on target '{targetId}'.");
-                PrefabUtility.ApplyPropertyOverride(prop, assetPath, InteractionMode.UserAction);
+                if (!string.IsNullOrEmpty(targetId) && !string.IsNullOrEmpty(propPath))
+                {
+                    var targetObj = RequireObject(targetId, "targetId");
+                    using var so = new SerializedObject(targetObj);
+                    so.Update();
+                    var prop = so.FindProperty(propPath);
+                    if (prop == null)
+                        throw new McpError("not_found", $"Property '{propPath}' not found on target '{targetId}'.");
+                    PrefabUtility.ApplyPropertyOverride(prop, assetPath, InteractionMode.UserAction);
+                }
+                else if (!string.IsNullOrEmpty(targetId))
+                {
+                    var targetObj = RequireObject(targetId, "targetId");
+                    PrefabUtility.ApplyObjectOverride(targetObj, assetPath, InteractionMode.UserAction);
+                }
+                else
+                {
+                    PrefabUtility.ApplyPrefabInstance(root, InteractionMode.UserAction);
+                }
             }
-            else if (!string.IsNullOrEmpty(targetId))
+            finally
             {
-                var targetObj = RequireObject(targetId, "targetId");
-                PrefabUtility.ApplyObjectOverride(targetObj, assetPath, InteractionMode.UserAction);
-            }
-            else
-            {
-                PrefabUtility.ApplyPrefabInstance(root, InteractionMode.UserAction);
+                EndToolUndo(undoGroup);
             }
 
+            AssetDatabase.SaveAssets();
             MarkObjectSceneDirty(root);
-            return HandlePrefabOverridesGet(args);
+            var res = (JsonObject)HandlePrefabOverridesGet(args);
+            res["applied"] = true;
+            res["saved"] = true;
+            return res;
         }
 
         static JsonNode HandlePrefabOverrideRevert(JsonElement args)
@@ -203,38 +314,54 @@ namespace Unbound.Runtime
                 throw new McpError("invalid_argument", $"GameObject '{go.name}' is not part of a prefab instance.");
 
             var root = PrefabUtility.GetNearestPrefabInstanceRoot(go) ?? go;
+            if (PrefabUtility.IsPrefabAssetMissing(root))
+                throw new McpError("not_found", $"Source prefab asset for '{root.name}' is missing.");
+
             string targetId = GetString(args, "targetId");
             string propPath = GetString(args, "propertyPath");
+            if (!string.IsNullOrEmpty(propPath) && string.IsNullOrEmpty(targetId))
+                throw new McpError("invalid_argument", "'propertyPath' requires 'targetId'.");
 
-            if (!string.IsNullOrEmpty(targetId) && !string.IsNullOrEmpty(propPath))
+            int undoGroup = BeginToolUndo(args, $"Revert Prefab Overrides {root.name}");
+            try
             {
-                var targetObj = RequireObject(targetId, "targetId");
-                using var so = new SerializedObject(targetObj);
-                so.Update();
-                var prop = so.FindProperty(propPath);
-                if (prop == null)
-                    throw new McpError("not_found", $"Property '{propPath}' not found on target '{targetId}'.");
-                PrefabUtility.RevertPropertyOverride(prop, InteractionMode.UserAction);
+                if (!string.IsNullOrEmpty(targetId) && !string.IsNullOrEmpty(propPath))
+                {
+                    var targetObj = RequireObject(targetId, "targetId");
+                    using var so = new SerializedObject(targetObj);
+                    so.Update();
+                    var prop = so.FindProperty(propPath);
+                    if (prop == null)
+                        throw new McpError("not_found", $"Property '{propPath}' not found on target '{targetId}'.");
+                    PrefabUtility.RevertPropertyOverride(prop, InteractionMode.UserAction);
+                }
+                else if (!string.IsNullOrEmpty(targetId))
+                {
+                    var targetObj = RequireObject(targetId, "targetId");
+                    PrefabUtility.RevertObjectOverride(targetObj, InteractionMode.UserAction);
+                }
+                else
+                {
+                    PrefabUtility.RevertPrefabInstance(root, InteractionMode.UserAction);
+                }
             }
-            else if (!string.IsNullOrEmpty(targetId))
+            finally
             {
-                var targetObj = RequireObject(targetId, "targetId");
-                PrefabUtility.RevertObjectOverride(targetObj, InteractionMode.UserAction);
-            }
-            else
-            {
-                PrefabUtility.RevertPrefabInstance(root, InteractionMode.UserAction);
+                EndToolUndo(undoGroup);
             }
 
             MarkObjectSceneDirty(root);
-            return HandlePrefabOverridesGet(args);
+            var res = (JsonObject)HandlePrefabOverridesGet(args);
+            res["reverted"] = true;
+            return res;
         }
 
         static JsonNode HandlePrefabCreate(JsonElement args)
         {
             RequireEditMode("prefab_create");
+            RequireWritableProject("prefab_create");
             var go = RequireGameObject(RequireString(args, "gameObjectId"), "gameObjectId");
-            string assetPath = RequireString(args, "assetPath").Replace('\\', '/');
+            string assetPath = ValidateProjectAssetPath(RequireString(args, "assetPath"), "assetPath");
             if (!assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
                 throw new McpError("invalid_argument", $"Prefab assetPath must end with '.prefab', got '{assetPath}'.");
             EnsureParentFolderExists(assetPath);
@@ -267,14 +394,55 @@ namespace Unbound.Runtime
                 throw new McpError("invalid_argument", $"GameObject '{go.name}' is not part of a prefab instance.");
 
             var root = PrefabUtility.GetOutermostPrefabInstanceRoot(go) ?? go;
-            string modeStr = GetString(args, "mode", "OutermostRoot");
-            var mode = string.Equals(modeStr, "Completely", StringComparison.OrdinalIgnoreCase)
-                ? PrefabUnpackMode.Completely
-                : PrefabUnpackMode.OutermostRoot;
+            bool? completelyArg = GetBool(args, "completely");
+            string modeStr = GetString(args, "mode");
 
-            PrefabUtility.UnpackPrefabInstance(root, mode, InteractionMode.UserAction);
+            PrefabUnpackMode mode;
+            if (completelyArg.HasValue && !string.IsNullOrEmpty(modeStr))
+            {
+                var fromMode = ParsePrefabUnpackMode(modeStr);
+                var fromBool = completelyArg.Value ? PrefabUnpackMode.Completely : PrefabUnpackMode.OutermostRoot;
+                if (fromMode != fromBool)
+                    throw new McpError("invalid_argument", $"Conflicting prefab_unpack parameters: mode='{modeStr}' and completely={completelyArg.Value}.");
+                mode = fromBool;
+            }
+            else if (completelyArg.HasValue)
+            {
+                mode = completelyArg.Value ? PrefabUnpackMode.Completely : PrefabUnpackMode.OutermostRoot;
+            }
+            else if (!string.IsNullOrEmpty(modeStr))
+            {
+                mode = ParsePrefabUnpackMode(modeStr);
+            }
+            else
+            {
+                mode = PrefabUnpackMode.OutermostRoot;
+            }
+
+            int undoGroup = BeginToolUndo(args, $"Unpack Prefab {root.name}");
+            try
+            {
+                PrefabUtility.UnpackPrefabInstance(root, mode, InteractionMode.UserAction);
+            }
+            finally
+            {
+                EndToolUndo(undoGroup);
+            }
             MarkObjectSceneDirty(root);
-            return SerializeGameObjectSummary(root);
+            var summary = SerializeGameObjectSummary(root);
+            summary["unpacked"] = true;
+            summary["mode"] = mode.ToString();
+            summary["completely"] = mode == PrefabUnpackMode.Completely;
+            return summary;
+        }
+
+        static PrefabUnpackMode ParsePrefabUnpackMode(string modeStr)
+        {
+            if (string.Equals(modeStr, "Completely", StringComparison.OrdinalIgnoreCase))
+                return PrefabUnpackMode.Completely;
+            if (string.Equals(modeStr, "OutermostRoot", StringComparison.OrdinalIgnoreCase))
+                return PrefabUnpackMode.OutermostRoot;
+            throw new McpError("invalid_argument", $"Invalid prefab_unpack mode '{modeStr}'. Expected 'OutermostRoot' or 'Completely'.");
         }
 
         static JsonNode HandlePrefabEditOpen(JsonElement args)
@@ -310,8 +478,9 @@ namespace Unbound.Runtime
         static JsonNode HandlePrefabEditSave(JsonElement args)
         {
             RequireEditMode("prefab_edit_save");
+            RequireWritableProject("prefab_edit_save");
             var session = ResolvePrefabEditSession(args);
-            string targetPath = GetString(args, "assetPath", session.AssetPath)?.Replace('\\', '/') ?? session.AssetPath;
+            string targetPath = ValidateProjectAssetPath(GetString(args, "assetPath", session.AssetPath) ?? session.AssetPath, "assetPath");
             EnsureParentFolderExists(targetPath);
             var saved = PrefabUtility.SaveAsPrefabAsset(session.Root, targetPath, out bool success);
             if (!success || saved == null)
@@ -333,6 +502,7 @@ namespace Unbound.Runtime
             bool save = GetBool(args, "save") ?? false;
             if (save)
             {
+                RequireWritableProject("prefab_edit_close");
                 PrefabUtility.SaveAsPrefabAsset(session.Root, session.AssetPath, out bool success);
                 if (!success)
                     throw new McpError("save_failed", $"Failed to save prefab '{session.AssetPath}' before closing.");

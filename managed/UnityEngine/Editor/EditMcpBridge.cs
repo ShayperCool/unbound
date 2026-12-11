@@ -312,6 +312,26 @@ namespace Unbound.Runtime
             "asmdef_list" => HandleAsmdefList(args),
             "asmdef_create" => HandleAsmdefCreate(args),
 
+            // Section 18 — Dedicated Tags/Layers, Build, Quality & Player Settings
+            "tags_layers_get" => HandleTagsLayersGet(args),
+            "tags_layers_set" => HandleTagsLayersSet(args),
+            "build_settings_get" => HandleBuildSettingsGet(args),
+            "build_settings_set" => HandleBuildSettingsSet(args),
+            "quality_settings_get" => HandleQualitySettingsGet(args),
+            "quality_settings_set" => HandleQualitySettingsSet(args),
+            "player_settings_get" => HandlePlayerSettingsGet(args),
+            "player_settings_set" => HandlePlayerSettingsSet(args),
+
+            // Section 19 — Audio Authoring & Inspection
+            "audio_source_get" => HandleAudioSourceGet(args),
+            "audio_source_set" => HandleAudioSourceSet(args),
+            "audio_import_get" => HandleAudioImportGet(args),
+            "audio_import_set" => HandleAudioImportSet(args),
+
+            // Section 20 — Scene Validation & Asset Dependency Diagnostics
+            "scene_validate" => HandleSceneValidate(args),
+            "asset_dependencies" => HandleAssetDependencies(args),
+
             _ => throw new McpError("unknown_tool", $"Unknown managed MCP tool '{tool}'."),
         };
 
