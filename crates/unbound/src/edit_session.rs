@@ -1047,29 +1047,13 @@ impl EditSession {
             .unwrap_or("local")
             .to_string();
 
-        let next_phase = if self.should_quit {
-            SessionPhase::ShuttingDown
-        } else if is_playing {
-            if is_paused {
-                SessionPhase::Paused
-            } else {
-                SessionPhase::Play
-            }
-        } else {
-            SessionPhase::Edit
-        };
-
-        let mut synced_flags = 0u8;
-        if is_playing {
-            synced_flags |= unbound_runtime::FRAME_STATUS_PLAYING;
-        }
-        if is_paused {
-            synced_flags |= unbound_runtime::FRAME_STATUS_PAUSED;
-        }
-        if val.get("phase").and_then(|v| v.as_str()) == Some("EnteringPlay") {
-            synced_flags |= unbound_runtime::FRAME_STATUS_ENTERING_PLAY;
-        }
+        let synced_flags = play_state_flags_from_managed_status(
+            is_playing,
+            is_paused,
+            val.get("phase").and_then(|v| v.as_str()),
+        );
         self.last_play_state_flags = synced_flags;
+        let next_phase = phase_from_play_state_flags(synced_flags, self.should_quit);
 
         self.mcp.shared().set_phase(next_phase);
         self.mcp.shared().update_snapshot(|snap| {
@@ -1254,6 +1238,25 @@ fn run_tests_subprocess(
     }
 }
 
+/// Packs managed `mcp-status` fields into the same bitmask used by `Game.Frame`.
+fn play_state_flags_from_managed_status(
+    is_playing: bool,
+    is_paused: bool,
+    phase_name: Option<&str>,
+) -> u8 {
+    let mut flags = 0u8;
+    if is_playing {
+        flags |= unbound_runtime::FRAME_STATUS_PLAYING;
+    }
+    if is_paused {
+        flags |= unbound_runtime::FRAME_STATUS_PAUSED;
+    }
+    if phase_name == Some("EnteringPlay") {
+        flags |= unbound_runtime::FRAME_STATUS_ENTERING_PLAY;
+    }
+    flags
+}
+
 /// Maps the zero-alloc `Game.Frame` Play/Pause/EnteringPlay bitmask to a [`SessionPhase`].
 fn phase_from_play_state_flags(flags: u8, should_quit: bool) -> SessionPhase {
     if should_quit {
@@ -1387,6 +1390,16 @@ mod tests {
         assert!(!shared.snapshot().is_playing);
         assert!(!shared.snapshot().is_paused);
         assert_eq!(full_sync_count, 4);
+
+        // Managed `EnteringPlay` status (isPlaying=false, phase="EnteringPlay") must map to
+        // `SessionPhase::EnteringPlay` rather than clobbering back to `Edit`.
+        let entering_flags =
+            play_state_flags_from_managed_status(false, false, Some("EnteringPlay"));
+        assert_eq!(entering_flags, FRAME_STATUS_ENTERING_PLAY);
+        assert_eq!(
+            phase_from_play_state_flags(entering_flags, false),
+            SessionPhase::EnteringPlay
+        );
 
         // Quitting forces ShuttingDown phase regardless of flags
         assert_eq!(

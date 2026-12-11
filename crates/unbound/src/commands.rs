@@ -2025,9 +2025,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         shutdown_on_stdio_eof: Some(edit.mcp_stdio && http_addr.is_none() && edit.headless),
     };
     let mcp = unbound_mcp::McpServer::start_with_stdio_file(mcp_config, stdio_out)?;
-    if let (Some(url), Some(token)) = (mcp.http_url(), mcp.http_auth_token()) {
+    if let Some(url) = mcp.http_url() {
         eprintln!("MCP HTTP listening on {url}");
-        eprintln!("MCP HTTP auth token: {token}");
         if let Some(session_file) = mcp.http_session_file() {
             eprintln!("MCP HTTP session file: {}", session_file.display());
         }
