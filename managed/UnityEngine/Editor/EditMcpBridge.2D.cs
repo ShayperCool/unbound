@@ -204,27 +204,55 @@ namespace Unbound.Runtime
                     bool skipEmpty = GetBool(gridEl, "skipEmpty") ?? false;
 
                     Color32[] pixels = null;
+                    int pixelW = texWidth;
+                    int pixelH = texHeight;
                     if (skipEmpty)
                     {
                         var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
                         if (tex != null && tex.isReadable)
+                        {
                             pixels = tex.GetPixels32();
+                            pixelW = tex.width;
+                            pixelH = tex.height;
+                        }
+                        else
+                        {
+                            string fullFile = Path.Combine(ProjectInfo.ProjectPath, path);
+                            if (File.Exists(fullFile))
+                            {
+                                var tempTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                                try
+                                {
+                                    if (ImageConversion.LoadImage(tempTex, File.ReadAllBytes(fullFile), markNonReadable: false))
+                                    {
+                                        pixels = tempTex.GetPixels32();
+                                        pixelW = tempTex.width;
+                                        pixelH = tempTex.height;
+                                    }
+                                }
+                                finally
+                                {
+                                    Object.DestroyImmediate(tempTex);
+                                }
+                            }
+                        }
                     }
 
                     var generated = new List<SpriteMetaData>();
                     int stepX = cellW + paddingX;
                     int stepY = cellH + paddingY;
                     int idx = 0;
+                    string prefixFormat = prefix.EndsWith("_", StringComparison.Ordinal) ? prefix : prefix + "_";
                     // Unity slices Grid By Cell Size top-to-bottom, left-to-right (Y=0 is bottom in Unity Texture2D).
                     for (int y = texHeight - offsetY - cellH; y >= 0; y -= stepY)
                     {
                         for (int x = offsetX; x + cellW <= texWidth; x += stepX)
                         {
-                            if (skipEmpty && pixels != null && IsRectTransparent(pixels, texWidth, texHeight, x, y, cellW, cellH))
+                            if (skipEmpty && pixels != null && IsRectTransparent(pixels, pixelW, pixelH, x, y, cellW, cellH))
                                 continue;
                             generated.Add(new SpriteMetaData
                             {
-                                name = $"{prefix}_{idx}",
+                                name = $"{prefixFormat}{idx}",
                                 rect = new Rect(x, y, cellW, cellH),
                                 alignment = PivotToAlignment(gridPivot),
                                 pivot = gridPivot,
@@ -307,11 +335,27 @@ namespace Unbound.Runtime
 
             importer.SaveAndReimport();
 
-            // Force reload of sub-assets so newly sliced sprites are immediately returned and addressable.
+            // Force reload of sub-assets so newly sliced sprites are immediately returned and addressable,
+            // preserving the declared slice order instead of internal file ID order.
             var loadedSprites = AssetDatabase.LoadAllAssetsAtPath(path)
                 .OfType<Sprite>()
                 .Where(s => s != null && !s.m_Destroyed)
                 .ToList();
+
+            if (targetMode == SpriteImportMode.Multiple && slices != null && slices.Length > 0)
+            {
+                var orderIndex = new Dictionary<string, int>(slices.Length, StringComparer.Ordinal);
+                for (int i = 0; i < slices.Length; i++)
+                    if (!string.IsNullOrEmpty(slices[i].name) && !orderIndex.ContainsKey(slices[i].name))
+                        orderIndex[slices[i].name] = i;
+                loadedSprites.Sort((a, b) =>
+                {
+                    int ia = a?.name != null && orderIndex.TryGetValue(a.name, out int va) ? va : int.MaxValue;
+                    int ib = b?.name != null && orderIndex.TryGetValue(b.name, out int vb) ? vb : int.MaxValue;
+                    int cmp = ia.CompareTo(ib);
+                    return cmp != 0 ? cmp : string.Compare(a?.name, b?.name, StringComparison.Ordinal);
+                });
+            }
 
             var spritesArr = new JsonArray();
             foreach (var sp in loadedSprites)
@@ -456,16 +500,18 @@ namespace Unbound.Runtime
 
             TilemapCollider2D collider = addCollider ? tilemapGo.AddComponent<TilemapCollider2D>() : null;
 
-            string undoLabel = GetString(args, "undoGroupName", "Create Tilemap");
+            string undoLabel = EffectiveUndoName(args, "Create Tilemap");
             Undo.RegisterCreatedObjectUndo(createdGrid ? gridGo : tilemapGo, undoLabel);
             EndToolUndo(undoGroup);
             MarkObjectSceneDirty(tilemapGo);
 
+            string tilemapHandle = MakeHandle(tilemapGo);
             var result = new JsonObject
             {
+                ["id"] = tilemapHandle,
                 ["gridId"] = MakeHandle(gridGo),
                 ["gridComponentId"] = MakeHandle(grid),
-                ["tilemapId"] = MakeHandle(tilemapGo),
+                ["tilemapId"] = tilemapHandle,
                 ["tilemapComponentId"] = MakeHandle(tilemap),
                 ["rendererId"] = MakeHandle(renderer),
                 ["name"] = tilemapGo.name,

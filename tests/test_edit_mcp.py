@@ -254,7 +254,8 @@ def create_test_project(project_dir: Path) -> None:
         encoding="utf-8",
     )
 
-    # Seed deterministic 2D PNG sprite sheets for sprite_slice_set and tilemap_* E2E checks.
+    # Seed deterministic 2D PNG sprite sheets for sprite_slice_set and tilemap_* E2E checks
+    # (leave cell (3, 1) — bottom-right — 100% transparent to test grid.skipEmpty: true!).
     tile_palette = [
         (46, 168, 72, 255),
         (140, 102, 62, 255),
@@ -263,13 +264,13 @@ def create_test_project(project_dir: Path) -> None:
         (165, 64, 180, 255),
         (214, 72, 64, 255),
         (72, 196, 188, 255),
-        (190, 190, 200, 255),
+        (0, 0, 0, 0),
     ]
     write_test_png(
         project_dir / "Assets/Art/tilesheet.png",
         64,
         32,
-        lambda x, y: tile_palette[((y // 16) * 4 + (x // 16)) % len(tile_palette)],
+        lambda x, y: tile_palette[(y // 16) * 4 + (x // 16)],
     )
     write_test_png(
         project_dir / "Assets/Art/icon.png",
@@ -1175,7 +1176,22 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert client.call_tool("scene_find", {"name": "BatchTempSkipped", "matchMode": "exact"})["total"] == 0
         client.call_tool("gameobject_delete", {"id": stop_batch["results"][0]["result"]["id"]})
 
-        # 3. sprite_slice_set: Multiple grid slice (64x32 -> 8 x 16x16 sprites) + Single sprite mode.
+        # 3. sprite_slice_set: Multiple grid slice (64x32 with 1 transparent cell -> 7 sprites when skipEmpty=true),
+        # trailing underscore in namePrefix doesn't double-underscore, and re-slicing preserves exact slice order!
+        sliced_skip = client.call_tool(
+            "sprite_slice_set",
+            {
+                "path": "Assets/Art/tilesheet.png",
+                "mode": "Multiple",
+                "pixelsPerUnit": 16,
+                "filterMode": "Point",
+                "grid": {"cellWidth": 16, "cellHeight": 16, "namePrefix": "tile_", "skipEmpty": True},
+            },
+        )
+        assert sliced_skip["mode"] == "Multiple" and sliced_skip["spriteCount"] == 7, f"skipEmpty failed: {sliced_skip}"
+        assert [s["name"] for s in sliced_skip["sprites"]] == [f"tile_{i}" for i in range(7)], f"Order/prefix mismatch: {sliced_skip}"
+
+        # Re-slice without skipEmpty -> must still return tile_0..tile_7 in exact declared order!
         sliced = client.call_tool(
             "sprite_slice_set",
             {
@@ -1188,7 +1204,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         )
         assert sliced["mode"] == "Multiple" and sliced["spriteCount"] == 8, f"Unexpected slice result: {sliced}"
         sprite_names = [s["name"] for s in sliced["sprites"]]
-        assert sprite_names[:2] == ["tile_0", "tile_1"], f"Unexpected sprite names: {sprite_names}"
+        assert sprite_names == [f"tile_{i}" for i in range(8)], f"Re-slice order mismatch: {sprite_names}"
 
         single_icon = client.call_tool(
             "sprite_slice_set",
@@ -1215,6 +1231,8 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             },
         )
         assert undo_batch["ok"] is True and undo_batch["succeeded"] == 3
+        undo_status = client.call_tool("session_status")["undo"]
+        assert undo_status["latestUndo"] == "BuildThrowawayHud", f"Expected batch undoGroupName preserved, got {undo_status}"
         assert client.call_tool("scene_find", {"name": "ThrowawayCanvas", "matchMode": "exact"})["total"] == 1
         assert client.call_tool("scene_find", {"name": "ThrowawayBtn", "matchMode": "exact"})["total"] == 1
         client.call_tool("undo")
@@ -1366,7 +1384,8 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
                 "addCollider": True,
             },
         )
-        tm_id = tm_created["tilemapId"]
+        assert tm_created["id"] == tm_created["tilemapId"], f"Expected tilemap_create to expose id == tilemapId: {tm_created}"
+        tm_id = tm_created["id"]
         paint_res = client.call_tool(
             "tilemap_set_tiles",
             {
