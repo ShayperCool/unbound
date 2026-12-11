@@ -17,9 +17,11 @@
 //! node *is* the root (its transform and renderer move to the root), unless its default node
 //! attribute (`DefaultAttributeIndex`) is a skeleton: a bone stays a child of the root (measured,
 //! tests/projects/modeltoproot). An OBJ file's meshes are always children of the root, one per
-//! `g` group and named after it (`obj_groups`; tests/projects/lightmapuvs Names). Node names are made unique
-//! across the model by appending ` 1`, ` 2`, ... in depth-first order, and children are sorted by
-//! name when `sortHierarchyByName` (the default) is set.
+//! `g` group and named after it (`obj_groups`; tests/projects/lightmapuvs Names). Node name
+//! collisions are resolved according to `meshes.nodeNameCollisionStrategy` (either sibling-only
+//! or global across the hierarchy, matching Unity 6000.0.71f1), and children are sorted by name
+//! when `sortHierarchyByName` (the default) is set. Mesh assets and their file IDs are created
+//! in the file's depth-first node order before hierarchy sorting.
 //!
 //! **Objects and fileIDs.** Each node has a GameObject and a Transform; a mesh node has a
 //! MeshFilter + MeshRenderer, or a SkinnedMeshRenderer when skinned; each mesh node has its own
@@ -121,6 +123,12 @@ const ANIMATION: i32 = 111;
 /// keep name-hashed hierarchy ids (generation 1).
 const LAST_NAME_HASH_IMPORTER_VERSION: i64 = 20100;
 
+/// The newest `ModelImporter` serializedVersion whose metas, when they omit
+/// `meshes.nodeNameCollisionStrategy`, default to global node-name collision resolution
+/// (strategy 0); newer metas default to sibling-only resolution (strategy 1) (matches the
+/// Unity 6000.0.71f1 Editor, tests/projects/modeldupsplit).
+const LAST_GLOBAL_NAME_COLLISION_IMPORTER_VERSION: i64 = 21201;
+
 /// The UV channels a Unity mesh has (`Mesh.uv` to `Mesh.uv8`).
 const MESH_UV_CHANNELS: usize = 8;
 
@@ -212,6 +220,11 @@ pub struct ModelSettings {
     pub is_readable: bool,
     /// `meshes.fileIdsGeneration`: how the IDs of objects the meta does not list are derived.
     pub file_ids_generation: i64,
+    /// `meshes.nodeNameCollisionStrategy`: 0 resolves duplicate node names globally across the
+    /// model (default when omitted for importer `serializedVersion <= 21201`); 1 (default)
+    /// resolves duplicates only among siblings under the same parent.
+    #[serde(default = "default_node_name_collision_strategy")]
+    pub node_name_collision_strategy: i64,
     /// `meshes.weldVertices`: control points at equal positions are merged (Unity's unwrap input).
     #[serde(default)]
     pub weld_vertices: bool,
@@ -274,6 +287,10 @@ pub struct ModelSettings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_node_name_collision_strategy() -> i64 {
+    1
 }
 
 /// `meshes.secondaryUV*`: the lightmap UV unwrap settings (`ModelImporter.secondaryUV*`).
@@ -397,6 +414,15 @@ impl ModelSettings {
                     1
                 } else {
                     2
+                },
+            ),
+            node_name_collision_strategy: int(imp, "meshes.nodeNameCollisionStrategy").unwrap_or(
+                if int(imp, "serializedVersion")
+                    .is_some_and(|v| v <= LAST_GLOBAL_NAME_COLLISION_IMPORTER_VERSION)
+                {
+                    0
+                } else {
+                    1
                 },
             ),
             weld_vertices: boolean(imp, "meshes.weldVertices").unwrap_or(true),
@@ -1129,7 +1155,9 @@ impl Importer for ModelImporter {
     // 68: sequential floating-point summation in lightmap UV parametrization, metrics, and chart packing.
     // 69: stop after the first opposite-winding neighbor per half-edge and guard fan walks on non-manifold meshes.
     // 70: drop empty/0-key/out-of-span AnimationCurveNodes, apply removeConstantScaleCurves, and use rest Lcl defaults for unkeyed translation/scale axes.
-    const VERSION: u32 = 71;
+    // 71: humanoid auto-mapping and extra-root settings.
+    // 72: match Unity 6000.0.71f1 nodeNameCollisionStrategy (0/1, empty names, 21201 boundary), file-order mesh asset IDs, pre-scale MikkTSpace + robust tangent normalization, and 8-bit vertex-color quantization before splitting.
+    const VERSION: u32 = 72;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1598,7 +1626,7 @@ fn import_with(
     } else {
         root_node
     };
-    builder.assign_unique_names(root);
+    builder.assign_unique_names(root_node);
     builder.add_node(root, None, &mut ids);
     if !std::ptr::eq(root, root_node) {
         builder.model.root_node_name = Some(root.element.name.to_string());
@@ -2107,21 +2135,149 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Unique names in depth-first file order: a repeated name gets ` 1`, ` 2`, ... The root is
-    /// renamed after the file and does not take part.
-    fn assign_unique_names(&mut self, root: &ufbx::Node) {
-        let mut used = HashSet::new();
-        let mut stack: Vec<&ufbx::Node> = root.children.iter().rev().map(|c| c.as_ref()).collect();
-        while let Some(node) = stack.pop() {
-            let base = node.element.name.to_string();
-            let mut name = base.clone();
-            let mut n = 1;
-            while !used.insert(name.clone()) {
-                name = format!("{base} {n}");
-                n += 1;
+    /// Resolves duplicate node names across the imported hierarchy before single-root collapsing
+    /// and name sorting (matches the Unity 6000.0.71f1 Editor, tests/projects/modeldupsplit).
+    ///
+    /// - Strategy `0` (global, default when omitted for importer `serializedVersion <= 21201`):
+    ///   repeatedly collects all nodes in depth-first file order, stable-sorts by
+    ///   `(name, depth, parent_path)`, and appends ` 1`, ` 2`, ... to consecutive identical names
+    ///   (starting from an empty initial previous name, so empty node names become `" 1"`, `" 2"`)
+    ///   until no collisions remain.
+    /// - Strategy `1` (sibling-only, default): replaces empty node names with `" "` and
+    ///   deduplicates each parent's direct children independently; the first occurrence keeps its
+    ///   name and later duplicates receive the lowest unused ` 1`, ` 2`, ... suffix in reverse
+    ///   sibling order.
+    fn assign_unique_names(&mut self, scene_root: &ufbx::Node) {
+        if self.settings.node_name_collision_strategy == 0 {
+            self.assign_unique_names_global(scene_root);
+        } else {
+            self.assign_unique_names_local(scene_root);
+        }
+    }
+
+    fn assign_unique_names_local(&mut self, parent: &ufbx::Node) {
+        fn local_base(node: &ufbx::Node) -> &str {
+            let raw = node.element.name.as_ref();
+            if raw.is_empty() { " " } else { raw }
+        }
+        if parent.children.len() < 2 {
+            for child in parent.children.iter() {
+                self.unique_names
+                    .insert(child.element.element_id, local_base(child).to_string());
             }
-            self.unique_names.insert(node.element.element_id, name);
-            stack.extend(node.children.iter().rev().map(|c| c.as_ref()));
+        } else {
+            let mut seen: HashSet<String> = HashSet::with_capacity(parent.children.len());
+            let mut duplicates: Vec<&ufbx::Node> = Vec::new();
+            for child in parent.children.iter() {
+                let base = local_base(child).to_string();
+                if seen.insert(base.clone()) {
+                    self.unique_names.insert(child.element.element_id, base);
+                } else {
+                    duplicates.push(child.as_ref());
+                }
+            }
+            if !duplicates.is_empty() {
+                use std::fmt::Write as _;
+                let mut next_suffix: HashMap<&str, usize> = HashMap::new();
+                let mut candidate = String::new();
+                for child in duplicates.into_iter().rev() {
+                    let base = local_base(child);
+                    let suffix = next_suffix.entry(base).or_insert(1);
+                    loop {
+                        candidate.clear();
+                        let _ = write!(&mut candidate, "{base} {suffix}");
+                        *suffix += 1;
+                        if !seen.contains(candidate.as_str()) {
+                            let chosen = candidate.clone();
+                            seen.insert(chosen.clone());
+                            self.unique_names.insert(child.element.element_id, chosen);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for child in parent.children.iter() {
+            self.assign_unique_names_local(child.as_ref());
+        }
+    }
+
+    fn assign_unique_names_global(&mut self, scene_root: &ufbx::Node) {
+        struct Entry {
+            element_id: u32,
+            parent: Option<usize>,
+            depth: u32,
+            name: String,
+        }
+        fn collect(
+            children: &[ufbx::Ref<ufbx::Node>],
+            parent: Option<usize>,
+            depth: u32,
+            out: &mut Vec<Entry>,
+        ) {
+            for child in children.iter() {
+                let idx = out.len();
+                out.push(Entry {
+                    element_id: child.element.element_id,
+                    parent,
+                    depth,
+                    name: child.element.name.to_string(),
+                });
+                collect(&child.children, Some(idx), depth + 1, out);
+            }
+        }
+        let mut entries = Vec::new();
+        collect(&scene_root.children, None, 0, &mut entries);
+        if entries.is_empty() {
+            return;
+        }
+        let mut parent_paths: Vec<String> = vec![String::new(); entries.len()];
+        let mut order: Vec<usize> = Vec::with_capacity(entries.len());
+        loop {
+            for i in 0..entries.len() {
+                if let Some(p) = entries[i].parent {
+                    let (before, rest) = parent_paths.split_at_mut(i);
+                    let path = &mut rest[0];
+                    path.clear();
+                    path.push_str(&before[p]);
+                    path.push('/');
+                    path.push_str(&entries[p].name);
+                } else {
+                    parent_paths[i].clear();
+                }
+            }
+            order.clear();
+            order.extend(0..entries.len());
+            order.sort_by(|&a, &b| {
+                entries[a]
+                    .name
+                    .as_bytes()
+                    .cmp(entries[b].name.as_bytes())
+                    .then_with(|| entries[a].depth.cmp(&entries[b].depth))
+                    .then_with(|| parent_paths[a].as_bytes().cmp(parent_paths[b].as_bytes()))
+            });
+            let mut had_collision = false;
+            let mut prev_name = String::new();
+            let mut counter = 0usize;
+            for &idx in &order {
+                let collides = entries[idx].name == prev_name;
+                prev_name.clear();
+                prev_name.push_str(&entries[idx].name);
+                if collides {
+                    counter += 1;
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut entries[idx].name, " {counter}");
+                    had_collision = true;
+                } else {
+                    counter = 0;
+                }
+            }
+            if !had_collision {
+                break;
+            }
+        }
+        for entry in entries {
+            self.unique_names.insert(entry.element_id, entry.name);
         }
     }
 
@@ -2865,8 +3021,22 @@ impl<'a> Builder<'a> {
     }
 
     /// Renderers and meshes, once all nodes exist (bones may come after the mesh node).
+    ///
+    /// Mesh file IDs and first-use materials are allocated in the file's depth-first node order
+    /// (`self.model.file_order`), matching Unity's mesh creation pass before hierarchy name
+    /// sorting; meshes and renderer components are stored in final hierarchy order.
     fn add_renderers(&mut self, ids: &mut FileIdAllocator) -> Result<()> {
-        for index in 0..self.sources.len() {
+        struct BuiltRenderer<'b> {
+            mesh: ModelMesh,
+            materials: Vec<Option<u32>>,
+            skin: Option<&'b ufbx::SkinDeformer>,
+            weights: Vec<f32>,
+        }
+        let mut built_renderers: Vec<Option<BuiltRenderer<'a>>> =
+            (0..self.sources.len()).map(|_| None).collect();
+        let file_order = self.model.file_order.clone();
+        for index in file_order {
+            let index = index as usize;
             let node = self.sources[index];
             let Some(mesh) = node.mesh.as_ref() else {
                 continue;
@@ -2874,13 +3044,6 @@ impl<'a> Builder<'a> {
             if mesh.num_triangles == 0 {
                 continue;
             }
-            let is_root = index == 0;
-            let key = if is_root {
-                ROOT_NODE_NAME.to_string()
-            } else {
-                self.model.nodes[index].name.clone()
-            };
-            let path = self.stable_path(index as u32);
             // Rig type None imports no skinning: the mesh keeps its file vertices under a
             // MeshRenderer (measured: tests/projects/modelaxis Rigged NoneSwing).
             let skin = mesh
@@ -2895,9 +3058,9 @@ impl<'a> Builder<'a> {
                 .or_insert_with(|| pivots::GeometryOffset::of(node, pivot))
                 .clone();
             let (built, slots, warning) = self.build_mesh(mesh, node, skin, &offset)?;
-            // The node's own name, also where siblings share it (their GameObjects get unique
-            // names, their meshes keep the name and hash with increasing indices; measured:
-            // tests/projects/modelfileids).
+            // The node's own name, also where nodes share it (their GameObjects get unique
+            // names, their meshes keep the name and hash with increasing indices in file order;
+            // measured: tests/projects/modelfileids).
             let mesh_name = node.element.name.to_string();
             if let Some(warning) = warning {
                 self.model
@@ -2905,12 +3068,11 @@ impl<'a> Builder<'a> {
                     .push(format!("mesh '{mesh_name}': {warning}"));
             }
             let mesh_id = self.asset_id(ids, class::MESH, "Mesh", &mesh_name);
-            let mesh_index = self.model.meshes.len() as u32;
-            self.model.meshes.push(ModelMesh {
+            let model_mesh = ModelMesh {
                 name: mesh_name,
                 file_id: mesh_id.into(),
                 ..built
-            });
+            };
             let materials = slots
                 .into_iter()
                 .map(|m| match m {
@@ -2941,6 +3103,32 @@ impl<'a> Builder<'a> {
                     }
                 })
                 .collect();
+            built_renderers[index] = Some(BuiltRenderer {
+                mesh: model_mesh,
+                materials,
+                skin,
+                weights,
+            });
+        }
+        for (index, built) in built_renderers.into_iter().enumerate() {
+            let Some(BuiltRenderer {
+                mesh,
+                materials,
+                skin,
+                weights,
+            }) = built
+            else {
+                continue;
+            };
+            let mesh_index = self.model.meshes.len() as u32;
+            self.model.meshes.push(mesh);
+            let is_root = index == 0;
+            let key = if is_root {
+                ROOT_NODE_NAME.to_string()
+            } else {
+                self.model.nodes[index].name.clone()
+            };
+            let path = self.stable_path(index as u32);
             let renderer = if skin.is_some() || !weights.is_empty() {
                 let bones: Vec<u32> = skin.map_or_else(Vec::new, |skin| {
                     skin.clusters
@@ -3490,22 +3678,14 @@ impl<'a> Builder<'a> {
                 smoothing.as_deref(),
             )
         };
-        let inverse_scale = [1.0 / self.scale; 3];
-        let normals: Vec<[f32; 3]> = normals
-            .into_iter()
-            .map(|n| normals::transform_normal(n, inverse_scale))
-            .collect();
         let uv = |set: usize, w: &Wedge| -> [f32; 2] {
             uv_sets.get(set).map_or([0.0; 2], |s| {
                 let v = s[w.corner];
                 [v.x as f32, v.y as f32]
             })
         };
-        let positions: Vec<[f32; 3]> = points
-            .iter()
-            .map(|&v| self.position(vertices[v as usize]))
-            .collect();
-        // Tangents per wedge: the file's (with imported normals), or MikkTSpace on the wedges.
+        // Tangents per wedge before the mesh's scale transform: the file's (with imported normals),
+        // or MikkTSpace on the unscaled file positions and normals.
         let tangents: Vec<[f32; 4]> = match settings.tangents {
             _ if !with_normals => Vec::new(),
             TangentMode::Import
@@ -3533,13 +3713,35 @@ impl<'a> Builder<'a> {
                     .collect()
             }
             TangentMode::Calculate => {
-                let wedge_positions: Vec<[f32; 3]> =
-                    corners.iter().map(|&p| positions[p as usize]).collect();
+                let wedge_positions: Vec<[f32; 3]> = corners
+                    .iter()
+                    .map(|&p| file_positions[p as usize])
+                    .collect();
                 let uv0: Vec<[f32; 2]> = wedges.iter().map(|w| uv(0, w)).collect();
                 tangent_space::face_tangents(&wedge_positions, &normals, &uv0, &face_start)
             }
             _ => Vec::new(),
         };
+        // Bring positions, normals, and tangents into the scaled mesh space before vertex
+        // splitting: robust normalization turns zero tangents (for example from degenerate UVs)
+        // into (0, 1, 0) while preserving handedness, so matching wedges weld together.
+        let positions: Vec<[f32; 3]> = points
+            .iter()
+            .map(|&v| self.position(vertices[v as usize]))
+            .collect();
+        let inverse_scale = [1.0 / self.scale; 3];
+        let normals: Vec<[f32; 3]> = normals
+            .into_iter()
+            .map(|n| normals::transform_normal(n, inverse_scale))
+            .collect();
+        let forward_scale = [self.scale; 3];
+        let tangents: Vec<[f32; 4]> = tangents
+            .into_iter()
+            .map(|t| {
+                let dir = normals::transform_normal([t[0], t[1], t[2]], forward_scale);
+                [dir[0], dir[1], dir[2], t[3]]
+            })
+            .collect();
         let with_tangents = !tangents.is_empty();
 
         // Vertices: each control point's first wedge makes its vertex; a later wedge reuses the
@@ -3597,7 +3799,12 @@ impl<'a> Builder<'a> {
         }
         let color = |w: &Wedge| {
             let v = mesh.vertex_color[w.corner];
-            [v.x as f32, v.y as f32, v.z as f32, v.w as f32]
+            [
+                quantize_vertex_color_channel(v.x),
+                quantize_vertex_color_channel(v.y),
+                quantize_vertex_color_channel(v.z),
+                quantize_vertex_color_channel(v.w),
+            ]
         };
         let threshold = normals::split_threshold();
         let mut splitter = normals::Splitter::new(count);
@@ -3614,6 +3821,7 @@ impl<'a> Builder<'a> {
             for k in order {
                 let i = triangle.wedges[k];
                 let w = &wedges[i];
+                let wedge_color = with_colors.then(|| color(w));
                 let uv = |set: usize, w: &Wedge| match (set, triangle.uv2) {
                     (1, Some(uv2)) => uv2[k],
                     _ => uv(set, w),
@@ -3629,8 +3837,8 @@ impl<'a> Builder<'a> {
                     for (set, uvs) in out.uvs.iter_mut().enumerate() {
                         uvs[v] = uv(set, w);
                     }
-                    if with_colors {
-                        out.colors[v] = color(w);
+                    if let Some(c) = wedge_color {
+                        out.colors[v] = c;
                     }
                 };
                 let same = |v: u32| {
@@ -3640,7 +3848,7 @@ impl<'a> Builder<'a> {
                         d[1] * d[1] + d[0] * d[0] <= normals::UV_WELD
                     };
                     (!with_normals || normals::dot(out.normals[v], normals[i]) >= threshold)
-                        && (!with_colors || out.colors[v] == color(w))
+                        && wedge_color.is_none_or(|c| out.colors[v] == c)
                         && out
                             .uvs
                             .iter()
@@ -4692,6 +4900,18 @@ struct TriangleCorners {
     part: usize,
     wedges: [usize; 3],
     uv2: Option<[[f32; 2]; 3]>,
+}
+
+/// Quantizes an imported vertex-color channel to 8-bit `Color32` precision and back to
+/// normalized `f32`, matching Unity's importer (`Color32` equality during vertex splitting).
+fn quantize_vertex_color_channel(c: f64) -> f32 {
+    let v = c as f32;
+    let byte = if v >= 0.0 {
+        (v.min(1.0) * 255.0 + 0.5) as u8
+    } else {
+        0
+    };
+    f32::from(byte) / 255.0
 }
 
 /// The four heaviest influences on a skin vertex, renormalized.

@@ -161,7 +161,7 @@ impl Geometry for Polygons<'_> {
 }
 
 /// MikkTSpace tangents of a triangle mesh, per vertex (the first corner's where corners of a
-/// vertex differ); vertices it finds none for get (1, 0, 0, 1).
+/// vertex differ); vertices it finds none for get (1, 0, 0, -1).
 pub fn mikk_tangents(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
@@ -199,11 +199,11 @@ fn tangents(
         uvs,
         indices,
         start,
-        tangents: vec![[1.0, 0.0, 0.0, 1.0]; positions.len()],
+        tangents: vec![[1.0, 0.0, 0.0, -1.0]; positions.len()],
         found: vec![false; positions.len()],
     };
     if bevy_mikktspace::generate_tangents(&mut geometry).is_err() {
-        return vec![[1.0, 0.0, 0.0, 1.0]; positions.len()];
+        return vec![[1.0, 0.0, 0.0, -1.0]; positions.len()];
     }
     geometry.tangents
 }

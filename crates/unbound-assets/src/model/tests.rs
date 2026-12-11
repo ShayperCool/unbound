@@ -3097,3 +3097,477 @@ fn reads_humanoid_auto_mapping_and_extra_root_settings() {
     assert!(explicit.has_extra_root);
     assert!(explicit.add_humanoid_extra_root_only_when_using_avatar);
 }
+
+fn import_fbx_text(name: &str, fbx: &str, meta_text: &str) -> ImportedModel {
+    ModelImporter::default()
+        .import(Path::new(name), fbx.as_bytes(), &meta(meta_text))
+        .expect("import ASCII FBX")
+}
+
+#[test]
+fn duplicate_node_names_match_collision_strategies_and_file_order_mesh_ids() {
+    // ZParent precedes AParent in FBX file order, each owning a mesh node named `Part` with
+    // distinct triangle counts; Triples owns three sibling `Dup` nodes at x = 1, 2, 3;
+    // Chained owns `Box`, `Box 1`, `Box` at x = 10, 20, 30.
+    let fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}
+}
+Objects:  {
+	Geometry: 100, "Geometry::PartZ", "Mesh" {
+		Vertices: *9 { a: 0,0,0, 1,0,0, 0,1,0 }
+		PolygonVertexIndex: *3 { a: 0,1,-3 }
+	}
+	Geometry: 101, "Geometry::PartA", "Mesh" {
+		Vertices: *12 { a: 0,0,0, 1,0,0, 1,1,0, 0,1,0 }
+		PolygonVertexIndex: *4 { a: 0,1,2,-4 }
+	}
+	Geometry: 102, "Geometry::Unit", "Mesh" {
+		Vertices: *9 { a: 0,0,0, 1,0,0, 0,1,0 }
+		PolygonVertexIndex: *3 { a: 0,1,-3 }
+	}
+	Model: 200, "Model::ZParent", "Null" { Version: 232 }
+	Model: 201, "Model::Part", "Mesh" { Version: 232 }
+	Model: 202, "Model::AParent", "Null" { Version: 232 }
+	Model: 203, "Model::Part", "Mesh" { Version: 232 }
+	Model: 204, "Model::Triples", "Null" { Version: 232 }
+	Model: 205, "Model::Dup", "Mesh" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-1,0,0 }
+	}
+	Model: 206, "Model::Dup", "Mesh" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-2,0,0 }
+	}
+	Model: 207, "Model::Dup", "Mesh" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-3,0,0 }
+	}
+	Model: 208, "Model::Chained", "Null" { Version: 232 }
+	Model: 209, "Model::Box", "Null" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-10,0,0 }
+	}
+	Model: 210, "Model::Box 1", "Null" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-20,0,0 }
+	}
+	Model: 211, "Model::Box", "Null" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-30,0,0 }
+	}
+}
+Connections:  {
+	C: "OO",200,0
+	C: "OO",201,200
+	C: "OO",100,201
+	C: "OO",202,0
+	C: "OO",203,202
+	C: "OO",101,203
+	C: "OO",204,0
+	C: "OO",205,204
+	C: "OO",102,205
+	C: "OO",206,204
+	C: "OO",102,206
+	C: "OO",207,204
+	C: "OO",102,207
+	C: "OO",208,0
+	C: "OO",209,208
+	C: "OO",210,208
+	C: "OO",211,208
+}
+"#;
+    let node_path = |model: &ImportedModel, idx: usize| -> String {
+        let mut parts = Vec::new();
+        let mut cur = Some(idx as u32);
+        while let Some(i) = cur {
+            let n = &model.nodes[i as usize];
+            if n.parent.is_none() {
+                break;
+            }
+            parts.push(n.name.as_str());
+            cur = n.parent;
+        }
+        parts.reverse();
+        parts.join("/")
+    };
+    let find = |model: &ImportedModel, path: &str| -> usize {
+        (0..model.nodes.len())
+            .find(|&i| node_path(model, i) == path)
+            .unwrap_or_else(|| panic!("missing node {path}"))
+    };
+    let mesh_fid = |model: &ImportedModel, path: &str| -> i64 {
+        let r = model.nodes[find(model, path)].renderer.as_ref().unwrap();
+        model.meshes[r.mesh as usize].file_id.id
+    };
+    let part_fid_0 = hashed_file_id("Mesh", "Part", 0);
+    let part_fid_1 = hashed_file_id("Mesh", "Part", 1);
+
+    // Strategy 1 (default for serializedVersion > 21201) + sortHierarchyByName: 1.
+    let local_sorted = import_fbx_text(
+        "Cross.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    nodeNameCollisionStrategy: 1\n    sortHierarchyByName: 1\n",
+    );
+    assert_eq!(local_sorted.settings.node_name_collision_strategy, 1);
+    // Cross-parent nodes keep their name; mesh fileIDs follow FBX file order (ZParent first).
+    assert_eq!(mesh_fid(&local_sorted, "ZParent/Part"), part_fid_0);
+    assert_eq!(mesh_fid(&local_sorted, "AParent/Part"), part_fid_1);
+    // Top-level children are sorted alphabetically (AParent before ZParent).
+    let top_sorted: Vec<&str> = local_sorted.nodes[0]
+        .children
+        .iter()
+        .map(|&c| local_sorted.nodes[c as usize].name.as_str())
+        .collect();
+    assert_eq!(top_sorted, vec!["AParent", "Chained", "Triples", "ZParent"]);
+    // Strategy 1 assigns suffixes to duplicate siblings in reverse order (3rd gets " 1", 2nd " 2").
+    assert_eq!(
+        local_sorted.nodes[find(&local_sorted, "Triples/Dup")].position[0],
+        1.0
+    );
+    assert_eq!(
+        local_sorted.nodes[find(&local_sorted, "Triples/Dup 1")].position[0],
+        3.0
+    );
+    assert_eq!(
+        local_sorted.nodes[find(&local_sorted, "Triples/Dup 2")].position[0],
+        2.0
+    );
+    // Chained sibling collision skips existing "Box 1".
+    assert_eq!(
+        local_sorted.nodes[find(&local_sorted, "Chained/Box")].position[0],
+        10.0
+    );
+    assert_eq!(
+        local_sorted.nodes[find(&local_sorted, "Chained/Box 1")].position[0],
+        20.0
+    );
+    assert_eq!(
+        local_sorted.nodes[find(&local_sorted, "Chained/Box 2")].position[0],
+        30.0
+    );
+
+    // Control: sortHierarchyByName: 0 keeps file order in hierarchy, same mesh fileIDs.
+    let local_unsorted = import_fbx_text(
+        "Cross.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    nodeNameCollisionStrategy: 1\n    sortHierarchyByName: 0\n",
+    );
+    let top_unsorted: Vec<&str> = local_unsorted.nodes[0]
+        .children
+        .iter()
+        .map(|&c| local_unsorted.nodes[c as usize].name.as_str())
+        .collect();
+    assert_eq!(
+        top_unsorted,
+        vec!["ZParent", "AParent", "Triples", "Chained"]
+    );
+    assert_eq!(mesh_fid(&local_unsorted, "ZParent/Part"), part_fid_0);
+    assert_eq!(mesh_fid(&local_unsorted, "AParent/Part"), part_fid_1);
+
+    // Strategy 0 (global): AParent/Part precedes ZParent/Part by parent path ("/AParent" < "/ZParent"),
+    // so ZParent/Part is renamed "Part 1" while STILL receiving mesh fileID index 0 (file order).
+    let global_sorted = import_fbx_text(
+        "Cross.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    nodeNameCollisionStrategy: 0\n    sortHierarchyByName: 1\n",
+    );
+    assert_eq!(global_sorted.settings.node_name_collision_strategy, 0);
+    assert_eq!(mesh_fid(&global_sorted, "ZParent/Part 1"), part_fid_0);
+    assert_eq!(mesh_fid(&global_sorted, "AParent/Part"), part_fid_1);
+    // Strategy 0 keeps file order among duplicate siblings: 1st="Dup", 2nd="Dup 1", 3rd="Dup 2".
+    assert_eq!(
+        global_sorted.nodes[find(&global_sorted, "Triples/Dup")].position[0],
+        1.0
+    );
+    assert_eq!(
+        global_sorted.nodes[find(&global_sorted, "Triples/Dup 1")].position[0],
+        2.0
+    );
+    assert_eq!(
+        global_sorted.nodes[find(&global_sorted, "Triples/Dup 2")].position[0],
+        3.0
+    );
+    // Chained collision in Strategy 0: first pass turns second "Box" into "Box 1", second pass
+    // collides with existing "Box 1" and turns the later one into "Box 1 1".
+    assert_eq!(
+        global_sorted.nodes[find(&global_sorted, "Chained/Box")].position[0],
+        10.0
+    );
+    assert_eq!(
+        global_sorted.nodes[find(&global_sorted, "Chained/Box 1")].position[0],
+        20.0
+    );
+    assert_eq!(
+        global_sorted.nodes[find(&global_sorted, "Chained/Box 1 1")].position[0],
+        30.0
+    );
+
+    // Legacy serializedVersion <= 21201 defaults to Strategy 0 when omitted, while explicit
+    // nodeNameCollisionStrategy: 1 is respected; serializedVersion 21202 defaults to Strategy 1
+    // when omitted (matches tests/projects/modeldupsplit).
+    let legacy_omitted = import_fbx_text(
+        "Cross.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 21201\n",
+    );
+    assert_eq!(legacy_omitted.settings.node_name_collision_strategy, 0);
+    assert_eq!(mesh_fid(&legacy_omitted, "ZParent/Part 1"), part_fid_0);
+    assert_eq!(mesh_fid(&legacy_omitted, "AParent/Part"), part_fid_1);
+
+    let legacy_explicit = import_fbx_text(
+        "Cross.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 21201\n  meshes:\n    nodeNameCollisionStrategy: 1\n",
+    );
+    assert_eq!(legacy_explicit.settings.node_name_collision_strategy, 1);
+    assert_eq!(mesh_fid(&legacy_explicit, "ZParent/Part"), part_fid_0);
+    assert_eq!(mesh_fid(&legacy_explicit, "AParent/Part"), part_fid_1);
+
+    let v21202_omitted = import_fbx_text(
+        "Cross.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 21202\n",
+    );
+    assert_eq!(v21202_omitted.settings.node_name_collision_strategy, 1);
+    assert_eq!(mesh_fid(&v21202_omitted, "ZParent/Part"), part_fid_0);
+    assert_eq!(mesh_fid(&v21202_omitted, "AParent/Part"), part_fid_1);
+
+    // Empty node names: Strategy 0 produces " 1", " 2"; Strategy 1 maps "" -> " " then "  1"
+    // (matches tests/projects/modeldupsplit EmptyNameGlobal and EmptyNameLocal).
+    let empty_fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+Objects:  {
+	Model: 300, "Model::", "Null" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-1,0,0 }
+	}
+	Model: 301, "Model::", "Null" {
+		Version: 232
+		Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",-2,0,0 }
+	}
+}
+Connections:  {
+	C: "OO",300,0
+	C: "OO",301,0
+}
+"#;
+    let empty_global = import_fbx_text(
+        "Empty.fbx",
+        empty_fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    nodeNameCollisionStrategy: 0\n",
+    );
+    assert_eq!(empty_global.nodes[1].name, " 1");
+    assert_eq!(empty_global.nodes[2].name, " 2");
+    let empty_local = import_fbx_text(
+        "Empty.fbx",
+        empty_fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    nodeNameCollisionStrategy: 1\n",
+    );
+    assert_eq!(empty_local.nodes[1].name, " ");
+    assert_eq!(empty_local.nodes[2].name, "  1");
+
+    // Single-root collapsing control: unique naming runs before the single top-level node
+    // becomes the root, so a child sharing the top-level node's name collides under Strategy 0
+    // and keeps its name under Strategy 1.
+    let single_fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+Objects:  {
+	Model: 300, "Model::Same", "Null" { Version: 232 }
+	Model: 301, "Model::Same", "Null" { Version: 232 }
+}
+Connections:  {
+	C: "OO",300,0
+	C: "OO",301,300
+}
+"#;
+    let single_global = import_fbx_text(
+        "Single.fbx",
+        single_fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    nodeNameCollisionStrategy: 0\n",
+    );
+    assert_eq!(single_global.nodes[1].name, "Same 1");
+    let single_local = import_fbx_text(
+        "Single.fbx",
+        single_fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    nodeNameCollisionStrategy: 1\n",
+    );
+    assert_eq!(single_local.nodes[1].name, "Same");
+}
+
+#[test]
+fn calculated_tangents_normalize_zero_and_fallback_before_splitting() {
+    // Matches tests/projects/modeldupsplit SplitCalc (Unity 6000.0.71f1):
+    // - Horizontal floor quad (0..3) with valid UVs
+    // - Vertical wall quad (0,1,4,5) with collinear top-down UVs (fallback tangent (1,0,0,-1))
+    // - Separate degenerate zero-area collinear triangle (6,7,8): vertices 6 and 8 get zero
+    //   MikkTSpace tangents normalized robustly to (0,1,0,-1); vertex 7 gets (-1,0,0,-1).
+    let fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",1
+	}
+}
+Objects:  {
+	Geometry: 100, "Geometry::DegenUv", "Mesh" {
+		Vertices: *30 {
+			a: 0,0,0, 100,0,0, 100,0,100, 0,0,100,
+			   100,-100,0, 0,-100,0,
+			   200,0,0, 250,0,0, 300,0,0, 350,0,0
+		}
+		PolygonVertexIndex: *21 {
+			a: 0,1,-3, 0,2,-4, 0,4,-2, 0,5,-5, 6,7,-9, 6,7,-9, 6,8,-10
+		}
+		LayerElementUV: 0 {
+			Version: 101
+			Name: "map1"
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "Direct"
+			UV: *42 {
+				a: 0,0, 1,0, 1,1,
+				   0,0, 1,1, 0,1,
+				   0,0, 1,0, 1,0,
+				   0,0, 0,0, 1,0,
+				   0,0, 1,0, 0,1,
+				   0,0, 1,0, 0,1,
+				   0,0, 0,1, 1,0
+			}
+		}
+		Layer: 0 {
+			Version: 100
+			LayerElement: { Type: "LayerElementUV" TypedIndex: 0 }
+		}
+	}
+	Model: 200, "Model::DegenUv", "Mesh" { Version: 232 }
+}
+Connections:  {
+	C: "OO",200,0
+	C: "OO",100,200
+}
+"#;
+    let model = import_fbx_text(
+        "DegenUv.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    meshOptimizationFlags: 0\n  tangentSpace:\n    normalImportMode: 1\n    normalSmoothAngle: 60\n    tangentImportMode: 3\n",
+    );
+    let mesh = &model.meshes[0];
+    // Repeated degenerate triangle (6,7,8) shares zero-tangent wedges at v6 and v8 with the same
+    // handedness (w=-1): robust normalization to (0,1,0,-1) welds them (14 vertices total; would
+    // split to 16 without robust tangent normalization), while (6,8,9) flips handedness (w=+1)
+    // and splits v6/v8 into v12/v13, matching tests/projects/modeldupsplit SplitCalc.
+    assert_eq!(mesh.positions.len(), 14);
+    // Collinear-UV wall corners get fallback tangent (1, 0, 0, -1).
+    assert_eq!(mesh.tangents[4], [1.0, 0.0, 0.0, -1.0]);
+    assert_eq!(mesh.tangents[5], [1.0, 0.0, 0.0, -1.0]);
+    assert_eq!(mesh.tangents[10], [1.0, 0.0, 0.0, -1.0]);
+    assert_eq!(mesh.tangents[11], [1.0, 0.0, 0.0, -1.0]);
+    // Zero-area collinear triangle endpoints get zero tangents robust-normalized to (0, 1, 0, ±1).
+    assert_eq!(mesh.tangents[6], [0.0, 1.0, 0.0, -1.0]);
+    assert_eq!(mesh.tangents[8], [0.0, 1.0, 0.0, -1.0]);
+    assert_eq!(mesh.tangents[9], [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(mesh.tangents[12], [0.0, 1.0, 0.0, 1.0]);
+
+    // Control: normalSmoothAngle splits a 45-degree fold at 0 deg and welds it at 180 deg.
+    let bent_fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+Objects:  {
+	Geometry: 100, "Geometry::Bent", "Mesh" {
+		Vertices: *12 { a: 0,0,0, 1,0,0, 1,1,0, 0,1,1 }
+		PolygonVertexIndex: *6 { a: 0,1,-3, 0,2,-4 }
+	}
+	Model: 200, "Model::Bent", "Mesh" { Version: 232 }
+}
+Connections:  {
+	C: "OO",200,0
+	C: "OO",100,200
+}
+"#;
+    let hard = import_fbx_text(
+        "Bent.fbx",
+        bent_fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  tangentSpace:\n    normalImportMode: 1\n    normalSmoothAngle: 0\n    tangentImportMode: 3\n",
+    );
+    let smooth = import_fbx_text(
+        "Bent.fbx",
+        bent_fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  tangentSpace:\n    normalImportMode: 1\n    normalSmoothAngle: 180\n    tangentImportMode: 3\n",
+    );
+    assert_eq!(hard.meshes[0].positions.len(), 6);
+    assert_eq!(smooth.meshes[0].positions.len(), 4);
+}
+
+#[test]
+fn vertex_colors_quantize_to_color32_before_splitting() {
+    assert_eq!(quantize_vertex_color_channel(f64::NAN), 0.0);
+    assert_eq!(quantize_vertex_color_channel(-0.5), 0.0);
+    assert_eq!(quantize_vertex_color_channel(1.5), 1.0);
+    assert_eq!(quantize_vertex_color_channel(0.5), 128.0 / 255.0);
+    assert_eq!(
+        quantize_vertex_color_channel(0.500),
+        quantize_vertex_color_channel(0.501)
+    );
+    assert_ne!(
+        quantize_vertex_color_channel(0.500),
+        quantize_vertex_color_channel(0.506)
+    );
+
+    // Two coplanar triangles sharing vertices 0 and 2:
+    // - vertex 0 has R=0.500 and R=0.501 (both quantize to 128/255) -> welds;
+    // - vertex 2 has R=0.500 (128/255) and R=0.506 (129/255) -> splits.
+    let fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+Objects:  {
+	Geometry: 100, "Geometry::Colors", "Mesh" {
+		Vertices: *12 { a: 0,0,0, 1,0,0, 1,1,0, 0,1,0 }
+		PolygonVertexIndex: *6 { a: 0,1,-3, 0,2,-4 }
+		LayerElementColor: 0 {
+			Version: 101
+			Name: "col"
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "Direct"
+			Colors: *24 {
+				a: 0.500,0.25,0.75,1.0,  0.500,0.25,0.75,1.0,  0.500,0.25,0.75,1.0,
+				   0.501,0.25,0.75,1.0,  0.506,0.25,0.75,1.0,  0.500,0.25,0.75,1.0
+			}
+		}
+		Layer: 0 {
+			Version: 100
+			LayerElement: { Type: "LayerElementColor" TypedIndex: 0 }
+		}
+	}
+	Model: 200, "Model::Colors", "Mesh" { Version: 232 }
+}
+Connections:  {
+	C: "OO",200,0
+	C: "OO",100,200
+}
+"#;
+    let model = import_fbx_text(
+        "Colors.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  tangentSpace:\n    normalImportMode: 1\n    tangentImportMode: 3\n",
+    );
+    // 4 control points + 1 split at vertex 2 = 5 vertices (would be 6 without Color32 quantization).
+    assert_eq!(model.meshes[0].positions.len(), 5);
+}
