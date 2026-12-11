@@ -1331,6 +1331,9 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "farClip": { "type": "number", "exclusiveMinimum": 0 },
                 "backgroundColor": color_schema(),
                 "showGrid": { "type": "boolean" },
+                "showSelectionWire": { "type": "boolean" },
+                "showColliders": { "type": "boolean" },
+                "showMarkers": { "type": "boolean" },
                 "showGizmos": { "type": "boolean" },
                 "tool": { "type": "string", "enum": ["view", "move", "rotate", "scale"] },
                 "pivotSpace": { "type": "string", "enum": ["local", "global"] }

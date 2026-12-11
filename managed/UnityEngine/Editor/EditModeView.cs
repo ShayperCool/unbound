@@ -76,6 +76,9 @@ namespace Unbound.Runtime
 
         internal static GameObject CameraObject => s_CameraObject;
         internal static bool ShowGrid { get => s_ShowGrid; set => s_ShowGrid = value; }
+        internal static bool ShowSelectionWire { get; set; }
+        internal static bool ShowColliders { get; set; }
+        internal static bool ShowMarkers { get; set; }
         internal static bool ShowGizmos { get => s_ShowGizmos; set => s_ShowGizmos = value; }
         internal static bool ShowSkybox { get => s_ShowSkybox; set { s_ShowSkybox = value; ApplyCameraClearFlags(); } }
         internal static bool SceneLighting { get => s_SceneLighting; set => s_SceneLighting = value; }
@@ -442,6 +445,7 @@ namespace Unbound.Runtime
                     DrawSelectionHighlight(active);
             }
 
+            if (!ShowMarkers) return;
             // Scene-wide lightweight camera frustum and light markers.
             var facing = camera.transform.rotation;
             var scenes = SceneRegistry.Loaded;
@@ -461,18 +465,18 @@ namespace Unbound.Runtime
 
         static void DrawSelectionHighlight(GameObject selected)
         {
-            if (TryComputeBounds(selected, out var bounds))
+            if (ShowSelectionWire && TryComputeBounds(selected, out var bounds))
             {
                 var size = bounds.size;
                 if (size.sqrMagnitude < 1e-6f) size = new Vector3(0.5f, 0.5f, 0.5f);
                 Gizmos.DrawEditorWireCube(bounds.center, size, s_SelectionColor);
             }
-            else
+            else if (ShowSelectionWire)
             {
                 Gizmos.DrawEditorWireCube(selected.transform.position, new Vector3(0.5f, 0.5f, 0.5f), s_SelectionColor);
             }
 
-            // Draw crisp orange mesh wireframe highlight + green collider wireframes + detailed camera/light gizmos.
+            // Selected lights and cameras retain their range guides even when other markers are hidden.
             DrawSelectedComponentGizmos(selected.m_Transform, remainingMeshBudget: 65536);
         }
 
@@ -486,7 +490,7 @@ namespace Unbound.Runtime
                 var c = go.m_Components[i];
                 if (c == null || c.m_Destroyed) continue;
 
-                if (c is MeshFilter mf && remainingMeshBudget > 0)
+                if (ShowSelectionWire && c is MeshFilter mf && remainingMeshBudget > 0)
                 {
                     var mesh = mf.sharedMesh;
                     if (mesh != null && !mesh.m_Destroyed && mesh.vertexCount > 0 && mesh.vertexCount <= remainingMeshBudget)
@@ -501,12 +505,12 @@ namespace Unbound.Runtime
                         remainingMeshBudget -= mesh.vertexCount;
                     }
                 }
-                else if (c is BoxCollider box && box.enabled)
+                else if (ShowColliders && c is BoxCollider box && box.enabled)
                 {
                     var m = t.localToWorldMatrix * Matrix4x4.TRS(box.center, Quaternion.identity, box.size);
                     Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, s_ColliderGizmoColor);
                 }
-                else if (c is SphereCollider sph && sph.enabled)
+                else if (ShowColliders && c is SphereCollider sph && sph.enabled)
                 {
                     Vector3 center = t.TransformPoint(sph.center);
                     Vector3 ls = t.lossyScale;
@@ -514,16 +518,16 @@ namespace Unbound.Runtime
                     float r = Mathf.Max(1e-4f, sph.radius * maxS);
                     DrawWireSphere(center, t.rotation, r, s_ColliderGizmoColor);
                 }
-                else if (c is CapsuleCollider cap && cap.enabled)
+                else if (ShowColliders && c is CapsuleCollider cap && cap.enabled)
                 {
                     DrawWireCapsule(t, cap, s_ColliderGizmoColor);
                 }
-                else if (c is BoxCollider2D box2d && box2d.enabled)
+                else if (ShowColliders && c is BoxCollider2D box2d && box2d.enabled)
                 {
                     var m = t.localToWorldMatrix * Matrix4x4.TRS(new Vector3(box2d.offset.x, box2d.offset.y, 0f), Quaternion.identity, new Vector3(box2d.size.x, box2d.size.y, 0.001f));
                     Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, s_ColliderGizmoColor);
                 }
-                else if (c is CircleCollider2D circ2d && circ2d.enabled)
+                else if (ShowColliders && c is CircleCollider2D circ2d && circ2d.enabled)
                 {
                     Vector3 center = t.TransformPoint(new Vector3(circ2d.offset.x, circ2d.offset.y, 0f));
                     Vector3 ls = t.lossyScale;

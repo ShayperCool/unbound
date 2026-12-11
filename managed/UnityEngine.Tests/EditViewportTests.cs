@@ -312,6 +312,27 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SceneGuidesCanBeChangedIndependentlyOfTheTransformTool()
+        {
+            var saved = (EditModeView.ShowSelectionWire, EditModeView.ShowColliders, EditModeView.ShowMarkers);
+            try
+            {
+                using var set = Exec("editor_camera_set", new { showSelectionWire = false, showColliders = true, showMarkers = true });
+                Assert.True(set.RootElement.GetProperty("ok").GetBoolean());
+                using var hideLights = Exec("editor_camera_set", new { showMarkers = false });
+                using var get = Exec("editor_camera_get");
+                var camera = get.RootElement.GetProperty("result");
+                Assert.False(camera.GetProperty("showMarkers").GetBoolean());
+                Assert.False(camera.GetProperty("showSelectionWire").GetBoolean());
+                Assert.True(camera.GetProperty("showColliders").GetBoolean());
+            }
+            finally
+            {
+                (EditModeView.ShowSelectionWire, EditModeView.ShowColliders, EditModeView.ShowMarkers) = saved;
+            }
+        }
+
+        [Fact]
         public void McpSelectionAndToolApisSyncWithUnityEditorToolsAndStatus()
         {
             bool prevPlaying = EditorSession.IsPlaying;

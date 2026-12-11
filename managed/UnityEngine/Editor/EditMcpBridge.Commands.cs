@@ -32,6 +32,9 @@ namespace Unbound.Runtime
                 ["farClip"] = cam.farClipPlane,
                 ["backgroundColor"] = ToJson(cam.backgroundColor),
                 ["showGrid"] = EditModeView.ShowGrid,
+                ["showSelectionWire"] = EditModeView.ShowSelectionWire,
+                ["showColliders"] = EditModeView.ShowColliders,
+                ["showMarkers"] = EditModeView.ShowMarkers,
                 ["showGizmos"] = EditModeView.ShowGizmos,
                 ["showSkybox"] = EditModeView.ShowSkybox,
                 ["sceneLighting"] = EditModeView.SceneLighting,
@@ -73,6 +76,9 @@ namespace Unbound.Runtime
                 cam.clearFlags = CameraClearFlags.SolidColor;
             }
             if (GetBool(args, "showGrid") is bool grid) EditModeView.ShowGrid = grid;
+            if (GetBool(args, "showSelectionWire") is bool showSelectionWire) EditModeView.ShowSelectionWire = showSelectionWire;
+            if (GetBool(args, "showColliders") is bool showColliders) EditModeView.ShowColliders = showColliders;
+            if (GetBool(args, "showMarkers") is bool showMarkers) EditModeView.ShowMarkers = showMarkers;
             if (GetBool(args, "showGizmos") is bool gizmos) EditModeView.ShowGizmos = gizmos;
             if (GetBool(args, "showSkybox") is bool skybox) EditModeView.ShowSkybox = skybox;
             if (GetBool(args, "sceneLighting") is bool lighting) EditModeView.SceneLighting = lighting;
