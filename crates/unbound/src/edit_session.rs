@@ -744,7 +744,18 @@ impl EditSession {
             snap.compile.status = "compiling".into();
         });
 
+        // Drain any already-queued watcher notifications or script-requested compile flags so a
+        // manual scripts_compile is not immediately followed by a redundant cached watcher compile.
+        if self.watch {
+            let _ = self.game.poll_watcher_changes();
+        }
+        let _ = self.game.take_pending_compile_request();
+
         let result = self.game.edit_compile_and_reload(reload, force);
+        if self.watch {
+            let _ = self.game.poll_watcher_changes();
+        }
+        let _ = self.game.take_pending_compile_request();
         match result {
             Ok(val) => {
                 let error_count =
