@@ -657,7 +657,7 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn heading_family() -> FontFamily {
+pub(crate) fn heading_family() -> FontFamily {
     FontFamily::Name("Editor heading".into())
 }
 pub fn heading(text: &str) -> egui::RichText {

@@ -335,8 +335,8 @@ pub fn build_preset(preset: LayoutPreset) -> DockState<EditorTab> {
             let [work, _] =
                 surface.split_right(NodeIndex::root(), 0.745, vec![EditorTab::Inspector]);
             let [top, _] =
-                surface.split_below(work, 0.715, vec![EditorTab::Project, EditorTab::Console]);
-            surface.split_left(top, 0.245, vec![EditorTab::Hierarchy]);
+                surface.split_below(work, 0.706, vec![EditorTab::Project, EditorTab::Console]);
+            surface.split_left(top, 0.249, vec![EditorTab::Hierarchy]);
             dock
         }
         LayoutPreset::TwoByThree => {

@@ -110,6 +110,7 @@ struct OneColumnTreeIndex {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProjectIconKind {
+    Favorites,
     Folder,
     FolderOpen,
     FolderFavorite,
@@ -266,6 +267,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // 1. Top subbar: `+` create menu, Refresh, breadcrumbs, Type filter, Search, Layout toggle, `...`.
     egui::Panel::top(ui.scope_id().with("project_subbar"))
+        .show_separator_line(false)
         .exact_size(33.0)
         .frame(
             egui::Frame::NONE
@@ -391,6 +393,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     // 1b. Inline Unity-style Search Scope bar (shown whenever search or type filter is active).
     if search_active {
         egui::Panel::top(ui.scope_id().with("project_search_scope_bar"))
+            .show_separator_line(false)
             .exact_size(24.0)
             .frame(
                 egui::Frame::NONE
@@ -454,6 +457,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     if state.project_show_path {
         // 2. Bottom bar: selected/hovered asset full relative path on left + icon size slider on right.
         egui::Panel::bottom(ui.scope_id().with("project_bottombar"))
+            .show_separator_line(false)
             .exact_size(24.0)
             .frame(
                 egui::Frame::NONE
@@ -669,16 +673,16 @@ fn show_two_column_body(
     consumed_asset_drop: &mut bool,
 ) {
     // Left sidebar: Favorites + collapsible `Assets/` and `Packages/` folder tree.
-    egui::Panel::left(ui.scope_id().with("project_sidebar"))
+    let sidebar = egui::Panel::left(ui.scope_id().with("project_sidebar"))
+        .show_separator_line(false)
         .resizable(true)
-        .default_size((ui.available_width() * 0.247).clamp(150., 300.))
+        .default_size((ui.available_width() * 0.248).clamp(150., 300.))
         .min_size(120.0)
         .max_size(320.0)
         .frame(
             egui::Frame::NONE
-                .fill(theme.panel_alt)
-                .stroke(Stroke::new(1.0, theme.border))
-                .inner_margin(Margin::symmetric(0, 4)),
+                .fill(theme.panel)
+                .inner_margin(Margin::symmetric(0, 5)),
         )
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -687,67 +691,71 @@ fn show_two_column_body(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    egui::CollapsingHeader::new("Favorites")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            for (key, label, icon) in [
-                                (FAV_PREFABS, "All Prefabs", ProjectIconKind::Prefab),
-                                (FAV_MATERIALS, "All Materials", ProjectIconKind::Material),
-                                (FAV_SCRIPTS, "All Scripts", ProjectIconKind::Script),
-                                (FAV_SCENES, "All Scenes", ProjectIconKind::Scene),
-                            ] {
-                                let selected = state.project_current_folder == key;
-                                let resp = paint_sidebar_row(
-                                    ui, theme, 0, false, false, selected, false, icon, label,
-                                );
-                                if resp.clicked() {
-                                    actions.push(ProjectAction::NavigateFolder(key.to_string()));
-                                }
+                    let id = ui.make_persistent_id("project_favorites");
+                    let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
+                    if paint_sidebar_row(
+                        ui,
+                        theme,
+                        0,
+                        true,
+                        open,
+                        false,
+                        false,
+                        ProjectIconKind::Favorites,
+                        "Favorites",
+                    )
+                    .clicked()
+                    {
+                        open = !open;
+                        ui.data_mut(|d| d.insert_temp(id, open));
+                    }
+                    if open {
+                        for (key, label, icon) in [
+                            (FAV_PREFABS, "All Prefabs", ProjectIconKind::Prefab),
+                            (FAV_MATERIALS, "All Materials", ProjectIconKind::Material),
+                            (FAV_SCRIPTS, "All Scripts", ProjectIconKind::Script),
+                            (FAV_SCENES, "All Scenes", ProjectIconKind::Scene),
+                        ] {
+                            let selected = state.project_current_folder == key;
+                            let resp = paint_sidebar_row(
+                                ui, theme, 0, false, false, selected, false, icon, label,
+                            );
+                            if resp.clicked() {
+                                actions.push(ProjectAction::NavigateFolder(key.to_string()));
                             }
+                        }
 
-                            for fav_folder in &state.project_favorites {
-                                let selected = state.project_current_folder == *fav_folder;
-                                let label = fav_folder.rsplit('/').next().unwrap_or(fav_folder);
-                                let resp = paint_sidebar_row(
-                                    ui,
-                                    theme,
-                                    0,
-                                    false,
-                                    false,
-                                    selected,
-                                    false,
-                                    ProjectIconKind::FolderFavorite,
-                                    label,
-                                )
-                                .on_hover_text(fav_folder);
-                                if resp.hovered() {
-                                    *hovered_this_frame = Some(fav_folder.clone());
-                                }
-                                if resp.clicked() {
-                                    actions.push(ProjectAction::NavigateFolder(fav_folder.clone()));
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui.button("Unpin from Favorites").clicked() {
-                                        actions.push(ProjectAction::ToggleFavoriteFolder(
-                                            fav_folder.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                });
+                        for fav_folder in &state.project_favorites {
+                            let selected = state.project_current_folder == *fav_folder;
+                            let label = fav_folder.rsplit('/').next().unwrap_or(fav_folder);
+                            let resp = paint_sidebar_row(
+                                ui,
+                                theme,
+                                0,
+                                false,
+                                false,
+                                selected,
+                                false,
+                                ProjectIconKind::FolderFavorite,
+                                label,
+                            )
+                            .on_hover_text(fav_folder);
+                            if resp.hovered() {
+                                *hovered_this_frame = Some(fav_folder.clone());
                             }
-                        });
-                    ui.add_space(6.0);
-                    ui.painter().line_segment(
-                        [
-                            pos2(ui.cursor().left() + 8.0, ui.cursor().top()),
-                            pos2(
-                                ui.cursor().left() + ui.available_width() - 8.0,
-                                ui.cursor().top(),
-                            ),
-                        ],
-                        Stroke::new(1.0, theme.border_subtle),
-                    );
-                    ui.add_space(4.0);
+                            if resp.clicked() {
+                                actions.push(ProjectAction::NavigateFolder(fav_folder.clone()));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Unpin from Favorites").clicked() {
+                                    actions.push(ProjectAction::ToggleFavoriteFolder(
+                                        fav_folder.clone(),
+                                    ));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    }
 
                     let fav_set: HashSet<&str> =
                         state.project_favorites.iter().map(String::as_str).collect();
@@ -772,6 +780,10 @@ fn show_two_column_body(
                     }
                 });
         });
+
+    let edge = sidebar.response.rect;
+    ui.painter()
+        .vline(edge.right(), edge.y_range(), Stroke::new(2., theme.bg));
 
     // Right content area: inline create/rename bars + grid/list view of visible assets.
     let is_list_mode = state.project_icon_size <= LIST_VIEW_THRESHOLD;
@@ -1831,7 +1843,7 @@ fn draw_sidebar_folder_tree_node(
         }
     }
 
-    let indent = 6.0 + (depth as f32) * 12.0;
+    let indent = 9.0 + (depth as f32) * 12.0;
     let chev_rect = Rect::from_min_size(
         pos2(row_rect.left() + indent, row_rect.top()),
         vec2(14.0, row_rect.height()),
@@ -1939,7 +1951,7 @@ fn paint_sidebar_row_with_rect(
     label: &str,
 ) -> (Rect, Response) {
     let avail_w = ui.available_width().max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 21.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 22.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if is_selected {
@@ -1956,7 +1968,7 @@ fn paint_sidebar_row_with_rect(
             );
         }
 
-        let indent = 6.0 + (depth as f32) * 12.0;
+        let indent = 9.0 + (depth as f32) * 12.0;
         let chev_center = pos2(rect.left() + indent + 6.0, rect.center().y);
         if has_children {
             let tri_col = if resp.hovered() || is_selected {
@@ -1966,11 +1978,7 @@ fn paint_sidebar_row_with_rect(
             };
             paint_disclosure_triangle(painter, chev_center, is_expanded, tri_col);
         }
-        let icon_x = if has_children || depth > 0 {
-            rect.left() + indent + 21.0
-        } else {
-            rect.left() + 17.0
-        };
+        let icon_x = rect.left() + indent + 26.0;
         paint_asset_icon(
             painter,
             Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(15.0, 15.0)),
@@ -1978,7 +1986,7 @@ fn paint_sidebar_row_with_rect(
             theme,
         );
 
-        let text_left = icon_x + 11.0;
+        let text_left = icon_x + 14.0;
         let text_rect = Rect::from_min_max(
             pos2(text_left, rect.top()),
             pos2((rect.right() - 6.0).max(text_left + 12.0), rect.bottom()),
@@ -1989,7 +1997,7 @@ fn paint_sidebar_row_with_rect(
             theme.text_2
         };
         let galley =
-            painter.layout_no_wrap(label.to_string(), FontId::proportional(11.0), text_col);
+            painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), text_col);
         painter.with_clip_rect(text_rect).galley(
             pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5),
             galley,
@@ -2129,20 +2137,16 @@ fn paint_disclosure_triangle(
     expanded: bool,
     color: Color32,
 ) {
-    let pts = if expanded {
-        vec![
-            pos2(center.x - 3.4, center.y - 1.8),
-            pos2(center.x + 3.4, center.y - 1.8),
-            pos2(center.x, center.y + 2.8),
-        ]
-    } else {
-        vec![
-            pos2(center.x - 1.8, center.y - 3.4),
-            pos2(center.x + 2.8, center.y),
-            pos2(center.x - 1.8, center.y + 3.4),
-        ]
-    };
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    widgets::paint_icon(
+        painter,
+        Rect::from_center_size(center, vec2(12., 12.)),
+        if expanded {
+            widgets::IconKind::ChevronDown
+        } else {
+            widgets::IconKind::ChevronRight
+        },
+        color,
+    );
 }
 
 /// Paints a tight, dense Unity-style asset tile with crisp filled/tinted icon and single-line label.
@@ -3122,6 +3126,7 @@ fn paint_asset_icon(painter: &egui::Painter, rect: Rect, kind: ProjectIconKind, 
                 theme.text_2
             },
         ),
+        P::Favorites => (I::Star, theme.text_2),
         P::FolderFavorite => (I::Folder, theme.sem_warn),
         P::Prefab => (I::Prefab, theme.sem_prefab),
         P::Scene => (I::Scene, theme.sem_prefab),

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 const ROW_HEIGHT: f32 = 22.0;
-const SCENE_HEADER_HEIGHT: f32 = 24.0;
+const SCENE_HEADER_HEIGHT: f32 = ROW_HEIGHT;
 const INDENT_STEP: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +103,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // Top subbar: `+` create dropdown + search field.
     egui::Panel::top(ui.scope_id().with("hierarchy_subbar"))
+        .show_separator_line(false)
         .exact_size(33.0)
         .frame(
             egui::Frame::NONE
@@ -423,7 +424,7 @@ fn draw_nodes(
             *ctx.scroll_to_id = None;
         }
 
-        let indent = 6.0 + (depth as f32) * INDENT_STEP;
+        let indent = 22.0 + (depth as f32) * INDENT_STEP;
         let chevron_rect = Rect::from_min_size(
             pos2(row_rect.left() + indent, row_rect.top() + 3.0),
             vec2(14.0, 16.0),
@@ -473,7 +474,7 @@ fn draw_nodes(
                 };
                 widgets::paint_icon(
                     painter,
-                    Rect::from_center_size(chevron_rect.center(), vec2(10.0, 10.0)),
+                    Rect::from_center_size(chevron_rect.center(), vec2(12.0, 12.0)),
                     chev_icon,
                     chev_color,
                 );
@@ -487,8 +488,8 @@ fn draw_nodes(
                 dim_color(base_icon_col)
             };
             let icon_rect = Rect::from_center_size(
-                pos2(chevron_rect.right() + 8.0, row_rect.center().y),
-                vec2(13.0, 13.0),
+                pos2(chevron_rect.right() + 12.0, row_rect.center().y),
+                vec2(16.0, 16.0),
             );
             widgets::paint_icon(painter, icon_rect, icon_kind, icon_col);
 
@@ -912,16 +913,9 @@ fn paint_scene_header(
         } else if resp.hovered() {
             theme.hover
         } else {
-            theme.panel_alt
+            theme.panel
         };
         painter.rect_filled(rect, CornerRadius::ZERO, bg);
-        painter.line_segment(
-            [
-                pos2(rect.left(), rect.bottom()),
-                pos2(rect.right(), rect.bottom()),
-            ],
-            Stroke::new(1.0, theme.border_subtle),
-        );
         if resp.hovered() && drag_active {
             painter.rect_stroke(
                 rect.shrink(1.0),
@@ -932,7 +926,7 @@ fn paint_scene_header(
         }
 
         let chev_rect =
-            Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(10.0, 10.0));
+            Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(12.0, 12.0));
         widgets::paint_icon(
             painter,
             chev_rect,
@@ -945,8 +939,8 @@ fn paint_scene_header(
         );
 
         let icon_rect = Rect::from_center_size(
-            pos2(chev_rect.right() + 10.0, rect.center().y),
-            vec2(13.0, 13.0),
+            pos2(chev_rect.right() + 14.0, rect.center().y),
+            vec2(16.0, 16.0),
         );
         widgets::paint_icon(
             painter,
@@ -981,18 +975,13 @@ fn paint_scene_header(
             label_pos,
             Align2::LEFT_CENTER,
             &title,
-            FontId::proportional(11.5),
+            if scene.is_active {
+                FontId::new(12.5, crate::theme::heading_family())
+            } else {
+                FontId::proportional(12.5)
+            },
             label_color,
         );
-        if scene.is_active {
-            painter.text(
-                pos2(label_pos.x + 0.45, label_pos.y),
-                Align2::LEFT_CENTER,
-                &title,
-                FontId::proportional(11.5),
-                label_color,
-            );
-        }
 
         if scene.is_dirty {
             painter.circle_filled(
@@ -1512,6 +1501,7 @@ fn node_icon_and_color(node: &GameObjectNode, theme: &Theme) -> (IconKind, Color
     for comp in &node.components {
         match comp.short_name.as_str() {
             "Camera" => return (IconKind::Camera, theme.text_2),
+            "AudioSource" => return (IconKind::Audio, theme.text_2),
             "Light" => return (IconKind::Light, theme.sem_warn),
             _ => {}
         }

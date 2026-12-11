@@ -550,13 +550,9 @@ impl EditorApp {
                 let was_empty = self.state.scenes.is_empty();
                 self.state.scenes = parse_scenes(&val);
                 if was_empty {
-                    // Auto-expand root objects that have children on first load for immediate clarity.
-                    for s in &self.state.scenes {
-                        for root in &s.roots {
-                            if !root.children.is_empty() {
-                                self.state.hierarchy_expanded.insert(root.id.clone());
-                            }
-                        }
+                    // Start with the scene roots. Selection reveals only the ancestors it needs.
+                    if let Some(selected) = self.state.active_selection_id.clone() {
+                        self.state.reveal_in_hierarchy(&selected);
                     }
                     // Auto-select the first root object if nothing is selected yet.
                     if self.state.active_selection_id.is_none()
@@ -1211,9 +1207,9 @@ impl TabViewer for EditorTabViewer<'_> {
         let mut job = egui::text::LayoutJob::default();
         job.append(
             &tab.title(),
-            26.,
+            28.,
             egui::TextFormat {
-                font_id: egui::FontId::proportional(12.5),
+                font_id: egui::FontId::proportional(13.),
                 color: egui::Color32::PLACEHOLDER,
                 ..Default::default()
             },
@@ -1257,8 +1253,8 @@ impl TabViewer for EditorTabViewer<'_> {
             .layer_painter(response.layer_id)
             .with_clip_rect(response.interact_rect);
         let icon_rect = egui::Rect::from_center_size(
-            response.rect.left_center() + egui::vec2(19., 0.),
-            egui::vec2(15., 15.),
+            response.rect.left_center() + egui::vec2(20., 0.),
+            egui::vec2(16., 16.),
         );
         paint_icon(
             &painter,
@@ -1288,8 +1284,8 @@ impl TabViewer for EditorTabViewer<'_> {
             crate::widgets::paint_icon(
                 &painter,
                 egui::Rect::from_center_size(
-                    rect.left_center() + egui::vec2(19., 0.),
-                    egui::vec2(15., 15.),
+                    rect.left_center() + egui::vec2(20., 0.),
+                    egui::vec2(16., 16.),
                 ),
                 icon,
                 accent,

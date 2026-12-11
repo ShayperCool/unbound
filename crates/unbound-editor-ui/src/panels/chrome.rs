@@ -51,7 +51,8 @@ pub fn show_menu_bar(
     let cmd = shortcuts::cmd_label();
 
     egui::Panel::top("editor_menubar")
-        .exact_size(28.0)
+        .show_separator_line(false)
+        .exact_size(29.0)
         .frame(
             egui::Frame::NONE
                 .fill(bar_fill)
@@ -61,7 +62,7 @@ pub fn show_menu_bar(
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 widgets::icon_widget(ui, 18., IconKind::Brand, theme.sem_prefab);
-                ui.add_space(6.);
+                ui.add_space(12.);
                 ui.label(crate::theme::heading("Unbound"));
                 ui.add_space(6.);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -794,6 +795,7 @@ pub fn show_toolbar(
     };
 
     egui::Panel::top("editor_toolbar")
+        .show_separator_line(false)
         .exact_size(38.0)
         .frame(
             egui::Frame::NONE
@@ -1030,18 +1032,18 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
     }
 
     egui::Panel::bottom("editor_statusbar")
+        .show_separator_line(false)
         .exact_size(24.0)
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel)
-                .stroke(Stroke::new(1.0, theme.bg))
-                .inner_margin(Margin::symmetric(8, 0)),
+                .inner_margin(Margin::symmetric(10, 0)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                let message_w = (ui.available_width() - 166.).max(40.);
+                let message_w = (ui.available_width() - 184.).max(40.);
                 ui.allocate_ui_with_layout(
                     vec2(message_w, 20.),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -1110,7 +1112,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                 } else {
                     let counts = &state.console_counts;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.;
+                        ui.spacing_mut().item_spacing.x = 7.;
                         for (icon, count, color) in [
                             (
                                 IconKind::Error,
@@ -1122,9 +1124,10 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                         ] {
                             let resp = ui
                                 .allocate_ui_with_layout(
-                                    vec2(44., 20.),
+                                    vec2(50., 20.),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        ui.set_min_width(45.);
                                         ui.label(
                                             RichText::new(if count > 999 {
                                                 "999+".into()
@@ -1134,7 +1137,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                                             .size(11.5)
                                             .color(theme.text_2),
                                         );
-                                        widgets::icon_widget(ui, 14., icon, color);
+                                        widgets::icon_widget(ui, 17., icon, color);
                                     },
                                 )
                                 .response
