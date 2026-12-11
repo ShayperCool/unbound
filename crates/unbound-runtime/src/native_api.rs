@@ -1661,7 +1661,7 @@ extern "C" fn audio_create_clip(
             vec![0.0; frames * channels],
         )
     };
-    state::state().audio.mixer().add_clip(handle, clip);
+    state::state().audio.add_clip(handle, clip);
 }
 
 /// `GetData` (write 0) / `SetData` (write 1) of `count` samples from frame `offset`.
@@ -1676,11 +1676,9 @@ extern "C" fn audio_clip_data(
         return 0;
     }
     let data = unsafe { std::slice::from_raw_parts_mut(data, count as usize) };
-    let ok =
-        state::state()
-            .audio
-            .mixer()
-            .clip_data(handle, offset.max(0) as usize, data, write != 0);
+    let ok = state::state()
+        .audio
+        .clip_data(handle, offset.max(0) as usize, data, write != 0);
     ok as i32
 }
 
@@ -1799,7 +1797,7 @@ extern "C" fn audio_update_source(handle: u64, packet: *const AudioSourcePacket)
         return 0;
     }
     let params = unsafe { SourceParams::from_packet(&*packet) };
-    state::state().audio.mixer().update_source(handle, params)
+    state::state().audio.update_source(handle, params)
 }
 
 extern "C" fn audio_source_command(handle: u64, command: *const AudioSourceCommand) -> i32 {
@@ -1807,31 +1805,23 @@ extern "C" fn audio_source_command(handle: u64, command: *const AudioSourceComma
         return 0;
     }
     let command = unsafe { *command };
-    let mut mixer = state::state().audio.mixer();
-    let error = mixer.command_error(handle, &command);
-    if error != 0 {
-        return error;
-    }
-    i32::from(mixer.command(handle, &command))
+    state::state().audio.source_command(handle, command)
 }
 
 extern "C" fn audio_source_state(handle: u64, out: *mut AudioSourceState) {
     if out.is_null() {
         return;
     }
-    let source = state::state().audio.mixer().source_state(handle);
+    let source = state::state().audio.source_state(handle);
     unsafe { *out = source };
 }
 
 extern "C" fn audio_release_source(handle: u64) {
-    state::state().audio.mixer().release_source(handle);
+    state::state().audio.release_source(handle);
 }
 
 extern "C" fn audio_update_group(handle: u64, gain: f32, pitch: f32) {
-    state::state()
-        .audio
-        .mixer()
-        .update_group(handle, gain, pitch);
+    state::state().audio.update_group(handle, gain, pitch);
 }
 
 extern "C" fn audio_frame(packet: *const AudioFramePacket, status: *mut AudioStatus) {
@@ -1884,7 +1874,6 @@ extern "C" fn audio_output_data(
     let out = unsafe { std::slice::from_raw_parts_mut(out, count as usize) };
     state::state()
         .audio
-        .mixer()
         .output_data(handle, channel.max(0) as usize, out, window) as i32
 }
 
