@@ -50,6 +50,7 @@ namespace Unbound.Runtime.Jobs
         public readonly List<Container> Unchecked = new List<Container>();
         public readonly List<int> ThreadIndexOffsets = new List<int>();
         public readonly List<int> NullOnSchedule = new List<int>();
+        public bool HasDeallocateOnCompletion;
         /// <summary>The first reason the job may not be scheduled, or null.</summary>
         public string Error;
 
@@ -157,6 +158,7 @@ namespace Unbound.Runtime.Jobs
                         if (!fieldType.IsDefined(typeof(NativeContainerSupportsDeallocateOnJobCompletionAttribute), false))
                             Error ??= $"{fieldPath} uses [DeallocateOnJobCompletion] but the native container does not support deallocating the memory from a job.";
                         container.DeallocateOnCompletion = true;
+                        HasDeallocateOnCompletion = true;
                         container.BufferOffset = FieldOffset(fieldType, "m_Buffer", offset);
                         container.AllocatorOffset = FieldOffset(fieldType, "m_AllocatorLabel", offset);
                     }

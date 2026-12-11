@@ -568,6 +568,16 @@ namespace Unbound.Runtime.Jobs
                 throw new InvalidOperationException($"Unbound: {reflection.Name} is a job Unity runs in native engine code, which Unbound does not implement");
             var mode = (ScheduleMode)parameters.ScheduleMode;
             var layout = reflection.Layout;
+            // Zero-length parallel-for and transform jobs without [DeallocateOnJobCompletion]
+            // return their dependency immediately without validating containers or scheduling
+            // work (matches the Unity 6000.0.71f1 Editor).
+            if (!layout.HasDeallocateOnCompletion)
+            {
+                if (kind == Kind.ParallelFor && deferredList == null && arrayLength == 0)
+                    return parameters.Dependency;
+                if ((kind == Kind.Transform || kind == Kind.TransformReadOnly) && TransformAccessArrayData.From(transforms).Count == 0)
+                    return parameters.Dependency;
+            }
             if (layout.Error != null) throw new InvalidOperationException(layout.Error);
             var dependency = TryFindAndRetain(parameters.Dependency);
             try

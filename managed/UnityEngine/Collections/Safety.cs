@@ -746,7 +746,13 @@ namespace Unbound.Runtime
         /// throws what Unity throws, or returns when the operation is allowed after all.</summary>
         internal static void CheckAndThrow(in AtomicSafetyHandle handle, int operation)
         {
-            // A default handle has no node: reading it fails as in the Editor (a null reference).
+            if (handle.versionNode == IntPtr.Zero)
+            {
+                if (operation == Dispose && Jobs.JobSystem.IsExecutingJob)
+                    throw new InvalidOperationException(CustomMessage(handle.staticSafetyId, AtomicSafetyErrorType.DeallocatedFromJob)
+                        ?? "The native container may not be deallocated on a job.");
+                throw Deallocated(handle);
+            }
             int word = Volatile.Read(ref *(int*)handle.versionNode);
             var type = TypeName(handle.staticSafetyId);
             var shadow = ShadowOf(handle);

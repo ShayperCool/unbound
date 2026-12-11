@@ -129,7 +129,7 @@ namespace Unity.Collections.LowLevel.Unsafe
         public static unsafe void CheckDeallocateAndThrow(AtomicSafetyHandle handle)
         {
             int* ptr = (int*)handle.versionNode;
-            if (handle.version != (*ptr & DisposeCheck))
+            if (ptr == null || handle.version != (*ptr & DisposeCheck))
                 Safety.CheckAndThrow(handle, Dispose);
         }
 
@@ -138,7 +138,7 @@ namespace Unity.Collections.LowLevel.Unsafe
         public static unsafe void CheckGetSecondaryDataPointerAndThrow(AtomicSafetyHandle handle)
         {
             int* ptr = (int*)handle.versionNode;
-            if (handle.version != (*ptr & ReadCheck))
+            if (ptr == null || handle.version != (*ptr & ReadCheck))
                 Safety.CheckAndThrow(handle, Read);
         }
 
@@ -221,8 +221,6 @@ namespace Unity.Collections.LowLevel.Unsafe
 
         internal static void DisposeHandle(ref AtomicSafetyHandle safety)
         {
-            // A default handle (a container that was never created) reports itself deallocated.
-            if (IsDefaultValue(safety)) throw Safety.Deallocated(safety);
             CheckDeallocateAndThrow(safety);
             // A temp container's handle stays valid until its scope ends (copies keep working).
             if (IsTempMemoryHandle(safety))

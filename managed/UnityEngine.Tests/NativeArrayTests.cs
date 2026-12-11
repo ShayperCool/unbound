@@ -1,3 +1,4 @@
+#define ENABLE_UNITY_COLLECTIONS_CHECKS
 using System;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
@@ -80,6 +81,21 @@ namespace UnityEngine.Tests
             AtomicSafetyHandle.Release(safety);
             Assert.Throws<ObjectDisposedException>(() => view[0]);
             Assert.Throws<InvalidOperationException>(() => new NativeArray<Wrapper>(1, Allocator.Temp));
+        }
+
+        [Fact]
+        public void DefaultSafetyHandleNativeChecksThrowObjectDisposedInsteadOfNullReference()
+        {
+            AtomicSafetyHandle def = default;
+            var dealloc = Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckDeallocateAndThrow(def));
+            Assert.Contains("has been deallocated", dealloc.Message);
+            var secondary = Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckGetSecondaryDataPointerAndThrow(def));
+            Assert.Contains("has been deallocated", secondary.Message);
+            var bump = Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckWriteAndBumpSecondaryVersion(def));
+            Assert.Contains("has been deallocated", bump.Message);
+            // Control: inline CheckReadAndThrow / CheckWriteAndThrow still dereference versionNode directly.
+            Assert.Throws<NullReferenceException>(() => AtomicSafetyHandle.CheckReadAndThrow(def));
+            Assert.Throws<NullReferenceException>(() => AtomicSafetyHandle.CheckWriteAndThrow(def));
         }
 
         struct Wrapper { public string s; }
