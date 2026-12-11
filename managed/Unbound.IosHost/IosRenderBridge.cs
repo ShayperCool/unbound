@@ -250,10 +250,6 @@ namespace Unbound.IosHost
         static Mesh s_SpriteQuadMesh;
         static uint s_SkyboxCubeMeshId;
         static readonly uint[] s_SkyboxFaceMeshIds = new uint[6];
-        static readonly string[] s_SkyFacePropNames =
-        {
-            "_FrontTex", "_BackTex", "_LeftTex", "_RightTex", "_UpTex", "_DownTex"
-        };
 
         // Transient dynamic mesh ID pool (100..999) reused every frame for particles, trails, and lines.
         const uint DynamicMeshIdBase = 100;
@@ -1576,47 +1572,26 @@ namespace Unbound.IosHost
 
         static void EmitCameraSkybox(Camera cam, ref int drawCount)
         {
-            var sky = Skybox.Of(cam);
-            if (sky == null) return;
-            var kind = ShaderLab.ClassifySkyboxKind(sky);
-            if (kind == MobileSkyboxKind.None) return;
+            if (!ShaderLab.TryResolveMobileSkybox(cam, out var sky)) return;
 
             EnsureSkyboxMeshesUploaded();
             const ulong skyFlags = BlendOpaque | (4UL << StateDepthCompShift) | StateDoubleSided;
-            float scale = MathF.Max(1f, cam.nearClipPlane * 2f);
-            var camPos = cam.transform.position;
+            var scaleVec = new Vector3(sky.CubeScale, sky.CubeScale, sky.CubeScale);
 
-            if (kind == MobileSkyboxKind.Procedural)
+            if (sky.Kind == MobileSkyboxKind.Procedural)
             {
-                var model = Matrix4x4.TRS(camPos, Quaternion.identity, new Vector3(scale, scale, scale));
-                var skyTint = sky.HasProperty("_SkyTint") ? sky.GetColor("_SkyTint") : new Color(0.5f, 0.5f, 0.5f, 1f);
-                var groundCol = sky.HasProperty("_GroundColor") ? sky.GetColor("_GroundColor") : new Color(0.369f, 0.349f, 0.341f, 1f);
-                float exposure = sky.HasProperty("_Exposure") ? sky.GetFloat("_Exposure") : 1.3f;
-                float atm = sky.HasProperty("_AtmosphereThickness") ? sky.GetFloat("_AtmosphereThickness") : 1f;
-                float sunDisk = sky.HasProperty("_SunDisk") ? sky.GetFloat("_SunDisk") : 2f;
-                if (sky.IsKeywordEnabled("_SUNDISK_NONE")) sunDisk = 0f;
-                float sunSize = sky.HasProperty("_SunSize") ? sky.GetFloat("_SunSize") : 0.04f;
-                float sunConv = sky.HasProperty("_SunSizeConvergence") ? sky.GetFloat("_SunSizeConvergence") : 5f;
-
-                var sun = RenderSettings.sun;
-                Vector3 toSun = new Vector3(0.32f, 0.76f, -0.56f).normalized;
-                float sunIntensity = 0f;
-                if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional)
-                {
-                    toSun = (-sun.transform.forward).normalized;
-                    sunIntensity = Math.Max(sun.intensity, 0f);
-                }
+                var model = Matrix4x4.TRS(sky.CameraPos, Quaternion.identity, scaleVec);
 
                 EnsureDrawCapacity(drawCount + 1);
                 ref var item = ref s_DrawBuf[drawCount++];
                 WriteDrawItem(
                     ref item,
                     in model,
-                    new Color(skyTint.r, skyTint.g, skyTint.b, exposure),
-                    new Color(groundCol.r, groundCol.g, groundCol.b, atm),
-                    new Vector4(toSun.x, toSun.y, toSun.z, sunSize),
+                    new Color(sky.SkyTint.r, sky.SkyTint.g, sky.SkyTint.b, sky.Exposure),
+                    new Color(sky.GroundColor.r, sky.GroundColor.g, sky.GroundColor.b, sky.AtmosphereThickness),
+                    new Vector4(sky.ToSun.x, sky.ToSun.y, sky.ToSun.z, sky.SunSize),
                     DrawModeSkyboxProcedural,
-                    new Vector4(0f, sunDisk, sunConv, sunIntensity),
+                    new Vector4(0f, sky.SunDisk, sky.SunConvergence, sky.SunIntensity),
                     s_SkyboxCubeMeshId,
                     0u,
                     skyFlags,
@@ -1625,27 +1600,24 @@ namespace Unbound.IosHost
                 return;
             }
 
-            float rotDeg = sky.HasProperty("_Rotation") ? sky.GetFloat("_Rotation") : 0f;
-            var rotModel = Matrix4x4.TRS(camPos, Quaternion.Euler(0f, -rotDeg, 0f), new Vector3(scale, scale, scale));
-            var tint = sky.HasProperty("_Tint") ? sky.GetColor("_Tint") : new Color(0.5f, 0.5f, 0.5f, 1f);
-            float texExposure = sky.HasProperty("_Exposure") ? sky.GetFloat("_Exposure") : 1f;
+            var rotModel = Matrix4x4.TRS(sky.CameraPos, Quaternion.Euler(0f, -sky.RotationDeg, 0f), scaleVec);
 
-            if (kind == MobileSkyboxKind.SixSided)
+            if (sky.Kind == MobileSkyboxKind.SixSided)
             {
                 for (int f = 0; f < 6; f++)
                 {
-                    Texture faceTex = sky.HasProperty(s_SkyFacePropNames[f]) ? sky.GetTexture(s_SkyFacePropNames[f]) : null;
+                    Texture faceTex = ShaderLab.GetSkyboxFaceTexture(sky.Material, f);
                     uint faceTexId = faceTex != null ? EnsureTextureUploaded(faceTex) : 0u;
                     EnsureDrawCapacity(drawCount + 1);
                     ref var item = ref s_DrawBuf[drawCount++];
                     WriteDrawItem(
                         ref item,
                         in rotModel,
-                        new Color(tint.r, tint.g, tint.b, 1f),
+                        new Color(sky.Tint.r, sky.Tint.g, sky.Tint.b, 1f),
                         Color.clear,
                         new Vector4(1f, 1f, 0f, 0f),
                         DrawModeSkyboxSixSided,
-                        new Vector4(0f, texExposure, 0f, 0f),
+                        new Vector4(0f, sky.Exposure, 0f, 0f),
                         s_SkyboxFaceMeshIds[f],
                         faceTexId,
                         skyFlags,
@@ -1655,18 +1627,7 @@ namespace Unbound.IosHost
                 return;
             }
 
-            Texture panoTex = null;
-            if (kind == MobileSkyboxKind.Cubemap)
-            {
-                if (sky.HasProperty("_Tex")) panoTex = sky.GetTexture("_Tex");
-                if (panoTex == null && sky.HasProperty("_MainTex")) panoTex = sky.GetTexture("_MainTex");
-            }
-            else
-            {
-                if (sky.HasProperty("_MainTex")) panoTex = sky.GetTexture("_MainTex");
-                if (panoTex == null && sky.HasProperty("_Tex")) panoTex = sky.GetTexture("_Tex");
-            }
-            uint panoTexId = panoTex != null ? EnsureTextureUploaded(panoTex) : 0u;
+            uint panoTexId = sky.PanoramicTex != null ? EnsureTextureUploaded(sky.PanoramicTex) : 0u;
             if (panoTexId == 0u) return;
 
             EnsureDrawCapacity(drawCount + 1);
@@ -1674,11 +1635,11 @@ namespace Unbound.IosHost
             WriteDrawItem(
                 ref panoItem,
                 in rotModel,
-                new Color(tint.r, tint.g, tint.b, 1f),
+                new Color(sky.Tint.r, sky.Tint.g, sky.Tint.b, 1f),
                 Color.clear,
                 new Vector4(1f, 1f, 0f, 0f),
                 DrawModeSkyboxPanoramic,
-                new Vector4(0f, texExposure, 0f, 0f),
+                new Vector4(0f, sky.Exposure, 0f, 0f),
                 s_SkyboxCubeMeshId,
                 panoTexId,
                 skyFlags,

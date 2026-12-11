@@ -926,6 +926,7 @@ namespace Unbound.IosHost
             }
             var file = new LoadedFile { MainObject = shader };
             file.Objects[4800000] = shader;
+            file.Objects[-6465566751694194690] = shader;
             return file;
         }
 

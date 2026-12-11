@@ -222,26 +222,6 @@ public static unsafe class AndroidEntry
     static readonly int s_PropBumpScale = Shader.PropertyToID("_BumpScale");
     static readonly int s_PropEmissionColor = Shader.PropertyToID("_EmissionColor");
     static readonly int s_PropCutoff = Shader.PropertyToID("_Cutoff");
-    static readonly int s_PropSkyTint = Shader.PropertyToID("_SkyTint");
-    static readonly int s_PropGroundColor = Shader.PropertyToID("_GroundColor");
-    static readonly int s_PropAtmosphereThickness = Shader.PropertyToID("_AtmosphereThickness");
-    static readonly int s_PropExposure = Shader.PropertyToID("_Exposure");
-    static readonly int s_PropRotation = Shader.PropertyToID("_Rotation");
-    static readonly int s_PropSunDisk = Shader.PropertyToID("_SunDisk");
-    static readonly int s_PropSunSize = Shader.PropertyToID("_SunSize");
-    static readonly int s_PropSunSizeConvergence = Shader.PropertyToID("_SunSizeConvergence");
-    static readonly int s_PropTint = Shader.PropertyToID("_Tint");
-    static readonly int s_PropTex = Shader.PropertyToID("_Tex");
-    static readonly int s_PropMainTex = Shader.PropertyToID("_MainTex");
-    static readonly int[] s_PropSkyFaceTex =
-    {
-        Shader.PropertyToID("_FrontTex"),
-        Shader.PropertyToID("_BackTex"),
-        Shader.PropertyToID("_LeftTex"),
-        Shader.PropertyToID("_RightTex"),
-        Shader.PropertyToID("_UpTex"),
-        Shader.PropertyToID("_DownTex"),
-    };
     const ulong SkyboxCubeMeshId = 0xFFFF_FFFF_0000_0001UL;
     static bool s_SkyboxCubeUploaded;
 
@@ -1855,44 +1835,22 @@ public static unsafe class AndroidEntry
         float* outlineBuf,
         float* sdfBuf)
     {
-        var sky = Skybox.Of(cam);
-        if (sky == null) return;
-        var kind = ShaderLab.ClassifySkyboxKind(sky);
-        if (kind == MobileSkyboxKind.None) return;
+        if (!ShaderLab.TryResolveMobileSkybox(cam, out var sky)) return;
 
         // Depth test LessEqual (4), depth write OFF, opaque blend, double-sided.
         const ulong skyStateFlags = BlendOpaque | (4UL << StateDepthCompShift);
-        float scale = MathF.Max(1f, cam.nearClipPlane * 2f);
-        Vector3 camPos = cam.transform.position;
+        var scaleVec = new Vector3(sky.CubeScale, sky.CubeScale, sky.CubeScale);
 
-        if (kind == MobileSkyboxKind.Procedural)
+        if (sky.Kind == MobileSkyboxKind.Procedural)
         {
-            var model = Matrix4x4.TRS(camPos, Quaternion.identity, new Vector3(scale, scale, scale));
+            var model = Matrix4x4.TRS(sky.CameraPos, Quaternion.identity, scaleVec);
             WriteMatrixColumnMajor(in model, modelBuf);
 
-            Color skyTint = TryGetMaterialColor(sky, s_PropSkyTint, out var st) ? st : new Color(0.5f, 0.5f, 0.5f, 1f);
-            Color groundCol = TryGetMaterialColor(sky, s_PropGroundColor, out var gc) ? gc : new Color(0.369f, 0.349f, 0.341f, 1f);
-            float exposure = TryGetMaterialFloat(sky, s_PropExposure, out var exp) ? exp : 1.3f;
-            float atm = TryGetMaterialFloat(sky, s_PropAtmosphereThickness, out var at) ? at : 1f;
-            float sunDisk = TryGetMaterialFloat(sky, s_PropSunDisk, out var sd) ? sd : 2f;
-            if (sky.IsKeywordEnabled("_SUNDISK_NONE")) sunDisk = 0f;
-            float sunSize = TryGetMaterialFloat(sky, s_PropSunSize, out var ss) ? ss : 0.04f;
-            float sunConv = TryGetMaterialFloat(sky, s_PropSunSizeConvergence, out var sc) ? sc : 5f;
-
-            var sun = RenderSettings.sun;
-            Vector3 toSun = new Vector3(0.32f, 0.76f, -0.56f).normalized;
-            float sunIntensity = 0f;
-            if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional)
-            {
-                toSun = (-sun.transform.forward).normalized;
-                sunIntensity = Math.Max(sun.intensity, 0f);
-            }
-
-            colorBuf[0] = skyTint.r; colorBuf[1] = skyTint.g; colorBuf[2] = skyTint.b; colorBuf[3] = exposure;
-            outlineBuf[0] = groundCol.r; outlineBuf[1] = groundCol.g; outlineBuf[2] = groundCol.b; outlineBuf[3] = atm;
-            sdfBuf[0] = sunDisk; sdfBuf[1] = sunConv; sdfBuf[2] = sunIntensity; sdfBuf[3] = 0f;
+            colorBuf[0] = sky.SkyTint.r; colorBuf[1] = sky.SkyTint.g; colorBuf[2] = sky.SkyTint.b; colorBuf[3] = sky.Exposure;
+            outlineBuf[0] = sky.GroundColor.r; outlineBuf[1] = sky.GroundColor.g; outlineBuf[2] = sky.GroundColor.b; outlineBuf[3] = sky.AtmosphereThickness;
+            sdfBuf[0] = sky.SunDisk; sdfBuf[1] = sky.SunConvergence; sdfBuf[2] = sky.SunIntensity; sdfBuf[3] = 0f;
             float* sunBuf = stackalloc float[4];
-            sunBuf[0] = toSun.x; sunBuf[1] = toSun.y; sunBuf[2] = toSun.z; sunBuf[3] = sunSize;
+            sunBuf[0] = sky.ToSun.x; sunBuf[1] = sky.ToSun.y; sunBuf[2] = sky.ToSun.z; sunBuf[3] = sky.SunSize;
 
             if (!s_SkyboxCubeUploaded)
             {
@@ -1908,17 +1866,14 @@ public static unsafe class AndroidEntry
             return;
         }
 
-        float rotDeg = TryGetMaterialFloat(sky, s_PropRotation, out var rd) ? rd : 0f;
-        var rotModel = Matrix4x4.TRS(camPos, Quaternion.Euler(0f, -rotDeg, 0f), new Vector3(scale, scale, scale));
+        var rotModel = Matrix4x4.TRS(sky.CameraPos, Quaternion.Euler(0f, -sky.RotationDeg, 0f), scaleVec);
         WriteMatrixColumnMajor(in rotModel, modelBuf);
 
-        Color tint = TryGetMaterialColor(sky, s_PropTint, out var tc) ? tc : new Color(0.5f, 0.5f, 0.5f, 1f);
-        float texExposure = TryGetMaterialFloat(sky, s_PropExposure, out var te) ? te : 1f;
-        colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = 1f;
+        colorBuf[0] = sky.Tint.r; colorBuf[1] = sky.Tint.g; colorBuf[2] = sky.Tint.b; colorBuf[3] = 1f;
         outlineBuf[0] = 0f; outlineBuf[1] = 0f; outlineBuf[2] = 0f; outlineBuf[3] = 0f;
-        sdfBuf[0] = texExposure; sdfBuf[1] = 0f; sdfBuf[2] = 0f; sdfBuf[3] = 0f;
+        sdfBuf[0] = sky.Exposure; sdfBuf[1] = 0f; sdfBuf[2] = 0f; sdfBuf[3] = 0f;
 
-        if (kind == MobileSkyboxKind.SixSided)
+        if (sky.Kind == MobileSkyboxKind.SixSided)
         {
             uint* faceIdx = stackalloc uint[6];
             faceIdx[0] = 0; faceIdx[1] = 2; faceIdx[2] = 1;
@@ -1927,7 +1882,7 @@ public static unsafe class AndroidEntry
             {
                 for (int f = 0; f < 6; f++)
                 {
-                    var faceTex = TryGetMaterialTexture(sky, s_PropSkyFaceTex[f]);
+                    var faceTex = ShaderLab.GetSkyboxFaceTexture(sky.Material, f);
                     ulong faceTexId = faceTex != null ? TextureHandles.Of(faceTex) : 0UL;
                     float* vPtr = allVerts + f * 4 * VertexFloats;
                     NativeSubmitDraw(0, faceTexId, DrawModeSkyboxSixSided, skyStateFlags, vPtr, 4, faceIdx, 6, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
@@ -1936,11 +1891,7 @@ public static unsafe class AndroidEntry
             return;
         }
 
-        // Panoramic or Cubemap skybox: sample equirectangular/2D texture via direction-to-UV mode 8.
-        Texture? panoTex = kind == MobileSkyboxKind.Cubemap
-            ? (TryGetMaterialTexture(sky, s_PropTex) ?? TryGetMaterialTexture(sky, s_PropMainTex))
-            : (TryGetMaterialTexture(sky, s_PropMainTex) ?? TryGetMaterialTexture(sky, s_PropTex));
-        ulong panoTexId = panoTex != null ? TextureHandles.Of(panoTex) : 0UL;
+        ulong panoTexId = sky.PanoramicTex != null ? TextureHandles.Of(sky.PanoramicTex) : 0UL;
         if (panoTexId == 0) return;
 
         if (!s_SkyboxCubeUploaded)
@@ -2946,7 +2897,7 @@ public static unsafe class AndroidEntry
             outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
             sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
 
-            PackMeshVertices(mesh, 0, indices, out uint vCount, out uint iCount);
+            PackMeshVertices(mesh, sub, indices, out uint vCount, out uint iCount);
             fixed (float* vPtr = s_VertexScratch)
             fixed (uint* iPtr = s_IndexScratch)
                 NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, clipPtr);

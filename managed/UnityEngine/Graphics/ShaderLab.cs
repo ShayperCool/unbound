@@ -346,17 +346,21 @@ namespace Unbound.Runtime
             if (ps.Parsed && ps.HasBlend
                 && (!ps.BlendFromProps || (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))))
             {
-                return ps.BlendFromProps
-                    ? MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"))
-                    : ps.BlendMode;
+                if (!ps.BlendFromProps)
+                    return ps.BlendMode;
+                int pSrc = (int)mat.GetFloat("_SrcBlend");
+                int pDst = (int)mat.GetFloat("_DstBlend");
+                // Ignore default opaque (1,0) on transparent URP/particle materials so _Blend or
+                // shader-name blend hints still take effect when ShaderLab uses Blend [_SrcBlend] [_DstBlend].
+                if (!(pSrc == 1 && pDst == 0 && (urpTransparent || (isParticleOrTrail && !isOpaqueQueue))))
+                    return MapBlendFactors(pSrc, pDst);
             }
 
-            bool isTransparentPass = !isOpaqueQueue || urpTransparent || isParticleOrTrail || forceAlphaFallback;
+            bool isTransparentPass = !isOpaqueQueue || urpTransparent || forceAlphaFallback;
             if (isTransparentPass && mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
             {
                 int src = (int)mat.GetFloat("_SrcBlend");
                 int dst = (int)mat.GetFloat("_DstBlend");
-                // Ignore default opaque (1,0) on transparent particle/URP materials if _Blend or keywords specify blending.
                 if (!(src == 1 && dst == 0 && (urpTransparent || isParticleOrTrail)))
                     return MapBlendFactors(src, dst);
             }
@@ -393,7 +397,7 @@ namespace Unbound.Runtime
                     || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
                 return straight ? (byte)0 : (byte)2;
             }
-            if (isOpaqueQueue && !urpTransparent && !isCanvas && !forceAlphaFallback && !isParticleOrTrail)
+            if (isOpaqueQueue && !urpTransparent && !isCanvas && !forceAlphaFallback)
                 return 1; // Opaque
             return 0; // Alpha
         }
@@ -500,6 +504,138 @@ namespace Unbound.Runtime
             if (skyMaterial.HasProperty("_Tex"))
                 return MobileSkyboxKind.Cubemap;
             return MobileSkyboxKind.None;
+        }
+
+        internal struct MobileSkyboxParams
+        {
+            public Material Material;
+            public MobileSkyboxKind Kind;
+            public Vector3 CameraPos;
+            public float CubeScale;
+            public float RotationDeg;
+            public Color SkyTint;
+            public Color GroundColor;
+            public float Exposure;
+            public float AtmosphereThickness;
+            public float SunDisk;
+            public float SunSize;
+            public float SunConvergence;
+            public Vector3 ToSun;
+            public float SunIntensity;
+            public Color Tint;
+            public Texture PanoramicTex;
+        }
+
+        static readonly int s_SkyPropSkyTint = Shader.PropertyToID("_SkyTint");
+        static readonly int s_SkyPropGroundColor = Shader.PropertyToID("_GroundColor");
+        static readonly int s_SkyPropAtmosphereThickness = Shader.PropertyToID("_AtmosphereThickness");
+        static readonly int s_SkyPropExposure = Shader.PropertyToID("_Exposure");
+        static readonly int s_SkyPropRotation = Shader.PropertyToID("_Rotation");
+        static readonly int s_SkyPropSunDisk = Shader.PropertyToID("_SunDisk");
+        static readonly int s_SkyPropSunSize = Shader.PropertyToID("_SunSize");
+        static readonly int s_SkyPropSunSizeConvergence = Shader.PropertyToID("_SunSizeConvergence");
+        static readonly int s_SkyPropTint = Shader.PropertyToID("_Tint");
+        static readonly int s_SkyPropTex = Shader.PropertyToID("_Tex");
+        static readonly int s_SkyPropMainTex = Shader.PropertyToID("_MainTex");
+        static readonly int[] s_SkyFacePropIds =
+        {
+            Shader.PropertyToID("_FrontTex"),
+            Shader.PropertyToID("_BackTex"),
+            Shader.PropertyToID("_LeftTex"),
+            Shader.PropertyToID("_RightTex"),
+            Shader.PropertyToID("_UpTex"),
+            Shader.PropertyToID("_DownTex"),
+        };
+
+        static bool TryReadFloat(Material mat, int id, out float value)
+        {
+            if (mat.m_Floats.TryGetValue(id, out value)) return true;
+            if (mat.HasProperty(id)) { value = mat.GetFloat(id); return true; }
+            value = 0f;
+            return false;
+        }
+
+        static bool TryReadColor(Material mat, int id, out Color value)
+        {
+            if (mat.m_Vectors.TryGetValue(id, out var v))
+            {
+                value = new Color(v.x, v.y, v.z, v.w);
+                return true;
+            }
+            if (mat.HasProperty(id)) { value = mat.GetColor(id); return true; }
+            value = Color.white;
+            return false;
+        }
+
+        /// <summary>Extracts shared mobile skybox draw parameters (including perspective and
+        /// orthographic skybox cube scaling) so Android and iOS hosts share one rule.</summary>
+        internal static bool TryResolveMobileSkybox(Camera cam, out MobileSkyboxParams p)
+        {
+            p = default;
+            if (cam == null) return false;
+            var sky = Skybox.Of(cam);
+            if (sky == null) return false;
+            var kind = ClassifySkyboxKind(sky);
+            if (kind == MobileSkyboxKind.None) return false;
+
+            float scale = MathF.Max(1f, cam.nearClipPlane * 2f);
+            if (cam.orthographic)
+            {
+                // Keep the centered skybox cube inscribed sphere larger than the orthographic
+                // viewport diagonal at any camera rotation so corners never clip outside the cube.
+                float halfH = MathF.Max(cam.orthographicSize, 0.5f);
+                float halfW = halfH * MathF.Max(cam.aspect, 1f);
+                float diag = MathF.Sqrt(halfW * halfW + halfH * halfH) * 1.15f;
+                scale = MathF.Max(scale, diag);
+            }
+
+            p.Material = sky;
+            p.Kind = kind;
+            p.CameraPos = cam.transform.position;
+            p.CubeScale = scale;
+
+            if (kind == MobileSkyboxKind.Procedural)
+            {
+                p.SkyTint = TryReadColor(sky, s_SkyPropSkyTint, out var st) ? st : new Color(0.5f, 0.5f, 0.5f, 1f);
+                p.GroundColor = TryReadColor(sky, s_SkyPropGroundColor, out var gc) ? gc : new Color(0.369f, 0.349f, 0.341f, 1f);
+                p.Exposure = TryReadFloat(sky, s_SkyPropExposure, out var exp) ? exp : 1.3f;
+                p.AtmosphereThickness = TryReadFloat(sky, s_SkyPropAtmosphereThickness, out var atm) ? atm : 1f;
+                float sunDisk = TryReadFloat(sky, s_SkyPropSunDisk, out var sd) ? sd : 2f;
+                if (sky.IsKeywordEnabled("_SUNDISK_NONE")) sunDisk = 0f;
+                p.SunDisk = sunDisk;
+                p.SunSize = TryReadFloat(sky, s_SkyPropSunSize, out var ss) ? ss : 0.04f;
+                p.SunConvergence = TryReadFloat(sky, s_SkyPropSunSizeConvergence, out var sc) ? sc : 5f;
+
+                var sun = RenderSettings.sun;
+                p.ToSun = new Vector3(0.32f, 0.76f, -0.56f).normalized;
+                p.SunIntensity = 0f;
+                if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional)
+                {
+                    p.ToSun = (-sun.transform.forward).normalized;
+                    p.SunIntensity = Math.Max(sun.intensity, 0f);
+                }
+                return true;
+            }
+
+            p.RotationDeg = TryReadFloat(sky, s_SkyPropRotation, out var rd) ? rd : 0f;
+            p.Tint = TryReadColor(sky, s_SkyPropTint, out var tc) ? tc : new Color(0.5f, 0.5f, 0.5f, 1f);
+            p.Exposure = TryReadFloat(sky, s_SkyPropExposure, out var te) ? te : 1f;
+
+            if (kind == MobileSkyboxKind.Cubemap || kind == MobileSkyboxKind.Panoramic)
+            {
+                // Follow-up: Skybox/Cubemap currently samples a 2D/equirectangular fallback via
+                // direction-to-UV mode 8 until native mobile texture_cube bindings are wired.
+                p.PanoramicTex = kind == MobileSkyboxKind.Cubemap
+                    ? (sky.SlotTexture(s_SkyPropTex) ?? sky.SlotTexture(s_SkyPropMainTex))
+                    : (sky.SlotTexture(s_SkyPropMainTex) ?? sky.SlotTexture(s_SkyPropTex));
+            }
+            return true;
+        }
+
+        internal static Texture GetSkyboxFaceTexture(Material sky, int faceIndex)
+        {
+            if (sky == null || (uint)faceIndex >= (uint)s_SkyFacePropIds.Length) return null;
+            return sky.SlotTexture(s_SkyFacePropIds[faceIndex]);
         }
 
         static byte ParseCompareFunction(string name)
@@ -1180,6 +1316,31 @@ namespace Unbound.Runtime
             return list;
         }
 
+        static bool TryReadJsonIntField(string json, string key, out int value)
+        {
+            value = 0;
+            int idx = 0;
+            while (idx < json.Length)
+            {
+                int pos = json.IndexOf(key, idx, StringComparison.Ordinal);
+                if (pos < 0) return false;
+                int p = pos + key.Length;
+                while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
+                if (p < json.Length && json[p] == ':')
+                {
+                    p++;
+                    while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
+                    int start = p;
+                    if (p < json.Length && json[p] == '-') p++;
+                    while (p < json.Length && json[p] >= '0' && json[p] <= '9') p++;
+                    if (p > start && int.TryParse(json.AsSpan(start, p - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+                        return true;
+                }
+                idx = pos + key.Length;
+            }
+            return false;
+        }
+
         /// <summary>Synthesizes a minimal ShaderLab header (Lit/Unlit, Queue, Blend, ZWrite) from a
         /// URP/HDRP <c>.shadergraph</c> JSON asset so mobile and standalone players infer surface
         /// type and lighting mode without running the Editor ShaderGraph compiler.</summary>
@@ -1189,22 +1350,21 @@ namespace Unbound.Runtime
                 return $"Shader \"{name}\" {{ SubShader {{ Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} }} }} }}";
             bool isUnlit = graphJson.Contains("UniversalUnlitSubTarget", StringComparison.Ordinal)
                 && !graphJson.Contains("UniversalLitSubTarget", StringComparison.Ordinal);
-            bool isTransparent = graphJson.Contains("\"m_SurfaceType\": 1", StringComparison.Ordinal)
-                || graphJson.Contains("\"m_SurfaceType\":1", StringComparison.Ordinal);
+            bool isTransparent = TryReadJsonIntField(graphJson, "\"m_SurfaceType\"", out int surfaceType) && surfaceType == 1;
             string queue = isTransparent
                 ? "Tags { \"Queue\" = \"Transparent\" \"RenderType\" = \"Transparent\" } "
                 : "";
             string blend = "";
             if (isTransparent)
             {
-                if (graphJson.Contains("\"m_BlendMode\": 2", StringComparison.Ordinal)
-                    || graphJson.Contains("\"m_BlendMode\":2", StringComparison.Ordinal))
-                    blend = "Blend SrcAlpha One ZWrite Off ";
-                else if (graphJson.Contains("\"m_BlendMode\": 1", StringComparison.Ordinal)
-                    || graphJson.Contains("\"m_BlendMode\":1", StringComparison.Ordinal))
-                    blend = "Blend One OneMinusSrcAlpha ZWrite Off ";
-                else
-                    blend = "Blend SrcAlpha OneMinusSrcAlpha ZWrite Off ";
+                int blendMode = TryReadJsonIntField(graphJson, "\"m_BlendMode\"", out int bm) ? bm : 0;
+                blend = blendMode switch
+                {
+                    1 => "Blend One OneMinusSrcAlpha ZWrite Off ",
+                    2 => "Blend SrcAlpha One ZWrite Off ",
+                    3 => "Blend DstColor Zero ZWrite Off ",
+                    _ => "Blend SrcAlpha OneMinusSrcAlpha ZWrite Off ",
+                };
             }
             return isUnlit
                 ? $"Shader \"{name}\" {{ SubShader {{ {queue}Lighting Off Pass {{ {blend}}} }} }}"
