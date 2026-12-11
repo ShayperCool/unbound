@@ -586,7 +586,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert trav_err["code"] == "invalid_argument", f"Expected invalid_argument on traversal, got {trav_err}"
         assert not (project_dir.parent / "escaped_file.txt").exists()
 
-        # Material shader property shortcut (`_Color`) + persisted EditorBuildSettings.asset
+        # Material shader property shortcut (`_Color`) + disk persistence + persisted EditorBuildSettings.asset
         mat_set = client.call_tool(
             "asset_property_set",
             {"path": "Assets/Materials/TestMat.mat", "propertyPath": "_Color", "value": [0.9, 0.2, 0.1, 1.0], "save": True},
@@ -594,6 +594,10 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert mat_set["applied"] is True and abs(mat_set["value"][0] - 0.9) < 1e-3
         mat_get = client.call_tool("asset_property_get", {"path": "Assets/Materials/TestMat.mat", "propertyPath": "_Color"})
         assert abs(mat_get["value"][0] - 0.9) < 1e-3
+        mat_disk = (project_dir / "Assets/Materials/TestMat.mat").read_text(encoding="utf-8")
+        assert "_Color" in mat_disk and "0.9" in mat_disk, (
+            "asset_property_set(save=True) must persist _Color into Assets/Materials/TestMat.mat on disk"
+        )
 
         # Project Settings
         client.call_tool("project_settings_set", {"section": "buildScenes", "values": [{"path": "Assets/Scenes/Main.unity", "enabled": True}]})

@@ -303,6 +303,7 @@ namespace UnityEngine
             m_SortingBucketNormalizedSize = body.Float("m_SortingBucketNormalizedSize");
             m_VertexColorAlwaysGammaSpace = body.Bool("m_VertexColorAlwaysGammaSpace");
             m_AdditionalShaderChannels = (AdditionalCanvasShaderChannels)body.Int("m_AdditionalShaderChannelsFlag");
+            updateRectTransformForStandalone = (StandaloneRenderResize)body.Int("m_UpdateRectTransformForStandalone");
             m_SortingLayerID = body.Int("m_SortingLayerID");
             m_SortingOrder = (short)body.Int("m_SortingOrder");
             m_TargetDisplay = body.Int("m_TargetDisplay");
@@ -321,6 +322,7 @@ namespace UnityEngine
             w.Float("m_SortingBucketNormalizedSize", m_SortingBucketNormalizedSize);
             w.Bool("m_VertexColorAlwaysGammaSpace", m_VertexColorAlwaysGammaSpace);
             w.Int("m_AdditionalShaderChannelsFlag", (int)m_AdditionalShaderChannels);
+            w.Int("m_UpdateRectTransformForStandalone", (int)updateRectTransformForStandalone);
             w.Int("m_SortingLayerID", m_SortingLayerID);
             w.Int("m_SortingOrder", m_SortingOrder);
             w.Int("m_TargetDisplay", m_TargetDisplay);
@@ -339,6 +341,7 @@ namespace UnityEngine
             m_SortingBucketNormalizedSize = s.m_SortingBucketNormalizedSize;
             m_VertexColorAlwaysGammaSpace = s.m_VertexColorAlwaysGammaSpace;
             m_AdditionalShaderChannels = s.m_AdditionalShaderChannels;
+            updateRectTransformForStandalone = s.updateRectTransformForStandalone;
             m_SortingLayerID = s.m_SortingLayerID;
             m_SortingOrder = s.m_SortingOrder;
             m_TargetDisplay = s.m_TargetDisplay;

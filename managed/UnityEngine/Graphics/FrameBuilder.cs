@@ -1379,9 +1379,8 @@ namespace Unbound.Runtime
         internal static void DrawOverlayCanvases(Camera camera, UISubset subset = UISubset.All, RenderTexture target = null)
         {
             bool ui = (subset & UISubset.UIToolkit_UGUI) != 0, lowLevel = (subset & UISubset.LowLevel) != 0;
-            int prevW = Screen.width, prevH = Screen.height;
-            bool resizedScreen = target != null && (target.width != prevW || target.height != prevH);
-            if (resizedScreen) Screen.Update(target.width, target.height);
+            bool resizedScreen = target != null && (target.width != Screen.width || target.height != Screen.height);
+            var prevScreenSize = resizedScreen ? Screen.PushTemporarySize(target.width, target.height) : default;
             try
             {
                 if (target != null && ui)
@@ -1454,7 +1453,11 @@ namespace Unbound.Runtime
             }
             finally
             {
-                if (resizedScreen) Screen.Update(prevW, prevH);
+                if (resizedScreen)
+                {
+                    Screen.PopTemporarySize(prevScreenSize);
+                    if (ui) Canvas.ForceUpdateCanvases();
+                }
             }
         }
 
