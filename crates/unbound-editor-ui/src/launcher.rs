@@ -6,7 +6,7 @@ use crate::{
     widgets::{self, IconKind},
 };
 use anyhow::{Context, Result};
-use egui::{Color32, Margin, RichText, Stroke, Ui, vec2};
+use egui::{Color32, CornerRadius, Margin, Pos2, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -42,8 +42,8 @@ pub enum ProjectTemplate {
 impl ProjectTemplate {
     pub const ALL: [Self; 5] = [
         Self::ThreeDBuiltIn,
-        Self::ThreeDUrp,
         Self::TwoDBuiltIn,
+        Self::ThreeDUrp,
         Self::TwoDUrp,
         Self::Empty,
     ];
@@ -51,8 +51,8 @@ impl ProjectTemplate {
     pub const fn title(self) -> &'static str {
         match self {
             Self::ThreeDBuiltIn => "3D (Built-in)",
-            Self::ThreeDUrp => "3D (URP)",
             Self::TwoDBuiltIn => "2D (Built-in)",
+            Self::ThreeDUrp => "3D (URP)",
             Self::TwoDUrp => "2D (URP)",
             Self::Empty => "Empty",
         }
@@ -60,30 +60,28 @@ impl ProjectTemplate {
 
     pub const fn badge(self) -> &'static str {
         match self {
-            Self::ThreeDBuiltIn => "Built-in · 3D",
-            Self::ThreeDUrp => "URP · 3D",
-            Self::TwoDBuiltIn => "Built-in · 2D",
-            Self::TwoDUrp => "URP · 2D",
-            Self::Empty => "Minimal",
+            Self::ThreeDBuiltIn | Self::TwoDBuiltIn => "Built-in",
+            Self::ThreeDUrp | Self::TwoDUrp => "URP",
+            Self::Empty => "Empty",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
             Self::ThreeDBuiltIn => {
-                "Standard 3D scene with perspective Main Camera and Directional Light on Built-in Render Pipeline."
-            }
-            Self::ThreeDUrp => {
-                "3D Universal Render Pipeline project configured with URP packages and SampleScene."
+                "3D scene with perspective Main Camera and Directional Light on Built-in RP."
             }
             Self::TwoDBuiltIn => {
-                "2D orthographic camera setup with Sprite workflow on Built-in Render Pipeline."
+                "2D orthographic camera setup with Sprite workflow on Built-in RP."
+            }
+            Self::ThreeDUrp => {
+                "3D Universal Render Pipeline project with URP packages and SampleScene."
             }
             Self::TwoDUrp => {
-                "2D Universal Render Pipeline project configured with 2D Sprite and URP packages."
+                "2D Universal Render Pipeline project with 2D Sprite and URP packages."
             }
             Self::Empty => {
-                "Clean minimal Unity project with an empty SampleScene and default settings."
+                "Minimal Unity 6000.0 project with an empty SampleScene and default settings."
             }
         }
     }
@@ -411,21 +409,64 @@ pub fn scaffold_project(
 
     // 2. Packages/manifest.json
     let manifest_deps = match template {
-        ProjectTemplate::ThreeDBuiltIn => r#"    "com.unity.ugui": "2.0.0""#,
-        ProjectTemplate::ThreeDUrp => {
-            r#"    "com.unity.render-pipelines.universal": "17.0.3",
-    "com.unity.ugui": "2.0.0""#
+        ProjectTemplate::ThreeDBuiltIn => {
+            r#"    "com.unity.ugui": "2.0.0",
+    "com.unity.modules.animation": "1.0.0",
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.imgui": "1.0.0",
+    "com.unity.modules.jsonserialize": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0",
+    "com.unity.modules.physics": "1.0.0",
+    "com.unity.modules.physics2d": "1.0.0",
+    "com.unity.modules.ui": "1.0.0",
+    "com.unity.modules.uielements": "1.0.0""#
         }
         ProjectTemplate::TwoDBuiltIn => {
             r#"    "com.unity.2d.sprite": "1.0.0",
-    "com.unity.ugui": "2.0.0""#
+    "com.unity.ugui": "2.0.0",
+    "com.unity.modules.animation": "1.0.0",
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.imgui": "1.0.0",
+    "com.unity.modules.jsonserialize": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0",
+    "com.unity.modules.physics2d": "1.0.0",
+    "com.unity.modules.ui": "1.0.0",
+    "com.unity.modules.uielements": "1.0.0""#
+        }
+        ProjectTemplate::ThreeDUrp => {
+            r#"    "com.unity.render-pipelines.universal": "17.0.4",
+    "com.unity.ugui": "2.0.0",
+    "com.unity.modules.animation": "1.0.0",
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.imgui": "1.0.0",
+    "com.unity.modules.jsonserialize": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0",
+    "com.unity.modules.physics": "1.0.0",
+    "com.unity.modules.ui": "1.0.0",
+    "com.unity.modules.uielements": "1.0.0""#
         }
         ProjectTemplate::TwoDUrp => {
-            r#"    "com.unity.render-pipelines.universal": "17.0.3",
+            r#"    "com.unity.render-pipelines.universal": "17.0.4",
     "com.unity.2d.sprite": "1.0.0",
-    "com.unity.ugui": "2.0.0""#
+    "com.unity.ugui": "2.0.0",
+    "com.unity.modules.animation": "1.0.0",
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.imgui": "1.0.0",
+    "com.unity.modules.jsonserialize": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0",
+    "com.unity.modules.physics2d": "1.0.0",
+    "com.unity.modules.ui": "1.0.0",
+    "com.unity.modules.uielements": "1.0.0""#
         }
-        ProjectTemplate::Empty => r#"    "com.unity.modules.jsonserialize": "1.0.0""#,
+        ProjectTemplate::Empty => {
+            r#"    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.jsonserialize": "1.0.0""#
+        }
     };
     std::fs::write(
         packages_dir.join("manifest.json"),
@@ -433,40 +474,267 @@ pub fn scaffold_project(
     )?;
 
     // 3. ProjectSettings/ProjectSettings.asset
-    let safe_name = trimmed.replace('"', "");
+    let safe_name = trimmed.replace(['"', '\n', '\r', ':'], "");
+    let product_guid = deterministic_hex_guid(&safe_name);
+    let default_behavior_mode = if matches!(
+        template,
+        ProjectTemplate::TwoDBuiltIn | ProjectTemplate::TwoDUrp
+    ) {
+        1
+    } else {
+        0
+    };
     std::fs::write(
         settings_dir.join("ProjectSettings.asset"),
         format!(
-            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 26\n  companyName: DefaultCompany\n  productName: {safe_name}\n  defaultScreenWidth: 1280\n  defaultScreenHeight: 720\n  m_ActiveColorSpace: 1\n"
+            "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!129 &1\n\
+PlayerSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 28\n\
+  productGUID: {product_guid}\n\
+  defaultScreenOrientation: 4\n\
+  companyName: DefaultCompany\n\
+  productName: {safe_name}\n\
+  bundleVersion: 0.1.0\n\
+  defaultScreenWidth: 1280\n\
+  defaultScreenHeight: 720\n\
+  defaultScreenWidthWeb: 960\n\
+  defaultScreenHeightWeb: 600\n\
+  m_ActiveColorSpace: 1\n\
+  allowedAutorotateToPortrait: 1\n\
+  allowedAutorotateToPortraitUpsideDown: 1\n\
+  allowedAutorotateToLandscapeRight: 1\n\
+  allowedAutorotateToLandscapeLeft: 1\n\
+  apiCompatibilityLevel: 6\n\
+  activeInputHandler: 0\n\
+  allowUnsafeCode: 0\n"
         ),
     )?;
 
-    // 4. TagManager.asset
+    // 4. EditorSettings.asset
     std::fs::write(
-        settings_dir.join("TagManager.asset"),
-        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!78 &1\nTagManager:\n  serializedVersion: 3\n  tags: []\n  layers:\n  - Default\n  - TransparentFX\n  - Ignore Raycast\n  - \n  - Water\n  - UI\n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  - \n  m_SortingLayers:\n  - name: Default\n    uniqueID: 0\n    locked: 0\n",
+        settings_dir.join("EditorSettings.asset"),
+        format!(
+            "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!159 &1\n\
+EditorSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 15\n\
+  m_SerializationMode: 2\n\
+  m_LineEndingsForNewScripts: 1\n\
+  m_DefaultBehaviorMode: {default_behavior_mode}\n\
+  m_SpritePackerMode: 0\n\
+  m_EnterPlayModeOptionsEnabled: 0\n\
+  m_EnterPlayModeOptions: 0\n"
+        ),
     )?;
 
-    // 5. EditorBuildSettings.asset
+    // 5. TagManager.asset
+    std::fs::write(
+        settings_dir.join("TagManager.asset"),
+        "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!78 &1\n\
+TagManager:\n\
+  serializedVersion: 3\n\
+  tags: []\n\
+  layers:\n\
+  - Default\n\
+  - TransparentFX\n\
+  - Ignore Raycast\n\
+  - \n\
+  - Water\n\
+  - UI\n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  - \n\
+  m_SortingLayers:\n\
+  - name: Default\n\
+    uniqueID: 0\n\
+    locked: 0\n\
+  m_RenderingLayers:\n\
+  - Default\n",
+    )?;
+
+    // 6. EditorBuildSettings.asset
     let scene_guid = "a1b2c3d4e5f647890123456789abcdef";
     std::fs::write(
         settings_dir.join("EditorBuildSettings.asset"),
         format!(
-            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 2\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/SampleScene.unity\n    guid: {scene_guid}\n"
+            "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!1045 &1\n\
+EditorBuildSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 2\n\
+  m_Scenes:\n\
+  - enabled: 1\n\
+    path: Assets/Scenes/SampleScene.unity\n\
+    guid: {scene_guid}\n\
+  m_configObjects: {{}}\n\
+  m_UseUCBPForAssetBundles: 0\n"
         ),
     )?;
 
-    // 6. QualitySettings.asset & GraphicsSettings.asset
+    // 7. QualitySettings.asset & GraphicsSettings.asset
     std::fs::write(
         settings_dir.join("QualitySettings.asset"),
-        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 5\n  m_CurrentQuality: 0\n  m_QualitySettings:\n  - serializedVersion: 4\n    name: High\n    pixelLightCount: 4\n    shadows: 2\n    shadowResolution: 2\n    shadowDistance: 150\n    vSyncCount: 1\n    antiAliasing: 0\n",
+        "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!47 &1\n\
+QualitySettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 5\n\
+  m_CurrentQuality: 0\n\
+  m_QualitySettings:\n\
+  - serializedVersion: 4\n\
+    name: High\n\
+    pixelLightCount: 4\n\
+    shadows: 2\n\
+    shadowResolution: 2\n\
+    shadowProjection: 1\n\
+    shadowCascades: 4\n\
+    shadowDistance: 150\n\
+    shadowNearPlaneOffset: 3\n\
+    shadowCascade2Split: 0.33333334\n\
+    shadowCascade4Split: {x: 0.06666667, y: 0.2, z: 0.46666667}\n\
+    shadowmaskMode: 0\n\
+    skinWeights: 4\n\
+    globalTextureMipmapLimit: 0\n\
+    textureMipmapLimitSettings: []\n\
+    anisotropicTextures: 1\n\
+    antiAliasing: 0\n\
+    softParticles: 1\n\
+    softVegetation: 1\n\
+    realtimeReflectionProbes: 1\n\
+    billboardsFaceCameraPosition: 1\n\
+    vSyncCount: 1\n\
+    realtimeGICPUUsage: 25\n\
+    lodBias: 1.5\n\
+    maximumLODLevel: 0\n\
+    enableLODCrossFade: 1\n\
+    customRenderPipeline: {fileID: 0}\n\
+    excludedTargetPlatforms: []\n",
     )?;
     std::fs::write(
         settings_dir.join("GraphicsSettings.asset"),
-        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!30 &1\nGraphicsSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 16\n  m_CustomRenderPipeline: {fileID: 0}\n",
+        "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!30 &1\n\
+GraphicsSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 16\n\
+  m_Deferred:\n\
+    m_Mode: 1\n\
+    m_Shader: {fileID: 69, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_DeferredReflections:\n\
+    m_Mode: 1\n\
+    m_Shader: {fileID: 74, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_ScreenSpaceShadows:\n\
+    m_Mode: 1\n\
+    m_Shader: {fileID: 64, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_DepthNormals:\n\
+    m_Mode: 1\n\
+    m_Shader: {fileID: 62, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_MotionVectors:\n\
+    m_Mode: 1\n\
+    m_Shader: {fileID: 75, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_LightHalo:\n\
+    m_Mode: 1\n\
+    m_Shader: {fileID: 105, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_LensFlare:\n\
+    m_Mode: 1\n\
+    m_Shader: {fileID: 102, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_VideoShadersIncludeMode: 2\n\
+  m_AlwaysIncludedShaders:\n\
+  - {fileID: 7, guid: 0000000000000000f000000000000000, type: 0}\n\
+  - {fileID: 15104, guid: 0000000000000000f000000000000000, type: 0}\n\
+  - {fileID: 15105, guid: 0000000000000000f000000000000000, type: 0}\n\
+  - {fileID: 15106, guid: 0000000000000000f000000000000000, type: 0}\n\
+  - {fileID: 10753, guid: 0000000000000000f000000000000000, type: 0}\n\
+  - {fileID: 10770, guid: 0000000000000000f000000000000000, type: 0}\n\
+  - {fileID: 10783, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_PreloadedShaders: []\n\
+  m_PreloadShadersBatchTimeLimit: -1\n\
+  m_SpritesDefaultMaterial: {fileID: 10754, guid: 0000000000000000f000000000000000, type: 0}\n\
+  m_CustomRenderPipeline: {fileID: 0}\n\
+  m_TransparencySortMode: 0\n\
+  m_TransparencySortAxis: {x: 0, y: 0, z: 1}\n\
+  m_DefaultRenderingPath: 1\n\
+  m_DefaultMobileRenderingPath: 1\n\
+  m_TierSettings: []\n\
+  m_LightmapStripping: 0\n\
+  m_FogStripping: 0\n\
+  m_InstancingStripping: 0\n\
+  m_BrgStripping: 0\n\
+  m_LightmapKeepPlain: 1\n\
+  m_LightmapKeepDirCombined: 1\n\
+  m_LightmapKeepDynamicPlain: 1\n\
+  m_LightmapKeepDynamicDirCombined: 1\n\
+  m_LightmapKeepShadowMask: 1\n\
+  m_LightmapKeepSubtractive: 1\n\
+  m_FogKeepLinear: 1\n\
+  m_FogKeepExp: 1\n\
+  m_FogKeepExp2: 1\n\
+  m_AlbedoSwatchInfos: []\n\
+  m_RenderPipelineGlobalSettingsMap: {}\n\
+  m_LightsUseLinearIntensity: 0\n\
+  m_LightsUseColorTemperature: 0\n\
+  m_LogWhenShaderIsCompiled: 0\n\
+  m_LightProbeOutsideHullStrategy: 1\n\
+  m_CameraRelativeLightCulling: 0\n\
+  m_CameraRelativeShadowCulling: 0\n",
     )?;
 
-    // 7. Assets/Scenes.meta + SampleScene.unity + SampleScene.unity.meta
+    // 8. InputManager.asset, DynamicsManager.asset, Physics2DSettings.asset, TimeManager.asset, AudioManager.asset
+    std::fs::write(
+        settings_dir.join("InputManager.asset"),
+        build_default_input_manager_yaml(),
+    )?;
+    std::fs::write(
+        settings_dir.join("DynamicsManager.asset"),
+        DEFAULT_DYNAMICS_MANAGER_YAML,
+    )?;
+    std::fs::write(
+        settings_dir.join("Physics2DSettings.asset"),
+        DEFAULT_PHYSICS_2D_SETTINGS_YAML,
+    )?;
+    std::fs::write(
+        settings_dir.join("TimeManager.asset"),
+        DEFAULT_TIME_MANAGER_YAML,
+    )?;
+    std::fs::write(
+        settings_dir.join("AudioManager.asset"),
+        DEFAULT_AUDIO_MANAGER_YAML,
+    )?;
+
+    // 9. Assets/Scenes.meta + SampleScene.unity + SampleScene.unity.meta
     std::fs::write(
         project_dir.join("Assets/Scenes.meta"),
         "fileFormatVersion: 2\nguid: 11223344556677889900aabbccddeeff\nfolderAsset: yes\nDefaultImporter:\n  userData: \n",
@@ -481,40 +749,631 @@ pub fn scaffold_project(
     Ok(project_dir)
 }
 
-fn build_sample_scene_yaml(template: ProjectTemplate) -> String {
-    let mut out = String::from(
-        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n\
---- !u!29 &1\nOcclusionCullingSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 2\n\
---- !u!104 &2\nRenderSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 10\n  m_Fog: 0\n  m_AmbientSkyColor: {r: 0.212, g: 0.227, b: 0.259, a: 1}\n  m_AmbientIntensity: 1\n\
---- !u!157 &3\nLightmapSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 13\n\
---- !u!196 &4\nNavMeshSettings:\n  serializedVersion: 2\n  m_ObjectHideFlags: 0\n",
-    );
+const DEFAULT_DYNAMICS_MANAGER_YAML: &str = "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!55 &1\n\
+PhysicsManager:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 23\n\
+  m_Gravity: {x: 0, y: -9.81, z: 0}\n\
+  m_DefaultMaterial: {fileID: 0}\n\
+  m_BounceThreshold: 2\n\
+  m_DefaultMaxDepenetrationVelocity: 10\n\
+  m_SleepThreshold: 0.005\n\
+  m_DefaultContactOffset: 0.01\n\
+  m_DefaultSolverIterations: 6\n\
+  m_DefaultSolverVelocityIterations: 1\n\
+  m_QueriesHitBackfaces: 0\n\
+  m_QueriesHitTriggers: 1\n\
+  m_EnableAdaptiveForce: 0\n\
+  m_ClothInterCollisionDistance: 0.1\n\
+  m_ClothInterCollisionStiffness: 0.2\n\
+  m_LayerCollisionMatrix: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n\
+  m_SimulationMode: 0\n\
+  m_AutoSyncTransforms: 0\n\
+  m_ReuseCollisionCallbacks: 0\n\
+  m_InvokeCollisionCallbacks: 1\n\
+  m_ClothInterCollisionSettingsToggle: 0\n\
+  m_ClothGravity: {x: 0, y: -9.81, z: 0}\n\
+  m_ContactPairsMode: 0\n\
+  m_BroadphaseType: 0\n\
+  m_WorldBounds:\n\
+    m_Center: {x: 0, y: 0, z: 0}\n\
+    m_Extent: {x: 256, y: 256, z: 256}\n\
+  m_WorldSubdivisions: 8\n\
+  m_FrictionType: 0\n\
+  m_EnableEnhancedDeterminism: 0\n\
+  m_ImprovedPatchFriction: 0\n\
+  m_GenerateOnTriggerStayEvents: 1\n\
+  m_SolverType: 0\n\
+  m_DefaultMaxAngularSpeed: 50\n\
+  m_ScratchBufferChunkCount: 4\n\
+  m_CurrentBackendId: 4072204805\n\
+  m_FastMotionThreshold: 3.4028235e+38\n\
+  m_SceneBuffersReleaseInterval: 0\n\
+  m_ReleaseSceneBuffers: 0\n\
+  m_LogVerbosity: 3\n\
+  m_IncrementalStaticBroadphase: 1\n";
 
+const DEFAULT_PHYSICS_2D_SETTINGS_YAML: &str = "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!19 &1\n\
+Physics2DSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 6\n\
+  m_Gravity: {x: 0, y: -9.81}\n\
+  m_DefaultMaterial: {fileID: 0}\n\
+  m_VelocityIterations: 8\n\
+  m_PositionIterations: 3\n\
+  m_BounceThreshold: 1\n\
+  m_MaxLinearCorrection: 0.2\n\
+  m_MaxAngularCorrection: 8\n\
+  m_MaxTranslationSpeed: 100\n\
+  m_MaxRotationSpeed: 360\n\
+  m_BaumgarteScale: 0.2\n\
+  m_BaumgarteTimeOfImpactScale: 0.75\n\
+  m_TimeToSleep: 0.5\n\
+  m_LinearSleepTolerance: 0.01\n\
+  m_AngularSleepTolerance: 2\n\
+  m_DefaultContactOffset: 0.01\n\
+  m_ContactThreshold: 0\n\
+  m_JobOptions:\n\
+    serializedVersion: 2\n\
+    useMultithreading: 0\n\
+    useConsistencySorting: 0\n\
+    m_InterpolationPosesPerJob: 100\n\
+    m_NewContactsPerJob: 30\n\
+    m_CollideContactsPerJob: 100\n\
+    m_ClearFlagsPerJob: 200\n\
+    m_ClearBodyForcesPerJob: 200\n\
+    m_SyncDiscreteFixturesPerJob: 50\n\
+    m_SyncContinuousFixturesPerJob: 50\n\
+    m_FindNearestContactsPerJob: 100\n\
+    m_UpdateTriggerContactsPerJob: 100\n\
+    m_IslandSolverCostThreshold: 100\n\
+    m_IslandSolverBodyCostScale: 1\n\
+    m_IslandSolverContactCostScale: 10\n\
+    m_IslandSolverJointCostScale: 10\n\
+    m_IslandSolverBodiesPerJob: 50\n\
+    m_IslandSolverContactsPerJob: 50\n\
+  m_SimulationMode: 0\n\
+  m_SimulationLayers:\n\
+    serializedVersion: 2\n\
+    m_Bits: 4294967295\n\
+  m_MaxSubStepCount: 4\n\
+  m_MinSubStepFPS: 30\n\
+  m_UseSubStepping: 0\n\
+  m_UseSubStepContacts: 0\n\
+  m_QueriesHitTriggers: 1\n\
+  m_QueriesStartInColliders: 1\n\
+  m_CallbacksOnDisable: 1\n\
+  m_ReuseCollisionCallbacks: 1\n\
+  m_AutoSyncTransforms: 0\n\
+  m_GizmoOptions: 10\n\
+  m_LayerCollisionMatrix: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n";
+
+const DEFAULT_TIME_MANAGER_YAML: &str = "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!5 &1\n\
+TimeManager:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 2\n\
+  Fixed Timestep:\n\
+    m_Count: 2822399\n\
+    m_Rate:\n\
+      m_Denominator: 1\n\
+      m_Numerator: 141120000\n\
+  Maximum Allowed Timestep: 0.33333334\n\
+  m_TimeScale: 1\n\
+  Maximum Particle Timestep: 0.03\n";
+
+const DEFAULT_AUDIO_MANAGER_YAML: &str = "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!11 &1\n\
+AudioManager:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 2\n\
+  m_Volume: 1\n\
+  Rolloff Scale: 1\n\
+  Doppler Factor: 1\n\
+  Default Speaker Mode: 2\n\
+  m_SampleRate: 0\n\
+  m_DSPBufferSize: 1024\n\
+  m_VirtualVoiceCount: 512\n\
+  m_RealVoiceCount: 32\n\
+  m_EnableOutputSuspension: 1\n\
+  m_SpatializerPlugin: \n\
+  m_AmbisonicDecoderPlugin: \n\
+  m_DisableAudio: 0\n\
+  m_VirtualizeEffects: 1\n\
+  m_RequestedDSPBufferSize: 0\n";
+
+fn deterministic_hex_guid(seed: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for b in seed.bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_mul(0x9e37);
+        h2 = h2.rotate_left(7).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn build_default_input_manager_yaml() -> String {
+    use std::fmt::Write as _;
+    // Standard 18 Unity 6000.0 default input axes.
+    const AXES: &[(&str, &str, &str, &str, &str, f32, f32, f32, u8, u8, u8, u8)] = &[
+        (
+            "Horizontal",
+            "left",
+            "right",
+            "a",
+            "d",
+            3.0,
+            0.001,
+            3.0,
+            1,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Vertical", "down", "up", "s", "w", 3.0, 0.001, 3.0, 1, 0, 0, 0,
+        ),
+        (
+            "Fire1",
+            "",
+            "left ctrl",
+            "",
+            "mouse 0",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Fire2", "", "left alt", "", "mouse 1", 1000.0, 0.001, 1000.0, 0, 0, 0, 0,
+        ),
+        (
+            "Fire3",
+            "",
+            "left shift",
+            "",
+            "mouse 2",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Jump", "", "space", "", "", 1000.0, 0.001, 1000.0, 0, 0, 0, 0,
+        ),
+        ("Mouse X", "", "", "", "", 0.0, 0.0, 0.1, 0, 0, 1, 0),
+        ("Mouse Y", "", "", "", "", 0.0, 0.0, 0.1, 0, 0, 1, 1),
+        (
+            "Mouse ScrollWheel",
+            "",
+            "",
+            "",
+            "",
+            0.0,
+            0.0,
+            0.1,
+            0,
+            0,
+            1,
+            2,
+        ),
+        ("Horizontal", "", "", "", "", 0.0, 0.19, 1.0, 0, 0, 2, 0),
+        ("Vertical", "", "", "", "", 0.0, 0.19, 1.0, 0, 1, 2, 1),
+        (
+            "Fire1",
+            "",
+            "joystick button 0",
+            "",
+            "",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Fire2",
+            "",
+            "joystick button 1",
+            "",
+            "",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Fire3",
+            "",
+            "joystick button 2",
+            "",
+            "",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Jump",
+            "",
+            "joystick button 3",
+            "",
+            "",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Submit",
+            "",
+            "return",
+            "",
+            "joystick button 0",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            "Submit", "", "enter", "", "space", 1000.0, 0.001, 1000.0, 0, 0, 0, 0,
+        ),
+        (
+            "Cancel",
+            "",
+            "escape",
+            "",
+            "joystick button 1",
+            1000.0,
+            0.001,
+            1000.0,
+            0,
+            0,
+            0,
+            0,
+        ),
+    ];
+    let mut out = String::from(
+        "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!13 &1\n\
+InputManager:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 2\n\
+  m_Axes:\n",
+    );
+    for &(name, neg, pos, alt_neg, alt_pos, grav, dead, sens, snap, inv, ty, axis) in AXES {
+        let _ = writeln!(out, "  - serializedVersion: 3");
+        let _ = writeln!(out, "    m_Name: {name}");
+        let _ = writeln!(out, "    descriptiveName: ");
+        let _ = writeln!(out, "    descriptiveNegativeName: ");
+        let _ = writeln!(out, "    negativeButton: {neg}");
+        let _ = writeln!(out, "    positiveButton: {pos}");
+        let _ = writeln!(out, "    altNegativeButton: {alt_neg}");
+        let _ = writeln!(out, "    altPositiveButton: {alt_pos}");
+        let _ = writeln!(out, "    gravity: {grav}");
+        let _ = writeln!(out, "    dead: {dead}");
+        let _ = writeln!(out, "    sensitivity: {sens}");
+        let _ = writeln!(out, "    snap: {snap}");
+        let _ = writeln!(out, "    invert: {inv}");
+        let _ = writeln!(out, "    type: {ty}");
+        let _ = writeln!(out, "    axis: {axis}");
+        let _ = writeln!(out, "    joyNum: 0");
+    }
+    out.push_str("  m_UsePhysicalKeys: 1\n");
+    out
+}
+
+fn build_sample_scene_yaml(template: ProjectTemplate) -> String {
     let is_2d = matches!(
         template,
         ProjectTemplate::TwoDBuiltIn | ProjectTemplate::TwoDUrp
     );
+    let is_3d = matches!(
+        template,
+        ProjectTemplate::ThreeDBuiltIn | ProjectTemplate::ThreeDUrp
+    );
+    let has_camera = !matches!(template, ProjectTemplate::Empty);
     let ortho_flag = if is_2d { 1 } else { 0 };
+    let clear_flags = if is_2d { 2 } else { 1 };
     let cam_y = if is_2d { 0.0 } else { 1.0 };
+    let skybox_ref = if is_3d {
+        "{fileID: 10304, guid: 0000000000000000f000000000000000, type: 0}"
+    } else {
+        "{fileID: 0}"
+    };
+    let sun_ref = if is_3d {
+        "{fileID: 2002}"
+    } else {
+        "{fileID: 0}"
+    };
 
-    if !matches!(template, ProjectTemplate::Empty) {
+    let mut out = format!(
+        "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!29 &1\n\
+OcclusionCullingSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 2\n\
+  m_OcclusionBakeSettings:\n\
+    smallestOccluder: 5\n\
+    smallestHole: 0.25\n\
+    backfaceThreshold: 100\n\
+  m_SceneGUID: 00000000000000000000000000000000\n\
+  m_OcclusionCullingData: {{fileID: 0}}\n\
+--- !u!104 &2\n\
+RenderSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 10\n\
+  m_Fog: 0\n\
+  m_FogColor: {{r: 0.5, g: 0.5, b: 0.5, a: 1}}\n\
+  m_FogMode: 3\n\
+  m_FogDensity: 0.01\n\
+  m_LinearFogStart: 0\n\
+  m_LinearFogEnd: 300\n\
+  m_AmbientSkyColor: {{r: 0.212, g: 0.227, b: 0.259, a: 1}}\n\
+  m_AmbientEquatorColor: {{r: 0.114, g: 0.125, b: 0.133, a: 1}}\n\
+  m_AmbientGroundColor: {{r: 0.047, g: 0.043, b: 0.035, a: 1}}\n\
+  m_AmbientIntensity: 1\n\
+  m_AmbientMode: 0\n\
+  m_SubtractiveShadowColor: {{r: 0.42, g: 0.478, b: 0.627, a: 1}}\n\
+  m_SkyboxMaterial: {skybox_ref}\n\
+  m_HaloStrength: 0.5\n\
+  m_FlareStrength: 1\n\
+  m_FlareFadeSpeed: 3\n\
+  m_HaloTexture: {{fileID: 0}}\n\
+  m_SpotCookie: {{fileID: 10001, guid: 0000000000000000e000000000000000, type: 0}}\n\
+  m_DefaultReflectionMode: 0\n\
+  m_DefaultReflectionResolution: 128\n\
+  m_ReflectionBounces: 1\n\
+  m_ReflectionIntensity: 1\n\
+  m_CustomReflection: {{fileID: 0}}\n\
+  m_Sun: {sun_ref}\n\
+  m_UseRadianceAmbientProbe: 0\n\
+--- !u!157 &3\n\
+LightmapSettings:\n\
+  m_ObjectHideFlags: 0\n\
+  serializedVersion: 13\n\
+  m_BakeOnSceneLoad: 0\n\
+  m_GISettings:\n\
+    serializedVersion: 2\n\
+    m_BounceScale: 1\n\
+    m_IndirectOutputScale: 1\n\
+    m_AlbedoBoost: 1\n\
+    m_EnvironmentLightingMode: 0\n\
+    m_EnableBakedLightmaps: 1\n\
+    m_EnableRealtimeLightmaps: 0\n\
+  m_LightingDataAsset: {{fileID: 20201, guid: 0000000000000000f000000000000000, type: 0}}\n\
+  m_LightingSettings: {{fileID: 0}}\n\
+--- !u!196 &4\n\
+NavMeshSettings:\n\
+  serializedVersion: 2\n\
+  m_ObjectHideFlags: 0\n\
+  m_BuildSettings:\n\
+    serializedVersion: 3\n\
+    agentTypeID: 0\n\
+    agentRadius: 0.5\n\
+    agentHeight: 2\n\
+    agentSlope: 45\n\
+    agentClimb: 0.4\n\
+    ledgeDropHeight: 0\n\
+    maxJumpAcrossDistance: 0\n\
+    minRegionArea: 2\n\
+    manualCellSize: 0\n\
+    cellSize: 0.16666667\n\
+    manualTileSize: 0\n\
+    tileSize: 256\n\
+    buildHeightMesh: 0\n\
+    maxJobWorkers: 0\n\
+    preserveTilesOutsideBounds: 0\n\
+    debug:\n\
+      m_Flags: 0\n\
+  m_NavMeshData: {{fileID: 0}}\n"
+    );
+
+    if has_camera {
         out.push_str(&format!(
-            "--- !u!1 &1000\nGameObject:\n  m_ObjectHideFlags: 0\n  serializedVersion: 6\n  m_Component:\n  - component: {{fileID: 1001}}\n  - component: {{fileID: 1002}}\n  - component: {{fileID: 1003}}\n  m_Layer: 0\n  m_Name: Main Camera\n  m_TagString: MainCamera\n  m_IsActive: 1\n\
---- !u!4 &1001\nTransform:\n  m_ObjectHideFlags: 0\n  m_GameObject: {{fileID: 1000}}\n  serializedVersion: 2\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  m_LocalPosition: {{x: 0, y: {cam_y}, z: -10}}\n  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Children: []\n  m_Father: {{fileID: 0}}\n\
---- !u!20 &1002\nCamera:\n  m_ObjectHideFlags: 0\n  m_GameObject: {{fileID: 1000}}\n  m_Enabled: 1\n  serializedVersion: 2\n  m_ClearFlags: 1\n  m_BackGroundColor: {{r: 0.19215687, g: 0.3019608, b: 0.4745098, a: 0}}\n  orthographic: {ortho_flag}\n  orthographic size: 5\n  field of view: 60\n  near clip plane: 0.3\n  far clip plane: 1000\n\
---- !u!81 &1003\nAudioListener:\n  m_ObjectHideFlags: 0\n  m_GameObject: {{fileID: 1000}}\n  m_Enabled: 1\n"
+            "--- !u!1 &1000\n\
+GameObject:\n\
+  m_ObjectHideFlags: 0\n\
+  m_CorrespondingSourceObject: {{fileID: 0}}\n\
+  m_PrefabInstance: {{fileID: 0}}\n\
+  m_PrefabAsset: {{fileID: 0}}\n\
+  serializedVersion: 6\n\
+  m_Component:\n\
+  - component: {{fileID: 1001}}\n\
+  - component: {{fileID: 1002}}\n\
+  - component: {{fileID: 1003}}\n\
+  m_Layer: 0\n\
+  m_Name: Main Camera\n\
+  m_TagString: MainCamera\n\
+  m_Icon: {{fileID: 0}}\n\
+  m_NavMeshLayer: 0\n\
+  m_StaticEditorFlags: 0\n\
+  m_IsActive: 1\n\
+--- !u!4 &1001\n\
+Transform:\n\
+  m_ObjectHideFlags: 0\n\
+  m_CorrespondingSourceObject: {{fileID: 0}}\n\
+  m_PrefabInstance: {{fileID: 0}}\n\
+  m_PrefabAsset: {{fileID: 0}}\n\
+  m_GameObject: {{fileID: 1000}}\n\
+  serializedVersion: 2\n\
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n\
+  m_LocalPosition: {{x: 0, y: {cam_y}, z: -10}}\n\
+  m_LocalScale: {{x: 1, y: 1, z: 1}}\n\
+  m_ConstrainProportionsScale: 0\n\
+  m_Children: []\n\
+  m_Father: {{fileID: 0}}\n\
+  m_LocalEulerAnglesHint: {{x: 0, y: 0, z: 0}}\n\
+--- !u!20 &1002\n\
+Camera:\n\
+  m_ObjectHideFlags: 0\n\
+  m_CorrespondingSourceObject: {{fileID: 0}}\n\
+  m_PrefabInstance: {{fileID: 0}}\n\
+  m_PrefabAsset: {{fileID: 0}}\n\
+  m_GameObject: {{fileID: 1000}}\n\
+  m_Enabled: 1\n\
+  serializedVersion: 2\n\
+  m_ClearFlags: {clear_flags}\n\
+  m_BackGroundColor: {{r: 0.19215687, g: 0.3019608, b: 0.4745098, a: 0}}\n\
+  m_projectionMatrixMode: 1\n\
+  m_GateFitMode: 2\n\
+  m_FOVAxisMode: 0\n\
+  m_SensorSize: {{x: 36, y: 24}}\n\
+  m_LensShift: {{x: 0, y: 0}}\n\
+  m_NormalizedViewPortRect:\n\
+    serializedVersion: 2\n\
+    x: 0\n\
+    y: 0\n\
+    width: 1\n\
+    height: 1\n\
+  near clip plane: 0.3\n\
+  far clip plane: 1000\n\
+  field of view: 60\n\
+  orthographic: {ortho_flag}\n\
+  orthographic size: 5\n\
+  m_Depth: -1\n\
+  m_CullingMask:\n\
+    serializedVersion: 2\n\
+    m_Bits: 4294967295\n\
+  m_RenderingPath: -1\n\
+  m_TargetTexture: {{fileID: 0}}\n\
+  m_TargetDisplay: 0\n\
+  m_TargetEye: 3\n\
+  m_HDR: 1\n\
+  m_AllowMSAA: 1\n\
+  m_AllowDynamicResolution: 0\n\
+  m_ForceIntoRT: 0\n\
+  m_OcclusionCulling: 1\n\
+  m_StereoConvergence: 10\n\
+  m_StereoSeparation: 0.022\n\
+--- !u!81 &1003\n\
+AudioListener:\n\
+  m_ObjectHideFlags: 0\n\
+  m_CorrespondingSourceObject: {{fileID: 0}}\n\
+  m_PrefabInstance: {{fileID: 0}}\n\
+  m_PrefabAsset: {{fileID: 0}}\n\
+  m_GameObject: {{fileID: 1000}}\n\
+  m_Enabled: 1\n"
         ));
     }
 
-    if matches!(
-        template,
-        ProjectTemplate::ThreeDBuiltIn | ProjectTemplate::ThreeDUrp
-    ) {
+    if is_3d {
         out.push_str(
-            "--- !u!1 &2000\nGameObject:\n  m_ObjectHideFlags: 0\n  serializedVersion: 6\n  m_Component:\n  - component: {fileID: 2001}\n  - component: {fileID: 2002}\n  m_Layer: 0\n  m_Name: Directional Light\n  m_TagString: Untagged\n  m_IsActive: 1\n\
---- !u!4 &2001\nTransform:\n  m_ObjectHideFlags: 0\n  m_GameObject: {fileID: 2000}\n  serializedVersion: 2\n  m_LocalRotation: {x: 0.40821788, y: -0.23456968, z: 0.10938163, w: 0.8754261}\n  m_LocalPosition: {x: 0, y: 3, z: 0}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n\
---- !u!108 &2002\nLight:\n  m_ObjectHideFlags: 0\n  m_GameObject: {fileID: 2000}\n  m_Enabled: 1\n  serializedVersion: 11\n  m_Type: 1\n  m_Color: {r: 1, g: 0.95686275, b: 0.8392157, a: 1}\n  m_Intensity: 1\n",
+            "--- !u!1 &2000\n\
+GameObject:\n\
+  m_ObjectHideFlags: 0\n\
+  m_CorrespondingSourceObject: {fileID: 0}\n\
+  m_PrefabInstance: {fileID: 0}\n\
+  m_PrefabAsset: {fileID: 0}\n\
+  serializedVersion: 6\n\
+  m_Component:\n\
+  - component: {fileID: 2001}\n\
+  - component: {fileID: 2002}\n\
+  m_Layer: 0\n\
+  m_Name: Directional Light\n\
+  m_TagString: Untagged\n\
+  m_Icon: {fileID: 0}\n\
+  m_NavMeshLayer: 0\n\
+  m_StaticEditorFlags: 0\n\
+  m_IsActive: 1\n\
+--- !u!4 &2001\n\
+Transform:\n\
+  m_ObjectHideFlags: 0\n\
+  m_CorrespondingSourceObject: {fileID: 0}\n\
+  m_PrefabInstance: {fileID: 0}\n\
+  m_PrefabAsset: {fileID: 0}\n\
+  m_GameObject: {fileID: 2000}\n\
+  serializedVersion: 2\n\
+  m_LocalRotation: {x: 0.40821788, y: -0.23456968, z: 0.10938163, w: 0.8754261}\n\
+  m_LocalPosition: {x: 0, y: 3, z: 0}\n\
+  m_LocalScale: {x: 1, y: 1, z: 1}\n\
+  m_ConstrainProportionsScale: 0\n\
+  m_Children: []\n\
+  m_Father: {fileID: 0}\n\
+  m_LocalEulerAnglesHint: {x: 50, y: -30, z: 0}\n\
+--- !u!108 &2002\n\
+Light:\n\
+  m_ObjectHideFlags: 0\n\
+  m_CorrespondingSourceObject: {fileID: 0}\n\
+  m_PrefabInstance: {fileID: 0}\n\
+  m_PrefabAsset: {fileID: 0}\n\
+  m_GameObject: {fileID: 2000}\n\
+  m_Enabled: 1\n\
+  serializedVersion: 11\n\
+  m_Type: 1\n\
+  m_Color: {r: 1, g: 0.95686275, b: 0.8392157, a: 1}\n\
+  m_Intensity: 1\n\
+  m_Range: 10\n\
+  m_SpotAngle: 30\n\
+  m_InnerSpotAngle: 21.80208\n\
+  m_CookieSize: 10\n\
+  m_Shadows:\n\
+    m_Type: 2\n\
+    m_Resolution: -1\n\
+    m_CustomResolution: -1\n\
+    m_Strength: 1\n\
+    m_Bias: 0.05\n\
+    m_NormalBias: 0.4\n\
+    m_NearPlane: 0.2\n\
+    m_UseCullingMatrixOverride: 0\n\
+  m_Cookie: {fileID: 0}\n\
+  m_DrawHalo: 0\n\
+  m_Flare: {fileID: 0}\n\
+  m_RenderMode: 0\n\
+  m_CullingMask:\n\
+    serializedVersion: 2\n\
+    m_Bits: 4294967295\n\
+  m_RenderingLayerMask: 1\n\
+  m_Lightmapping: 4\n\
+  m_LightShadowCasterMode: 0\n\
+  m_BounceIntensity: 1\n\
+  m_ColorTemperature: 6570\n\
+  m_UseColorTemperature: 0\n\
+  m_BoundingSphereOverride: {x: 0, y: 0, z: 0, w: 0}\n\
+  m_UseBoundingSphereOverride: 0\n\
+  m_UseViewFrustumForShadowCasterCull: 1\n\
+  m_ShadowRadius: 0\n\
+  m_ShadowAngle: 0\n",
         );
+    }
+
+    out.push_str("--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_ObjectHideFlags: 0\n");
+    if is_3d {
+        out.push_str("  m_Roots:\n  - {fileID: 1001}\n  - {fileID: 2001}\n");
+    } else if has_camera {
+        out.push_str("  m_Roots:\n  - {fileID: 1001}\n");
+    } else {
+        out.push_str("  m_Roots: []\n");
     }
 
     out
@@ -619,28 +1478,38 @@ impl LauncherState {
 
         // Top Header Bar
         egui::Panel::top("hub_header")
-            .exact_size(44.0)
+            .exact_size(48.0)
             .frame(
                 egui::Frame::NONE
                     .fill(theme.chrome)
                     .stroke(Stroke::new(1.0, theme.border))
-                    .inner_margin(Margin::symmetric(14, 0)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(root_ui, |ui| {
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     widgets::icon_widget(ui, 16.0, IconKind::Cube, theme.text);
                     ui.label(
                         RichText::new("Unbound Hub")
-                            .size(13.5)
+                            .size(14.5)
                             .strong()
                             .color(theme.text),
                     );
+                    widgets::pill_badge(
+                        ui,
+                        theme.input,
+                        theme.text_2,
+                        theme.border,
+                        &format!("Unbound v{}", env!("CARGO_PKG_VERSION")),
+                        true,
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new("+ New Project")
-                                        .size(11.5)
+                                        .size(12.0)
                                         .strong()
                                         .color(theme.bg),
                                 )
@@ -656,7 +1525,7 @@ impl LauncherState {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Add from Disk").size(11.5).color(theme.text),
+                                    RichText::new("Add from Disk").size(12.0).color(theme.text),
                                 )
                                 .fill(theme.elevated)
                                 .stroke(Stroke::new(1.0, theme.border_strong))
@@ -673,13 +1542,13 @@ impl LauncherState {
 
         // Left Sidebar
         egui::Panel::left("hub_sidebar")
-            .exact_size(188.0)
+            .exact_size(196.0)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(theme.panel_alt)
                     .stroke(Stroke::new(1.0, theme.border))
-                    .inner_margin(Margin::same(10)),
+                    .inner_margin(Margin::same(12)),
             )
             .show(root_ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -699,16 +1568,21 @@ impl LauncherState {
                     let resp = egui::Frame::NONE
                         .fill(fill)
                         .corner_radius(theme.small_radius())
-                        .inner_margin(Margin::symmetric(10, 7))
+                        .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 widgets::icon_widget(ui, 13.0, icon, fg);
-                                ui.label(RichText::new(label).size(12.0).color(fg));
+                                ui.label(RichText::new(label).size(12.5).color(fg));
                             });
                         })
                         .response
-                        .interact(egui::Sense::click());
+                        .interact(Sense::click());
+                    if resp.hovered() && !active {
+                        ui.painter()
+                            .rect_filled(resp.rect, theme.small_radius(), theme.hover);
+                    }
                     if resp.clicked() {
                         self.section = sec;
                     }
@@ -720,7 +1594,7 @@ impl LauncherState {
             .frame(
                 egui::Frame::NONE
                     .fill(theme.panel)
-                    .inner_margin(Margin::same(18)),
+                    .inner_margin(Margin::same(22)),
             )
             .show(root_ui, |ui| {
                 if let Some(msg) = self.status_banner.clone() {
@@ -728,10 +1602,10 @@ impl LauncherState {
                         .fill(theme.panel_alt)
                         .stroke(Stroke::new(1.0, theme.border))
                         .corner_radius(theme.small_radius())
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&msg).size(11.0).color(theme.text_2));
+                                ui.label(RichText::new(&msg).size(11.5).color(theme.text_2));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -742,7 +1616,7 @@ impl LauncherState {
                                 );
                             });
                         });
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                 }
 
                 match self.section {
@@ -760,15 +1634,18 @@ impl LauncherState {
     }
 
     fn show_projects(&mut self, ui: &mut Ui, theme: &Theme) {
+        let avail_w = ui.available_width().max(240.0);
+        ui.set_max_width(avail_w);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Projects")
-                    .size(16.0)
+                    .size(18.0)
                     .strong()
                     .color(theme.text),
             );
-            ui.add_space(12.0);
-            ui.allocate_ui(vec2(260.0, 24.0), |ui| {
+            ui.add_space(14.0);
+            let search_w = (avail_w - 300.0).clamp(140.0, 280.0);
+            ui.allocate_ui(vec2(search_w, 26.0), |ui| {
                 widgets::search_field(ui, theme, &mut self.search_query, "Search projects...");
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -797,7 +1674,7 @@ impl LauncherState {
                     });
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(14.0);
 
         let needle = self.search_query.trim().to_ascii_lowercase();
         let entries: Vec<ProjectEntry> = self
@@ -820,22 +1697,28 @@ impl LauncherState {
                 .fill(theme.panel_alt)
                 .stroke(Stroke::new(1.0, theme.border))
                 .corner_radius(theme.corner_radius())
-                .inner_margin(Margin::same(28))
+                .inner_margin(Margin::same(32))
                 .show(ui, |ui| {
+                    ui.set_width((avail_w - 64.0).max(160.0));
                     ui.vertical_centered(|ui| {
+                        widgets::icon_widget(ui, 28.0, IconKind::Folder, theme.text_3);
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new("No recent projects yet")
-                                .size(14.0)
+                                .size(14.5)
                                 .strong()
                                 .color(theme.text),
                         );
                         ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "Create a new project from a template or add an existing Unity project from disk.",
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Create a new project from a template or add an existing Unity project from disk.",
+                                )
+                                .size(11.5)
+                                .color(theme.text_2),
                             )
-                            .size(11.5)
-                            .color(theme.text_2),
+                            .wrap(),
                         );
                     });
                 });
@@ -847,139 +1730,163 @@ impl LauncherState {
         let mut remove_target = None;
         let mut reveal_target = None;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for proj in &entries {
-                let exists = *self
-                    .exists_cache
-                    .entry(proj.path.clone())
-                    .or_insert_with(|| proj.exists_on_disk());
-                let card = egui::Frame::NONE
-                    .fill(theme.panel_alt)
-                    .stroke(Stroke::new(1.0, theme.border))
-                    .corner_radius(theme.corner_radius())
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // Pin toggle
-                            let pin_lbl = if proj.pinned { "*" } else { "o" };
-                            let pin_col = if proj.pinned {
-                                theme.sem_warn
-                            } else {
-                                theme.text_3
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(pin_lbl).size(13.0).color(pin_col),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Pin project")
-                                .clicked()
-                            {
-                                pin_target = Some(proj.path.clone());
-                            }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let list_w = ui.available_width().max(240.0);
+                ui.set_max_width(list_w);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for proj in &entries {
+                    let exists = *self
+                        .exists_cache
+                        .entry(proj.path.clone())
+                        .or_insert_with(|| proj.exists_on_disk());
+                    let card_inner_w = (list_w - 28.0).max(200.0);
+                    let card = egui::Frame::NONE
+                        .fill(theme.panel_alt)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(theme.corner_radius())
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_min_width(card_inner_w);
+                            ui.set_max_width(card_inner_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                // Vector star pin toggle (zero missing font glyphs)
+                                let star_resp = pin_star_button(ui, theme, proj.pinned)
+                                    .on_hover_text(if proj.pinned {
+                                        "Unpin project"
+                                    } else {
+                                        "Pin project"
+                                    });
+                                if star_resp.clicked() {
+                                    pin_target = Some(proj.path.clone());
+                                }
 
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    let title_resp = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&proj.name).size(13.0).strong().color(
-                                                if exists { theme.text } else { theme.text_3 },
-                                            ),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    );
-                                    if title_resp.clicked() && exists {
-                                        open_target = Some(proj.path.clone());
-                                    }
-                                    widgets::pill_badge(
-                                        ui,
-                                        theme.elevated,
-                                        theme.text_2,
-                                        theme.border,
-                                        &proj.render_pipeline,
-                                        true,
-                                    );
-                                    widgets::pill_badge(
-                                        ui,
-                                        theme.input,
-                                        theme.text_2,
-                                        theme.border,
-                                        &proj.unity_version,
-                                        true,
-                                    );
-                                    if !exists {
+                                let info_w = (card_inner_w - 220.0).max(120.0);
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(info_w);
+                                    ui.set_max_width(info_w);
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let title_resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&proj.name)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(if exists {
+                                                        theme.text
+                                                    } else {
+                                                        theme.text_3
+                                                    }),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        );
+                                        if title_resp.clicked() && exists {
+                                            open_target = Some(proj.path.clone());
+                                        }
                                         widgets::pill_badge(
                                             ui,
-                                            theme.sem_err_bg,
-                                            theme.sem_err,
-                                            theme.sem_err,
-                                            "Missing",
+                                            theme.elevated,
+                                            theme.text_2,
+                                            theme.border,
+                                            &proj.render_pipeline,
                                             true,
                                         );
-                                    }
+                                        if !exists {
+                                            widgets::pill_badge(
+                                                ui,
+                                                theme.sem_err_bg,
+                                                theme.sem_err,
+                                                theme.sem_err,
+                                                "Missing",
+                                                true,
+                                            );
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let rel = format_relative_time(proj.last_opened_unix);
+                                        let path_str = proj.path.display().to_string();
+                                        let meta = format!("{path_str}  ·  {rel}");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&meta).size(11.5).color(theme.text_3),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&path_str);
+                                    });
                                 });
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(proj.path.display().to_string())
-                                            .size(10.5)
-                                            .monospace()
-                                            .color(theme.text_3),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "· {}",
-                                            format_relative_time(proj.last_opened_unix)
-                                        ))
-                                        .size(10.5)
-                                        .color(theme.text_3),
-                                    );
-                                });
-                            });
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            exists,
-                                            egui::Button::new(
-                                                RichText::new("Open").size(11.5).color(theme.text),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if ui
+                                            .add_enabled(
+                                                exists,
+                                                egui::Button::new(
+                                                    RichText::new("Open")
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(theme.text),
+                                                )
+                                                .fill(theme.elevated)
+                                                .stroke(Stroke::new(1.0, theme.border_strong))
+                                                .corner_radius(theme.small_radius()),
                                             )
-                                            .fill(theme.elevated)
-                                            .stroke(Stroke::new(1.0, theme.border_strong)),
-                                        )
-                                        .clicked()
-                                    {
-                                        open_target = Some(proj.path.clone());
-                                    }
-                                    if ui.small_button("Reveal").clicked() {
-                                        reveal_target = Some(proj.path.clone());
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Remove")
-                                                    .size(11.0)
-                                                    .color(theme.text_3),
+                                            .clicked()
+                                        {
+                                            open_target = Some(proj.path.clone());
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Reveal")
+                                                        .size(11.5)
+                                                        .color(theme.text_2),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::new(1.0, theme.border))
+                                                .corner_radius(theme.small_radius()),
                                             )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        remove_target = Some(proj.path.clone());
-                                    }
-                                },
-                            );
+                                            .clicked()
+                                        {
+                                            reveal_target = Some(proj.path.clone());
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Remove")
+                                                        .size(11.5)
+                                                        .color(theme.text_3),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            remove_target = Some(proj.path.clone());
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
-                if card.response.double_clicked() && exists {
-                    open_target = Some(proj.path.clone());
+                    if card.response.hovered() {
+                        ui.painter().rect_stroke(
+                            card.response.rect,
+                            theme.corner_radius(),
+                            Stroke::new(1.0, theme.border_strong),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if card.response.double_clicked() && exists {
+                        open_target = Some(proj.path.clone());
+                    }
                 }
-            }
-        });
+            });
 
         if let Some(p) = pin_target {
             self.store.toggle_pin(&p);
@@ -1001,176 +1908,250 @@ impl LauncherState {
     }
 
     fn show_new_project(&mut self, ui: &mut Ui, theme: &Theme) {
-        ui.label(
-            RichText::new("Create New Project")
-                .size(16.0)
-                .strong()
-                .color(theme.text),
-        );
-        ui.add_space(10.0);
-
-        // Template cards grid
-        ui.label(
-            RichText::new("TEMPLATE")
-                .size(10.5)
-                .strong()
-                .color(theme.text_3),
-        );
-        ui.add_space(4.0);
-        egui::Grid::new("hub_templates")
-            .num_columns(3)
-            .spacing(vec2(10.0, 10.0))
+        egui::ScrollArea::vertical()
+            .id_salt("hub_new_project_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (idx, tpl) in ProjectTemplate::ALL.iter().copied().enumerate() {
-                    let selected = self.new_template == tpl;
-                    let fill = if selected {
-                        theme.selected_strong
-                    } else {
-                        theme.panel_alt
-                    };
-                    let stroke = Stroke::new(
-                        if selected { 1.5 } else { 1.0 },
-                        if selected {
-                            theme.sem_prefab
-                        } else {
-                            theme.border
-                        },
-                    );
-                    let resp = egui::Frame::NONE
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(theme.corner_radius())
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(210.0);
-                            ui.set_min_height(88.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(tpl.title())
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme.text),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(tpl.badge())
-                                                .size(9.5)
-                                                .monospace()
-                                                .color(theme.text_3),
-                                        );
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(tpl.description())
-                                    .size(10.5)
-                                    .color(theme.text_2),
+                let avail_w = ui.available_width().max(200.0);
+                ui.set_max_width(avail_w);
+
+                ui.label(
+                    RichText::new("Create New Project")
+                        .size(18.0)
+                        .strong()
+                        .color(theme.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Choose a project template for Unbound v{}.",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(11.5)
+                    .color(theme.text_2),
+                );
+                ui.add_space(14.0);
+
+                // Responsive template cards grid strictly inside avail_w (zero right-edge clipping)
+                ui.label(
+                    RichText::new("TEMPLATE")
+                        .size(11.0)
+                        .strong()
+                        .color(theme.text_3),
+                );
+                ui.add_space(6.0);
+
+                let cols = if avail_w >= 760.0 {
+                    3
+                } else if avail_w >= 460.0 {
+                    2
+                } else {
+                    1
+                };
+                let gap = 12.0;
+                let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                    .floor()
+                    .max(180.0);
+                let inner_w = (card_w - 24.0).max(120.0);
+
+                for (row_idx, row) in ProjectTemplate::ALL.chunks(cols).enumerate() {
+                    if row_idx > 0 {
+                        ui.add_space(gap);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &tpl in row {
+                            let selected = self.new_template == tpl;
+                            let fill = if selected {
+                                theme.selected_strong
+                            } else {
+                                theme.panel_alt
+                            };
+                            let stroke = Stroke::new(
+                                if selected { 1.5 } else { 1.0 },
+                                if selected {
+                                    theme.sem_prefab
+                                } else {
+                                    theme.border
+                                },
                             );
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        self.new_template = tpl;
-                    }
-                    if (idx + 1) % 3 == 0 {
-                        ui.end_row();
-                    }
+                            let resp = egui::Frame::NONE
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(theme.corner_radius())
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    ui.set_min_height(84.0);
+                                    ui.horizontal(|ui| {
+                                        ui.set_max_width(inner_w);
+                                        ui.label(
+                                            RichText::new(tpl.title())
+                                                .size(13.0)
+                                                .strong()
+                                                .color(theme.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (bg, fg, bd) = if selected {
+                                                    (
+                                                        theme.sem_prefab_bg,
+                                                        theme.sem_prefab,
+                                                        theme.sem_prefab,
+                                                    )
+                                                } else {
+                                                    (theme.elevated, theme.text_2, theme.border)
+                                                };
+                                                widgets::pill_badge(
+                                                    ui,
+                                                    bg,
+                                                    fg,
+                                                    bd,
+                                                    tpl.badge(),
+                                                    true,
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(tpl.description())
+                                                .size(11.5)
+                                                .color(theme.text_2),
+                                        )
+                                        .wrap(),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.hovered() && !selected {
+                                ui.painter().rect_stroke(
+                                    resp.rect,
+                                    theme.corner_radius(),
+                                    Stroke::new(1.0, theme.border_strong),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if resp.clicked() {
+                                self.new_template = tpl;
+                            }
+                        }
+                    });
                 }
-            });
 
-        ui.add_space(14.0);
-        egui::Frame::NONE
-            .fill(theme.panel_alt)
-            .stroke(Stroke::new(1.0, theme.border))
-            .corner_radius(theme.corner_radius())
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                widgets::property_row(ui, theme, "Project Name", false, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_name).desired_width(320.0));
-                });
-                ui.add_space(6.0);
-                widgets::property_row(ui, theme, "Location", false, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_location).desired_width(320.0));
-                    if ui.button("Browse...").clicked()
-                        && let Some(picked) = pick_folder_native("Select Project Parent Folder")
+                ui.add_space(18.0);
+                let form_inner_w = (avail_w - 30.0).max(160.0);
+                egui::Frame::NONE
+                    .fill(theme.panel_alt)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(theme.corner_radius())
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(form_inner_w);
+                        ui.set_max_width(form_inner_w);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        widgets::property_row(ui, theme, "Project Name", false, |ui| {
+                            let w = ui.available_width().max(100.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_name)
+                                    .desired_width(w)
+                                    .clip_text(true),
+                            );
+                        });
+                        widgets::property_row(ui, theme, "Location", false, |ui| {
+                            let w = (ui.available_width() - 84.0).max(80.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_location)
+                                    .desired_width(w)
+                                    .clip_text(true),
+                            );
+                            if ui.button("Browse...").clicked()
+                                && let Some(picked) =
+                                    pick_folder_native("Select Project Parent Folder")
+                            {
+                                self.new_location = picked.display().to_string();
+                            }
+                        });
+                        widgets::property_row(ui, theme, "Engine", false, |ui| {
+                            ui.label(
+                                RichText::new(format!("Unbound v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(12.0)
+                                    .monospace()
+                                    .color(theme.text),
+                            );
+                        });
+                        let preview_path =
+                            PathBuf::from(self.new_location.trim()).join(self.new_name.trim());
+                        let preview_str = preview_path.display().to_string();
+                        widgets::property_row(ui, theme, "Target Folder", false, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&preview_str)
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(theme.text_3),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&preview_str);
+                        });
+                    });
+
+                if let Some(err) = &self.new_error {
+                    ui.add_space(10.0);
+                    ui.colored_label(theme.sem_err, err);
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Create Project & Open")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme.bg),
+                            )
+                            .fill(theme.text)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(theme.small_radius()),
+                        )
+                        .clicked()
                     {
-                        self.new_location = picked.display().to_string();
+                        let parent = PathBuf::from(self.new_location.trim());
+                        match scaffold_project(
+                            &parent,
+                            &self.new_name,
+                            &self.new_version,
+                            self.new_template,
+                        ) {
+                            Ok(created) => {
+                                let _ = self.store.record_opened(&created);
+                                let _ = self.store.save_default();
+                                self.outcome = Some(LauncherOutcome::OpenProject(created));
+                            }
+                            Err(e) => {
+                                self.new_error = Some(e.to_string());
+                            }
+                        }
                     }
-                });
-                ui.add_space(6.0);
-                widgets::property_row(ui, theme, "Engine", false, |ui| {
-                    ui.label(
-                        RichText::new(format!("Unbound v{}", env!("CARGO_PKG_VERSION")))
-                            .size(11.5)
-                            .monospace()
-                            .color(theme.text),
-                    );
-                });
-                ui.add_space(6.0);
-                let preview_path =
-                    PathBuf::from(self.new_location.trim()).join(self.new_name.trim());
-                widgets::property_row(ui, theme, "Target Folder", false, |ui| {
-                    ui.label(
-                        RichText::new(preview_path.display().to_string())
-                            .size(10.5)
-                            .monospace()
-                            .color(theme.text_3),
-                    );
+                    if ui.button("Cancel").clicked() {
+                        self.section = HubSection::Projects;
+                    }
                 });
             });
-
-        if let Some(err) = &self.new_error {
-            ui.add_space(8.0);
-            ui.colored_label(theme.sem_err, err);
-        }
-
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Create Project & Open")
-                            .size(12.0)
-                            .strong()
-                            .color(theme.bg),
-                    )
-                    .fill(theme.text)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(theme.small_radius()),
-                )
-                .clicked()
-            {
-                let parent = PathBuf::from(self.new_location.trim());
-                match scaffold_project(
-                    &parent,
-                    &self.new_name,
-                    &self.new_version,
-                    self.new_template,
-                ) {
-                    Ok(created) => {
-                        let _ = self.store.record_opened(&created);
-                        let _ = self.store.save_default();
-                        self.outcome = Some(LauncherOutcome::OpenProject(created));
-                    }
-                    Err(e) => {
-                        self.new_error = Some(e.to_string());
-                    }
-                }
-            }
-            if ui.button("Cancel").clicked() {
-                self.section = HubSection::Projects;
-            }
-        });
     }
 
     fn show_installs(&mut self, ui: &mut Ui, theme: &Theme) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Detected Installs & Cached Releases")
-                    .size(16.0)
+                    .size(18.0)
                     .strong()
                     .color(theme.text),
             );
@@ -1234,7 +2215,7 @@ impl LauncherState {
     fn show_appearance(&mut self, ui: &mut Ui, theme: &Theme) {
         ui.label(
             RichText::new("Appearance & Themes")
-                .size(16.0)
+                .size(18.0)
                 .strong()
                 .color(theme.text),
         );
@@ -1357,6 +2338,47 @@ impl LauncherState {
             });
         self.add_modal_open = open;
     }
+}
+
+/// Crisp vector 5-point star toggle button for pinning projects (zero missing font glyphs).
+fn pin_star_button(ui: &mut Ui, theme: &Theme, pinned: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), theme.hover);
+        }
+        let c = rect.center();
+        let r_outer = 6.5_f32;
+        let r_inner = 2.9_f32;
+        let mut pts: Vec<Pos2> = Vec::with_capacity(10);
+        for i in 0..10 {
+            let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+            let r = if i % 2 == 0 { r_outer } else { r_inner };
+            pts.push(pos2(c.x + angle.cos() * r, c.y + angle.sin() * r));
+        }
+        let col = if pinned {
+            theme.sem_warn
+        } else if resp.hovered() {
+            theme.text_2
+        } else {
+            theme.text_3
+        };
+        if pinned {
+            // Paint 5 triangles from center to keep the concave star crisp and filled.
+            for i in 0..10 {
+                let next = (i + 1) % 10;
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![c, pts[i], pts[next]],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        ui.painter()
+            .add(egui::Shape::closed_line(pts, Stroke::new(1.2, col)));
+    }
+    resp
 }
 
 fn pick_folder_native(prompt: &str) -> Option<PathBuf> {
@@ -1695,7 +2717,7 @@ impl ApplicationHandler for LauncherWindowApp {
         }
         let attrs = Window::default_attributes()
             .with_title("Unbound Hub")
-            .with_inner_size(LogicalSize::new(980.0, 640.0))
+            .with_inner_size(LogicalSize::new(1160.0, 760.0))
             .with_min_inner_size(LogicalSize::new(720.0, 480.0));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -1963,12 +2985,26 @@ mod tests {
             assert!(proj.join("Assets/Scenes/SampleScene.unity.meta").is_file());
             assert!(proj.join("Packages/manifest.json").is_file());
             assert!(proj.join("ProjectSettings/ProjectVersion.txt").is_file());
+            assert!(proj.join("ProjectSettings/ProjectSettings.asset").is_file());
+            assert!(proj.join("ProjectSettings/EditorSettings.asset").is_file());
             assert!(proj.join("ProjectSettings/TagManager.asset").is_file());
             assert!(
                 proj.join("ProjectSettings/EditorBuildSettings.asset")
                     .is_file()
             );
+            assert!(
+                proj.join("ProjectSettings/GraphicsSettings.asset")
+                    .is_file()
+            );
             assert!(proj.join("ProjectSettings/QualitySettings.asset").is_file());
+            assert!(proj.join("ProjectSettings/InputManager.asset").is_file());
+            assert!(proj.join("ProjectSettings/DynamicsManager.asset").is_file());
+            assert!(
+                proj.join("ProjectSettings/Physics2DSettings.asset")
+                    .is_file()
+            );
+            assert!(proj.join("ProjectSettings/TimeManager.asset").is_file());
+            assert!(proj.join("ProjectSettings/AudioManager.asset").is_file());
             let entry = inspect_unity_project(&proj).unwrap();
             assert_eq!(entry.unity_version, "6000.0.0f1");
         }

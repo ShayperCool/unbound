@@ -71,7 +71,7 @@ pub fn paint_scene_overlays(
         );
     }
 
-    // 2. Top-left translucent tool + space + optional snap pills
+    // 2. Top-right interactive 3D Orientation Gizmo (only if viewport has room and not in 2D mode)
     let pill_bg = if theme.dark_mode {
         Color32::from_rgba_unmultiplied(12, 12, 15, 196)
     } else {
@@ -84,62 +84,12 @@ pub fn paint_scene_overlays(
         180,
     );
 
-    let mut cursor_x = vp_rect.left() + 10.0;
-    let pill_y = vp_rect.top() + 10.0;
-
-    let tool_label = format!(
-        "{} · {}",
-        state.active_tool.display_name(),
-        state.pivot_space.display_name()
-    );
-    cursor_x += paint_hud_pill(
-        &painter,
-        pos2(cursor_x, pill_y),
-        &tool_label,
-        pill_bg,
-        pill_border,
-        theme.text,
-    ) + 6.0;
-
-    if state.scene_snap_enabled {
-        let snap_label = format!("Snap {:.2}", state.scene_snap_step);
-        cursor_x += paint_hud_pill(
-            &painter,
-            pos2(cursor_x, pill_y),
-            &snap_label,
-            Color32::from_rgba_unmultiplied(
-                theme.sem_prefab.r(),
-                theme.sem_prefab.g(),
-                theme.sem_prefab.b(),
-                46,
-            ),
-            Color32::from_rgba_unmultiplied(
-                theme.sem_prefab.r(),
-                theme.sem_prefab.g(),
-                theme.sem_prefab.b(),
-                150,
-            ),
-            theme.sem_prefab,
-        ) + 6.0;
-    }
-
-    if state.scene_2d_mode {
-        let _ = paint_hud_pill(
-            &painter,
-            pos2(cursor_x, pill_y),
-            "2D",
-            pill_bg,
-            pill_border,
-            theme.text_2,
-        );
-    }
-
-    // 3. Top-right interactive 3D Orientation Gizmo (only if viewport has room)
-    if vp_rect.width() >= 140.0 && vp_rect.height() >= 130.0 {
+    if !state.scene_2d_mode && vp_rect.width() >= 140.0 && vp_rect.height() >= 130.0 {
         paint_orientation_gizmo(ui, &painter, vp_rect, state, bridge, pill_bg, pill_border);
     }
 }
 
+#[allow(dead_code)]
 fn paint_hud_pill(
     painter: &egui::Painter,
     min: Pos2,

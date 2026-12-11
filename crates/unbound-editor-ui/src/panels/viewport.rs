@@ -4,7 +4,7 @@
 use crate::{
     bridge::EditorBridge,
     panels::gizmo_overlay,
-    state::{EditorState, GameAspect, SceneShadingMode},
+    state::{EditorState, GameAspect, GamePlayFocusMode, SceneShadingMode},
     widgets::{self, IconKind},
 };
 use egui::{
@@ -17,7 +17,7 @@ use serde_json::json;
 pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
 
-    // 1. Compact Scene Subbar
+    // 1. Official Unity 6000.0 Scene View Control Bar
     egui::Frame::NONE
         .fill(theme.chrome)
         .stroke(Stroke::new(1.0, theme.border))
@@ -25,16 +25,17 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .show(ui, |ui| {
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
 
-                // Shading mode dropdown
+                // Draw Mode dropdown
+                let prev_shading = state.scene_shading;
                 egui::ComboBox::from_id_salt("scene_shading_combo")
                     .selected_text(
                         RichText::new(state.scene_shading.display_name())
                             .size(11.0)
                             .color(theme.text),
                     )
-                    .width(104.0)
+                    .width(96.0)
                     .show_ui(ui, |ui| {
                         for mode in [
                             SceneShadingMode::Shaded,
@@ -48,6 +49,16 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             );
                         }
                     });
+                if state.scene_shading != prev_shading {
+                    bridge.mutate(
+                        "editor_camera_set",
+                        json!({ "shadingMode": state.scene_shading.as_int() }),
+                        "Set Shading Mode",
+                        false,
+                        false,
+                        false,
+                    );
+                }
 
                 ui.separator();
 
@@ -57,48 +68,101 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     &theme,
                     state.scene_2d_mode,
                     "2D",
-                    "Toggle 2D orthographic front view",
+                    "Toggle 2D orthographic XY view",
                 )
                 .clicked()
                 {
                     state.scene_2d_mode = !state.scene_2d_mode;
-                    if state.scene_2d_mode {
-                        state.scene_orthographic = true;
-                        let pivot = state.scene_cam_pivot;
-                        let dx = state.scene_cam_pos[0] - pivot[0];
-                        let dy = state.scene_cam_pos[1] - pivot[1];
-                        let dz = state.scene_cam_pos[2] - pivot[2];
-                        let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(8.0);
-                        let new_pos = [pivot[0], pivot[1], pivot[2] - dist];
-                        let new_euler = [0.0, 0.0, 0.0];
-                        state.scene_cam_pos = new_pos;
-                        state.scene_cam_euler = new_euler;
-                        bridge.mutate(
-                            "editor_camera_set",
-                            json!({
-                                "orthographic": true,
-                                "position": new_pos,
-                                "eulerAngles": new_euler,
-                            }),
-                            "Enable 2D View",
-                            false,
-                            false,
-                            false,
-                        );
-                    } else {
-                        state.scene_orthographic = false;
-                        bridge.mutate(
-                            "editor_camera_set",
-                            json!({ "orthographic": false }),
-                            "Disable 2D View",
-                            false,
-                            false,
-                            false,
-                        );
-                    }
+                    state.scene_orthographic = state.scene_2d_mode;
+                    bridge.mutate(
+                        "editor_camera_set",
+                        json!({ "is2D": state.scene_2d_mode }),
+                        if state.scene_2d_mode {
+                            "Enable 2D View"
+                        } else {
+                            "Disable 2D View"
+                        },
+                        false,
+                        false,
+                        false,
+                    );
                 }
 
-                // Grid toggle
+                // Scene Lighting toggle
+                if widgets::toolbar_text_btn(
+                    ui,
+                    &theme,
+                    state.scene_lighting,
+                    "Light",
+                    "Toggle Scene View lighting",
+                )
+                .clicked()
+                {
+                    state.scene_lighting = !state.scene_lighting;
+                    bridge.mutate(
+                        "editor_camera_set",
+                        json!({ "sceneLighting": state.scene_lighting }),
+                        "Toggle Scene Lighting",
+                        false,
+                        false,
+                        false,
+                    );
+                }
+
+                // Scene Audio toggle
+                if widgets::toolbar_text_btn(
+                    ui,
+                    &theme,
+                    state.scene_audio,
+                    "Audio",
+                    "Toggle Scene View audio preview",
+                )
+                .clicked()
+                {
+                    state.scene_audio = !state.scene_audio;
+                }
+
+                // Effects (FX) dropdown
+                ui.menu_button(
+                    RichText::new("FX")
+                        .size(11.0)
+                        .color(if state.scene_effects_enabled {
+                            theme.text
+                        } else {
+                            theme.text_3
+                        }),
+                    |ui| {
+                        ui.set_min_width(170.0);
+                        ui.checkbox(&mut state.scene_effects_enabled, "Effects Enabled");
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut state.scene_effect_skybox, "Skybox")
+                            .changed()
+                        {
+                            bridge.mutate(
+                                "editor_camera_set",
+                                json!({ "showSkybox": state.scene_effect_skybox }),
+                                "Toggle Skybox",
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                        ui.checkbox(&mut state.scene_effect_fog, "Fog");
+                        ui.checkbox(&mut state.scene_effect_flares, "Flares");
+                        ui.checkbox(&mut state.scene_effect_particles, "Particle Systems");
+                        ui.checkbox(
+                            &mut state.scene_effect_animated_materials,
+                            "Animated Materials",
+                        );
+                    },
+                )
+                .response
+                .on_hover_text("Toggle Skybox, Fog, Flares, and Always Refresh");
+
+                ui.separator();
+
+                // Grid visibility toggle + Grid/Snap settings popover
                 if widgets::toolbar_icon_btn(
                     ui,
                     &theme,
@@ -120,31 +184,78 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     );
                 }
 
-                // Gizmos toggle
-                if widgets::toolbar_icon_btn(
-                    ui,
-                    &theme,
-                    state.scene_show_gizmos,
-                    false,
-                    IconKind::Gizmo,
-                    "Toggle Scene gizmos",
-                )
-                .clicked()
-                {
-                    state.scene_show_gizmos = !state.scene_show_gizmos;
-                    bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "showGizmos": state.scene_show_gizmos }),
-                        "Toggle Gizmos",
-                        false,
-                        false,
-                        false,
-                    );
-                }
-
-                // Scene Camera settings popup
                 ui.menu_button(
-                    RichText::new("Camera v").size(11.0).color(theme.text_2),
+                    RichText::new("Snap")
+                        .size(11.0)
+                        .color(if state.scene_snap_enabled {
+                            theme.sem_prefab
+                        } else {
+                            theme.text_2
+                        }),
+                    |ui| {
+                        ui.set_min_width(195.0);
+                        let mut changed = false;
+                        changed |= ui
+                            .checkbox(&mut state.scene_snap_enabled, "Grid Snapping (Ctrl)")
+                            .changed();
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Move").size(11.0).color(theme.text_2));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut state.scene_snap_step)
+                                        .range(0.05..=25.0)
+                                        .speed(0.05)
+                                        .max_decimals(2),
+                                )
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Rotate").size(11.0).color(theme.text_2));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut state.scene_rotate_snap_step)
+                                        .range(1.0..=90.0)
+                                        .speed(1.0)
+                                        .suffix("°")
+                                        .max_decimals(0),
+                                )
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Scale").size(11.0).color(theme.text_2));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut state.scene_scale_snap_step)
+                                        .range(0.05..=5.0)
+                                        .speed(0.05)
+                                        .max_decimals(2),
+                                )
+                                .changed();
+                        });
+                        if changed {
+                            bridge.mutate(
+                                "editor_camera_set",
+                                json!({
+                                    "snapEnabled": state.scene_snap_enabled,
+                                    "moveSnap": state.scene_snap_step,
+                                    "rotateSnap": state.scene_rotate_snap_step,
+                                    "scaleSnap": state.scene_scale_snap_step,
+                                }),
+                                "Update Grid Snap",
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                    },
+                )
+                .response
+                .on_hover_text("Incremental Grid & Snap Settings");
+
+                // Scene Camera settings popover
+                ui.menu_button(
+                    RichText::new("Camera").size(11.0).color(theme.text_2),
                     |ui| {
                         ui.set_min_width(210.0);
                         ui.label(
@@ -197,25 +308,16 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             }
                             bridge.mutate(
                                 "editor_camera_set",
-                                json!({ "orthographic": state.scene_orthographic }),
+                                json!({
+                                    "orthographic": state.scene_orthographic,
+                                    "is2D": state.scene_2d_mode,
+                                }),
                                 "Toggle Orthographic",
                                 false,
                                 false,
                                 false,
                             );
                         }
-
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut state.scene_snap_enabled, "Grid Snap");
-                            ui.add_enabled(
-                                state.scene_snap_enabled,
-                                egui::DragValue::new(&mut state.scene_snap_step)
-                                    .range(0.05..=10.0)
-                                    .speed(0.05)
-                                    .max_decimals(2),
-                            );
-                        });
 
                         ui.checkbox(
                             &mut state.scene_lock_to_selected,
@@ -232,6 +334,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             bridge.mutate(
                                 "editor_camera_set",
                                 json!({
+                                    "is2D": false,
                                     "position": state.scene_cam_pos,
                                     "eulerAngles": state.scene_cam_euler,
                                     "fov": state.scene_fov,
@@ -247,9 +350,33 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     },
                 );
 
+                // Gizmos toggle
+                if widgets::toolbar_icon_btn(
+                    ui,
+                    &theme,
+                    state.scene_show_gizmos,
+                    false,
+                    IconKind::Gizmo,
+                    "Toggle Scene gizmos",
+                )
+                .clicked()
+                {
+                    state.scene_show_gizmos = !state.scene_show_gizmos;
+                    bridge.mutate(
+                        "editor_camera_set",
+                        json!({ "showGizmos": state.scene_show_gizmos }),
+                        "Toggle Gizmos",
+                        false,
+                        false,
+                        false,
+                    );
+                }
+
                 // Right-aligned projection & FOV indicator
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let proj = if state.scene_orthographic {
+                    let proj = if state.scene_2d_mode {
+                        "2D"
+                    } else if state.scene_orthographic {
                         "Iso"
                     } else {
                         "Persp"
@@ -271,7 +398,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     ui.painter()
         .rect_filled(vp_rect, CornerRadius::ZERO, Color32::from_rgb(8, 8, 10));
 
-    if let Some(tex_id) = state.viewport_texture_id {
+    if let Some(tex_id) = state.scene_viewport_texture_id {
         egui::Image::new((tex_id, vp_rect.size())).paint_at(ui, vp_rect);
     } else {
         paint_empty_viewport(
@@ -279,7 +406,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             vp_rect,
             &theme,
             "Scene View",
-            "Waiting for GPU frame...",
+            "Waiting for Scene Camera frame...",
         );
     }
 
@@ -368,10 +495,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
 /// Renders the Game viewport tab with aspect-ratio fitting/letterboxing, scale slider,
 /// audio mute toggle, and optional Unity-style translucent Stats card.
-pub fn show_game(ui: &mut Ui, state: &mut EditorState, _bridge: &EditorBridge) {
+pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
 
-    // 1. Compact Game Subbar
+    // 1. Official Unity 6000.0 Game View Control Bar
     egui::Frame::NONE
         .fill(theme.chrome)
         .stroke(Stroke::new(1.0, theme.border))
@@ -379,16 +506,45 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, _bridge: &EditorBridge) {
         .show(ui, |ui| {
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Aspect dropdown
+                // Display 1..8 dropdown
+                let prev_display = state.game_display;
+                egui::ComboBox::from_id_salt("game_display_combo")
+                    .selected_text(
+                        RichText::new(format!("Display {}", state.game_display + 1))
+                            .size(11.0)
+                            .color(theme.text),
+                    )
+                    .width(74.0)
+                    .show_ui(ui, |ui| {
+                        for d in 0..8u8 {
+                            ui.selectable_value(
+                                &mut state.game_display,
+                                d,
+                                format!("Display {}", d + 1),
+                            );
+                        }
+                    });
+                if state.game_display != prev_display {
+                    bridge.mutate(
+                        "editor_camera_set",
+                        json!({ "gameViewDisplay": state.game_display }),
+                        "Set Game Display",
+                        false,
+                        false,
+                        false,
+                    );
+                }
+
+                // Aspect / Resolution dropdown
                 egui::ComboBox::from_id_salt("game_aspect_combo")
                     .selected_text(
                         RichText::new(state.game_aspect.display_name())
                             .size(11.0)
                             .color(theme.text),
                     )
-                    .width(96.0)
+                    .width(92.0)
                     .show_ui(ui, |ui| {
                         for aspect in GameAspect::ALL {
                             ui.selectable_value(
@@ -409,8 +565,28 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, _bridge: &EditorBridge) {
                         .max_decimals(2),
                 );
 
-                // Right-aligned Mute Audio & Stats toggles
+                // Right-aligned Play Mode, Mute Audio, Stats, Gizmos
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::toolbar_text_btn(
+                        ui,
+                        &theme,
+                        state.game_show_gizmos,
+                        "Gizmos",
+                        "Toggle Gizmos in Game View",
+                    )
+                    .clicked()
+                    {
+                        state.game_show_gizmos = !state.game_show_gizmos;
+                        bridge.mutate(
+                            "editor_camera_set",
+                            json!({ "gameViewGizmos": state.game_show_gizmos }),
+                            "Toggle Game Gizmos",
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+
                     if widgets::toolbar_text_btn(
                         ui,
                         &theme,
@@ -433,7 +609,32 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, _bridge: &EditorBridge) {
                     .clicked()
                     {
                         state.game_mute_audio = !state.game_mute_audio;
+                        bridge.mutate(
+                            "editor_camera_set",
+                            json!({ "muteAudio": state.game_mute_audio }),
+                            "Toggle Mute Audio",
+                            false,
+                            false,
+                            false,
+                        );
                     }
+
+                    egui::ComboBox::from_id_salt("game_play_focus_combo")
+                        .selected_text(
+                            RichText::new(state.game_play_mode.display_name())
+                                .size(11.0)
+                                .color(theme.text),
+                        )
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for mode in GamePlayFocusMode::ALL {
+                                ui.selectable_value(
+                                    &mut state.game_play_mode,
+                                    mode,
+                                    mode.display_name(),
+                                );
+                            }
+                        });
                 });
             });
         });
@@ -448,7 +649,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, _bridge: &EditorBridge) {
     let target_rect = compute_game_rect(avail_rect, state.game_aspect, state.game_scale);
     let clipped_painter = ui.painter().with_clip_rect(avail_rect);
 
-    if let Some(tex_id) = state.viewport_texture_id {
+    if let Some(tex_id) = state.game_viewport_texture_id {
         clipped_painter.image(
             tex_id,
             target_rect,
@@ -459,7 +660,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, _bridge: &EditorBridge) {
         let subtitle = if state.status.is_playing {
             "Waiting for camera output..."
         } else {
-            "Press Play to run simulation"
+            "Press Play or focus Game tab to render active camera"
         };
         paint_empty_viewport(
             ui,
@@ -566,8 +767,8 @@ fn paint_empty_viewport(
 }
 
 fn paint_game_stats_overlay(ui: &Ui, avail_rect: Rect, target_rect: Rect, state: &EditorState) {
-    let card_w = 216.0;
-    let card_h = 152.0;
+    let card_w = 236.0;
+    let card_h = 186.0;
     if avail_rect.width() < card_w + 20.0 || avail_rect.height() < card_h + 20.0 {
         return;
     }
@@ -579,7 +780,7 @@ fn paint_game_stats_overlay(ui: &Ui, avail_rect: Rect, target_rect: Rect, state:
     );
     let painter = ui.painter().with_clip_rect(avail_rect);
 
-    let bg = Color32::from_rgba_unmultiplied(12, 13, 18, 212);
+    let bg = Color32::from_rgba_unmultiplied(12, 13, 18, 218);
     let border = Color32::from_rgba_unmultiplied(
         theme.border_strong.r(),
         theme.border_strong.g(),
@@ -610,38 +811,43 @@ fn paint_game_stats_overlay(ui: &Ui, avail_rect: Rect, target_rect: Rect, state:
         Stroke::new(1.0, Color32::from_white_alpha(28)),
     );
 
-    let stats = &state.runtime_stats_raw;
-    let draw_calls = stats
-        .get("rendering")
-        .and_then(|r| r.get("drawCalls"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let set_pass = stats
-        .get("rendering")
-        .and_then(|r| r.get("setPassCalls"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let triangles = stats
-        .get("rendering")
-        .and_then(|r| r.get("triangles"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let native =
+        if state.native_game_stats.draw_calls > 0 || state.native_game_stats.render_passes > 0 {
+            state.native_game_stats
+        } else {
+            state.native_render_stats
+        };
+    let screen_w = state
+        .game_viewport_texture_size
+        .0
+        .max(target_rect.width().round() as u32);
+    let screen_h = state
+        .game_viewport_texture_size
+        .1
+        .max(target_rect.height().round() as u32);
 
     let rows = [
-        ("FPS", format!("{:.1}", state.fps_smoothed)),
-        ("Frame", format!("{:.2} ms", state.frame_ms_smoothed)),
-        ("UI", format!("{:.2} ms", state.ui_ms_smoothed)),
-        ("Draw Calls", draw_calls.to_string()),
-        ("SetPass", set_pass.to_string()),
-        ("Triangles", format_compact_count(triangles)),
         (
-            "Screen",
+            "FPS",
             format!(
-                "{}x{}",
-                target_rect.width().round() as u32,
-                target_rect.height().round() as u32
+                "{:.1} ({:.1} ms)",
+                state.fps_smoothed, state.frame_ms_smoothed
             ),
         ),
+        ("CPU main", format!("{:.2} ms", native.main_thread_ms)),
+        ("CPU render", format!("{:.2} ms", native.render_thread_ms)),
+        ("Batches", native.batches.to_string()),
+        ("SetPass calls", native.set_pass_calls.to_string()),
+        ("Tris", format_compact_count(native.triangles)),
+        ("Verts", format_compact_count(native.vertices)),
+        (
+            "Shadow casters",
+            format!(
+                "{} ({} passes)",
+                native.shadow_caster_draws, native.shadow_passes
+            ),
+        ),
+        ("Screen", format!("{screen_w}x{screen_h}")),
     ];
 
     let mut y = card.top() + 36.0;

@@ -32,6 +32,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .inner_margin(Margin::symmetric(6, 3)),
         )
         .show(ui, |ui| {
+            let subbar_w = ui.available_width().max(1.0);
+            ui.set_max_width(subbar_w);
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -116,15 +118,23 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         state.console_show_info = !state.console_show_info;
                     }
 
-                    // Search box fills remaining width cleanly.
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        widgets::search_field(
-                            ui,
-                            &theme,
-                            &mut state.console_search,
-                            "Search Console...",
+                    // Search box fills remaining width cleanly without widening the pane.
+                    let rem_w = ui.available_width();
+                    if rem_w >= 72.0 {
+                        ui.allocate_ui_with_layout(
+                            vec2(rem_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(rem_w);
+                                widgets::search_field(
+                                    ui,
+                                    &theme,
+                                    &mut state.console_search,
+                                    "Search Console...",
+                                );
+                            },
                         );
-                    });
+                    }
                 });
             });
         });
@@ -136,6 +146,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .cloned();
 
     let mut copy_toast = false;
+    let mut clicked_frame: Option<(String, Option<u32>)> = None;
     egui::Panel::bottom(ui.scope_id().with("console_detail_pane"))
         .resizable(true)
         .default_size(112.0)
@@ -194,29 +205,73 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     .id_salt("console_detail_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let mut detail_text = entry.message.clone();
+                        let detail_w = ui.available_width().max(80.0);
+                        ui.set_max_width(detail_w);
+                        let mut msg_text = entry.message.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut msg_text)
+                                .font(FontId::monospace(11.0))
+                                .frame(egui::Frame::NONE)
+                                .desired_width(detail_w)
+                                .desired_rows(1)
+                                .interactive(true),
+                        );
                         if let Some(st) = entry.stack_trace.as_deref()
                             && !st.trim().is_empty()
                         {
-                            detail_text.push_str("\n\n");
-                            detail_text.push_str(st);
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+                            for line in st.lines() {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if let Some(frame) = parse_stack_frame_location(trimmed) {
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(trimmed)
+                                                    .font(FontId::monospace(10.5))
+                                                    .color(theme.sem_prefab)
+                                                    .underline(),
+                                            )
+                                            .wrap()
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "Open {}:{}\nClick to locate in Project Browser",
+                                            frame.path,
+                                            frame.line.unwrap_or(1)
+                                        ));
+                                    if resp.clicked() {
+                                        clicked_frame = Some((frame.path, frame.line));
+                                    }
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(trimmed)
+                                                .font(FontId::monospace(10.5))
+                                                .color(theme.text_2),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
                         }
-                        ui.add(
-                            egui::TextEdit::multiline(&mut detail_text)
-                                .font(FontId::monospace(11.0))
-                                .frame(egui::Frame::NONE)
-                                .desired_width(f32::INFINITY)
-                                .interactive(true),
-                        );
                     });
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "Select a console entry to inspect details and stack trace",
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Select a console entry to inspect details and stack trace",
+                            )
+                            .size(11.0)
+                            .color(theme.text_3),
                         )
-                        .size(11.0)
-                        .color(theme.text_3),
+                        .wrap(),
                     );
                 });
             }
@@ -224,6 +279,27 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     if copy_toast {
         state.toast("Copied log entry to clipboard");
+    }
+    if let Some((path, line)) = clicked_frame {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            state.project_current_folder = parent.to_string();
+            let mut cur = String::new();
+            for seg in parent.split('/') {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(seg);
+                state.project_expanded_folders.insert(cur.clone());
+            }
+        }
+        state.selected_asset_path = Some(path.clone());
+        state.inspector_dirty = true;
+        state.open_tab(crate::layout::EditorTab::Project);
+        let loc = match line {
+            Some(l) => format!("{path}:{l}"),
+            None => path,
+        };
+        state.toast(format!("Located {loc}"));
     }
 
     // 3. Build filtered (and optionally collapsed) view of console entries.
@@ -258,6 +334,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show_rows(ui, LOG_ROW_H, display_rows.len(), |ui, range| {
+                    let list_w = ui.available_width().max(1.0);
+                    ui.set_max_width(list_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for idx in range {
                         let row = &display_rows[idx];
@@ -347,7 +425,8 @@ fn paint_log_row(
     let avail_w = ui.available_width().max(1.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, LOG_ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
+        let row_clip = rect.intersect(ui.clip_rect());
+        let painter = ui.painter().with_clip_rect(row_clip);
         if is_selected {
             painter.rect_filled(rect, CornerRadius::ZERO, theme.selected_strong);
         } else if resp.hovered() {
@@ -359,11 +438,11 @@ fn paint_log_row(
         let (icon, icon_col, _) = level_visuals(row.entry.level, theme);
         let icon_rect =
             Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
-        widgets::paint_icon(painter, icon_rect, icon, icon_col);
+        widgets::paint_icon(&painter, icon_rect, icon, icon_col);
 
         // Timestamp
         let ts = format_timestamp(row.entry.timestamp_ms);
-        let ts_galley = painter.layout_no_wrap(ts, FontId::monospace(10.0), theme.text_3);
+        let ts_galley = painter.layout_no_wrap(ts, FontId::monospace(10.5), theme.text_3);
         let ts_x = icon_rect.right() + 7.0;
         painter.galley(
             pos2(ts_x, rect.center().y - ts_galley.size().y * 0.5),
@@ -400,30 +479,45 @@ fn paint_log_row(
             right_edge = pill_rect.left() - 6.0;
         }
 
-        // First line of message
+        // First line of message, strictly truncated with ellipsis to available row width.
         let msg_left = ts_x + ts_galley.size().x + 7.0;
-        let msg_rect = Rect::from_min_max(
-            pos2(msg_left, rect.top()),
-            pos2(right_edge.max(msg_left + 16.0), rect.bottom()),
-        );
-        let first_line = row
-            .entry
-            .message
-            .lines()
-            .next()
-            .unwrap_or(row.entry.message.as_str());
-        let msg_col = match row.entry.level {
-            ConsoleLevel::Error | ConsoleLevel::Assert | ConsoleLevel::Exception => theme.sem_err,
-            ConsoleLevel::Warning => theme.sem_warn,
-            ConsoleLevel::Log => theme.text,
-        };
-        let msg_galley =
-            painter.layout_no_wrap(first_line.to_string(), FontId::proportional(11.5), msg_col);
-        painter.with_clip_rect(msg_rect).galley(
-            pos2(msg_rect.left(), rect.center().y - msg_galley.size().y * 0.5),
-            msg_galley,
-            msg_col,
-        );
+        let msg_w = (right_edge - msg_left).max(0.0);
+        if msg_w >= 8.0 {
+            let msg_rect = Rect::from_min_max(
+                pos2(msg_left, rect.top()),
+                pos2(msg_left + msg_w, rect.bottom()),
+            );
+            let first_line = row
+                .entry
+                .message
+                .lines()
+                .next()
+                .unwrap_or(row.entry.message.as_str());
+            let capped = truncate_str_bytes(first_line, 512);
+            let msg_col = match row.entry.level {
+                ConsoleLevel::Error | ConsoleLevel::Assert | ConsoleLevel::Exception => {
+                    theme.sem_err
+                }
+                ConsoleLevel::Warning => theme.sem_warn,
+                ConsoleLevel::Log => theme.text,
+            };
+            let mut job = egui::text::LayoutJob::single_section(
+                capped.to_owned(),
+                egui::TextFormat::simple(FontId::proportional(11.5), msg_col),
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: msg_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let msg_galley = painter.layout_job(job);
+            painter.with_clip_rect(msg_rect.intersect(row_clip)).galley(
+                pos2(msg_rect.left(), rect.center().y - msg_galley.size().y * 0.5),
+                msg_galley,
+                msg_col,
+            );
+        }
     }
     resp
 }
@@ -498,10 +592,93 @@ fn format_count(n: usize) -> String {
     }
 }
 
+fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn format_timestamp(timestamp_ms: u64) -> String {
     let total_secs = timestamp_ms / 1000;
     let hours = (total_secs / 3600) % 24;
     let mins = (total_secs / 60) % 60;
     let secs = total_secs % 60;
     format!("[{hours:02}:{mins:02}:{secs:02}]")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StackFrameLocation {
+    path: String,
+    line: Option<u32>,
+}
+
+/// Parses Unity / .NET stack trace lines containing `Assets/...` or `Packages/...` file paths
+/// and optional `:line` numbers (e.g. `Foo:Bar () (at Assets/Scripts/Foo.cs:42)` or
+/// `at Foo.Bar() in /abs/path/Assets/Scripts/Foo.cs:line 42`).
+fn parse_stack_frame_location(line: &str) -> Option<StackFrameLocation> {
+    let normalized = line.replace('\\', "/");
+    let start = normalized
+        .find("Assets/")
+        .or_else(|| normalized.find("Packages/"))?;
+    let tail = &normalized[start..];
+    let end = tail
+        .find(|c: char| c == ')' || c == ']' || c == '"' || c == '\'')
+        .unwrap_or(tail.len());
+    let slice = tail[..end].trim();
+    if let Some((path_part, rest)) = slice.rsplit_once(':') {
+        let line_digits = rest
+            .trim()
+            .strip_prefix("line ")
+            .unwrap_or(rest.trim())
+            .trim();
+        if let Ok(num) = line_digits.parse::<u32>() {
+            return Some(StackFrameLocation {
+                path: path_part.trim().to_string(),
+                line: Some(num),
+            });
+        }
+    }
+    if slice.ends_with(".cs") || slice.ends_with(".shader") || slice.ends_with(".hlsl") {
+        return Some(StackFrameLocation {
+            path: slice.to_string(),
+            line: None,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_unity_and_dotnet_stack_frames() {
+        assert_eq!(
+            parse_stack_frame_location(
+                "PlayerController:Update () (at Assets/Scripts/PlayerController.cs:42)"
+            ),
+            Some(StackFrameLocation {
+                path: "Assets/Scripts/PlayerController.cs".into(),
+                line: Some(42),
+            })
+        );
+        assert_eq!(
+            parse_stack_frame_location(
+                "   at Game.Enemy.Tick() in /home/dev/proj/Assets/Scripts/Enemy.cs:line 108"
+            ),
+            Some(StackFrameLocation {
+                path: "Assets/Scripts/Enemy.cs".into(),
+                line: Some(108),
+            })
+        );
+        assert_eq!(
+            parse_stack_frame_location("UnityEngine.Debug:Log (object)"),
+            None
+        );
+    }
 }

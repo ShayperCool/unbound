@@ -846,6 +846,14 @@ pub fn show_toolbar(
                     .clicked()
                     {
                         state.pivot_mode = state.pivot_mode.toggle();
+                        bridge.mutate(
+                            "editor_camera_set",
+                            json!({ "pivotMode": state.pivot_mode.as_mcp_str() }),
+                            "Toggle Pivot Mode",
+                            false,
+                            false,
+                            false,
+                        );
                     }
                     if widgets::toolbar_text_btn(
                         ui,

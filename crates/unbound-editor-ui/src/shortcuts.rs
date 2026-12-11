@@ -28,10 +28,13 @@ pub enum ShortcutAction {
 }
 
 /// Evaluates Unity 6000.0 editor shortcuts for the current frame.
+/// When `game_owns_input` is true (Play Mode with Game View focused), single-key scene/tool
+/// shortcuts and Delete/Backspace/F2 are suppressed so gameplay receives WASD/Q/E/R/T/F/Space cleanly.
 pub fn collect_shortcuts(
     ctx: &Context,
     rmb_held: bool,
     hierarchy_focused: bool,
+    game_owns_input: bool,
 ) -> Vec<ShortcutAction> {
     let mut actions = Vec::new();
     let wants_text = ctx.egui_wants_keyboard_input();
@@ -54,12 +57,12 @@ pub fn collect_shortcuts(
             let alt = modifiers.alt;
             let ctrl = modifiers.ctrl;
 
-            // Global chord shortcuts
+            // Global chord shortcuts (always available, including during Play Mode)
             if cmd && !shift && !alt && *key == Key::K {
                 actions.push(ShortcutAction::OpenQuickSearch);
                 continue;
             }
-            if cmd && !shift && !alt && *key == Key::S {
+            if cmd && !shift && !alt && *key == Key::S && !game_owns_input {
                 actions.push(ShortcutAction::SaveScene);
                 continue;
             }
@@ -75,12 +78,12 @@ pub fn collect_shortcuts(
                 actions.push(ShortcutAction::TogglePlay);
                 continue;
             }
-            if shift && !cmd && !alt && !wants_text && *key == Key::Space {
+            if shift && !cmd && !alt && !wants_text && !game_owns_input && *key == Key::Space {
                 actions.push(ShortcutAction::MaximizeHoveredTab);
                 continue;
             }
 
-            if wants_text {
+            if wants_text || game_owns_input {
                 continue;
             }
 
@@ -179,12 +182,14 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         ctx.begin_pass(raw);
-        let during_fly = collect_shortcuts(&ctx, true, false);
-        let idle = collect_shortcuts(&ctx, false, false);
+        let during_fly = collect_shortcuts(&ctx, true, false, false);
+        let during_play = collect_shortcuts(&ctx, false, false, true);
+        let idle = collect_shortcuts(&ctx, false, false, false);
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
 
         assert!(during_fly.is_empty());
+        assert!(during_play.is_empty());
         assert_eq!(idle, vec![ShortcutAction::SetTool(EditorTool::Move)]);
     }
 
@@ -199,10 +204,20 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         });
+        raw.events.push(egui::Event::Key {
+            key: Key::P,
+            physical_key: Some(Key::P),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
         ctx.begin_pass(raw);
-        let actions = collect_shortcuts(&ctx, false, false);
+        let actions = collect_shortcuts(&ctx, false, false, true);
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
-        assert_eq!(actions, vec![ShortcutAction::OpenQuickSearch]);
+        assert_eq!(
+            actions,
+            vec![ShortcutAction::OpenQuickSearch, ShortcutAction::TogglePlay]
+        );
     }
 }

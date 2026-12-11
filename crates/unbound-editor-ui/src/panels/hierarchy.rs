@@ -286,12 +286,14 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         });
 
                         if !is_collapsed {
+                            let mut scroll_to_id = state.hierarchy_scroll_to_id.take();
                             let mut ctx_tree = TreeDrawCtx {
                                 theme: &theme,
                                 query: &query,
                                 expanded: &state.hierarchy_expanded,
                                 selected: &selected_set,
                                 active_selection_id: state.active_selection_id.as_deref(),
+                                scroll_to_id: &mut scroll_to_id,
                                 rename: &mut rename_buf,
                                 active_go_drag: active_go_drag.as_deref(),
                                 active_prefab_drag: active_prefab_drag.as_deref(),
@@ -303,6 +305,9 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 actions: &mut actions,
                             };
                             draw_nodes(ui, &scene.roots, None, 0, &mut ctx_tree);
+                            if scroll_to_id.is_some() {
+                                state.hierarchy_scroll_to_id = scroll_to_id;
+                            }
                         }
                     }
 
@@ -385,6 +390,7 @@ struct TreeDrawCtx<'a> {
     expanded: &'a HashSet<String>,
     selected: &'a HashSet<&'a str>,
     active_selection_id: Option<&'a str>,
+    scroll_to_id: &'a mut Option<String>,
     rename: &'a mut Option<(String, String)>,
     active_go_drag: Option<&'a str>,
     active_prefab_drag: Option<&'a str>,
@@ -424,6 +430,10 @@ fn draw_nodes(
         let avail_w = ui.available_width().max(1.0);
         let (row_rect, row_resp) =
             ui.allocate_exact_size(vec2(avail_w, ROW_HEIGHT), Sense::click_and_drag());
+        if ctx.scroll_to_id.as_deref() == Some(node.id.as_str()) {
+            row_resp.scroll_to_me(Some(egui::Align::Center));
+            *ctx.scroll_to_id = None;
+        }
 
         let indent = 6.0 + (depth as f32) * INDENT_STEP;
         let chevron_rect = Rect::from_min_size(
