@@ -462,7 +462,21 @@ pub fn draw_serialized_prop(
     let label = pretty_prop_label(&prop.name);
     let overridden = is_path_overridden(overridden_paths, &prop.property_path);
 
-    if prop.is_array || prop.value.is_array() {
+    let is_scalar_compound = matches!(
+        prop.property_type.as_str(),
+        "Color"
+            | "Vector2"
+            | "Vector2Int"
+            | "Vector3"
+            | "Vector3Int"
+            | "Vector4"
+            | "Quaternion"
+            | "Rect"
+            | "RectInt"
+            | "Bounds"
+            | "BoundsInt"
+    );
+    if prop.is_array || (!is_scalar_compound && prop.value.is_array()) {
         draw_array_prop(
             ui,
             theme,
@@ -622,8 +636,7 @@ pub fn draw_serialized_prop(
             });
         }
         "Vector2Int" => {
-            let mut x = prop.value.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let mut y = prop.value.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let [mut x, mut y] = json_to_ivec2(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
                 let mut changed = false;
                 ui.horizontal(|ui| {
@@ -646,9 +659,7 @@ pub fn draw_serialized_prop(
             });
         }
         "Vector3Int" => {
-            let mut x = prop.value.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let mut y = prop.value.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let mut z = prop.value.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let [mut x, mut y, mut z] = json_to_ivec3(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
                 let mut changed = false;
                 ui.horizontal(|ui| {
@@ -766,16 +777,8 @@ pub fn draw_serialized_prop(
         "BoundsInt" => {
             let pos_v = prop.value.get("position").unwrap_or(&Value::Null);
             let sz_v = prop.value.get("size").unwrap_or(&Value::Null);
-            let mut pos = [
-                pos_v.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                pos_v.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                pos_v.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-            ];
-            let mut sz = [
-                sz_v.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                sz_v.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                sz_v.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-            ];
+            let mut pos = json_to_ivec3(pos_v);
+            let mut sz = json_to_ivec3(sz_v);
             let mut changed = false;
             widgets::property_row(ui, theme, &label, overridden, |ui| {
                 ui.vertical(|ui| {
@@ -1487,18 +1490,18 @@ fn draw_array_prop(
                         dirty = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("−").on_hover_text("Remove").clicked() {
+                        if ui.small_button("-").on_hover_text("Remove").clicked() {
                             remove_idx = Some(i);
                         }
                         if ui
-                            .add_enabled(i + 1 < len, egui::Button::new("▼").small())
+                            .add_enabled(i + 1 < len, egui::Button::new("Dn").small())
                             .on_hover_text("Move Down")
                             .clicked()
                         {
                             move_down = Some(i);
                         }
                         if ui
-                            .add_enabled(i > 0, egui::Button::new("▲").small())
+                            .add_enabled(i > 0, egui::Button::new("Up").small())
                             .on_hover_text("Move Up")
                             .clicked()
                         {
@@ -2189,13 +2192,39 @@ fn compact_value_preview(v: &Value) -> String {
 }
 
 fn json_to_vec2(v: &Value) -> [f32; 2] {
+    if let Some(arr) = v.as_array() {
+        return [
+            arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+        ];
+    }
     [
         v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
         v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
     ]
 }
 
+fn json_to_ivec2(v: &Value) -> [i32; 2] {
+    if let Some(arr) = v.as_array() {
+        return [
+            arr.first().and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            arr.get(1).and_then(|y| y.as_i64()).unwrap_or(0) as i32,
+        ];
+    }
+    [
+        v.get("x").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        v.get("y").and_then(|y| y.as_i64()).unwrap_or(0) as i32,
+    ]
+}
+
 fn json_to_vec3(v: &Value) -> [f32; 3] {
+    if let Some(arr) = v.as_array() {
+        return [
+            arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32,
+        ];
+    }
     [
         v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
         v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
@@ -2203,7 +2232,30 @@ fn json_to_vec3(v: &Value) -> [f32; 3] {
     ]
 }
 
+fn json_to_ivec3(v: &Value) -> [i32; 3] {
+    if let Some(arr) = v.as_array() {
+        return [
+            arr.first().and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            arr.get(1).and_then(|y| y.as_i64()).unwrap_or(0) as i32,
+            arr.get(2).and_then(|z| z.as_i64()).unwrap_or(0) as i32,
+        ];
+    }
+    [
+        v.get("x").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        v.get("y").and_then(|y| y.as_i64()).unwrap_or(0) as i32,
+        v.get("z").and_then(|z| z.as_i64()).unwrap_or(0) as i32,
+    ]
+}
+
 fn json_to_vec4(v: &Value) -> [f32; 4] {
+    if let Some(arr) = v.as_array() {
+        return [
+            arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(3).and_then(|w| w.as_f64()).unwrap_or(0.0) as f32,
+        ];
+    }
     [
         v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
         v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
@@ -2213,6 +2265,14 @@ fn json_to_vec4(v: &Value) -> [f32; 4] {
 }
 
 fn json_to_rect(v: &Value) -> [f32; 4] {
+    if let Some(arr) = v.as_array() {
+        return [
+            arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(2).and_then(|w| w.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(3).and_then(|h| h.as_f64()).unwrap_or(0.0) as f32,
+        ];
+    }
     [
         v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
         v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
@@ -2222,6 +2282,14 @@ fn json_to_rect(v: &Value) -> [f32; 4] {
 }
 
 fn json_to_rgba(v: &Value) -> [f32; 4] {
+    if let Some(arr) = v.as_array() {
+        return [
+            arr.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            arr.get(1).and_then(|g| g.as_f64()).unwrap_or(1.0) as f32,
+            arr.get(2).and_then(|b| b.as_f64()).unwrap_or(1.0) as f32,
+            arr.get(3).and_then(|a| a.as_f64()).unwrap_or(1.0) as f32,
+        ];
+    }
     [
         v.get("r").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
         v.get("g").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
@@ -2264,4 +2332,40 @@ fn extract_gradient_stops(v: &Value) -> Vec<(f32, [f32; 4])> {
             (t, rgba)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compound_value_parsers_handle_arrays_and_objects() {
+        assert_eq!(json_to_vec2(&json!([1.5, -2.25])), [1.5, -2.25]);
+        assert_eq!(json_to_vec2(&json!({"x": 3.0, "y": 4.0})), [3.0, 4.0]);
+
+        assert_eq!(json_to_ivec2(&json!([7, -9])), [7, -9]);
+        assert_eq!(json_to_ivec2(&json!({"x": 1, "y": 2})), [1, 2]);
+
+        assert_eq!(json_to_vec3(&json!([1.0, 2.0, 3.0])), [1.0, 2.0, 3.0]);
+        assert_eq!(
+            json_to_vec3(&json!({"x": -1.0, "y": 0.5, "z": 2.5})),
+            [-1.0, 0.5, 2.5]
+        );
+
+        assert_eq!(json_to_ivec3(&json!([4, 5, 6])), [4, 5, 6]);
+        assert_eq!(json_to_ivec3(&json!({"x": -1, "y": 0, "z": 2})), [-1, 0, 2]);
+
+        assert_eq!(
+            json_to_vec4(&json!([0.1, 0.2, 0.3, 0.4])),
+            [0.1, 0.2, 0.3, 0.4]
+        );
+        assert_eq!(
+            json_to_rgba(&json!([0.2, 0.4, 0.6, 0.8])),
+            [0.2, 0.4, 0.6, 0.8]
+        );
+        assert_eq!(
+            json_to_rgba(&json!({"r": 0.1, "g": 0.3, "b": 0.5, "a": 0.7})),
+            [0.1, 0.3, 0.5, 0.7]
+        );
+    }
 }

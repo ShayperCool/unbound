@@ -460,7 +460,7 @@ impl EditSession {
             }
             _ => {
                 let out = self.exec_managed_tool(&tool, &arguments);
-                if matches!(
+                let is_scene_mutation = matches!(
                     tool.as_str(),
                     "play_pause"
                         | "play_resume"
@@ -471,10 +471,7 @@ impl EditSession {
                         | "scene_save"
                         | "scene_save_as"
                         | "scene_save_all"
-                        | "editor_camera_set"
-                        | "editor_camera_focus"
                         | "editor_selection_set"
-                        | "editor_tool_set"
                         | "undo"
                         | "redo"
                         | "undo_begin_group"
@@ -513,15 +510,21 @@ impl EditSession {
                         | "prefab_override_apply"
                         | "prefab_override_revert"
                         | "prefab_unpack"
-                ) || (matches!(
-                    self.mcp.shared().phase(),
-                    SessionPhase::Play | SessionPhase::Paused
-                ) && matches!(tool.as_str(), "scene_find" | "scene_hierarchy"))
-                {
+                );
+                let is_status_sync_only =
+                    matches!(
+                        tool.as_str(),
+                        "editor_camera_set" | "editor_camera_focus" | "editor_tool_set"
+                    ) || (matches!(
+                        self.mcp.shared().phase(),
+                        SessionPhase::Play | SessionPhase::Paused
+                    ) && matches!(tool.as_str(), "scene_find" | "scene_hierarchy"));
+
+                if is_scene_mutation || is_status_sync_only {
                     self.sync_status_from_managed();
-                    if let Some(bridge) = self.gui_bridge.as_ref() {
-                        bridge.bump_mutation_revision();
-                    }
+                }
+                if is_scene_mutation && let Some(bridge) = self.gui_bridge.as_ref() {
+                    bridge.bump_mutation_revision();
                 }
                 if matches!(
                     tool.as_str(),

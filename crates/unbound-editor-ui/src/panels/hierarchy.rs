@@ -565,7 +565,7 @@ fn draw_nodes(
                 if !node.active_in_hierarchy {
                     label_col = dim_color(label_col);
                 }
-                let galley = painter.layout(
+                let galley = painter.layout_no_wrap(
                     node.name.clone(),
                     FontId::proportional(if node.has_prefab_overrides {
                         12.0
@@ -573,7 +573,6 @@ fn draw_nodes(
                         11.5
                     }),
                     label_col,
-                    text_rect.width(),
                 );
                 let text_pos = pos2(
                     text_rect.left(),
@@ -582,18 +581,12 @@ fn draw_nodes(
                 // Clip single-line label cleanly to text_rect.
                 painter
                     .with_clip_rect(text_rect)
-                    .galley(text_pos, galley, label_col);
+                    .galley(text_pos, galley.clone(), label_col);
                 // Bold visual weight reinforcement for prefab overrides.
                 if node.has_prefab_overrides {
-                    let g2 = painter.layout(
-                        node.name.clone(),
-                        FontId::proportional(12.0),
-                        label_col,
-                        text_rect.width(),
-                    );
                     painter.with_clip_rect(text_rect).galley(
                         pos2(text_pos.x + 0.45, text_pos.y),
-                        g2,
+                        galley,
                         label_col,
                     );
                 }

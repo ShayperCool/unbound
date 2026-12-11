@@ -238,8 +238,9 @@ pub fn show_theme_preferences(ui: &mut Ui, state: &mut EditorState) {
                 )
                 .changed()
             {
-                state.theme.spec.radius = radius;
-                state.theme = Theme::from_spec(state.theme.spec.clone());
+                let mut spec = (*state.theme.spec).clone();
+                spec.radius = radius;
+                state.theme = Theme::from_spec(spec);
                 state.theme_dirty = true;
             }
         });
@@ -520,7 +521,7 @@ fn show_tags_and_layers(
                         );
                     }
                     if ui
-                        .add_enabled(i + 1 < len, egui::Button::new("▼").small())
+                        .add_enabled(i + 1 < len, egui::Button::new("Dn").small())
                         .clicked()
                     {
                         let mut order: Vec<String> =
@@ -533,7 +534,7 @@ fn show_tags_and_layers(
                         );
                     }
                     if ui
-                        .add_enabled(i > 0, egui::Button::new("▲").small())
+                        .add_enabled(i > 0, egui::Button::new("Up").small())
                         .clicked()
                     {
                         let mut order: Vec<String> =
@@ -981,7 +982,7 @@ fn draw_layer_collision_matrix(
                                 ui.painter().text(
                                     box_r.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    "✓",
+                                    "x",
                                     FontId::proportional(10.5),
                                     Color32::WHITE,
                                 );
@@ -989,7 +990,7 @@ fn draw_layer_collision_matrix(
                         }
                         if resp
                             .on_hover_text(format!(
-                                "{name_a} ↔ {name_b}: {}",
+                                "{name_a} <-> {name_b}: {}",
                                 if val { "Collides" } else { "Ignored" }
                             ))
                             .clicked()

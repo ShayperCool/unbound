@@ -46,25 +46,7 @@ pub fn show_menu_bar(
     let mut show_shortcuts = ctx.data_mut(|d| d.get_temp::<bool>(shortcuts_id).unwrap_or(false));
     let mut show_about = ctx.data_mut(|d| d.get_temp::<bool>(about_id).unwrap_or(false));
 
-    let dynamic_snapshot = state.dynamic_menus.clone();
-    let mut dynamic_by_root: BTreeMap<String, Vec<DynamicMenuItem>> = BTreeMap::new();
-    for item in &dynamic_snapshot {
-        let trimmed = item.path.trim_start_matches('/');
-        let Some((root, rest)) = trimmed.split_once('/') else {
-            continue;
-        };
-        if root.eq_ignore_ascii_case("CONTEXT")
-            || root.starts_with("internal:")
-            || root.eq_ignore_ascii_case("internal")
-            || rest.is_empty()
-        {
-            continue;
-        }
-        dynamic_by_root
-            .entry(root.to_string())
-            .or_default()
-            .push(item.clone());
-    }
+    let dynamic_by_root = state.dynamic_menus_by_root.clone();
 
     let cmd = shortcuts::cmd_label();
 
@@ -238,7 +220,7 @@ pub fn show_menu_bar(
                         for preset in ThemePreset::ALL {
                             let active = state.theme.preset == Some(preset);
                             let label = if active {
-                                format!("✓ {}", preset.display_name())
+                                format!("[x] {}", preset.display_name())
                             } else {
                                 format!("   {}", preset.display_name())
                             };
@@ -628,7 +610,7 @@ pub fn show_menu_bar(
                         for preset in LayoutPreset::ALL {
                             let active = layout.active_preset == preset;
                             let label = if active {
-                                format!("✓ {}", preset.display_name())
+                                format!("[x] {}", preset.display_name())
                             } else {
                                 format!("   {}", preset.display_name())
                             };
@@ -917,7 +899,7 @@ pub fn show_toolbar(
 
                     // Layout preset dropdown
                     ui.menu_button(
-                        RichText::new(format!("{} ▼", layout.active_preset.display_name()))
+                        RichText::new(format!("{} v", layout.active_preset.display_name()))
                             .size(11.0)
                             .color(theme.text),
                         |ui| {
@@ -925,7 +907,7 @@ pub fn show_toolbar(
                             for preset in LayoutPreset::ALL {
                                 let active = layout.active_preset == preset;
                                 let label = if active {
-                                    format!("✓ {}", preset.display_name())
+                                    format!("[x] {}", preset.display_name())
                                 } else {
                                     format!("   {}", preset.display_name())
                                 };
@@ -1426,7 +1408,7 @@ fn render_menu_tree(ui: &mut Ui, node: &MenuNode, bridge: &EditorBridge) {
             }
             MenuEntry::Leaf(name, item, _) => {
                 let label = if item.checked {
-                    format!("✓ {name}")
+                    format!("[x] {name}")
                 } else {
                     name.to_string()
                 };

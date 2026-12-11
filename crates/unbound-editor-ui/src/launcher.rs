@@ -9,9 +9,10 @@ use anyhow::{Context, Result};
 use egui::{Color32, Margin, RichText, Stroke, Ui, vec2};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use winit::{
     application::ApplicationHandler,
@@ -368,7 +369,7 @@ pub fn detect_installed_editors() -> Vec<InstalledEditor> {
     found
 }
 
-/// Scaffolds a clean, valid Unity `6000.0.71f1` project at `parent_dir/name` using `template`.
+/// Scaffolds a clean, valid Unity `6000.0.0f1` project at `parent_dir/name` using `template`.
 pub fn scaffold_project(
     parent_dir: &Path,
     name: &str,
@@ -541,6 +542,7 @@ pub struct LauncherState {
     pub theme_dirty: bool,
     pub store: ProjectsStore,
     pub installs: Vec<InstalledEditor>,
+    exists_cache: HashMap<PathBuf, bool>,
     section: HubSection,
     sort_mode: SortMode,
     search_query: String,
@@ -564,6 +566,11 @@ impl LauncherState {
     pub fn new(initial_theme: ThemePreset) -> Self {
         let mut store = ProjectsStore::load_default();
         store.sort_by_recent();
+        let exists_cache = store
+            .projects
+            .iter()
+            .map(|p| (p.path.clone(), p.exists_on_disk()))
+            .collect();
         let default_loc = std::env::var("HOME")
             .ok()
             .filter(|s| !s.is_empty())
@@ -574,6 +581,7 @@ impl LauncherState {
             theme_dirty: true,
             store,
             installs: detect_installed_editors(),
+            exists_cache,
             section: HubSection::Projects,
             sort_mode: SortMode::LastOpened,
             search_query: String::new(),
@@ -591,6 +599,13 @@ impl LauncherState {
                 .to_string(),
             status_banner: None,
             outcome: None,
+        }
+    }
+
+    pub fn refresh_exists_cache(&mut self) {
+        self.exists_cache.clear();
+        for p in &self.store.projects {
+            self.exists_cache.insert(p.path.clone(), p.exists_on_disk());
         }
     }
 
@@ -835,7 +850,10 @@ impl LauncherState {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             for proj in &entries {
-                let exists = proj.exists_on_disk();
+                let exists = *self
+                    .exists_cache
+                    .entry(proj.path.clone())
+                    .or_insert_with(|| proj.exists_on_disk());
                 let card = egui::Frame::NONE
                     .fill(theme.panel_alt)
                     .stroke(Stroke::new(1.0, theme.border))
@@ -969,6 +987,7 @@ impl LauncherState {
         }
         if let Some(p) = remove_target {
             self.store.remove_path(&p);
+            self.exists_cache.remove(&p);
             let _ = self.store.save_default();
         }
         if let Some(p) = reveal_target {
@@ -1426,18 +1445,19 @@ pub struct LauncherOptions {
 /// Runs the standalone native GPU Unbound Hub window and returns the chosen project (if any).
 pub fn run_launcher(options: LauncherOptions) -> Result<Option<LauncherOutcome>> {
     let event_loop = EventLoop::new().context("creating Unbound Hub event loop")?;
+    let initial_theme = options.initial_theme;
     let mut app = LauncherWindowApp {
         options,
-        state: LauncherState::new(ThemePreset::Noir),
+        state: LauncherState::new(initial_theme),
         ctx: egui::Context::default(),
         window: None,
         winit_state: None,
         gpu: None,
         frame_count: 0,
         screenshot_saved: false,
+        next_repaint: Some(Instant::now()),
         error: None,
     };
-    app.state = LauncherState::new(app.options.initial_theme);
     event_loop
         .run_app(&mut app)
         .context("running Unbound Hub event loop")?;
@@ -1465,18 +1485,13 @@ struct LauncherWindowApp {
     gpu: Option<LauncherGpu>,
     frame_count: u32,
     screenshot_saved: bool,
+    next_repaint: Option<Instant>,
     error: Option<anyhow::Error>,
 }
 
 impl LauncherWindowApp {
     fn init_gpu(&mut self, window: Arc<Window>) -> Result<()> {
-        let backends = if cfg!(target_os = "macos") {
-            wgpu::Backends::METAL
-        } else {
-            wgpu::Backends::VULKAN | wgpu::Backends::GL
-        };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let _ = backends;
         let surface = instance
             .create_surface(window.clone())
             .context("creating Hub wgpu surface")?;
@@ -1577,9 +1592,20 @@ impl LauncherWindowApp {
             self.screenshot_saved = true;
         }
 
-        if let wgpu::CurrentSurfaceTexture::Success(frame)
-        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = gpu.surface.get_current_texture()
-        {
+        let surface_tex = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                match gpu.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(f)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(frame) = surface_tex {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1630,6 +1656,22 @@ impl LauncherWindowApp {
         for id in &full_output.textures_delta.free {
             gpu.renderer.free_texture(id);
         }
+
+        let repaint_after = full_output
+            .viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .min()
+            .unwrap_or(Duration::MAX);
+        self.next_repaint = if self.options.frames.is_some() {
+            Some(Instant::now())
+        } else if repaint_after.is_zero() {
+            Some(Instant::now())
+        } else if repaint_after < Duration::from_secs(3600) {
+            Some(Instant::now() + repaint_after)
+        } else {
+            None
+        };
 
         let finished_frames = self
             .options
@@ -1691,6 +1733,10 @@ impl ApplicationHandler for LauncherWindowApp {
                 self.window = None;
                 event_loop.exit();
             }
+            WindowEvent::Focused(true) => {
+                self.state.refresh_exists_cache();
+                self.next_repaint = Some(Instant::now());
+            }
             WindowEvent::Resized(size) => {
                 if size.width > 0
                     && size.height > 0
@@ -1700,19 +1746,32 @@ impl ApplicationHandler for LauncherWindowApp {
                     gpu.config.height = size.height;
                     gpu.surface.configure(&gpu.device, &gpu.config);
                 }
+                self.next_repaint = Some(Instant::now());
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);
             }
-            _ => {}
+            _ => {
+                self.next_repaint = Some(Instant::now());
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(w) = self.window.as_ref() {
-            w.request_redraw();
+        if let Some(deadline) = self.next_repaint {
+            let now = Instant::now();
+            if now >= deadline {
+                self.next_repaint = None;
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
-        event_loop.set_control_flow(ControlFlow::Poll);
     }
 }
 

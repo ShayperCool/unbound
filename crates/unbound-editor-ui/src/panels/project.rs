@@ -15,7 +15,7 @@ use egui::{
     pos2, vec2,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 const LIST_VIEW_THRESHOLD: f32 = 22.0;
 const TILE_PAD: f32 = 4.0;
@@ -225,8 +225,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
         });
 
-    // Build folder hierarchy from cached assets (includes inferred intermediate folders).
-    let folder_children = build_folder_tree(&state.assets);
+    // Reuse prebuilt folder hierarchy cached on `RequestTag::AssetList` (zero per-frame rebuild).
+    let folder_children = &state.project_folder_children;
 
     // 3. Left sidebar: Favorites + collapsible `Assets/` and `Packages/` folder tree.
     egui::Panel::left(ui.scope_id().with("project_sidebar"))
@@ -330,7 +330,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             &theme,
                             root,
                             0,
-                            &folder_children,
+                            folder_children,
                             &state.project_expanded_folders,
                             &state.project_current_folder,
                             &fav_set,
@@ -341,7 +341,26 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         });
 
     // 4. Right content area: inline create prompt (if open) + grid/list view of visible assets.
-    let visible_entries = collect_visible_assets(state, &folder_children);
+    let cache_id = ui.scope_id().with("project_visible_cache");
+    let cache_key = (
+        state.assets_cache_version,
+        state.project_current_folder.clone(),
+        state.project_search.clone(),
+        state.project_type_filter.clone(),
+    );
+    let visible_entries: std::sync::Arc<Vec<AssetEntry>> = ui.data_mut(|d| {
+        if let Some((prev_key, cached)) = d.get_temp::<(
+            (u64, String, String, String),
+            std::sync::Arc<Vec<AssetEntry>>,
+        )>(cache_id)
+            && prev_key == cache_key
+        {
+            return cached;
+        }
+        let fresh = std::sync::Arc::new(collect_visible_assets(state, folder_children));
+        d.insert_temp(cache_id, (cache_key, fresh.clone()));
+        fresh
+    });
     let mut new_drag_asset: Option<String> = None;
 
     egui::CentralPanel::default()
@@ -692,7 +711,7 @@ fn draw_folder_tree_node(
     theme: &Theme,
     folder_path: &str,
     depth: usize,
-    tree: &BTreeMap<String, BTreeSet<String>>,
+    tree: &BTreeMap<String, Vec<String>>,
     expanded: &HashSet<String>,
     current_folder: &str,
     favorites: &HashSet<&str>,
@@ -1215,38 +1234,9 @@ fn select_asset_for_inspector(path: &str, state: &mut EditorState, bridge: &Edit
     }
 }
 
-fn build_folder_tree(assets: &[AssetEntry]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut tree: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    tree.entry("Assets".into()).or_default();
-
-    for asset in assets {
-        let folder_path = if asset.is_folder {
-            asset.path.as_str()
-        } else {
-            asset.parent_folder.as_str()
-        };
-        if folder_path.is_empty() {
-            continue;
-        }
-        let mut cur = folder_path;
-        loop {
-            tree.entry(cur.to_string()).or_default();
-            if let Some((parent, _)) = cur.rsplit_once('/') {
-                tree.entry(parent.to_string())
-                    .or_default()
-                    .insert(cur.to_string());
-                cur = parent;
-            } else {
-                break;
-            }
-        }
-    }
-    tree
-}
-
 fn collect_visible_assets(
     state: &EditorState,
-    folder_tree: &BTreeMap<String, BTreeSet<String>>,
+    folder_tree: &BTreeMap<String, Vec<String>>,
 ) -> Vec<AssetEntry> {
     let query = state.project_search.trim().to_ascii_lowercase();
     let fav_filter = match state.project_current_folder.as_str() {

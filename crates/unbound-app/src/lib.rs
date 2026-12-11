@@ -512,6 +512,7 @@ fn run_internal(
         overlay,
         overlay_screenshot_saved: false,
         empty_keys: input::KeySet::default(),
+        mouse_only_keys: input::KeySet::default(),
         driver: Driver {
             inner: driver,
             backend,
@@ -604,6 +605,7 @@ struct App {
     overlay: Option<Box<dyn overlay::EditorOverlay>>,
     overlay_screenshot_saved: bool,
     empty_keys: input::KeySet,
+    mouse_only_keys: input::KeySet,
     driver: Driver,
     settings: RunSettings,
     pressed_keys: HashMap<KeyCode, Key>,
@@ -1457,6 +1459,7 @@ impl App {
                 }
             } else {
                 eff_mouse_buttons = 0;
+                raw_motion = Vec2::ZERO;
                 for bit in 0..MOUSE_BUTTONS.len() {
                     let code = input::MOUSE0 + bit as u16;
                     self.driver.keys.0[(code >> 3) as usize] &= !(1u8 << (code & 7));
@@ -1472,13 +1475,20 @@ impl App {
                 eff_scroll_y = 0.0;
             }
             if !routing.pass_keyboard_to_engine {
-                eff_keys_ptr = self.empty_keys.0.as_ptr();
                 eff_text_ptr = std::ptr::null();
                 eff_text_len = 0;
                 if !routing.pass_pointer_to_engine {
+                    eff_keys_ptr = self.empty_keys.0.as_ptr();
                     eff_key_events_ptr = std::ptr::null();
                     eff_key_event_count = 0;
                 } else {
+                    self.mouse_only_keys = input::KeySet::default();
+                    for bit in 0..MOUSE_BUTTONS.len() {
+                        if eff_mouse_buttons & (1 << bit) != 0 {
+                            self.mouse_only_keys.set(input::MOUSE0 + bit as u16);
+                        }
+                    }
+                    eff_keys_ptr = self.mouse_only_keys.0.as_ptr();
                     self.driver.key_events.retain(|ev| {
                         ev.key >= i32::from(input::MOUSE0) && ev.key < i32::from(input::MOUSE0) + 5
                     });
