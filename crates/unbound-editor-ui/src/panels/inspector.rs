@@ -289,7 +289,7 @@ fn show_gameobject_inspector(
 
             ui.horizontal(|ui| {
                 ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 7.;
                 let layer_w = ui
                     .painter()
                     .layout_no_wrap(
@@ -304,7 +304,8 @@ fn show_gameobject_inspector(
                         .size(crate::theme::LABEL_FONT)
                         .color(theme.text),
                 );
-                let combo_w = ((ui.available_width() - layer_w - 12.) * 0.5)
+                let combo_w = ((ui.available_width() - layer_w - 2. * ui.spacing().item_spacing.x)
+                    * 0.5)
                     .floor()
                     .max(48.);
                 egui::ComboBox::from_id_salt(("insp_tag", &go_id))
@@ -413,7 +414,7 @@ fn show_gameobject_inspector(
     }
 
     // 5. Add Component Button & Searchable Categorized Popup
-    ui.add_space(16.);
+    ui.add_space(14.);
     let add_btn_w = (ui.available_width() - 16.0).clamp(100.0, 206.0);
     ui.vertical_centered(|ui| {
         if ui
@@ -819,6 +820,10 @@ fn show_component_card(
         ui.set_min_width(card_inner_w);
         ui.set_max_width(card_inner_w);
         ui.spacing_mut().item_spacing.y = 0.;
+        // Collapsed groups have no body padding to separate their title bars.
+        if collapsed {
+            ui.add_space(2.);
+        }
         // Component Card Header
         egui::Frame::NONE
             .fill(theme.elevated)
@@ -839,16 +844,8 @@ fn show_component_card(
                     let (c_ico, c_col) = component_icon(&comp.short_name, theme);
                     widgets::icon_widget(ui, 16.0, c_ico, c_col);
 
-                    let compact = hdr_w < 284.;
-                    let title_max_w = (ui.available_width()
-                        - if has_advanced && !collapsed {
-                            if compact { 72. } else { 124. }
-                        } else if has_custom {
-                            98.0
-                        } else {
-                            52.0
-                        })
-                    .max(40.0);
+                    let title_max_w =
+                        (ui.available_width() - if has_custom { 98. } else { 52. }).max(40.);
                     let title_resp = ui
                         .allocate_ui_with_layout(
                             vec2(title_max_w, 18.0),
@@ -896,36 +893,22 @@ fn show_component_card(
                             );
                         }
 
-                        if has_advanced && !collapsed {
-                            let color = if advanced {
-                                theme.sem_prefab
-                            } else {
-                                theme.text_3
-                            };
-                            let toggle = if compact {
-                                widgets::icon_widget(ui, 16., IconKind::Settings, color)
-                                    .interact(Sense::click())
-                            } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Advanced").size(11.5).color(color),
-                                    )
-                                    .sense(Sense::click()),
-                                )
-                            };
-                            if toggle
-                                .on_hover_text(if animator {
-                                    "Advanced update, culling and state settings"
-                                } else {
-                                    "Advanced layer overrides and contact settings"
-                                })
-                                .clicked()
-                            {
-                                advanced = !advanced;
-                                ui.data_mut(|d| d.insert_temp(advanced_id, advanced));
-                            }
-                        }
                         egui::Popup::menu(&button).show(|ui| {
+                            if has_advanced {
+                                if ui
+                                    .checkbox(&mut advanced, "Advanced")
+                                    .on_hover_text(if animator {
+                                        "Advanced update, culling and state settings"
+                                    } else {
+                                        "Advanced layer overrides and contact settings"
+                                    })
+                                    .changed()
+                                {
+                                    ui.data_mut(|d| d.insert_temp(advanced_id, advanced));
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
                             if ui.button("Reset").clicked() {
                                 action_reset = true;
                                 ui.close();

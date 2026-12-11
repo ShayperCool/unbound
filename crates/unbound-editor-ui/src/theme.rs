@@ -379,6 +379,14 @@ impl Theme {
         }
     }
 
+    pub fn selected_text(&self) -> Color32 {
+        if self.dark_mode {
+            self.text.lerp_to_gamma(Color32::WHITE, 0.55)
+        } else {
+            self.text
+        }
+    }
+
     pub fn corner_radius(&self) -> CornerRadius {
         CornerRadius::same(self.radius.round() as u8)
     }

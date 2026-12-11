@@ -555,7 +555,9 @@ fn draw_nodes(
                     }
                 }
             } else {
-                let mut label_col = if node.is_prefab_instance {
+                let mut label_col = if is_active_sel {
+                    ctx.theme.selected_text()
+                } else if node.is_prefab_instance {
                     ctx.theme.sem_prefab
                 } else {
                     ctx.theme.text

@@ -807,7 +807,7 @@ pub fn show_toolbar(
 
             // ── Left Zone: Transform Tools + Pivot / Space ────────────────────────────────────
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 5.;
 
                 // Segmented Tool Group
                 toolbar_group(ui, |ui| {
@@ -887,7 +887,7 @@ pub fn show_toolbar(
 
                 // ── Right Zone: Quick Search, Layout dropdown, Theme switcher ─────────────────
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 3.;
 
                     // Compact Theme quick-switcher (Noir / Slate / Classic / Light)
                     let active_theme_name = state
@@ -1132,10 +1132,10 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                         ] {
                             let resp = ui
                                 .allocate_ui_with_layout(
-                                    vec2(50., 20.),
+                                    vec2(42., 20.),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.set_min_width(45.);
+                                        ui.set_min_width(40.);
                                         ui.label(
                                             RichText::new(if count > 999 {
                                                 "999+".into()
@@ -1166,7 +1166,7 @@ fn toolbar_group(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .corner_radius(CornerRadius::same(4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
                 content(ui);
             });

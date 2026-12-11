@@ -319,7 +319,10 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     }
 
                     ui.allocate_ui_with_layout(
-                        vec2((ui.available_width() * 0.28).clamp(120., 240.), 22.0),
+                        vec2(
+                            (ui.available_width() * 0.28).clamp(120., 240.),
+                            crate::theme::FIELD_HEIGHT,
+                        ),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             widgets::search_field(
@@ -2044,7 +2047,11 @@ fn paint_sidebar_row_with_rect(
             pos2(text_left, rect.top()),
             pos2((rect.right() - 6.0).max(text_left + 12.0), rect.bottom()),
         );
-        let text_col = theme.text;
+        let text_col = if is_selected {
+            theme.selected_text()
+        } else {
+            theme.text
+        };
         let galley = painter.layout_no_wrap(
             label.to_string(),
             FontId::proportional(crate::theme::LABEL_FONT),
@@ -2204,11 +2211,7 @@ fn paint_dense_tile(
             pos2(rect.right() - TILE_PAD, rect.bottom() - 2.0),
         );
         let label_text = display_asset_name(asset);
-        let text_col = if is_selected {
-            theme.text
-        } else {
-            theme.text_2
-        };
+        let text_col = theme.text;
         let truncated = truncate_single_line(
             painter,
             label_text,

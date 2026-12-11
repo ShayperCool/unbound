@@ -265,6 +265,16 @@ fn default_workspace() {
     ] {
         assert!(labels.iter().any(|l| l.0 == label), "missing {label}");
     }
+    let mut tile_row = None;
+    for name in [
+        "Audio", "Prefabs", "Floor", "Main", "Movement", "Player", "Walk", "Wood",
+    ] {
+        let tile = labels
+            .iter()
+            .find(|l| l.0 == name && l.1 > vp.left() && l.1 < vp.right() && l.2 > vp.bottom())
+            .unwrap_or_else(|| panic!("missing tile {name}"));
+        assert_eq!(*tile_row.get_or_insert(tile.2), tile.2, "wrapped {name}");
+    }
     if let Some(path) = std::env::var_os("UNBOUND_UI_CAPTURE").map(std::path::PathBuf::from) {
         std::fs::write(
             path.with_extension("json"),
