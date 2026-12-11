@@ -187,16 +187,17 @@ pub fn draw_transform_card(
         let card_inner_w = card_avail_w;
         ui.set_min_width(card_inner_w);
         ui.set_max_width(card_inner_w);
+        ui.spacing_mut().item_spacing.y = 0.;
         // Card Header
         egui::Frame::NONE
             .fill(theme.elevated)
-            .inner_margin(Margin::symmetric(8, 4))
+            .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
-                let hdr_w = (card_inner_w - 16.0).max(100.0);
+                let hdr_w = (card_inner_w - 20.0).max(100.0);
                 ui.set_min_width(hdr_w);
                 ui.set_max_width(hdr_w);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.;
+                    ui.spacing_mut().item_spacing.x = 6.;
                     let chev = if collapsed {
                         IconKind::ChevronRight
                     } else {
@@ -214,39 +215,36 @@ pub fn draw_transform_card(
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        widgets::icon_menu(
-                            ui,
-                            &theme,
-                            IconKind::DotsVertical,
-                            "Transform settings",
-                            false,
-                            |ui| {
-                                if ui.button("Reset").clicked() {
-                                    reset_action = Some("all");
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Reset Position").clicked() {
-                                    reset_action = Some("pos");
-                                    ui.close();
-                                }
-                                if ui.button("Reset Rotation").clicked() {
-                                    reset_action = Some("rot");
-                                    ui.close();
-                                }
-                                if ui.button("Reset Scale").clicked() {
-                                    reset_action = Some("scale");
-                                    ui.close();
-                                }
-                            },
-                        );
+                        let button =
+                            widgets::icon_widget(ui, 16., IconKind::DotsVertical, theme.text_2)
+                                .interact(Sense::click())
+                                .on_hover_text("Transform settings");
+                        egui::Popup::menu(&button).show(|ui| {
+                            if ui.button("Reset").clicked() {
+                                reset_action = Some("all");
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Reset Position").clicked() {
+                                reset_action = Some("pos");
+                                ui.close();
+                            }
+                            if ui.button("Reset Rotation").clicked() {
+                                reset_action = Some("rot");
+                                ui.close();
+                            }
+                            if ui.button("Reset Scale").clicked() {
+                                reset_action = Some("scale");
+                                ui.close();
+                            }
+                        });
                     });
                 });
             });
 
         if !collapsed {
             egui::Frame::NONE
-                .inner_margin(Margin::symmetric(10, 3))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     let body_w = (card_inner_w - 20.0).max(100.0);
                     ui.set_min_width(body_w);
@@ -527,7 +525,7 @@ pub fn draw_serialized_prop(
         "Boolean" => {
             let mut v = prop.value.as_bool().unwrap_or(false);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if ui.checkbox(&mut v, "").changed() {
+                if widgets::bool_field(ui, theme, &label, &mut v).changed() {
                     pending_commit = Some(Value::Bool(v));
                 }
             });
@@ -965,37 +963,29 @@ pub fn draw_serialized_prop(
             let display = if is_missing {
                 format!("Missing ({expected_type})")
             } else if let Some(name) = assigned_name {
-                format!("{name} ({expected_type})")
+                name.to_owned()
             } else {
                 format!("None ({expected_type})")
             };
 
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let val_w = ui.available_width().max(60.0);
-                ui.horizontal(|ui| {
-                    ui.set_max_width(val_w);
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    let w = if is_assigned { val_w - 23. } else { val_w };
-                    open_picker =
-                        widgets::object_field(ui, theme, w, &display, is_missing, is_assigned)
-                            .clicked();
-                    if is_assigned
-                        && ui
-                            .add_sized(
-                                vec2(18.0, 20.0),
-                                egui::Button::new(
-                                    RichText::new("×").size(11.0).color(theme.text_3),
-                                )
-                                .fill(theme.elevated)
-                                .stroke(Stroke::new(1.0, theme.border))
-                                .corner_radius(theme.small_radius()),
-                            )
-                            .on_hover_text("Clear Reference")
-                            .clicked()
-                    {
-                        pending_commit = Some(Value::Null);
-                    }
-                });
+                let field = widgets::object_field(
+                    ui,
+                    theme,
+                    ui.available_width(),
+                    &display,
+                    is_missing,
+                    is_assigned,
+                );
+                open_picker = field.clicked();
+                if is_assigned {
+                    field.on_hover_text(&expected_type).context_menu(|ui| {
+                        if ui.button("Clear Reference").clicked() {
+                            pending_commit = Some(Value::Null);
+                            ui.close();
+                        }
+                    });
+                }
             });
         }
         "AnimationCurve" => {

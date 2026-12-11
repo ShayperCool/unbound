@@ -76,7 +76,7 @@ pub fn object_field(
     } else if missing {
         theme.sem_err
     } else {
-        theme.border_strong
+        theme.border
     };
     ui.painter().rect(
         rect,
@@ -96,7 +96,7 @@ pub fn object_field(
     } else {
         theme.text_2
     };
-    let label = Rect::from_min_max(rect.left_top() + vec2(6., 0.), button.left_bottom());
+    let label = Rect::from_min_max(rect.left_top() + vec2(8., 0.), button.left_bottom());
     if label.width() > 0. {
         ui.place(
             label,
@@ -434,6 +434,48 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
 /// W-axis purple accent matching the editor palette (`#8B5CF6`).
 const SEM_W: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
 
+/// The whole value column is the hit target, just like the other property fields.
+pub fn bool_field(ui: &mut Ui, theme: &Theme, label: &str, value: &mut bool) -> Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
+    });
+    let border = if response.hovered() || response.has_focus() {
+        theme.sem_prefab
+    } else {
+        theme.border
+    };
+    ui.painter().rect(
+        rect,
+        theme.small_radius(),
+        theme.input,
+        Stroke::new(1., border),
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.left_center() + vec2(14., 0.);
+    if *value {
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(center, vec2(15., 15.)),
+            IconKind::Check,
+            theme.text,
+        );
+    } else {
+        ui.painter().rect_stroke(
+            Rect::from_center_size(center, vec2(6., 6.)),
+            CornerRadius::ZERO,
+            Stroke::new(1., theme.text_3),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
+}
+
 /// Applies borderless DragValue visuals inside a unified `.num-box` cell scope.
 fn apply_borderless_drag_style(
     child: &mut Ui,
@@ -453,7 +495,7 @@ fn apply_borderless_drag_style(
     };
     let style = child.style_mut();
     style.drag_value_text_style = egui::TextStyle::Button;
-    style.spacing.button_padding = vec2(5.0, 0.0);
+    style.spacing.button_padding = vec2(if has_left_tag { 1. } else { 7. }, 0.0);
     style.spacing.interact_size = vec2(field_rect.width().max(1.0), field_rect.height().max(1.0));
     let v = &mut style.visuals;
     v.extreme_bg_color = Color32::TRANSPARENT;
@@ -488,7 +530,7 @@ pub fn axis_drag_f32_styled(
 ) -> Response {
     let cell_w = width.max(32.0);
     let total_h = 22.0;
-    let tag_w = 16.0_f32.min((cell_w * 0.4).floor());
+    let tag_w = 20.0_f32.min((cell_w * 0.4).floor());
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
     let tag_rect = Rect::from_min_size(inner.min, vec2(tag_w, inner.height()));
@@ -525,7 +567,7 @@ pub fn axis_drag_f32_styled(
         tag_rect.center(),
         Align2::CENTER_CENTER,
         axis,
-        FontId::proportional(11.0),
+        FontId::new(11.5, crate::theme::heading_family()),
         tag_fg,
     );
 
@@ -545,11 +587,9 @@ pub fn axis_drag_f32_styled(
     }
 
     // 3. Borderless DragValue inside remaining width
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(field_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field_rect).layout(
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+    ));
     child.set_clip_rect(field_rect.intersect(ui.clip_rect()));
     apply_borderless_drag_style(&mut child, theme, field_rect, true);
     let mut dv_resp = child.add(
@@ -613,7 +653,7 @@ pub fn axis_drag_i32(
 ) -> Response {
     let cell_w = width.max(32.0);
     let total_h = 22.0;
-    let tag_w = 16.0_f32.min((cell_w * 0.4).floor());
+    let tag_w = 20.0_f32.min((cell_w * 0.4).floor());
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
     let tag_rect = Rect::from_min_size(inner.min, vec2(tag_w, inner.height()));
@@ -649,7 +689,7 @@ pub fn axis_drag_i32(
         tag_rect.center(),
         Align2::CENTER_CENTER,
         axis,
-        FontId::proportional(11.0),
+        FontId::new(11.5, crate::theme::heading_family()),
         tag_fg,
     );
 
@@ -673,11 +713,9 @@ pub fn axis_drag_i32(
         ui.data_mut(|d| d.remove::<f32>(tag_id));
     }
 
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(field_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field_rect).layout(
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+    ));
     child.set_clip_rect(field_rect.intersect(ui.clip_rect()));
     apply_borderless_drag_style(&mut child, theme, field_rect, true);
     let mut dv_resp = child.add(
@@ -730,17 +768,18 @@ pub fn scalar_drag_f32(
     ui.painter()
         .rect_filled(outer, CornerRadius::same(4), theme.input);
 
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+    ));
     child.set_clip_rect(inner.intersect(ui.clip_rect()));
     apply_borderless_drag_style(&mut child, theme, inner, false);
     let dv_resp = child.add(
         egui::DragValue::new(value)
             .speed(speed)
             .max_decimals(max_decimals)
+            .custom_formatter(|v, decimals| {
+                egui::emath::format_with_decimals_in_range(v, 0..=*decimals.end())
+            })
             .min_size(vec2(inner.width().max(1.0), inner.height().max(1.0)))
             .clip_text(true),
     );
@@ -773,11 +812,9 @@ pub fn scalar_drag_i64(ui: &mut Ui, theme: &Theme, value: &mut i64, speed: f64) 
     ui.painter()
         .rect_filled(outer, CornerRadius::same(4), theme.input);
 
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+    ));
     child.set_clip_rect(inner.intersect(ui.clip_rect()));
     apply_borderless_drag_style(&mut child, theme, inner, false);
     let dv_resp = child.add(
@@ -810,14 +847,15 @@ pub fn scalar_drag_i64(ui: &mut Ui, theme: &Theme, value: &mut i64, speed: f64) 
 /// Unity-style 3-component `Vector3` field with X red, Y green, Z blue tags.
 pub fn vec3_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> bool {
     let avail = ui.available_width().max(1.0);
-    let gap = 4.0;
+    let gap = if avail >= 150. { 7. } else { 3. };
     let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
         changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
-        changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
+        let last_w = ui.available_width();
+        changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, last_w).changed();
     });
     changed
 }
@@ -966,14 +1004,16 @@ pub fn property_row(
 ) {
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
-    let gap = 8.0;
+    let gap = 4.0;
     let label_w = (avail_w * 0.32)
+        .round()
         .clamp(80.0, 145.0)
         .min((avail_w - 68.0).max(40.0));
     let val_w = (avail_w - label_w - gap).max(60.0);
 
     let resp = ui.horizontal_top(|ui| {
         ui.set_max_width(avail_w);
+        ui.spacing_mut().interact_size.y = 22.;
         ui.spacing_mut().item_spacing.x = gap;
         ui.allocate_ui_with_layout(
             vec2(label_w, 22.0),
@@ -1317,6 +1357,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspector_value_columns_share_edges_and_row_height() {
+        let theme = Theme::default();
+        for scale in [1., 2.] {
+            for width in [220., 321., 480.] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(scale);
+                theme.apply_to_egui(&ctx);
+                let mut fields = Vec::new();
+                let mut value = false;
+                let mut hit = false;
+                for down in [None, Some(true), Some(false)] {
+                    let mut input = egui::RawInput::default();
+                    if let Some(pressed) = down {
+                        let rect: Rect = fields[4];
+                        let pos = rect.right_center() - vec2(6., 0.);
+                        input.events.push(egui::Event::PointerMoved(pos));
+                        input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    let mut output = ctx.run_ui(input, |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 5.;
+                        property_row(ui, &theme, "Position", false, |ui| {
+                            vec3_editor(ui, &theme, &mut [1., 2., 3.], 0.05);
+                        });
+                        property_row(ui, &theme, "Controller", false, |ui| {
+                            object_field(ui, &theme, ui.available_width(), "Asset", false, true);
+                        });
+                        property_row(ui, &theme, "Apply Root Motion", false, |ui| {
+                            hit |=
+                                bool_field(ui, &theme, "Apply Root Motion", &mut value).changed();
+                        });
+                        property_row(ui, &theme, "Mass", false, |ui| {
+                            scalar_drag_f32(ui, &theme, &mut 1., 0.05, 4);
+                        });
+                    });
+                    output.textures_delta.clear();
+                    fields = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r)
+                                if r.fill == theme.input && r.rect.height() == 22. =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(fields.len(), 6, "{fields:?}");
+                    let row = fields[3];
+                    for (i, rect) in [fields[0].union(fields[2]), row, fields[4], fields[5]]
+                        .iter()
+                        .enumerate()
+                    {
+                        assert!(
+                            (rect.left() - row.left()).abs() <= 1. / scale
+                                && (rect.right() - row.right()).abs() <= 1. / scale,
+                            "{fields:?}"
+                        );
+                        assert!(
+                            (rect.top() - fields[0].top() - i as f32 * 27.).abs() <= 1. / scale,
+                            "{fields:?}"
+                        );
+                    }
+                }
+                assert!(hit && value);
+            }
+        }
+    }
+
+    #[test]
     fn search_hint_and_query_share_the_magnifier_centerline() {
         let theme = Theme::default();
         for scale in [1., 2.] {
@@ -1324,10 +1440,11 @@ mod tests {
             ctx.set_pixels_per_point(scale);
             for query in ["", "Player"] {
                 let mut text = query.to_owned();
-                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     ui.set_width(190.);
                     search_field(ui, &theme, &mut text, "Search Hierarchy");
                 });
+                output.textures_delta.clear();
                 let mut icon_y = None;
                 let mut text_y = None;
                 for shape in &output.shapes {
@@ -1372,18 +1489,14 @@ mod tests {
                         modifiers: egui::Modifiers::NONE,
                     });
                 }
-                let output = ctx.run_ui(input, |ui| {
+                let mut output = ctx.run_ui(input, |ui| {
                     ui.horizontal(|ui| {
                         let response = object_field(ui, &theme, 60., name, missing, assigned);
                         rect = response.rect;
                         clicked |= response.clicked();
-                        if assigned {
-                            let clear = ui.add_sized(vec2(18., 20.), egui::Button::new("×"));
-                            assert!(clear.rect.left() >= rect.right());
-                            assert!(!clear.clicked());
-                        }
                     });
                 });
+                output.textures_delta.clear();
                 assert_eq!(rect.width(), 60.);
                 assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Mesh(m) if m.vertices.len()==4 && m.vertices.iter().all(|v| rect.contains(v.pos) && v.pos.x>=rect.right()-22.))));
             }

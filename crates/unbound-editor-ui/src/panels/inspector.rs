@@ -139,6 +139,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if let Some(node) = inspected_go {
+                    ui.spacing_mut().item_spacing.y = 2.;
                     show_gameobject_inspector(ui, state, bridge, &theme, &node);
                 } else if let Some(asset_path) = state.selected_asset_path.clone() {
                     show_asset_inspector(ui, state, bridge, &theme, &asset_path);
@@ -182,12 +183,13 @@ fn show_gameobject_inspector(
     let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(theme.panel_alt)
-        .inner_margin(Margin::same(8))
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            let inner_w = (card_avail_w - 16.0).max(100.0);
+            let inner_w = (card_avail_w - 20.0).max(100.0);
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().button_padding.y = 2.;
 
             // Row 1: Icon | Active checkbox | Name field | Static checkbox
             ui.horizontal(|ui| {
@@ -224,7 +226,7 @@ fn show_gameobject_inspector(
                     state.inspector_name_edit = Some((go_id.clone(), node.name.clone()));
                 }
                 if let Some((_, ref mut name_buf)) = state.inspector_name_edit {
-                    let name_w = (ui.available_width() - 74.0).max(40.0);
+                    let name_w = (ui.available_width() - 62.0).max(40.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(name_buf)
                             .desired_width(name_w)
@@ -251,7 +253,7 @@ fn show_gameobject_inspector(
                 if ui
                     .checkbox(
                         &mut is_static,
-                        RichText::new("Static").size(11.0).color(theme.text_2),
+                        RichText::new("Static").size(12.0).color(theme.text_2),
                     )
                     .changed()
                 {
@@ -279,8 +281,15 @@ fn show_gameobject_inspector(
             ui.horizontal(|ui| {
                 ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let combo_w = ((inner_w - 86.0) * 0.5).floor().max(48.0);
-                ui.label(RichText::new("Tag").size(11.0).color(theme.text_2));
+                let layer_w = ui
+                    .painter()
+                    .layout_no_wrap("Layer".into(), FontId::proportional(12.), theme.text_2)
+                    .size()
+                    .x;
+                ui.label(RichText::new("Tag").size(12.).color(theme.text_2));
+                let combo_w = ((ui.available_width() - layer_w - 12.) * 0.5)
+                    .floor()
+                    .max(48.);
                 egui::ComboBox::from_id_salt(("insp_tag", &go_id))
                     .icon(widgets::combo_arrow)
                     .selected_text(&node.tag)
@@ -303,11 +312,11 @@ fn show_gameobject_inspector(
                         }
                     });
 
-                ui.label(RichText::new("Layer").size(11.0).color(theme.text_2));
+                ui.label(RichText::new("Layer").size(12.0).color(theme.text_2));
                 egui::ComboBox::from_id_salt(("insp_layer", &go_id))
                     .icon(widgets::combo_arrow)
                     .selected_text(&cur_layer_name)
-                    .width(combo_w)
+                    .width(ui.available_width())
                     .truncate()
                     .show_ui(ui, |ui| {
                         for &(idx, ref lname) in &layers {
@@ -383,12 +392,12 @@ fn show_gameobject_inspector(
     }
 
     // 5. Add Component Button & Searchable Categorized Popup
-    ui.add_space(6.0);
-    let add_btn_w = (ui.available_width() - 16.0).clamp(100.0, 260.0);
+    ui.add_space(14.0);
+    let add_btn_w = (ui.available_width() - 16.0).clamp(100.0, 206.0);
     ui.vertical_centered(|ui| {
         if ui
             .add_sized(
-                vec2(add_btn_w, 26.0),
+                vec2(add_btn_w, 30.0),
                 egui::Button::new(
                     RichText::new("Add Component")
                         .size(12.0)
@@ -755,6 +764,9 @@ fn show_component_card(
         .filter(|g| g.has_custom_editor && g.error.is_none() && !g.commands.is_empty())
         .cloned();
     let has_custom = custom_gui.is_some();
+    let animator = !has_custom && comp.type_name == "UnityEngine.Animator";
+    let advanced_id = ui.make_persistent_id(("animator_advanced", &comp_id));
+    let mut advanced = animator && ui.data(|d| d.get_temp::<bool>(advanced_id).unwrap_or(false));
 
     let can_move_up = comp_idx > 1;
     let can_move_down = comp_idx + 1 < total_comps;
@@ -776,16 +788,17 @@ fn show_component_card(
         let card_inner_w = card_avail_w;
         ui.set_min_width(card_inner_w);
         ui.set_max_width(card_inner_w);
+        ui.spacing_mut().item_spacing.y = 0.;
         // Component Card Header
         egui::Frame::NONE
             .fill(theme.elevated)
-            .inner_margin(Margin::symmetric(8, 4))
+            .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
-                let hdr_w = (card_inner_w - 16.0).max(100.0);
+                let hdr_w = (card_inner_w - 20.0).max(100.0);
                 ui.set_min_width(hdr_w);
                 ui.set_max_width(hdr_w);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 6.;
                     let chev = if collapsed {
                         IconKind::ChevronRight
                     } else {
@@ -796,21 +809,15 @@ fn show_component_card(
                     let (c_ico, c_col) = component_icon(&comp.short_name, theme);
                     widgets::icon_widget(ui, 16.0, c_ico, c_col);
 
-                    if let Some(mut enabled) = comp.enabled
-                        && ui.checkbox(&mut enabled, "").changed()
-                    {
-                        bridge.mutate(
-                            "component_set_enabled",
-                            json!({ "id": comp_id, "enabled": enabled }),
-                            format!("Toggle {}", comp.short_name),
-                            true,
-                            true,
-                            false,
-                        );
-                    }
-
-                    let title_max_w =
-                        (ui.available_width() - if has_custom { 82.0 } else { 36.0 }).max(40.0);
+                    let title_max_w = (ui.available_width()
+                        - if animator {
+                            124.
+                        } else if has_custom {
+                            98.0
+                        } else {
+                            52.0
+                        })
+                    .max(40.0);
                     let title_resp = ui
                         .allocate_ui_with_layout(
                             vec2(title_max_w, 18.0),
@@ -819,7 +826,10 @@ fn show_component_card(
                                 ui.set_max_width(title_max_w);
                                 ui.add(
                                     egui::Label::new(
-                                        crate::theme::heading(&comp.short_name).color(theme.text),
+                                        crate::theme::heading(
+                                            &property_drawers::pretty_prop_label(&comp.short_name),
+                                        )
+                                        .color(theme.text),
                                     )
                                     .truncate()
                                     .sense(Sense::click()),
@@ -839,6 +849,43 @@ fn show_component_card(
                         let button =
                             widgets::icon_widget(ui, 16., IconKind::DotsVertical, theme.text_2)
                                 .interact(Sense::click());
+                        if let Some(mut enabled) = comp.enabled
+                            && ui
+                                .checkbox(&mut enabled, "")
+                                .on_hover_text("Component enabled")
+                                .changed()
+                        {
+                            bridge.mutate(
+                                "component_set_enabled",
+                                json!({ "id": comp_id, "enabled": enabled }),
+                                format!("Toggle {}", comp.short_name),
+                                true,
+                                true,
+                                false,
+                            );
+                        }
+
+                        if animator
+                            && !collapsed
+                            && ui
+                                .add(
+                                    egui::Label::new(RichText::new("Advanced").size(11.5).color(
+                                        if advanced {
+                                            theme.sem_prefab
+                                        } else {
+                                            theme.text_3
+                                        },
+                                    ))
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text(
+                                    "Show or hide Animator update, culling and state settings",
+                                )
+                                .clicked()
+                        {
+                            advanced = !advanced;
+                            ui.data_mut(|d| d.insert_temp(advanced_id, advanced));
+                        }
                         egui::Popup::menu(&button).show(|ui| {
                             if ui.button("Reset").clicked() {
                                 action_reset = true;
@@ -884,7 +931,7 @@ fn show_component_card(
         // Component Card Body
         if !collapsed {
             egui::Frame::NONE
-                .inner_margin(Margin::symmetric(10, 3))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     let body_w = (card_inner_w - 20.0).max(100.0);
                     ui.set_min_width(body_w);
@@ -937,10 +984,7 @@ fn show_component_card(
                                 comp_id: &comp_id,
                                 is_prefab_instance,
                             };
-                            for prop in props.iter_mut() {
-                                if prop.name == "m_Enabled" || prop.name == "m_GameObject" {
-                                    continue;
-                                }
+                            let mut draw = |ui: &mut Ui, prop: &mut SerializedProp| {
                                 property_drawers::draw_serialized_prop(
                                     ui,
                                     theme,
@@ -951,6 +995,40 @@ fn show_component_card(
                                     &mut state.object_picker,
                                     bridge,
                                 );
+                            };
+                            const PRIMARY: [&str; 3] =
+                                ["m_Controller", "m_Avatar", "m_ApplyRootMotion"];
+                            if animator {
+                                for name in PRIMARY {
+                                    if let Some(prop) = props.iter_mut().find(|p| p.name == name) {
+                                        draw(ui, prop);
+                                    }
+                                }
+                            }
+                            for prop in props.iter_mut() {
+                                if matches!(prop.name.as_str(), "m_Enabled" | "m_GameObject")
+                                    || (animator && PRIMARY.contains(&prop.name.as_str()))
+                                {
+                                    continue;
+                                }
+                                if animator
+                                    && !advanced
+                                    && matches!(
+                                        prop.name.as_str(),
+                                        "m_CullingMode"
+                                            | "m_UpdateMode"
+                                            | "m_AnimatePhysics"
+                                            | "m_KeepAnimatorStateOnDisable"
+                                            | "m_WriteDefaultValuesOnDisable"
+                                    )
+                                    && !property_drawers::is_path_overridden(
+                                        overridden_paths,
+                                        &prop.property_path,
+                                    )
+                                {
+                                    continue;
+                                }
+                                draw(ui, prop);
                             }
                         }
                     } else {
@@ -1495,14 +1573,16 @@ fn component_icon(short_name: &str, theme: &Theme) -> (IconKind, Color32) {
     } else if lower.contains("light") {
         (IconKind::Light, theme.sem_warn)
     } else if lower.contains("audio") {
-        (IconKind::Audio, theme.sem_warn)
+        (IconKind::Audio, theme.sem_prefab)
     } else if lower.contains("animator") {
         (IconKind::Animator, theme.sem_prefab)
     } else if lower.contains("animation") {
         (IconKind::Animation, theme.sem_prefab)
     } else if lower.contains("mesh") || lower.contains("renderer") {
         (IconKind::Mesh, theme.sem_y)
-    } else if lower.contains("collider") || lower.contains("rigidbody") || lower.contains("joint") {
+    } else if lower.contains("collider") {
+        (IconKind::Gizmo, theme.sem_prefab)
+    } else if lower.contains("rigidbody") || lower.contains("joint") {
         (IconKind::Cube, theme.sem_prefab)
     } else if lower.contains("canvas")
         || lower.contains("image")
