@@ -167,5 +167,143 @@ namespace Unbound.Tests
             }
             public void LogException(Exception exception, Object context) => m_Inner.LogException(exception, context);
         }
+
+        [Fact]
+        public void ModuleNestedTypesAreHoistedAndExecutableWhileCleanAssembliesStayUntouched()
+        {
+            const string source = """
+                public static class Entry
+                {
+                    public static int Compute() => HiddenHelper.Inner.Value + Colliding.Marker;
+                }
+
+                internal static class HiddenHelper
+                {
+                    internal static class Inner
+                    {
+                        public static int Value => 37;
+                    }
+                }
+
+                public static class Colliding
+                {
+                    public static int Marker => 5;
+                }
+
+                internal static class CollidingToNest
+                {
+                    public static int Unused => 1;
+                }
+                """;
+
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-modnested-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var dllPath = Path.Combine(tempDir, "ModuleNestedProbe.dll");
+                CompileToFile("ModuleNestedProbe", source, dllPath);
+                var cleanBytes = File.ReadAllBytes(dllPath);
+
+                // Clean assembly control: untouched (reference-identical, zero rewrite).
+                Assert.Same(cleanBytes, Unbound.Host.ModuleNestedTypes.Repair(cleanBytes));
+
+                // Mutate with Mono.Cecil to replicate obfuscated plugins: nest HiddenHelper (with its
+                // own nested child Inner) and a same-named Colliding type directly under <Module>.
+                byte[] nestedInModuleBytes;
+                using (var ad = Mono.Cecil.AssemblyDefinition.ReadAssembly(new MemoryStream(cleanBytes)))
+                {
+                    var mod = ad.MainModule;
+                    var moduleType = mod.Types[0];
+
+                    var hidden = mod.Types.Single(t => t.Name == "HiddenHelper");
+                    mod.Types.Remove(hidden);
+                    hidden.Attributes = (hidden.Attributes & ~Mono.Cecil.TypeAttributes.VisibilityMask)
+                        | Mono.Cecil.TypeAttributes.NestedAssembly;
+                    moduleType.NestedTypes.Add(hidden);
+
+                    var collidingToNest = mod.Types.Single(t => t.Name == "CollidingToNest");
+                    mod.Types.Remove(collidingToNest);
+                    collidingToNest.Name = "Colliding";
+                    collidingToNest.Attributes = (collidingToNest.Attributes & ~Mono.Cecil.TypeAttributes.VisibilityMask)
+                        | Mono.Cecil.TypeAttributes.NestedAssembly;
+                    moduleType.NestedTypes.Add(collidingToNest);
+
+                    using var ms = new MemoryStream();
+                    ad.Write(ms);
+                    nestedInModuleBytes = ms.ToArray();
+                }
+
+                // Control without repair: CoreCLR rejects types nested under <Module>.
+                Assert.Throws<BadImageFormatException>(() => Loads(nestedInModuleBytes));
+
+                // With repair: CoreCLR loads and executes methods referencing the hoisted types and their children.
+                var repaired = Unbound.Host.ModuleNestedTypes.Repair(nestedInModuleBytes);
+                Assert.NotSame(nestedInModuleBytes, repaired);
+                int computed = 0;
+                UnityEngine.Tests.CollectibleContexts.Use("ModuleNestedTypes_repaired", context =>
+                {
+                    var loaded = context.LoadFromStream(new MemoryStream(repaired));
+                    computed = (int)loaded.GetType("Entry").GetMethod("Compute").Invoke(null, null);
+                });
+                Assert.Equal(42, computed);
+
+                // Repaired image is idempotent (second pass leaves it untouched).
+                Assert.Same(repaired, Unbound.Host.ModuleNestedTypes.Repair(repaired));
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ModuleNestedPublicTypePreservesPublicVisibilityOnHoist()
+        {
+            const string source = """
+                public static class PublicNestedUnderModule
+                {
+                    public static int Ping() => 7;
+                }
+                """;
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-modnested-pub-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var dllPath = Path.Combine(tempDir, "ModuleNestedPub.dll");
+                CompileToFile("ModuleNestedPub", source, dllPath);
+                byte[] mutated;
+                using (var ad = Mono.Cecil.AssemblyDefinition.ReadAssembly(dllPath))
+                {
+                    var mod = ad.MainModule;
+                    var t = mod.Types.Single(x => x.Name == "PublicNestedUnderModule");
+                    mod.Types.Remove(t);
+                    t.Attributes = (t.Attributes & ~Mono.Cecil.TypeAttributes.VisibilityMask)
+                        | Mono.Cecil.TypeAttributes.NestedPublic;
+                    mod.Types[0].NestedTypes.Add(t);
+                    using var ms = new MemoryStream();
+                    ad.Write(ms);
+                    mutated = ms.ToArray();
+                }
+
+                var repaired = Unbound.Host.ModuleNestedTypes.Repair(mutated);
+                Assert.NotSame(mutated, repaired);
+                int ping = 0;
+                bool isPublic = false;
+                UnityEngine.Tests.CollectibleContexts.Use("ModuleNestedPub_repaired", context =>
+                {
+                    var loaded = context.LoadFromStream(new MemoryStream(repaired));
+                    var t = loaded.GetType("PublicNestedUnderModule");
+                    Assert.NotNull(t);
+                    isPublic = t.IsPublic && !t.IsNested;
+                    ping = (int)t.GetMethod("Ping").Invoke(null, null);
+                });
+                Assert.True(isPublic);
+                Assert.Equal(7, ping);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        }
     }
 }

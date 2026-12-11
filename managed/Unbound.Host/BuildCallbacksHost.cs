@@ -368,7 +368,7 @@ public static class BuildCallbacksHost
                 try
                 {
                     byte[] original = File.ReadAllBytes(dllPath);
-                    byte[] updated = FrameworkShims.RedirectForPlayer(NativeCallbacks.KeepAlive(AccessChecks.Relax(original)));
+                    byte[] updated = FrameworkShims.RedirectForPlayer(NativeCallbacks.KeepAlive(AccessChecks.Relax(ModuleNestedTypes.Repair(original))));
                     if (!ReferenceEquals(updated, original))
                     {
                         File.WriteAllBytes(dllPath, updated);
