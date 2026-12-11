@@ -1,0 +1,17 @@
+Shader "Probe/FwdbaseNoDirLightmap"
+{
+    SubShader
+    {
+        Pass
+        {
+            Tags { "LightMode"="ForwardBase" }
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_fwdbase nodirlightmap
+            float4 vert(float4 v : POSITION) : SV_POSITION { return UnityObjectToClipPos(v); }
+            fixed4 frag() : SV_Target { return fixed4(1,1,1,1); }
+            ENDCG
+        }
+    }
+}

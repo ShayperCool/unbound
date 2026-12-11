@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/surfaceshaderoptions/run.py gate"
+  ],
+  "summary": "surfaceshaderoptions: .*",
+  "engine_paths": [
+    "crates/unbound-shaders/src/keywords.rs",
+    "crates/unbound-shaders/src/surface.rs",
+    "crates/unbound-shaders/src/lib.rs",
+    "crates/unbound/src/declarations.rs",
+    "crates/unbound-app/src/shaderlab.rs",
+    "crates/unbound-app/src/materials.rs",
+    "crates/unbound-app/src/render/resources.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "tests/projects/uitk/"
+  ]
+}
