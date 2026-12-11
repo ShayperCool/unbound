@@ -105,6 +105,8 @@
     <type fullname="UnityEngine.TextCore.Text.TextElement" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextCore.Text.TextSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEditor.EditorTextSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Networking.PlayerConnection.PlayerConnection" preserve="all" />
+    <type fullname="UnityEngine.UIElements.UIDocument" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Events.*" preserve="all" />
     <!-- Preserve all UnityEngine.PlayerLoop phase structs and nested leaf structs
          discovered by reflection in PlayerLoopDriver.DefaultLoop / MeasuredDefaultLoop. -->
