@@ -16,8 +16,10 @@ class BuildEnvironmentTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.cache = Path(self.temp.name)/'cache'
-        self.root = Path(self.temp.name)/'source'
+        base = Path(self.temp.name).resolve()
+        self.cache = base/'cache'
+        self.root = base/'source'
+        self.root.mkdir(parents=True, exist_ok=True)
 
     def test_checkouts_never_share_targets_or_build_directories(self):
         a, _ = build.environment(self.root, self.cache, 'none', {})
@@ -154,6 +156,108 @@ class CacheDaemonTests(unittest.TestCase):
              patch.object(build.sys, 'stderr'):
             build.main()
         self.assertEqual(order, ['daemon', 'exec'])
+
+
+class ForgeBackendTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name).resolve()
+        self.cache = base/'cache'
+        self.root = base/'source'
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.forge_home = base/'forge'
+
+    def write_toolchain(self, channel):
+        (self.root/'rust-toolchain.toml').write_text(f'[toolchain]\nchannel = "{channel}"\n')
+
+    def install_fake_forge(self, toolchains, platform='darwin'):
+        ext = 'dylib' if platform == 'darwin' else 'so'
+        binary = self.forge_home/'bin'/'forge'
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text('#!/bin/sh\n')
+        binary.chmod(0o755)
+        for index, tc in enumerate(toolchains):
+            directory = (self.forge_home/'backend') if index == 0 else (self.forge_home/'backend'/tc)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory/f'librustc_codegen_forge.{ext}').write_bytes(b'')
+            (directory/'librustc_codegen_forge.rustc-version').write_text(
+                f'rustc {tc}\nrelease: {tc}\ntoolchain: {tc}\n')
+
+    @patch.object(build.shutil, 'which', return_value=None)
+    def test_macos_auto_picks_matching_minor_forge_plugin(self, _):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.100.1', '1.99.1'])
+        env, backend = build.environment(
+            self.root, self.cache, 'auto',
+            {'FORGE_HOME': str(self.forge_home), 'RUSTC_WRAPPER': 'sccache'},
+            platform='darwin')
+        self.assertEqual(backend, 'forge')
+        self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.99.1')
+        self.assertEqual(env['FORGE_HOME'], str(self.forge_home))
+        self.assertNotIn('RUSTC_WRAPPER', env)
+        self.assertNotIn('CC', env)
+        self.assertNotIn('CXX', env)
+
+    @patch.object(build.shutil, 'which', return_value=None)
+    def test_macos_auto_skips_forge_on_minor_version_mismatch(self, _):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.100.1'])
+        env, backend = build.environment(
+            self.root, self.cache, 'auto',
+            {'FORGE_HOME': str(self.forge_home)},
+            platform='darwin')
+        self.assertEqual(backend, 'none')
+        self.assertEqual(env['RUSTC_WRAPPER'], '')
+        self.assertNotIn('RUSTUP_TOOLCHAIN', env)
+
+    @patch.object(build.shutil, 'which', return_value=None)
+    def test_macos_ci_skips_forge_in_auto_mode(self, _):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.99.1'])
+        env, backend = build.environment(
+            self.root, self.cache, 'auto',
+            {'FORGE_HOME': str(self.forge_home), 'CI': 'true'},
+            platform='darwin')
+        self.assertEqual(backend, 'none')
+        self.assertEqual(env['RUSTC_WRAPPER'], '')
+
+    @patch.object(build.shutil, 'which', side_effect=lambda name, **kw: '/usr/bin/sccache' if name == 'sccache' else None)
+    def test_linux_auto_never_selects_forge(self, _):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.99.1'], platform='linux')
+        _, backend = build.environment(
+            self.root, self.cache, 'auto',
+            {'FORGE_HOME': str(self.forge_home)},
+            platform='linux')
+        self.assertEqual(backend, 'sccache')
+
+    @patch.object(build.shutil, 'which', return_value=None)
+    def test_explicit_forge_rejects_mismatched_toolchain(self, _):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.100.1'])
+        with self.assertRaisesRegex(ValueError, 'no Forge plugin matches rust-toolchain 1.99.0'):
+            build.environment(
+                self.root, self.cache, 'forge',
+                {'FORGE_HOME': str(self.forge_home)},
+                platform='darwin')
+
+    def test_main_execs_forge_from_forge_home_and_honors_plus_toolchain(self):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.99.1'])
+        captured = []
+        with patch.object(sys, 'argv', ['build.py', '--direct', '--cache', 'forge', '--', '+1.99.0', 'build']), \
+             patch.object(build, 'build_root', return_value=self.cache), \
+             patch.object(build.Path, 'cwd', return_value=self.root), \
+             patch.dict(build.os.environ, {'FORGE_HOME': str(self.forge_home)}, clear=True), \
+             patch.object(build.os, 'execvpe', side_effect=lambda exe, argv, env: captured.append((exe, argv, env))), \
+             patch.object(build.sys, 'stderr'):
+            build.main()
+        exe, argv, env = captured[0]
+        self.assertEqual(exe, str(self.forge_home/'bin'/'forge'))
+        self.assertEqual(argv, [str(self.forge_home/'bin'/'forge'), '+1.99.0', 'build'])
+        self.assertNotIn('RUSTUP_TOOLCHAIN', env)
+
 
 if __name__ == '__main__':
     unittest.main()

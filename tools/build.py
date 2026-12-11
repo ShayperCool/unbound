@@ -4,6 +4,10 @@
 Use `tools/build.py -- build --release --locked -p unbound`.
 The installed heavy-job launcher is used once. --direct is for an existing lease.
 No global Cargo/shell settings are changed and no target is copied or seeded.
+On macOS (outside CI), auto selects Forge when installed with a backend plugin
+matching the checkout's `rust-toolchain.toml` MAJOR.MINOR version, falling back
+to kache/sccache/cargo. Releases (`.github/workflows/release.yml`) and Linux
+keep using Cargo + LLVM.
 """
 import argparse
 import fcntl
@@ -11,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import subprocess
@@ -30,7 +35,106 @@ def default_target(root, cache):
     return Path(cache)/'targets'/identity
 
 
-def environment(root, cache, backend, env):
+_CHANNEL_RE = re.compile(r'^\s*channel\s*=\s*"([^"]+)"', re.MULTILINE)
+_SEMVER_RE = re.compile(r'^(\d+)\.(\d+)\.(\d+)$')
+
+
+def read_toolchain_channel(root):
+    """Return the channel pinned in `root/rust-toolchain.toml`, or None if absent."""
+    path = Path(root)/'rust-toolchain.toml'
+    if not path.is_file():
+        return None
+    match = _CHANNEL_RE.search(path.read_text(encoding='utf-8', errors='replace'))
+    return match.group(1).strip() if match else None
+
+
+def forge_home_dir(env=os.environ):
+    return Path(env.get('FORGE_HOME') or Path.home()/'.forge').expanduser().resolve()
+
+
+def forge_binary(env=os.environ):
+    """Return the Prism Forge binary inside FORGE_HOME (never an unrelated `forge` on PATH)."""
+    return forge_home_dir(env)/'bin'/'forge'
+
+
+def _forge_plugin_ext(platform=None):
+    return 'dylib' if (platform or sys.platform) == 'darwin' else 'so'
+
+
+def registered_forge_toolchains(forge_home, platform=None):
+    """Return Forge toolchains registered by `forge setup` under `forge_home/backend`."""
+    backend_dir = Path(forge_home)/'backend'
+    if not backend_dir.is_dir():
+        return []
+    ext = _forge_plugin_ext(platform)
+    candidates = [backend_dir]
+    candidates.extend(sorted(p for p in backend_dir.iterdir() if p.is_dir()))
+    found = []
+    seen = set()
+    for directory in candidates:
+        marker = directory/'librustc_codegen_forge.rustc-version'
+        plugin = directory/f'librustc_codegen_forge.{ext}'
+        if not (marker.is_file() and plugin.is_file()):
+            continue
+        toolchain = None
+        for line in marker.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('toolchain:'):
+                toolchain = line.split(':', 1)[1].strip()
+                break
+        if toolchain and toolchain not in seen:
+            seen.add(toolchain)
+            found.append(toolchain)
+    return found
+
+
+def match_forge_toolchain(expected, registered):
+    """Pick a registered Forge toolchain compatible with `expected`.
+
+    For semver channels (e.g. `1.99.0`), matches the exact version or the highest
+    patch release in the same MAJOR.MINOR (`1.99.1`), never a different minor
+    release (which could accept newer stdlib APIs and break Linux/release builds).
+    """
+    if not registered:
+        return None
+    if not expected:
+        return registered[0]
+    if expected in registered:
+        return expected
+    want = _SEMVER_RE.match(expected)
+    if not want:
+        return None
+    want_minor = (int(want.group(1)), int(want.group(2)))
+    matches = []
+    for name in registered:
+        got = _SEMVER_RE.match(name)
+        if got and (int(got.group(1)), int(got.group(2))) == want_minor:
+            matches.append((int(got.group(3)), name))
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    return matches[0][1]
+
+
+def detect_forge(root, env, platform=None):
+    """Return `(forge_home, matched_toolchain, reason)` for Prism Forge."""
+    home = forge_home_dir(env)
+    binary = home/'bin'/'forge'
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        return None, None, f'forge is not installed at {binary}'
+    registered = registered_forge_toolchains(home, platform=platform)
+    if not registered:
+        return None, None, f'no registered Forge backend plugins in {home/"backend"} (run `forge setup`)'
+    expected = env.get('RUSTUP_TOOLCHAIN') or read_toolchain_channel(root)
+    matched = match_forge_toolchain(expected, registered)
+    if not matched:
+        return (None, None,
+                f'no Forge plugin matches rust-toolchain {expected} '
+                f'(installed: {", ".join(registered)})')
+    return home, matched, None
+
+
+def environment(root, cache, backend, env, platform=None):
+    plat = platform or sys.platform
     env = dict(env)
     cargo_bin = Path.home()/'.cargo/bin'
     env['PATH'] = str(cargo_bin)+os.pathsep+env.get('PATH', '')
@@ -45,9 +149,36 @@ def environment(root, cache, backend, env):
     env.setdefault('CARGO_BUILD_JOBS', '6')
     pinned = Path.home()/'.cache/unbound/tools/kache-2.0.0/kache'
     kache = str(pinned) if pinned.is_file() else shutil.which('kache', path=env['PATH'])
+    sccache = shutil.which('sccache', path=env['PATH'])
+    forge_home, forge_tc, forge_reason = None, None, None
     if backend == 'auto':
-        backend = 'kache' if kache else 'sccache'
-    wrapper = kache if backend == 'kache' else shutil.which('sccache', path=env['PATH'])
+        if plat == 'darwin':
+            if not env.get('CI'):
+                forge_home, forge_tc, forge_reason = detect_forge(root, env, platform=plat)
+            if forge_home:
+                backend = 'forge'
+            elif kache:
+                backend = 'kache'
+            elif sccache:
+                backend = 'sccache'
+            else:
+                backend = 'none'
+        else:
+            backend = 'kache' if kache else 'sccache'
+    elif backend == 'forge':
+        forge_home, forge_tc, forge_reason = detect_forge(root, env, platform=plat)
+        if not forge_home:
+            raise ValueError(f'{forge_reason}; pass --cache none to build with Cargo + LLVM')
+
+    if backend == 'forge':
+        # Forge sets its own RUSTC_WRAPPER and caches C/C++ objects in FORGE_HOME/native-cache.
+        env.pop('RUSTC_WRAPPER', None)
+        env['FORGE_HOME'] = str(forge_home)
+        if forge_tc and not env.get('RUSTUP_TOOLCHAIN'):
+            env['RUSTUP_TOOLCHAIN'] = forge_tc
+        return env, backend
+
+    wrapper = kache if backend == 'kache' else sccache
     if backend == 'none':
         wrapper = ''
     elif not wrapper:
@@ -142,7 +273,9 @@ def claim_target(target, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cache', choices=['auto', 'kache', 'sccache', 'none'], default='auto')
+    default_cache = os.environ.get('UNBOUND_BUILD_CACHE') or 'auto'
+    parser.add_argument('--cache', choices=['auto', 'forge', 'kache', 'sccache', 'none'],
+                        default=default_cache)
     parser.add_argument('--direct', action='store_true', help='caller already holds a build lease')
     parser.add_argument('--print-env', action='store_true', help='inspect the selected build environment')
     parser.add_argument('cargo_args', nargs=argparse.REMAINDER)
@@ -154,7 +287,8 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     selected = {key: value for key, value in env.items()
-                if key.startswith(('CARGO_', 'KACHE_')) or key in ('RUSTC_WRAPPER', 'CC', 'CXX')}
+                if key.startswith(('CARGO_', 'KACHE_', 'FORGE_'))
+                or key in ('RUSTC_WRAPPER', 'CC', 'CXX', 'RUSTUP_TOOLCHAIN')}
     if args.print_env:
         print(json.dumps(selected, indent=2))
         return 0
@@ -165,17 +299,24 @@ def main():
         parser.error('supply a Cargo command after --')
     if any(arg == '--target-dir' or arg.startswith('--target-dir=') for arg in cargo_args):
         parser.error('set CARGO_TARGET_DIR in the environment so native/managed outputs use the same target')
+    if backend == 'forge' and cargo_args[0].startswith('+') and not os.environ.get('RUSTUP_TOOLCHAIN'):
+        env.pop('RUSTUP_TOOLCHAIN', None)
     try:
         claim_target(Path(env['CARGO_TARGET_DIR']), root)
     except ValueError as error:
         parser.error(str(error))
     launcher = Path.home()/'.cache/compat/with-heavy-job'
-    command = ['cargo', *cargo_args]
+    command = [str(forge_binary(env)), *cargo_args] if backend == 'forge' else ['cargo', *cargo_args]
     if not args.direct and launcher.is_file():
         command = [str(launcher), '--kind', 'build', *command]
     if backend == 'kache':
         start_cache_daemon(env['RUSTC_WRAPPER'], env)
-    print(f'build: {backend}; target={env["CARGO_TARGET_DIR"]}', file=sys.stderr, flush=True)
+    if args.cache == 'auto' and backend != 'forge' and sys.platform == 'darwin' and forge_binary(os.environ).is_file():
+        _, _, reason = detect_forge(root, os.environ)
+        why = 'CI environment' if os.environ.get('CI') else (reason or 'unavailable')
+        print(f'build: forge skipped ({why}); using {backend}', file=sys.stderr, flush=True)
+    detail = f'forge (rustc {env["RUSTUP_TOOLCHAIN"]})' if backend == 'forge' and env.get('RUSTUP_TOOLCHAIN') else backend
+    print(f'build: {detail}; target={env["CARGO_TARGET_DIR"]}', file=sys.stderr, flush=True)
     os.execvpe(command[0], command, env)
 
 
