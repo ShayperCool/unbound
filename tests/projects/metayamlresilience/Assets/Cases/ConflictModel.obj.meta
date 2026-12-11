@@ -1,0 +1,16 @@
+fileFormatVersion: 2
+<<<<<<< HEAD
+guid: b0170000000000000000000000000006
+=======
+guid: c0170000000000000000000000000006
+>>>>>>> 3ddbdb4052c31e4a87e48f84635d61c836d540bf
+ModelImporter:
+  serializedVersion: 21300
+  internalIDToNameTable: []
+  externalObjects: {}
+  meshes:
+    globalScale: 2
+    isReadable: 1
+  userData: conflict-model
+  assetBundleName: 
+  assetBundleVariant: 

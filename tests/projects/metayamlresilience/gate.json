@@ -1,0 +1,15 @@
+{
+  "commands": [
+    "python3 tests/projects/metayamlresilience/run.py gate"
+  ],
+  "summary": "metayamlresilience: .*",
+  "engine_paths": [
+    "crates/unbound-yaml/src/lib.rs",
+    "crates/unbound-project/src/assetdb.rs",
+    "crates/unbound-assets/src/cache.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "managed/UnityEngine/Editor/ImporterSettings.cs",
+    "managed/UnityEngine/Editor/AssetImporterLookup.cs",
+    "tests/projects/uitk/"
+  ]
+}

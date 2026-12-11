@@ -1,0 +1,12 @@
+fileFormatVersion: 2
+<<<<<<<< HEAD:Assets/Cases/ConflictFolder.meta
+guid: b0170000000000000000000000000003
+========
+guid: c0170000000000000000000000000003
+>>>>>>>> main:Assets/Cases/OtherFolder.meta
+folderAsset: yes
+DefaultImporter:
+  externalObjects: {}
+  userData: conflict-folder
+  assetBundleName: 
+  assetBundleVariant: 
