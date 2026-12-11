@@ -1176,5 +1176,36 @@ namespace Unbound.Runtime
             layoutKnown &= block.AsSpan(parsedThrough).IsWhiteSpace();
             return list;
         }
+
+        /// <summary>Synthesizes a minimal ShaderLab header (Lit/Unlit, Queue, Blend, ZWrite) from a
+        /// URP/HDRP <c>.shadergraph</c> JSON asset so mobile and standalone players infer surface
+        /// type and lighting mode without running the Editor ShaderGraph compiler.</summary>
+        internal static string SynthesizeFromShaderGraph(string name, string graphJson)
+        {
+            if (string.IsNullOrEmpty(graphJson))
+                return $"Shader \"{name}\" {{ SubShader {{ Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} }} }} }}";
+            bool isUnlit = graphJson.Contains("UniversalUnlitSubTarget", StringComparison.Ordinal)
+                && !graphJson.Contains("UniversalLitSubTarget", StringComparison.Ordinal);
+            bool isTransparent = graphJson.Contains("\"m_SurfaceType\": 1", StringComparison.Ordinal)
+                || graphJson.Contains("\"m_SurfaceType\":1", StringComparison.Ordinal);
+            string queue = isTransparent
+                ? "Tags { \"Queue\" = \"Transparent\" \"RenderType\" = \"Transparent\" } "
+                : "";
+            string blend = "";
+            if (isTransparent)
+            {
+                if (graphJson.Contains("\"m_BlendMode\": 2", StringComparison.Ordinal)
+                    || graphJson.Contains("\"m_BlendMode\":2", StringComparison.Ordinal))
+                    blend = "Blend SrcAlpha One ZWrite Off ";
+                else if (graphJson.Contains("\"m_BlendMode\": 1", StringComparison.Ordinal)
+                    || graphJson.Contains("\"m_BlendMode\":1", StringComparison.Ordinal))
+                    blend = "Blend One OneMinusSrcAlpha ZWrite Off ";
+                else
+                    blend = "Blend SrcAlpha OneMinusSrcAlpha ZWrite Off ";
+            }
+            return isUnlit
+                ? $"Shader \"{name}\" {{ SubShader {{ {queue}Lighting Off Pass {{ {blend}}} }} }}"
+                : $"Shader \"{name}\" {{ SubShader {{ {queue}Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} {blend}}} }} }}";
+        }
     }
 }

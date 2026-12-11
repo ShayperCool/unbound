@@ -2984,14 +2984,10 @@ public static unsafe class AndroidEntry
         var ps = shader != null ? shader.m_PassState : default;
         int queue = mat != null ? mat.renderQueue : defaultQueue;
 
-        // 1. Resolve albedo texture.
+        // 1. Resolve albedo texture without triggering missing `_MainTex` errors on URP/ShaderGraph materials.
         Texture? tex = overrideTex;
         if (mat != null && tex == null)
-        {
-            if (mat.HasProperty("_MainTex")) tex = mat.GetTexture("_MainTex");
-            if (tex == null && mat.HasProperty("_BaseMap")) tex = mat.GetTexture("_BaseMap");
-            if (tex == null) tex = mat.mainTexture;
-        }
+            tex = mat.ResolveMobileAlbedoTexture();
 
         // 2. Resolve blend mode via shared mobile ShaderLab classifier (supports URP & Legacy Particles).
         byte blendByte = ShaderLab.ResolveMobileBlendMode(shaderName, ps, mat, queue, isCanvas, isParticleOrTrail);

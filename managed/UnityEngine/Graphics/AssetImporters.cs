@@ -154,6 +154,8 @@ namespace Unbound.Runtime
             Shader.Register(shader);
             var file = new LoadedFile { MainObject = shader };
             file.Objects[ShaderFileId] = shader;
+            if (info.Path.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase))
+                file.Objects[-6465566751694194690] = shader;
             return file;
         }
 
@@ -163,6 +165,11 @@ namespace Unbound.Runtime
             var source = new System.IO.StreamReader(new System.IO.MemoryStream(bytes), System.Text.Encoding.UTF8, true).ReadToEnd();
             var declared = ShaderLab.Name(source);
             var name = declared ?? System.IO.Path.GetFileNameWithoutExtension(info.Path);
+            if (info.Path.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase) && declared == null)
+            {
+                source = ShaderLab.SynthesizeFromShaderGraph(name, source);
+                declared = name;
+            }
             shader.m_Name = name;
             shader.m_RenderQueue = ShaderLab.Queue(source);
             shader.m_PassState = ShaderLab.ParsePassState(source);

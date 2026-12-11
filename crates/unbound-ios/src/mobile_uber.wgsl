@@ -1,4 +1,4 @@
-// UNBOUND_MOBILE_UBER_WGSL_V3
+// UNBOUND_MOBILE_UBER_WGSL_V4
 struct LightData {
     pos_type: vec4<f32>,
     dir_range: vec4<f32>,
@@ -245,5 +245,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             lit = lit + (diff_albedo * ndl + spec_color * spec) * light.color_intensity.rgb * atten;
         }
     }
-    return vec4<f32>(lit + u_draw.outline_or_emission.rgb, albedo.a);
+    let hdr = lit + u_draw.outline_or_emission.rgb;
+    // ACES filmic tonemap preserves detail under HDR directional/local light intensities.
+    let tm = clamp(
+        (hdr * (2.51 * hdr + vec3<f32>(0.03))) / (hdr * (2.43 * hdr + vec3<f32>(0.59)) + vec3<f32>(0.14)),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    return vec4<f32>(tm, albedo.a);
 }

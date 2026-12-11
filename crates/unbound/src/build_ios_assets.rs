@@ -1017,11 +1017,28 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
                 if let Ok(text) = fs::read_to_string(entry.path()) {
                     let is_unlit = text.contains("UniversalUnlitSubTarget")
                         && !text.contains("UniversalLitSubTarget");
+                    let is_transparent = text.contains("\"m_SurfaceType\": 1");
+                    let queue = if is_transparent {
+                        "Tags { \"Queue\" = \"Transparent\" \"RenderType\" = \"Transparent\" } "
+                    } else {
+                        ""
+                    };
+                    let blend = if !is_transparent {
+                        ""
+                    } else if text.contains("\"m_BlendMode\": 2") {
+                        "Blend SrcAlpha One ZWrite Off "
+                    } else if text.contains("\"m_BlendMode\": 1") {
+                        "Blend One OneMinusSrcAlpha ZWrite Off "
+                    } else {
+                        "Blend SrcAlpha OneMinusSrcAlpha ZWrite Off "
+                    };
                     let synth = if is_unlit {
-                        format!("Shader \"{name}\" {{ SubShader {{ Lighting Off Pass {{}} }} }}")
+                        format!(
+                            "Shader \"{name}\" {{ SubShader {{ {queue}Lighting Off Pass {{ {blend}}} }} }}"
+                        )
                     } else {
                         format!(
-                            "Shader \"{name}\" {{ SubShader {{ Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} }} }} }}"
+                            "Shader \"{name}\" {{ SubShader {{ {queue}Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} {blend}}} }} }}"
                         )
                     };
                     shader_headers.entry(name.clone()).or_insert(synth);
