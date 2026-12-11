@@ -1,1 +1,2259 @@
-//! Typed Unity property drawers for Inspector fields.
+//! Typed Unity property drawers for Inspector component & asset fields, Transform cards,
+//! Prefab override indicators, reorderable arrays, HDR color/curve/gradient pickers,
+//! and the searchable Object Picker modal.
+
+use crate::{
+    bridge::{EditorBridge, RequestTag},
+    state::{AssetEntry, EditorState, ObjectPickerState, SerializedProp, TransformData},
+    theme::Theme,
+    widgets::{self, IconKind},
+};
+use egui::{Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+/// Identifies whether a serialized property edit targets a scene Component/GameObject or an Asset.
+#[derive(Clone, Copy, Debug)]
+pub enum PropTarget<'a> {
+    Component {
+        go_id: &'a str,
+        comp_id: &'a str,
+        is_prefab_instance: bool,
+    },
+    Asset {
+        asset_path: &'a str,
+    },
+}
+
+impl<'a> PropTarget<'a> {
+    fn id_key(self) -> &'a str {
+        match self {
+            Self::Component { comp_id, .. } => comp_id,
+            Self::Asset { asset_path } => asset_path,
+        }
+    }
+
+    fn picker_target_key(self) -> String {
+        match self {
+            Self::Component { comp_id, .. } => comp_id.to_string(),
+            Self::Asset { asset_path } => format!("asset:{asset_path}"),
+        }
+    }
+
+    fn commit(self, bridge: &EditorBridge, prop_path: &str, value: Value, label: &str) {
+        match self {
+            Self::Component { comp_id, .. } => {
+                bridge.mutate(
+                    "property_set",
+                    json!({
+                        "targetId": comp_id,
+                        "propertyPath": prop_path,
+                        "value": value,
+                    }),
+                    label,
+                    false,
+                    true,
+                    false,
+                );
+            }
+            Self::Asset { asset_path } => {
+                bridge.mutate(
+                    "asset_property_set",
+                    json!({
+                        "path": asset_path,
+                        "propertyPath": prop_path,
+                        "value": value,
+                        "save": true,
+                    }),
+                    label,
+                    false,
+                    true,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+/// Converts a Unity serialized property name (e.g. `m_LocalPosition`, `useGravity`)
+/// into a human-readable Inspector label (`Local Position`, `Use Gravity`).
+pub fn pretty_prop_label(raw: &str) -> String {
+    let trimmed = raw
+        .strip_prefix("m_")
+        .or_else(|| raw.strip_prefix('_'))
+        .unwrap_or(raw);
+    if trimmed.is_empty() {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let chars: Vec<char> = trimmed.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '_' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if i == 0 {
+            for upper in ch.to_uppercase() {
+                out.push(upper);
+            }
+            continue;
+        }
+        let prev = chars[i - 1];
+        let next = chars.get(i + 1).copied();
+        let boundary = (ch.is_uppercase() && prev.is_lowercase())
+            || (ch.is_uppercase() && prev.is_uppercase() && next.is_some_and(char::is_lowercase))
+            || (ch.is_ascii_digit() && prev.is_alphabetic());
+        if boundary && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Checks if `prop_path` (or any compound sub-field such as `m_Color.r`) is in `overridden_paths`.
+pub fn is_path_overridden(overridden: Option<&HashSet<String>>, prop_path: &str) -> bool {
+    let Some(set) = overridden else {
+        return false;
+    };
+    if set.contains(prop_path) {
+        return true;
+    }
+    set.iter().any(|entry| {
+        entry
+            .strip_prefix(prop_path)
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// Renders the Unity Transform component card with Position, Rotation, Scale RGB drag fields,
+/// Reset / Reset Position / Reset Rotation / Reset Scale menu, and Undo-backed `transform_set`.
+pub fn draw_transform_card(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    go_id: &str,
+    transform_comp_id: Option<&str>,
+    is_prefab_instance: bool,
+) {
+    let theme = state.theme.clone();
+    let collapse_key = transform_comp_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("transform::{go_id}"));
+    let collapsed = state.inspector_collapsed_comps.contains(&collapse_key);
+
+    let mut tf = state
+        .inspected_transform
+        .as_ref()
+        .filter(|t| t.go_id == go_id)
+        .cloned()
+        .unwrap_or_else(|| TransformData {
+            go_id: go_id.to_string(),
+            local_position: [0.0; 3],
+            local_euler_angles: [0.0; 3],
+            local_scale: [1.0; 3],
+            world_position: [0.0; 3],
+            world_euler_angles: [0.0; 3],
+        });
+
+    let overridden_paths = if is_prefab_instance {
+        state
+            .inspected_prefab_overrides
+            .as_ref()
+            .filter(|o| o.go_id == go_id)
+            .map(|o| &o.overridden_paths)
+    } else {
+        None
+    };
+
+    let pos_overridden = is_path_overridden(overridden_paths, "m_LocalPosition");
+    let rot_overridden = is_path_overridden(overridden_paths, "m_LocalRotation")
+        || is_path_overridden(overridden_paths, "m_LocalEulerAnglesHint");
+    let scale_overridden = is_path_overridden(overridden_paths, "m_LocalScale");
+
+    let mut toggle_collapse = false;
+    let mut reset_action: Option<&'static str> = None;
+    let mut revert_prop: Option<&'static str> = None;
+    let mut pos_changed = false;
+    let mut rot_changed = false;
+    let mut scale_changed = false;
+
+    egui::Frame::NONE
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(theme.small_radius())
+        .show(ui, |ui| {
+            // Card Header
+            egui::Frame::NONE
+                .fill(theme.panel_alt)
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let chev = if collapsed {
+                            IconKind::ChevronRight
+                        } else {
+                            IconKind::ChevronDown
+                        };
+                        let chev_resp = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
+                            .interact(Sense::click());
+                        widgets::icon_widget(ui, 13.0, IconKind::TransformTool, theme.text_2);
+                        let title_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new("Transform")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme.text),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if chev_resp.clicked() || title_resp.clicked() {
+                            toggle_collapse = true;
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.menu_button(
+                                RichText::new("⋮").size(13.0).color(theme.text_2),
+                                |ui| {
+                                    if ui.button("Reset").clicked() {
+                                        reset_action = Some("all");
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Reset Position").clicked() {
+                                        reset_action = Some("pos");
+                                        ui.close();
+                                    }
+                                    if ui.button("Reset Rotation").clicked() {
+                                        reset_action = Some("rot");
+                                        ui.close();
+                                    }
+                                    if ui.button("Reset Scale").clicked() {
+                                        reset_action = Some("scale");
+                                        ui.close();
+                                    }
+                                },
+                            );
+                        });
+                    });
+                });
+
+            if !collapsed {
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+
+                        let pos_row = ui.scope(|ui| {
+                            widgets::property_row(ui, &theme, "Position", pos_overridden, |ui| {
+                                pos_changed =
+                                    widgets::vec3_editor(ui, &theme, &mut tf.local_position, 0.05);
+                            });
+                        });
+                        if pos_overridden {
+                            pos_row.response.context_menu(|ui| {
+                                if ui.button("Revert Position Override").clicked() {
+                                    revert_prop = Some("m_LocalPosition");
+                                    ui.close();
+                                }
+                            });
+                        }
+
+                        let rot_row = ui.scope(|ui| {
+                            widgets::property_row(ui, &theme, "Rotation", rot_overridden, |ui| {
+                                rot_changed = widgets::vec3_editor(
+                                    ui,
+                                    &theme,
+                                    &mut tf.local_euler_angles,
+                                    0.5,
+                                );
+                            });
+                        });
+                        if rot_overridden {
+                            rot_row.response.context_menu(|ui| {
+                                if ui.button("Revert Rotation Override").clicked() {
+                                    revert_prop = Some("m_LocalRotation");
+                                    ui.close();
+                                }
+                            });
+                        }
+
+                        let scale_row = ui.scope(|ui| {
+                            widgets::property_row(ui, &theme, "Scale", scale_overridden, |ui| {
+                                scale_changed =
+                                    widgets::vec3_editor(ui, &theme, &mut tf.local_scale, 0.02);
+                            });
+                        });
+                        if scale_overridden {
+                            scale_row.response.context_menu(|ui| {
+                                if ui.button("Revert Scale Override").clicked() {
+                                    revert_prop = Some("m_LocalScale");
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+
+    if toggle_collapse {
+        if collapsed {
+            state.inspector_collapsed_comps.remove(&collapse_key);
+        } else {
+            state.inspector_collapsed_comps.insert(collapse_key);
+        }
+    }
+
+    if let Some(action) = reset_action {
+        match action {
+            "all" => {
+                tf.local_position = [0.0; 3];
+                tf.local_euler_angles = [0.0; 3];
+                tf.local_scale = [1.0; 3];
+                bridge.mutate(
+                    "transform_set",
+                    json!({
+                        "id": go_id,
+                        "space": "local",
+                        "localPosition": [0.0, 0.0, 0.0],
+                        "localEulerAngles": [0.0, 0.0, 0.0],
+                        "localScale": [1.0, 1.0, 1.0],
+                        "undoGroupName": "Reset Transform",
+                    }),
+                    "Reset Transform",
+                    false,
+                    true,
+                    false,
+                );
+            }
+            "pos" => {
+                tf.local_position = [0.0; 3];
+                bridge.mutate(
+                    "transform_set",
+                    json!({
+                        "id": go_id,
+                        "space": "local",
+                        "localPosition": [0.0, 0.0, 0.0],
+                        "undoGroupName": "Reset Position",
+                    }),
+                    "Reset Position",
+                    false,
+                    true,
+                    false,
+                );
+            }
+            "rot" => {
+                tf.local_euler_angles = [0.0; 3];
+                bridge.mutate(
+                    "transform_set",
+                    json!({
+                        "id": go_id,
+                        "space": "local",
+                        "localEulerAngles": [0.0, 0.0, 0.0],
+                        "undoGroupName": "Reset Rotation",
+                    }),
+                    "Reset Rotation",
+                    false,
+                    true,
+                    false,
+                );
+            }
+            "scale" => {
+                tf.local_scale = [1.0; 3];
+                bridge.mutate(
+                    "transform_set",
+                    json!({
+                        "id": go_id,
+                        "space": "local",
+                        "localScale": [1.0, 1.0, 1.0],
+                        "undoGroupName": "Reset Scale",
+                    }),
+                    "Reset Scale",
+                    false,
+                    true,
+                    false,
+                );
+            }
+            _ => {}
+        }
+        state.inspected_transform = Some(tf);
+        return;
+    }
+
+    if let Some(prop_path) = revert_prop {
+        let mut args = json!({ "id": go_id });
+        if let Some(tid) = transform_comp_id {
+            args["targetId"] = json!(tid);
+            args["propertyPath"] = json!(prop_path);
+        }
+        bridge.mutate(
+            "prefab_override_revert",
+            args,
+            "Revert Transform Override",
+            true,
+            true,
+            false,
+        );
+        return;
+    }
+
+    if pos_changed {
+        bridge.mutate(
+            "transform_set",
+            json!({
+                "id": go_id,
+                "space": "local",
+                "localPosition": tf.local_position,
+                "undoGroupName": "Move Transform",
+            }),
+            "Edit Position",
+            false,
+            true,
+            false,
+        );
+        state.inspected_transform = Some(tf);
+    } else if rot_changed {
+        bridge.mutate(
+            "transform_set",
+            json!({
+                "id": go_id,
+                "space": "local",
+                "localEulerAngles": tf.local_euler_angles,
+                "undoGroupName": "Rotate Transform",
+            }),
+            "Edit Rotation",
+            false,
+            true,
+            false,
+        );
+        state.inspected_transform = Some(tf);
+    } else if scale_changed {
+        bridge.mutate(
+            "transform_set",
+            json!({
+                "id": go_id,
+                "space": "local",
+                "localScale": tf.local_scale,
+                "undoGroupName": "Scale Transform",
+            }),
+            "Edit Scale",
+            false,
+            true,
+            false,
+        );
+        state.inspected_transform = Some(tf);
+    }
+}
+
+/// Renders a single Unity `SerializedProp` with full typed drawers, prefab override styling,
+/// reorderable arrays/lists, HDR colors, curves, gradients, and object picker trigger.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_serialized_prop(
+    ui: &mut Ui,
+    theme: &Theme,
+    prop: &mut SerializedProp,
+    target: PropTarget<'_>,
+    overridden_paths: Option<&HashSet<String>>,
+    available_layers: &[(i32, String)],
+    object_picker: &mut Option<ObjectPickerState>,
+    bridge: &EditorBridge,
+) {
+    let label = pretty_prop_label(&prop.name);
+    let overridden = is_path_overridden(overridden_paths, &prop.property_path);
+
+    if prop.is_array || prop.value.is_array() {
+        draw_array_prop(
+            ui,
+            theme,
+            prop,
+            &label,
+            overridden,
+            target,
+            object_picker,
+            bridge,
+        );
+        return;
+    }
+
+    let mut pending_commit: Option<Value> = None;
+    let mut open_picker = false;
+
+    let row_resp = ui.scope(|ui| match prop.property_type.as_str() {
+        "Integer" | "ArraySize" => {
+            let mut v = prop.value.as_i64().unwrap_or(0);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let resp = ui.add(
+                    egui::DragValue::new(&mut v)
+                        .speed(1)
+                        .min_decimals(0)
+                        .max_decimals(0),
+                );
+                if resp.changed() {
+                    pending_commit = Some(json!(v));
+                }
+            });
+        }
+        "Float" => {
+            let mut v = prop.value.as_f64().unwrap_or(0.0) as f32;
+            let use_unit_slider =
+                is_unit_range_prop_name(&prop.name) && (-0.01..=1.01).contains(&v);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let resp = if use_unit_slider {
+                    ui.add(egui::Slider::new(&mut v, 0.0..=1.0).max_decimals(3))
+                } else {
+                    ui.add(egui::DragValue::new(&mut v).speed(0.05).max_decimals(4))
+                };
+                if resp.changed() {
+                    pending_commit = Some(json!(v));
+                }
+            });
+        }
+        "Boolean" => {
+            let mut v = prop.value.as_bool().unwrap_or(false);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                if ui.checkbox(&mut v, "").changed() {
+                    pending_commit = Some(Value::Bool(v));
+                }
+            });
+        }
+        "String" | "Character" | "Hash128" => {
+            let server_val = prop.value.as_str().unwrap_or("");
+            let edit_id = egui::Id::NULL.with(("prop_str", target.id_key(), &prop.property_path));
+            let mut buf: String = ui
+                .data_mut(|d| d.get_temp::<String>(edit_id))
+                .unwrap_or_else(|| server_val.to_string());
+            let mut has_focus = false;
+            let mut committed = false;
+
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut buf)
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::proportional(11.5)),
+                );
+                has_focus = resp.has_focus();
+                if resp.lost_focus() || (has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    if buf != server_val {
+                        committed = true;
+                    }
+                }
+            });
+
+            if committed {
+                let final_val = if prop.property_type == "Character" {
+                    buf.chars()
+                        .next()
+                        .map(|c| c.to_string())
+                        .unwrap_or_default()
+                } else {
+                    buf.clone()
+                };
+                pending_commit = Some(Value::String(final_val));
+                ui.data_mut(|d| d.remove::<String>(edit_id));
+            } else if has_focus {
+                ui.data_mut(|d| d.insert_temp(edit_id, buf));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(edit_id));
+            }
+        }
+        "Enum" => {
+            let cur_idx = prop
+                .value
+                .get("index")
+                .and_then(|v| v.as_i64())
+                .or_else(|| prop.value.as_i64())
+                .unwrap_or(0);
+            let cur_int = prop
+                .value
+                .get("value")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(cur_idx);
+            let cur_name = prop
+                .value
+                .get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| prop.value.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Value ({cur_int})"));
+
+            let options = enum_options_for_prop(prop);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                egui::ComboBox::from_id_salt(("prop_enum", target.id_key(), &prop.property_path))
+                    .selected_text(&cur_name)
+                    .width(ui.available_width().max(90.0))
+                    .show_ui(ui, |ui| {
+                        if !options.is_empty() {
+                            for (i, opt) in options.iter().enumerate() {
+                                let selected =
+                                    opt.eq_ignore_ascii_case(&cur_name) || i as i64 == cur_idx;
+                                if ui.selectable_label(selected, opt).clicked() {
+                                    pending_commit = Some(json!(opt));
+                                }
+                            }
+                        } else {
+                            let mut idx_val = cur_int as i32;
+                            ui.label(
+                                RichText::new(format!("Current: {cur_name}"))
+                                    .size(10.5)
+                                    .color(theme.text_3),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Index").size(11.0).color(theme.text_2));
+                                if ui
+                                    .add(egui::DragValue::new(&mut idx_val).speed(1))
+                                    .changed()
+                                {
+                                    pending_commit = Some(json!(idx_val));
+                                }
+                            });
+                        }
+                    });
+            });
+        }
+        "Vector2" => {
+            let mut v = json_to_vec2(&prop.value);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                if widgets::vec2_editor(ui, theme, &mut v, 0.05) {
+                    pending_commit = Some(json!({ "x": v[0], "y": v[1] }));
+                }
+            });
+        }
+        "Vector2Int" => {
+            let mut x = prop.value.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut y = prop.value.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("X").size(10.0).strong().color(theme.sem_x));
+                    changed |= ui.add(egui::DragValue::new(&mut x).speed(1)).changed();
+                    ui.label(RichText::new("Y").size(10.0).strong().color(theme.sem_y));
+                    changed |= ui.add(egui::DragValue::new(&mut y).speed(1)).changed();
+                });
+                if changed {
+                    pending_commit = Some(json!({ "x": x, "y": y }));
+                }
+            });
+        }
+        "Vector3" => {
+            let mut v = json_to_vec3(&prop.value);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                if widgets::vec3_editor(ui, theme, &mut v, 0.05) {
+                    pending_commit = Some(json!({ "x": v[0], "y": v[1], "z": v[2] }));
+                }
+            });
+        }
+        "Vector3Int" => {
+            let mut x = prop.value.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut y = prop.value.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut z = prop.value.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("X").size(10.0).strong().color(theme.sem_x));
+                    changed |= ui.add(egui::DragValue::new(&mut x).speed(1)).changed();
+                    ui.label(RichText::new("Y").size(10.0).strong().color(theme.sem_y));
+                    changed |= ui.add(egui::DragValue::new(&mut y).speed(1)).changed();
+                    ui.label(RichText::new("Z").size(10.0).strong().color(theme.sem_z));
+                    changed |= ui.add(egui::DragValue::new(&mut z).speed(1)).changed();
+                });
+                if changed {
+                    pending_commit = Some(json!({ "x": x, "y": y, "z": z }));
+                }
+            });
+        }
+        "Vector4" | "Quaternion" => {
+            let mut v = json_to_vec4(&prop.value);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                if widgets::vec4_editor(ui, theme, &mut v, 0.05) {
+                    pending_commit = Some(json!({ "x": v[0], "y": v[1], "z": v[2], "w": v[3] }));
+                }
+            });
+        }
+        "Rect" => {
+            let mut r = json_to_rect(&prop.value);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let mut changed = false;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let w = ((ui.available_width() - 4.0) * 0.5).max(46.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        changed |=
+                            widgets::axis_drag_f32(ui, theme, "X", theme.sem_x, &mut r[0], 0.1, w)
+                                .changed();
+                        changed |=
+                            widgets::axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut r[1], 0.1, w)
+                                .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        changed |=
+                            widgets::axis_drag_f32(ui, theme, "W", theme.sem_z, &mut r[2], 0.1, w)
+                                .changed();
+                        changed |=
+                            widgets::axis_drag_f32(ui, theme, "H", theme.text_3, &mut r[3], 0.1, w)
+                                .changed();
+                    });
+                });
+                if changed {
+                    pending_commit = Some(json!({
+                        "x": r[0],
+                        "y": r[1],
+                        "width": r[2],
+                        "height": r[3],
+                    }));
+                }
+            });
+        }
+        "RectInt" => {
+            let mut x = prop.value.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut y = prop.value.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut w = prop
+                .value
+                .get("width")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let mut h = prop
+                .value
+                .get("height")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("X").size(10.0).color(theme.sem_x));
+                    changed |= ui.add(egui::DragValue::new(&mut x).speed(1)).changed();
+                    ui.label(RichText::new("Y").size(10.0).color(theme.sem_y));
+                    changed |= ui.add(egui::DragValue::new(&mut y).speed(1)).changed();
+                    ui.label(RichText::new("W").size(10.0).color(theme.sem_z));
+                    changed |= ui.add(egui::DragValue::new(&mut w).speed(1)).changed();
+                    ui.label(RichText::new("H").size(10.0).color(theme.text_3));
+                    changed |= ui.add(egui::DragValue::new(&mut h).speed(1)).changed();
+                });
+                if changed {
+                    pending_commit = Some(json!({ "x": x, "y": y, "width": w, "height": h }));
+                }
+            });
+        }
+        "Bounds" => {
+            let mut center = json_to_vec3(prop.value.get("center").unwrap_or(&Value::Null));
+            let mut size = json_to_vec3(
+                prop.value
+                    .get("size")
+                    .or_else(|| prop.value.get("extents"))
+                    .unwrap_or(&Value::Null),
+            );
+            let mut changed = false;
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(RichText::new("Center").size(10.0).color(theme.text_3));
+                    changed |= widgets::vec3_editor(ui, theme, &mut center, 0.05);
+                    ui.label(RichText::new("Size").size(10.0).color(theme.text_3));
+                    changed |= widgets::vec3_editor(ui, theme, &mut size, 0.05);
+                });
+            });
+            if changed {
+                pending_commit = Some(json!({
+                    "center": { "x": center[0], "y": center[1], "z": center[2] },
+                    "size": { "x": size[0], "y": size[1], "z": size[2] },
+                }));
+            }
+        }
+        "BoundsInt" => {
+            let pos_v = prop.value.get("position").unwrap_or(&Value::Null);
+            let sz_v = prop.value.get("size").unwrap_or(&Value::Null);
+            let mut pos = [
+                pos_v.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                pos_v.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                pos_v.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            ];
+            let mut sz = [
+                sz_v.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                sz_v.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                sz_v.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            ];
+            let mut changed = false;
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Pos").size(10.0).color(theme.text_3));
+                        for v in &mut pos {
+                            changed |= ui.add(egui::DragValue::new(v).speed(1)).changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Size").size(10.0).color(theme.text_3));
+                        for v in &mut sz {
+                            changed |= ui.add(egui::DragValue::new(v).speed(1)).changed();
+                        }
+                    });
+                });
+            });
+            if changed {
+                pending_commit = Some(json!({
+                    "position": { "x": pos[0], "y": pos[1], "z": pos[2] },
+                    "size": { "x": sz[0], "y": sz[1], "z": sz[2] },
+                }));
+            }
+        }
+        "Color" => {
+            let rgba = json_to_rgba(&prop.value);
+            let lower = prop.name.to_ascii_lowercase();
+            let is_hdr = rgba[0] > 1.0
+                || rgba[1] > 1.0
+                || rgba[2] > 1.0
+                || lower.contains("emission")
+                || lower.contains("hdr");
+            let popup_id = egui::Id::NULL.with(("color_pop", target.id_key(), &prop.property_path));
+            let mut pop_open = ui.data_mut(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
+
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                if widgets::color_swatch_button(ui, theme, rgba, is_hdr).clicked() {
+                    pop_open = !pop_open;
+                    ui.data_mut(|d| d.insert_temp(popup_id, pop_open));
+                }
+            });
+
+            if pop_open {
+                let mut open_flag = true;
+                let mut edited = rgba;
+                let max_rgb = edited[0].max(edited[1]).max(edited[2]);
+                let mut intensity = if max_rgb > 1.0 { max_rgb.log2() } else { 0.0 };
+                let scale = 2.0f32.powf(intensity).max(1e-4);
+                let mut base_rgba = [
+                    (edited[0] / scale).clamp(0.0, 1.0),
+                    (edited[1] / scale).clamp(0.0, 1.0),
+                    (edited[2] / scale).clamp(0.0, 1.0),
+                    edited[3].clamp(0.0, 1.0),
+                ];
+                let mut changed = false;
+
+                egui::Window::new(format!("Color — {label}"))
+                    .id(popup_id.with("win"))
+                    .open(&mut open_flag)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_width(240.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Picker").size(11.0).color(theme.text_2));
+                            if ui
+                                .color_edit_button_rgba_unmultiplied(&mut base_rgba)
+                                .changed()
+                            {
+                                let mult = 2.0f32.powf(intensity);
+                                edited = [
+                                    base_rgba[0] * mult,
+                                    base_rgba[1] * mult,
+                                    base_rgba[2] * mult,
+                                    base_rgba[3],
+                                ];
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("R").size(10.5).color(theme.sem_x));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut edited[0])
+                                        .speed(0.01)
+                                        .range(0.0..=100.0),
+                                )
+                                .changed();
+                            ui.label(RichText::new("G").size(10.5).color(theme.sem_y));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut edited[1])
+                                        .speed(0.01)
+                                        .range(0.0..=100.0),
+                                )
+                                .changed();
+                            ui.label(RichText::new("B").size(10.5).color(theme.sem_z));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut edited[2])
+                                        .speed(0.01)
+                                        .range(0.0..=100.0),
+                                )
+                                .changed();
+                            ui.label(RichText::new("A").size(10.5).color(theme.text_2));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut edited[3])
+                                        .speed(0.01)
+                                        .range(0.0..=1.0),
+                                )
+                                .changed();
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("HDR Intensity")
+                                    .size(11.0)
+                                    .color(theme.text_2),
+                            );
+                            if ui
+                                .add(egui::Slider::new(&mut intensity, -4.0..=10.0).max_decimals(2))
+                                .changed()
+                            {
+                                let mult = 2.0f32.powf(intensity);
+                                edited[0] = base_rgba[0] * mult;
+                                edited[1] = base_rgba[1] * mult;
+                                edited[2] = base_rgba[2] * mult;
+                                changed = true;
+                            }
+                        });
+                    });
+
+                if !open_flag {
+                    ui.data_mut(|d| d.insert_temp(popup_id, false));
+                }
+                if changed {
+                    pending_commit = Some(json!({
+                        "r": edited[0],
+                        "g": edited[1],
+                        "b": edited[2],
+                        "a": edited[3],
+                    }));
+                }
+            }
+        }
+        "LayerMask" => {
+            let mut mask = prop.value.as_i64().unwrap_or(0) as i32;
+            let summary = layer_mask_summary(mask, available_layers);
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                egui::ComboBox::from_id_salt((
+                    "prop_layermask",
+                    target.id_key(),
+                    &prop.property_path,
+                ))
+                .selected_text(summary)
+                .width(ui.available_width().max(90.0))
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(mask == 0, "Nothing").clicked() {
+                        mask = 0;
+                        pending_commit = Some(json!(mask));
+                    }
+                    if ui.selectable_label(mask == -1, "Everything").clicked() {
+                        mask = -1;
+                        pending_commit = Some(json!(mask));
+                    }
+                    ui.separator();
+                    for &(idx, ref layer_name) in available_layers {
+                        if !(0..32).contains(&idx) {
+                            continue;
+                        }
+                        let bit = 1i32 << idx;
+                        let mut set = (mask & bit) != 0;
+                        if ui
+                            .checkbox(&mut set, format!("{idx}: {layer_name}"))
+                            .changed()
+                        {
+                            if set {
+                                mask |= bit;
+                            } else {
+                                mask &= !bit;
+                            }
+                            pending_commit = Some(json!(mask));
+                        }
+                    }
+                });
+            });
+        }
+        "ObjectReference" => {
+            let expected_type = clean_object_type_name(&prop.type_name);
+            let is_missing = prop
+                .value
+                .get("missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || (prop.value.is_object()
+                    && prop
+                        .value
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .is_empty()
+                    && prop
+                        .value
+                        .get("instanceId")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        != 0);
+            let assigned_name = prop
+                .value
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    prop.value
+                        .get("assetPath")
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| p.rsplit('/').next())
+                });
+            let is_assigned = !prop.value.is_null() && (assigned_name.is_some() || is_missing);
+            let display = if is_missing {
+                format!("Missing ({expected_type})")
+            } else if let Some(name) = assigned_name {
+                format!("{name} ({expected_type})")
+            } else {
+                format!("None ({expected_type})")
+            };
+
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let fill = if is_missing {
+                        theme.sem_err_bg
+                    } else {
+                        theme.input
+                    };
+                    let fg = if is_missing {
+                        theme.sem_err
+                    } else if is_assigned {
+                        theme.text
+                    } else {
+                        theme.text_3
+                    };
+                    let stroke = if is_missing {
+                        theme.sem_err
+                    } else {
+                        theme.border
+                    };
+                    let btn_w =
+                        (ui.available_width() - if is_assigned { 44.0 } else { 24.0 }).max(60.0);
+                    egui::Frame::NONE
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, stroke))
+                        .corner_radius(theme.small_radius())
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.set_min_width(btn_w);
+                            ui.set_max_width(btn_w);
+                            ui.add(
+                                egui::Label::new(RichText::new(&display).size(11.0).color(fg))
+                                    .truncate(),
+                            );
+                        });
+                    if ui
+                        .add_sized(
+                            vec2(20.0, 20.0),
+                            egui::Button::new(RichText::new("◎").size(11.5).color(theme.text_2))
+                                .fill(theme.elevated)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(theme.small_radius()),
+                        )
+                        .on_hover_text(format!("Select {expected_type}"))
+                        .clicked()
+                    {
+                        open_picker = true;
+                    }
+                    if is_assigned
+                        && ui
+                            .add_sized(
+                                vec2(18.0, 20.0),
+                                egui::Button::new(
+                                    RichText::new("×").size(11.0).color(theme.text_3),
+                                )
+                                .fill(theme.elevated)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .on_hover_text("Clear Reference")
+                            .clicked()
+                    {
+                        pending_commit = Some(Value::Null);
+                    }
+                });
+            });
+        }
+        "AnimationCurve" => {
+            let keys = extract_curve_keys(&prop.value);
+            let pop_id = egui::Id::NULL.with(("curve_pop", target.id_key(), &prop.property_path));
+            let mut pop_open = ui.data_mut(|d| d.get_temp::<bool>(pop_id).unwrap_or(false));
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                if widgets::curve_preview(ui, theme, &keys, 24.0)
+                    .on_hover_text("Click to edit AnimationCurve keyframes")
+                    .clicked()
+                {
+                    pop_open = !pop_open;
+                    ui.data_mut(|d| d.insert_temp(pop_id, pop_open));
+                }
+            });
+            if pop_open {
+                let mut open_flag = true;
+                let mut edited_keys = if keys.is_empty() {
+                    vec![(0.0, 0.0), (1.0, 1.0)]
+                } else {
+                    keys
+                };
+                let mut changed = false;
+                egui::Window::new(format!("Curve — {label}"))
+                    .id(pop_id.with("win"))
+                    .open(&mut open_flag)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_width(250.0);
+                        widgets::curve_preview(ui, theme, &edited_keys, 76.0);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Linear").clicked() {
+                                edited_keys = vec![(0.0, 0.0), (1.0, 1.0)];
+                                changed = true;
+                            }
+                            if ui.small_button("Constant 1").clicked() {
+                                edited_keys = vec![(0.0, 1.0), (1.0, 1.0)];
+                                changed = true;
+                            }
+                            if ui.small_button("Ease").clicked() {
+                                edited_keys = vec![(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)];
+                                changed = true;
+                            }
+                            if ui.small_button("+ Key").clicked() {
+                                let last_t = edited_keys.last().map(|k| k.0).unwrap_or(0.0);
+                                edited_keys.push((last_t + 0.5, 0.5));
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let mut remove_idx = None;
+                        for (i, (t, v)) in edited_keys.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("#{i}"))
+                                        .size(10.5)
+                                        .color(theme.text_3),
+                                );
+                                ui.label(RichText::new("t").size(10.5).color(theme.text_2));
+                                changed |= ui.add(egui::DragValue::new(t).speed(0.02)).changed();
+                                ui.label(RichText::new("v").size(10.5).color(theme.text_2));
+                                changed |= ui.add(egui::DragValue::new(v).speed(0.02)).changed();
+                                if ui.small_button("×").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(ri) = remove_idx
+                            && edited_keys.len() > 1
+                        {
+                            edited_keys.remove(ri);
+                            changed = true;
+                        }
+                    });
+                if !open_flag {
+                    ui.data_mut(|d| d.insert_temp(pop_id, false));
+                }
+                if changed {
+                    let keys_json: Vec<Value> = edited_keys
+                        .iter()
+                        .map(|&(t, v)| json!({ "time": t, "value": v }))
+                        .collect();
+                    pending_commit = Some(json!({ "keys": keys_json }));
+                }
+            }
+        }
+        "Gradient" => {
+            let stops = extract_gradient_stops(&prop.value);
+            let pop_id = egui::Id::NULL.with(("grad_pop", target.id_key(), &prop.property_path));
+            let mut pop_open = ui.data_mut(|d| d.get_temp::<bool>(pop_id).unwrap_or(false));
+            widgets::property_row(ui, theme, &label, overridden, |ui| {
+                if widgets::gradient_preview(ui, theme, &stops, 20.0)
+                    .on_hover_text("Click to edit Gradient stops")
+                    .clicked()
+                {
+                    pop_open = !pop_open;
+                    ui.data_mut(|d| d.insert_temp(pop_id, pop_open));
+                }
+            });
+            if pop_open {
+                let mut open_flag = true;
+                let mut edited_stops = if stops.is_empty() {
+                    vec![(0.0, [1.0, 1.0, 1.0, 1.0]), (1.0, [0.0, 0.0, 0.0, 1.0])]
+                } else {
+                    stops
+                };
+                let mut changed = false;
+                egui::Window::new(format!("Gradient — {label}"))
+                    .id(pop_id.with("win"))
+                    .open(&mut open_flag)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_width(250.0);
+                        widgets::gradient_preview(ui, theme, &edited_stops, 28.0);
+                        ui.add_space(6.0);
+                        let mut remove_idx = None;
+                        let stop_count = edited_stops.len();
+                        for (i, (t, col)) in edited_stops.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                changed |= ui.color_edit_button_rgba_unmultiplied(col).changed();
+                                ui.label(RichText::new("t").size(10.5).color(theme.text_2));
+                                changed |= ui
+                                    .add(egui::Slider::new(t, 0.0..=1.0).max_decimals(2))
+                                    .changed();
+                                if stop_count > 2 && ui.small_button("×").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(ri) = remove_idx {
+                            edited_stops.remove(ri);
+                            changed = true;
+                        }
+                        if edited_stops.len() < 8 && ui.small_button("+ Add Color Stop").clicked() {
+                            edited_stops.push((0.5, [0.5, 0.5, 0.5, 1.0]));
+                            edited_stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            changed = true;
+                        }
+                    });
+                if !open_flag {
+                    ui.data_mut(|d| d.insert_temp(pop_id, false));
+                }
+                if changed {
+                    let color_keys: Vec<Value> = edited_stops
+                        .iter()
+                        .map(|&(t, c)| {
+                            json!({
+                                "time": t,
+                                "color": { "r": c[0], "g": c[1], "b": c[2], "a": c[3] }
+                            })
+                        })
+                        .collect();
+                    let alpha_keys: Vec<Value> = edited_stops
+                        .iter()
+                        .map(|&(t, c)| json!({ "time": t, "alpha": c[3] }))
+                        .collect();
+                    pending_commit = Some(json!({
+                        "colorKeys": color_keys,
+                        "alphaKeys": alpha_keys,
+                    }));
+                }
+            }
+        }
+        _ => {
+            if let Some(map) = prop.value.as_object()
+                && !map.is_empty()
+            {
+                let fold_id =
+                    egui::Id::NULL.with(("prop_struct", target.id_key(), &prop.property_path));
+                let mut open = ui.data_mut(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
+                let hdr = ui.horizontal(|ui| {
+                    let ico = if open {
+                        IconKind::ChevronDown
+                    } else {
+                        IconKind::ChevronRight
+                    };
+                    widgets::icon_widget(ui, 11.0, ico, theme.text_3);
+                    ui.add(
+                        egui::Label::new(RichText::new(&label).size(11.0).color(if overridden {
+                            theme.text
+                        } else {
+                            theme.text_2
+                        }))
+                        .sense(Sense::click()),
+                    )
+                });
+                if hdr.inner.clicked() {
+                    open = !open;
+                    ui.data_mut(|d| d.insert_temp(fold_id, open));
+                }
+                if open {
+                    let entries: Vec<(String, Value)> =
+                        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    ui.indent(fold_id, |ui| {
+                        for (sub_k, sub_v) in entries {
+                            let mut sub_prop = SerializedProp {
+                                property_path: format!("{}.{}", prop.property_path, sub_k),
+                                name: sub_k,
+                                property_type: infer_json_prop_type(&sub_v).to_string(),
+                                type_name: String::new(),
+                                is_array: sub_v.is_array(),
+                                value: sub_v,
+                            };
+                            draw_serialized_prop(
+                                ui,
+                                theme,
+                                &mut sub_prop,
+                                target,
+                                overridden_paths,
+                                available_layers,
+                                object_picker,
+                                bridge,
+                            );
+                        }
+                    });
+                }
+            } else {
+                let text = compact_value_preview(&prop.value);
+                widgets::property_row(ui, theme, &label, overridden, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).size(11.0).color(theme.text_3))
+                            .truncate(),
+                    );
+                });
+            }
+        }
+    });
+
+    // Right-click Prefab Override Revert / Apply menu.
+    if overridden
+        && let PropTarget::Component {
+            go_id,
+            comp_id,
+            is_prefab_instance: true,
+        } = target
+    {
+        let prop_path = prop.property_path.clone();
+        row_resp.response.context_menu(|ui| {
+            if ui.button("Revert Override").clicked() {
+                bridge.mutate(
+                    "prefab_override_revert",
+                    json!({
+                        "id": go_id,
+                        "targetId": comp_id,
+                        "propertyPath": prop_path,
+                    }),
+                    "Revert Override",
+                    true,
+                    true,
+                    false,
+                );
+                ui.close();
+            }
+            if ui.button("Apply Override to Prefab").clicked() {
+                bridge.mutate(
+                    "prefab_override_apply",
+                    json!({
+                        "id": go_id,
+                        "targetId": comp_id,
+                        "propertyPath": prop_path,
+                    }),
+                    "Apply Override",
+                    true,
+                    true,
+                    false,
+                );
+                ui.close();
+            }
+        });
+    }
+
+    if open_picker {
+        let expected_type = clean_object_type_name(&prop.type_name);
+        let query_id = object_picker
+            .as_ref()
+            .map(|p| p.query_id.wrapping_add(1))
+            .unwrap_or(1);
+        *object_picker = Some(ObjectPickerState {
+            target_comp_id: target.picker_target_key(),
+            property_path: prop.property_path.clone(),
+            expected_type: expected_type.clone(),
+            search: String::new(),
+            query_id,
+            results: Vec::new(),
+        });
+        let mut args = json!({ "limit": 200 });
+        if !expected_type.is_empty() && expected_type != "Object" {
+            args["type"] = json!(expected_type);
+        }
+        bridge.request(
+            "asset_find",
+            args,
+            RequestTag::ObjectPickerSearch { query_id },
+        );
+    }
+
+    if let Some(new_val) = pending_commit {
+        prop.value = new_val.clone();
+        target.commit(
+            bridge,
+            &prop.property_path,
+            new_val,
+            &format!("Edit {label}"),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_array_prop(
+    ui: &mut Ui,
+    theme: &Theme,
+    prop: &mut SerializedProp,
+    label: &str,
+    overridden: bool,
+    target: PropTarget<'_>,
+    object_picker: &mut Option<ObjectPickerState>,
+    bridge: &EditorBridge,
+) {
+    let mut items: Vec<Value> = prop.value.as_array().cloned().unwrap_or_default();
+    let fold_id = egui::Id::NULL.with(("prop_array", target.id_key(), &prop.property_path));
+    let mut open = ui.data_mut(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
+    let mut dirty = false;
+
+    let row_start = ui.cursor().min;
+    let hdr_resp = ui.horizontal(|ui| {
+        let ico = if open {
+            IconKind::ChevronDown
+        } else {
+            IconKind::ChevronRight
+        };
+        let chev = widgets::icon_widget(ui, 11.0, ico, theme.text_3).interact(Sense::click());
+        let lbl_rt = if overridden {
+            RichText::new(label).size(11.0).strong().color(theme.text)
+        } else {
+            RichText::new(label).size(11.0).color(theme.text_2)
+        };
+        let lbl = ui.add(egui::Label::new(lbl_rt).sense(Sense::click()));
+        if chev.clicked() || lbl.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(fold_id, open));
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("+").on_hover_text("Add Element").clicked() {
+                let sample = default_array_element(&items, &prop.type_name);
+                items.push(sample);
+                open = true;
+                ui.data_mut(|d| d.insert_temp(fold_id, true));
+                dirty = true;
+            }
+            let mut size = items.len() as i32;
+            let sz_resp = ui.add(
+                egui::DragValue::new(&mut size)
+                    .speed(0.2)
+                    .range(0..=512)
+                    .prefix("Size: "),
+            );
+            if sz_resp.changed() {
+                let target_len = size.max(0) as usize;
+                while items.len() < target_len {
+                    items.push(default_array_element(&items, &prop.type_name));
+                }
+                items.truncate(target_len);
+                dirty = true;
+            }
+        });
+    });
+
+    if overridden {
+        let bar = egui::Rect::from_min_max(
+            pos2(row_start.x - 6.0, hdr_resp.response.rect.top() + 1.0),
+            pos2(row_start.x - 3.5, hdr_resp.response.rect.bottom() - 1.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), theme.sem_override);
+    }
+
+    if open {
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let len = items.len();
+
+        ui.indent(fold_id, |ui| {
+            if items.is_empty() {
+                ui.label(
+                    RichText::new("List is Empty")
+                        .size(10.5)
+                        .italics()
+                        .color(theme.text_3),
+                );
+            }
+            for (i, item) in items.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new(format!("Element {i}"))
+                            .size(10.5)
+                            .color(theme.text_3),
+                    );
+                    if draw_array_element_inline(
+                        ui,
+                        theme,
+                        item,
+                        target,
+                        &prop.property_path,
+                        i,
+                        &prop.type_name,
+                        object_picker,
+                        bridge,
+                    ) {
+                        dirty = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("−").on_hover_text("Remove").clicked() {
+                            remove_idx = Some(i);
+                        }
+                        if ui
+                            .add_enabled(i + 1 < len, egui::Button::new("▼").small())
+                            .on_hover_text("Move Down")
+                            .clicked()
+                        {
+                            move_down = Some(i);
+                        }
+                        if ui
+                            .add_enabled(i > 0, egui::Button::new("▲").small())
+                            .on_hover_text("Move Up")
+                            .clicked()
+                        {
+                            move_up = Some(i);
+                        }
+                    });
+                });
+            }
+        });
+
+        if let Some(idx) = move_up
+            && idx > 0
+            && idx < items.len()
+        {
+            items.swap(idx, idx - 1);
+            dirty = true;
+        }
+        if let Some(idx) = move_down
+            && idx + 1 < items.len()
+        {
+            items.swap(idx, idx + 1);
+            dirty = true;
+        }
+        if let Some(idx) = remove_idx
+            && idx < items.len()
+        {
+            items.remove(idx);
+            dirty = true;
+        }
+    }
+
+    if dirty {
+        let new_val = Value::Array(items);
+        prop.value = new_val.clone();
+        target.commit(
+            bridge,
+            &prop.property_path,
+            new_val,
+            &format!("Edit {label}"),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_array_element_inline(
+    ui: &mut Ui,
+    theme: &Theme,
+    item: &mut Value,
+    target: PropTarget<'_>,
+    parent_path: &str,
+    index: usize,
+    type_name: &str,
+    object_picker: &mut Option<ObjectPickerState>,
+    bridge: &EditorBridge,
+) -> bool {
+    match item {
+        Value::Bool(b) => ui.checkbox(b, "").changed(),
+        Value::Number(n) => {
+            if let Some(mut iv) = n.as_i64() {
+                if ui.add(egui::DragValue::new(&mut iv).speed(1)).changed() {
+                    *item = json!(iv);
+                    return true;
+                }
+            } else if let Some(fv) = n.as_f64() {
+                let mut f = fv as f32;
+                if ui.add(egui::DragValue::new(&mut f).speed(0.05)).changed() {
+                    *item = json!(f);
+                    return true;
+                }
+            }
+            false
+        }
+        Value::String(s) => {
+            let resp = ui.add(
+                egui::TextEdit::singleline(s)
+                    .desired_width(110.0)
+                    .font(FontId::proportional(11.0)),
+            );
+            resp.lost_focus() || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+        }
+        Value::Null => {
+            let elem_path = format!("{parent_path}.Array.data[{index}]");
+            ui.label(RichText::new("None").size(10.5).color(theme.text_3));
+            if ui.small_button("◎").on_hover_text("Pick Object").clicked() {
+                let query_id = object_picker
+                    .as_ref()
+                    .map(|p| p.query_id.wrapping_add(1))
+                    .unwrap_or(1);
+                let expected = clean_object_type_name(type_name);
+                *object_picker = Some(ObjectPickerState {
+                    target_comp_id: target.picker_target_key(),
+                    property_path: elem_path,
+                    expected_type: expected.clone(),
+                    search: String::new(),
+                    query_id,
+                    results: Vec::new(),
+                });
+                let mut args = json!({ "limit": 200 });
+                if !expected.is_empty() && expected != "Object" {
+                    args["type"] = json!(expected);
+                }
+                bridge.request(
+                    "asset_find",
+                    args,
+                    RequestTag::ObjectPickerSearch { query_id },
+                );
+            }
+            false
+        }
+        Value::Object(map) => {
+            if map.contains_key("r") && map.contains_key("g") && map.contains_key("b") {
+                let mut rgba = json_to_rgba(&Value::Object(map.clone()));
+                if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
+                    *item = json!({ "r": rgba[0], "g": rgba[1], "b": rgba[2], "a": rgba[3] });
+                    return true;
+                }
+                false
+            } else if map.contains_key("x") && map.contains_key("y") && map.contains_key("z") {
+                let mut v = json_to_vec3(&Value::Object(map.clone()));
+                if widgets::vec3_editor(ui, theme, &mut v, 0.05) {
+                    *item = json!({ "x": v[0], "y": v[1], "z": v[2] });
+                    return true;
+                }
+                false
+            } else if let Some(name) = map.get("name").and_then(|v| v.as_str()) {
+                let elem_path = format!("{parent_path}.Array.data[{index}]");
+                ui.add(
+                    egui::Label::new(RichText::new(name).size(11.0).color(theme.text)).truncate(),
+                );
+                if ui.small_button("◎").on_hover_text("Pick Object").clicked() {
+                    let query_id = object_picker
+                        .as_ref()
+                        .map(|p| p.query_id.wrapping_add(1))
+                        .unwrap_or(1);
+                    let expected = clean_object_type_name(type_name);
+                    *object_picker = Some(ObjectPickerState {
+                        target_comp_id: target.picker_target_key(),
+                        property_path: elem_path,
+                        expected_type: expected.clone(),
+                        search: String::new(),
+                        query_id,
+                        results: Vec::new(),
+                    });
+                    let mut args = json!({ "limit": 200 });
+                    if !expected.is_empty() && expected != "Object" {
+                        args["type"] = json!(expected);
+                    }
+                    bridge.request(
+                        "asset_find",
+                        args,
+                        RequestTag::ObjectPickerSearch { query_id },
+                    );
+                }
+                false
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(compact_value_preview(item))
+                            .size(10.5)
+                            .color(theme.text_3),
+                    )
+                    .truncate(),
+                );
+                false
+            }
+        }
+        _ => {
+            ui.label(
+                RichText::new(compact_value_preview(item))
+                    .size(10.5)
+                    .color(theme.text_3),
+            );
+            false
+        }
+    }
+}
+
+/// Renders the floating searchable Object Picker modal when `state.object_picker` is active.
+pub fn show_object_picker_modal(
+    ctx: &egui::Context,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+) {
+    let Some(mut picker) = state.object_picker.clone() else {
+        return;
+    };
+    let theme = state.theme.clone();
+    let mut open = true;
+    let mut picked_value: Option<Value> = None;
+    let mut trigger_search = false;
+
+    let title = if picker.expected_type.is_empty() {
+        "Select Object".to_string()
+    } else {
+        format!("Select {}", picker.expected_type)
+    };
+
+    egui::Window::new(title)
+        .id(egui::Id::NULL.with("unbound_object_picker_modal"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size(vec2(380.0, 420.0))
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            if widgets::search_field(
+                ui,
+                &theme,
+                &mut picker.search,
+                "Search assets or scene objects...",
+            ) {
+                trigger_search = true;
+            }
+            ui.add_space(6.0);
+
+            let query_lower = picker.search.trim().to_ascii_lowercase();
+            let type_lower = picker.expected_type.to_ascii_lowercase();
+            let is_scene_candidate_type = matches!(
+                type_lower.as_str(),
+                "" | "object"
+                    | "gameobject"
+                    | "transform"
+                    | "component"
+                    | "monobehaviour"
+                    | "behaviour"
+                    | "camera"
+                    | "light"
+                    | "rigidbody"
+                    | "collider"
+                    | "audiosource"
+                    | "animator"
+                    | "recttransform"
+            );
+
+            // Merge RPC `asset_find` results with local cached `state.assets` fallback.
+            let asset_items: Vec<&AssetEntry> = if !picker.results.is_empty() {
+                picker
+                    .results
+                    .iter()
+                    .filter(|a| !a.is_folder)
+                    .filter(|a| {
+                        query_lower.is_empty()
+                            || a.name.to_ascii_lowercase().contains(&query_lower)
+                            || a.path.to_ascii_lowercase().contains(&query_lower)
+                    })
+                    .collect()
+            } else {
+                state
+                    .assets
+                    .iter()
+                    .filter(|a| !a.is_folder)
+                    .filter(|a| {
+                        type_lower.is_empty()
+                            || type_lower == "object"
+                            || a.short_type.to_ascii_lowercase().contains(&type_lower)
+                            || a.asset_type.to_ascii_lowercase().contains(&type_lower)
+                            || (type_lower == "gameobject"
+                                && a.path.to_ascii_lowercase().ends_with(".prefab"))
+                    })
+                    .filter(|a| {
+                        query_lower.is_empty()
+                            || a.name.to_ascii_lowercase().contains(&query_lower)
+                            || a.path.to_ascii_lowercase().contains(&query_lower)
+                    })
+                    .take(200)
+                    .collect()
+            };
+
+            egui::ScrollArea::vertical()
+                .id_salt("object_picker_scroll")
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    // None option
+                    let none_resp = egui::Frame::NONE
+                        .fill(theme.panel_alt)
+                        .corner_radius(theme.small_radius())
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("None")
+                                    .size(11.5)
+                                    .italics()
+                                    .color(theme.text_2),
+                            );
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if none_resp.clicked() {
+                        picked_value = Some(Value::Null);
+                    }
+
+                    // Scene GameObjects when picking scene-compatible object types
+                    if is_scene_candidate_type {
+                        let scene_gos = state.all_gameobjects_flat();
+                        let matching_gos: Vec<_> = scene_gos
+                            .into_iter()
+                            .filter(|go| {
+                                query_lower.is_empty()
+                                    || go.name.to_ascii_lowercase().contains(&query_lower)
+                                    || go.path.to_ascii_lowercase().contains(&query_lower)
+                            })
+                            .filter(|go| {
+                                type_lower.is_empty()
+                                    || type_lower == "object"
+                                    || type_lower == "gameobject"
+                                    || type_lower == "transform"
+                                    || go.components.iter().any(|c| {
+                                        c.short_name.to_ascii_lowercase().contains(&type_lower)
+                                            || c.type_name
+                                                .to_ascii_lowercase()
+                                                .contains(&type_lower)
+                                    })
+                            })
+                            .take(60)
+                            .collect();
+
+                        if !matching_gos.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("SCENE OBJECTS")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(theme.text_3),
+                            );
+                            for go in matching_gos {
+                                let resp = egui::Frame::NONE
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(theme.small_radius())
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (ico, col) = if go.is_prefab_instance {
+                                                (IconKind::Prefab, theme.sem_prefab)
+                                            } else {
+                                                (IconKind::Cube, theme.text_2)
+                                            };
+                                            widgets::icon_widget(ui, 13.0, ico, col);
+                                            ui.label(
+                                                RichText::new(&go.name)
+                                                    .size(11.5)
+                                                    .color(theme.text),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&go.path)
+                                                                .size(10.0)
+                                                                .color(theme.text_3),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        resp.rect,
+                                        theme.small_radius(),
+                                        theme.hover,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    picked_value = Some(json!(go.id));
+                                }
+                            }
+                        }
+                    }
+
+                    // Project Assets
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("ASSETS ({})", asset_items.len()))
+                            .size(9.5)
+                            .strong()
+                            .color(theme.text_3),
+                    );
+                    for asset in asset_items {
+                        let (ico, col) = widgets::asset_icon_and_color(
+                            &asset.asset_type,
+                            &asset.path,
+                            asset.is_folder,
+                            &theme,
+                        );
+                        let resp = egui::Frame::NONE
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(theme.small_radius())
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    widgets::icon_widget(ui, 13.0, ico, col);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.label(
+                                            RichText::new(&asset.name).size(11.5).color(theme.text),
+                                        );
+                                        ui.label(
+                                            RichText::new(&asset.path)
+                                                .size(9.5)
+                                                .color(theme.text_3),
+                                        );
+                                    });
+                                });
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(resp.rect, theme.small_radius(), theme.hover);
+                        }
+                        if resp.clicked() {
+                            picked_value = Some(json!(asset.path));
+                        }
+                    }
+                });
+        });
+
+    if let Some(val) = picked_value {
+        if let Some(asset_path) = picker.target_comp_id.strip_prefix("asset:") {
+            bridge.mutate(
+                "asset_property_set",
+                json!({
+                    "path": asset_path,
+                    "propertyPath": picker.property_path,
+                    "value": val,
+                    "save": true,
+                }),
+                "Assign Asset Reference",
+                false,
+                true,
+                true,
+            );
+        } else {
+            bridge.mutate(
+                "property_set",
+                json!({
+                    "targetId": picker.target_comp_id,
+                    "propertyPath": picker.property_path,
+                    "value": val,
+                }),
+                "Assign Object Reference",
+                false,
+                true,
+                false,
+            );
+        }
+        state.object_picker = None;
+        return;
+    }
+
+    if !open {
+        state.object_picker = None;
+        return;
+    }
+
+    if trigger_search {
+        picker.query_id = picker.query_id.wrapping_add(1);
+        let mut args = json!({
+            "query": picker.search,
+            "limit": 200,
+        });
+        if !picker.expected_type.is_empty() && picker.expected_type != "Object" {
+            args["type"] = json!(picker.expected_type);
+        }
+        bridge.request(
+            "asset_find",
+            args,
+            RequestTag::ObjectPickerSearch {
+                query_id: picker.query_id,
+            },
+        );
+    }
+
+    state.object_picker = Some(picker);
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────────────────────────
+
+fn is_unit_range_prop_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("alpha")
+        || lower.contains("volume")
+        || lower.contains("metallic")
+        || lower.contains("smoothness")
+        || lower.contains("glossiness")
+        || lower.contains("opacity")
+        || lower.contains("spatialblend")
+        || lower.contains("fillamount")
+        || lower.contains("normalized")
+}
+
+fn clean_object_type_name(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix("PPtr<$").and_then(|r| r.strip_suffix('>')) {
+        return inner.to_string();
+    }
+    if let Some(inner) = s.strip_prefix("PPtr<").and_then(|r| r.strip_suffix('>')) {
+        return inner.to_string();
+    }
+    if s.is_empty() {
+        "Object".to_string()
+    } else {
+        s.rsplit('.').next().unwrap_or(s).to_string()
+    }
+}
+
+fn layer_mask_summary(mask: i32, layers: &[(i32, String)]) -> String {
+    if mask == 0 {
+        return "Nothing".to_string();
+    }
+    if mask == -1 {
+        return "Everything".to_string();
+    }
+    let mut names = Vec::new();
+    for &(idx, ref name) in layers {
+        if (0..32).contains(&idx) && (mask & (1i32 << idx)) != 0 {
+            names.push(name.as_str());
+            if names.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if names.is_empty() {
+        format!("Mixed (0x{mask:X})")
+    } else {
+        names.join(", ")
+    }
+}
+
+fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
+    if let Some(arr) = prop.value.get("enumNames").and_then(|v| v.as_array()) {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    let lower_name = prop.name.to_ascii_lowercase();
+    let lower_type = prop.type_name.to_ascii_lowercase();
+    let static_opts: &[&str] = if lower_type.contains("lighttype") || lower_name == "m_type" {
+        &["Spot", "Directional", "Point", "Area"]
+    } else if lower_type.contains("lightshadows") || lower_name.contains("shadows") {
+        &["None", "Hard", "Soft"]
+    } else if lower_type.contains("cameraclearflags") || lower_name.contains("clearflags") {
+        &["Skybox", "SolidColor", "Depth", "Nothing"]
+    } else if lower_type.contains("rendermode") || lower_name.contains("rendermode") {
+        &["ScreenSpaceOverlay", "ScreenSpaceCamera", "WorldSpace"]
+    } else if lower_type.contains("collisiondetectionmode")
+        || lower_name.contains("collisiondetection")
+    {
+        &[
+            "Discrete",
+            "Continuous",
+            "ContinuousDynamic",
+            "ContinuousSpeculative",
+        ]
+    } else if lower_type.contains("rigidbodyinterpolation") || lower_name.contains("interpolate") {
+        &["None", "Interpolate", "Extrapolate"]
+    } else if lower_type.contains("shadowcastingmode") || lower_name.contains("castshadows") {
+        &["Off", "On", "TwoSided", "ShadowsOnly"]
+    } else if lower_type.contains("rolloffmode") || lower_name.contains("rolloffmode") {
+        &["Logarithmic", "Linear", "Custom"]
+    } else if lower_type.contains("wrapmode") || lower_name.contains("wrapmode") {
+        &["Default", "Once", "Loop", "PingPong", "ClampForever"]
+    } else if lower_type.contains("scalemode") || lower_name.contains("uiscalemode") {
+        &[
+            "ConstantPixelSize",
+            "ScaleWithScreenSize",
+            "ConstantPhysicalSize",
+        ]
+    } else {
+        &[]
+    };
+    static_opts.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn default_array_element(existing: &[Value], type_name: &str) -> Value {
+    if let Some(first) = existing.last() {
+        return match first {
+            Value::Bool(_) => Value::Bool(false),
+            Value::Number(n) => {
+                if n.is_i64() {
+                    json!(0)
+                } else {
+                    json!(0.0)
+                }
+            }
+            Value::String(_) => Value::String(String::new()),
+            Value::Null => Value::Null,
+            Value::Object(map) => {
+                if map.contains_key("r") && map.contains_key("g") {
+                    json!({ "r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0 })
+                } else if map.contains_key("x") && map.contains_key("y") && map.contains_key("z") {
+                    json!({ "x": 0.0, "y": 0.0, "z": 0.0 })
+                } else {
+                    Value::Null
+                }
+            }
+            Value::Array(_) => Value::Array(Vec::new()),
+        };
+    }
+    let lower = type_name.to_ascii_lowercase();
+    if lower.contains("int") {
+        json!(0)
+    } else if lower.contains("float") || lower.contains("single") || lower.contains("double") {
+        json!(0.0)
+    } else if lower.contains("bool") {
+        Value::Bool(false)
+    } else if lower.contains("string") {
+        Value::String(String::new())
+    } else {
+        Value::Null
+    }
+}
+
+fn infer_json_prop_type(v: &Value) -> &'static str {
+    match v {
+        Value::Bool(_) => "Boolean",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "Integer"
+            } else {
+                "Float"
+            }
+        }
+        Value::String(_) => "String",
+        Value::Object(m) => {
+            if m.contains_key("r") && m.contains_key("g") && m.contains_key("b") {
+                "Color"
+            } else if m.contains_key("x")
+                && m.contains_key("y")
+                && m.contains_key("z")
+                && m.contains_key("w")
+            {
+                "Vector4"
+            } else if m.contains_key("x") && m.contains_key("y") && m.contains_key("z") {
+                "Vector3"
+            } else if m.contains_key("x") && m.contains_key("y") && m.contains_key("width") {
+                "Rect"
+            } else if m.contains_key("x") && m.contains_key("y") {
+                "Vector2"
+            } else if m.contains_key("center") && m.contains_key("size") {
+                "Bounds"
+            } else if m.contains_key("instanceId") || m.contains_key("assetPath") {
+                "ObjectReference"
+            } else {
+                "Generic"
+            }
+        }
+        _ => "Generic",
+    }
+}
+
+fn compact_value_preview(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => format!("[{} items]", a.len()),
+        Value::Object(m) => {
+            if let Some(name) = m.get("name").and_then(|x| x.as_str())
+                && !name.is_empty()
+            {
+                return name.to_string();
+            }
+            format!("{{{} fields}}", m.len())
+        }
+    }
+}
+
+fn json_to_vec2(v: &Value) -> [f32; 2] {
+    [
+        v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+    ]
+}
+
+fn json_to_vec3(v: &Value) -> [f32; 3] {
+    [
+        v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+        v.get("z").and_then(|z| z.as_f64()).unwrap_or(0.0) as f32,
+    ]
+}
+
+fn json_to_vec4(v: &Value) -> [f32; 4] {
+    [
+        v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+        v.get("z").and_then(|z| z.as_f64()).unwrap_or(0.0) as f32,
+        v.get("w").and_then(|w| w.as_f64()).unwrap_or(0.0) as f32,
+    ]
+}
+
+fn json_to_rect(v: &Value) -> [f32; 4] {
+    [
+        v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+        v.get("width").and_then(|w| w.as_f64()).unwrap_or(0.0) as f32,
+        v.get("height").and_then(|h| h.as_f64()).unwrap_or(0.0) as f32,
+    ]
+}
+
+fn json_to_rgba(v: &Value) -> [f32; 4] {
+    [
+        v.get("r").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        v.get("g").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        v.get("b").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        v.get("a").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+    ]
+}
+
+fn extract_curve_keys(v: &Value) -> Vec<(f32, f32)> {
+    let Some(arr) = v.get("keys").and_then(|k| k.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|k| {
+            (
+                k.get("time").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                k.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            )
+        })
+        .collect()
+}
+
+fn extract_gradient_stops(v: &Value) -> Vec<(f32, [f32; 4])> {
+    let Some(arr) = v.get("colorKeys").and_then(|k| k.as_array()) else {
+        return Vec::new();
+    };
+    let alpha_keys = v.get("alphaKeys").and_then(|k| k.as_array());
+    arr.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let t = k.get("time").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            let mut rgba = json_to_rgba(k.get("color").unwrap_or(&Value::Null));
+            if let Some(a) = alpha_keys
+                .and_then(|ak| ak.get(i))
+                .and_then(|entry| entry.get("alpha"))
+                .and_then(|x| x.as_f64())
+            {
+                rgba[3] = a as f32;
+            }
+            (t, rgba)
+        })
+        .collect()
+}

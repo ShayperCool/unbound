@@ -1,6 +1,1628 @@
-use crate::{bridge::EditorBridge, state::EditorState};
-use egui::Ui;
+//! Unity-style Scene Hierarchy panel with multi-scene headers, recursive GameObject tree,
+//! Prefab badges/overrides, inline rename, context menus, drag-and-drop reparenting/reordering,
+//! and `.prefab` drag-and-drop instantiation from the Project Browser.
 
-pub fn show(ui: &mut Ui, _state: &mut EditorState, _bridge: &EditorBridge) {
-    ui.label("Hierarchy");
+use crate::{
+    bridge::EditorBridge,
+    state::{EditorState, GameObjectNode, SceneTree},
+    theme::Theme,
+    widgets::{self, IconKind},
+};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, Response, Sense, Stroke, Ui,
+    pos2, vec2,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+const ROW_HEIGHT: f32 = 22.0;
+const SCENE_HEADER_HEIGHT: f32 = 24.0;
+const INDENT_STEP: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropPlacement {
+    Before,
+    Inside,
+    After,
+}
+
+enum HierarchyAction {
+    SelectSingle(String),
+    ToggleMultiSelect(String),
+    RangeSelect(String),
+    ClearSelection,
+    FocusObject(String),
+    ToggleExpand(String),
+    ToggleSceneCollapsed(String),
+    BeginRename(String, String),
+    CommitRename(String, String),
+    CancelRename,
+    CreateEmpty {
+        parent_id: Option<String>,
+        scene: Option<String>,
+    },
+    CreatePrimitive {
+        primitive: &'static str,
+        parent_id: Option<String>,
+        scene: Option<String>,
+    },
+    CreateLight {
+        name: &'static str,
+        light_type: i32,
+        euler: Option<[f32; 3]>,
+        parent_id: Option<String>,
+        scene: Option<String>,
+    },
+    CreateWithComponent {
+        name: &'static str,
+        component: &'static str,
+        parent_id: Option<String>,
+        scene: Option<String>,
+    },
+    CreateUi {
+        kind: &'static str,
+        parent_id: Option<String>,
+        scene: Option<String>,
+    },
+    Duplicate(String),
+    Delete(String),
+    ToggleActive(String, bool),
+    CreatePrefab {
+        id: String,
+        name: String,
+    },
+    UnpackPrefab {
+        id: String,
+        completely: bool,
+    },
+    Reparent {
+        drag_id: String,
+        new_parent_id: Option<String>,
+        sibling_index: Option<usize>,
+        expand_parent: bool,
+    },
+    InstantiatePrefab {
+        asset_path: String,
+        parent_id: Option<String>,
+        scene: Option<String>,
+    },
+    SaveScene {
+        scene_ref: String,
+        has_path: bool,
+    },
+    SetActiveScene(String),
+    CloseScene {
+        scene_ref: String,
+        remove: bool,
+    },
+}
+
+pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
+    let theme = state.theme.clone();
+    let mut actions: Vec<HierarchyAction> = Vec::new();
+
+    // Top subbar: `+` create dropdown + search field.
+    egui::Panel::top(ui.scope_id().with("hierarchy_subbar"))
+        .exact_size(28.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme.chrome)
+                .stroke(Stroke::new(1.0, theme.border))
+                .inner_margin(Margin::symmetric(6, 3)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let default_parent = state.active_selection_id.clone();
+                ui.menu_button(
+                    egui::RichText::new("+")
+                        .size(13.0)
+                        .strong()
+                        .color(theme.text),
+                    |ui| {
+                        show_create_menu(ui, default_parent.as_deref(), None, &mut actions);
+                    },
+                )
+                .response
+                .on_hover_text("Create GameObject");
+
+                widgets::search_field(
+                    ui,
+                    &theme,
+                    &mut state.hierarchy_search,
+                    "Search Hierarchy...",
+                );
+            });
+        });
+
+    let query = state.hierarchy_search.trim().to_ascii_lowercase();
+    let pointer_down = ui.input(|i| i.pointer.primary_down());
+    let pointer_released = ui.input(|i| i.pointer.primary_released());
+    let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+
+    if escape_pressed {
+        state.hierarchy_drag_id = None;
+    }
+
+    let active_go_drag = state.hierarchy_drag_id.clone();
+    let active_prefab_drag = state
+        .project_drag_asset
+        .as_deref()
+        .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"))
+        .map(str::to_string);
+
+    // Precompute visible node IDs for Shift+Click range selection & descendant checks.
+    let mut visible_ids: Vec<String> = Vec::new();
+    for scene in &state.scenes {
+        let skey = scene_collapsed_key(scene);
+        if query.is_empty() && state.hierarchy_expanded.contains(&skey) {
+            continue;
+        }
+        collect_visible_ids(
+            &scene.roots,
+            &query,
+            &state.hierarchy_expanded,
+            &mut visible_ids,
+        );
+    }
+
+    let selected_set: HashSet<&str> = state.selected_ids.iter().map(String::as_str).collect();
+    let drag_descendants: HashSet<String> = active_go_drag
+        .as_deref()
+        .and_then(|id| state.find_gameobject(id))
+        .map(collect_subtree_ids)
+        .unwrap_or_default();
+
+    let mut rename_buf = state.hierarchy_rename.clone();
+    let mut new_drag_id: Option<String> = None;
+    let mut consumed_prefab_drop = false;
+    let mut consumed_go_drop = false;
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(theme.panel)
+                .inner_margin(Margin::ZERO),
+        )
+        .show(ui, |ui| {
+            let panel_rect = ui.available_rect_before_wrap();
+            egui::ScrollArea::vertical()
+                .id_salt("hierarchy_tree_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    if state.scenes.is_empty() {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("No loaded scenes")
+                                    .size(11.5)
+                                    .color(theme.text_3),
+                            );
+                        });
+                    }
+
+                    let multi_scene = state.scenes.len() > 1;
+                    for scene in &state.scenes {
+                        let sref = scene_ref(scene);
+                        let collapsed_key = scene_collapsed_key(scene);
+                        let is_collapsed =
+                            query.is_empty() && state.hierarchy_expanded.contains(&collapsed_key);
+
+                        // Scene Header Row
+                        let header_resp = paint_scene_header(
+                            ui,
+                            &theme,
+                            scene,
+                            is_collapsed,
+                            active_go_drag.is_some() || active_prefab_drag.is_some(),
+                        );
+
+                        if header_resp.clicked() {
+                            actions.push(HierarchyAction::ToggleSceneCollapsed(collapsed_key));
+                        }
+
+                        // Drop onto scene header: unparent GO or instantiate prefab at scene root.
+                        if header_resp.hovered() && pointer_released {
+                            if let Some(drag_id) = active_go_drag.as_ref() {
+                                actions.push(HierarchyAction::Reparent {
+                                    drag_id: drag_id.clone(),
+                                    new_parent_id: None,
+                                    sibling_index: None,
+                                    expand_parent: false,
+                                });
+                                consumed_go_drop = true;
+                            } else if let Some(asset_path) = active_prefab_drag.as_ref() {
+                                actions.push(HierarchyAction::InstantiatePrefab {
+                                    asset_path: asset_path.clone(),
+                                    parent_id: None,
+                                    scene: Some(sref.clone()),
+                                });
+                                consumed_prefab_drop = true;
+                            }
+                        }
+
+                        header_resp.context_menu(|ui| {
+                            if ui.button("Save Scene").clicked() {
+                                actions.push(HierarchyAction::SaveScene {
+                                    scene_ref: sref.clone(),
+                                    has_path: !scene.path.is_empty(),
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !scene.is_active,
+                                    egui::Button::new("Set Active Scene"),
+                                )
+                                .clicked()
+                            {
+                                actions.push(HierarchyAction::SetActiveScene(sref.clone()));
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(multi_scene, egui::Button::new("Unload Scene"))
+                                .clicked()
+                            {
+                                actions.push(HierarchyAction::CloseScene {
+                                    scene_ref: sref.clone(),
+                                    remove: false,
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(multi_scene, egui::Button::new("Remove Scene"))
+                                .clicked()
+                            {
+                                actions.push(HierarchyAction::CloseScene {
+                                    scene_ref: sref.clone(),
+                                    remove: true,
+                                });
+                                ui.close();
+                            }
+                            ui.separator();
+                            show_create_menu(ui, None, Some(&sref), &mut actions);
+                        });
+
+                        if !is_collapsed {
+                            let mut ctx_tree = TreeDrawCtx {
+                                theme: &theme,
+                                query: &query,
+                                expanded: &state.hierarchy_expanded,
+                                selected: &selected_set,
+                                active_selection_id: state.active_selection_id.as_deref(),
+                                rename: &mut rename_buf,
+                                active_go_drag: active_go_drag.as_deref(),
+                                active_prefab_drag: active_prefab_drag.as_deref(),
+                                drag_descendants: &drag_descendants,
+                                pointer_released,
+                                new_drag_id: &mut new_drag_id,
+                                consumed_go_drop: &mut consumed_go_drop,
+                                consumed_prefab_drop: &mut consumed_prefab_drop,
+                                actions: &mut actions,
+                            };
+                            draw_nodes(ui, &scene.roots, None, 0, &mut ctx_tree);
+                        }
+                    }
+
+                    // Empty drop/click region beneath the tree.
+                    let remaining_h = (panel_rect.bottom() - ui.cursor().top()).max(48.0);
+                    let (empty_rect, empty_resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width().max(1.0), remaining_h),
+                        Sense::click(),
+                    );
+                    if empty_resp.hovered()
+                        && (active_go_drag.is_some() || active_prefab_drag.is_some())
+                    {
+                        ui.painter().rect_stroke(
+                            empty_rect.shrink(3.0),
+                            CornerRadius::same(4),
+                            Stroke::new(1.5, theme.sem_prefab),
+                            egui::StrokeKind::Inside,
+                        );
+                        if pointer_released {
+                            if let Some(drag_id) = active_go_drag.as_ref() {
+                                actions.push(HierarchyAction::Reparent {
+                                    drag_id: drag_id.clone(),
+                                    new_parent_id: None,
+                                    sibling_index: None,
+                                    expand_parent: false,
+                                });
+                                consumed_go_drop = true;
+                            } else if let Some(asset_path) = active_prefab_drag.as_ref() {
+                                actions.push(HierarchyAction::InstantiatePrefab {
+                                    asset_path: asset_path.clone(),
+                                    parent_id: None,
+                                    scene: None,
+                                });
+                                consumed_prefab_drop = true;
+                            }
+                        }
+                    } else if empty_resp.clicked() {
+                        actions.push(HierarchyAction::ClearSelection);
+                    }
+
+                    empty_resp.context_menu(|ui| {
+                        show_create_menu(ui, None, None, &mut actions);
+                    });
+                });
+        });
+
+    // Paint floating drag badge while dragging a GameObject.
+    if let Some(drag_id) = active_go_drag.as_deref()
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        let label = state
+            .find_gameobject(drag_id)
+            .map(|n| n.name.as_str())
+            .unwrap_or("GameObject");
+        paint_drag_ghost(ui.ctx(), &theme, pos, label, IconKind::Cube);
+    }
+
+    // Apply inline rename edits back to state.
+    state.hierarchy_rename = rename_buf;
+
+    if let Some(id) = new_drag_id {
+        state.hierarchy_drag_id = Some(id);
+    } else if consumed_go_drop || (!pointer_down && !pointer_released) {
+        state.hierarchy_drag_id = None;
+    }
+
+    if consumed_prefab_drop {
+        state.project_drag_asset = None;
+    }
+
+    // Execute collected actions cleanly outside tree borrows.
+    for action in actions {
+        apply_action(action, state, bridge, &visible_ids);
+    }
+}
+
+struct TreeDrawCtx<'a> {
+    theme: &'a Theme,
+    query: &'a str,
+    expanded: &'a HashSet<String>,
+    selected: &'a HashSet<&'a str>,
+    active_selection_id: Option<&'a str>,
+    rename: &'a mut Option<(String, String)>,
+    active_go_drag: Option<&'a str>,
+    active_prefab_drag: Option<&'a str>,
+    drag_descendants: &'a HashSet<String>,
+    pointer_released: bool,
+    new_drag_id: &'a mut Option<String>,
+    consumed_go_drop: &'a mut bool,
+    consumed_prefab_drop: &'a mut bool,
+    actions: &'a mut Vec<HierarchyAction>,
+}
+
+fn draw_nodes(
+    ui: &mut Ui,
+    nodes: &[GameObjectNode],
+    parent_id: Option<&str>,
+    depth: usize,
+    ctx: &mut TreeDrawCtx<'_>,
+) {
+    for (sibling_idx, node) in nodes.iter().enumerate() {
+        let matches_self = ctx.query.is_empty() || node_matches_query(node, ctx.query);
+        let has_matching_desc =
+            !ctx.query.is_empty() && subtree_matches_query(&node.children, ctx.query);
+        if !matches_self && !has_matching_desc {
+            continue;
+        }
+
+        let has_children = !node.children.is_empty();
+        let is_expanded = if !ctx.query.is_empty() {
+            has_matching_desc || ctx.expanded.contains(&node.id)
+        } else {
+            ctx.expanded.contains(&node.id)
+        };
+        let is_selected = ctx.selected.contains(node.id.as_str());
+        let is_active_sel = ctx.active_selection_id == Some(node.id.as_str());
+        let is_renaming = ctx.rename.as_ref().is_some_and(|(rid, _)| rid == &node.id);
+
+        let avail_w = ui.available_width().max(1.0);
+        let (row_rect, row_resp) =
+            ui.allocate_exact_size(vec2(avail_w, ROW_HEIGHT), Sense::click_and_drag());
+
+        let indent = 6.0 + (depth as f32) * INDENT_STEP;
+        let chevron_rect = Rect::from_min_size(
+            pos2(row_rect.left() + indent, row_rect.top() + 3.0),
+            vec2(14.0, 16.0),
+        );
+
+        let chevron_clicked = has_children
+            && row_resp.clicked()
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| chevron_rect.expand(2.0).contains(p));
+
+        if ui.is_rect_visible(row_rect) {
+            let painter = ui.painter();
+
+            // Row background
+            if is_selected {
+                let bg = if is_active_sel {
+                    ctx.theme.selected_strong
+                } else {
+                    ctx.theme.selected
+                };
+                painter.rect_filled(row_rect, CornerRadius::ZERO, bg);
+            } else if row_resp.hovered() {
+                painter.rect_filled(row_rect, CornerRadius::ZERO, ctx.theme.hover);
+            }
+
+            // Prefab override left stripe
+            if node.has_prefab_overrides {
+                let stripe = Rect::from_min_max(
+                    pos2(row_rect.left(), row_rect.top() + 1.0),
+                    pos2(row_rect.left() + 3.0, row_rect.bottom() - 1.0),
+                );
+                painter.rect_filled(stripe, CornerRadius::ZERO, ctx.theme.sem_override);
+            }
+
+            // Expand/collapse chevron
+            if has_children {
+                let chev_icon = if is_expanded {
+                    IconKind::ChevronDown
+                } else {
+                    IconKind::ChevronRight
+                };
+                let chev_color = if row_resp.hovered() {
+                    ctx.theme.text
+                } else {
+                    ctx.theme.text_3
+                };
+                widgets::paint_icon(
+                    painter,
+                    Rect::from_center_size(chevron_rect.center(), vec2(10.0, 10.0)),
+                    chev_icon,
+                    chev_color,
+                );
+            }
+
+            // Vector icon
+            let (icon_kind, base_icon_col) = node_icon_and_color(node, ctx.theme);
+            let icon_col = if node.active_in_hierarchy {
+                base_icon_col
+            } else {
+                dim_color(base_icon_col)
+            };
+            let icon_rect = Rect::from_center_size(
+                pos2(chevron_rect.right() + 8.0, row_rect.center().y),
+                vec2(13.0, 13.0),
+            );
+            widgets::paint_icon(painter, icon_rect, icon_kind, icon_col);
+
+            // Static micro-badge on right
+            let mut right_edge = row_rect.right() - 6.0;
+            if node.is_static {
+                let badge_w = 34.0;
+                let badge_rect = Rect::from_center_size(
+                    pos2(right_edge - badge_w * 0.5, row_rect.center().y),
+                    vec2(badge_w, 14.0),
+                );
+                painter.rect(
+                    badge_rect,
+                    CornerRadius::same(3),
+                    ctx.theme.elevated,
+                    Stroke::new(1.0, ctx.theme.border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    badge_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Static",
+                    FontId::proportional(9.0),
+                    ctx.theme.text_3,
+                );
+                right_edge = badge_rect.left() - 4.0;
+            }
+
+            // Label or inline rename editor
+            let text_left = icon_rect.right() + 5.0;
+            let text_rect = Rect::from_min_max(
+                pos2(text_left, row_rect.top() + 1.0),
+                pos2(right_edge.max(text_left + 20.0), row_rect.bottom() - 1.0),
+            );
+
+            if is_renaming {
+                if let Some((_, edit_text)) = ctx.rename {
+                    let edit_id = ui.scope_id().with(("hier_rename", &node.id));
+                    let mut child_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let te_resp = child_ui.add(
+                        egui::TextEdit::singleline(edit_text)
+                            .id(edit_id)
+                            .frame(egui::Frame::NONE)
+                            .font(FontId::proportional(11.5))
+                            .desired_width(text_rect.width()),
+                    );
+                    if !te_resp.has_focus() {
+                        te_resp.request_focus();
+                    }
+                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        ctx.actions.push(HierarchyAction::CancelRename);
+                    } else if ui.input(|i| i.key_pressed(Key::Enter)) || te_resp.lost_focus() {
+                        let trimmed = edit_text.trim().to_string();
+                        if !trimmed.is_empty() && trimmed != node.name {
+                            ctx.actions
+                                .push(HierarchyAction::CommitRename(node.id.clone(), trimmed));
+                        } else {
+                            ctx.actions.push(HierarchyAction::CancelRename);
+                        }
+                    }
+                }
+            } else {
+                let mut label_col = if node.is_prefab_instance {
+                    ctx.theme.sem_prefab
+                } else {
+                    ctx.theme.text
+                };
+                if !node.active_in_hierarchy {
+                    label_col = dim_color(label_col);
+                }
+                let galley = painter.layout(
+                    node.name.clone(),
+                    FontId::proportional(if node.has_prefab_overrides {
+                        12.0
+                    } else {
+                        11.5
+                    }),
+                    label_col,
+                    text_rect.width(),
+                );
+                let text_pos = pos2(
+                    text_rect.left(),
+                    row_rect.center().y - galley.size().y * 0.5,
+                );
+                // Clip single-line label cleanly to text_rect.
+                painter
+                    .with_clip_rect(text_rect)
+                    .galley(text_pos, galley, label_col);
+                // Bold visual weight reinforcement for prefab overrides.
+                if node.has_prefab_overrides {
+                    let g2 = painter.layout(
+                        node.name.clone(),
+                        FontId::proportional(12.0),
+                        label_col,
+                        text_rect.width(),
+                    );
+                    painter.with_clip_rect(text_rect).galley(
+                        pos2(text_pos.x + 0.45, text_pos.y),
+                        g2,
+                        label_col,
+                    );
+                }
+            }
+        }
+
+        // Handle clicks, double-clicks, and drag-start (only when not renaming).
+        if !is_renaming {
+            if chevron_clicked {
+                ctx.actions
+                    .push(HierarchyAction::ToggleExpand(node.id.clone()));
+            } else if row_resp.double_clicked() {
+                ctx.actions
+                    .push(HierarchyAction::SelectSingle(node.id.clone()));
+                ctx.actions
+                    .push(HierarchyAction::FocusObject(node.id.clone()));
+            } else if row_resp.clicked() {
+                let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                if shift {
+                    ctx.actions
+                        .push(HierarchyAction::RangeSelect(node.id.clone()));
+                } else if cmd {
+                    ctx.actions
+                        .push(HierarchyAction::ToggleMultiSelect(node.id.clone()));
+                } else {
+                    ctx.actions
+                        .push(HierarchyAction::SelectSingle(node.id.clone()));
+                }
+            }
+
+            if row_resp.drag_started() {
+                *ctx.new_drag_id = Some(node.id.clone());
+            }
+        }
+
+        // Drag-and-drop visual feedback & drop execution onto this row.
+        if row_resp.hovered() {
+            if let Some(drag_id) = ctx.active_go_drag
+                && drag_id != node.id
+                && !ctx.drag_descendants.contains(&node.id)
+            {
+                let placement = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .map(|p| {
+                        let rel = ((p.y - row_rect.top()) / row_rect.height()).clamp(0.0, 1.0);
+                        if rel < 0.25 {
+                            DropPlacement::Before
+                        } else if rel > 0.75 {
+                            DropPlacement::After
+                        } else {
+                            DropPlacement::Inside
+                        }
+                    })
+                    .unwrap_or(DropPlacement::Inside);
+
+                paint_drop_indicator(ui.painter(), row_rect, placement, ctx.theme.sem_prefab);
+
+                if ctx.pointer_released {
+                    match placement {
+                        DropPlacement::Inside => {
+                            ctx.actions.push(HierarchyAction::Reparent {
+                                drag_id: drag_id.to_string(),
+                                new_parent_id: Some(node.id.clone()),
+                                sibling_index: None,
+                                expand_parent: true,
+                            });
+                        }
+                        DropPlacement::Before => {
+                            ctx.actions.push(HierarchyAction::Reparent {
+                                drag_id: drag_id.to_string(),
+                                new_parent_id: parent_id.map(str::to_string),
+                                sibling_index: Some(sibling_idx),
+                                expand_parent: false,
+                            });
+                        }
+                        DropPlacement::After => {
+                            ctx.actions.push(HierarchyAction::Reparent {
+                                drag_id: drag_id.to_string(),
+                                new_parent_id: parent_id.map(str::to_string),
+                                sibling_index: Some(sibling_idx + 1),
+                                expand_parent: false,
+                            });
+                        }
+                    }
+                    *ctx.consumed_go_drop = true;
+                }
+            } else if let Some(asset_path) = ctx.active_prefab_drag {
+                paint_drop_indicator(
+                    ui.painter(),
+                    row_rect,
+                    DropPlacement::Inside,
+                    ctx.theme.sem_prefab,
+                );
+                if ctx.pointer_released {
+                    ctx.actions.push(HierarchyAction::InstantiatePrefab {
+                        asset_path: asset_path.to_string(),
+                        parent_id: Some(node.id.clone()),
+                        scene: None,
+                    });
+                    *ctx.consumed_prefab_drop = true;
+                }
+            }
+        }
+
+        // Right-click context menu on GameObject row.
+        row_resp.context_menu(|ui| {
+            if ui.button("Create Empty Child").clicked() {
+                ctx.actions.push(HierarchyAction::CreateEmpty {
+                    parent_id: Some(node.id.clone()),
+                    scene: None,
+                });
+                ui.close();
+            }
+            ui.menu_button("3D Object", |ui| {
+                for prim in ["Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"] {
+                    if ui.button(prim).clicked() {
+                        ctx.actions.push(HierarchyAction::CreatePrimitive {
+                            primitive: prim,
+                            parent_id: Some(node.id.clone()),
+                            scene: None,
+                        });
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Duplicate").clicked() {
+                ctx.actions
+                    .push(HierarchyAction::Duplicate(node.id.clone()));
+                ui.close();
+            }
+            if ui.button("Rename").clicked() {
+                ctx.actions.push(HierarchyAction::BeginRename(
+                    node.id.clone(),
+                    node.name.clone(),
+                ));
+                ui.close();
+            }
+            if ui.button("Delete").clicked() {
+                ctx.actions.push(HierarchyAction::Delete(node.id.clone()));
+                ui.close();
+            }
+            let toggle_label = if node.active_self {
+                "Set Inactive"
+            } else {
+                "Set Active"
+            };
+            if ui.button(toggle_label).clicked() {
+                ctx.actions.push(HierarchyAction::ToggleActive(
+                    node.id.clone(),
+                    !node.active_self,
+                ));
+                ui.close();
+            }
+            if ui.button("Frame Selected").clicked() {
+                ctx.actions
+                    .push(HierarchyAction::FocusObject(node.id.clone()));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Create Prefab").clicked() {
+                ctx.actions.push(HierarchyAction::CreatePrefab {
+                    id: node.id.clone(),
+                    name: node.name.clone(),
+                });
+                ui.close();
+            }
+            if node.is_prefab_instance {
+                if ui.button("Unpack Prefab").clicked() {
+                    ctx.actions.push(HierarchyAction::UnpackPrefab {
+                        id: node.id.clone(),
+                        completely: false,
+                    });
+                    ui.close();
+                }
+                if ui.button("Unpack Prefab Completely").clicked() {
+                    ctx.actions.push(HierarchyAction::UnpackPrefab {
+                        id: node.id.clone(),
+                        completely: true,
+                    });
+                    ui.close();
+                }
+            }
+        });
+
+        if has_children && is_expanded {
+            draw_nodes(ui, &node.children, Some(&node.id), depth + 1, ctx);
+        }
+    }
+}
+
+fn show_create_menu(
+    ui: &mut Ui,
+    parent_id: Option<&str>,
+    scene: Option<&str>,
+    actions: &mut Vec<HierarchyAction>,
+) {
+    let p_owned = parent_id.map(str::to_string);
+    let s_owned = scene.map(str::to_string);
+
+    if ui.button("Create Empty").clicked() {
+        actions.push(HierarchyAction::CreateEmpty {
+            parent_id: None,
+            scene: s_owned.clone(),
+        });
+        ui.close();
+    }
+    if p_owned.is_some() && ui.button("Create Empty Child").clicked() {
+        actions.push(HierarchyAction::CreateEmpty {
+            parent_id: p_owned.clone(),
+            scene: None,
+        });
+        ui.close();
+    }
+    ui.separator();
+
+    ui.menu_button("3D Object", |ui| {
+        for prim in ["Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"] {
+            if ui.button(prim).clicked() {
+                actions.push(HierarchyAction::CreatePrimitive {
+                    primitive: prim,
+                    parent_id: p_owned.clone(),
+                    scene: s_owned.clone(),
+                });
+                ui.close();
+            }
+        }
+    });
+
+    ui.menu_button("Light", |ui| {
+        if ui.button("Directional Light").clicked() {
+            actions.push(HierarchyAction::CreateLight {
+                name: "Directional Light",
+                light_type: 1, // LightType.Directional
+                euler: Some([50.0, -30.0, 0.0]),
+                parent_id: p_owned.clone(),
+                scene: s_owned.clone(),
+            });
+            ui.close();
+        }
+        if ui.button("Point Light").clicked() {
+            actions.push(HierarchyAction::CreateLight {
+                name: "Point Light",
+                light_type: 2, // LightType.Point
+                euler: None,
+                parent_id: p_owned.clone(),
+                scene: s_owned.clone(),
+            });
+            ui.close();
+        }
+        if ui.button("Spot Light").clicked() {
+            actions.push(HierarchyAction::CreateLight {
+                name: "Spot Light",
+                light_type: 0, // LightType.Spot
+                euler: Some([90.0, 0.0, 0.0]),
+                parent_id: p_owned.clone(),
+                scene: s_owned.clone(),
+            });
+            ui.close();
+        }
+    });
+
+    ui.menu_button("Audio", |ui| {
+        if ui.button("Audio Source").clicked() {
+            actions.push(HierarchyAction::CreateWithComponent {
+                name: "Audio Source",
+                component: "AudioSource",
+                parent_id: p_owned.clone(),
+                scene: s_owned.clone(),
+            });
+            ui.close();
+        }
+    });
+
+    ui.menu_button("Effects", |ui| {
+        if ui.button("Particle System").clicked() {
+            actions.push(HierarchyAction::CreateWithComponent {
+                name: "Particle System",
+                component: "ParticleSystem",
+                parent_id: p_owned.clone(),
+                scene: s_owned.clone(),
+            });
+            ui.close();
+        }
+    });
+
+    if ui.button("Camera").clicked() {
+        actions.push(HierarchyAction::CreateWithComponent {
+            name: "Camera",
+            component: "Camera",
+            parent_id: p_owned.clone(),
+            scene: s_owned.clone(),
+        });
+        ui.close();
+    }
+
+    ui.menu_button("UI", |ui| {
+        for (label, kind) in [
+            ("Canvas", "canvas"),
+            ("Text", "text"),
+            ("Image", "image"),
+            ("Button", "button"),
+        ] {
+            if ui.button(label).clicked() {
+                actions.push(HierarchyAction::CreateUi {
+                    kind,
+                    parent_id: p_owned.clone(),
+                    scene: s_owned.clone(),
+                });
+                ui.close();
+            }
+        }
+    });
+}
+
+fn paint_scene_header(
+    ui: &mut Ui,
+    theme: &Theme,
+    scene: &SceneTree,
+    is_collapsed: bool,
+    drag_active: bool,
+) -> Response {
+    let avail_w = ui.available_width().max(1.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, SCENE_HEADER_HEIGHT), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let bg = if resp.hovered() && drag_active {
+            theme.sem_prefab_bg
+        } else if resp.hovered() {
+            theme.hover
+        } else {
+            theme.panel_alt
+        };
+        painter.rect_filled(rect, CornerRadius::ZERO, bg);
+        painter.line_segment(
+            [
+                pos2(rect.left(), rect.bottom()),
+                pos2(rect.right(), rect.bottom()),
+            ],
+            Stroke::new(1.0, theme.border_subtle),
+        );
+        if resp.hovered() && drag_active {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(2),
+                Stroke::new(1.5, theme.sem_prefab),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let chev_rect =
+            Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(10.0, 10.0));
+        widgets::paint_icon(
+            painter,
+            chev_rect,
+            if is_collapsed {
+                IconKind::ChevronRight
+            } else {
+                IconKind::ChevronDown
+            },
+            theme.text_2,
+        );
+
+        let icon_rect = Rect::from_center_size(
+            pos2(chev_rect.right() + 10.0, rect.center().y),
+            vec2(13.0, 13.0),
+        );
+        widgets::paint_icon(
+            painter,
+            icon_rect,
+            IconKind::Scene,
+            if scene.is_active {
+                theme.text
+            } else {
+                theme.text_2
+            },
+        );
+
+        let base_name = if scene.name.is_empty() {
+            "Untitled"
+        } else {
+            scene.name.as_str()
+        };
+        let title = if scene.is_dirty {
+            format!("{base_name}*")
+        } else {
+            base_name.to_string()
+        };
+        let label_color = if !scene.is_loaded {
+            theme.text_3
+        } else if scene.is_active {
+            theme.text
+        } else {
+            theme.text_2
+        };
+        let label_pos = pos2(icon_rect.right() + 6.0, rect.center().y);
+        painter.text(
+            label_pos,
+            Align2::LEFT_CENTER,
+            &title,
+            FontId::proportional(11.5),
+            label_color,
+        );
+        if scene.is_active {
+            painter.text(
+                pos2(label_pos.x + 0.45, label_pos.y),
+                Align2::LEFT_CENTER,
+                &title,
+                FontId::proportional(11.5),
+                label_color,
+            );
+        }
+
+        if scene.is_dirty {
+            painter.circle_filled(
+                pos2(rect.right() - 10.0, rect.center().y),
+                3.0,
+                theme.sem_prefab,
+            );
+        }
+    }
+    resp
+}
+
+fn paint_drop_indicator(
+    painter: &egui::Painter,
+    rect: Rect,
+    placement: DropPlacement,
+    color: Color32,
+) {
+    match placement {
+        DropPlacement::Before => {
+            let y = rect.top() + 1.0;
+            painter.line_segment(
+                [pos2(rect.left() + 6.0, y), pos2(rect.right() - 4.0, y)],
+                Stroke::new(2.0, color),
+            );
+            painter.circle_filled(pos2(rect.left() + 6.0, y), 3.0, color);
+        }
+        DropPlacement::After => {
+            let y = rect.bottom() - 1.0;
+            painter.line_segment(
+                [pos2(rect.left() + 6.0, y), pos2(rect.right() - 4.0, y)],
+                Stroke::new(2.0, color),
+            );
+            painter.circle_filled(pos2(rect.left() + 6.0, y), 3.0, color);
+        }
+        DropPlacement::Inside => {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(3),
+                Stroke::new(1.5, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn paint_drag_ghost(ctx: &egui::Context, theme: &Theme, pos: Pos2, label: &str, icon: IconKind) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::NULL.with("hierarchy_drag_ghost"),
+    ));
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(11.0), theme.text);
+    let size = vec2(galley.size().x + 28.0, 22.0);
+    let rect = Rect::from_min_size(pos + vec2(12.0, 10.0), size);
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        theme.elevated,
+        Stroke::new(1.0, theme.sem_prefab),
+        egui::StrokeKind::Inside,
+    );
+    widgets::paint_icon(
+        &painter,
+        Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), vec2(12.0, 12.0)),
+        icon,
+        theme.sem_prefab,
+    );
+    painter.galley(
+        pos2(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme.text,
+    );
+}
+
+fn apply_action(
+    action: HierarchyAction,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    visible_ids: &[String],
+) {
+    match action {
+        HierarchyAction::SelectSingle(id) => {
+            state.selected_ids = vec![id.clone()];
+            state.active_selection_id = Some(id.clone());
+            state.last_clicked_hierarchy_id = Some(id.clone());
+            state.selected_asset_path = None;
+            state.inspector_dirty = true;
+            bridge.mutate(
+                "editor_selection_set",
+                json!({ "id": id }),
+                "Select GameObject",
+                false,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::ToggleMultiSelect(id) => {
+            if let Some(idx) = state.selected_ids.iter().position(|x| x == &id) {
+                state.selected_ids.remove(idx);
+                if state.active_selection_id.as_deref() == Some(id.as_str()) {
+                    state.active_selection_id = state.selected_ids.last().cloned();
+                }
+            } else {
+                state.selected_ids.push(id.clone());
+                state.active_selection_id = Some(id.clone());
+            }
+            state.last_clicked_hierarchy_id = Some(id);
+            state.selected_asset_path = None;
+            state.inspector_dirty = true;
+            if state.selected_ids.is_empty() {
+                bridge.mutate(
+                    "editor_selection_set",
+                    json!({ "clear": true }),
+                    "Clear Selection",
+                    false,
+                    true,
+                    false,
+                );
+            } else {
+                bridge.mutate(
+                    "editor_selection_set",
+                    json!({
+                        "ids": state.selected_ids,
+                        "activeId": state.active_selection_id,
+                    }),
+                    "Toggle Selection",
+                    false,
+                    true,
+                    false,
+                );
+            }
+        }
+        HierarchyAction::RangeSelect(target_id) => {
+            let anchor = state
+                .last_clicked_hierarchy_id
+                .as_deref()
+                .or(state.active_selection_id.as_deref());
+            let ids = if let Some(anchor_id) = anchor
+                && let (Some(a), Some(b)) = (
+                    visible_ids.iter().position(|x| x == anchor_id),
+                    visible_ids.iter().position(|x| x == &target_id),
+                ) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                visible_ids[lo..=hi].to_vec()
+            } else {
+                vec![target_id.clone()]
+            };
+            state.selected_ids = ids.clone();
+            state.active_selection_id = Some(target_id.clone());
+            state.selected_asset_path = None;
+            state.inspector_dirty = true;
+            bridge.mutate(
+                "editor_selection_set",
+                json!({ "ids": ids, "activeId": target_id }),
+                "Range Select",
+                false,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::ClearSelection => {
+            state.selected_ids.clear();
+            state.active_selection_id = None;
+            state.inspector_dirty = true;
+            bridge.mutate(
+                "editor_selection_set",
+                json!({ "clear": true }),
+                "Clear Selection",
+                false,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::FocusObject(id) => {
+            bridge.mutate(
+                "editor_camera_focus",
+                json!({ "targetId": id }),
+                "Frame Selected",
+                false,
+                false,
+                false,
+            );
+        }
+        HierarchyAction::ToggleExpand(id) => {
+            if !state.hierarchy_expanded.remove(&id) {
+                state.hierarchy_expanded.insert(id);
+            }
+        }
+        HierarchyAction::ToggleSceneCollapsed(key) => {
+            if !state.hierarchy_expanded.remove(&key) {
+                state.hierarchy_expanded.insert(key);
+            }
+        }
+        HierarchyAction::BeginRename(id, current_name) => {
+            state.hierarchy_rename = Some((id, current_name));
+        }
+        HierarchyAction::CommitRename(id, new_name) => {
+            state.hierarchy_rename = None;
+            bridge.mutate(
+                "gameobject_modify",
+                json!({ "id": id, "name": new_name, "undoGroupName": "Rename GameObject" }),
+                "Rename GameObject",
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::CancelRename => {
+            state.hierarchy_rename = None;
+        }
+        HierarchyAction::CreateEmpty { parent_id, scene } => {
+            if let Some(pid) = parent_id.as_ref() {
+                state.hierarchy_expanded.insert(pid.clone());
+            }
+            let args = build_create_args("GameObject", None, parent_id, scene, None);
+            bridge.mutate("gameobject_create", args, "Create Empty", true, true, false);
+        }
+        HierarchyAction::CreatePrimitive {
+            primitive,
+            parent_id,
+            scene,
+        } => {
+            if let Some(pid) = parent_id.as_ref() {
+                state.hierarchy_expanded.insert(pid.clone());
+            }
+            let args = build_create_args(primitive, Some(primitive), parent_id, scene, None);
+            bridge.mutate(
+                "gameobject_create",
+                args,
+                format!("Create {primitive}"),
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::CreateLight {
+            name,
+            light_type,
+            euler,
+            parent_id,
+            scene,
+        } => {
+            if let Some(pid) = parent_id.as_ref() {
+                state.hierarchy_expanded.insert(pid.clone());
+            }
+            let go_args = build_create_args(name, None, parent_id, scene, euler);
+            bridge.mutate(
+                "batch_execute",
+                json!({
+                    "undoGroupName": format!("Create {name}"),
+                    "operations": [
+                        { "tool": "gameobject_create", "arguments": go_args },
+                        { "tool": "component_add", "arguments": { "gameObjectId": "$0.id", "type": "Light" } },
+                        { "tool": "property_set", "arguments": { "targetId": "$1.id", "propertyPath": "m_Type", "value": light_type } },
+                        { "tool": "editor_selection_set", "arguments": { "id": "$0.id" } }
+                    ]
+                }),
+                format!("Create {name}"),
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::CreateWithComponent {
+            name,
+            component,
+            parent_id,
+            scene,
+        } => {
+            if let Some(pid) = parent_id.as_ref() {
+                state.hierarchy_expanded.insert(pid.clone());
+            }
+            let go_args = build_create_args(name, None, parent_id, scene, None);
+            bridge.mutate(
+                "batch_execute",
+                json!({
+                    "undoGroupName": format!("Create {name}"),
+                    "operations": [
+                        { "tool": "gameobject_create", "arguments": go_args },
+                        { "tool": "component_add", "arguments": { "gameObjectId": "$0.id", "type": component } },
+                        { "tool": "editor_selection_set", "arguments": { "id": "$0.id" } }
+                    ]
+                }),
+                format!("Create {name}"),
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::CreateUi {
+            kind,
+            parent_id,
+            scene,
+        } => {
+            if let Some(pid) = parent_id.as_ref() {
+                state.hierarchy_expanded.insert(pid.clone());
+            }
+            let mut map = serde_json::Map::new();
+            map.insert("kind".into(), json!(kind));
+            if let Some(pid) = parent_id {
+                map.insert("parentId".into(), json!(pid));
+            } else if let Some(s) = scene {
+                map.insert("scene".into(), json!(s));
+            }
+            bridge.mutate(
+                "ui_create",
+                Value::Object(map),
+                format!("Create UI {kind}"),
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::Duplicate(id) => {
+            bridge.mutate(
+                "gameobject_duplicate",
+                json!({ "id": id }),
+                "Duplicate",
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::Delete(id) => {
+            bridge.mutate(
+                "gameobject_delete",
+                json!({ "id": id }),
+                "Delete",
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::ToggleActive(id, active) => {
+            bridge.mutate(
+                "gameobject_modify",
+                json!({ "id": id, "active": active }),
+                "Toggle Active",
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::CreatePrefab { id, name } => {
+            let safe = sanitize_filename(&name);
+            let folder = if state.project_current_folder.starts_with("Assets") {
+                state.project_current_folder.as_str()
+            } else {
+                "Assets"
+            };
+            let asset_path = format!("{folder}/{safe}.prefab");
+            bridge.mutate(
+                "prefab_create",
+                json!({
+                    "gameObjectId": id,
+                    "assetPath": asset_path,
+                    "connect": true,
+                }),
+                "Create Prefab",
+                true,
+                true,
+                true,
+            );
+            state.toast(format!("Created prefab {asset_path}"));
+        }
+        HierarchyAction::UnpackPrefab { id, completely } => {
+            let mode = if completely {
+                "Completely"
+            } else {
+                "OutermostRoot"
+            };
+            bridge.mutate(
+                "prefab_unpack",
+                json!({ "id": id, "mode": mode }),
+                "Unpack Prefab",
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::Reparent {
+            drag_id,
+            new_parent_id,
+            sibling_index,
+            expand_parent,
+        } => {
+            if expand_parent && let Some(pid) = new_parent_id.as_ref() {
+                state.hierarchy_expanded.insert(pid.clone());
+            }
+            let mut map = serde_json::Map::new();
+            map.insert("id".into(), json!(drag_id));
+            map.insert(
+                "parentId".into(),
+                match new_parent_id {
+                    Some(pid) => json!(pid),
+                    None => Value::Null,
+                },
+            );
+            map.insert("worldPositionStays".into(), json!(true));
+            if let Some(idx) = sibling_index {
+                map.insert("siblingIndex".into(), json!(idx));
+            }
+            bridge.mutate(
+                "gameobject_modify",
+                Value::Object(map),
+                "Reorder / Reparent",
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::InstantiatePrefab {
+            asset_path,
+            parent_id,
+            scene,
+        } => {
+            if let Some(pid) = parent_id.as_ref() {
+                state.hierarchy_expanded.insert(pid.clone());
+            }
+            let mut map = serde_json::Map::new();
+            map.insert("assetPath".into(), json!(asset_path));
+            if let Some(pid) = parent_id {
+                map.insert("parentId".into(), json!(pid));
+            } else if let Some(s) = scene {
+                map.insert("scene".into(), json!(s));
+            }
+            bridge.mutate(
+                "prefab_instantiate",
+                Value::Object(map),
+                "Instantiate Prefab",
+                true,
+                true,
+                false,
+            );
+        }
+        HierarchyAction::SaveScene {
+            scene_ref,
+            has_path,
+        } => {
+            if has_path {
+                bridge.mutate(
+                    "scene_save",
+                    json!({ "scene": scene_ref }),
+                    "Save Scene",
+                    true,
+                    false,
+                    false,
+                );
+                state.toast("Scene saved");
+            } else {
+                let fallback = format!("Assets/{}.unity", sanitize_filename(&scene_ref));
+                bridge.mutate(
+                    "scene_save",
+                    json!({ "scene": scene_ref, "path": fallback }),
+                    "Save Scene",
+                    true,
+                    false,
+                    true,
+                );
+                state.toast(format!("Saved scene to {fallback}"));
+            }
+        }
+        HierarchyAction::SetActiveScene(scene_ref) => {
+            bridge.mutate(
+                "scene_set_active",
+                json!({ "scene": scene_ref }),
+                "Set Active Scene",
+                true,
+                false,
+                false,
+            );
+        }
+        HierarchyAction::CloseScene { scene_ref, remove } => {
+            bridge.mutate(
+                "scene_close",
+                json!({ "scene": scene_ref, "remove": remove }),
+                if remove {
+                    "Remove Scene"
+                } else {
+                    "Unload Scene"
+                },
+                true,
+                true,
+                false,
+            );
+        }
+    }
+}
+
+fn build_create_args(
+    name: &str,
+    primitive: Option<&str>,
+    parent_id: Option<String>,
+    scene: Option<String>,
+    local_euler: Option<[f32; 3]>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("name".into(), json!(name));
+    if let Some(prim) = primitive {
+        map.insert("primitive".into(), json!(prim));
+    }
+    if let Some(pid) = parent_id {
+        map.insert("parentId".into(), json!(pid));
+    } else if let Some(s) = scene {
+        map.insert("scene".into(), json!(s));
+    }
+    if let Some(euler) = local_euler {
+        map.insert("localEulerAngles".into(), json!(euler));
+    }
+    Value::Object(map)
+}
+
+fn node_icon_and_color(node: &GameObjectNode, theme: &Theme) -> (IconKind, Color32) {
+    if node.is_prefab_instance {
+        return (IconKind::Prefab, theme.sem_prefab);
+    }
+    for comp in &node.components {
+        match comp.short_name.as_str() {
+            "Camera" => return (IconKind::Camera, theme.text_2),
+            "Light" => return (IconKind::Light, theme.sem_warn),
+            _ => {}
+        }
+    }
+    (IconKind::Cube, theme.text_2)
+}
+
+fn dim_color(c: Color32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), ((c.a() as f32) * 0.45) as u8)
+}
+
+fn scene_ref(scene: &SceneTree) -> String {
+    if !scene.path.is_empty() {
+        scene.path.clone()
+    } else {
+        scene.name.clone()
+    }
+}
+
+fn scene_collapsed_key(scene: &SceneTree) -> String {
+    format!("__scene_collapsed::{}", scene_ref(scene))
+}
+
+fn node_matches_query(node: &GameObjectNode, query: &str) -> bool {
+    if node.name.to_ascii_lowercase().contains(query) {
+        return true;
+    }
+    if !node.tag.is_empty()
+        && node.tag != "Untagged"
+        && node.tag.to_ascii_lowercase().contains(query)
+    {
+        return true;
+    }
+    node.components
+        .iter()
+        .any(|c| c.short_name.to_ascii_lowercase().contains(query))
+}
+
+fn subtree_matches_query(nodes: &[GameObjectNode], query: &str) -> bool {
+    for n in nodes {
+        if node_matches_query(n, query) || subtree_matches_query(&n.children, query) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_visible_ids(
+    nodes: &[GameObjectNode],
+    query: &str,
+    expanded: &HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    for n in nodes {
+        let matches_self = query.is_empty() || node_matches_query(n, query);
+        let has_desc = !query.is_empty() && subtree_matches_query(&n.children, query);
+        if !matches_self && !has_desc {
+            continue;
+        }
+        out.push(n.id.clone());
+        let is_expanded = if !query.is_empty() {
+            has_desc || expanded.contains(&n.id)
+        } else {
+            expanded.contains(&n.id)
+        };
+        if !n.children.is_empty() && is_expanded {
+            collect_visible_ids(&n.children, query, expanded, out);
+        }
+    }
+}
+
+fn collect_subtree_ids(node: &GameObjectNode) -> HashSet<String> {
+    fn visit(n: &GameObjectNode, out: &mut HashSet<String>) {
+        out.insert(n.id.clone());
+        for c in &n.children {
+            visit(c, out);
+        }
+    }
+    let mut out = HashSet::new();
+    visit(node, &mut out);
+    out
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "NewObject".into()
+    } else {
+        trimmed.to_string()
+    }
 }
