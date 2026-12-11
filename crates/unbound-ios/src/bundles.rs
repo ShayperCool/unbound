@@ -308,4 +308,29 @@ mod tests {
         assert_eq!(decode_base64("Zm9vYmFy").unwrap(), b"foobar");
         assert_eq!(decode_base64("YQ==").unwrap(), b"a");
     }
+
+    #[test]
+    fn model_messages_and_umdl_validation_contracts() {
+        // `model-messages` must return a JSON object with an `errors` array for Loading.cs.
+        let msg = handle_native_call("model-messages", r#"{"guid":"abc"}"#).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert!(val.is_object(), "model-messages must return a JSON object");
+        assert_eq!(val["errors"].as_array().map(Vec::len), Some(0));
+
+        // Control: invalid/path-traversal model-mesh GUIDs must be rejected loudly.
+        assert!(handle_native_call("model-mesh", r#"{"guid":"../etc/passwd","index":0}"#).is_err());
+        assert!(handle_native_call("model-mesh", r#"{"guid":"","index":0}"#).is_err());
+
+        // Roundtrip `.umdl` encoding/decoding via unbound_bundle::umesh.
+        let docs_blob = b"YBIN_TEST_DOCS";
+        let mesh0 = br#"{"name":"TestMesh","positions":[0,0,0,1,0,0,0,1,0]}"#;
+        let encoded = unbound_bundle::umesh::encode(4300000, docs_blob, &[mesh0.to_vec()]).unwrap();
+        let tmp = std::env::temp_dir().join("unbound_ios_umdl_test.umdl");
+        std::fs::write(&tmp, &encoded).unwrap();
+        let read_docs = unbound_bundle::umesh::read_docs_blob_from_file(&tmp).unwrap();
+        let read_mesh = unbound_bundle::umesh::read_mesh_json_from_file(&tmp, 0).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(read_docs, docs_blob);
+        assert_eq!(read_mesh, mesh0);
+    }
 }

@@ -3740,4 +3740,113 @@ mod tests {
         assert_eq!(LAST_VAL.load(Ordering::SeqCst), 0);
         unbound_android_register_lifecycle_callback(None);
     }
+
+    #[test]
+    fn android_render_target_upload_pass_and_release_roundtrip() {
+        // Clear any leftover frame state before testing.
+        if let Ok(mut s) = scene_state().lock() {
+            s.pending_render_targets.clear();
+            s.pending_texture_uploads.clear();
+            s.pending_texture_releases.clear();
+            s.passes.clear();
+        }
+
+        // 1. RenderTexture upload routes to pending_render_targets (not pending_textures).
+        let rt_pkt = TexturePacket {
+            width: 512,
+            height: 256,
+            format: 0,
+            mip_count: 1,
+            data: std::ptr::null(),
+            data_length: 0,
+            filter_mode: 1,
+            wrap_u: 1,
+            wrap_v: 1,
+            aniso_level: 1,
+            render_target: 1,
+            depth_bits: 24,
+            layers: 1,
+            dimension: 2,
+            wrap_w: 1,
+            logical_width: 512,
+            logical_height: 256,
+        };
+        unsafe { unbound_android_upload_texture(901, &rt_pkt) };
+
+        // Control: ordinary 2D texture (render_target = 0) routes to pending_textures, not pending_render_targets.
+        let px = [255u8, 0, 0, 255];
+        let tex_pkt = TexturePacket {
+            width: 1,
+            height: 1,
+            format: 0,
+            mip_count: 1,
+            data: px.as_ptr(),
+            data_length: px.len() as i64,
+            filter_mode: 0,
+            wrap_u: 0,
+            wrap_v: 0,
+            aniso_level: 1,
+            render_target: 0,
+            depth_bits: 0,
+            layers: 1,
+            dimension: 2,
+            wrap_w: 0,
+            logical_width: 1,
+            logical_height: 1,
+        };
+        unsafe { unbound_android_upload_texture(902, &tex_pkt) };
+
+        // 2. Offscreen pass targeting handle 901 vs display pass control (target_texture_id = 0).
+        let identity = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        unsafe {
+            unbound_android_begin_pass_target(
+                901,
+                512,
+                256,
+                0,
+                1,
+                0.1,
+                0.2,
+                0.3,
+                1.0,
+                identity.as_ptr(),
+            );
+            unbound_android_begin_pass_target(
+                0,
+                1080,
+                2400,
+                0,
+                1,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                identity.as_ptr(),
+            );
+        }
+
+        // 3. Texture release queues handle 901 for GPU cleanup.
+        unbound_android_release_texture(901);
+
+        let s = scene_state().lock().unwrap();
+        assert_eq!(s.pending_render_targets.len(), 1);
+        assert_eq!(s.pending_render_targets[0].handle, 901);
+        assert_eq!(s.pending_render_targets[0].width, 512);
+        assert_eq!(s.pending_render_targets[0].height, 256);
+        assert_eq!(s.pending_texture_uploads.len(), 1);
+        assert_eq!(s.pending_texture_uploads[0].handle, 902);
+        assert_eq!(s.passes.len(), 2);
+        assert_eq!(s.passes[0].target_texture_id, 901);
+        assert_eq!(s.passes[0].target_width, 512);
+        assert_eq!(s.passes[1].target_texture_id, 0);
+        assert!(s.pending_texture_releases.contains(&901));
+
+        // 4. FRONT_FACE_CCW winding bit distinguishes offscreen flipped-Y pipelines from CW display pipelines.
+        let cw_key = draw_state::pipeline_key(draw_state::BLEND_OPAQUE);
+        let ccw_key =
+            draw_state::pipeline_key(draw_state::BLEND_OPAQUE | draw_state::FRONT_FACE_CCW);
+        assert_ne!(cw_key, ccw_key);
+    }
 }
