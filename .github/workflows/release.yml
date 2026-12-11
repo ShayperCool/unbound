@@ -29,6 +29,8 @@ jobs:
             os: ubuntu-22.04
           - platform: macos-arm64
             os: macos-15
+          - platform: windows-x86_64
+            os: windows-2022
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     env:
@@ -50,8 +52,13 @@ jobs:
             /tests/projects/propertyids/Reference/unity-6000.0.71f1/values.jsonl
             /tests/projects/scenesave/Reference/unity-6000.0.71f1/defaults.unity
       - name: Check the embedded test references are present
+        if: runner.os != 'Windows'
         shell: bash
         run: python3 -B tools/release/check_sparse_checkout.py
+      - name: Check the embedded test references are present (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -B tools/release/check_sparse_checkout.py
 
       - name: Free disk space
         if: runner.os == 'Linux'
@@ -66,32 +73,84 @@ jobs:
       - name: Install CMake and Ninja
         if: runner.os == 'macOS'
         run: brew install cmake ninja || true
+      - name: Configure MSVC x64 developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Ensure Ninja is available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y ninja
+          }
+          cmake --version
+          ninja --version
+          python --version
 
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
       - name: Install the Rust toolchain (rust-toolchain.toml)
+        if: runner.os != 'Windows'
         shell: bash
         run: rustup toolchain install && rustc --version
+      - name: Install the Rust toolchain (rust-toolchain.toml, Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
 
       - name: Fetch Unity 6000.0 API reference
+        if: runner.os != 'Windows'
         shell: bash
         env:
           UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
         run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
+      - name: Fetch Unity 6000.0 API reference (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
+          PYTHON: python
+        run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
 
       - name: Build
+        if: runner.os != 'Windows'
         shell: bash
         env:
           UNBOUND_REQUIRE_API_REFERENCE: '1'
         run: cargo build --release --locked -p unbound
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          UNBOUND_REQUIRE_API_REFERENCE: '1'
+          PYTHON: python
+        run: cargo build --release --locked -p unbound
+
       - name: Pack
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           tag=()
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag=(--tag "$GITHUB_REF_NAME"); fi
           python3 tools/release/package.py --platform ${{ matrix.platform }} --out dist "${tag[@]}"
+      - name: Pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHON: python
+        run: |
+          $tag = @()
+          if ($env:GITHUB_REF -like 'refs/tags/v*') { $tag = @('--tag', $env:GITHUB_REF_NAME) }
+          python tools/release/package.py --platform ${{ matrix.platform }} --out dist @tag
+
       - name: Check the unpacked archive runs outside the checkout
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/unpacked"
@@ -100,10 +159,28 @@ jobs:
           ln -s "$RUNNER_TEMP/unpacked/unbound/bin/unbound" linked-unbound
           ./linked-unbound --version
           ./linked-unbound --help > /dev/null
+      - name: Check the unpacked archive runs outside the checkout (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP "unpacked"
+          if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
+          Expand-Archive -Path "dist/unbound-${{ matrix.platform }}.zip" -DestinationPath $unpacked -Force
+          Push-Location $env:RUNNER_TEMP
+          try {
+            $exe = Join-Path $unpacked "unbound\bin\unbound.exe"
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $exe --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
       - uses: actions/upload-artifact@v7
         with:
           name: unbound-${{ matrix.platform }}
-          path: dist/unbound-${{ matrix.platform }}.tar.gz*
+          path: dist/unbound-${{ matrix.platform }}.*
           if-no-files-found: error
 
   release:

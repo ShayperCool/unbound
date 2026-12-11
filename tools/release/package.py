@@ -22,14 +22,47 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def is_windows_platform(platform_name):
+    return platform_name.startswith('windows-') or host.system() == 'Windows'
+
+
+def binary_filename(platform_name):
+    return 'unbound.exe' if is_windows_platform(platform_name) else 'unbound'
+
+
+def native_library_glob(platform_name):
+    return 'unbound_physx.dll' if is_windows_platform(platform_name) else 'libunbound_physx.*'
+
+
+def archive_filename(platform_name):
+    ext = 'zip' if is_windows_platform(platform_name) else 'tar.gz'
+    return f'unbound-{platform_name}.{ext}'
+
+
+def write_zip_archive(package_dir, archive_path):
+    with zipfile.ZipFile(
+        archive_path,
+        'w',
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=9,
+    ) as zf:
+        for path in sorted(package_dir.rglob('*')):
+            arcname = (Path('unbound') / path.relative_to(package_dir)).as_posix()
+            if path.is_dir():
+                zf.writestr(arcname + '/', b'')
+            else:
+                zf.write(path, arcname=arcname)
+
+
 def workspace_version():
     # The [workspace.package] table's version (no tomllib: Python 3.10 has none).
-    text = (ROOT / 'Cargo.toml').read_text()
+    text = (ROOT / 'Cargo.toml').read_text(encoding='utf-8')
     table = text.split('[workspace.package]', 1)[1].split('\n[', 1)[0]
     return re.search(r'^version\s*=\s*"([^"]+)"', table, re.M).group(1)
 
@@ -49,42 +82,50 @@ def main():
         sys.exit(f'package: tag {args.tag} does not match the workspace version {version} '
                  '(Cargo.toml [workspace.package] version)')
     target = args.target_dir.resolve()
-    binary = target / 'release/unbound'
+    windows = is_windows_platform(args.platform)
+    bin_name = binary_filename(args.platform)
+    binary = target / 'release' / bin_name
     managed = target / 'managed'
     for required in (binary, managed / 'Unbound.Host.dll', managed / 'Unbound.Host.runtimeconfig.json'):
         if not required.exists():
             sys.exit(f'package: {required} is missing; run a release build first')
-    if not any(managed.glob('libunbound_physx.*')):
-        sys.exit(f'package: the native library (libunbound_physx) is missing from {managed}')
+    native_glob = native_library_glob(args.platform)
+    if not any(managed.glob(native_glob)):
+        sys.exit(f'package: the native library ({native_glob}) is missing from {managed}')
 
     out = args.out.resolve()
     stage = out / 'stage'
     shutil.rmtree(stage, ignore_errors=True)
     package = stage / 'unbound'
     (package / 'bin').mkdir(parents=True)
-    shutil.copy2(binary, package / 'bin/unbound')
-    if host.system() == 'Darwin':
-        subprocess.run(['strip', '-S', package / 'bin/unbound'], check=True)
-        subprocess.run(['codesign', '--force', '--sign', '-', package / 'bin/unbound'], check=True)
-    else:
-        subprocess.run(['strip', '--strip-debug', package / 'bin/unbound'], check=True)
-    shutil.copytree(managed, package / 'managed', symlinks=True)
+    packed_binary = package / 'bin' / bin_name
+    shutil.copy2(binary, packed_binary)
+    if not windows:
+        if host.system() == 'Darwin':
+            subprocess.run(['strip', '-S', packed_binary], check=True)
+            subprocess.run(['codesign', '--force', '--sign', '-', packed_binary], check=True)
+        else:
+            subprocess.run(['strip', '--strip-debug', packed_binary], check=True)
+    shutil.copytree(managed, package / 'managed', symlinks=not windows)
     shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE')
     shutil.copy2(ROOT / 'README.md', package / 'README.md')
-    (package / 'VERSION').write_text(version + '\n')
+    (package / 'VERSION').write_text(version + '\n', encoding='utf-8')
     subprocess.run([sys.executable, ROOT / 'tools/release/notices.py',
                     '--out', package / 'THIRD_PARTY_NOTICES.md'], check=True)
 
-    reported = subprocess.run([package / 'bin/unbound', '--version'], check=True,
-                              capture_output=True, text=True).stdout.strip()
+    reported = subprocess.run([packed_binary, '--version'], check=True,
+                              capture_output=True, text=True, encoding='utf-8').stdout.strip()
     if not re.fullmatch(rf'unbound {re.escape(version)}', reported):
         sys.exit(f'package: the packed binary reports "{reported}", expected unbound {version}')
 
-    archive = out / f'unbound-{args.platform}.tar.gz'
-    with tarfile.open(archive, 'w:gz', compresslevel=9) as tar:
-        tar.add(package, arcname='unbound')
+    archive = out / archive_filename(args.platform)
+    if windows:
+        write_zip_archive(package, archive)
+    else:
+        with tarfile.open(archive, 'w:gz', compresslevel=9) as tar:
+            tar.add(package, arcname='unbound')
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (out / f'{archive.name}.sha256').write_text(f'{digest}  {archive.name}\n')
+    (out / f'{archive.name}.sha256').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
     shutil.rmtree(stage)
     size = archive.stat().st_size / 1e6
     print(f'package: {archive} ({size:.0f} MB), unbound {version}, sha256 {digest}')
