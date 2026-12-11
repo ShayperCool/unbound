@@ -11,22 +11,20 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 anyhow.workspace = true
-blake3.workspace = true
 clap.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-walkdir.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+unbound-build.workspace = true
 unbound-compat.workspace = true
 unbound-project.workspace = true
 unbound-host.workspace = true
 unbound-runtime.workspace = true
 unbound-assets.workspace = true
-unbound-bundle.workspace = true
 unbound-yaml.workspace = true
 unbound-scene.workspace = true
 unbound-app.workspace = true

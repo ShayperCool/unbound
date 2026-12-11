@@ -1,0 +1,26 @@
+[package]
+name = "unbound-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone mobile player builders (Android APK/AAB and iOS Xcode/IPA) with unified asset discovery and packing"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif"] }
+libc = "0.2"
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
+unbound-assets.workspace = true
+unbound-bundle.workspace = true
+unbound-compat.workspace = true
+unbound-host.workspace = true
+unbound-project.workspace = true
+unbound-runtime.workspace = true
+unbound-scene.workspace = true
+unbound-yaml.workspace = true
