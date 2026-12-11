@@ -840,7 +840,7 @@ namespace UnityEngine
 
         /// <summary>Stored as the screen is (a screen camera's stand-in): the renderer keeps it in
         /// the screen's channel order and shows it to native plugins as the screen.</summary>
-        enum TemporaryUse { General, Screen, ScreenshotCopy }
+        enum TemporaryUse { General, Screen, ScreenshotCopy, PointShadow }
         TemporaryUse m_TemporaryUse;
 
         /// <summary>The size of the texture's images: a dynamically scaled one's is scaled
@@ -938,6 +938,11 @@ namespace UnityEngine
         internal static RenderTexture GetTemporaryForScreenshotCopy(RenderTextureDescriptor desc) =>
             GetTemporary(desc, TemporaryUse.ScreenshotCopy);
 
+        /// <summary>A point-clamped temporary reserved for point-filtered direct shadow maps so
+        /// they never share or flip sampler state with bilinear shadow maps.</summary>
+        internal static RenderTexture GetTemporaryPointShadow(RenderTextureDescriptor desc) =>
+            GetTemporary(desc, TemporaryUse.PointShadow);
+
         static RenderTexture GetTemporary(RenderTextureDescriptor desc, TemporaryUse use)
         {
             // As the texture keeps it, so that a pooled one matches again.
@@ -967,7 +972,7 @@ namespace UnityEngine
                     hideFlags = HideFlags.HideAndDontSave,
                     m_TemporaryUse = use,
                 };
-            if (use == TemporaryUse.ScreenshotCopy)
+            if (use is TemporaryUse.ScreenshotCopy or TemporaryUse.PointShadow)
                 created.SetSamplerQuietly(FilterMode.Point, TextureWrapMode.Clamp, TextureWrapMode.Clamp,
                     TextureWrapMode.Clamp, created.anisoLevel, 0f);
             created.m_LastUsedFrame = Time.frameCount;

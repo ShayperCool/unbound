@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -8,7 +10,7 @@ using Xunit;
 namespace UnityEngine.Tests
 {
     [Collection("Frames")]
-    public class BuiltinShadowCascadeTests
+    public unsafe class BuiltinShadowCascadeTests
     {
         [Theory]
         [InlineData(0,1)]
@@ -879,6 +881,183 @@ namespace UnityEngine.Tests
             }
         }
 
+        static Dictionary<string, (Vector4 Vec, float[] Array, ulong Tex)> ParseShadowGlobals(byte[] stream)
+        {
+            var names = new Dictionary<uint, string> { [0] = "" };
+            var globals = new Dictionary<string, (Vector4 Vec, float[] Array, ulong Tex)>();
+            int pos = 0;
+            while (pos < stream.Length)
+            {
+                byte op = stream[pos++];
+                switch (op)
+                {
+                    case 3: pos += 24; break; // SetTargetOp
+                    case 4: pos += 25; break; // ClearOp
+                    case 5: pos += 16; break; // ViewportOp
+                    case 6: // CameraOp
+                    {
+                        uint flags = BitConverter.ToUInt32(stream, pos + 128);
+                        pos += 132 + ((flags & GfxStream.CameraClipPlanes) != 0 ? 8 : 0);
+                        break;
+                    }
+                    case 7: // GlobalOp
+                    {
+                        uint nameId = BitConverter.ToUInt32(stream, pos);
+                        pos += 4;
+                        string name = names.TryGetValue(nameId, out var s) ? s : "";
+                        byte kind = stream[pos++];
+                        switch (kind)
+                        {
+                            case GfxStream.FloatKind:
+                            case GfxStream.IntKind:
+                            case GfxStream.ArrayRefKind:
+                                pos += 4;
+                                break;
+                            case GfxStream.VectorKind:
+                            {
+                                var v = new Vector4(
+                                    BitConverter.ToSingle(stream, pos),
+                                    BitConverter.ToSingle(stream, pos + 4),
+                                    BitConverter.ToSingle(stream, pos + 8),
+                                    BitConverter.ToSingle(stream, pos + 12));
+                                globals[name] = (v, null, 0);
+                                pos += 16;
+                                break;
+                            }
+                            case GfxStream.MatrixKind:
+                                pos += 64;
+                                break;
+                            case GfxStream.TextureKind:
+                            {
+                                ulong h = BitConverter.ToUInt64(stream, pos);
+                                globals[name] = (default, null, h);
+                                pos += 24;
+                                break;
+                            }
+                            case GfxStream.ImageKind:
+                                pos += 12;
+                                break;
+                            case GfxStream.BufferKind:
+                                pos += 8;
+                                break;
+                            case GfxStream.ArrayKind:
+                            {
+                                pos += 4; // components
+                                int floats = BitConverter.ToInt32(stream, pos);
+                                pos += 4;
+                                var arr = new float[floats];
+                                for (int i = 0; i < floats; i++) arr[i] = BitConverter.ToSingle(stream, pos + i * 4);
+                                globals[name] = (default, arr, 0);
+                                pos += floats * 4;
+                                break;
+                            }
+                            case GfxStream.SharedArrayKind:
+                            {
+                                int floats = BitConverter.ToInt32(stream, pos + 8);
+                                pos += 12 + floats * 4;
+                                break;
+                            }
+                            default:
+                                throw new InvalidOperationException($"Unexpected global kind {kind}");
+                        }
+                        break;
+                    }
+                    case 8: pos += 5; break; // KeywordOp
+                    case 9: // DrawOp
+                    {
+                        pos += 8 + 4 + 8 + 4 + 64 + 16 + 8 + 1 + 16;
+                        uint count = BitConverter.ToUInt32(stream, pos);
+                        pos += 4;
+                        for (uint p = 0; p < count; p++)
+                        {
+                            pos += 4; // nameId
+                            byte kind = stream[pos++];
+                            switch (kind)
+                            {
+                                case GfxStream.FloatKind:
+                                case GfxStream.IntKind:
+                                case GfxStream.ArrayRefKind: pos += 4; break;
+                                case GfxStream.VectorKind: pos += 16; break;
+                                case GfxStream.TextureKind: pos += 24; break;
+                                case GfxStream.MatrixKind: pos += 64; break;
+                                case GfxStream.BufferKind: pos += 8; break;
+                                case GfxStream.ImageKind: pos += 12; break;
+                                case GfxStream.ArrayKind:
+                                {
+                                    int floats = BitConverter.ToInt32(stream, pos + 4);
+                                    pos += 8 + floats * 4;
+                                    break;
+                                }
+                                case GfxStream.SharedArrayKind:
+                                {
+                                    int floats = BitConverter.ToInt32(stream, pos + 8);
+                                    pos += 12 + floats * 4;
+                                    break;
+                                }
+                                default:
+                                    throw new InvalidOperationException($"Unexpected draw property kind {kind}");
+                            }
+                        }
+                        break;
+                    }
+                    case 17: pos += 8; break; // DepthBiasOp
+                    case 44: // DefineStringOp
+                    {
+                        uint id = BitConverter.ToUInt32(stream, pos);
+                        int len = BitConverter.ToInt32(stream, pos + 4);
+                        pos += 8;
+                        names[id] = System.Text.Encoding.UTF8.GetString(stream, pos, len);
+                        pos += len;
+                        break;
+                    }
+                    default:
+                        throw new InvalidOperationException($"Unexpected GfxStream op {op} at {pos - 1}");
+                }
+            }
+            return globals;
+        }
+
+        static readonly List<byte[]> s_FlushedChunks = new List<byte[]>();
+
+        [UnmanagedCallersOnly]
+        static void CaptureFlushedCommands(byte* commands, long length)
+        {
+            if (length <= 0) return;
+            var chunk = new byte[length];
+            Marshal.Copy((IntPtr)commands, chunk, 0, (int)length);
+            s_FlushedChunks.Add(chunk);
+        }
+
+        static Dictionary<string, (Vector4 Vec, float[] Array, ulong Tex)> CaptureShadowGlobals(Action render)
+        {
+            const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
+            var apiField = typeof(Native).GetField("s_Api", PrivateStatic);
+            var readyField = typeof(Native).GetField("s_Ready", PrivateStatic);
+            var prevApi = apiField.GetValue(null);
+            var prevReady = readyField.GetValue(null);
+            try
+            {
+                GfxStream.Flush();
+                s_FlushedChunks.Clear();
+                var api = new NativeApi { Version = NativeApi.CurrentVersion, SubmitCommands = &CaptureFlushedCommands };
+                Native.Initialize(&api);
+                render();
+                var merged = new Dictionary<string, (Vector4 Vec, float[] Array, ulong Tex)>();
+                foreach (var chunk in s_FlushedChunks)
+                    foreach (var kv in ParseShadowGlobals(chunk))
+                        merged[kv.Key] = kv.Value;
+                foreach (var kv in ParseShadowGlobals(GfxStream.CopyForTests(0)))
+                    merged[kv.Key] = kv.Value;
+                return merged;
+            }
+            finally
+            {
+                s_FlushedChunks.Clear();
+                readyField.SetValue(null, prevReady);
+                apiField.SetValue(null, prevApi);
+            }
+        }
+
         [Fact]
         public void DirectDirectionalShadowBindsDepthMapDirectlyAndSkipsCollector()
         {
@@ -893,6 +1072,7 @@ namespace UnityEngine.Tests
             var camGo = new GameObject("direct-shadow-cam");
             var mainGo = new GameObject("direct-shadow-main");
             var extraGo = new GameObject("direct-shadow-extra");
+            var spotGo = new GameObject("direct-shadow-spot");
             var beforeShadowCb = new CommandBuffer { name = "before-shadow" };
             var afterShadowCb = new CommandBuffer { name = "after-shadow" };
             var beforeMaskCb = new CommandBuffer { name = "before-mask" };
@@ -948,22 +1128,44 @@ namespace UnityEngine.Tests
                 extra.intensity = 0.5f;
                 extraGo.transform.rotation = Quaternion.Euler(35f, 45f, 0f);
 
+                var spot = spotGo.AddComponent<Light>();
+                spot.type = LightType.Spot;
+                spot.shadows = LightShadows.Soft;
+                spot.shadowStrength = 0.8f;
+                spot.range = 10f;
+                spot.spotAngle = 45f;
+                spot.shadowCustomResolution = 256;
+                spotGo.transform.position = new Vector3(0f, 3f, -2f);
+                spotGo.transform.LookAt(Vector3.zero);
+                spot.enabled = false;
+
                 GraphicsSettings.SetPlatformShaderDefines(new[] { "UNITY_NO_SCREENSPACE_SHADOWS" });
 
-                // 1. Soft directional shadow in forward rendering binds depth map directly (Bilinear, CompareDepths) and skips collector.
+                // 1. Soft directional shadow in forward rendering binds depth map directly (Bilinear, Clamp, CompareDepths)
+                //    with 1x normalBias, emits direct shadow globals, and skips the screen-space collector.
                 ForwardLights.BeginCamera(cam);
-                GfxStream.Flush();
-                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                var softDirectGlobals = CaptureShadowGlobals(() => FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false));
                 Assert.True(FrameBuilder.HasScreenShadowsForTests);
                 var softDirect = FrameBuilder.ScreenShadowMaskForTests;
                 Assert.NotNull(softDirect);
                 Assert.Equal(GraphicsFormat.None, softDirect.graphicsFormat);
                 Assert.Equal(ShadowSamplingMode.CompareDepths, softDirect.descriptor.shadowSamplingMode);
                 Assert.Equal(FilterMode.Bilinear, softDirect.filterMode);
+                Assert.Equal(TextureWrapMode.Clamp, softDirect.wrapMode);
                 Assert.Equal(1f, Shader.GetGlobalFloat(beforeShadowId));
                 Assert.Equal(1f, Shader.GetGlobalFloat(afterShadowId));
                 Assert.Equal(0f, Shader.GetGlobalFloat(beforeMaskId));
                 Assert.Equal(0f, Shader.GetGlobalFloat(afterMaskId));
+                Assert.True(softDirectGlobals.ContainsKey("unity_WorldToShadow"));
+                Assert.Equal(64, softDirectGlobals["unity_WorldToShadow"].Array.Length);
+                Assert.True(softDirectGlobals.ContainsKey("_LightShadowData"));
+                Assert.Equal(0.5f, softDirectGlobals["_LightShadowData"].Vec.x, 4);
+                Assert.True(softDirectGlobals.ContainsKey("unity_ShadowFadeCenterAndType"));
+                Assert.True(softDirectGlobals.ContainsKey("_ShadowOffsets"));
+                Assert.Equal(16, softDirectGlobals["_ShadowOffsets"].Array.Length);
+                Assert.True(softDirectGlobals.ContainsKey("unity_LightShadowBias"));
+                float directSoftNormalBias = softDirectGlobals["unity_LightShadowBias"].Vec.z;
+                Assert.True(directSoftNormalBias > 0f);
 
                 // Additional directional light receives depth map + unity_WorldToShadow in ForwardAdd properties.
                 var addProps = new Dictionary<int, object>();
@@ -974,38 +1176,69 @@ namespace UnityEngine.Tests
                 Assert.Equal(GraphicsFormat.None, extraMap.graphicsFormat);
                 Assert.Equal(ShadowSamplingMode.CompareDepths, extraMap.descriptor.shadowSamplingMode);
                 Assert.Equal(FilterMode.Point, extraMap.filterMode);
+                Assert.Equal(TextureWrapMode.Clamp, extraMap.wrapMode);
                 var extraMats = Assert.IsType<Matrix4x4[]>(addProps[Shader.PropertyToID("unity_WorldToShadow")]);
                 Assert.Equal(4, extraMats.Length);
                 Assert.NotEqual(Matrix4x4.identity, extraMats[0]);
                 FrameBuilder.ReleaseShadowTemporariesForTests();
 
-                // 2. Hard directional shadow control in direct mode uses Point filter.
+                // 2. Hard directional shadow control in direct mode uses PointShadow pool bucket (Point, Clamp)
+                //    with the same 1x normalBias as direct soft shadows, and never contaminates a same-size Bilinear spot map.
                 main.shadows = LightShadows.Hard;
+                main.shadowCustomResolution = 256;
+                extra.enabled = false;
                 ForwardLights.BeginCamera(cam);
-                GfxStream.Flush();
-                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                var hardDirectGlobals = CaptureShadowGlobals(() => FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false));
                 var hardDirect = FrameBuilder.ScreenShadowMaskForTests;
                 Assert.NotNull(hardDirect);
                 Assert.Equal(GraphicsFormat.None, hardDirect.graphicsFormat);
                 Assert.Equal(FilterMode.Point, hardDirect.filterMode);
+                Assert.Equal(TextureWrapMode.Clamp, hardDirect.wrapMode);
+                Assert.True(hardDirectGlobals.ContainsKey("unity_LightShadowBias"));
                 FrameBuilder.ReleaseShadowTemporariesForTests();
 
-                // 3. Deferred control: even with UNITY_NO_SCREENSPACE_SHADOWS, deferred collects an ARGB32 screen-space mask.
+                // Pool contamination control: a 256x256 soft spot shadow map allocated right after releasing the
+                // 256x256 Point hard directional shadow map must remain Bilinear (separate TemporaryUse.PointShadow bucket).
+                main.shadows = LightShadows.None;
+                spot.enabled = true;
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                var spotProps = new Dictionary<int, object>();
+                FrameBuilder.AddPassShadowForTests(spot, true, spotProps, out var spotKw, out var spotSoftKw);
+                Assert.Equal("SHADOWS_DEPTH", spotKw);
+                Assert.Equal("SHADOWS_SOFT", spotSoftKw);
+                var spotMap = Assert.IsType<RenderTexture>(spotProps[Shader.PropertyToID("_ShadowMapTexture")]);
+                Assert.NotSame(hardDirect, spotMap);
+                Assert.Equal(FilterMode.Bilinear, spotMap.filterMode);
+                Assert.Equal(TextureWrapMode.Clamp, spotMap.wrapMode);
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+
+                // 3. Deferred control: even with UNITY_NO_SCREENSPACE_SHADOWS, deferred collects an ARGB32 screen-space mask,
+                //    fires BeforeScreenspaceMask/AfterScreenspaceMask, and uses the 3.65x soft PCF normalBias.
+                //    Use 1 cascade so the frustum texel matches direct mode for the 3.65x ratio check.
+                //    Resolve the built-in collector shader before CaptureShadowGlobals toggles mock Native.IsReady.
+                Assert.NotNull(Shader.Find("Hidden/Internal-ScreenSpaceShadows"));
+                spot.enabled = false;
+                QualitySettings.shadowCascades = 1;
+                main.shadowCustomResolution = -1;
                 main.shadows = LightShadows.Soft;
                 Shader.SetGlobalFloat(beforeMaskId, 0f);
                 Shader.SetGlobalFloat(afterMaskId, 0f);
                 ForwardLights.BeginCamera(cam);
-                GfxStream.Flush();
-                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: true);
+                var deferredGlobals = CaptureShadowGlobals(() => FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: true));
                 var deferredMask = FrameBuilder.ScreenShadowMaskForTests;
                 Assert.NotNull(deferredMask);
                 Assert.NotEqual(GraphicsFormat.None, deferredMask.graphicsFormat);
                 Assert.Equal(1f, Shader.GetGlobalFloat(beforeMaskId));
                 Assert.Equal(1f, Shader.GetGlobalFloat(afterMaskId));
+                float deferredSoftNormalBias = deferredGlobals["unity_LightShadowBias"].Vec.z;
+                Assert.Equal(directSoftNormalBias * 3.65f, deferredSoftNormalBias, 4);
                 FrameBuilder.ReleaseShadowTemporariesForTests();
             }
             finally
             {
+                FrameBuilder.ReleaseShadowTemporariesForTests();
                 definesField.SetValue(null, savedDefines);
                 ShaderPassInfo.s_CallForTests = prevPassCall;
                 ShaderPassInfo.ResetForTests();
@@ -1019,6 +1252,7 @@ namespace UnityEngine.Tests
                 afterShadowCb.Dispose();
                 beforeMaskCb.Dispose();
                 afterMaskCb.Dispose();
+                Object.DestroyImmediate(spotGo);
                 Object.DestroyImmediate(extraGo);
                 Object.DestroyImmediate(mainGo);
                 Object.DestroyImmediate(camGo);

@@ -826,8 +826,8 @@ namespace UnityEngine.Rendering
         /// <summary>Whether the build target collects directional shadows in screen space (its
         /// shaders lack UNITY_NO_SCREENSPACE_SHADOWS, as on desktop; the Graphics settings call the
         /// screen-space shadows shader the one for cascaded shadow maps on PC and consoles). Where
-        /// they do not, the screen-space shadows setting is not used: Unbound's own collector, Unity's
-        /// shader, stands for sampling the shadow map directly.</summary>
+        /// it does not, forward rendering binds a single-cascade depth shadow map directly and skips
+        /// the screen-space collector (deferred rendering still collects into a 2D mask).</summary>
         internal static bool UsesScreenSpaceShadows => !HasShaderDefine(BuiltinShaderDefine.UNITY_NO_SCREENSPACE_SHADOWS);
 
         /// <summary>Whether screen-space shadows are switched off (the No Support mode, where the
