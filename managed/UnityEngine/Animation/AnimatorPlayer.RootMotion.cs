@@ -306,7 +306,7 @@ namespace Unbound.Runtime
             if (!genericBaseOnly)
             {
                 foreach (var (_, _, _, clip, _, _) in m_Contributions)
-                    if (clip.HasHumanCurves && !clip.BodyMovesRoot(animator)) return false;
+                    if (clip.HasHumanCurves && !clip.BodyMovesRoot(animator) && !(animator.Human == null && clip.MotionCurves() != null)) return false;
             }
             Bindings.RootChannels(t, out int pos, out int rot, out int rawEuler);
             int euler = Compat.AnimationStreamVelocityWrites ? rawEuler : -1;

@@ -170,12 +170,16 @@ namespace Unbound.Runtime.Humanoid
         internal void SampleMotion(AnimationClip clip, HumanClipMotion motion, in HumanClipMotionInput input, out HumanRootMotionSample sample)
         {
             bool? loopOverride = input.OverrideLoopTime ? input.LoopTime : (bool?)null;
+            bool loop = loopOverride ?? motion.LoopTime;
+            bool loopPose = loop && motion.Settings.LoopBlend;
             float previous = HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _, loopOverride);
             float current = HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _, loopOverride);
-            // HumanRootMotion.Evaluate only reads RootT/RootQ (RootFirst..+6) and LeftFoot/RightFoot goals (GoalFirst..+13).
+            // HumanRootMotion.Evaluate reads MotionT/MotionQ (0..6, when present), RootT/RootQ (RootFirst..+6),
+            // and LeftFoot/RightFoot goals (GoalFirst..+13).
+            int motionFirst = motion.HasMotionCurves ? 0 : HumanClipImport.RootFirst;
             const int motionEnd = HumanClipImport.GoalFirst + 14;
-            clip.SampleHumanRange(previous, m_Previous, HumanClipImport.RootFirst, motionEnd, m_MotionPrevHints);
-            clip.SampleHumanRange(current, m_Current, HumanClipImport.RootFirst, motionEnd, m_MotionCurHints);
+            clip.SampleHumanRange(previous, m_Previous, motionFirst, motionEnd, m_MotionPrevHints, loopPose);
+            clip.SampleHumanRange(current, m_Current, motionFirst, motionEnd, m_MotionCurHints, loopPose);
             HumanRootMotion.Evaluate(motion, input, m_Previous, m_Current, clip.HumanPresent, out sample);
         }
 
@@ -190,11 +194,13 @@ namespace Unbound.Runtime.Humanoid
         /// <c>input.PreviousTime</c> (<see cref="HumanRootMotion.MatchPart"/>).</summary>
         internal Trs MatchPart(AnimationClip clip, HumanClipMotion motion, in HumanClipMotionInput input, int target)
         {
-            // MatchPart reads RootT/RootQ, feet (if HeightFromFeet), and the target goal (if target >= 2).
+            // MatchPart reads MotionT/MotionQ (if present), RootT/RootQ, feet (if HeightFromFeet), and the target goal (if target >= 2).
+            int first = motion.HasMotionCurves ? 0 : HumanClipImport.RootFirst;
             int fromEnd = motion.HeightFromFeet ? HumanClipImport.GoalFirst + 14 : HumanClipImport.GoalFirst;
             int toEnd = target >= 2 ? HumanClipImport.MuscleFirst : fromEnd;
-            clip.SampleHumanRange(HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _), m_Previous, HumanClipImport.RootFirst, fromEnd);
-            clip.SampleHumanRange(HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _), m_Current, HumanClipImport.RootFirst, toEnd);
+            bool loopPose = motion.LoopTime && motion.Settings.LoopBlend;
+            clip.SampleHumanRange(HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _), m_Previous, first, fromEnd, loopPose);
+            clip.SampleHumanRange(HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _), m_Current, first, toEnd, loopPose);
             return HumanRootMotion.MatchPart(motion, input, m_Previous, m_Current, clip.HumanPresent, target);
         }
 
@@ -219,14 +225,17 @@ namespace Unbound.Runtime.Humanoid
         {
             float time = HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out float cycle);
             if (!extendCycles) cycle = 0f;
+            int first = motion.HasMotionCurves ? 0 : HumanClipImport.RootFirst;
             int end = motion.HeightFromFeet ? HumanClipImport.GoalFirst + 14 : HumanClipImport.GoalFirst;
-            clip.SampleHumanRange(time, m_Current, HumanClipImport.RootFirst, end);
+            clip.SampleHumanRange(time, m_Current, first, end);
             var body = HumanRootMotion.ReadRoot(m_Current, clip.HumanPresent);
-            if (motion.HasRootCurves && motion.LoopTime && (motion.Settings.LoopBlend || cycle != 0f))
+            if ((motion.HasMotionCurves || motion.HasRootCurves) && motion.LoopTime && (motion.Settings.LoopBlend || cycle != 0f))
             {
                 // The body relative to its motion takes the clip's loop pose; a looping clip's body
                 // goes on with its motion across whole cycles (tests/projects/humanoid additiveLoopPose).
-                var x = HumanRootMotion.MotionX(motion, body.t, body.q, motion.HeightFromFeet ? HumanRootMotion.FeetY(m_Current, body) : 0f);
+                var x = motion.HasMotionCurves
+                    ? HumanRootMotion.ReadMotion(m_Current, clip.HumanPresent)
+                    : HumanRootMotion.MotionX(motion, body.t, body.q, motion.HeightFromFeet ? HumanRootMotion.FeetY(m_Current, body) : 0f);
                 var relative = HumanRootMotion.LoopBlend(motion, M.InvMul(x, body), time);
                 if (cycle != 0f) x = HumanRootMotion.CycleX(x, motion.MotionStartX, motion.MotionStopX, (int)cycle);
                 body = M.Mul(x, relative);

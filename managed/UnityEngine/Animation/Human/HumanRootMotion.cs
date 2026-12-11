@@ -16,6 +16,11 @@ namespace Unbound.Runtime.Humanoid
         public bool LoopTime;
         public HumanClipSettings Settings;
 
+        /// <summary>The clip has at least one motion curve (MotionT, MotionQ): those drive the root
+        /// directly with full 3D rotation and zero gravity weight, while RootT/RootQ place the body
+        /// relative to them (matches the Unity 6000.0.71f1 Editor, tests/projects/humanmotionavatar).</summary>
+        public bool HasMotionCurves;
+
         /// <summary>The clip has at least one root curve (RootT, RootQ); without any its body is
         /// the identity, so the body stays on the root and the root still.</summary>
         public bool HasRootCurves;
@@ -73,10 +78,8 @@ namespace Unbound.Runtime.Humanoid
         public static HumanClipMotion Build(Action<float, float[]> sample, bool[] present, float start, float stop,
             in HumanClipSettings settings)
         {
-            for (int c = 0; c < HumanClipImport.RootFirst; c++)
-                if (present[c])
-                    throw new NotSupportedException("humanoid clips with motion curves (a root motion node) are not supported");
             var m = new HumanClipMotion { StartTime = start, StopTime = stop, LoopTime = settings.LoopTime, Settings = settings };
+            for (int c = 0; c < HumanClipImport.RootFirst; c++) m.HasMotionCurves |= present[c];
             for (int c = HumanClipImport.RootFirst; c < HumanClipImport.GoalFirst; c++) m.HasRootCurves |= present[c];
             var values = new float[HumanClipImport.CurveCount];
 
@@ -85,27 +88,39 @@ namespace Unbound.Runtime.Humanoid
             // feetNoGoals, feetLeftGoal).
             sample(start, values);
             m.StartRootX = HumanRootMotion.ReadRoot(values, present);
+            Trs startMotion = m.HasMotionCurves ? HumanRootMotion.ReadMotion(values, present) : Trs.Identity;
             float startFeet = HumanRootMotion.FeetY(values, m.StartRootX);
             sample(stop, values);
             m.StopRootX = HumanRootMotion.ReadRoot(values, present);
+            Trs stopMotion = m.HasMotionCurves ? HumanRootMotion.ReadMotion(values, present) : Trs.Identity;
             float stopFeet = HumanRootMotion.FeetY(values, m.StopRootX);
 
-            // Based upon the original: the motion starts at the origin (XZ, Y) or facing forward
-            // (rotation) and follows the body from there; otherwise it is the body's (center of
-            // mass) position and yaw. The offsets add the level and turn the yaw.
-            var startX = m.StartRootX;
-            float level = settings.Level;
-            m.Offset = new F4(settings.KeepOriginalPositionXZ ? -startX.t.x : 0f, settings.KeepOriginalPositionY ? level - startX.t.y : level,
-                settings.KeepOriginalPositionXZ ? -startX.t.z : 0f, 0f);
-            // Mirrored, the clip turns the other way, the rotation offset too (measured).
-            float half = (settings.Mirror ? -settings.OrientationOffsetY : settings.OrientationOffsetY) * (MathF.PI / 360f);
-            m.OrientationReference = new F4(0f, MathF.Sin(half), 0f, MathF.Cos(half));
-            if (settings.KeepOriginalOrientation) m.OrientationReference = M.QNormalize(M.QMul(m.OrientationReference, M.QConj(HumanRootMotion.Yaw(startX.q))));
-            // Bake into pose: the motion keeps the start's value of that part.
-            m.BakedT = new F4(startX.t.x, m.HeightFromFeet ? startFeet : startX.t.y, startX.t.z, 0f);
-            m.BakedQ = HumanRootMotion.Yaw(startX.q);
-            m.MotionStartX = HumanRootMotion.MotionX(m, m.StartRootX.t, m.StartRootX.q, startFeet);
-            m.MotionStopX = HumanRootMotion.MotionX(m, m.StopRootX.t, m.StopRootX.q, stopFeet);
+            if (m.HasMotionCurves)
+            {
+                // MotionT/MotionQ directly define the motion transform at every time without
+                // based-upon offsets, orientation offset, yaw projection, or bake-into-pose locks.
+                m.MotionStartX = startMotion;
+                m.MotionStopX = stopMotion;
+            }
+            else
+            {
+                // Based upon the original: the motion starts at the origin (XZ, Y) or facing forward
+                // (rotation) and follows the body from there; otherwise it is the body's (center of
+                // mass) position and yaw. The offsets add the level and turn the yaw.
+                var startX = m.StartRootX;
+                float level = settings.Level;
+                m.Offset = new F4(settings.KeepOriginalPositionXZ ? -startX.t.x : 0f, settings.KeepOriginalPositionY ? level - startX.t.y : level,
+                    settings.KeepOriginalPositionXZ ? -startX.t.z : 0f, 0f);
+                // Mirrored, the clip turns the other way, the rotation offset too (measured).
+                float half = (settings.Mirror ? -settings.OrientationOffsetY : settings.OrientationOffsetY) * (MathF.PI / 360f);
+                m.OrientationReference = new F4(0f, MathF.Sin(half), 0f, MathF.Cos(half));
+                if (settings.KeepOriginalOrientation) m.OrientationReference = M.QNormalize(M.QMul(m.OrientationReference, M.QConj(HumanRootMotion.Yaw(startX.q))));
+                // Bake into pose: the motion keeps the start's value of that part.
+                m.BakedT = new F4(startX.t.x, m.HeightFromFeet ? startFeet : startX.t.y, startX.t.z, 0f);
+                m.BakedQ = HumanRootMotion.Yaw(startX.q);
+                m.MotionStartX = HumanRootMotion.MotionX(m, m.StartRootX.t, m.StartRootX.q, startFeet);
+                m.MotionStopX = HumanRootMotion.MotionX(m, m.StopRootX.t, m.StopRootX.q, stopFeet);
+            }
             // Loop pose: the body relative to the motion moves by the stop-to-start difference
             // over the cycle, so that the stop's body is the start's.
             if (settings.LoopBlend && settings.LoopTime)
@@ -129,9 +144,19 @@ namespace Unbound.Runtime.Humanoid
                 for (int i = 0; i <= n; i++)
                 {
                     sample(time, values);
-                    var root = HumanRootMotion.ReadRoot(values, present);
-                    var p = root.t;
-                    var q = M.QNormalize(M.QMul(OrientationReference, Settings.LoopBlendOrientation ? BakedQ : HumanRootMotion.Yaw(root.q)));
+                    F4 p, q;
+                    if (HasMotionCurves)
+                    {
+                        var motion = HumanRootMotion.ReadMotion(values, present);
+                        p = motion.t;
+                        q = motion.q;
+                    }
+                    else
+                    {
+                        var root = HumanRootMotion.ReadRoot(values, present);
+                        p = root.t;
+                        q = M.QNormalize(M.QMul(OrientationReference, Settings.LoopBlendOrientation ? BakedQ : HumanRootMotion.Yaw(root.q)));
+                    }
                     if (i != 0)
                     {
                         var c = M.QConj(prevQ);
@@ -245,6 +270,16 @@ namespace Unbound.Runtime.Humanoid
             for (int c = RootFirst; c < GoalFirst; c++)
                 if (present[c]) return true;
             return false;
+        }
+
+        /// <summary>The root-node motion of a clip's curve values: MotionT (missing 0), the
+        /// normalized MotionQ (missing components 0, w 1), scale 1.</summary>
+        public static Trs ReadMotion(float[] v, bool[] present)
+        {
+            float V(int c, float missing) => present[c] ? v[c] : missing;
+            var t = new F4(V(0, 0f), V(1, 0f), V(2, 0f), 0f);
+            var q = M.QNormalize(new F4(V(3, 0f), V(4, 0f), V(5, 0f), V(6, 1f)));
+            return new Trs(t, q, F4.One3);
         }
 
         /// <summary>The body of a clip's curve values: RootT (missing 0), the normalized RootQ (missing
@@ -370,10 +405,9 @@ namespace Unbound.Runtime.Humanoid
             {
                 Delta = Trs.Identity, Motion = Trs.Identity, Body = Trs.Identity, Root = Trs.Identity, LeftFoot = Trs.Identity, RightFoot = Trs.Identity,
                 LeftFootSlip = Trs.Identity, RightFootSlip = Trs.Identity,
-                // A clip without body curves does not hold the feet pivot either (6000.0.71f1,
-                // tests/projects/humanoid body.noneTree, bodyGraph.none: the pivot weight follows
-                // the other clip's feet by that clip's weight alone).
-                GravityWeight = clip.Settings.LoopBlendPositionXZ || !clip.HasRootCurves ? 0f : 1f,
+                // A clip with explicit motion curves or without body curves does not engage the feet
+                // pivot (GravityWeight = 0; tests/projects/humanmotionavatar, tests/projects/humanoid).
+                GravityWeight = clip.HasMotionCurves || clip.Settings.LoopBlendPositionXZ || !clip.HasRootCurves ? 0f : 1f,
             };
             // A clip without body curves has the identity body (ReadRoot) and blends with it
             // like any other (6000.0.71f1, tests/projects/humanoid body.noneTree,
@@ -388,8 +422,12 @@ namespace Unbound.Runtime.Humanoid
 
             var cur = ReadRoot(current, present);
             var prev = ReadRoot(previous, present);
-            var curX = MotionX(clip, cur.t, cur.q, clip.HeightFromFeet ? FeetY(current, cur) : 0f);
-            var prevX = MotionX(clip, prev.t, prev.q, clip.HeightFromFeet ? FeetY(previous, prev) : 0f);
+            var curX = clip.HasMotionCurves
+                ? ReadMotion(current, present)
+                : MotionX(clip, cur.t, cur.q, clip.HeightFromFeet ? FeetY(current, cur) : 0f);
+            var prevX = clip.HasMotionCurves
+                ? ReadMotion(previous, present)
+                : MotionX(clip, prev.t, prev.q, clip.HeightFromFeet ? FeetY(previous, prev) : 0f);
 
             // The body relative to the motion.
             var curConj = M.QConj(curX.q);
@@ -410,8 +448,13 @@ namespace Unbound.Runtime.Humanoid
                 dt = M.QRotate(prevConj, curX.t - prevX.t);
                 dq = M.QMul(prevConj, curX.q);
             }
-            // Only the turn about the up axis is kept.
-            dq = M.QNormalize(new F4(0f, M.Quat2Qtan(dq).y, 0f, 1f));
+            // Explicit motion curves preserve the full 3D rotation step; body-derived motion keeps
+            // only the turn about the up axis (matches the Unity 6000.0.71f1 Editor,
+            // tests/projects/humanmotionavatar).
+            var qt = M.Quat2Qtan(dq);
+            dq = clip.HasMotionCurves
+                ? M.QNormalize(new F4(qt.x, qt.y, qt.z, 1f))
+                : M.QNormalize(new F4(0f, qt.y, 0f, 1f));
             var delta = new Trs(dt, dq, F4.One3);
 
             float clipDt = 0f;
@@ -447,11 +490,15 @@ namespace Unbound.Runtime.Humanoid
             var root = ReadRoot(to, present);
             var motion = Trs.Identity;
             var body = root;
-            if (clip.HasRootCurves)
+            if (clip.HasMotionCurves || clip.HasRootCurves)
             {
                 var start = ReadRoot(from, present);
-                var startX = MotionX(clip, start.t, start.q, clip.HeightFromFeet ? FeetY(from, start) : 0f);
-                var endX = MotionX(clip, root.t, root.q, clip.HeightFromFeet ? FeetY(to, root) : 0f);
+                var startX = clip.HasMotionCurves
+                    ? ReadMotion(from, present)
+                    : MotionX(clip, start.t, start.q, clip.HeightFromFeet ? FeetY(from, start) : 0f);
+                var endX = clip.HasMotionCurves
+                    ? ReadMotion(to, present)
+                    : MotionX(clip, root.t, root.q, clip.HeightFromFeet ? FeetY(to, root) : 0f);
                 var conj = M.QConj(endX.q);
                 body = LoopBlend(clip, new Trs(M.QRotate(conj, root.t - endX.t), M.QMul(conj, root.q), F4.One3), toTime);
                 if (clip.LoopTime) endX = CycleX(endX, clip.MotionStartX, clip.MotionStopX, (int)(toCycle - fromCycle));

@@ -129,6 +129,9 @@ namespace UnityEngine
             internal float[] m_LoopStart;
             internal float[] m_LoopStop;
             internal int m_LoopVersion = -1;
+            internal float[] m_HumanGoalLoopStart;
+            internal float[] m_HumanGoalLoopStop;
+            internal int m_HumanGoalLoopVersion = -1;
             internal int m_ParamCurvesVersion = -1;
             internal HashSet<string> m_ParamCurveNames;
             internal HashSet<uint> m_ParamCurveHashes;
@@ -619,24 +622,37 @@ namespace UnityEngine
         int[] m_MotionCurves { get => m_State.m_MotionCurves; set => m_State.m_MotionCurves = value; }
         int m_MotionVersion { get => m_State.m_MotionVersion; set => m_State.m_MotionVersion = value; }
 
-        /// <summary>The indices of the MotionT.x/y/z and MotionQ.x/y/z/w curves (on the root's
-        /// Animator), or null when the clip has not all of them.</summary>
+        static readonly string[] s_MotionCurveNames =
+        {
+            "MotionT.x", "MotionT.y", "MotionT.z",
+            "MotionQ.x", "MotionQ.y", "MotionQ.z", "MotionQ.w",
+        };
+
+        /// <summary>The indices of the MotionT.x/y/z and MotionQ.x/y/z/w curves on the root's
+        /// Animator (each missing component is −1), or null when the clip has none of them
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/humanmotionavatar).</summary>
         internal int[] MotionCurves()
         {
+            EnsureHumanCurves();
             if (m_MotionVersion == m_Version) return m_MotionCurves;
             m_MotionVersion = m_Version;
             m_MotionCurves = null;
-            var names = new[] { "MotionT.x", "MotionT.y", "MotionT.z", "MotionQ.x", "MotionQ.y", "MotionQ.z", "MotionQ.w" };
-            var found = new int[names.Length];
-            for (int n = 0; n < names.Length; n++)
+            int[] found = null;
+            for (int n = 0; n < s_MotionCurveNames.Length; n++)
             {
-                found[n] = -1;
                 for (int i = 0; i < m_Curves.Count; i++)
                 {
                     var b = m_Curves[i].Binding;
-                    if (b.Path.Length == 0 && b.ClassId == AnimatorClassId && b.Attribute == names[n]) { found[n] = i; break; }
+                    if (b.Path.Length == 0 && b.ClassId == AnimatorClassId && b.Attribute == s_MotionCurveNames[n])
+                    {
+                        if (found == null)
+                        {
+                            found = new[] { -1, -1, -1, -1, -1, -1, -1 };
+                        }
+                        found[n] = i;
+                        break;
+                    }
                 }
-                if (found[n] < 0) return null;
             }
             return m_MotionCurves = found;
         }
@@ -648,10 +664,11 @@ namespace UnityEngine
         /// curves, root curves included): the motion over twenty equal parts of the clip, each in
         /// the node's frame at its start, over the length; the turn about the up axis likewise.
         /// Bake Into Pose zeroes the baked components of the speed, not the turn (measured,
-        /// tests/projects/modelroot).</summary>
+        /// tests/projects/modelroot, tests/projects/humanmotionavatar).</summary>
         internal override (Vector3 Speed, float AngularSpeed, float ApparentSpeed) GetMotionStats()
         {
             if (TryHumanMotion(out var human)) return HumanMotionStats(human);
+            EnsureHumanCurves();
             if (m_StatsVersion == m_Version) return m_Stats;
             m_StatsVersion = m_Version;
             m_Stats = (Vector3.zero, 0f, 0f);
@@ -667,7 +684,8 @@ namespace UnityEngine
                 var inverse = Quaternion.Inverse(q0);
                 speed += inverse * (p1 - p0);
                 var d = inverse * q1;
-                turn += 2f * MathF.Atan2(d.y, d.w);
+                var qt = Unbound.Runtime.Humanoid.M.Quat2Qtan(new Unbound.Runtime.Humanoid.F4(d.x, d.y, d.z, d.w));
+                turn += 2f * MathF.Atan(qt.y);
                 (p0, q0) = (p1, q1);
             }
             speed /= length;
@@ -677,12 +695,20 @@ namespace UnityEngine
             return m_Stats = (speed, angular, ApparentSpeed(speed.x, speed.y, speed.z, angular));
         }
 
-        /// <summary>The root node's pose at a time on the clip's curves (MotionT, MotionQ).</summary>
+        /// <summary>The root node's pose at a time on the clip's curves (MotionT, MotionQ); missing
+        /// components default to zero translation and identity rotation.</summary>
         internal (Vector3, Quaternion) MotionPose(float time)
         {
             var c = MotionCurves();
-            var p = new Vector3(m_Curves[c[0]].Evaluate(time), m_Curves[c[1]].Evaluate(time), m_Curves[c[2]].Evaluate(time));
-            var q = new Quaternion(m_Curves[c[3]].Evaluate(time), m_Curves[c[4]].Evaluate(time), m_Curves[c[5]].Evaluate(time), m_Curves[c[6]].Evaluate(time));
+            var p = new Vector3(
+                c[0] >= 0 ? m_Curves[c[0]].Evaluate(time) : 0f,
+                c[1] >= 0 ? m_Curves[c[1]].Evaluate(time) : 0f,
+                c[2] >= 0 ? m_Curves[c[2]].Evaluate(time) : 0f);
+            var q = new Quaternion(
+                c[3] >= 0 ? m_Curves[c[3]].Evaluate(time) : 0f,
+                c[4] >= 0 ? m_Curves[c[4]].Evaluate(time) : 0f,
+                c[5] >= 0 ? m_Curves[c[5]].Evaluate(time) : 0f,
+                c[6] >= 0 ? m_Curves[c[6]].Evaluate(time) : 1f);
             float n = MathF.Sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
             return (p, n > 1e-6f ? new Quaternion(q.x / n, q.y / n, q.z / n, q.w / n) : Quaternion.identity);
         }

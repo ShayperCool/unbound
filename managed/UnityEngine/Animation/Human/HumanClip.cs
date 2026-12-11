@@ -127,14 +127,18 @@ namespace UnityEngine
         }
 
         /// <summary>Samples a slice [first..end) of the humanoid curves (e.g. body + feet for root motion),
-        /// avoiding evaluating unrelated muscle/finger/TDoF curves.</summary>
-        internal void SampleHumanRange(float time, float[] values, int first, int end)
+        /// avoiding evaluating unrelated muscle/finger/TDoF curves. When <paramref name="loopPose"/> is
+        /// set, goal curves (LeftFoot/RightFoot/LeftHand/RightHand) receive loop-pose blending matching
+        /// curve evaluation under <c>m_LoopBlend</c>.</summary>
+        internal void SampleHumanRange(float time, float[] values, int first, int end, bool loopPose = false)
         {
             var curves = HumanCurves;
-            SampleHumanRange(curves, time, values, first, Math.Min(end, curves.Length));
+            int limit = Math.Min(end, curves.Length);
+            SampleHumanRange(curves, time, values, first, limit);
+            if (loopPose) ApplyHumanGoalLoopPose(curves, time, values, first, limit);
         }
 
-        internal void SampleHumanRange(float time, float[] values, int first, int end, int[] hints)
+        internal void SampleHumanRange(float time, float[] values, int first, int end, int[] hints, bool loopPose = false)
         {
             var curves = HumanCurves;
             int limit = Math.Min(end, curves.Length);
@@ -144,6 +148,76 @@ namespace UnityEngine
                 values[i] = c != null ? c.Evaluate(time, ref hints[i])
                     : i >= HumanClipImport.GoalFirst && i < HumanClipImport.MuscleFirst ? HumanGoalDefault(i)
                     : AnimatorHuman.DefaultValue(i);
+            }
+            if (loopPose) ApplyHumanGoalLoopPose(curves, time, values, first, limit);
+        }
+
+        void ApplyHumanGoalLoopPose(ClipCurve[] curves, float time, float[] values, int first, int end)
+        {
+            float len = length;
+            if (len <= 0f) return;
+            int gFirst = HumanClipImport.GoalFirst;
+            int gEnd = HumanClipImport.MuscleFirst;
+            if (end <= gFirst || first >= gEnd) return;
+            var st = m_State;
+            const int goalCount = HumanClipImport.MuscleFirst - HumanClipImport.GoalFirst;
+            if (st.m_HumanGoalLoopVersion != m_Version || st.m_HumanGoalLoopStart == null)
+            {
+                var starts = st.m_HumanGoalLoopStart ?? new float[goalCount];
+                var stops = st.m_HumanGoalLoopStop ?? new float[goalCount];
+                float t0 = StartTime, t1 = t0 + len;
+                for (int i = 0; i < goalCount; i++)
+                {
+                    var c = curves[gFirst + i];
+                    if (c != null)
+                    {
+                        starts[i] = c.Evaluate(t0);
+                        stops[i] = c.Evaluate(t1);
+                    }
+                    else
+                    {
+                        float def = HumanGoalDefault(gFirst + i);
+                        starts[i] = def;
+                        stops[i] = def;
+                    }
+                }
+                st.m_HumanGoalLoopStart = starts;
+                st.m_HumanGoalLoopStop = stops;
+                st.m_HumanGoalLoopVersion = m_Version;
+            }
+            float phase = Math.Clamp((time - StartTime) / len, 0f, 1f);
+            if (phase == 0f) return;
+            var loopStart = st.m_HumanGoalLoopStart;
+            var loopStop = st.m_HumanGoalLoopStop;
+            for (int g = 0; g < 4; g++)
+            {
+                int baseIdx = gFirst + 7 * g;
+                if (baseIdx + 7 <= first || baseIdx >= end) continue;
+                int lo = 7 * g;
+                for (int a = 0; a < 3; a++)
+                {
+                    int idx = baseIdx + a;
+                    if (idx >= first && idx < end && curves[idx] != null)
+                        values[idx] += (loopStart[lo + a] - loopStop[lo + a]) * phase;
+                }
+                if (baseIdx + 6 < end && baseIdx + 3 >= first
+                    && (curves[baseIdx + 3] != null || curves[baseIdx + 4] != null || curves[baseIdx + 5] != null || curves[baseIdx + 6] != null))
+                {
+                    var q = new Quaternion(values[baseIdx + 3], values[baseIdx + 4], values[baseIdx + 5], values[baseIdx + 6]);
+                    var s = Unit(loopStart, lo + 3);
+                    var e = Unit(loopStop, lo + 3);
+                    var d = new Quaternion(-e.x, -e.y, -e.z, e.w) * s;
+                    float x = d.x * phase, y = d.y * phase, z = d.z * phase, w = d.w;
+                    float m = MathF.Sqrt(x * x + y * y + z * z + w * w);
+                    if (m >= 1e-12f)
+                    {
+                        var r = q * new Quaternion(x / m, y / m, z / m, w / m);
+                        values[baseIdx + 3] = r.x;
+                        values[baseIdx + 4] = r.y;
+                        values[baseIdx + 5] = r.z;
+                        values[baseIdx + 6] = r.w;
+                    }
+                }
             }
         }
 
@@ -409,12 +483,13 @@ namespace UnityEngine
             m_HumanMirrored = false;
         }
 
-        /// <summary>A humanoid body curve (RootT, RootQ): loop pose moves the body relative to the
-        /// motion instead (<see cref="HumanClipMotion.LoopBlendX"/>), not the curve's values.</summary>
+        /// <summary>A humanoid motion or body curve (MotionT/MotionQ, RootT/RootQ): loop pose moves
+        /// the body relative to the motion instead (<see cref="HumanClipMotion.LoopBlendX"/>), not
+        /// these curves' raw values.</summary>
         static bool IsHumanBodyCurve(ClipCurve c)
         {
             int i = HumanCurveIndexOf(c.Binding);
-            return i >= HumanClipImport.RootFirst && i < HumanClipImport.GoalFirst;
+            return i >= 0 && i < HumanClipImport.GoalFirst;
         }
 
         /// <summary>Whether a Humanoid model clip keeps the given transform channel of a transform
