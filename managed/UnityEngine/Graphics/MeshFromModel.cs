@@ -32,7 +32,7 @@ namespace UnityEngine
 
         /// <summary>Fetches a model mesh's JSON geometry from the native side (tests replace it).</summary>
         internal static Func<string, int, string> LoadModelMeshJson = (guid, index) =>
-            Native.Call("model-mesh", JsonSerializer.Serialize(new { guid, index }));
+            Native.Call("model-mesh", "{\"guid\":\"" + JsonEncodedText.Encode(guid ?? "") + "\",\"index\":" + index + "}");
 
         /// <summary>Uploads a deferred model mesh directly from the native side (tests replace it).</summary>
         internal static Func<ulong, string, int, bool> UploadDeferredModelMesh = (handle, guid, index) =>
