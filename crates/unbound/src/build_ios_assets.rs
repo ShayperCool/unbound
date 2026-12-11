@@ -564,12 +564,41 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
     summary.reachable_guids = walk.reachable_guids;
 
     let guid_map = walk.guid_to_path;
+    let models_dir_for_synth = models_out.clone();
     let doc_loader = unbound_scene::DocumentLoader::new(|g: unbound_yaml::Guid| {
         guid_map.get(&g.to_string()).cloned()
-    });
+    })
+    .with_synthesizer(Box::new(move |guid, file| {
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())?;
+        if matches!(
+            ext.as_str(),
+            "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
+        ) {
+            let umdl_path = models_dir_for_synth
+                .join(format!("{}.umdl", guid.to_string().to_ascii_lowercase()));
+            if umdl_path.is_file() {
+                return Some(
+                    unbound_bundle::umesh::read_docs_blob_from_file(&umdl_path)
+                        .and_then(|blob| unbound_scene::decode_documents(&blob)),
+                );
+            }
+            return None;
+        }
+        if ext == "asset" {
+            let data = std::fs::read(file).ok()?;
+            return unbound_assets::serialized::is_binary(&data)
+                .then(|| unbound_assets::serialized::documents(&data));
+        }
+        None
+    }));
 
     // Collect candidate files in deterministic order: all reachable files (across Assets/ and
     // Packages/) or all non-Editor files under Assets/ when no build scenes are configured.
+    // Models are packed before prefabs/scenes so `.umdl` containers exist when `doc_loader`
+    // flattens `PrefabInstance` references to `.fbx`/`.obj` assets.
     let mut files: Vec<PathBuf> = if let Some(ref allow) = walk.reachable {
         allow
             .iter()
@@ -591,6 +620,17 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
     };
     files.sort();
     files.dedup();
+    files.sort_by(|a, b| {
+        let is_model = |p: &Path| {
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
+                )
+            })
+        };
+        is_model(b).cmp(&is_model(a)).then_with(|| a.cmp(b))
+    });
 
     struct PendingScriptedEntry {
         req: ScriptedIosAssetRequest,
