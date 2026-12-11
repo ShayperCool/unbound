@@ -169,6 +169,26 @@ public class HumanMotionAvatarProbe : MonoBehaviour
             var lhand = anim.GetBoneTransform(HumanBodyBones.LeftHand);
             var lfoot = anim.GetBoneTransform(HumanBodyBones.LeftFoot);
             Row($"{{\"case\":\"{name}.pose\",\"rootPos\":{V3(go.transform.position)},\"rootRot\":{Q4(go.transform.rotation)},\"hipsPos\":{V3(hips.position)},\"hipsRot\":{Q4(hips.rotation)},\"headPos\":{V3(head.position)},\"lhandPos\":{V3(lhand.position)},\"lfootPos\":{V3(lfoot.position)}}}");
+
+            // Skinned models default to CullUpdateTransforms (holding bone writes offscreen);
+            // also verify AlwaysAnimate so A-pose-to-T-pose animated retargeting is compared.
+            if (anim.cullingMode != AnimatorCullingMode.AlwaysAnimate)
+            {
+                var goAlways = Instantiate(prefab);
+                var animAlways = goAlways.GetComponent<Animator>();
+                animAlways.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+                animAlways.applyRootMotion = true;
+                animAlways.runtimeAnimatorController = walkCtrl;
+                animAlways.Rebind();
+                animAlways.Update(0f);
+                animAlways.Update(0.4f);
+                var h2 = animAlways.GetBoneTransform(HumanBodyBones.Hips);
+                var hd2 = animAlways.GetBoneTransform(HumanBodyBones.Head);
+                var lh2 = animAlways.GetBoneTransform(HumanBodyBones.LeftHand);
+                var lf2 = animAlways.GetBoneTransform(HumanBodyBones.LeftFoot);
+                Row($"{{\"case\":\"{name}.poseAlways\",\"rootPos\":{V3(goAlways.transform.position)},\"rootRot\":{Q4(goAlways.transform.rotation)},\"hipsPos\":{V3(h2.position)},\"hipsRot\":{Q4(h2.rotation)},\"headPos\":{V3(hd2.position)},\"lhandPos\":{V3(lh2.position)},\"lfootPos\":{V3(lf2.position)}}}");
+                DestroyImmediate(goAlways);
+            }
         }
         DestroyImmediate(go);
     }
