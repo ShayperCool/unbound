@@ -89,7 +89,7 @@ pub fn object_field(
     };
     let label = Rect::from_min_max(rect.left_top() + vec2(6., 0.), button.left_bottom());
     if label.width() > 0. {
-        ui.put(
+        ui.place(
             label,
             egui::Label::new(egui::RichText::new(name).size(11.5).color(fg))
                 .truncate()
@@ -1147,9 +1147,16 @@ mod tests {
                     });
                 }
                 let output = ctx.run_ui(input, |ui| {
-                    let response = object_field(ui, &theme, 60., name, missing, assigned);
-                    rect = response.rect;
-                    clicked |= response.clicked();
+                    ui.horizontal(|ui| {
+                        let response = object_field(ui, &theme, 60., name, missing, assigned);
+                        rect = response.rect;
+                        clicked |= response.clicked();
+                        if assigned {
+                            let clear = ui.add_sized(vec2(18., 20.), egui::Button::new("×"));
+                            assert!(clear.rect.left() >= rect.right());
+                            assert!(!clear.clicked());
+                        }
+                    });
                 });
                 assert_eq!(rect.width(), 60.);
                 assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Mesh(m) if m.vertices.len()==4 && m.vertices.iter().all(|v| rect.contains(v.pos) && v.pos.x>=rect.right()-22.))));
