@@ -1,8 +1,4 @@
 //! `unbound`: run a Unity project from its sources.
-mod build_android;
-mod build_android_gradle;
-mod build_ios;
-mod build_ios_assets;
 mod commands;
 mod declarations;
 mod doctor;
@@ -744,26 +740,28 @@ fn main() -> anyhow::Result<()> {
                 keystore_pass,
                 key_alias,
                 key_pass,
-            } => build_android::build_android(&build_android::AndroidBuildArgs {
-                project,
-                out,
-                abis,
-                release: if debug { false } else { release || !debug },
-                min_sdk,
-                target_sdk,
-                package_name,
-                skip_scripts,
-                export_gradle,
-                gradle,
-                aab,
-                run_build_callbacks,
-                no_build_callbacks,
-                texture_compression,
-                keystore,
-                keystore_pass,
-                key_alias,
-                key_pass,
-            }),
+            } => unbound_build::build_android::build_android(
+                &unbound_build::build_android::AndroidBuildArgs {
+                    project,
+                    out,
+                    abis,
+                    release: if debug { false } else { release || !debug },
+                    min_sdk,
+                    target_sdk,
+                    package_name,
+                    skip_scripts,
+                    export_gradle,
+                    gradle,
+                    aab,
+                    run_build_callbacks,
+                    no_build_callbacks,
+                    texture_compression,
+                    keystore,
+                    keystore_pass,
+                    key_alias,
+                    key_pass,
+                },
+            ),
             BuildCommand::Ios {
                 project,
                 out,
@@ -781,7 +779,7 @@ fn main() -> anyhow::Result<()> {
                 no_pod_install,
                 run_build_callbacks,
                 no_build_callbacks,
-            } => build_ios::build_ios(&build_ios::IosBuildArgs {
+            } => unbound_build::build_ios::build_ios(&unbound_build::build_ios::IosBuildArgs {
                 project,
                 out,
                 simulator,

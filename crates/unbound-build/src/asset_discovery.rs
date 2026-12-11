@@ -1,0 +1,425 @@
+//! Unified mobile asset discovery and dependency traversal backed by `Project::asset_db()`.
+//!
+//! Replaces separate `WalkDir` asset scans in the Android and iOS builders with a single index
+//! and transitive GUID reachability walk over enabled build scenes, `Resources/`, `StreamingAssets/`,
+//! `ProjectSettings/`, and `PlayerSettings.preloadedAssets`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use unbound_project::{AssetDb, Project};
+use unbound_yaml::Guid;
+use walkdir::WalkDir;
+
+/// Options controlling how `discover_mobile_assets` seeds and filters transitive asset traversal.
+#[derive(Debug, Clone, Copy)]
+pub struct AssetDiscoveryOptions {
+    /// Exclude built-in Unity packages (`PackageSource::BuiltIn`) from the indexed asset set.
+    pub exclude_builtin_packages: bool,
+    /// Exclude `Samples/` folders (in addition to `Editor/`, `Tests/`, `Test/`).
+    pub exclude_samples: bool,
+    /// Seed all `.shader` / `.shadergraph` files into the reachable set (Android packs raw shaders).
+    pub seed_shaders: bool,
+    /// Seed all `Assets/StreamingAssets/` files into the reachable set.
+    pub seed_streaming_assets: bool,
+    /// Seed `ProjectSettings/*.asset` files when walking transitive references.
+    pub seed_project_settings: bool,
+}
+
+/// Result of indexing `Project::asset_db()` and walking reachable runtime assets.
+#[derive(Debug, Default)]
+pub struct DiscoveredAssets {
+    /// Lowercase 32-hex GUID -> absolute file path on disk.
+    pub guid_to_path: BTreeMap<Guid, PathBuf>,
+    /// Absolute file path -> GUID.
+    pub path_to_guid: BTreeMap<PathBuf, Guid>,
+    /// Absolute file path -> Unity virtual path (`Assets/...` or `Packages/<name>/...`).
+    pub path_to_unity: BTreeMap<PathBuf, String>,
+    /// Enabled build scenes (or fallback `.unity` scenes under `Assets/` when none are configured),
+    /// ordered deterministically.
+    pub scenes: Vec<(String, PathBuf)>,
+    /// Whether `EditorBuildSettings.asset` had at least one enabled scene on disk.
+    pub has_enabled_scenes: bool,
+    /// All non-Editor `.shader` and `.shadergraph` files discovered across `Assets/` and packages.
+    pub shader_files: Vec<PathBuf>,
+    /// Reachable asset files (`Some(...)` when build scenes exist, `None` when falling back to all
+    /// non-Editor assets in `Assets/`).
+    pub reachable_files: Option<BTreeSet<PathBuf>>,
+    /// All reachable asset paths (always populated: either the transitive closure or all indexed
+    /// `Assets/` files when no build scenes are enabled).
+    pub all_reachable_files: Vec<PathBuf>,
+    /// Lowercase GUIDs encountered during transitive discovery (including referenced scripts).
+    pub reachable_guids: BTreeSet<String>,
+}
+
+/// Returns true if any path segment matches `Editor` (case-insensitive).
+pub fn has_editor_segment(unity_path: &str) -> bool {
+    unity_path
+        .split(['/', '\\'])
+        .any(|seg| seg.eq_ignore_ascii_case("Editor"))
+}
+
+/// Returns true if any path segment matches `Tests`, `Test`, `Samples~`, or `Documentation~`.
+pub fn has_test_segment(unity_path: &str, exclude_samples: bool) -> bool {
+    unity_path.split(['/', '\\']).any(|seg| {
+        seg.eq_ignore_ascii_case("Tests")
+            || seg.eq_ignore_ascii_case("Test")
+            || seg.eq_ignore_ascii_case("Samples~")
+            || seg.eq_ignore_ascii_case("Documentation~")
+            || (exclude_samples && seg.eq_ignore_ascii_case("Samples"))
+    })
+}
+
+/// Returns true if any path segment matches `Resources` (case-insensitive).
+pub fn has_resources_segment(unity_path: &str) -> bool {
+    unity_path
+        .split(['/', '\\'])
+        .any(|seg| seg.eq_ignore_ascii_case("Resources"))
+}
+
+/// Returns true if `unity_path` is inside `Assets/StreamingAssets/`.
+pub fn is_streaming_assets_unity_path(unity_path: &str) -> bool {
+    unity_path
+        .split(['/', '\\'])
+        .any(|seg| seg.eq_ignore_ascii_case("StreamingAssets"))
+}
+
+/// Returns true for compile-time/native plugin files that are not packed as runtime Unity assets.
+pub fn is_excluded_runtime_asset(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("cs" | "asmdef" | "asmref" | "rsp" | "meta" | "so" | "aar" | "jar" | "java" | "kt")
+    )
+}
+
+/// Scans `bytes` for Unity YAML `guid: <32-hex>` references and appends lowercase GUID strings.
+pub fn scan_guid_references(bytes: &[u8], out: &mut Vec<Guid>) {
+    let needle = b"guid:";
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - start == 32
+                && let Ok(s) = std::str::from_utf8(&bytes[start..j])
+                && let Some(guid) = Guid::parse(s)
+            {
+                out.push(guid);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn should_scan_body_for_guids(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "unity"
+                | "prefab"
+                | "mat"
+                | "asset"
+                | "controller"
+                | "overridecontroller"
+                | "anim"
+                | "spriteatlas"
+                | "spriteatlasv2"
+                | "physicmaterial"
+                | "physicsmaterial2d"
+                | "mixer"
+                | "lighting"
+                | "rendertexture"
+                | "flare"
+                | "guiskin"
+                | "terrainlayer"
+                | "playable"
+                | "signal"
+                | "shadergraph"
+                | "shadersubgraph"
+                | "vfx"
+                | "uxml"
+                | "uss"
+                | "inputactions"
+                | "json"
+        )
+    )
+}
+
+/// Indexes `asset_db` and computes the transitive set of runtime assets reachable from the
+/// project's scenes, `Resources/`, `StreamingAssets/`, `ProjectSettings/`, and `preloadedAssets`.
+pub fn discover_mobile_assets(
+    project: &Project,
+    asset_db: &AssetDb,
+    opts: AssetDiscoveryOptions,
+) -> DiscoveredAssets {
+    let mut out = DiscoveredAssets::default();
+
+    let builtin_pkg_prefixes: BTreeSet<String> = if opts.exclude_builtin_packages {
+        project
+            .packages
+            .iter()
+            .filter(|p| p.source == unbound_project::packages::PackageSource::BuiltIn)
+            .map(|p| format!("Packages/{}/", p.name))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut fallback_scenes: Vec<(String, PathBuf)> = Vec::new();
+    let mut seeds: Vec<PathBuf> = Vec::new();
+    let mut all_assets_files: Vec<PathBuf> = Vec::new();
+    let mut shader_set: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for asset in asset_db.iter() {
+        if asset.is_folder || !asset.file.is_file() {
+            continue;
+        }
+        let unity_path = asset.path.replace('\\', "/");
+        if has_editor_segment(&unity_path) || has_test_segment(&unity_path, opts.exclude_samples) {
+            continue;
+        }
+
+        let ext = asset
+            .file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if ext == "shader" || ext == "shadergraph" {
+            shader_set.insert(asset.file.clone());
+        }
+
+        if opts.exclude_builtin_packages
+            && builtin_pkg_prefixes
+                .iter()
+                .any(|prefix| unity_path.starts_with(prefix))
+        {
+            continue;
+        }
+
+        if is_excluded_runtime_asset(&asset.file) {
+            // Keep `.cs` GUIDs in `guid_to_path` only when not excluded? No: scripts are tracked
+            // by GUID in `reachable_guids` even without being packed as runtime assets.
+            continue;
+        }
+
+        out.guid_to_path.insert(asset.guid, asset.file.clone());
+        out.path_to_guid.insert(asset.file.clone(), asset.guid);
+        out.path_to_unity
+            .insert(asset.file.clone(), unity_path.clone());
+
+        if unity_path.starts_with("Assets/") {
+            all_assets_files.push(asset.file.clone());
+            if ext == "unity" {
+                fallback_scenes.push((unity_path.clone(), asset.file.clone()));
+            }
+        }
+
+        if has_resources_segment(&unity_path) {
+            seeds.push(asset.file.clone());
+        } else if opts.seed_streaming_assets && is_streaming_assets_unity_path(&unity_path) {
+            seeds.push(asset.file.clone());
+        } else if opts.seed_shaders && (ext == "shader" || ext == "shadergraph") {
+            seeds.push(asset.file.clone());
+        }
+    }
+
+    // StreamingAssets files do not always have `.meta` files (e.g. raw data files or test fixtures);
+    // include any non-`.meta` files under `Assets/StreamingAssets/` not already in `AssetDb`.
+    if opts.seed_streaming_assets {
+        let sa_dir = project.root.join("Assets/StreamingAssets");
+        if sa_dir.is_dir() {
+            for entry in WalkDir::new(&sa_dir).into_iter().filter_map(|e| e.ok()) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                if is_excluded_runtime_asset(p) {
+                    continue;
+                }
+                if let Ok(rel) = p.strip_prefix(&project.root) {
+                    let unity_path = rel.to_string_lossy().replace('\\', "/");
+                    out.path_to_unity
+                        .entry(p.to_path_buf())
+                        .or_insert(unity_path);
+                    seeds.push(p.to_path_buf());
+                }
+            }
+        }
+    }
+
+    // Enabled build scenes from `EditorBuildSettings.asset`.
+    let enabled_scenes: Vec<(String, PathBuf)> = project
+        .settings
+        .build_scenes
+        .iter()
+        .filter(|s| s.enabled && !s.path.is_empty())
+        .filter_map(|s| {
+            let p = project.root.join(&s.path);
+            p.is_file().then(|| (s.path.replace('\\', "/"), p))
+        })
+        .collect();
+
+    out.has_enabled_scenes = !enabled_scenes.is_empty();
+    if out.has_enabled_scenes {
+        for (_, p) in &enabled_scenes {
+            seeds.push(p.clone());
+        }
+        out.scenes = enabled_scenes;
+    } else {
+        fallback_scenes.sort_by(|a, b| a.0.cmp(&b.0));
+        // If Assets/ contains `.unity` scenes without `.meta` files (synthetic test fixtures),
+        // fall back to scanning for `.unity` files directly.
+        if fallback_scenes.is_empty() {
+            let assets_dir = project.root.join("Assets");
+            if assets_dir.is_dir() {
+                for entry in WalkDir::new(&assets_dir).into_iter().filter_map(|e| e.ok()) {
+                    if entry.file_type().is_file()
+                        && entry
+                            .path()
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("unity"))
+                        && let Ok(rel) = entry.path().strip_prefix(&project.root)
+                    {
+                        let unity_path = rel.to_string_lossy().replace('\\', "/");
+                        if !has_editor_segment(&unity_path)
+                            && !has_test_segment(&unity_path, opts.exclude_samples)
+                        {
+                            fallback_scenes.push((unity_path, entry.path().to_path_buf()));
+                        }
+                    }
+                }
+                fallback_scenes.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
+        for (_, p) in &fallback_scenes {
+            seeds.push(p.clone());
+        }
+        out.scenes = fallback_scenes;
+    }
+
+    if opts.seed_project_settings {
+        let ps_dir = project.root.join("ProjectSettings");
+        if ps_dir.is_dir() {
+            for entry in fs::read_dir(&ps_dir).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+                {
+                    seeds.push(p);
+                }
+            }
+        }
+    }
+
+    let mut queue = seeds;
+    for (guid, _) in &project.settings.preloaded_assets {
+        out.reachable_guids
+            .insert(guid.to_string().to_ascii_lowercase());
+        if let Some(target) = out.guid_to_path.get(guid) {
+            queue.push(target.clone());
+        }
+    }
+
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut found_guids: Vec<Guid> = Vec::new();
+    while let Some(path) = queue.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        if let Some(guid) = out.path_to_guid.get(&path) {
+            out.reachable_guids
+                .insert(guid.to_string().to_ascii_lowercase());
+        }
+        found_guids.clear();
+        // Scan companion `.meta` for external object remaps (`ModelImporter.externalObjects`,
+        // `ScriptedImporter.m_Script`, etc.).
+        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+        if let Ok(meta_bytes) = fs::read(&meta_path) {
+            scan_guid_references(&meta_bytes, &mut found_guids);
+        }
+        if should_scan_body_for_guids(&path)
+            && let Ok(bytes) = fs::read(&path)
+        {
+            scan_guid_references(&bytes, &mut found_guids);
+        }
+        for g in &found_guids {
+            out.reachable_guids
+                .insert(g.to_string().to_ascii_lowercase());
+            if let Some(target) = out.guid_to_path.get(g)
+                && !visited.contains(target)
+            {
+                queue.push(target.clone());
+            }
+        }
+    }
+
+    out.shader_files = shader_set.into_iter().collect();
+    if out.has_enabled_scenes {
+        out.all_reachable_files = visited.iter().cloned().collect();
+        out.reachable_files = Some(visited);
+    } else {
+        all_assets_files.extend(visited);
+        all_assets_files.sort();
+        all_assets_files.dedup();
+        out.all_reachable_files = all_assets_files;
+        out.reachable_files = None;
+    }
+
+    out
+}
+
+/// Computes a deterministic workspace-relative key (always using `/`) for native C/C++ source
+/// fingerprinting so files with identical basenames in different subdirectories never collide.
+pub fn relative_source_hash_key(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_source_hash_key_distinguishes_same_basename_in_different_dirs() {
+        let root = Path::new("/workspace/unbound");
+        let a = Path::new("/workspace/unbound/native/physx/source/common/src/Utils.cpp");
+        let b = Path::new("/workspace/unbound/native/nvcloth/src/Utils.cpp");
+        let ka = relative_source_hash_key(root, a);
+        let kb = relative_source_hash_key(root, b);
+        assert_eq!(ka, "native/physx/source/common/src/Utils.cpp");
+        assert_eq!(kb, "native/nvcloth/src/Utils.cpp");
+        assert_ne!(ka, kb);
+    }
+
+    #[test]
+    fn scan_guid_references_extracts_32_hex_guids() {
+        let yaml = b"m_Material: {fileID: 2100000, guid: AABBCCDD11223344556677889900aabb, type: 2}\n\
+                     m_Script: {fileID: 11500000, guid:   0123456789abcdef0123456789abcdef, type: 3}\n\
+                     short: {guid: 1234}\n";
+        let mut out = Vec::new();
+        scan_guid_references(yaml, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].to_string(), "aabbccdd11223344556677889900aabb");
+        assert_eq!(out[1].to_string(), "0123456789abcdef0123456789abcdef");
+    }
+}

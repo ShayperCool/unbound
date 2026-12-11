@@ -1,0 +1,170 @@
+#pragma once
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
+#include "PluginBase/Unity/IUnityInterface.h"
+#include "PluginBase/Unity/IUnityGraphics.h"
+#import "PluginBase/AppDelegateListener.h"
+#import "PluginBase/LifeCycleListener.h"
+
+extern NSString* const kUnityDidFinishLaunchingNotification;
+extern NSString* const kUnityOnOpenURLNotification;
+extern NSString* const kUnityOnContinueUserActivityNotification;
+
+@interface UnityMetalView : UIView
+@end
+
+@interface UnityViewController : UIViewController
+@end
+
+@interface UnityAppController : NSObject <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow* window;
+@property (nonatomic, strong) UIViewController* rootViewController;
+@property (nonatomic, strong) UnityMetalView* unityView;
+@property (nonatomic, copy) void (^quitHandler)(void);
+
+- (void)startUnity:(UIApplication*)application;
+- (void)repaintDisplayLink;
+@end
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Standard Unity iOS C ABI exports used by commercial SDKs (Firebase, AppLovin MAX, AppsFlyer,
+// AdMob, Facebook, StoreKit, ATT, WebViews).
+UNITY_INTERFACE_EXPORT UnityAppController* UnityGetAppDelegate(void);
+UNITY_INTERFACE_EXPORT UIWindow* UnityGetMainWindow(void);
+UNITY_INTERFACE_EXPORT UIViewController* UnityGetGLViewController(void);
+UNITY_INTERFACE_EXPORT UIView* UnityGetGLView(void);
+UNITY_INTERFACE_EXPORT id<MTLDevice> UnityGetMetalDevice(void);
+UNITY_INTERFACE_EXPORT int UnityIsPaused(void);
+UNITY_INTERFACE_EXPORT void UnityPause(int pause);
+extern BOOL _didResignActive;
+
+static inline UnityAppController* GetAppController(void) {
+    return UnityGetAppDelegate();
+}
+
+UNITY_INTERFACE_EXPORT void UnitySendMessage(const char* obj, const char* method, const char* msg);
+UNITY_INTERFACE_EXPORT void UnityRegisterRenderingPlugin(UnityPluginLoadFunc loadPlugin, UnityPluginUnloadFunc unloadPlugin);
+UNITY_INTERFACE_EXPORT void UnityRegisterRenderingPluginV5(UnityPluginLoadFunc loadPlugin, UnityPluginUnloadFunc unloadPlugin);
+
+// Blittable device metrics, touch points, and managed runtime hooks shared with libunbound_ios.a
+// and Unbound.IosHost (NativeAOT).
+typedef struct UnboundIosCutoutRect {
+    float x;
+    float y;
+    float width;
+    float height;
+} UnboundIosCutoutRect;
+
+typedef struct UnboundIosDeviceMetrics {
+    const char* system_version_utf8;
+    const char* machine_model_utf8;
+    const char* vendor_identifier_utf8;
+    int32_t low_power_mode;
+    int32_t ios_app_on_mac;
+    int32_t runs_on_simulator;
+    int32_t screen_width;
+    int32_t screen_height;
+    float screen_dpi;
+    float safe_area_x;
+    float safe_area_y;
+    float safe_area_width;
+    float safe_area_height;
+    int32_t screen_orientation;
+    const UnboundIosCutoutRect* cutouts;
+    int32_t cutout_count;
+} UnboundIosDeviceMetrics;
+
+typedef struct UnboundIosTouchPoint {
+    int32_t finger_id;
+    float pos_x;
+    float pos_y;
+    float raw_pos_x;
+    float raw_pos_y;
+    float delta_x;
+    float delta_y;
+    float delta_time;
+    int32_t tap_count;
+    int32_t phase;
+    float pressure;
+    float max_pressure;
+    float radius;
+    float radius_variance;
+    int32_t touch_type;
+} UnboundIosTouchPoint;
+
+typedef struct UnboundIosFrameState {
+    int32_t screen_width;
+    int32_t screen_height;
+    float screen_dpi;
+    float safe_area_x;
+    float safe_area_y;
+    float safe_area_width;
+    float safe_area_height;
+    int32_t screen_orientation;
+    int32_t low_power_mode;
+    const UnboundIosTouchPoint* touches;
+    int32_t touch_count;
+    const UnboundIosCutoutRect* cutouts;
+    int32_t cutout_count;
+} UnboundIosFrameState;
+
+typedef struct UnboundIosManagedHooks {
+    int32_t (*boot)(const char*, const char*, const char*, const UnboundIosDeviceMetrics*);
+    int32_t (*tick)(double, const UnboundIosFrameState*);
+    int32_t (*send_message)(const char*, const char*, const char*);
+    void (*lifecycle)(int32_t, const char*);
+    void (*shutdown)(void);
+} UnboundIosManagedHooks;
+
+typedef void (*UnboundIosNativeLogSink)(int32_t level, const char* msg);
+
+// Internal Rust runtime FFI (libunbound_ios.a).
+int32_t unbound_ios_init(const char* bundle_data_dir);
+int32_t unbound_ios_attach_metal_layer(void* ca_metal_layer, uint32_t width, uint32_t height);
+void unbound_ios_resize(uint32_t width, uint32_t height);
+int32_t unbound_ios_render_frame(void);
+void unbound_ios_pause(void);
+void unbound_ios_resume(void);
+void unbound_ios_shutdown(void);
+void unbound_ios_lifecycle_event(int32_t kind, const char* payload);
+void unbound_ios_unity_send_message(const char* obj, const char* method, const char* msg);
+void unbound_ios_issue_plugin_event(UnityRenderingEvent callback, int32_t event_id);
+void unbound_ios_issue_plugin_event_and_data(UnityRenderingEventAndData callback, int32_t event_id, void* data);
+void unbound_ios_set_native_log_sink(UnboundIosNativeLogSink sink);
+void unbound_ios_register_managed_hooks(const UnboundIosManagedHooks* hooks);
+int32_t unbound_ios_boot_managed(const char* data_dir, const char* docs_dir, const char* cache_dir, const UnboundIosDeviceMetrics* metrics);
+void unbound_ios_update_display_metrics(int32_t width, int32_t height, float dpi, float safe_x, float safe_y, float safe_w, float safe_h, int32_t orientation, int32_t low_power_mode);
+void unbound_ios_update_display_metrics_from_insets(int32_t width, int32_t height, float scale, float dpi, float inset_left_pt, float inset_top_pt, float inset_right_pt, float inset_bottom_pt, int32_t orientation, int32_t low_power_mode);
+void unbound_ios_set_touches(const UnboundIosTouchPoint* touches, int32_t count);
+void unbound_ios_managed_log(int32_t level, const uint8_t* utf8, int32_t length);
+void unbound_ios_gfx_upload_mesh(uint32_t mesh_id, const void* vertices, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
+int32_t unbound_ios_gfx_load_packed_mesh(uint32_t mesh_id, const char* rel_path_utf8);
+void unbound_ios_gfx_upload_texture_rgba(uint32_t tex_id, uint32_t width, uint32_t height, int32_t srgb, uint32_t wrap_mode, uint32_t filter_mode, const uint8_t* pixels, uint32_t byte_len);
+int32_t unbound_ios_gfx_load_packed_texture(uint32_t tex_id, const char* rel_path_utf8);
+void unbound_ios_gfx_begin_frame(const void* lights, uint32_t light_count, const float* ambient_rgba);
+void unbound_ios_gfx_begin_pass(uint32_t clear_flags, const float* clear_rgba, const float* view_proj_16, const float* camera_pos_4);
+void unbound_ios_gfx_submit_pass_draws(const void* draws, uint32_t draw_count);
+void unbound_ios_gfx_finish_frame(void);
+int32_t unbound_ios_decode_image(const uint8_t* data, int32_t data_len, int32_t* out_width, int32_t* out_height, int32_t* out_is_jpeg, uint8_t** out_pixels, int32_t* out_pixels_len);
+void unbound_ios_free_bytes(uint8_t* ptr);
+
+UNITY_INTERFACE_EXPORT void UnboundSetAppControllerClass(Class cls);
+UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+// Standard Unity macro allowing native iOS plugins to subclass UnityAppController.
+#define IMPL_APP_CONTROLLER_SUBCLASS(ClassName) \
+    @interface ClassName (UnboundOverrideAppDelegate) \
+    @end \
+    @implementation ClassName (UnboundOverrideAppDelegate) \
+    + (void)load { \
+        UnboundSetAppControllerClass([ClassName class]); \
+    } \
+    @end

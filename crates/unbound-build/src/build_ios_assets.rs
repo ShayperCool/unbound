@@ -317,183 +317,34 @@ fn is_audio_asset_ext(ext: &str) -> bool {
     matches!(ext, "wav" | "mp3" | "ogg" | "aif" | "aiff")
 }
 
-fn scan_guid_references(bytes: &[u8], out: &mut Vec<String>) {
-    let needle = b"guid:";
-    let mut i = 0;
-    while i + needle.len() < bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let mut j = i + needle.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let start = j;
-            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
-                j += 1;
-            }
-            if j - start == 32
-                && let Ok(s) = std::str::from_utf8(&bytes[start..j])
-            {
-                out.push(s.to_ascii_lowercase());
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-}
+/// Computes the GUID index across `Assets/` and resolved packages using `Project::asset_db()`,
+/// plus the set of asset files reachable from enabled build scenes in `EditorBuildSettings.asset`,
+/// `Resources/` folders (outside `Editor/`/`Tests/`), and `ProjectSettings/`.
+fn collect_reachable_assets(
+    project: &Project,
+    asset_db: &unbound_project::AssetDb,
+) -> (ReachableAssetWalk, Vec<(String, PathBuf)>, Vec<PathBuf>) {
+    let discovered = crate::asset_discovery::discover_mobile_assets(
+        project,
+        asset_db,
+        crate::asset_discovery::AssetDiscoveryOptions {
+            exclude_builtin_packages: false,
+            exclude_samples: false,
+            seed_shaders: false,
+            seed_streaming_assets: false,
+            seed_project_settings: true,
+        },
+    );
 
-/// Computes the GUID index across `Assets/` and resolved packages, plus the set of asset files
-/// reachable from enabled build scenes in `EditorBuildSettings.asset`, `Resources/` folders
-/// (outside `Editor/`/`Tests/`), and `ProjectSettings/`.
-fn collect_reachable_assets(project: &Project) -> ReachableAssetWalk {
-    let mut guid_to_path: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut path_to_unity_rel: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut seeds: Vec<PathBuf> = project
-        .settings
-        .build_scenes
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| project.root.join(&s.path))
-        .filter(|p| p.is_file())
+    let guid_to_path: BTreeMap<String, PathBuf> = discovered
+        .guid_to_path
+        .into_iter()
+        .map(|(g, p)| (g.to_string().to_ascii_lowercase(), p))
         .collect();
-    let has_enabled_scenes = !seeds.is_empty();
-
-    let mut index_tree = |root: &Path, unity_prefix: &str, include_resources_as_seeds: bool| {
-        if !root.is_dir() {
-            return;
-        }
-        for entry in WalkDir::new(root)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                let name = e.file_name().to_string_lossy();
-                if e.file_type().is_dir()
-                    && (name.starts_with('.')
-                        || name.ends_with('~')
-                        || name.eq_ignore_ascii_case("Editor")
-                        || name.eq_ignore_ascii_case("Tests")
-                        || name.eq_ignore_ascii_case("Test"))
-                {
-                    return false;
-                }
-                true
-            })
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel_tail = rel.to_string_lossy().replace('\\', "/");
-            let unity_rel = format!("{unity_prefix}/{rel_tail}");
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
-            {
-                if let Ok(text) = fs::read_to_string(path)
-                    && let Some(guid) = extract_meta_guid(&text)
-                {
-                    let asset_path = path.with_extension("");
-                    if asset_path.is_file() {
-                        let asset_rel = unity_rel
-                            .strip_suffix(".meta")
-                            .unwrap_or(&unity_rel)
-                            .to_string();
-                        guid_to_path.insert(guid, asset_path.clone());
-                        path_to_unity_rel.insert(asset_path, asset_rel);
-                    }
-                }
-            } else {
-                path_to_unity_rel
-                    .entry(path.to_path_buf())
-                    .or_insert_with(|| unity_rel.clone());
-                if include_resources_as_seeds
-                    && unity_rel
-                        .split('/')
-                        .any(|seg| seg.eq_ignore_ascii_case("Resources"))
-                {
-                    seeds.push(path.to_path_buf());
-                }
-            }
-        }
-    };
-
-    index_tree(&project.root.join("Assets"), "Assets", true);
-    let mut seen_pkg_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for pkg in &project.packages {
-        if seen_pkg_roots.insert(pkg.root.clone()) {
-            let prefix = format!("Packages/{}", pkg.name);
-            index_tree(&pkg.root, &prefix, true);
-        }
-    }
-
-    let ps_dir = project.root.join("ProjectSettings");
-    if ps_dir.is_dir() {
-        for entry in fs::read_dir(&ps_dir).into_iter().flatten().flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
-            {
-                seeds.push(p);
-            }
-        }
-    }
-
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut reachable_guids: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<PathBuf> = seeds;
-    for (guid, _) in &project.settings.preloaded_assets {
-        let g = guid.to_string().to_ascii_lowercase();
-        reachable_guids.insert(g.clone());
-        if let Some(target) = guid_to_path.get(&g) {
-            queue.push(target.clone());
-        }
-    }
-    let mut found_guids: Vec<String> = Vec::new();
-    while let Some(path) = queue.pop() {
-        if !visited.insert(path.clone()) {
-            continue;
-        }
-        found_guids.clear();
-        // Scan companion `.meta` files for external references (e.g. `ModelImporter.externalObjects`
-        // remapped `.mat` assets on `.fbx`/`.obj` models, or `ScriptedImporter` dependencies).
-        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
-        if let Ok(meta_bytes) = fs::read(&meta_path) {
-            scan_guid_references(&meta_bytes, &mut found_guids);
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if (ext == "unity" || is_yaml_doc_asset_ext(&ext))
-            && let Ok(bytes) = fs::read(&path)
-        {
-            scan_guid_references(&bytes, &mut found_guids);
-        }
-        for guid in &found_guids {
-            reachable_guids.insert(guid.clone());
-            if let Some(target) = guid_to_path.get(guid)
-                && !visited.contains(target)
-            {
-                queue.push(target.clone());
-            }
-        }
-    }
 
     // Only enforce reachability filter if enabled scenes exist and at least one packable asset
     // is reachable; otherwise fall back to packing all Assets/ files for synthetic test projects.
-    let reachable = if !has_enabled_scenes {
-        None
-    } else {
+    let reachable = discovered.reachable_files.and_then(|visited| {
         let has_packable = visited.iter().any(|p| {
             p.extension()
                 .and_then(|e| e.to_str())
@@ -516,14 +367,15 @@ fn collect_reachable_assets(project: &Project) -> ReachableAssetWalk {
                 })
         });
         has_packable.then_some(visited)
-    };
+    });
 
-    ReachableAssetWalk {
+    let walk = ReachableAssetWalk {
         guid_to_path,
-        path_to_unity_rel,
+        path_to_unity_rel: discovered.path_to_unity,
         reachable,
-        reachable_guids,
-    }
+        reachable_guids: discovered.reachable_guids,
+    };
+    (walk, discovered.scenes, discovered.shader_files)
 }
 
 fn extract_meta_guid(text: &str) -> Option<String> {
@@ -598,7 +450,8 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
     let mut index = PackedIosAssetIndex::default();
     let mut res_index = PackedIosResourcesIndex::default();
     let mut summary = IosAssetPackSummary::default();
-    let walk = collect_reachable_assets(project);
+    let (walk, discovered_scenes, discovered_shaders) =
+        collect_reachable_assets(project, &asset_db);
     summary.reachable_guids = walk.reachable_guids;
 
     let guid_map = walk.guid_to_path;
@@ -877,7 +730,7 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
         } else {
             BTreeMap::new()
         };
-        let mut extra_guids: Vec<String> = Vec::new();
+        let mut extra_guids: Vec<unbound_yaml::Guid> = Vec::new();
         for item in pending_scripted {
             let guid = item.req.guid;
             let rel_str = item.req.path;
@@ -891,9 +744,11 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
                 && !docs.is_empty()
             {
                 extra_guids.clear();
-                scan_guid_references(yaml.as_bytes(), &mut extra_guids);
+                crate::asset_discovery::scan_guid_references(yaml.as_bytes(), &mut extra_guids);
                 for eg in &extra_guids {
-                    summary.reachable_guids.insert(eg.clone());
+                    summary
+                        .reachable_guids
+                        .insert(eg.to_string().to_ascii_lowercase());
                 }
                 let bin = unbound_scene::encode_documents(&docs);
                 fs::write(docs_out.join(format!("{guid}.udoc")), bin)?;
@@ -934,20 +789,14 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
         }
     }
 
-    // Pack enabled build scenes into compact `YBinary` `.udoc` files so `Unbound.IosHost` and
+    // Pack enabled build scenes (or discovered `.unity` scenes when none are listed in
+    // `EditorBuildSettings.asset`) into compact `YBinary` `.udoc` files so `Unbound.IosHost` and
     // `SceneManager.LoadScene*` instantiate scenes with full prefab/UI/serialized-field fidelity.
-    for (idx, scene) in project
-        .settings
-        .build_scenes
-        .iter()
-        .filter(|s| s.enabled)
-        .enumerate()
-    {
-        let src = project.root.join(&scene.path);
+    for (idx, (scene_rel, src)) in discovered_scenes.iter().enumerate() {
         if !src.is_file() {
             continue;
         }
-        if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, &src)
+        if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, src)
             && !docs.is_empty()
         {
             let bin = unbound_scene::encode_documents(&docs);
@@ -958,10 +807,10 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
                 .and_then(|s| s.to_str())
                 .unwrap_or("Scene")
                 .to_string();
-            let (guid, _) = read_asset_guid_and_meta(&src, &scene.path);
+            let (guid, _) = read_asset_guid_and_meta(src, scene_rel);
             res_index.scenes.push(PackedIosSceneEntry {
                 name,
-                path: scene.path.replace('\\', "/"),
+                path: scene_rel.replace('\\', "/"),
                 guid,
                 build_index: idx as i32,
                 doc_path: rel_doc,
@@ -992,79 +841,60 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
         serde_json::to_string_pretty(&index)?,
     )?;
     // Record declared `Shader "<name>"` names, `.shader.meta` GUIDs, and stripped ShaderLab pass
-    // headers from project and package `.shader` files so `Shader.Find`, serialized material
-    // `m_Shader` GUID refs, and `ShaderLab.ParsePassState` resolve offline on iOS.
+    // headers from project and package `.shader` files discovered via `AssetDb`.
     let mut shader_names: BTreeSet<String> = BTreeSet::new();
     let mut shader_guids: BTreeMap<String, String> = BTreeMap::new();
     let mut shader_headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut shader_roots: Vec<PathBuf> = vec![project.root.join("Assets")];
-    for pkg in &project.packages {
-        if pkg.root.is_dir() {
-            shader_roots.push(pkg.root.clone());
-        }
-    }
-    for root in shader_roots {
-        if !root.is_dir() {
+    for shader_path in &discovered_shaders {
+        let ext_lower = shader_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext_lower == "shadergraph" {
+            let stem = shader_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Graph");
+            let name = format!("Shader Graphs/{stem}");
+            shader_names.insert(name.clone());
+            if let Ok(text) = fs::read_to_string(shader_path) {
+                let synth = synthesize_shadergraph_header(&name, &text);
+                shader_headers.entry(name.clone()).or_insert(synth);
+            }
+            let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
+            if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                && let Some(guid) = extract_meta_guid(&meta_text)
+            {
+                shader_guids.insert(guid, name);
+            }
             continue;
         }
-        for entry in WalkDir::new(&root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            let ext_lower = entry
-                .path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            if ext_lower == "shadergraph" {
-                let stem = entry
-                    .path()
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Graph");
-                let name = format!("Shader Graphs/{stem}");
-                shader_names.insert(name.clone());
-                if let Ok(text) = fs::read_to_string(entry.path()) {
-                    let synth = synthesize_shadergraph_header(&name, &text);
-                    shader_headers.entry(name.clone()).or_insert(synth);
-                }
-                let meta_path = PathBuf::from(format!("{}.meta", entry.path().display()));
-                if let Ok(meta_text) = fs::read_to_string(&meta_path)
-                    && let Some(guid) = extract_meta_guid(&meta_text)
+        if ext_lower != "shader" {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(shader_path) {
+            for line in text.lines().take(32) {
+                let trimmed = line.trim().trim_start_matches('\u{feff}');
+                if let Some(rest) = trimmed.strip_prefix("Shader")
+                    && rest.starts_with(|c: char| c.is_whitespace() || c == '"')
+                    && let Some(start) = rest.find('"')
+                    && let Some(end) = rest[start + 1..].find('"')
                 {
-                    shader_guids.insert(guid, name);
-                }
-                continue;
-            }
-            if ext_lower != "shader" {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                for line in text.lines().take(32) {
-                    let trimmed = line.trim().trim_start_matches('\u{feff}');
-                    if let Some(rest) = trimmed.strip_prefix("Shader")
-                        && rest.starts_with(|c: char| c.is_whitespace() || c == '"')
-                        && let Some(start) = rest.find('"')
-                        && let Some(end) = rest[start + 1..].find('"')
-                    {
-                        let name = rest[start + 1..start + 1 + end].trim();
-                        if !name.is_empty() {
-                            shader_names.insert(name.to_string());
-                            shader_headers
-                                .entry(name.to_string())
-                                .or_insert_with(|| compact_shaderlab_header(&text));
-                            let meta_path =
-                                PathBuf::from(format!("{}.meta", entry.path().display()));
-                            if let Ok(meta_text) = fs::read_to_string(&meta_path)
-                                && let Some(guid) = extract_meta_guid(&meta_text)
-                            {
-                                shader_guids.insert(guid, name.to_string());
-                            }
+                    let name = rest[start + 1..start + 1 + end].trim();
+                    if !name.is_empty() {
+                        shader_names.insert(name.to_string());
+                        shader_headers
+                            .entry(name.to_string())
+                            .or_insert_with(|| compact_shaderlab_header(&text));
+                        let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
+                        if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                            && let Some(guid) = extract_meta_guid(&meta_text)
+                        {
+                            shader_guids.insert(guid, name.to_string());
                         }
-                        break;
                     }
+                    break;
                 }
             }
         }
@@ -2605,19 +2435,19 @@ Material:
         m_Texture: {fileID: 2800000, guid: e20889403221e4d4a939367b675af181, type: 3}
 ";
         let mut model_refs = Vec::new();
-        scan_guid_references(model_meta.as_bytes(), &mut model_refs);
+        crate::asset_discovery::scan_guid_references(model_meta.as_bytes(), &mut model_refs);
         assert!(
             model_refs
                 .iter()
-                .any(|g| g == "a0f36fc0d25b946499ac2f95f2b6ab9b"),
+                .any(|g| g.to_string() == "a0f36fc0d25b946499ac2f95f2b6ab9b"),
             "ModelImporter.externalObjects material GUID must be discovered from .fbx.meta"
         );
         let mut mat_refs = Vec::new();
-        scan_guid_references(mat_yaml.as_bytes(), &mut mat_refs);
+        crate::asset_discovery::scan_guid_references(mat_yaml.as_bytes(), &mut mat_refs);
         assert!(
             mat_refs
                 .iter()
-                .any(|g| g == "e20889403221e4d4a939367b675af181"),
+                .any(|g| g.to_string() == "e20889403221e4d4a939367b675af181"),
             "ShaderGraph texture GUID must be discovered from remapped .mat"
         );
     }

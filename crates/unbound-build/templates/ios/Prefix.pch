@@ -1,0 +1,30 @@
+#ifndef UNBOUND_IOS_PREFIX_PCH
+#define UNBOUND_IOS_PREFIX_PCH
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
+
+typedef id<MTLDevice> MTLDeviceObject;
+typedef id<MTLCommandQueue> MTLCommandQueueObject;
+typedef id<MTLTexture> MTLTextureObject;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+UIViewController* UnityGetGLViewController(void);
+UIView* UnityGetGLView(void);
+UIWindow* UnityGetMainWindow(void);
+void UnitySendMessage(const char* obj, const char* method, const char* msg);
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+#endif

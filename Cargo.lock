@@ -5379,7 +5379,6 @@ name = "unbound"
 version = "6.0.1"
 dependencies = [
  "anyhow",
- "blake3",
  "cc",
  "clap",
  "image",
@@ -5392,7 +5391,7 @@ dependencies = [
  "tracing-subscriber",
  "unbound-app",
  "unbound-assets",
- "unbound-bundle",
+ "unbound-build",
  "unbound-compat",
  "unbound-editor-ui",
  "unbound-host",
@@ -5403,7 +5402,6 @@ dependencies = [
  "unbound-scene",
  "unbound-shaders",
  "unbound-yaml",
- "walkdir",
  "zip",
 ]
 
@@ -5512,6 +5510,30 @@ dependencies = [
  "unbound-yaml",
  "walkdir",
  "weezl",
+]
+
+[[package]]
+name = "unbound-build"
+version = "6.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "image",
+ "libc",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tracing",
+ "unbound-assets",
+ "unbound-bundle",
+ "unbound-compat",
+ "unbound-host",
+ "unbound-project",
+ "unbound-runtime",
+ "unbound-scene",
+ "unbound-yaml",
+ "walkdir",
+ "zip",
 ]
 
 [[package]]
