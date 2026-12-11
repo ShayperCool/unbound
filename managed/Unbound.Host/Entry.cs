@@ -135,10 +135,11 @@ public static unsafe class Entry
                 var bakeReq = JsonSerializer.Deserialize<BakeScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty bake-scripted-assets request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.BakeScriptedAssets(bakeReq), Json);
+            case "rewrite-mobile-assemblies":
             case "rewrite-android-assemblies":
-                var rewriteReq = JsonSerializer.Deserialize<RewriteAndroidAssembliesRequest>(body, Json)
-                    ?? throw new ArgumentException("empty rewrite-android-assemblies request");
-                return JsonSerializer.Serialize(BuildCallbacksHost.RewriteAndroidAssemblies(rewriteReq), Json);
+                var rewriteReq = JsonSerializer.Deserialize<RewriteMobileAssembliesRequest>(body, Json)
+                    ?? throw new ArgumentException("empty rewrite-mobile-assemblies request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.RewriteMobileAssemblies(rewriteReq), Json);
             case "import-scripted-assets":
                 var siReq = JsonSerializer.Deserialize<ImportScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty import-scripted-assets request");

@@ -740,24 +740,44 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     let (game_assemblies, managed_facades) = if args.skip_scripts {
         (Vec::new(), Vec::new())
     } else {
-        let pair = compile_android_scripts_and_facades(
-            &project,
-            args.release,
-            &unbound_assets.join("game"),
-            &unbound_assets.join("facades"),
-            &mut managed_runtime,
-        )?;
-        if let Some(rt) = managed_runtime.as_mut() {
-            rewrite_android_game_assemblies(
-                rt,
+        let (mut assemblies, facades, facade_cache_dir, plugin_dll_names) =
+            compile_android_scripts_and_facades(
+                &project,
+                args.release,
                 &unbound_assets.join("game"),
-                &[
-                    unbound_assets.join("facades"),
-                    unbound_assets.join("managed"),
-                ],
+                &unbound_assets.join("facades"),
+                &mut managed_runtime,
             )?;
+        if let Some(rt) = managed_runtime.as_mut() {
+            let mut search_dirs = vec![
+                unbound_assets.join("facades"),
+                unbound_assets.join("managed"),
+            ];
+            if let Some(ref fdir) = facade_cache_dir {
+                search_dirs.push(fdir.clone());
+            }
+            let report = crate::il_passes::rewrite_mobile_assemblies(
+                rt,
+                "Android",
+                &unbound_assets.join("game"),
+                facade_cache_dir.as_deref(),
+                &project.version.to_string(),
+                &search_dirs,
+                &plugin_dll_names,
+            )?;
+            if let Some(engine_math_file) = report.engine_math_dll {
+                let name = engine_math_file.trim_end_matches(".dll").to_string();
+                if !assemblies.iter().any(|a| a.name == name) {
+                    assemblies.push(PackedAssembly {
+                        name,
+                        pack_path: format!("game/{engine_math_file}"),
+                        plugin_guid: None,
+                        scripts: Vec::new(),
+                    });
+                }
+            }
         }
-        pair
+        (assemblies, facades)
     };
 
     // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
@@ -2351,14 +2371,21 @@ fn compile_android_scripts_and_facades(
     game_out_dir: &Path,
     facades_out_dir: &Path,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
-) -> Result<(Vec<PackedAssembly>, Vec<String>)> {
+) -> Result<(
+    Vec<PackedAssembly>,
+    Vec<String>,
+    Option<PathBuf>,
+    Vec<String>,
+)> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
     let runtime = ensure_managed_runtime(runtime_slot)?;
 
     // Ensure UnityEngine module facades exist and pack all non-Editor UnityEngine*.dll facades.
     let mut packed_facades = Vec::new();
+    let mut facade_cache_dir = None;
     if let Ok(facades) = unbound_runtime::config::ensure_facades(project, runtime) {
+        facade_cache_dir = Some(facades.output_dir.clone());
         fs::create_dir_all(facades_out_dir)?;
         for entry in fs::read_dir(&facades.output_dir)?.flatten() {
             let p = entry.path();
@@ -2492,6 +2519,7 @@ fn compile_android_scripts_and_facades(
     }
 
     // Also copy Android-compatible precompiled managed plugin DLLs (skipping Editor/test DLLs).
+    let mut plugin_dll_names = Vec::new();
     for plugin in &plugins {
         if plugin.compatible_with("Android")
             && !is_editor_path(&plugin.file)
@@ -2509,6 +2537,7 @@ fn compile_android_scripts_and_facades(
             }
             fs::create_dir_all(game_out_dir)?;
             fs::copy(&plugin.file, game_out_dir.join(&name_str))?;
+            plugin_dll_names.push(name_str.clone());
             let asm_name = name_str.trim_end_matches(".dll").to_string();
             let plugin_meta = PathBuf::from(format!("{}.meta", plugin.file.display()));
             let plugin_guid = fs::read_to_string(&plugin_meta)
@@ -2526,7 +2555,12 @@ fn compile_android_scripts_and_facades(
         }
     }
 
-    Ok((packed_assemblies, packed_facades))
+    Ok((
+        packed_assemblies,
+        packed_facades,
+        facade_cache_dir,
+        plugin_dll_names,
+    ))
 }
 
 fn pack_reachable_scenes_and_assets(
@@ -3145,43 +3179,6 @@ fn is_scripted_importer_meta(asset_path: &Path) -> bool {
     fs::read_to_string(&meta_path)
         .ok()
         .is_some_and(|t| t.contains("\nScriptedImporter:") || t.starts_with("ScriptedImporter:"))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RewriteAndroidAssembliesResponse {
-    rewritten: usize,
-}
-
-/// Applies standalone player IL compatibility shims (`AccessChecks`, `NativeCallbacks`,
-/// `FrameworkShims.RedirectForPlayer`) to staged Android game and precompiled plugin DLLs at build
-/// time so generic delegate `Marshal.GetFunctionPointerForDelegate` and P/Invoke callback rooting
-/// work cleanly on the Android .NET runtime.
-fn rewrite_android_game_assemblies(
-    runtime: &mut unbound_host::ManagedRuntime,
-    game_dir: &Path,
-    search_dirs: &[PathBuf],
-) -> Result<()> {
-    let dirs: Vec<String> = search_dirs
-        .iter()
-        .map(|d| d.to_string_lossy().into_owned())
-        .collect();
-    let resp: RewriteAndroidAssembliesResponse = runtime
-        .call(
-            "rewrite-android-assemblies",
-            &json!({
-                "directory": game_dir.to_string_lossy(),
-                "searchDirectories": dirs,
-            }),
-        )
-        .context("rewriting Android game assemblies with compatibility shims")?;
-    if resp.rewritten > 0 {
-        println!(
-            "Applied Android IL compatibility shims to {} game/plugin assembly(ies)",
-            resp.rewritten
-        );
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
