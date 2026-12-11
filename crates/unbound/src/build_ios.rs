@@ -2803,10 +2803,267 @@ fn build_managed_ios_aot(
         );
     }
 
+    let reanchored = reanchor_nativeaot_archive_relocs(&managed_lib)?;
+    if reanchored > 0 {
+        println!(
+            "Re-anchored {reanchored} ARM64_RELOC_SUBTRACTOR relocations in {}",
+            managed_lib.display()
+        );
+    }
+
     Ok(IosManagedAotArtifacts {
         managed_lib_bytes: fs::metadata(&managed_lib)?.len(),
         bootstrap_lib_bytes: fs::metadata(&bootstrap_lib)?.len(),
     })
+}
+
+/// Re-anchors 32-bit `ARM64_RELOC_SUBTRACTOR` relocations inside a 64-bit Mach-O relocatable
+/// object when they subtract a section's base entry at offset `0`. Rewriting each subtrahend to
+/// the nearest existing defined entry at or before `r_address` in the same section preserves the
+/// exact relative target offset while reducing unique large addends well below Xcode's `ld_prime`
+/// 20-bit large-addend index limit.
+fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_SYMTAB: u32 = 0x02;
+    const LC_SEGMENT_64: u32 = 0x19;
+    const ARM64_RELOC_SUBTRACTOR: u32 = 1;
+    const N_STAB: u8 = 0xe0;
+    const N_TYPE: u8 = 0x0e;
+    const N_SECT: u8 = 0x0e;
+
+    if data.len() < 32 {
+        return Ok(0);
+    }
+    let read_u32 = |buf: &[u8], o: usize| -> Result<u32> {
+        let slice: [u8; 4] = buf
+            .get(o..o + 4)
+            .ok_or_else(|| anyhow::anyhow!("Mach-O truncated at {o}"))?
+            .try_into()?;
+        Ok(u32::from_le_bytes(slice))
+    };
+    let read_i32 = |buf: &[u8], o: usize| -> Result<i32> {
+        let slice: [u8; 4] = buf
+            .get(o..o + 4)
+            .ok_or_else(|| anyhow::anyhow!("Mach-O truncated at {o}"))?
+            .try_into()?;
+        Ok(i32::from_le_bytes(slice))
+    };
+    let read_u64 = |buf: &[u8], o: usize| -> Result<u64> {
+        let slice: [u8; 8] = buf
+            .get(o..o + 8)
+            .ok_or_else(|| anyhow::anyhow!("Mach-O truncated at {o}"))?
+            .try_into()?;
+        Ok(u64::from_le_bytes(slice))
+    };
+
+    if read_u32(data, 0)? != MH_MAGIC_64 {
+        return Ok(0);
+    }
+    let ncmds = read_u32(data, 16)? as usize;
+
+    struct SecInfo {
+        addr: u64,
+        size: u64,
+        fileoff: usize,
+        reloff: usize,
+        nreloc: usize,
+    }
+
+    let mut sections: Vec<SecInfo> = Vec::new();
+    let mut symoff: usize = 0;
+    let mut nsyms: usize = 0;
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        if off + 8 > data.len() {
+            break;
+        }
+        let cmd = read_u32(data, off)?;
+        let cmdsize = read_u32(data, off + 4)? as usize;
+        if cmdsize < 8 || off + cmdsize > data.len() {
+            break;
+        }
+        if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
+            let nsects = read_u32(data, off + 64)? as usize;
+            let mut soff = off + 72;
+            for _ in 0..nsects {
+                if soff + 80 > off + cmdsize {
+                    break;
+                }
+                let addr = read_u64(data, soff + 32)?;
+                let size = read_u64(data, soff + 40)?;
+                let fileoff = read_u32(data, soff + 48)? as usize;
+                let reloff = read_u32(data, soff + 56)? as usize;
+                let nreloc = read_u32(data, soff + 60)? as usize;
+                sections.push(SecInfo {
+                    addr,
+                    size,
+                    fileoff,
+                    reloff,
+                    nreloc,
+                });
+                soff += 80;
+            }
+        } else if cmd == LC_SYMTAB && cmdsize >= 24 {
+            symoff = read_u32(data, off + 8)? as usize;
+            nsyms = read_u32(data, off + 12)? as usize;
+        }
+        off += cmdsize;
+    }
+
+    if nsyms == 0 || sections.is_empty() || symoff + nsyms * 16 > data.len() {
+        return Ok(0);
+    }
+
+    let mut sec_anchors: Vec<Vec<(u64, u32)>> = vec![Vec::new(); sections.len() + 1];
+    let mut nlist_meta: Vec<(u8, u64)> = Vec::with_capacity(nsyms);
+    for idx in 0..nsyms {
+        let base = symoff + idx * 16;
+        let n_type = data[base + 4];
+        let n_sect = data[base + 5];
+        let n_value = read_u64(data, base + 8)?;
+        nlist_meta.push((n_sect, n_value));
+        if (n_type & N_STAB) == 0
+            && (n_type & N_TYPE) == N_SECT
+            && n_sect > 0
+            && (n_sect as usize) <= sections.len()
+        {
+            let sec_addr = sections[n_sect as usize - 1].addr;
+            if n_value >= sec_addr {
+                sec_anchors[n_sect as usize].push((n_value - sec_addr, idx as u32));
+            }
+        }
+    }
+    for anchors in &mut sec_anchors {
+        anchors.sort_unstable();
+    }
+
+    let mut reanchored = 0usize;
+    for (sidx_zero, sec) in sections.iter().enumerate() {
+        let sidx = sidx_zero + 1;
+        let anchors = &sec_anchors[sidx];
+        if anchors.len() < 2 || sec.nreloc == 0 {
+            continue;
+        }
+        if sec.reloff + sec.nreloc * 8 > data.len() {
+            continue;
+        }
+        for r_i in 0..sec.nreloc {
+            let entry_off = sec.reloff + r_i * 8;
+            let r_addr = read_i32(data, entry_off)?;
+            let r_info = read_u32(data, entry_off + 4)?;
+            let r_type = (r_info >> 28) & 0x0f;
+            let r_extern = (r_info >> 27) & 0x01;
+            let r_len = (r_info >> 25) & 0x03;
+            if r_type != ARM64_RELOC_SUBTRACTOR || r_extern != 1 || r_len != 2 || r_addr < 0 {
+                continue;
+            }
+            let r_addr_u = r_addr as u64;
+            if r_addr_u + 4 > sec.size {
+                continue;
+            }
+            let old_idx = (r_info & 0x00ff_ffff) as usize;
+            let Some(&(old_sect, old_val)) = nlist_meta.get(old_idx) else {
+                continue;
+            };
+            if old_sect as usize != sidx || old_val < sec.addr {
+                continue;
+            }
+            let old_off = old_val - sec.addr;
+            let pos = anchors.partition_point(|&(off_in_sec, _)| off_in_sec <= r_addr_u);
+            if pos == 0 {
+                continue;
+            }
+            let (new_off, new_idx) = anchors[pos - 1];
+            if new_idx as usize == old_idx || new_off <= old_off {
+                continue;
+            }
+            let patch_off = sec.fileoff + r_addr as usize;
+            if patch_off + 4 > data.len() {
+                continue;
+            }
+            let old_addend = read_i32(data, patch_off)? as i64;
+            let delta = (new_off - old_off) as i64;
+            let new_addend = old_addend + delta;
+            if new_addend < i32::MIN as i64 || new_addend > i32::MAX as i64 {
+                continue;
+            }
+            data[patch_off..patch_off + 4].copy_from_slice(&(new_addend as i32).to_le_bytes());
+            let new_info = (r_info & !0x00ff_ffff) | (new_idx & 0x00ff_ffff);
+            data[entry_off + 4..entry_off + 8].copy_from_slice(&new_info.to_le_bytes());
+            reanchored += 1;
+        }
+    }
+    Ok(reanchored)
+}
+
+fn reanchor_nativeaot_archive_relocs(archive_path: &Path) -> Result<usize> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = archive_path;
+        Ok(0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let member = "Unbound.IosHost.o";
+        let list = Command::new("/usr/bin/ar")
+            .arg("t")
+            .arg(archive_path)
+            .output()
+            .with_context(|| format!("listing members of {}", archive_path.display()))?;
+        if !list.status.success()
+            || !String::from_utf8_lossy(&list.stdout)
+                .lines()
+                .any(|l| l.trim() == member)
+        {
+            return Ok(0);
+        }
+
+        let work_dir = std::env::temp_dir().join(format!(
+            "unbound-reanchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&work_dir)?;
+        let res = (|| -> Result<usize> {
+            let extract = Command::new("/usr/bin/ar")
+                .arg("x")
+                .arg(archive_path)
+                .arg(member)
+                .current_dir(&work_dir)
+                .output()
+                .context("extracting NativeAOT object from archive")?;
+            if !extract.status.success() {
+                bail!(
+                    "ar x failed: {}",
+                    String::from_utf8_lossy(&extract.stderr).trim()
+                );
+            }
+            let obj_path = work_dir.join(member);
+            let mut bytes = fs::read(&obj_path)?;
+            let count = reanchor_macho_arm64_subtractor_relocs(&mut bytes)?;
+            if count > 0 {
+                fs::write(&obj_path, &bytes)?;
+                let replace = Command::new("/usr/bin/ar")
+                    .args(["rs"])
+                    .arg(archive_path)
+                    .arg(&obj_path)
+                    .output()
+                    .context("updating NativeAOT archive after relocation re-anchoring")?;
+                if !replace.status.success() {
+                    bail!(
+                        "ar rs failed: {}",
+                        String::from_utf8_lossy(&replace.stderr).trim()
+                    );
+                }
+            }
+            Ok(count)
+        })();
+        let _ = fs::remove_dir_all(&work_dir);
+        res
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3793,12 +4050,8 @@ fn compile_ios_scripts(
                             .or_default()
                             .insert(full_name.clone());
                         for ser_ty in extract_serializable_type_names(text, &namespace) {
-                            let simple = ser_ty.rsplit('.').next().unwrap_or(&ser_ty).to_string();
                             let entry = serializable_types.entry(asm.name.clone()).or_default();
-                            entry.insert(ser_ty);
-                            if !simple.is_empty() && simple != class_name {
-                                entry.insert(format!("{full_name}/{simple}"));
-                            }
+                            entry.insert(ser_ty.replace('+', "/"));
                         }
                     }
                     for di_ref in extract_di_bound_type_names(text) {
@@ -7535,5 +7788,81 @@ SpriteRenderer:
             "SampleGame.Config.BonusEntry".to_string()
         )));
         assert!(!declared.iter().any(|(s, _)| s == "IgnoredBase"));
+    }
+
+    #[test]
+    fn reanchors_macho_arm64_subtractor_relocs_to_nearest_section_anchor() {
+        // Build a minimal 64-bit Mach-O relocatable object with 1 section (__TEXT,__const),
+        // 2 defined nlist entries at offsets 0 and 0x20000, and 1 ARM64_RELOC_SUBTRACTOR
+        // relocation at r_addr=0x20010 initially anchored at entry 0 with addend -0x20010.
+        let header_size = 32usize;
+        let seg_cmd_size = 72 + 80; // LC_SEGMENT_64 + 1 section_64
+        let symtab_cmd_size = 24; // LC_SYMTAB
+        let sec_fileoff = header_size + seg_cmd_size + symtab_cmd_size;
+        let sec_size = 0x20020usize;
+        let reloff = sec_fileoff + sec_size;
+        let symoff = reloff + 8;
+        let stroff = symoff + 32;
+        let mut buf = vec![0u8; stroff + 16];
+
+        // mach_header_64
+        buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds = 2
+        buf[20..24].copy_from_slice(&((seg_cmd_size + symtab_cmd_size) as u32).to_le_bytes());
+
+        // LC_SEGMENT_64
+        let seg = header_size;
+        buf[seg..seg + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        buf[seg + 4..seg + 8].copy_from_slice(&(seg_cmd_size as u32).to_le_bytes());
+        buf[seg + 64..seg + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+
+        // section_64
+        let s = seg + 72;
+        buf[s..s + 7].copy_from_slice(b"__const");
+        buf[s + 16..s + 22].copy_from_slice(b"__TEXT");
+        buf[s + 32..s + 40].copy_from_slice(&0x1000u64.to_le_bytes()); // addr
+        buf[s + 40..s + 48].copy_from_slice(&(sec_size as u64).to_le_bytes()); // size
+        buf[s + 48..s + 52].copy_from_slice(&(sec_fileoff as u32).to_le_bytes()); // fileoff
+        buf[s + 56..s + 60].copy_from_slice(&(reloff as u32).to_le_bytes()); // reloff
+        buf[s + 60..s + 64].copy_from_slice(&1u32.to_le_bytes()); // nreloc = 1
+
+        // LC_SYMTAB
+        let st = seg + seg_cmd_size;
+        buf[st..st + 4].copy_from_slice(&0x02u32.to_le_bytes());
+        buf[st + 4..st + 8].copy_from_slice(&(symtab_cmd_size as u32).to_le_bytes());
+        buf[st + 8..st + 12].copy_from_slice(&(symoff as u32).to_le_bytes());
+        buf[st + 12..st + 16].copy_from_slice(&2u32.to_le_bytes()); // nsyms = 2
+        buf[st + 16..st + 20].copy_from_slice(&(stroff as u32).to_le_bytes());
+        buf[st + 20..st + 24].copy_from_slice(&16u32.to_le_bytes());
+
+        // Initial in-section addend at r_addr = 0x20010: -0x20010
+        let r_addr = 0x20010i32;
+        buf[sec_fileoff + r_addr as usize..sec_fileoff + r_addr as usize + 4]
+            .copy_from_slice(&(-r_addr).to_le_bytes());
+
+        // Relocation entry: ARM64_RELOC_SUBTRACTOR (1), r_extern=1, r_length=2, idx=0
+        let r_info: u32 = (1 << 28) | (1 << 27) | (2 << 25) | 0;
+        buf[reloff..reloff + 4].copy_from_slice(&r_addr.to_le_bytes());
+        buf[reloff + 4..reloff + 8].copy_from_slice(&r_info.to_le_bytes());
+
+        // nlist_64 #0 at sec_addr + 0, #1 at sec_addr + 0x20000
+        buf[symoff + 4] = 0x0e; // N_SECT
+        buf[symoff + 5] = 1; // n_sect = 1
+        buf[symoff + 8..symoff + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[symoff + 16 + 4] = 0x0e;
+        buf[symoff + 16 + 5] = 1;
+        buf[symoff + 16 + 8..symoff + 16 + 16].copy_from_slice(&0x21000u64.to_le_bytes());
+
+        let count = reanchor_macho_arm64_subtractor_relocs(&mut buf).unwrap();
+        assert_eq!(count, 1);
+
+        let patched_info = u32::from_le_bytes(buf[reloff + 4..reloff + 8].try_into().unwrap());
+        assert_eq!(patched_info & 0x00ff_ffff, 1);
+        let patched_addend = i32::from_le_bytes(
+            buf[sec_fileoff + r_addr as usize..sec_fileoff + r_addr as usize + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(patched_addend, -0x10);
     }
 }

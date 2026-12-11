@@ -1197,6 +1197,9 @@ fn probe_bundle_clip(key: &str) -> Result<ClipData> {
     })
 }
 
+static LOGGED_FIRST_DECODE: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_PLAY: AtomicBool = AtomicBool::new(false);
+
 fn decode_fsb5_bytes(fsb_bytes: &[u8], subsound: usize) -> Result<ClipData> {
     let decoded = unbound_assets::fsb5::decode(fsb_bytes, subsound)
         .with_context(|| format!("decoding FSB5 subsound {subsound}"))?;
@@ -1206,6 +1209,12 @@ fn decode_fsb5_bytes(fsb_bytes: &[u8], subsound: usize) -> Result<ClipData> {
     } else {
         0
     };
+    if !LOGGED_FIRST_DECODE.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[Unbound] Decoded first iOS audio clip (FSB5): frames={frames} ch={} rate={} Hz",
+            decoded.channels, decoded.rate
+        );
+    }
     Ok(ClipData {
         frames,
         channels: decoded.channels,
@@ -1238,6 +1247,12 @@ fn decode_project_clip_by_guid(guid: &str) -> Result<ClipData> {
     let bytes = std::fs::read(&path)
         .with_context(|| format!("reading packed audio file {}", path.display()))?;
     let mut clip = decode_with_symphonia(bytes, ext.as_deref())?;
+    if !LOGGED_FIRST_DECODE.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[Unbound] Decoded first iOS audio clip (project): frames={} ch={} rate={} Hz",
+            clip.frames, clip.channels, clip.frequency
+        );
+    }
     clip.lazy_source = Some(LazyClipSource::AssetGuid(guid.to_string()));
     Ok(clip)
 }
@@ -1673,9 +1688,20 @@ pub unsafe extern "C" fn unbound_ios_audio_source_command(
         .get(&handle)
         .and_then(|s| m.clips.get(&s.params.clip).map(|c| c.frames))
         .unwrap_or(0);
+    let os_frames = if c.clip != 0 {
+        m.clips.get(&c.clip).map(|cl| cl.frames).unwrap_or(0)
+    } else {
+        0
+    };
     let entry = m.sources.entry(handle).or_default();
     match c.kind {
         command::PLAY => {
+            if !LOGGED_FIRST_PLAY.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[Unbound] Started first iOS audio voice: source={handle} clip={} frames={clip_frames}",
+                    entry.params.clip
+                );
+            }
             if entry.main_state == voice_state::PAUSED {
                 entry.main_state = voice_state::PLAYING;
             } else {
@@ -1731,6 +1757,12 @@ pub unsafe extern "C" fn unbound_ios_audio_source_command(
         }
         command::PLAY_ONE_SHOT => {
             if c.clip != 0 {
+                if !LOGGED_FIRST_PLAY.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[Unbound] Started first iOS audio one-shot: source={handle} clip={} frames={os_frames}",
+                        c.clip
+                    );
+                }
                 let mut placed = false;
                 for os in &mut entry.one_shots {
                     if !os.active {

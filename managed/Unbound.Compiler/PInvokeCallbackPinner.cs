@@ -35,7 +35,6 @@ internal static class PInvokeCallbackPinner
 
     internal static CSharpCompilation Apply(CSharpCompilation compilation, CSharpParseOptions parseOptions)
     {
-        bool hasMonoString = compilation.GetTypeByMetadataName("Unbound.MonoString") != null;
         var synth = new DelegateSynthesizer();
         List<(SyntaxTree OldTree, SyntaxTree NewTree)>? replacements = null;
 
@@ -53,7 +52,7 @@ internal static class PInvokeCallbackPinner
                     .Any(id => id.Identifier.ValueText == "SizeOf" || id.Identifier.ValueText == "DllImport");
 
             var model = compilation.GetSemanticModel(tree, ignoreAccessibility: false);
-            var rewriter = new Rewriter(model, synth, hasMonoString, hasInteropContext);
+            var rewriter = new Rewriter(model, synth, hasInteropContext);
             var rewritten = rewriter.Visit(root);
             if (rewriter.Changed && !ReferenceEquals(rewritten, root))
             {
@@ -205,6 +204,24 @@ internal static class PInvokeCallbackPinner
             sb.AppendLine("            if (Never) global::System.Runtime.InteropServices.Marshal.SizeOf<T>();");
             sb.AppendLine("            return typeof(T);");
             sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        internal static int StringHash(string value)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            if (value == null) throw new global::System.NullReferenceException();");
+            sb.AppendLine("            unchecked");
+            sb.AppendLine("            {");
+            sb.AppendLine("                int hash1 = 5381;");
+            sb.AppendLine("                int hash2 = hash1;");
+            sb.AppendLine("                int len = value.Length;");
+            sb.AppendLine("                for (int i = 0; i < len; i += 2)");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    hash1 = ((hash1 << 5) + hash1) ^ value[i];");
+            sb.AppendLine("                    if (i + 1 < len)");
+            sb.AppendLine("                        hash2 = ((hash2 << 5) + hash2) ^ value[i + 1];");
+            sb.AppendLine("                }");
+            sb.AppendLine("                return hash1 + (hash2 * 1566083941);");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
             foreach (var entry in _wrappers.Values)
             {
                 sb.AppendLine();
@@ -220,16 +237,14 @@ internal static class PInvokeCallbackPinner
     {
         readonly SemanticModel _model;
         readonly DelegateSynthesizer _synth;
-        readonly bool _hasMonoString;
         readonly bool _hasInteropContext;
         int _externCounter;
         internal bool Changed { get; private set; }
 
-        internal Rewriter(SemanticModel model, DelegateSynthesizer synth, bool hasMonoString, bool hasInteropContext)
+        internal Rewriter(SemanticModel model, DelegateSynthesizer synth, bool hasInteropContext)
         {
             _model = model;
             _synth = synth;
-            _hasMonoString = hasMonoString;
             _hasInteropContext = hasInteropContext;
         }
 
@@ -463,9 +478,8 @@ internal static class PInvokeCallbackPinner
         {
             var targetMethod = (_model.GetOperation(node) as IInvocationOperation)?.TargetMethod;
 
-            // Redirect `string.GetHashCode()` to deterministic Mono/IL2CPP 32-bit hash.
-            if (_hasMonoString
-                && targetMethod != null
+            // Redirect `string.GetHashCode()` to deterministic 32-bit Mono/IL2CPP hash.
+            if (targetMethod != null
                 && targetMethod.Name == "GetHashCode"
                 && targetMethod.Parameters.Length == 0
                 && targetMethod.ContainingType?.SpecialType == SpecialType.System_String
@@ -475,7 +489,7 @@ internal static class PInvokeCallbackPinner
                 var visitedReceiver = (ExpressionSyntax)Visit(ma.Expression)!;
                 Changed = true;
                 return SyntaxFactory.ParseExpression(
-                        $"global::Unbound.MonoString.GetHashCode({visitedReceiver.WithoutTrivia().ToFullString()})")
+                        $"global::__UnboundIos.__Pin.StringHash({visitedReceiver.WithoutTrivia().ToFullString()})")
                     .WithTriviaFrom(node);
             }
 
