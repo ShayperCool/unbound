@@ -282,13 +282,15 @@ and `Application.persistentDataPath` are the Editor's own unless you pass `--pla
 
 `unbound edit` opens a Unity project in **Interactive Edit Mode** with a Unity-style interactive
 Scene View (RMB fly-look + WASD/QE, Alt+LMB orbit, MMB pan, scroll zoom, `F` frame, LMB raycast
-picking with overlap cycling & multi-select, and 3D Move/Rotate/Scale gizmos on `Q`/`W`/`E`/`R`/`X`
-with grouped `Cmd/Ctrl+Z` Undo) and a built-in **Rust-hosted MCP server** (`crates/unbound-mcp`),
-letting you and AI agents share live selection and edit scenes, GameObjects, components, serialized
-properties, prefabs, assets, importers, and project settings, render live or headless screenshots
-(including `ScreenSpaceOverlay` UI), drive Play-mode input, recompile scripts with in-process domain
-reload, and run EditMode/PlayMode tests—without dropping the MCP connection across Play transitions
-or domain reloads.
+picking with overlap cycling & multi-select, 3D Move/Rotate/Scale gizmos on `Q`/`W`/`E`/`R`/`X`,
+and `Cmd/Ctrl+S`/`D`/`P`/`Z` + `Delete`/`Backspace` productivity shortcuts with grouped Undo) and
+a built-in **Rust-hosted MCP server** (`crates/unbound-mcp`), letting you and AI agents share live
+selection, inspect component/shader schemas, reason spatially with world bounds & scene raycasts,
+author standard Unity `.anim` / `.controller` YAML animations, edit scenes/prefabs/assets/settings,
+inspect live Play-mode telemetry (`runtime_stats`), render live or headless screenshots (including
+`ScreenSpaceOverlay` UI), drive Play-mode input, recompile scripts with in-process domain reload,
+and run EditMode/PlayMode tests—without dropping the MCP connection across Play transitions or
+domain reloads.
 
 ### Launch `unbound edit`
 
@@ -341,6 +343,13 @@ Drop `--headless` to watch edits and Play mode in a live window while the agent 
 - **Prefabs, assets & project settings**: prefab creation, instantiation, override inspection,
   apply/revert, unpacking, and direct prefab stage editing; asset CRUD, importer settings, and
   standard Unity YAML persistence for Build Settings, Tags, Layers, and PlayerSettings.
+- **Introspection, spatial placement & animation authoring**: discover serialized component/script
+  fields, enums, ranges, tooltips, and defaults (`type_inspect`), inspect shader & material
+  properties (`shader_properties_list`), query combined world bounds (`bounds_get`) and raycast
+  against scene meshes/colliders with surface normals (`scene_raycast`), author standard Unity
+  `.anim` clips (`animation_clip_set_curve`/`get`) and `.controller` state machines
+  (`animator_controller_create`/`inspect`/`edit`), and inspect live Play-mode telemetry
+  (`runtime_stats`).
 - **Viewport, screenshots, input & automation**: Edit-mode camera with world-space grid and gizmos,
   PNG screenshots (`editor_camera`, `game_view`, or specific scene cameras), Play-mode mouse/key/text
   input injection, frame/condition waiting, persistent console logs, live `scripts_compile` with
