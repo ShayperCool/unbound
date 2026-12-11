@@ -844,7 +844,7 @@ impl LauncherState {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             // Pin toggle
-                            let pin_lbl = if proj.pinned { "★" } else { "☆" };
+                            let pin_lbl = if proj.pinned { "*" } else { "o" };
                             let pin_col = if proj.pinned {
                                 theme.sem_warn
                             } else {
@@ -1498,8 +1498,7 @@ impl LauncherWindowApp {
             .iter()
             .copied()
             .find(|f| {
-                *f == wgpu::TextureFormat::Bgra8UnormSrgb
-                    || *f == wgpu::TextureFormat::Rgba8UnormSrgb
+                *f == wgpu::TextureFormat::Bgra8Unorm || *f == wgpu::TextureFormat::Rgba8Unorm
             })
             .or_else(|| caps.formats.first().copied())
             .context("no supported surface format for Unbound Hub")?;

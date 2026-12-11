@@ -248,6 +248,14 @@ impl Presenter {
         let caps = surface.get_capabilities(&resources.adapter);
         let format = select_surface_format(&caps.formats)?;
         let view_format = format.add_srgb_suffix();
+        let linear_format = format.remove_srgb_suffix();
+        let mut view_formats = Vec::new();
+        if view_format != format {
+            view_formats.push(view_format);
+        }
+        if linear_format != format && linear_format != view_format {
+            view_formats.push(linear_format);
+        }
         let wgpu_present_mode = resolve_present_mode(present_mode, &caps.present_modes);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -257,11 +265,7 @@ impl Presenter {
             present_mode: wgpu_present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: if view_format != format {
-                vec![view_format]
-            } else {
-                Vec::new()
-            },
+            view_formats,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&resources.device, &config);
@@ -420,6 +424,12 @@ impl Presenter {
         self.view_format
     }
 
+    /// Non-sRGB surface view format preferred by `egui_wgpu` so UI colors and already-gamma-encoded
+    /// viewport blits present with exact 1:1 sRGB values and no double-gamma washout.
+    pub fn overlay_format(&self) -> wgpu::TextureFormat {
+        self.config.format.remove_srgb_suffix()
+    }
+
     /// Blits a presented engine frame into an arbitrary render target view with exact color-space
     /// and Y-orientation conversion, reusing cached present pipelines, params, and bind groups.
     fn blit_presented_into(
@@ -504,7 +514,7 @@ impl Presenter {
         if let Some(path) = capture_png {
             let width = self.config.width.max(1);
             let height = self.config.height.max(1);
-            let format = self.view_format;
+            let format = self.overlay_format();
             let resources = self.acquire_capture_resources(width, height, format);
             let ctx = crate::overlay::OverlayRenderContext {
                 window,
@@ -592,12 +602,12 @@ impl Presenter {
             let surface_texture = self.acquire_surface_texture();
             self.last_present_attempt = Some(Instant::now());
             if let Some(surface_texture) = surface_texture {
-                let view_format = surface_texture.texture.format().add_srgb_suffix();
-                self.view_format = view_format;
+                let overlay_format = surface_texture.texture.format().remove_srgb_suffix();
+                self.view_format = surface_texture.texture.format().add_srgb_suffix();
                 let view = surface_texture
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor {
-                        format: Some(view_format),
+                        format: Some(overlay_format),
                         ..Default::default()
                     });
                 let size = surface_texture.texture.size();
@@ -607,7 +617,7 @@ impl Presenter {
                     queue: &queue,
                     target_view: &view,
                     target_size: (size.width, size.height),
-                    target_format: view_format,
+                    target_format: overlay_format,
                     has_engine_frame: frame.is_some(),
                     engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
                     engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),

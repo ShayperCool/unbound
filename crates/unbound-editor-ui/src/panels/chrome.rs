@@ -53,7 +53,11 @@ pub fn show_menu_bar(
         let Some((root, rest)) = trimmed.split_once('/') else {
             continue;
         };
-        if root.eq_ignore_ascii_case("CONTEXT") || rest.is_empty() {
+        if root.eq_ignore_ascii_case("CONTEXT")
+            || root.starts_with("internal:")
+            || root.eq_ignore_ascii_case("internal")
+            || rest.is_empty()
+        {
             continue;
         }
         dynamic_by_root
@@ -913,7 +917,7 @@ pub fn show_toolbar(
 
                     // Layout preset dropdown
                     ui.menu_button(
-                        RichText::new(format!("{} ▾", layout.active_preset.display_name()))
+                        RichText::new(format!("{} ▼", layout.active_preset.display_name()))
                             .size(11.0)
                             .color(theme.text),
                         |ui| {

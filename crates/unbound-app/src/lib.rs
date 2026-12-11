@@ -689,7 +689,7 @@ impl ApplicationHandler for App {
                         &window,
                         presenter.device(),
                         presenter.queue(),
-                        presenter.view_format(),
+                        presenter.overlay_format(),
                     );
                 }
                 self.presenter = Some(presenter);

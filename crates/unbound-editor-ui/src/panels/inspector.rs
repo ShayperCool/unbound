@@ -141,8 +141,10 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     }
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("↻").size(12.0).color(theme.text_2))
-                                .frame(false),
+                            egui::Button::new(
+                                RichText::new("Refresh").size(10.5).color(theme.text_2),
+                            )
+                            .frame(false),
                         )
                         .on_hover_text("Refresh Inspector")
                         .clicked()
@@ -763,7 +765,7 @@ fn show_component_card(
     let custom_gui = state
         .inspected_custom_gui
         .get(&comp_id)
-        .filter(|g| g.has_custom_editor)
+        .filter(|g| g.has_custom_editor && g.error.is_none() && !g.commands.is_empty())
         .cloned();
     let has_custom = custom_gui.is_some();
 
@@ -836,7 +838,7 @@ fn show_component_card(
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.menu_button(
-                                RichText::new("⋮").size(13.0).color(theme.text_2),
+                                RichText::new("...").size(11.0).color(theme.text_2),
                                 |ui| {
                                     if ui.button("Reset").clicked() {
                                         action_reset = true;

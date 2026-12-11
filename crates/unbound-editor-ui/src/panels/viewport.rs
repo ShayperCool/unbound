@@ -144,7 +144,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
                 // Scene Camera settings popup
                 ui.menu_button(
-                    RichText::new("Camera ▾").size(11.0).color(theme.text_2),
+                    RichText::new("Camera ▼").size(11.0).color(theme.text_2),
                     |ui| {
                         ui.set_min_width(210.0);
                         ui.label(

@@ -651,7 +651,7 @@ fn main() -> anyhow::Result<()> {
             mcp_stdio,
             mcp_http,
             mcp_auth_token,
-            watch,
+            watch: _,
             no_watch,
             fixed_fps,
             player_prefs,
