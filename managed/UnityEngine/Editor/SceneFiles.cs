@@ -53,9 +53,24 @@ namespace Unbound.Runtime
         internal static string ProjectRelative(string path)
         {
             if (!Path.IsPathRooted(path)) return path;
-            var project = Path.GetFullPath(ProjectInfo.ProjectPath).TrimEnd('/') + "/";
             var full = Path.GetFullPath(path);
-            return full.StartsWith(project, StringComparison.Ordinal) ? full.Substring(project.Length) : path;
+            var relative = MakeProjectRelative(full, Path.GetFullPath(ProjectInfo.ProjectPath));
+            return ReferenceEquals(relative, full) ? path : relative;
+        }
+
+        internal static string MakeProjectRelative(
+            string fullPath,
+            string projectPath,
+            bool? ignoreCase = null,
+            bool? normalizeBackslashes = null)
+        {
+            bool normalize = normalizeBackslashes ?? OperatingSystem.IsWindows();
+            var project = (normalize ? projectPath.Replace('\\', '/') : projectPath).TrimEnd('/') + "/";
+            var full = normalize ? fullPath.Replace('\\', '/') : fullPath;
+            var comparison = (ignoreCase ?? OperatingSystem.IsWindows())
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return full.StartsWith(project, comparison) ? full.Substring(project.Length) : fullPath;
         }
 
         /// <summary>Replaces a file's text whole: written beside it, then moved over it, so a failed

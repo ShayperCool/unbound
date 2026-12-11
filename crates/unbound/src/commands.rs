@@ -1676,15 +1676,24 @@ fn write_session_state_file(snapshot: &str) -> Result<PathBuf> {
     anyhow::bail!("could not allocate temporary SessionState handoff file")
 }
 
+/// Moves the current process out of `ProjectView` before spawning a restarted child on non-Unix
+/// hosts so the child can clear and rebuild `ProjectView` without hitting a Windows sharing
+/// violation (os error 32).
+fn leave_directory_for_relaunch(target: &Path) -> Result<()> {
+    std::env::set_current_dir(target)
+        .with_context(|| format!("restoring working directory to {}", target.display()))
+}
+
 /// [`relaunch`] with more environment variables for the new session.
 fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
     let exe = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let start = start_directory()?;
     tracing::info!("restarting the game with the edited code");
     let mut command = std::process::Command::new(exe);
     command.args(args);
     // Relative paths among the arguments name what they named for the first session.
-    command.current_dir(start_directory()?);
+    command.current_dir(&start);
     // The new session continues the edited scripts' reload: the old one raised beforeAssemblyReload.
     command.env(unbound_runtime::SCRIPT_RELOAD_VARIABLE, "1");
     if unbound_runtime::restart_in_debug() {
@@ -1717,6 +1726,14 @@ fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
+        // Leave ProjectView before spawning the child so Windows does not hold a directory handle
+        // on ProjectView while the restarted child clears and rebuilds it.
+        if let Err(err) = leave_directory_for_relaunch(&start) {
+            if let Some(path) = session_state_file {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(err);
+        }
         let status = command.status();
         if let Some(path) = session_state_file {
             let _ = std::fs::remove_file(path);
@@ -2253,6 +2270,55 @@ mod stub_generation_tests {
         }
         let _ = std::fs::remove_file(path_a);
         let _ = std::fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn leave_directory_for_relaunch_restores_working_directory_outside_project_view() {
+        const CHILD_ENV: &str = "UNBOUND_TEST_RELAUNCH_CWD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Run in an isolated child process so mutating process-global CWD never races
+            // sibling unit tests running concurrently in this test binary.
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "commands::stub_generation_tests::leave_directory_for_relaunch_restores_working_directory_outside_project_view",
+                    "--nocapture",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "child CWD test failed: {status}");
+            return;
+        }
+
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let _restore = RestoreCwd(std::env::current_dir().unwrap());
+        let base =
+            std::env::temp_dir().join(format!("unbound-relaunch-cwd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let view = base.join("ProjectView");
+        std::fs::create_dir_all(&view).unwrap();
+        let start = base.join("start");
+        std::fs::create_dir_all(&start).unwrap();
+
+        std::env::set_current_dir(&view).unwrap();
+        super::leave_directory_for_relaunch(&start).unwrap();
+        assert_eq!(
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            start.canonicalize().unwrap()
+        );
+        // Removing ProjectView succeeds once CWD has moved outside it.
+        std::fs::remove_dir_all(&view).unwrap();
+
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

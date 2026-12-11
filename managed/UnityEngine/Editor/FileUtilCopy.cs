@@ -86,22 +86,47 @@ namespace UnityEditor
                 {
                     Directory.CreateSymbolicLink(viewEntry, landing);
                     if (!Directory.Exists(viewEntry))
+                    {
+                        RemoveUnusableLink(viewEntry);
                         CopyDirectory(landing, viewEntry, new HashSet<string>(StringComparer.Ordinal));
+                    }
                 }
                 else
                 {
                     File.CreateSymbolicLink(viewEntry, landing);
                     if (!File.Exists(viewEntry) && File.Exists(landing))
+                    {
+                        RemoveUnusableLink(viewEntry);
                         File.Copy(landing, viewEntry, overwrite: true);
+                    }
                 }
             }
             catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && OperatingSystem.IsWindows())
             {
+                RemoveUnusableLink(viewEntry);
                 if (Directory.Exists(landing))
                     CopyDirectory(landing, viewEntry, new HashSet<string>(StringComparer.Ordinal));
                 else if (File.Exists(landing))
                     File.Copy(landing, viewEntry, overwrite: true);
             }
+        }
+
+        static void RemoveUnusableLink(string path)
+        {
+            try
+            {
+                var dir = new DirectoryInfo(path);
+                if (dir.LinkTarget != null) { dir.Delete(); return; }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            try
+            {
+                var file = new FileInfo(path);
+                if (file.LinkTarget != null) file.Delete();
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         // Whether a path is a directory or inside it, links resolved.
@@ -110,6 +135,13 @@ namespace UnityEditor
             string parent = Path.GetDirectoryName(path);
             string real = parent == null ? path : Path.Combine(ConsoleLogPath.Resolve(parent), Path.GetFileName(path));
             string root = ConsoleLogPath.Resolve(directory);
+            if (OperatingSystem.IsWindows())
+            {
+                real = real.Replace('\\', '/');
+                root = root.Replace('\\', '/').TrimEnd('/');
+                return string.Equals(real, root, StringComparison.OrdinalIgnoreCase)
+                    || real.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase);
+            }
             return real == root || real.StartsWith(root + "/", StringComparison.Ordinal);
         }
 
@@ -232,6 +264,12 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(path)) return "";
             string project = UnityEngine.ProjectInfo.ProjectPath;
             if (string.IsNullOrEmpty(project)) project = Directory.GetCurrentDirectory();
+            if (OperatingSystem.IsWindows())
+            {
+                project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)).Replace('\\', '/') + "/";
+                string normalized = path.Replace('\\', '/');
+                return normalized.StartsWith(project, StringComparison.OrdinalIgnoreCase) ? normalized.Substring(project.Length) : "";
+            }
             project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)) + "/";
             return path.StartsWith(project, StringComparison.Ordinal) ? path.Substring(project.Length) : "";
         }

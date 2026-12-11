@@ -77,7 +77,16 @@ impl StdioTransport {
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
 
+        unsafe extern "C" {
+            fn fflush(stream: *mut c_void) -> i32;
+            fn _dup2(fd1: i32, fd2: i32) -> i32;
+        }
+
         let _ = io::stdout().flush();
+        // Flush any buffered C stdio output before redirecting handles/fds.
+        unsafe {
+            fflush(std::ptr::null_mut());
+        }
 
         let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         if stdout_handle.is_null() || stdout_handle == INVALID_HANDLE_VALUE {
@@ -112,6 +121,15 @@ impl StdioTransport {
                 CloseHandle(saved_handle);
             }
             return Err(err.into());
+        }
+
+        // Also redirect UCRT fd 1 -> fd 2 so native C/C++ stdout writes (printf/puts/fwrite) go
+        // to stderr rather than corrupting the MCP JSON-RPC stdout pipe. Ignore failures when no
+        // CRT descriptors exist (e.g. detached GUI subsystem process).
+        unsafe {
+            let _ = _dup2(2, 1);
+            // Re-assert STD_OUTPUT_HANDLE after _dup2 in case UCRT updated it to a closed handle.
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, stderr_handle);
         }
 
         Ok(unsafe { File::from_raw_handle(saved_handle) })

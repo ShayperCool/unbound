@@ -267,13 +267,29 @@ namespace UnityEditor.PackageManager
         public static PackageInfo FindForPackageName(string name) =>
             name != null && s_ByName.TryGetValue(name, out var p) ? p : null;
 
+        internal static bool PathInsideRoot(
+            string path,
+            string root,
+            bool? ignoreCase = null,
+            bool? normalizeBackslashes = null)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(root)) return false;
+            bool normalize = normalizeBackslashes ?? OperatingSystem.IsWindows();
+            var normalizedPath = normalize ? path.Replace('\\', '/') : path;
+            var normalizedRoot = (normalize ? root.Replace('\\', '/') : root).TrimEnd('/') + "/";
+            var comparison = (ignoreCase ?? OperatingSystem.IsWindows())
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return normalizedPath.StartsWith(normalizedRoot, comparison);
+        }
+
         public static PackageInfo FindForAssembly(Assembly assembly)
         {
             if (assembly == null) return null;
             var path = Unbound.Runtime.GameDomain.SourcePathOf(assembly);
             if (path == null) return null;
             foreach (var p in s_Registered)
-                if (path.StartsWith(p.resolvedPath.TrimEnd('/') + "/", StringComparison.Ordinal)) return p;
+                if (PathInsideRoot(path, p.resolvedPath)) return p;
             return null;
         }
 

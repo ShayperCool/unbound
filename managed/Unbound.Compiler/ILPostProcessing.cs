@@ -353,6 +353,7 @@ public sealed class ILPostProcessing
         createSymlink ??= static (dst, src) => File.CreateSymbolicLink(dst, src);
         if (!File.Exists(link))
         {
+            RemoveUnusableLink(link);
             try
             {
                 createSymlink(link, path);
@@ -364,12 +365,14 @@ public sealed class ILPostProcessing
             {
                 // Windows without the symbolic-link privilege (no Developer Mode, not
                 // elevated): a copy under the assembly's name.
+                RemoveUnusableLink(link);
                 CopyAtomically(path, link);
             }
             // Some environments (e.g. stubbed symlink APIs or non-NTFS volumes) report success
             // without creating any file; verify on disk and fall back to an atomic copy.
             if (!File.Exists(link))
             {
+                RemoveUnusableLink(link);
                 CopyAtomically(path, link);
             }
         }
@@ -378,6 +381,17 @@ public sealed class ILPostProcessing
         {
             CopyAtomically(path, link);
         }
+    }
+
+    static void RemoveUnusableLink(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.LinkTarget != null) info.Delete();
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     static string Named(string path, Dictionary<string, string> named) => named.TryGetValue(path, out var link) ? link : path;

@@ -193,21 +193,27 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return null;
             var library = Path.Combine(ProjectInfo.ProjectPath, "Library");
             var own = Path.TrimEndingDirectorySeparator(Path.GetFullPath(ProjectInfo.UnboundDirectory(ProjectInfo.ProjectPath))) + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             string linked;
             try { linked = new DirectoryInfo(library).LinkTarget; }
             catch (IOException) { linked = null; }
-            if (linked == null || !Path.GetFullPath(linked, ProjectInfo.ProjectPath).StartsWith(own, StringComparison.Ordinal)) return null;
+            bool inOwnDirectory = linked != null
+                ? Path.GetFullPath(linked, ProjectInfo.ProjectPath).StartsWith(own, comparison)
+                : Directory.Exists(library) && Path.GetFullPath(library).StartsWith(own, comparison);
+            if (!inOwnDirectory) return null;
             var shown = Path.Combine(library, "ScriptAssemblies", name + ".dll");
             createSymlink ??= static (dst, src) => File.CreateSymbolicLink(dst, src);
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(shown));
                 var existing = new FileInfo(shown);
-                if (existing.LinkTarget == loadedFrom && File.Exists(shown)) return shown;
+                if (existing.LinkTarget != null && string.Equals(existing.LinkTarget, loadedFrom, comparison) && File.Exists(shown))
+                    return shown;
                 if (existing.Exists || existing.LinkTarget != null) existing.Delete();
                 createSymlink(shown, loadedFrom);
                 if (!File.Exists(shown))
                 {
+                    RemoveUnusableLink(shown);
                     // Some environments return success from symlink creation without creating a
                     // file; fall back to copying when on Windows, otherwise report failure.
                     if (OperatingSystem.IsWindows() && File.Exists(loadedFrom))
@@ -226,6 +232,7 @@ namespace Unbound.Runtime
                 {
                     try
                     {
+                        RemoveUnusableLink(shown);
                         File.Copy(loadedFrom, shown, overwrite: true);
                         if (File.Exists(shown)) return shown;
                     }
@@ -236,6 +243,17 @@ namespace Unbound.Runtime
                 Debug.LogWarning($"Unbound: {name}.dll names its file in Unbound's own directory: {shown} cannot be linked ({e.Message}).");
                 return null;
             }
+        }
+
+        static void RemoveUnusableLink(string path)
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                if (info.LinkTarget != null || info.Exists) info.Delete();
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
         /// <summary>The project's native libraries the Editor would load here.</summary>
         internal static IReadOnlyList<string> NativePlugins = Array.Empty<string>();

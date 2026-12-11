@@ -216,5 +216,45 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(settings);
             }
         }
+
+        [Fact]
+        public void PackagePathMatchingAndProjectRelativeNormalizeWindowsBackslashes()
+        {
+            Assert.True(UnityEditor.PackageManager.PackageInfo.PathInsideRoot(
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal\Runtime\UniversalRenderPipeline.cs",
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal",
+                ignoreCase: true,
+                normalizeBackslashes: true));
+            Assert.True(UnityEditor.PackageManager.PackageInfo.PathInsideRoot(
+                @"c:\work\proj\Packages\com.unity.render-pipelines.universal\Runtime\Foo.cs",
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal\",
+                ignoreCase: true,
+                normalizeBackslashes: true));
+            Assert.False(UnityEditor.PackageManager.PackageInfo.PathInsideRoot(
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal-extra\Runtime\Foo.cs",
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal",
+                ignoreCase: true,
+                normalizeBackslashes: true));
+            Assert.Equal(
+                "Assets/Scenes/Main.unity",
+                Unbound.Runtime.SceneFiles.MakeProjectRelative(
+                    @"C:\work\proj\Assets\Scenes\Main.unity",
+                    @"C:\work\proj",
+                    ignoreCase: true,
+                    normalizeBackslashes: true));
+            // Control: Unix mode keeps backslashes as literal filename characters.
+            Assert.Equal(
+                @"/work/proj\Assets\Main.unity",
+                Unbound.Runtime.SceneFiles.MakeProjectRelative(
+                    @"/work/proj\Assets\Main.unity",
+                    "/work/proj",
+                    ignoreCase: false,
+                    normalizeBackslashes: false));
+            Assert.False(UnityEditor.PackageManager.PackageInfo.PathInsideRoot(
+                @"/work/proj/pkg\Runtime/Foo.cs",
+                "/work/proj/pkg",
+                ignoreCase: false,
+                normalizeBackslashes: false));
+        }
     }
 }

@@ -68,8 +68,15 @@ pub fn to_view(project: &Project, path: &Path) -> PathBuf {
 /// Builds (or rebuilds) the project view and returns its directory.
 pub fn build(project: &Project) -> Result<PathBuf> {
     let view = dir(project);
+    let library = library(project);
     if view.exists() {
-        // Only links live here: removing them leaves their targets alone.
+        // When `ProjectView/Library` is a mirrored real directory (Windows fallback when neither
+        // symlinks nor junctions are available), sync newly created or modified files back to
+        // `view::library(project)` before clearing `ProjectView` so Editor-written state persists
+        // across restarts.
+        sync_mirrored_library(&view.join("Library"), &library)
+            .with_context(|| format!("syncing mirrored {}", view.join("Library").display()))?;
+        // Only links (or mirrored entries) live here: removing them leaves their targets alone.
         clear(&view).with_context(|| format!("clearing {}", view.display()))?;
     }
     let packages = view.join("Packages");
@@ -98,7 +105,6 @@ pub fn build(project: &Project) -> Result<PathBuf> {
     }
     // The Editor always has a Library/ (it makes one when it opens a project); Editor code writes
     // its own files there.
-    let library = library(project);
     std::fs::create_dir_all(&library).with_context(|| format!("creating {}", library.display()))?;
     link(&library, &view.join("Library"))?;
     // A virtual project clone placed inside its redirected Library (e.g. Library/VP/<id> with
@@ -147,6 +153,141 @@ pub fn build(project: &Project) -> Result<PathBuf> {
         }
     }
     Ok(view)
+}
+
+/// Syncs newly created or modified files from a mirrored `ProjectView/Library` directory back into
+/// the persistent `Library/Unbound/Library` directory before `ProjectView` is cleared.
+///
+/// No-op when `view_library` does not exist, is a symlink, or resolves to the same directory as
+/// `persistent_library` (e.g. an NTFS junction).
+fn sync_mirrored_library(view_library: &Path, persistent_library: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(view_library) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    if let (Ok(view_canon), Ok(persistent_canon)) = (
+        unbound_project::canonical(view_library),
+        unbound_project::canonical(persistent_library),
+    ) && view_canon == persistent_canon
+    {
+        return Ok(());
+    }
+    sync_dir_entries(view_library, persistent_library)
+}
+
+fn sync_dir_entries(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dst_dir)
+        && !meta.is_dir()
+    {
+        std::fs::remove_file(dst_dir)?;
+    }
+    std::fs::create_dir_all(dst_dir)?;
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = dst_dir.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            sync_dir_entries(&src, &dst)?;
+        } else if file_type.is_file() {
+            sync_file_back(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_same_file(src: &Path, dst: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
+fn files_have_identical_bytes(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut a = std::fs::File::open(src)?;
+    let mut b = std::fs::File::open(dst)?;
+    let mut buf_a = [0u8; 8192];
+    let mut buf_b = [0u8; 8192];
+    loop {
+        let n_a = a.read(&mut buf_a)?;
+        let n_b = b.read(&mut buf_b)?;
+        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+            return Ok(false);
+        }
+        if n_a == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn sync_file_back(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_meta = std::fs::metadata(src)?;
+    match std::fs::symlink_metadata(dst) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
+        }
+        Err(err) => Err(err),
+        Ok(dst_meta) => {
+            if dst_meta.is_dir() {
+                std::fs::remove_dir_all(dst)?;
+                return std::fs::hard_link(src, dst)
+                    .or_else(|_| std::fs::copy(src, dst).map(|_| ()));
+            }
+            if is_same_file(src, dst) {
+                return Ok(());
+            }
+            let same_len = src_meta.len() == dst_meta.len();
+            let same_mtime = match (src_meta.modified(), dst_meta.modified()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if same_len && same_mtime && files_have_identical_bytes(src, dst).unwrap_or(false) {
+                return Ok(());
+            }
+            // Write via a fresh sibling file so even if `src` and `dst` were hardlinked, `src` is
+            // never truncated while copying, and `dst` is replaced atomically without pre-deleting.
+            let mut temp = dst.as_os_str().to_os_string();
+            temp.push(format!(".{}.sync.tmp", std::process::id()));
+            let temp = PathBuf::from(temp);
+            if let Err(err) = std::fs::copy(src, &temp) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(err);
+            }
+            let renamed = std::fs::rename(&temp, dst).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && let Ok(mut perms) = std::fs::metadata(dst).map(|m| m.permissions())
+                    && perms.readonly()
+                {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(dst, perms);
+                    return std::fs::rename(&temp, dst);
+                }
+                Err(err)
+            });
+            if let Err(err) = renamed {
+                let _ = std::fs::remove_file(&temp);
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -248,9 +389,13 @@ fn link(target: &Path, at: &Path) -> Result<()> {
                 // raw_arg so paths containing spaces are not double-mangled by cmd /C quote stripping.
                 let plain = |path: &Path| {
                     let text = path.to_string_lossy().replace('/', "\\");
-                    text.strip_prefix(r"\\?\")
-                        .map(str::to_string)
-                        .unwrap_or(text)
+                    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+                        format!(r"\\{unc}")
+                    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                        rest.to_string()
+                    } else {
+                        text
+                    }
                 };
                 let quote = |text: &str| format!("\"{}\"", text.replace('"', ""));
                 let cmdline = format!("/C mklink /J {} {}", quote(&plain(dst)), quote(&plain(src)));
@@ -277,28 +422,47 @@ fn link(target: &Path, at: &Path) -> Result<()> {
 
 #[cfg(any(windows, test))]
 fn mirror_dir_hardlink(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            match std::fs::metadata(&src) {
-                Ok(meta) if meta.is_dir() => mirror_dir_hardlink(&src, &dst)?,
-                Ok(meta) if meta.is_file() => {
-                    std::fs::hard_link(&src, &dst)
-                        .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
-                }
-                _ => {}
-            }
-        } else if file_type.is_dir() {
-            mirror_dir_hardlink(&src, &dst)?;
-        } else {
-            std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
-        }
+    let mut visited = std::collections::HashSet::new();
+    mirror_dir_hardlink_inner(from, to, &mut visited)
+}
+
+#[cfg(any(windows, test))]
+fn mirror_dir_hardlink_inner(
+    from: &Path,
+    to: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> std::io::Result<()> {
+    let canonical = unbound_project::canonical(from).unwrap_or_else(|_| from.to_path_buf());
+    if !visited.insert(canonical.clone()) {
+        return Ok(());
     }
-    Ok(())
+    std::fs::create_dir_all(to)?;
+    let result = (|| -> std::io::Result<()> {
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let src = entry.path();
+            let dst = to.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                match std::fs::metadata(&src) {
+                    Ok(meta) if meta.is_dir() => mirror_dir_hardlink_inner(&src, &dst, visited)?,
+                    Ok(meta) if meta.is_file() => {
+                        std::fs::hard_link(&src, &dst)
+                            .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
+                    }
+                    _ => {}
+                }
+            } else if file_type.is_dir() {
+                mirror_dir_hardlink_inner(&src, &dst, visited)?;
+            } else {
+                std::fs::hard_link(&src, &dst)
+                    .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
+            }
+        }
+        Ok(())
+    })();
+    visited.remove(&canonical);
+    result
 }
 
 /// The packages as the Package Manager reports them (`PackageInfo`).
@@ -639,6 +803,60 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&src_file).unwrap(),
             r#"{"ok":true}"#
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mirrored_library_files_persist_across_clear_and_rebuild() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-view-lib-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let persistent_lib = base.join("Library/Unbound/Library");
+        std::fs::create_dir_all(&persistent_lib).unwrap();
+        std::fs::write(persistent_lib.join("existing.txt"), "v1").unwrap();
+
+        let view = base.join("Library/Unbound/ProjectView");
+        std::fs::create_dir_all(&view).unwrap();
+        let view_lib = view.join("Library");
+        mirror_dir_hardlink(&persistent_lib, &view_lib).unwrap();
+
+        // Simulate Editor scripts writing new and updated state inside the mirrored ProjectView/Library.
+        std::fs::write(view_lib.join("editor_recompiled_once.txt"), "1").unwrap();
+        std::fs::create_dir_all(view_lib.join("nested")).unwrap();
+        std::fs::write(view_lib.join("nested/state.json"), r#"{"done":true}"#).unwrap();
+        std::fs::write(view_lib.join("existing.txt"), "v2-updated").unwrap();
+        // Same-length atomic replacement (as happens within one NTFS mtime tick) must also sync.
+        std::fs::write(persistent_lib.join("same_len.txt"), "aaaa").unwrap();
+        let _ = std::fs::remove_file(view_lib.join("same_len.txt"));
+        std::fs::write(view_lib.join("same_len.txt"), "bbbb").unwrap();
+
+        sync_mirrored_library(&view_lib, &persistent_lib).unwrap();
+        clear(&view).unwrap();
+        std::fs::create_dir_all(&view).unwrap();
+        mirror_dir_hardlink(&persistent_lib, &view_lib).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(persistent_lib.join("editor_recompiled_once.txt")).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(view_lib.join("editor_recompiled_once.txt")).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(view_lib.join("nested/state.json")).unwrap(),
+            r#"{"done":true}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(view_lib.join("existing.txt")).unwrap(),
+            "v2-updated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(view_lib.join("same_len.txt")).unwrap(),
+            "bbbb"
         );
 
         std::fs::remove_dir_all(&base).unwrap();

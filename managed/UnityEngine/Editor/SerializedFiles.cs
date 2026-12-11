@@ -129,12 +129,19 @@ namespace Unbound.Runtime
 
         static string Overlay(string absolute)
         {
-            var preferences = Path.GetFullPath(UnityEditorInternal.InternalEditorUtility.unityPreferencesFolder).TrimEnd('/') + "/";
-            if (absolute.StartsWith(preferences, StringComparison.Ordinal))
+            bool windows = OperatingSystem.IsWindows();
+            var preferences = Path.GetFullPath(UnityEditorInternal.InternalEditorUtility.unityPreferencesFolder);
+            var candidate = absolute;
+            if (windows)
             {
-                var cache = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
-                if (string.IsNullOrEmpty(cache)) cache = Path.Combine(Environment.GetEnvironmentVariable("HOME") ?? "", ".cache");
-                return Path.Combine(cache, "unbound", "EditorPreferences", absolute.Substring(preferences.Length));
+                preferences = preferences.Replace('\\', '/');
+                candidate = candidate.Replace('\\', '/');
+            }
+            preferences = preferences.TrimEnd('/') + "/";
+            var comparison = windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (candidate.StartsWith(preferences, comparison))
+            {
+                return Path.Combine(UserPaths.GlobalCacheRoot(), "EditorPreferences", candidate.Substring(preferences.Length));
             }
             return null;
         }

@@ -389,12 +389,20 @@ fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
                 }
                 return Ok(());
             }
+            let source_exists = std::fs::metadata(from).is_ok();
             if std::os::windows::fs::symlink_file(&target, to).is_ok()
-                && std::fs::metadata(to).is_ok_and(|m| m.is_file())
+                && (if source_exists {
+                    std::fs::metadata(to).is_ok_and(|m| m.is_file())
+                } else {
+                    std::fs::symlink_metadata(to).is_ok()
+                })
             {
                 return Ok(());
             }
             let _ = std::fs::remove_file(to);
+            if !source_exists {
+                return Ok(());
+            }
             return std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()));
         }
     } else if kind.is_dir() {

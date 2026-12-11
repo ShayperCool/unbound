@@ -62,6 +62,7 @@ namespace Unbound.Runtime
                     || !NativeLibrary.TryGetExport(handle, "vkGetPhysicalDeviceProperties", out var getProps)
                     || !NativeLibrary.TryGetExport(handle, "vkGetPhysicalDeviceMemoryProperties", out var getMemProps))
                 {
+                    NativeLibrary.Free(handle);
                     LoadError = $"{libName} is missing required Vulkan entry points";
                     return;
                 }

@@ -429,6 +429,14 @@ public static class StreamProbe
                     Assert.Null(shown);
                     Assert.False(File.Exists(Path.Combine(view, "Library", "ScriptAssemblies", "Assembly-CSharp.dll")));
                 }
+
+                // 3. A mirrored (non-symlink) Library inside ProjectView (under UnboundDirectory) is also populated.
+                var mirroredView = Path.Combine(directory, "mirrored", "Library", "Unbound", "ProjectView");
+                Directory.CreateDirectory(Path.Combine(mirroredView, "Library"));
+                ProjectInfo.ProjectPath = mirroredView;
+                var mirroredShown = GameDomain.ShowScriptAssembly("Assembly-CSharp", srcDll);
+                Assert.Equal(Path.Combine(mirroredView, "Library", "ScriptAssemblies", "Assembly-CSharp.dll"), mirroredShown);
+                Assert.Equal("compiled-image", File.ReadAllText(mirroredShown));
             }
             finally
             {
