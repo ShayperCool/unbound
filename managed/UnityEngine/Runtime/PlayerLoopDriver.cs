@@ -681,6 +681,13 @@ namespace Unbound.Runtime
                 EditModeFrame(input);
                 return;
             }
+            if (EditorSession.InteractiveEditMode && EditModeView.IsPlayToggleShortcut(input))
+            {
+                EditModeView.TogglePlayModeShortcut();
+                s_Input = null;
+                FrameTimings.Present();
+                return;
+            }
             if ((input->Focused != 0) != Application.isFocused) FocusChanged(input->Focused != 0);
             if (PauseShortcut(input)) UnityEditor.EditorApplication.isPaused = !UnityEditor.EditorApplication.isPaused;
             if (UnityEditor.EditorApplication.isPaused && !UnityEditor.EditorApplication.TakeStep())
