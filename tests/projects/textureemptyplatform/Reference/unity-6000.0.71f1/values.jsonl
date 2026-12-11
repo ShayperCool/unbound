@@ -1,0 +1,26 @@
+{"k":"EmptyV13/meta","v":"size 16x16 format DXT1 srgb True mips 5"}
+{"k":"EmptyV13/gpu_r","v":0}
+{"k":"EmptyV13/gpu_g","v":255}
+{"k":"EmptyV13/gpu_b","v":0}
+{"k":"EmptyV13/gpu_a","v":255}
+{"k":"EmptyV7/meta","v":"size 16x16 format DXT1 srgb True mips 5"}
+{"k":"EmptyV7/gpu_r","v":0}
+{"k":"EmptyV7/gpu_g","v":255}
+{"k":"EmptyV7/gpu_b","v":0}
+{"k":"EmptyV7/gpu_a","v":255}
+{"k":"NoDefaultEntry/meta","v":"size 16x16 format DXT1 srgb True mips 5"}
+{"k":"NoDefaultEntry/gpu_r","v":0}
+{"k":"NoDefaultEntry/gpu_g","v":255}
+{"k":"NoDefaultEntry/gpu_b","v":0}
+{"k":"NoDefaultEntry/gpu_a","v":255}
+{"k":"ControlOverriddenAlpha8/meta","v":"size 8x8 format Alpha8 srgb True mips 4"}
+{"k":"ControlOverriddenAlpha8/gpu_r","v":0}
+{"k":"ControlOverriddenAlpha8/gpu_g","v":0}
+{"k":"ControlOverriddenAlpha8/gpu_b","v":0}
+{"k":"ControlOverriddenAlpha8/gpu_a","v":255}
+{"k":"ControlLegacySetFlags/meta","v":"size 8x8 format RGB24 srgb True mips 4"}
+{"k":"ControlLegacySetFlags/gpu_r","v":0}
+{"k":"ControlLegacySetFlags/gpu_g","v":255}
+{"k":"ControlLegacySetFlags/gpu_b","v":0}
+{"k":"ControlLegacySetFlags/gpu_a","v":255}
+{"k":"complete","v":true}

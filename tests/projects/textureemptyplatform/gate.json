@@ -1,0 +1,10 @@
+{
+  "commands": [
+    "python3 tests/projects/textureemptyplatform/run.py gate"
+  ],
+  "summary": "textureemptyplatform: .*",
+  "engine_paths": [
+    "crates/unbound-assets/src/texture.rs",
+    "crates/unbound-runtime/src/state.rs"
+  ]
+}
