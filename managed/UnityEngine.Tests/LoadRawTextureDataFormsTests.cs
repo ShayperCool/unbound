@@ -107,5 +107,123 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(texture);
             }
         }
+
+        [Theory]
+        [InlineData(TextureFormat.RGBA32)]
+        [InlineData(TextureFormat.ARGB32)]
+        [InlineData(TextureFormat.BGRA32)]
+        [InlineData(TextureFormat.RGB24)]
+        [InlineData(TextureFormat.Alpha8)]
+        [InlineData(TextureFormat.R8)]
+        [InlineData(TextureFormat.RG16)]
+        [InlineData(TextureFormat.RGBA4444)]
+        [InlineData(TextureFormat.ARGB4444)]
+        [InlineData(TextureFormat.RGB565)]
+        public void BulkRawLoadAndGetRoundTripsAndMatchesPerTexelSemantics(TextureFormat format)
+        {
+            var tex = new Texture2D(3, 2, format, false);
+            try
+            {
+                int texelBytes = Unbound.Runtime.Texture2DTexels.TexelBytes(format);
+                var raw = new byte[3 * 2 * texelBytes];
+                for (int i = 0; i < raw.Length; i++) raw[i] = (byte)((i * 37 + 11) & 0xFF);
+                tex.LoadRawTextureData(raw);
+
+                var expectedCells = new Color32[6];
+                var bulkCells = new Color32[6];
+                for (int i = 0; i < 6; i++)
+                    expectedCells[i] = Unbound.Runtime.Texture2DTexels.DecodeCell(format, raw.AsSpan(i * texelBytes, texelBytes));
+                Unbound.Runtime.Texture2DTexels.DecodeCells(format, raw, bulkCells);
+                Assert.Equal(expectedCells, bulkCells);
+
+                var expectedPixels32 = new Color32[6];
+                for (int i = 0; i < 6; i++)
+                    expectedPixels32[i] = Unbound.Runtime.Texture2DTexels.Pixel32(format, expectedCells[i]);
+                Assert.Equal(expectedPixels32, tex.GetPixels32());
+
+                var roundTrip = tex.GetRawTextureData();
+                Assert.Equal(raw.Length, roundTrip.Length);
+                var expectedRaw = new byte[raw.Length];
+                for (int i = 0; i < 6; i++)
+                    Unbound.Runtime.Texture2DTexels.EncodeCell(format, expectedCells[i], expectedRaw.AsSpan(i * texelBytes, texelBytes));
+                Assert.Equal(expectedRaw, roundTrip);
+                var bulkEncoded = new byte[raw.Length];
+                Unbound.Runtime.Texture2DTexels.EncodeCells(format, expectedCells, bulkEncoded);
+                Assert.Equal(expectedRaw, bulkEncoded);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void MultiMipRgba32LoadAndGetPreservesAllLevels()
+        {
+            var tex = new Texture2D(4, 4, TextureFormat.RGBA32, true);
+            try
+            {
+                // 4x4 (64B) + 2x2 (16B) + 1x1 (4B) = 84 bytes
+                var raw = new byte[84];
+                for (int i = 0; i < raw.Length; i++) raw[i] = (byte)((i * 19 + 5) & 0xFF);
+                tex.LoadRawTextureData(raw);
+                Assert.Equal(raw, tex.GetRawTextureData());
+                Assert.Equal(new Color32(raw[0], raw[1], raw[2], raw[3]), tex.GetPixels32(0)[0]);
+                Assert.Equal(new Color32(raw[64], raw[65], raw[66], raw[67]), tex.GetPixels32(1)[0]);
+                Assert.Equal(new Color32(raw[80], raw[81], raw[82], raw[83]), tex.GetPixels32(2)[0]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void FromCapturedRgba32MatchesStandardLoadAndDoesNotAliasSource()
+        {
+            var source = new byte[3 * 2 * 4];
+            for (int i = 0; i < source.Length; i++) source[i] = (byte)((i * 29 + 7) & 0xFF);
+            var snapshot = (byte[])source.Clone();
+
+            var reference = new Texture2D(3, 2, TextureFormat.RGBA32, false, true);
+            Texture2D captured = null;
+            try
+            {
+                reference.LoadRawTextureData(source);
+                reference.Apply(false);
+
+                captured = Texture2D.FromCapturedRgba32(3, 2, source);
+                captured.Apply(false);
+
+                // Mutate caller buffer afterwards to confirm ownership isolation.
+                Array.Fill(source, (byte)0xEE);
+
+                Assert.Equal(reference.width, captured.width);
+                Assert.Equal(reference.height, captured.height);
+                Assert.Equal(reference.format, captured.format);
+                Assert.Equal(reference.graphicsFormat, captured.graphicsFormat);
+                Assert.Equal(reference.mipmapCount, captured.mipmapCount);
+                Assert.Equal(reference.isReadable, captured.isReadable);
+                Assert.Equal(reference.updateCount, captured.updateCount);
+                Assert.Equal(reference.GetPixels32(), captured.GetPixels32());
+                Assert.Equal(snapshot, captured.GetRawTextureData());
+            }
+            finally
+            {
+                Object.DestroyImmediate(reference);
+                if (captured != null) Object.DestroyImmediate(captured);
+            }
+        }
+
+        [Fact]
+        public void PixelFormatsDecodeRgba32HandlesShortBufferWithoutOverread()
+        {
+            var dst = new Color32[3];
+            dst[2] = new Color32(9, 8, 7, 6);
+            Unbound.Runtime.PixelFormats.Decode(TextureFormat.RGBA32, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 99 }, dst);
+            Assert.Equal(new Color32(1, 2, 3, 4), dst[0]);
+            Assert.Equal(new Color32(5, 6, 7, 8), dst[1]);
+            Assert.Equal(new Color32(9, 8, 7, 6), dst[2]);
+        }
     }
 }

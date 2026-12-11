@@ -415,8 +415,7 @@ namespace UnityEngine
             }
             else if (Texture2DTexels.Coded(m_Format))
             {
-                var level = ByteLevel(mip);
-                for (int i = 0; i < level.Length; i++) level[i] = Texture2DTexels.DecodeCell(m_Format, data.Slice(i * n, n));
+                Texture2DTexels.DecodeCells(m_Format, data, ByteLevel(mip));
             }
             else PixelFormats.Decode(m_Format, data.ToArray(), ByteLevel(mip));
         }
@@ -431,11 +430,15 @@ namespace UnityEngine
             if (m_Hdr != null && !Texture2DTexels.NormFloatStored(m_Format)) return PixelFormats.EncodeFloat(m_Format, FloatLevel(mip));
             if (m_Hdr == null && !Texture2DTexels.Coded(m_Format)) return PixelFormats.Encode(m_Format, ByteLevel(mip));
             var bytes = new byte[size];
-            for (int i = 0; i < texels; i++)
+            if (m_Hdr != null)
             {
-                var texel = new Span<byte>(bytes, i * n, n);
-                if (m_Hdr != null) Texture2DTexels.EncodeFloatCell(m_Format, FloatLevel(mip)[i], texel);
-                else Texture2DTexels.EncodeCell(m_Format, ByteLevel(mip)[i], texel);
+                var level = FloatLevel(mip);
+                for (int i = 0; i < texels; i++)
+                    Texture2DTexels.EncodeFloatCell(m_Format, level[i], new Span<byte>(bytes, i * n, n));
+            }
+            else
+            {
+                Texture2DTexels.EncodeCells(m_Format, ByteLevel(mip).AsSpan(0, texels), bytes);
             }
             return bytes;
         }
@@ -606,6 +609,7 @@ namespace UnityEngine
                     return m_Raw.Length == RawChainSize() ? (byte[])m_Raw.Clone() : m_Raw.AsSpan(0, RawChainSize()).ToArray();
                 DecodeRaw();
             }
+            if (m_MipCount == 1) return EncodeLevel(0);
             var data = new byte[RawChainSize()];
             int at = 0;
             for (int mip = 0; mip < m_MipCount; mip++)

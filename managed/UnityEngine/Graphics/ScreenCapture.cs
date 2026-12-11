@@ -72,13 +72,13 @@ namespace UnityEngine
                 return Texture2D.EmptyCapture();
             }
             var bytes = ReadScreen(superSize, out int width, out int height, fromActiveTarget: true);
-            var texture = new Texture2D(Math.Max(1, width), Math.Max(1, height), TextureFormat.RGBA32, false, true);
-            if (bytes != null && bytes.Length == width * height * 4)
+            if (bytes != null && width > 0 && height > 0 && bytes.Length == width * height * 4)
             {
-                texture.LoadRawTextureData(bytes);
-                texture.Apply(false);
+                var captured = Texture2D.FromCapturedRgba32(width, height, bytes);
+                captured.Apply(false);
+                return captured;
             }
-            return texture;
+            return new Texture2D(Math.Max(1, width), Math.Max(1, height), TextureFormat.RGBA32, false, true);
         }
 
         public static void CaptureScreenshotIntoRenderTexture(RenderTexture renderTexture)

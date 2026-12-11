@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 
@@ -301,6 +302,96 @@ namespace Unbound.Runtime
             };
             t[0] = (byte)v;
             t[1] = (byte)(v >> 8);
+        }
+
+        /// <summary>Decodes a contiguous span of byte-format texels into <see cref="Color32"/> cells.</summary>
+        internal static void DecodeCells(TextureFormat format, ReadOnlySpan<byte> data, Span<Color32> into)
+        {
+            int count = into.Length;
+            if (count == 0) return;
+            switch (format)
+            {
+                case TextureFormat.RGBA32:
+                    data.Slice(0, count * 4).CopyTo(MemoryMarshal.AsBytes(into));
+                    return;
+                case TextureFormat.ARGB32:
+                    for (int i = 0, o = 0; i < count; i++, o += 4)
+                        into[i] = new Color32(data[o + 1], data[o + 2], data[o + 3], data[o]);
+                    return;
+                case TextureFormat.BGRA32:
+                    for (int i = 0, o = 0; i < count; i++, o += 4)
+                        into[i] = new Color32(data[o + 2], data[o + 1], data[o], data[o + 3]);
+                    return;
+                case TextureFormat.RGB24:
+                    for (int i = 0, o = 0; i < count; i++, o += 3)
+                        into[i] = new Color32(data[o], data[o + 1], data[o + 2], 255);
+                    return;
+                case TextureFormat.Alpha8:
+                    for (int i = 0; i < count; i++)
+                        into[i] = new Color32(255, 255, 255, data[i]);
+                    return;
+                case TextureFormat.R8:
+                    for (int i = 0; i < count; i++)
+                        into[i] = new Color32(data[i], 0, 0, 255);
+                    return;
+                case TextureFormat.RG16:
+                    for (int i = 0, o = 0; i < count; i++, o += 2)
+                        into[i] = new Color32(data[o], data[o + 1], 0, 255);
+                    return;
+            }
+            int n = TexelBytes(format);
+            for (int i = 0; i < count; i++)
+                into[i] = DecodeCell(format, data.Slice(i * n, n));
+        }
+
+        /// <summary>Encodes a contiguous span of <see cref="Color32"/> cells into raw byte-format texels.</summary>
+        internal static void EncodeCells(TextureFormat format, ReadOnlySpan<Color32> pixels, Span<byte> into)
+        {
+            int count = pixels.Length;
+            if (count == 0) return;
+            switch (format)
+            {
+                case TextureFormat.RGBA32:
+                    MemoryMarshal.AsBytes(pixels).CopyTo(into);
+                    return;
+                case TextureFormat.ARGB32:
+                    for (int i = 0, o = 0; i < count; i++, o += 4)
+                    {
+                        var c = pixels[i];
+                        into[o] = c.a; into[o + 1] = c.r; into[o + 2] = c.g; into[o + 3] = c.b;
+                    }
+                    return;
+                case TextureFormat.BGRA32:
+                    for (int i = 0, o = 0; i < count; i++, o += 4)
+                    {
+                        var c = pixels[i];
+                        into[o] = c.b; into[o + 1] = c.g; into[o + 2] = c.r; into[o + 3] = c.a;
+                    }
+                    return;
+                case TextureFormat.RGB24:
+                    for (int i = 0, o = 0; i < count; i++, o += 3)
+                    {
+                        var c = pixels[i];
+                        into[o] = c.r; into[o + 1] = c.g; into[o + 2] = c.b;
+                    }
+                    return;
+                case TextureFormat.Alpha8:
+                    for (int i = 0; i < count; i++) into[i] = pixels[i].a;
+                    return;
+                case TextureFormat.R8:
+                    for (int i = 0; i < count; i++) into[i] = pixels[i].r;
+                    return;
+                case TextureFormat.RG16:
+                    for (int i = 0, o = 0; i < count; i++, o += 2)
+                    {
+                        var c = pixels[i];
+                        into[o] = c.r; into[o + 1] = c.g;
+                    }
+                    return;
+            }
+            int n = TexelBytes(format);
+            for (int i = 0; i < count; i++)
+                EncodeCell(format, pixels[i], into.Slice(i * n, n));
         }
 
         internal static Color DecodeFloatCell(TextureFormat format, ReadOnlySpan<byte> t)

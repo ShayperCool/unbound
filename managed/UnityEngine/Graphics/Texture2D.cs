@@ -267,7 +267,7 @@ namespace UnityEngine
         }
 
         void Init(int width, int height, TextureFormat format, int mipCount, bool linear, bool constructor = true,
-            GraphicsFormat? requestedFormat = null, bool createUninitialized = false)
+            GraphicsFormat? requestedFormat = null, bool createUninitialized = false, bool skipGreyFill = false)
         {
             CheckMainThreadCreation("SupportsTextureFormatNative");
             if (!SidesValid(width, height)) throw new UnityException("Failed to create texture because of invalid parameters.");
@@ -330,7 +330,8 @@ namespace UnityEngine
             {
                 m_Hdr = null;
                 m_Pixels = new Color32[width * height];
-                for (int i = 0; i < m_Pixels.Length; i++) m_Pixels[i] = new Color32(205, 205, 205, 205);
+                if (!skipGreyFill)
+                    Array.Fill(m_Pixels, new Color32(205, 205, 205, 205));
             }
             m_PixelsDirty = true;
             if (constructor && (requestedFormat is GraphicsFormat graphics
@@ -350,6 +351,18 @@ namespace UnityEngine
         {
             var texture = new Texture2D();
             texture.InitEmpty(TextureFormat.ARGB32, true);
+            return texture;
+        }
+
+        /// <summary>Creates a linear, readable, single-mip RGBA32 texture populated directly from
+        /// captured RGBA bytes without an intermediate grey fill.</summary>
+        internal static Texture2D FromCapturedRgba32(int width, int height, byte[] bytes)
+        {
+            var texture = new Texture2D();
+            texture.m_IgnoreMipmapLimit = ScriptTextureIgnoresMipmapLimit;
+            texture.Init(width, height, TextureFormat.RGBA32, 1, linear: true, skipGreyFill: true);
+            bytes.AsSpan(0, width * height * 4).CopyTo(MemoryMarshal.AsBytes(texture.m_Pixels.AsSpan()));
+            texture.CpuTexelsChanged();
             return texture;
         }
 
@@ -1262,9 +1275,8 @@ namespace UnityEngine
             for (int mip = 0; mip < m_MipCount; mip++)
             {
                 int count = MipWidth(mip) * MipHeight(mip);
-                var span = new ReadOnlySpan<byte>(m_Raw, src, count * n);
-                for (int i = 0; i < count; i++)
-                    pixels[dst++] = Texture2DTexels.DecodeCell(m_Format, span.Slice(i * n, n));
+                Texture2DTexels.DecodeCells(m_Format, new ReadOnlySpan<byte>(m_Raw, src, count * n), pixels.AsSpan(dst, count));
+                dst += count;
                 src += count * n;
             }
             if (m_Format is TextureFormat.R8 or TextureFormat.RG16)
@@ -1884,7 +1896,10 @@ namespace Unbound.Runtime
             switch (format)
             {
                 case UnityEngine.TextureFormat.RGBA32:
-                    for (int i = 0; i < n && i * 4 + 3 < data.Length; i++) into[i] = new UnityEngine.Color32(data[i * 4], data[i * 4 + 1], data[i * 4 + 2], data[i * 4 + 3]);
+                    if (data.Length >= n * 4)
+                        data.AsSpan(0, n * 4).CopyTo(MemoryMarshal.AsBytes(into.AsSpan()));
+                    else
+                        for (int i = 0; i < n && i * 4 + 3 < data.Length; i++) into[i] = new UnityEngine.Color32(data[i * 4], data[i * 4 + 1], data[i * 4 + 2], data[i * 4 + 3]);
                     break;
                 case UnityEngine.TextureFormat.ARGB32:
                     for (int i = 0; i < n && i * 4 + 3 < data.Length; i++) into[i] = new UnityEngine.Color32(data[i * 4 + 1], data[i * 4 + 2], data[i * 4 + 3], data[i * 4]);
@@ -2017,7 +2032,7 @@ namespace Unbound.Runtime
                 default:
                 {
                     var b = new byte[pixels.Length * 4];
-                    for (int i = 0; i < pixels.Length; i++) { b[i * 4] = pixels[i].r; b[i * 4 + 1] = pixels[i].g; b[i * 4 + 2] = pixels[i].b; b[i * 4 + 3] = pixels[i].a; }
+                    MemoryMarshal.AsBytes(pixels.AsSpan()).CopyTo(b);
                     return b;
                 }
             }

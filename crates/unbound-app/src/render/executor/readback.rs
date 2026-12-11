@@ -96,17 +96,27 @@ pub(super) fn decode_texture_readback(data: &[u8], p: &TextureDecodeParams) -> O
             continue;
         }
         match format {
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb if !float => {
+                out.extend_from_slice(line);
+            }
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb if !float => {
+                let dst_start = out.len();
+                out.resize(dst_start + line.len(), 0);
+                let dst = &mut out[dst_start..];
+                for (src_px, dst_px) in line.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = src_px[3];
+                }
+            }
             wgpu::TextureFormat::Rgba8Unorm
             | wgpu::TextureFormat::Rgba8UnormSrgb
             | wgpu::TextureFormat::Bgra8Unorm
             | wgpu::TextureFormat::Bgra8UnormSrgb => {
                 for pixel in line.chunks_exact(4) {
                     for b in resources::rgba8_texel_to_rgba(format, pixel)? {
-                        if float {
-                            out.extend_from_slice(&(b as f32 / 255.0).to_le_bytes());
-                        } else {
-                            out.push(b);
-                        }
+                        out.extend_from_slice(&(b as f32 / 255.0).to_le_bytes());
                     }
                 }
             }
@@ -797,5 +807,89 @@ impl UnityRenderer {
                 options,
             } => self.enqueue_texture_readback(id, texture, mip, layer, rect, options),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(format: wgpu::TextureFormat, top_down: bool, float: bool) -> TextureDecodeParams {
+        TextureDecodeParams {
+            w: 3,
+            h: 2,
+            row: 256,
+            texel: 4,
+            format,
+            native_packed: wgpu::MetalPackedFormat::None,
+            alpha_only: false,
+            top_down,
+            float,
+            unorm16_reciprocal: false,
+        }
+    }
+
+    fn padded_rows(row0: &[u8], row1: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0xAAu8; 512];
+        buf[..row0.len()].copy_from_slice(row0);
+        buf[256..256 + row1.len()].copy_from_slice(row1);
+        buf
+    }
+
+    #[test]
+    fn decode_rgba8_and_bgra8_bulk_matches_rows_and_flip() {
+        let r0 = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let r1 = [130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240];
+        let src = padded_rows(&r0, &r1);
+
+        for fmt in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let direct = decode_texture_readback(&src, &params(fmt, false, false)).unwrap();
+            let mut expected_direct = Vec::new();
+            expected_direct.extend_from_slice(&r0);
+            expected_direct.extend_from_slice(&r1);
+            assert_eq!(direct, expected_direct);
+
+            let flipped = decode_texture_readback(&src, &params(fmt, true, false)).unwrap();
+            let mut expected_flipped = Vec::new();
+            expected_flipped.extend_from_slice(&r1);
+            expected_flipped.extend_from_slice(&r0);
+            assert_eq!(flipped, expected_flipped);
+        }
+
+        for fmt in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ] {
+            let direct = decode_texture_readback(&src, &params(fmt, false, false)).unwrap();
+            let expected_direct = vec![
+                30, 20, 10, 40, 70, 60, 50, 80, 110, 100, 90, 120, 150, 140, 130, 160, 190, 180,
+                170, 200, 230, 220, 210, 240,
+            ];
+            assert_eq!(direct, expected_direct);
+
+            let flipped = decode_texture_readback(&src, &params(fmt, true, false)).unwrap();
+            let expected_flipped = vec![
+                150, 140, 130, 160, 190, 180, 170, 200, 230, 220, 210, 240, 30, 20, 10, 40, 70, 60,
+                50, 80, 110, 100, 90, 120,
+            ];
+            assert_eq!(flipped, expected_flipped);
+        }
+
+        // Control: float output still decodes normalized f32 channels for both RGBA8 and BGRA8.
+        let bgra_f32 =
+            decode_texture_readback(&src, &params(wgpu::TextureFormat::Bgra8Unorm, false, true))
+                .unwrap();
+        assert_eq!(bgra_f32.len(), 3 * 2 * 16);
+        let first_px: Vec<f32> = bgra_f32[..16]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            first_px,
+            vec![30.0 / 255.0, 20.0 / 255.0, 10.0 / 255.0, 40.0 / 255.0]
+        );
     }
 }
