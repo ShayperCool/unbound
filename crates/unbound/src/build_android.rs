@@ -2369,11 +2369,21 @@ fn compile_android_scripts_and_facades(
                 unbound_project::CodeOptimization::Debug
             },
         );
-        if is_release {
-            // Unity Release Android builds do not define `DEVELOPMENT_BUILD` or `DEBUG`.
-            for asm in &mut request.assemblies {
+        for asm in &mut request.assemblies {
+            if is_release {
+                // Unity Release Android builds do not define `DEVELOPMENT_BUILD` or `DEBUG`.
                 asm.defines
                     .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
+            }
+            // Player compiles reference the Editor's `UnityEngine.CoreModule.dll` (and run on
+            // Unbound's `UnityEngine.CoreModule.dll`), both of which define
+            // `ENABLE_UNITY_COLLECTIONS_CHECKS` (`NativeArray<T>.ReadOnly(..., ref AtomicSafetyHandle)`).
+            if !asm
+                .defines
+                .iter()
+                .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS")
+            {
+                asm.defines.push("ENABLE_UNITY_COLLECTIONS_CHECKS".into());
             }
         }
         if !request.assemblies.is_empty() {

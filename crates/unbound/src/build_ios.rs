@@ -4260,6 +4260,15 @@ fn compile_ios_scripts(
     // (including inside static constructors) so NativeAOT GC never collects reverse-P/Invoke
     // thunks retained by native iOS SDKs, while preserving the Unity profile's language version.
     request.pin_pinvoke_callbacks = true;
+    for asm in &mut request.assemblies {
+        if !asm
+            .defines
+            .iter()
+            .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS")
+        {
+            asm.defines.push("ENABLE_UNITY_COLLECTIONS_CHECKS".into());
+        }
+    }
 
     let mut compiled_assemblies: Vec<String> = Vec::new();
     if !request.assemblies.is_empty() {
