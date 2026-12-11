@@ -19,7 +19,7 @@ namespace Unbound.ApiTools;
 /// </summary>
 internal static class ApiSurfaceHasher
 {
-    static readonly string[] DefaultPreprocessorSymbols =
+    static readonly string[] DefaultPreprocessorDefines =
     {
         "DEBUG",
         "TRACE",
@@ -39,7 +39,7 @@ internal static class ApiSurfaceHasher
     /// declared in <paramref name="projectFiles"/>).</summary>
     public static CSharpParseOptions CreateParseOptions(IEnumerable<string> projectFiles)
     {
-        var symbols = new HashSet<string>(DefaultPreprocessorSymbols, StringComparer.Ordinal);
+        var defines = new HashSet<string>(DefaultPreprocessorDefines, StringComparer.Ordinal);
         foreach (var path in projectFiles)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
@@ -53,7 +53,7 @@ internal static class ApiSurfaceHasher
                     {
                         if (raw.Length == 0 || raw.StartsWith("$(", StringComparison.Ordinal))
                             continue;
-                        symbols.Add(raw);
+                        defines.Add(raw);
                     }
                 }
             }
@@ -65,7 +65,7 @@ internal static class ApiSurfaceHasher
         }
         return CSharpParseOptions.Default
             .WithLanguageVersion(LanguageVersion.Preview)
-            .WithPreprocessorSymbols(symbols);
+            .WithPreprocessorSymbols(defines);
     }
 
     /// <summary>Hashes the stub-relevant API surface of <paramref name="filePath"/>.</summary>
