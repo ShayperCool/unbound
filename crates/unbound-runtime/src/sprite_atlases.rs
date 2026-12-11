@@ -4,6 +4,7 @@
 //! A sprite larger than its atlas's page cancels the packing of every atlas, as in the Editor.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unbound_assets::{
     AssetCache, AssetKind, Importer, SpriteDef,
@@ -59,6 +60,267 @@ impl AtlasSet {
             }
         }
     }
+
+    /// Merges lazily packed Play-mode atlases into this set. An oversize cancellation cancels all
+    /// Play-mode packing, matching Unity's Editor behaviour.
+    pub fn merge_play_mode(&mut self, other: AtlasSet) {
+        if self.cancelled.is_some() {
+            return;
+        }
+        if let Some(reason) = other.cancelled {
+            self.cancelled = Some(reason);
+            self.atlases.clear();
+            return;
+        }
+        for (guid, atlas) in other.atlases {
+            if let Some(existing) = self.atlases.iter_mut().find(|(g, _)| *g == guid) {
+                existing.1 = atlas;
+            } else {
+                self.atlases.push((guid, atlas));
+            }
+        }
+    }
+
+    pub fn contains(&self, guid: Guid) -> bool {
+        self.atlases.iter().any(|(g, _)| *g == guid)
+    }
+}
+
+/// Lightweight metadata entry for one Play-mode sprite atlas, built from YAML and `.meta`
+/// definitions without decoding images or compressing atlas pages.
+#[derive(Debug, Clone)]
+pub struct IndexedAtlas {
+    pub guid: Guid,
+    pub path: String,
+    pub is_v1: bool,
+    pub master: Option<Guid>,
+    /// Unique member texture GUIDs packed by this atlas (a variant inherits its master's).
+    pub textures: Vec<Guid>,
+}
+
+/// Lightweight index of Play-mode sprite atlases for on-demand packing and targeted scene prefetch.
+#[derive(Debug, Default, Clone)]
+pub struct AtlasIndex {
+    pub atlases: Vec<IndexedAtlas>,
+    pub by_guid: HashMap<Guid, usize>,
+    pub by_texture: HashMap<Guid, Vec<usize>>,
+    pub v1_guids: Vec<Guid>,
+}
+
+impl AtlasIndex {
+    /// Returns the atlas GUIDs (in index order, including masters of referenced variants) that
+    /// are either directly in `guids` or pack any texture GUID in `guids`.
+    pub fn referenced_by(&self, guids: &HashSet<Guid>) -> Vec<Guid> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut include = |idx: usize| {
+            let entry = &self.atlases[idx];
+            if let Some(master) = entry.master
+                && let Some(&m_idx) = self.by_guid.get(&master)
+                && seen.insert(master)
+            {
+                out.push(self.atlases[m_idx].guid);
+            }
+            if seen.insert(entry.guid) {
+                out.push(entry.guid);
+            }
+        };
+        for (idx, entry) in self.atlases.iter().enumerate() {
+            if guids.contains(&entry.guid) {
+                include(idx);
+            }
+        }
+        for g in guids {
+            if let Some(indices) = self.by_texture.get(g) {
+                for &idx in indices {
+                    include(idx);
+                }
+            }
+        }
+        out
+    }
+
+    /// Expands `guids` to include the master atlas of any variant in `guids` (when present in the
+    /// index), returning deduplicated asset paths in deterministic order.
+    pub fn expand_paths(
+        &self,
+        guids: impl IntoIterator<Item = Guid>,
+        mut skip: impl FnMut(Guid) -> bool,
+    ) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for guid in guids {
+            let Some(&idx) = self.by_guid.get(&guid) else {
+                continue;
+            };
+            let entry = &self.atlases[idx];
+            if let Some(master) = entry.master
+                && let Some(&m_idx) = self.by_guid.get(&master)
+                && !skip(master)
+                && seen.insert(master)
+            {
+                paths.push(self.atlases[m_idx].path.clone());
+            }
+            if !skip(guid) && seen.insert(guid) {
+                paths.push(entry.path.clone());
+            }
+        }
+        paths
+    }
+}
+
+/// Resolves the unique texture GUIDs referenced by an atlas's `packables` (including folder
+/// packables) using only the in-memory `AssetDb`.
+fn resolve_packable_texture_guids(db: &AssetDb, packables: &[(Guid, i64)]) -> Vec<Guid> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &(guid, _) in packables {
+        let Some(asset) = db.by_guid(guid) else {
+            continue;
+        };
+        if asset.is_folder {
+            let prefix = format!("{}/", asset.path);
+            let mut inside: Vec<_> = db
+                .iter()
+                .filter(|a| !a.is_folder && a.path.starts_with(&prefix))
+                .filter(|a| AssetKind::from_path(&a.file) == Some(AssetKind::Texture))
+                .collect();
+            inside.sort_by(|a, b| a.path.cmp(&b.path));
+            for a in inside {
+                if seen.insert(a.guid) {
+                    out.push(a.guid);
+                }
+            }
+        } else if AssetKind::from_path(&asset.file) == Some(AssetKind::Texture)
+            && seen.insert(asset.guid)
+        {
+            out.push(asset.guid);
+        }
+    }
+    out
+}
+
+/// Builds a lightweight [`AtlasIndex`] for `paths` by reading only atlas YAML and `.meta`
+/// definitions (no image decoding or texture compression).
+pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
+    let mut index = AtlasIndex::default();
+    let mut raw_entries: Vec<(IndexedAtlas, Vec<(Guid, i64)>)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(asset) = db.by_path(path) else {
+            continue;
+        };
+        let is_v1 = !asset
+            .file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
+        let parsed = std::fs::read(&asset.file).ok().and_then(|bytes| {
+            let meta = if is_v1 {
+                Value::Null
+            } else {
+                std::fs::read_to_string(meta_path(&asset.file))
+                    .ok()
+                    .and_then(|t| unbound_yaml::parse_value(&t).ok())
+                    .unwrap_or_default()
+            };
+            definition(&asset.file, &bytes, &meta).ok()
+        });
+        let (master, textures, packables) = match parsed {
+            Some(def) => {
+                let master = def.variant.map(|(m, _)| m);
+                let textures = if master.is_some() || def.variant_without_master {
+                    Vec::new()
+                } else {
+                    resolve_packable_texture_guids(db, &def.packables)
+                };
+                (master, textures, def.packables)
+            }
+            None => (None, Vec::new(), Vec::new()),
+        };
+        let idx = index.atlases.len();
+        index.by_guid.insert(asset.guid, idx);
+        if is_v1 {
+            index.v1_guids.push(asset.guid);
+        }
+        let entry = IndexedAtlas {
+            guid: asset.guid,
+            path: path.clone(),
+            is_v1,
+            master,
+            textures,
+        };
+        index.atlases.push(entry.clone());
+        raw_entries.push((entry, packables));
+    }
+    // Variants inherit their master's member textures so loading a sprite from the master's
+    // textures discovers and packs the variant as well.
+    let mut resolved_variant_textures: Vec<(usize, Vec<Guid>)> = Vec::new();
+    for (idx, (entry, _)) in raw_entries.iter().enumerate() {
+        let Some(master_guid) = entry.master else {
+            continue;
+        };
+        if master_guid == entry.guid {
+            continue;
+        }
+        let textures = if let Some(&m_idx) = index.by_guid.get(&master_guid) {
+            if index.atlases[m_idx].master.is_none() {
+                index.atlases[m_idx].textures.clone()
+            } else {
+                Vec::new()
+            }
+        } else if let Some(master_asset) = db.by_guid(master_guid)
+            && let Ok(bytes) = std::fs::read(&master_asset.file)
+        {
+            let m_v1 = !master_asset
+                .file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
+            let m_meta = if m_v1 {
+                Value::Null
+            } else {
+                std::fs::read_to_string(meta_path(&master_asset.file))
+                    .ok()
+                    .and_then(|t| unbound_yaml::parse_value(&t).ok())
+                    .unwrap_or_default()
+            };
+            definition(&master_asset.file, &bytes, &m_meta)
+                .ok()
+                .filter(|d| d.variant.is_none() && !d.variant_without_master)
+                .map(|d| resolve_packable_texture_guids(db, &d.packables))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !textures.is_empty() {
+            resolved_variant_textures.push((idx, textures));
+        }
+    }
+    for (idx, textures) in resolved_variant_textures {
+        index.atlases[idx].textures = textures;
+    }
+    for (idx, entry) in index.atlases.iter().enumerate() {
+        for &tex in &entry.textures {
+            index.by_texture.entry(tex).or_default().push(idx);
+        }
+    }
+    index
+}
+
+/// Lightweight JSON view of [`AtlasIndex`] sent to the managed side for lazy on-demand packing.
+pub fn index_to_json(index: &AtlasIndex) -> serde_json::Value {
+    use serde_json::json;
+    let atlases: Vec<_> = index
+        .atlases
+        .iter()
+        .map(|a| {
+            json!({
+                "guid": guid_text(a.guid.0),
+                "isV1": a.is_v1,
+                "master": a.master.map(|m| guid_text(m.0)),
+                "textures": a.textures.iter().map(|t| guid_text(t.0)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "atlases": atlases })
 }
 
 fn pack_concurrency(atlas_count: usize) -> usize {
@@ -180,10 +442,20 @@ fn guid_text(guid: u128) -> String {
 
 /// What the managed side binds sprites with.
 pub fn to_json(set: &AtlasSet) -> serde_json::Value {
+    to_json_filtered(set, None)
+}
+
+/// JSON view of only the atlases whose GUIDs are in `only` (or cancellation status if cancelled).
+pub fn to_json_subset(set: &AtlasSet, only: &HashSet<Guid>) -> serde_json::Value {
+    to_json_filtered(set, Some(only))
+}
+
+fn to_json_filtered(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> serde_json::Value {
     use serde_json::json;
     let atlases: Vec<_> = set
         .atlases
         .iter()
+        .filter(|(guid, _)| only.is_none_or(|wanted| wanted.contains(guid)))
         .map(|(guid, atlas)| {
             json!({
                 "guid": guid_text(guid.0),
@@ -681,47 +953,69 @@ impl Importer for AtlasImporter<'_> {
             ));
         }
         // The member textures, imported as the build target imports them. Deduplicate by GUID
-        // within an atlas so multiple sprites from one sheet share a single mip-0 buffer, and
-        // discard mip tails and compressed GPU blocks immediately.
-        let mut loaded_textures: std::collections::HashMap<
-            Guid,
-            std::sync::Arc<PackSourceTexture>,
-        > = std::collections::HashMap::new();
-        let mut textures: Vec<(Guid, std::sync::Arc<PackSourceTexture>, Option<i64>)> = Vec::new();
-        for (guid, file, sprite) in self.textures(&def.packables) {
-            let texture = match loaded_textures.get(&guid) {
-                Some(existing) => existing.clone(),
-                None => {
-                    let imported = self
-                        .cache
-                        .get_or_import(self.textures, &file, &meta_path(&file))
-                        .with_context(|| format!("importing {}", file.display()))?;
-                    let imported = std::sync::Arc::try_unwrap(imported)
-                        .unwrap_or_else(|shared| (*shared).clone());
-                    let mip0 = if imported.format == unbound_assets::texture::TextureFormat::Rgba8
-                        && !imported.sprites.is_empty()
-                    {
-                        imported
-                            .mips
-                            .into_iter()
-                            .next()
-                            .map(|m| m.data)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    let source_tex = std::sync::Arc::new(PackSourceTexture {
+        // within an atlas so multiple sprites from one sheet share a single mip-0 buffer, import
+        // distinct textures in parallel, and decode only mip 0 (discarding mip tails and
+        // compressed GPU blocks immediately).
+        let packable_entries = self.textures(&def.packables);
+        let mut unique_sources: Vec<(Guid, PathBuf)> = Vec::new();
+        let mut seen_guids: HashSet<Guid> = HashSet::new();
+        for (guid, file, _) in &packable_entries {
+            if seen_guids.insert(*guid) {
+                unique_sources.push((*guid, file.clone()));
+            }
+        }
+        let import_member =
+            |(guid, file): &(Guid, PathBuf)| -> Result<(Guid, std::sync::Arc<PackSourceTexture>)> {
+                let imported = self
+                    .cache
+                    .get_or_import_shallow(self.textures, file, &meta_path(file))
+                    .with_context(|| format!("importing {}", file.display()))?;
+                let mut imported =
+                    std::sync::Arc::try_unwrap(imported).unwrap_or_else(|shared| (*shared).clone());
+                let mip0 = if imported.format == unbound_assets::texture::TextureFormat::Rgba8
+                    && !imported.sprites.is_empty()
+                {
+                    imported
+                        .ensure_mip0(self.cache)
+                        .with_context(|| format!("decoding mip 0 of {}", file.display()))?;
+                    imported
+                        .mips
+                        .into_iter()
+                        .next()
+                        .map(|m| m.data)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok((
+                    *guid,
+                    std::sync::Arc::new(PackSourceTexture {
                         name: imported.name,
                         width: imported.width,
                         height: imported.height,
                         format: imported.format,
                         sprites: imported.sprites,
                         mip0,
-                    });
-                    loaded_textures.insert(guid, source_tex.clone());
-                    source_tex
-                }
+                    }),
+                ))
             };
+        let loaded_results: Vec<Result<(Guid, std::sync::Arc<PackSourceTexture>)>> =
+            if unique_sources.len() >= 2 {
+                use rayon::prelude::*;
+                unique_sources.par_iter().map(import_member).collect()
+            } else {
+                unique_sources.iter().map(import_member).collect()
+            };
+        let mut loaded_textures: HashMap<Guid, std::sync::Arc<PackSourceTexture>> =
+            HashMap::with_capacity(unique_sources.len());
+        for res in loaded_results {
+            let (guid, tex) = res?;
+            loaded_textures.insert(guid, tex);
+        }
+        let mut textures: Vec<(Guid, std::sync::Arc<PackSourceTexture>, Option<i64>)> =
+            Vec::with_capacity(packable_entries.len());
+        for (guid, _, sprite) in packable_entries {
+            let texture = loaded_textures[&guid].clone();
             textures.push((guid, texture, sprite));
         }
         drop(loaded_textures);
@@ -1705,6 +1999,138 @@ mod tests {
             "{:?}",
             cancelled.cancelled
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_atlas_index_maps_v1_v2_variants_and_packs_only_referenced_atlases() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-atlas-lazy-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let meta = |path: &Path, guid: &str, extra: &str| {
+            std::fs::write(
+                format!("{}.meta", path.display()),
+                format!("fileFormatVersion: 2\nguid: {guid}\n{extra}"),
+            )
+            .unwrap()
+        };
+        let sprite_meta = "TextureImporter:\n  spriteMode: 1\n  textureType: 8\n  isReadable: 1\n  mipmapEnabled: 0\n  textureCompression: 0\n";
+        let t1 = "11111111111111111111111111111111";
+        let t2 = "22222222222222222222222222222222";
+        let t3 = "33333333333333333333333333333333";
+        write_tga(&assets.join("t1.tga"), 16, 16, [255, 0, 0, 255]);
+        meta(&assets.join("t1.tga"), t1, sprite_meta);
+        write_tga(&assets.join("t2.tga"), 16, 16, [0, 255, 0, 255]);
+        meta(&assets.join("t2.tga"), t2, sprite_meta);
+        // Deliberately write a corrupt image for t3 (only referenced by unused V2 atlas):
+        // building the index and packing used atlases must never decode t3.
+        std::fs::write(assets.join("t3.tga"), b"not-a-valid-image").unwrap();
+        meta(&assets.join("t3.tga"), t3, sprite_meta);
+
+        let g_v1 = "a1000000000000000000000000000001";
+        let g_v2_used = "a2000000000000000000000000000002";
+        let g_v2_var = "a3000000000000000000000000000003";
+        let g_v2_unused = "a4000000000000000000000000000004";
+
+        std::fs::write(
+            assets.join("V1.spriteatlas"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &1\nSpriteAtlas:\n  m_Name: V1\n  m_EditorData:\n    textureSettings:\n      readable: 1\n      textureCompression: 0\n    packingSettings:\n      padding: 2\n      enableRotation: 0\n      enableTightPacking: 0\n    packables:\n    - {{fileID: 2800000, guid: {t1}, type: 3}}\n    bindAsDefault: 1\n  m_MasterAtlas: {{fileID: 0}}\n  m_Tag: V1\n  m_IsVariant: 0\n"
+            ),
+        )
+        .unwrap();
+        meta(&assets.join("V1.spriteatlas"), g_v1, "");
+
+        let v2_meta = "SpriteAtlasImporter:\n  platformSettings: []\n  textureSettings:\n    readable: 1\n    textureCompression: 0\n  packingSettings:\n    padding: 2\n    enableRotation: 0\n    enableTightPacking: 0\n  bindAsDefault: 1\n";
+        std::fs::write(
+            assets.join("UsedV2.spriteatlasv2"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_Name: UsedV2\n  m_ImporterData:\n    packables:\n    - {{fileID: 2800000, guid: {t2}, type: 3}}\n  m_MasterAtlas: {{fileID: 0}}\n  m_IsVariant: 0\n"
+            ),
+        )
+        .unwrap();
+        meta(&assets.join("UsedV2.spriteatlasv2"), g_v2_used, v2_meta);
+
+        std::fs::write(
+            assets.join("VarV2.spriteatlasv2"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_Name: VarV2\n  m_ImporterData:\n    packables: []\n  m_MasterAtlas: {{fileID: 612988286, guid: {g_v2_used}, type: 2}}\n  m_IsVariant: 1\n"
+            ),
+        )
+        .unwrap();
+        meta(
+            &assets.join("VarV2.spriteatlasv2"),
+            g_v2_var,
+            &format!("{v2_meta}  variantMultiplier: 0.5\n"),
+        );
+
+        std::fs::write(
+            assets.join("UnusedV2.spriteatlasv2"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_Name: UnusedV2\n  m_ImporterData:\n    packables:\n    - {{fileID: 2800000, guid: {t3}, type: 3}}\n  m_MasterAtlas: {{fileID: 0}}\n  m_IsVariant: 0\n"
+            ),
+        )
+        .unwrap();
+        meta(&assets.join("UnusedV2.spriteatlasv2"), g_v2_unused, v2_meta);
+
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let all_paths = vec![
+            "Assets/V1.spriteatlas".to_string(),
+            "Assets/UsedV2.spriteatlasv2".to_string(),
+            "Assets/VarV2.spriteatlasv2".to_string(),
+            "Assets/UnusedV2.spriteatlasv2".to_string(),
+        ];
+        let index = build_index(&all_paths, &db);
+        assert_eq!(index.atlases.len(), 4);
+        assert_eq!(index.v1_guids, vec![Guid::parse(g_v1).unwrap()]);
+
+        // Loading t2 discovers BOTH its master UsedV2 and its variant VarV2, never UnusedV2.
+        let t2_set: HashSet<Guid> = [Guid::parse(t2).unwrap()].into_iter().collect();
+        let refs = index.referenced_by(&t2_set);
+        assert!(refs.contains(&Guid::parse(g_v2_used).unwrap()));
+        assert!(refs.contains(&Guid::parse(g_v2_var).unwrap()));
+        assert!(!refs.contains(&Guid::parse(g_v2_unused).unwrap()));
+
+        // Packing only referenced atlases succeeds without ever touching UnusedV2's corrupt t3.
+        let cache = AssetCache::new(root.join("cache"));
+        let textures = TextureImporter::default();
+        let mut set = AtlasSet::default();
+        let v1_paths = index.expand_paths(index.v1_guids.iter().copied(), |g| set.contains(g));
+        set.merge_play_mode(pack_all(&v1_paths, &db, &textures, &cache));
+        assert!(set.contains(Guid::parse(g_v1).unwrap()));
+        assert!(!set.contains(Guid::parse(g_v2_used).unwrap()));
+        assert!(!set.contains(Guid::parse(g_v2_unused).unwrap()));
+
+        let var_only = vec![Guid::parse(g_v2_var).unwrap()];
+        let expanded = index.expand_paths(var_only, |g| set.contains(g));
+        // Requesting only the variant expands to include its master first.
+        assert_eq!(
+            expanded,
+            vec!["Assets/UsedV2.spriteatlasv2", "Assets/VarV2.spriteatlasv2"]
+        );
+        set.merge_play_mode(pack_all(&expanded, &db, &textures, &cache));
+        assert!(set.contains(Guid::parse(g_v2_used).unwrap()));
+        assert!(set.contains(Guid::parse(g_v2_var).unwrap()));
+        assert!(!set.contains(Guid::parse(g_v2_unused).unwrap()));
+
+        // Oversize cancellation clears all previously merged Play-mode atlases.
+        set.merge_play_mode(AtlasSet {
+            atlases: Vec::new(),
+            cancelled: Some("Packing Error: oversize".into()),
+        });
+        assert!(set.cancelled.is_some());
+        assert!(set.atlases.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

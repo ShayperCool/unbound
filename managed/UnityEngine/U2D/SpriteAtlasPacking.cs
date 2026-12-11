@@ -60,6 +60,12 @@ namespace UnityEngine.U2D
         static Dictionary<(string, long), List<Binding>> s_BuiltInBySprite;
         static Dictionary<(string, long), List<Binding>> s_ExcludedBySprite;
         static Dictionary<string, Atlas> s_Atlases;
+        static bool s_IndexLoaded;
+        static bool s_PlayModeV1Packed;
+        static Dictionary<string, bool> s_IndexedAtlases;
+        static Dictionary<string, string> s_IndexedMasters;
+        static Dictionary<string, List<string>> s_IndexedByTexture;
+        static List<string> s_IndexedV1Guids;
         static readonly Dictionary<string, List<Atlas>> s_RegisteredByTag = new Dictionary<string, List<Atlas>>(StringComparer.Ordinal);
         /// <summary>The build target each atlas in <see cref="s_Atlases"/> was last packed for.</summary>
         static readonly Dictionary<string, UnityEditor.BuildTarget> s_PackedTargets = new Dictionary<string, UnityEditor.BuildTarget>(StringComparer.OrdinalIgnoreCase);
@@ -85,6 +91,19 @@ namespace UnityEngine.U2D
         static readonly Dictionary<string, Waiting> s_Waiting = new Dictionary<string, Waiting>(StringComparer.Ordinal);
         static readonly List<string> s_Requests = new List<string>();
         static readonly List<Sprite> s_None = new List<Sprite>();
+
+        sealed class IndexJson
+        {
+            public List<IndexAtlasJson> Atlases { get; set; }
+        }
+
+        sealed class IndexAtlasJson
+        {
+            public string Guid { get; set; }
+            public bool IsV1 { get; set; }
+            public string Master { get; set; }
+            public List<string> Textures { get; set; }
+        }
 
         sealed class Json
         {
@@ -143,15 +162,76 @@ namespace UnityEngine.U2D
         /// <summary>Whether sprites bind to packed atlases now: in Play mode, with the native side up.</summary>
         static bool Active => Application.isPlaying && Native.IsReady;
 
-        static void Load()
+        /// <summary>Loads the lightweight YAML/meta atlas membership index from the native side
+        /// without packing any atlas pages.</summary>
+        static void EnsureIndex()
         {
-            if (s_Atlases != null) return;
-            s_BuiltInBySprite = new Dictionary<(string, long), List<Binding>>();
-            s_ExcludedBySprite = new Dictionary<(string, long), List<Binding>>();
-            s_Atlases = new Dictionary<string, Atlas>(StringComparer.OrdinalIgnoreCase);
-            var json = JsonSerializer.Deserialize<Json>(Native.Call("sprite-atlases", "{}"), s_Options);
-            s_Cancelled = json?.Cancelled != null;
-            if (json?.Atlases == null) return;
+            if (s_IndexLoaded) return;
+            s_IndexLoaded = true;
+            s_BuiltInBySprite ??= new Dictionary<(string, long), List<Binding>>();
+            s_ExcludedBySprite ??= new Dictionary<(string, long), List<Binding>>();
+            s_Atlases ??= new Dictionary<string, Atlas>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedAtlases = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedMasters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedByTexture = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedV1Guids = new List<string>();
+            var index = JsonSerializer.Deserialize<IndexJson>(Native.Call("sprite-atlases-index", "{}"), s_Options);
+            if (index?.Atlases == null) return;
+            foreach (var a in index.Atlases)
+            {
+                if (string.IsNullOrEmpty(a.Guid)) continue;
+                s_IndexedAtlases[a.Guid] = a.IsV1;
+                if (!string.IsNullOrEmpty(a.Master)) s_IndexedMasters[a.Guid] = a.Master;
+                if (a.IsV1) s_IndexedV1Guids.Add(a.Guid);
+                if (a.Textures == null) continue;
+                for (int i = 0; i < a.Textures.Count; i++)
+                {
+                    var tex = a.Textures[i];
+                    if (string.IsNullOrEmpty(tex)) continue;
+                    if (!s_IndexedByTexture.TryGetValue(tex, out var list))
+                        s_IndexedByTexture[tex] = list = new List<string>(1);
+                    if (!list.Contains(a.Guid)) list.Add(a.Guid);
+                }
+            }
+        }
+
+        /// <summary>Packs only the requested indexed Play-mode atlases (and any variant masters)
+        /// that are not already loaded in <see cref="s_Atlases"/>.</summary>
+        static void EnsurePacked(IReadOnlyList<string> guids)
+        {
+            EnsureIndex();
+            if (s_Cancelled || guids == null || guids.Count == 0) return;
+            List<string> missing = null;
+            HashSet<string> queued = null;
+            for (int i = 0; i < guids.Count; i++)
+            {
+                var g = guids[i];
+                if (string.IsNullOrEmpty(g) || !s_IndexedAtlases.ContainsKey(g)) continue;
+                if (s_IndexedMasters.TryGetValue(g, out var master)
+                    && s_IndexedAtlases.ContainsKey(master)
+                    && !s_Atlases.ContainsKey(master))
+                {
+                    queued ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (queued.Add(master)) (missing ??= new List<string>(2)).Add(master);
+                }
+                if (!s_Atlases.ContainsKey(g))
+                {
+                    queued ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (queued.Add(g)) (missing ??= new List<string>(2)).Add(g);
+                }
+            }
+            if (missing == null || missing.Count == 0) return;
+            var payload = JsonSerializer.Serialize(new { guids = missing }, s_Options);
+            var json = JsonSerializer.Deserialize<Json>(Native.Call("sprite-atlases-ensure", payload), s_Options);
+            if (json?.Cancelled != null)
+            {
+                s_Cancelled = true;
+                s_Atlases.Clear();
+                s_BuiltInBySprite.Clear();
+                s_ExcludedBySprite.Clear();
+                return;
+            }
+            if (json?.Atlases == null || json.Atlases.Count == 0) return;
             var activeTarget = UnityEditor.EditorUserBuildSettings.activeBuildTarget;
             foreach (var a in json.Atlases)
             {
@@ -161,6 +241,16 @@ namespace UnityEngine.U2D
                 s_PlayModePacked.Add(a.Guid);
             }
             RebuildSpriteTables();
+        }
+
+        static void EnsureAtlasPacked(SpriteAtlas spriteAtlas)
+        {
+            EnsureIndex();
+            if (s_Cancelled || spriteAtlas == null) return;
+            if (!AssetDatabaseRuntime.TryGetLocation(spriteAtlas, out var guid, out _) || string.IsNullOrEmpty(guid))
+                return;
+            if (s_IndexedAtlases.ContainsKey(guid) && !s_Atlases.ContainsKey(guid))
+                EnsurePacked(new[] { guid });
         }
 
         /// <summary>Rebuilds the per-sprite built-in and excluded atlas lookup tables from
@@ -287,8 +377,15 @@ namespace UnityEngine.U2D
         internal static void Apply(Sprite sprite, string textureGuid, long fileId)
         {
             if (!Active) return;
-            Load();
-            var key = (textureGuid.ToLowerInvariant(), fileId);
+            EnsureIndex();
+            if (s_Cancelled) return;
+            var texLower = textureGuid.ToLowerInvariant();
+            if (s_IndexedByTexture.TryGetValue(texLower, out var candidateAtlases))
+            {
+                EnsurePacked(candidateAtlases);
+                if (s_Cancelled) return;
+            }
+            var key = (texLower, fileId);
             if (s_BuiltInBySprite.TryGetValue(key, out var builtIn) && builtIn.Count > 0)
             {
                 sprite.m_AtlasBinding = key;
@@ -362,7 +459,7 @@ namespace UnityEngine.U2D
         internal static void Register(SpriteAtlas spriteAtlas)
         {
             if (spriteAtlas == null || !Active) return;
-            Load();
+            EnsureAtlasPacked(spriteAtlas);
             var atlas = Find(spriteAtlas);
             if (atlas == null) return;
             atlas.Registered = true;
@@ -387,7 +484,7 @@ namespace UnityEngine.U2D
         /// null when the atlas is not packed now.</summary>
         internal static List<Sprite> PackedSprites(SpriteAtlas spriteAtlas)
         {
-            if (Active) Load();
+            if (Active) EnsureAtlasPacked(spriteAtlas);
             if (s_Atlases == null) return null;
             if (s_Cancelled) return s_None;
             var atlas = Find(spriteAtlas);
@@ -404,7 +501,7 @@ namespace UnityEngine.U2D
         internal static Sprite Clone(SpriteAtlas spriteAtlas, Sprite sprite)
         {
             var copy = (Sprite)Object.Instantiate(sprite);
-            if (Active) Load();
+            if (Active) EnsureAtlasPacked(spriteAtlas);
             if (s_Atlases == null) return copy;
             (string Texture, long FileId) key;
             if (sprite.m_AtlasBinding is (string boundTex, long boundId))
@@ -429,7 +526,15 @@ namespace UnityEngine.U2D
         internal static void PackV1(IReadOnlyList<SpriteAtlas> requestedOrder, UnityEditor.BuildTarget target)
         {
             if (requestedOrder == null || requestedOrder.Count == 0 || !Native.IsReady) return;
-            if (s_Atlases == null) Load();
+            EnsureIndex();
+            if (UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive)
+            {
+                var toEnsure = new List<string>(requestedOrder.Count);
+                for (int i = 0; i < requestedOrder.Count; i++)
+                    if (requestedOrder[i] != null && AssetDatabaseRuntime.TryGetLocation(requestedOrder[i], out var g, out _) && s_IndexedAtlases.ContainsKey(g))
+                        toEnsure.Add(g);
+                if (toEnsure.Count > 0) EnsurePacked(toEnsure);
+            }
 
             var entriesByGuid = new Dictionary<string, (SpriteAtlas Atlas, string Guid, string Path, bool WasDirty, bool HadPlayModePack, List<(string, long)> PrevKeys)>(StringComparer.OrdinalIgnoreCase);
             var uniquePaths = new List<string>();
@@ -589,11 +694,16 @@ namespace UnityEngine.U2D
         internal static void PackV1ForPlayMode()
         {
             if (!UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive || !Native.IsReady) return;
-            // The V1 atlases an earlier pack holds (in mode 5 it holds V2 atlases too).
-            int? earlierV1 = s_Atlases == null ? null : s_Atlases.Values.Count(a =>
-                UnityEditor.AssetDatabase.GUIDToAssetPath(a.Guid).EndsWith(".spriteatlas", StringComparison.OrdinalIgnoreCase));
+            // The V1 atlases an earlier pack holds (in mode 5 V2 atlases stay unpacked until used).
+            int? earlierV1 = !s_PlayModeV1Packed && s_Atlases == null
+                ? null
+                : s_Atlases.Values.Count(a =>
+                    UnityEditor.AssetDatabase.GUIDToAssetPath(a.Guid).EndsWith(".spriteatlas", StringComparison.OrdinalIgnoreCase));
             if (!FirstPlayModePack(earlierV1, s_Cancelled)) return;
-            Load();
+            s_PlayModeV1Packed = true;
+            EnsureIndex();
+            if (s_IndexedV1Guids.Count == 0) return;
+            EnsurePacked(s_IndexedV1Guids);
             if (s_Cancelled || s_Atlases == null) return;
             var variants = new List<SpriteAtlas>();
             foreach (var packed in new List<Atlas>(s_Atlases.Values))

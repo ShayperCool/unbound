@@ -95,7 +95,12 @@ pub struct RuntimeState {
     pub audio: crate::audio::Engine,
     /// The atlases the project's Sprite Packer mode packs for Play mode.
     pub play_mode_atlases: Option<unbound_project::PlayModeAtlases>,
-    /// Those atlases packed (on first use in Play mode, or updated via SpriteAtlasUtility.PackAtlases).
+    /// Lightweight YAML-only index of `play_mode_atlases` for on-demand packing and prefetch.
+    atlas_index: RwLock<Option<crate::sprite_atlases::AtlasIndex>>,
+    /// Serializes incremental Play-mode atlas packing across prefetch and main-thread callers.
+    atlas_pack_lock: Mutex<()>,
+    /// Those atlases packed (lazily on first use in Play mode, or updated via
+    /// SpriteAtlasUtility.PackAtlases).
     atlases: RwLock<Option<crate::sprite_atlases::AtlasSet>>,
     /// The texels of the imported texture traced last (Sprite.Create often cuts many sprites
     /// from one texture).
@@ -836,6 +841,9 @@ impl RuntimeState {
             })
             .collect();
         let results = self.import_paths(&requests);
+        if !requests.is_empty() {
+            *self.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         requests
             .iter()
             .zip(results)
@@ -888,6 +896,9 @@ impl RuntimeState {
             })
             .collect();
         let results = self.import_paths(&requests);
+        if !requests.is_empty() {
+            *self.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         let gone: HashMap<&str, Guid> = gone
             .iter()
             .map(|asset| (asset.path.as_str(), asset.guid))
@@ -1098,6 +1109,8 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         models_non_empty: AtomicBool::new(false),
         audio,
         play_mode_atlases,
+        atlas_index: RwLock::new(None),
+        atlas_pack_lock: Mutex::new(()),
         atlases: RwLock::new(None),
         traced_texels: std::sync::Mutex::new(None),
     };
@@ -2220,7 +2233,55 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             })
             .to_string())
         }
-        "sprite-atlases" => Ok(with_page_set(s, crate::sprite_atlases::to_json).to_string()),
+        "sprite-atlases" => {
+            let all_guids: Vec<Guid> =
+                with_atlas_index(s, |idx| idx.atlases.iter().map(|a| a.guid).collect());
+            ensure_play_mode_atlases(s, &all_guids);
+            let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+            let json = match guard.as_ref() {
+                Some(set) => crate::sprite_atlases::to_json(set),
+                None => crate::sprite_atlases::to_json(&crate::sprite_atlases::AtlasSet::default()),
+            };
+            Ok(json.to_string())
+        }
+        "sprite-atlases-index" => Ok(with_atlas_index(s, crate::sprite_atlases::index_to_json).to_string()),
+        "sprite-atlases-ensure" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Request {
+                #[serde(default)]
+                guids: Vec<String>,
+                #[serde(default)]
+                v1_only: bool,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let target_guids: Vec<Guid> = if r.v1_only {
+                with_atlas_index(s, |idx| idx.v1_guids.clone())
+            } else {
+                r.guids.iter().filter_map(|g| Guid::parse(g)).collect()
+            };
+            let expanded: HashSet<Guid> = with_atlas_index(s, |idx| {
+                let mut wanted = HashSet::new();
+                for &g in &target_guids {
+                    if let Some(&i) = idx.by_guid.get(&g) {
+                        if let Some(m) = idx.atlases[i].master
+                            && idx.by_guid.contains_key(&m)
+                        {
+                            wanted.insert(m);
+                        }
+                        wanted.insert(g);
+                    }
+                }
+                wanted
+            });
+            ensure_play_mode_atlases(s, &target_guids);
+            let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+            let json = match guard.as_ref() {
+                Some(set) => crate::sprite_atlases::to_json_subset(set, &expanded),
+                None => crate::sprite_atlases::to_json(&crate::sprite_atlases::AtlasSet::default()),
+            };
+            Ok(json.to_string())
+        }
         "sprite-atlases-pack" => {
             #[derive(Deserialize)]
             struct Request {
@@ -2237,12 +2298,10 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 &s.imports,
             );
             let json = crate::sprite_atlases::to_json(&packed).to_string();
-            // Ensure Play-mode atlases are initialized before merging newly packed atlases.
-            let _ = with_page_set(s, |_| ());
             let mut guard = s.atlases.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(set) = guard.as_mut() {
-                set.merge(&packed);
-            }
+            guard
+                .get_or_insert_with(crate::sprite_atlases::AtlasSet::default)
+                .merge(&packed);
             drop(guard);
             if packed.cancelled.is_none() {
                 let mut recent = s.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
@@ -3715,48 +3774,9 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
     warm_prefab_entries.sort_by_key(|(order, _)| *order);
     let warm_prefabs: Vec<String> = warm_prefab_entries.into_iter().map(|(_, g)| g).collect();
 
-    let mut atlas_page_blobs = Vec::new();
-    {
-        let atlas_guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = atlas_guard.as_ref() {
-            let discovered_u128: HashSet<u128> = discovered.all.iter().map(|g| g.0).collect();
-            let mut seen_blobs = HashSet::new();
-            for (atlas_guid, atlas) in &set.atlases {
-                let whole_atlas = discovered_u128.contains(&atlas_guid.0);
-                if whole_atlas {
-                    for page in &atlas.pages {
-                        if seen_blobs.insert(page.blob.clone()) {
-                            atlas_page_blobs.push(page.blob.clone());
-                        }
-                        for sec in &page.secondary {
-                            if seen_blobs.insert(sec.blob.clone()) {
-                                atlas_page_blobs.push(sec.blob.clone());
-                            }
-                        }
-                    }
-                } else {
-                    for sprite in &atlas.sprites {
-                        if !discovered_u128.contains(&sprite.texture) {
-                            continue;
-                        }
-                        if let Some(page) = atlas.pages.get(sprite.page as usize) {
-                            if seen_blobs.insert(page.blob.clone()) {
-                                atlas_page_blobs.push(page.blob.clone());
-                            }
-                            for prop in &sprite.secondary {
-                                if let Some(sec) =
-                                    page.secondary.iter().find(|sec| &sec.property == prop)
-                                    && seen_blobs.insert(sec.blob.clone())
-                                {
-                                    atlas_page_blobs.push(sec.blob.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let discovered_set: HashSet<Guid> = discovered.all.iter().copied().collect();
+    let referenced_atlases: Vec<Guid> =
+        with_atlas_index(s, |idx| idx.referenced_by(&discovered_set));
 
     let tex_importer = texture_importer(s);
     let aud_importer = s.audio_importer.read().unwrap().clone();
@@ -3781,8 +3801,65 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
                     });
                 });
             }
-            if !atlas_page_blobs.is_empty() {
+            if !referenced_atlases.is_empty() {
                 scope.spawn(|_| {
+                    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                        return;
+                    }
+                    ensure_play_mode_atlases(s, &referenced_atlases);
+                    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                        return;
+                    }
+                    let mut atlas_page_blobs = Vec::new();
+                    {
+                        let atlas_guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+                        if let Some(set) = atlas_guard.as_ref() {
+                            let discovered_u128: HashSet<u128> =
+                                discovered.all.iter().map(|g| g.0).collect();
+                            let ref_set: HashSet<Guid> =
+                                referenced_atlases.iter().copied().collect();
+                            let mut seen_blobs = HashSet::new();
+                            for (atlas_guid, atlas) in &set.atlases {
+                                if !ref_set.contains(atlas_guid) {
+                                    continue;
+                                }
+                                let whole_atlas = discovered_u128.contains(&atlas_guid.0);
+                                if whole_atlas {
+                                    for page in &atlas.pages {
+                                        if seen_blobs.insert(page.blob.clone()) {
+                                            atlas_page_blobs.push(page.blob.clone());
+                                        }
+                                        for sec in &page.secondary {
+                                            if seen_blobs.insert(sec.blob.clone()) {
+                                                atlas_page_blobs.push(sec.blob.clone());
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for sprite in &atlas.sprites {
+                                        if !discovered_u128.contains(&sprite.texture) {
+                                            continue;
+                                        }
+                                        if let Some(page) = atlas.pages.get(sprite.page as usize) {
+                                            if seen_blobs.insert(page.blob.clone()) {
+                                                atlas_page_blobs.push(page.blob.clone());
+                                            }
+                                            for prop in &sprite.secondary {
+                                                if let Some(sec) = page
+                                                    .secondary
+                                                    .iter()
+                                                    .find(|sec| &sec.property == prop)
+                                                    && seen_blobs.insert(sec.blob.clone())
+                                                {
+                                                    atlas_page_blobs.push(sec.blob.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     atlas_page_blobs.par_iter().for_each(|blob| {
                         if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
                             return;
@@ -5670,7 +5747,7 @@ fn block_code(format: unbound_assets::texture::BlockFormat, srgb: bool) -> i32 {
 pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     let s = state();
     if let Some(page) = guid.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX) {
-        let blob = with_page_set(s, |set| crate::sprite_atlases::page_blob(set, page))?;
+        let blob = resolve_atlas_page_blob(s, page)?;
         let texture = match s.scene_prefetch.lock().unwrap().take_atlas_page(&blob) {
             Some(prefetched) => prefetched,
             None => crate::sprite_atlases::load_page(&s.imports, &blob)?,
@@ -5920,7 +5997,7 @@ fn imported_texture_with_mips(
     hydrate_mips: bool,
 ) -> Result<Arc<unbound_assets::texture::ImportedTexture>> {
     if let Some(page) = key.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX) {
-        let blob = with_page_set(s, |set| crate::sprite_atlases::page_blob(set, page))?;
+        let blob = resolve_atlas_page_blob(s, page)?;
         return Ok(Arc::new(crate::sprite_atlases::load_page(
             &s.imports, &blob,
         )?));
@@ -5982,26 +6059,88 @@ fn texture_source_header(
     Ok(header)
 }
 
-/// Runs `f` on the Play-mode sprite atlases, packing them on first use.
-fn with_page_set<R>(s: &RuntimeState, f: impl FnOnce(&crate::sprite_atlases::AtlasSet) -> R) -> R {
+/// Runs `f` on the lightweight Play-mode sprite atlas index, building it on first use from YAML
+/// and `.meta` definitions without decoding images or compressing atlas pages.
+fn with_atlas_index<R>(
+    s: &RuntimeState,
+    f: impl FnOnce(&crate::sprite_atlases::AtlasIndex) -> R,
+) -> R {
     {
-        let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = guard.as_ref() {
-            return f(set);
+        let guard = s.atlas_index.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = guard.as_ref() {
+            return f(index);
         }
     }
-    let initial = crate::sprite_atlases::pack_all(
+    let built = crate::sprite_atlases::build_index(
         s.play_mode_atlases
             .as_ref()
             .map(|a| a.paths.as_slice())
             .unwrap_or_default(),
         &s.db(),
-        &texture_importer(s),
-        &s.imports,
     );
+    let mut guard = s.atlas_index.write().unwrap_or_else(|e| e.into_inner());
+    let index = guard.get_or_insert(built);
+    f(index)
+}
+
+/// Ensures the requested Play-mode atlases (plus any variant masters) are packed and merged into
+/// `s.atlases`, skipping atlases that are already packed.
+fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
+    if guids.is_empty() {
+        return;
+    }
+    // Fast read-only check before acquiring the pack lock.
+    {
+        let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_ref() {
+            if set.cancelled.is_some() {
+                return;
+            }
+            let needs_any = with_atlas_index(s, |idx| {
+                !idx.expand_paths(guids.iter().copied(), |g| set.contains(g))
+                    .is_empty()
+            });
+            if !needs_any {
+                return;
+            }
+        }
+    }
+    let _pack_guard = s.atlas_pack_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let missing_paths = {
+        let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_ref()
+            && set.cancelled.is_some()
+        {
+            return;
+        }
+        with_atlas_index(s, |idx| {
+            idx.expand_paths(guids.iter().copied(), |g| {
+                guard.as_ref().is_some_and(|set| set.contains(g))
+            })
+        })
+    };
+    if missing_paths.is_empty() {
+        return;
+    }
+    let packed =
+        crate::sprite_atlases::pack_all(&missing_paths, &s.db(), &texture_importer(s), &s.imports);
     let mut guard = s.atlases.write().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert(initial);
-    f(set)
+    guard
+        .get_or_insert_with(crate::sprite_atlases::AtlasSet::default)
+        .merge_play_mode(packed);
+}
+
+/// Resolves an atlas page key (`<atlas guid>:<page>[?<property>]`) to its cached page blob key,
+/// lazily packing only the referenced atlas if it has not been packed yet.
+fn resolve_atlas_page_blob(s: &RuntimeState, page: &str) -> Result<String> {
+    if let Some((guid_str, _)) = page.split_once(':')
+        && let Some(guid) = Guid::parse(guid_str)
+    {
+        ensure_play_mode_atlases(s, &[guid]);
+    }
+    let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+    let set = guard.as_ref().context("no packed sprite atlases")?;
+    crate::sprite_atlases::page_blob(set, page)
 }
 
 /// Uploads an imported texture (`source`: its file and `.meta`, for an asset) to a handle.
@@ -7387,6 +7526,8 @@ mod tests {
             models_non_empty: AtomicBool::new(false),
             audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), true),
             play_mode_atlases: None,
+            atlas_index: RwLock::new(None),
+            atlas_pack_lock: Mutex::new(()),
             atlases: RwLock::new(None),
             traced_texels: std::sync::Mutex::new(None),
         }

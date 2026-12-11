@@ -1516,6 +1516,30 @@ impl ImportedTexture {
         Ok(())
     }
 
+    /// Loads or decodes only mip 0 of layer 0, avoiding decoding lower mip levels when a caller
+    /// (such as sprite atlas packing) only needs top-level RGBA8 texels.
+    pub fn ensure_mip0(&mut self, cache: &crate::AssetCache) -> Result<()> {
+        if !self.mips.is_empty() {
+            return Ok(());
+        }
+        if self.mips_blob.is_none()
+            && self.can_decode_mips_from_blocks()
+            && let Some(blocks) = &self.blocks
+            && let Some(level0) = blocks.mips.first()
+        {
+            let w = self.width.max(1);
+            let h = self.height.max(1);
+            let data = decode_block_level(blocks.format, level0, w, h, self.blocks_top_down);
+            self.mips.push(MipLevel {
+                width: w,
+                height: h,
+                data,
+            });
+            return Ok(());
+        }
+        self.ensure_mips(cache)
+    }
+
     /// The mip `mip` of image `layer` (a Texture3D's level holds every depth slice; its only
     /// image is 0).
     pub fn level(&self, layer: usize, mip: usize) -> Option<&MipLevel> {
