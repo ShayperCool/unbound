@@ -17,8 +17,8 @@ namespace Unbound.Box3D
         /// <summary>The shim version this binding was written for.</summary>
         internal const int Version = 27;
 
-        // The per-body accessors called every step are constant time, never block and never call
-        // back into managed code: they skip the GC transition ([SuppressGCTransition]).
+        // The per-body accessors acquire native state and scene RW locks, so they keep standard
+        // GC transitions to stay safe if a concurrent step invokes managed contact callbacks.
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct ContactHeaderReport
@@ -256,7 +256,7 @@ namespace Unbound.Box3D
         // Bodies.
         [LibraryImport(Library)] internal static partial ulong ua3_body_create(uint world, in BodyDef def);
         [LibraryImport(Library)] internal static partial void ua3_body_destroy(ulong body);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial int ua3_body_is_valid(ulong body);
+        [LibraryImport(Library)] internal static partial int ua3_body_is_valid(ulong body);
         [LibraryImport(Library)] internal static partial void ua3_body_set_type(ulong body, int type);
         /// <summary>The pose and linear velocity of <paramref name="count"/> bodies.</summary>
         /// <summary>Batch body pose update reading directly from a pinned TransformHierarchyHeader SoA slab.</summary>
@@ -272,22 +272,22 @@ namespace Unbound.Box3D
 
         [LibraryImport(Library)] internal static partial void ua3_bodies_state(ulong* bodies, int count, BodyState* output);
         [LibraryImport(Library)] internal static partial void ua3_bodies_set_transforms_soa(SoaBodySync* entries, int count);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_get_transform(ulong body, out Vector3 position, out Quaternion rotation);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_set_transform(ulong body, Vector3 position, Quaternion rotation);
+        [LibraryImport(Library)] internal static partial void ua3_body_get_transform(ulong body, out Vector3 position, out Quaternion rotation);
+        [LibraryImport(Library)] internal static partial void ua3_body_set_transform(ulong body, Vector3 position, Quaternion rotation);
         [LibraryImport(Library)] internal static partial void ua3_body_publish_constraints(ulong body, int locks);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_set_target_transform(ulong body, Vector3 position, Quaternion rotation, float timeStep);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial Vector3 ua3_body_get_linear_velocity(ulong body);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_set_linear_velocity(ulong body, Vector3 v);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial Vector3 ua3_body_get_angular_velocity(ulong body);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_set_angular_velocity(ulong body, Vector3 v);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial Vector3 ua3_body_get_point_velocity(ulong body, Vector3 worldPoint);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial Vector3 ua3_body_get_world_center(ulong body);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial void ua3_body_apply(ulong body, int kind, Vector3 vector, Vector3 point);
+        [LibraryImport(Library)] internal static partial void ua3_body_set_target_transform(ulong body, Vector3 position, Quaternion rotation, float timeStep);
+        [LibraryImport(Library)] internal static partial Vector3 ua3_body_get_linear_velocity(ulong body);
+        [LibraryImport(Library)] internal static partial void ua3_body_set_linear_velocity(ulong body, Vector3 v);
+        [LibraryImport(Library)] internal static partial Vector3 ua3_body_get_angular_velocity(ulong body);
+        [LibraryImport(Library)] internal static partial void ua3_body_set_angular_velocity(ulong body, Vector3 v);
+        [LibraryImport(Library)] internal static partial Vector3 ua3_body_get_point_velocity(ulong body, Vector3 worldPoint);
+        [LibraryImport(Library)] internal static partial Vector3 ua3_body_get_world_center(ulong body);
+        [LibraryImport(Library)] internal static partial void ua3_body_apply(ulong body, int kind, Vector3 vector, Vector3 point);
         [LibraryImport(Library)] internal static partial void ua3_body_shape_mass(ulong body, out float mass, out Vector3 center, out Matrix3 inertia);
         [LibraryImport(Library)] internal static partial void ua3_body_set_mass(ulong body, float mass, Vector3 center, in Matrix3 inertia);
         [LibraryImport(Library)] internal static partial void ua3_body_set_damping(ulong body, float linear, float angular);
         [LibraryImport(Library)] internal static partial void ua3_body_set_gravity_scale(ulong body, float scale);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial int ua3_body_is_awake(ulong body);
+        [LibraryImport(Library)] internal static partial int ua3_body_is_awake(ulong body);
         [LibraryImport(Library)] internal static partial void ua3_body_set_awake(ulong body, int awake);
         [LibraryImport(Library)] internal static partial void ua3_body_enable_sleep(ulong body, int flag);
         [LibraryImport(Library)] internal static partial void ua3_body_set_locks(ulong body, int locks);
@@ -315,9 +315,9 @@ namespace Unbound.Box3D
         [LibraryImport(Library)] internal static partial void ua3_height_field_destroy(IntPtr heightField);
         [LibraryImport(Library)] internal static partial ulong ua3_shape_height_field_scaled(ulong body, in ShapeDef def, IntPtr heightField, float heightScale, float rowScale, float columnScale, Vector3 offset);
         [LibraryImport(Library)] internal static partial void ua3_shape_destroy(ulong shape, int updateBodyMass);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial int ua3_shape_is_valid(ulong shape);
+        [LibraryImport(Library)] internal static partial int ua3_shape_is_valid(ulong shape);
         [LibraryImport(Library)] internal static partial int ua3_shape_is_sensor(ulong shape);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial ulong ua3_shape_body(ulong shape);
+        [LibraryImport(Library)] internal static partial ulong ua3_shape_body(ulong shape);
         [LibraryImport(Library)] internal static partial void ua3_shape_set_material(ulong shape, float friction, float restitution, ulong material, float staticFriction);
         [LibraryImport(Library)] internal static partial void ua3_shape_set_contact_offset(ulong shape, float contactOffset);
         [LibraryImport(Library)] internal static partial void ua3_shape_set_filter(ulong shape, ulong categoryBits, ulong maskBits, int layerFlags, int layerPriority);
@@ -334,7 +334,7 @@ namespace Unbound.Box3D
         [LibraryImport(Library)] internal static partial void ua3_joint_set_frames(ulong joint, Vector3 position0, Quaternion rotation0, Vector3 position1, Quaternion rotation1);
         [LibraryImport(Library)] internal static partial void ua3_joint_set_common(ulong joint, float breakForce, float breakTorque, int collision, int preprocessing, float massScale0, float massScale1);
         [LibraryImport(Library)] internal static partial void ua3_joint_force(ulong joint, out Vector3 force, out Vector3 torque);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial int ua3_joint_is_broken(ulong joint);
+        [LibraryImport(Library)] internal static partial int ua3_joint_is_broken(ulong joint);
         [LibraryImport(Library)] internal static partial int ua3_world_broken_joints(uint world, ulong* joints, float* forces, int capacity);
         [LibraryImport(Library)] internal static partial void ua3_d6_set_motion(ulong joint, int axis, int motion);
         [LibraryImport(Library)] internal static partial void ua3_d6_set_linear_limit(ulong joint, float extent, float stiffness, float damping, float restitution, float bounceThreshold, float contactDistance);
@@ -353,7 +353,7 @@ namespace Unbound.Box3D
         [LibraryImport(Library)] internal static partial void ua3_cct_set_filter(ulong controller, ulong categoryBits, ulong maskBits, int detectCollisions, int layerFlags, int layerPriority);
         [LibraryImport(Library)] internal static partial void ua3_cct_configure(ulong controller, float radius, float height, float contactOffset, float stepOffset, float slopeLimit);
         [LibraryImport(Library)] internal static partial void ua3_cct_set_position(ulong controller, Vector3 position);
-        [LibraryImport(Library), SuppressGCTransition] internal static partial Vector3 ua3_cct_position(ulong controller);
+        [LibraryImport(Library)] internal static partial Vector3 ua3_cct_position(ulong controller);
         [LibraryImport(Library)] internal static partial int ua3_cct_move(ulong controller, Vector3 displacement, float minDistance, float elapsedTime, int overlapRecovery);
         [LibraryImport(Library)] internal static partial int ua3_cct_hits(ulong controller, ControllerHit* output, int capacity);
 

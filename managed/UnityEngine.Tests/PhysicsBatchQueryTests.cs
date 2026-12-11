@@ -371,5 +371,240 @@ namespace UnityEngine.Tests
             Assert.Equal(new List<Collider> { local }, Hits(results, 0, 2));
             Assert.Equal(new List<Collider> { shared }, Hits(results, 1, 2));
         }
+
+        [Fact]
+        public void ParallelBatchRaycastOverlapAndClosestPointStress()
+        {
+            const int targetCount = 16;
+            const int batchSize = 128;
+            var basePos = Origin + new Vector3(0f, 0f, 300f);
+            var targets = new Collider[targetCount];
+            for (int i = 0; i < targetCount; i++)
+            {
+                targets[i] = Box("StressBox" + i, basePos + new Vector3(i * 4f, 0f, 0f));
+            }
+            var all = Mask(Physics.AllLayers);
+
+            var rayCommands = Native<RaycastCommand>(batchSize);
+            var rayResults = Native<RaycastHit>(batchSize);
+            var overlapCommands = Native<OverlapSphereCommand>(batchSize);
+            var overlapResults = Native<ColliderHit>(batchSize);
+            var spherecastCommands = Native<SpherecastCommand>(batchSize);
+            var spherecastResults = Native<RaycastHit>(batchSize);
+            var closestCommands = Native<ClosestPointCommand>(batchSize);
+            var closestResults = Native<Vector3>(batchSize);
+
+            for (int i = 0; i < batchSize; i++)
+            {
+                var box = targets[i % targetCount];
+                var center = box.transform.position;
+                rayCommands[i] = new RaycastCommand(center + Vector3.up * 5f, Vector3.down, all, 10f);
+                overlapCommands[i] = new OverlapSphereCommand(center, 0.75f, all);
+                spherecastCommands[i] = new SpherecastCommand(center + Vector3.up * 5f, 0.25f, Vector3.down, all, 10f);
+                closestCommands[i] = new ClosestPointCommand(center + Vector3.right * 3f, box, center, Quaternion.identity, Vector3.one);
+            }
+
+            // Schedule all four batch query families concurrently so worker threads hammer PhysX queries in parallel.
+            var hRay = RaycastCommand.ScheduleBatch(rayCommands, rayResults, 1, 1);
+            var hOverlap = OverlapSphereCommand.ScheduleBatch(overlapCommands, overlapResults, 1, 1);
+            var hSweep = SpherecastCommand.ScheduleBatch(spherecastCommands, spherecastResults, 1, 1);
+            var hClosest = ClosestPointCommand.ScheduleBatch(closestCommands, closestResults, 1);
+            JobHandle.CombineDependencies(hRay, hOverlap, hSweep).Complete();
+            hClosest.Complete();
+
+            for (int i = 0; i < batchSize; i++)
+            {
+                var expected = targets[i % targetCount];
+                var center = expected.transform.position;
+                Assert.Equal(expected, rayResults[i].collider);
+                Assert.Equal(expected, overlapResults[i].collider);
+                Assert.Equal(expected, spherecastResults[i].collider);
+                Assert.Equal(center + Vector3.right * 0.5f, closestResults[i]);
+            }
+        }
+
+        [Fact]
+        public unsafe void ConcurrentQueriesAcrossThreadsAndLocalSceneMutationsDoNotRace()
+        {
+            var sceneDef = new Unbound.Box3D.B3.SceneDef
+            {
+                SolverType = 0,
+                FrictionType = 0,
+                ContactPairsMode = 0,
+                EnableEnhancedDeterminism = 0,
+                EnablePcm = 1,
+                ImprovedPatchFriction = 0,
+                CcdDiscreteDynamicTargets = 0,
+                DeferIdleScene = 0,
+            };
+            uint world = Unbound.Box3D.B3.ua3_world_create(new Vector3(0f, -9.81f, 0f), 2f, 0f, 1, in sceneDef);
+            Assert.NotEqual(0u, world);
+            try
+            {
+                var staticBodyDef = new Unbound.Box3D.B3.BodyDef
+                {
+                    Type = (int)Unbound.Box3D.B3.BodyType.Static,
+                    Position = Vector3.zero,
+                    Rotation = Quaternion.identity,
+                    GravityScale = 1f,
+                    EnableSleep = 1,
+                    IsAwake = 1,
+                };
+                ulong staticBody = Unbound.Box3D.B3.ua3_body_create(world, in staticBodyDef);
+                Assert.NotEqual(0UL, staticBody);
+                var shapeDef = new Unbound.Box3D.B3.ShapeDef
+                {
+                    Density = 1f,
+                    Friction = 0.6f,
+                    StaticFriction = 0.6f,
+                    Restitution = 0f,
+                    CategoryBits = 1UL,
+                    MaskBits = ~0UL,
+                };
+                ulong targetShape = Unbound.Box3D.B3.ua3_shape_box(staticBody, in shapeDef, Vector3.zero, Quaternion.identity, new Vector3(1f, 1f, 1f));
+                Assert.NotEqual(0UL, targetShape);
+
+                const int readerThreads = 4;
+                const int iterations = 250;
+                var exceptions = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+                var start = new System.Threading.ManualResetEventSlim(false);
+                var threads = new System.Threading.Thread[readerThreads + 2];
+
+                for (int t = 0; t < readerThreads; t++)
+                {
+                    threads[t] = new System.Threading.Thread(() =>
+                    {
+                        start.Wait();
+                        try
+                        {
+                            Unbound.Box3D.B3.Hit hit;
+                            ulong overlapShape;
+                            for (int i = 0; i < iterations; i++)
+                            {
+                                int rayCount = Unbound.Box3D.B3.ua3_raycast(
+                                    world,
+                                    new Vector3(0f, 5f, 0f),
+                                    new Vector3(0f, -10f, 0f),
+                                    1UL,
+                                    0,
+                                    1,
+                                    &hit,
+                                    1);
+                                Assert.Equal(1, rayCount);
+                                Assert.Equal(targetShape, hit.Shape);
+
+                                int sweepCount = Unbound.Box3D.B3.ua3_shapecast(
+                                    world,
+                                    (int)Unbound.Box3D.B3.Proxy.Sphere,
+                                    new Vector3(0f, 5f, 0f),
+                                    Vector3.zero,
+                                    Quaternion.identity,
+                                    0.25f,
+                                    new Vector3(0f, -10f, 0f),
+                                    1UL,
+                                    0,
+                                    1,
+                                    &hit,
+                                    1);
+                                Assert.Equal(1, sweepCount);
+                                Assert.Equal(targetShape, hit.Shape);
+
+                                int overlapCount = Unbound.Box3D.B3.ua3_overlap(
+                                    world,
+                                    (int)Unbound.Box3D.B3.Proxy.Sphere,
+                                    Vector3.zero,
+                                    Vector3.zero,
+                                    Quaternion.identity,
+                                    0.5f,
+                                    1UL,
+                                    0,
+                                    &overlapShape,
+                                    1);
+                                Assert.Equal(1, overlapCount);
+                                Assert.Equal(targetShape, overlapShape);
+
+                                Unbound.Box3D.B3.ua3_body_get_transform(staticBody, out var pos, out _);
+                                Assert.Equal(Vector3.zero, pos);
+                                var closest = Unbound.Box3D.B3.ua3_shape_closest_point(targetShape, new Vector3(3f, 0f, 0f));
+                                Assert.Equal(new Vector3(1f, 0f, 0f), closest);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            exceptions.Enqueue(ex);
+                        }
+                    });
+                    threads[t].Start();
+                }
+
+                // Concurrently step the PhysX world while queries run in parallel.
+                threads[readerThreads] = new System.Threading.Thread(() =>
+                {
+                    start.Wait();
+                    try
+                    {
+                        for (int i = 0; i < 60; i++)
+                        {
+                            Unbound.Box3D.B3.ua3_world_step(world, 1f / 60f, 1);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        exceptions.Enqueue(ex);
+                    }
+                });
+                threads[readerThreads].Start();
+
+                // Concurrently create and destroy bodies/shapes on another layer to exercise s_stateMutex unique locks.
+                threads[readerThreads + 1] = new System.Threading.Thread(() =>
+                {
+                    start.Wait();
+                    try
+                    {
+                        var dynDef = new Unbound.Box3D.B3.BodyDef
+                        {
+                            Type = (int)Unbound.Box3D.B3.BodyType.Dynamic,
+                            Position = new Vector3(50f, 10f, 0f),
+                            Rotation = Quaternion.identity,
+                            GravityScale = 1f,
+                            EnableSleep = 1,
+                            IsAwake = 1,
+                        };
+                        var dynShapeDef = new Unbound.Box3D.B3.ShapeDef
+                        {
+                            Density = 1f,
+                            Friction = 0.5f,
+                            StaticFriction = 0.5f,
+                            Restitution = 0.1f,
+                            CategoryBits = 2UL,
+                            MaskBits = 2UL,
+                        };
+                        for (int i = 0; i < 80; i++)
+                        {
+                            ulong b = Unbound.Box3D.B3.ua3_body_create(world, in dynDef);
+                            Assert.NotEqual(0UL, b);
+                            ulong s = Unbound.Box3D.B3.ua3_shape_box(b, in dynShapeDef, Vector3.zero, Quaternion.identity, new Vector3(0.5f, 0.5f, 0.5f));
+                            Assert.NotEqual(0UL, s);
+                            Unbound.Box3D.B3.ua3_body_set_transform(b, new Vector3(50f + i * 0.1f, 10f, 0f), Quaternion.identity);
+                            Unbound.Box3D.B3.ua3_shape_destroy(s, 0);
+                            Unbound.Box3D.B3.ua3_body_destroy(b);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        exceptions.Enqueue(ex);
+                    }
+                });
+                threads[readerThreads + 1].Start();
+
+                start.Set();
+                foreach (var thread in threads) thread.Join();
+                Assert.Empty(exceptions);
+            }
+            finally
+            {
+                Unbound.Box3D.B3.ua3_world_destroy(world);
+            }
+        }
     }
 }
