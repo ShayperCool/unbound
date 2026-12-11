@@ -3928,48 +3928,6 @@ fn is_test_or_editor_assembly(name: &str) -> bool {
         || lower.ends_with(".testframework")
 }
 
-/// Computes the transitive set of script assemblies that are Editor/test assemblies or depend on
-/// one (e.g. `Unity.PerformanceTesting`, `Unity.InputSystem.TestFramework`), so NativeAOT never
-/// references an assembly whose `UnityEngine.TestRunner` / `nunit.framework` dependency is absent.
-fn collect_excluded_test_or_editor_assemblies(
-    assemblies: &[unbound_project::ScriptAssembly],
-) -> BTreeSet<String> {
-    let mut excluded: BTreeSet<String> = BTreeSet::new();
-    for asm in assemblies {
-        let plugin_is_test = asm.plugins.iter().any(|p| {
-            p.file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(is_test_or_editor_assembly)
-        });
-        let ref_is_test = asm.references.iter().any(|r| is_test_or_editor_assembly(r));
-        if asm.editor_only || is_test_or_editor_assembly(&asm.name) || plugin_is_test || ref_is_test
-        {
-            excluded.insert(asm.name.to_ascii_lowercase());
-        }
-    }
-    loop {
-        let mut changed = false;
-        for asm in assemblies {
-            let key = asm.name.to_ascii_lowercase();
-            if excluded.contains(&key) {
-                continue;
-            }
-            if asm
-                .references
-                .iter()
-                .any(|r| excluded.contains(&r.to_ascii_lowercase()))
-            {
-                excluded.insert(key);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    excluded
-}
-
 fn collect_referenced_script_guids(project_root: &Path, scenes_out_dir: &Path) -> BTreeSet<String> {
     let mut guids = BTreeSet::new();
     let mut scan_yaml = |text: &str| {
@@ -4059,11 +4017,16 @@ fn compile_ios_scripts(
 ) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "iOS", &plugins)?;
-    let excluded_assemblies = collect_excluded_test_or_editor_assemblies(&graph.assemblies);
+    let editor_only_assemblies: BTreeSet<String> = graph
+        .assemblies
+        .iter()
+        .filter(|a| a.editor_only)
+        .map(|a| a.name.to_ascii_lowercase())
+        .collect();
     let is_excluded_asm = |name: &str| {
         let simple = name.strip_suffix(".dll").unwrap_or(name);
         is_test_or_editor_assembly(simple)
-            || excluded_assemblies.contains(&simple.to_ascii_lowercase())
+            || editor_only_assemblies.contains(&simple.to_ascii_lowercase())
     };
     let mut result = IosCompiledManaged::default();
     result.link_rules = scan_unity_link_xml(&project.root, &project.packages)?;
