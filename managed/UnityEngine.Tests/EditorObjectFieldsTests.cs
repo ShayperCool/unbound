@@ -304,6 +304,7 @@ namespace UnityEngine.Tests
             {
                 ProjectInfo.ProjectPath = before;
                 Unbound.Runtime.SettingsAssets.Reset();
+                AssetDatabase.Invalidate();
                 Object.DestroyImmediate(asset);
                 System.IO.Directory.Delete(project, true);
             }

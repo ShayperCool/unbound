@@ -839,6 +839,7 @@ namespace UnityEngine.Tests
             loadedFile.Objects[2800000] = loadedTex;
             Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(loadedFile);
             var streaming = Streaming(64);
+            UnityEditor.AssetDatabase.Invalidate();
             try
             {
                 Assert.False(Unbound.Runtime.Native.IsReady);
