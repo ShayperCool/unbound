@@ -2408,11 +2408,16 @@ fn compile_android_scripts_and_facades(
             }
 
             fs::create_dir_all(game_out_dir)?;
-            let excluded_assemblies = collect_excluded_player_assemblies(&graph.assemblies);
+            let editor_only_assemblies: BTreeSet<String> = graph
+                .assemblies
+                .iter()
+                .filter(|a| a.editor_only)
+                .map(|a| a.name.to_ascii_lowercase())
+                .collect();
             for asm in &response.assemblies {
                 let simple = asm.name.trim_end_matches(".dll");
                 if is_excluded_player_assembly(simple)
-                    || excluded_assemblies.contains(&simple.to_ascii_lowercase())
+                    || editor_only_assemblies.contains(&simple.to_ascii_lowercase())
                 {
                     continue;
                 }
@@ -2742,51 +2747,6 @@ fn is_excluded_player_assembly(name: &str) -> bool {
         || lower.starts_with("unityeditor")
 }
 
-fn collect_excluded_player_assemblies(
-    assemblies: &[unbound_project::ScriptAssembly],
-) -> BTreeSet<String> {
-    let mut excluded = BTreeSet::new();
-    for asm in assemblies {
-        let plugin_is_test = asm.plugins.iter().any(|p| {
-            p.file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(is_excluded_player_assembly)
-        });
-        let ref_is_test = asm
-            .references
-            .iter()
-            .any(|r| is_excluded_player_assembly(r));
-        if asm.editor_only
-            || is_excluded_player_assembly(&asm.name)
-            || plugin_is_test
-            || ref_is_test
-        {
-            excluded.insert(asm.name.to_ascii_lowercase());
-        }
-    }
-    loop {
-        let mut changed = false;
-        for asm in assemblies {
-            let key = asm.name.to_ascii_lowercase();
-            if excluded.contains(&key) {
-                continue;
-            }
-            if asm
-                .references
-                .iter()
-                .any(|r| excluded.contains(&r.to_ascii_lowercase()))
-            {
-                excluded.insert(key);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    excluded
-}
-
 /// Imports reachable `.fbx`/`.obj` models on the host into compact `.umesh` binary blobs
 /// (binary-encoded Unity documents + LZ4-compressed mesh JSON) cached by content hash under
 /// `Library/Unbound/android-model-cache/`. Replaces the raw model files in `unbound_assets` so
@@ -3031,7 +2991,7 @@ fn compress_android_textures(
     if mode == AndroidTextureCompression::None {
         return Ok(());
     }
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 2;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 3;
 
     struct TexJob {
         index: usize,
@@ -3051,7 +3011,10 @@ fn compress_android_textures(
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif") {
+        if !matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "tif" | "tiff" | "psd"
+        ) {
             continue;
         }
         let source_path = resolve_unity_source_path(project, &entry.unity_path);
