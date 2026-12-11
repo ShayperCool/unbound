@@ -28,8 +28,42 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
         "bundle-open" => open_bundle_request(request),
         "bundle-close" => close_bundle_request(request),
         "bundle-cache-form" => bundle_cache_form_request(request),
+        "model-mesh" => model_mesh_request(request),
+        "model-messages" => Ok("[]".to_string()),
+        "upload-model-mesh" => Ok("{}".to_string()),
         other => bail!("unsupported iOS native call '{other}'"),
     }
+}
+
+fn model_mesh_request(request: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        guid: String,
+        #[serde(default)]
+        index: usize,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let guid = r.guid.trim().to_ascii_lowercase();
+    if guid.is_empty()
+        || !guid
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
+    {
+        bail!("invalid model-mesh guid");
+    }
+    let data_dir = crate::gfx::bundle_data_dir();
+    let path = data_dir
+        .join("unbound/assets/models")
+        .join(format!("{guid}.umdl"));
+    let json_bytes =
+        unbound_bundle::umesh::read_mesh_json_from_file(&path, r.index).with_context(|| {
+            format!(
+                "reading model-mesh {guid}[{}] from {}",
+                r.index,
+                path.display()
+            )
+        })?;
+    String::from_utf8(json_bytes).context("model-mesh payload is not valid UTF-8")
 }
 
 /// Opens an AssetBundle from bytes with optional CRC verification.
@@ -102,9 +136,20 @@ pub fn read_stream_slice(
     Ok(slice.to_vec())
 }
 
-/// Decodes a serialized file inside a loaded AssetBundle into `YBinary` encoded documents.
-/// `key` may be either `"bundle:<id>/<file>"` or `"<id>/<file>"`.
+/// Decodes a serialized file inside a loaded AssetBundle (or a packed `.umdl` model container
+/// when `key` begins with `"umdl:"`) into `YBinary` encoded documents.
+/// `key` may be `"umdl:<rel_path>"`, `"bundle:<id>/<file>"`, or `"<id>/<file>"`.
 pub fn load_documents(key: &str) -> Result<Vec<u8>> {
+    if let Some(rel) = key.strip_prefix("umdl:") {
+        let clean = rel.trim_start_matches('/');
+        if clean.contains("..") {
+            bail!("invalid umdl path");
+        }
+        let data_dir = crate::gfx::bundle_data_dir();
+        let path = data_dir.join("unbound").join(clean);
+        return unbound_bundle::umesh::read_docs_blob_from_file(&path)
+            .with_context(|| format!("reading packed model documents from {}", path.display()));
+    }
     let trimmed = key.strip_prefix("bundle:").unwrap_or(key);
     let (id_str, file) = trimmed
         .split_once('/')

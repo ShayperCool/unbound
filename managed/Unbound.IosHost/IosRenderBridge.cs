@@ -1376,10 +1376,10 @@ namespace Unbound.IosHost
 
             s_OpaqueDraws.Clear();
             s_TransparentDraws.Clear();
+            s_SkinnedBatchScratch.Clear();
             int seq = 0;
 
             // Pre-skin visible SkinnedMeshRenderers in one zero-alloc batch before geometry emission.
-            s_SkinnedBatchScratch.Clear();
             for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
             {
                 if (s_ActiveRenderers[ri] is not SkinnedMeshRenderer smr) continue;

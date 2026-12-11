@@ -124,7 +124,6 @@ namespace Unbound.IosHost
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
             AssetDatabaseRuntime.Importers["font"] = ImportPackedFont;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
-            AssetDatabaseRuntime.Importers["model"] = ImportPackedModel;
             AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
 
             // Seed standard Unity built-in extra shader IDs (`0000000000000000f000000000000000`).
@@ -217,6 +216,9 @@ namespace Unbound.IosHost
                 || name.StartsWith("Unlit/", StringComparison.Ordinal)
                 || name.StartsWith("Mobile/", StringComparison.Ordinal)
                 || name.StartsWith("Legacy Shaders/", StringComparison.Ordinal)
+                || name.StartsWith("Universal Render Pipeline/", StringComparison.Ordinal)
+                || name.StartsWith("Shader Graphs/", StringComparison.Ordinal)
+                || name.StartsWith("Skybox/", StringComparison.Ordinal)
                 || name.StartsWith("Custom/", StringComparison.Ordinal)
                 || name.StartsWith("CustomShaders/", StringComparison.Ordinal)
                 || name == "Standard";
@@ -658,7 +660,8 @@ namespace Unbound.IosHost
         {
             if (method != "bundle-open" && method != "bundle-close" && method != "bundle-cache-form"
                 && method != "audio-settings" && method != "audio-load-clip" && method != "audio-unload-clip"
-                && method != "audio-reset")
+                && method != "audio-reset"
+                && method != "model-mesh" && method != "model-messages" && method != "upload-model-mesh")
                 return null;
 
             byte[] mBytes = Encoding.UTF8.GetBytes(method);
@@ -712,6 +715,9 @@ namespace Unbound.IosHost
 
             if (string.IsNullOrEmpty(docRel))
                 return null;
+
+            if (docRel.EndsWith(".umdl", StringComparison.OrdinalIgnoreCase))
+                return LoadBundleDocuments("umdl:" + docRel);
 
             string fullPath = ResolveUnboundFile(docRel);
             if (!File.Exists(fullPath))
@@ -903,23 +909,6 @@ namespace Unbound.IosHost
             }
             var file = new LoadedFile { MainObject = clip };
             file.Objects[8300000] = clip;
-            return file;
-        }
-
-        static LoadedFile ImportPackedModel(AssetDatabaseRuntime.AssetInfo info)
-        {
-            var meshes = IosRenderBridge.ResolveAllMeshesForGuid(info.Guid);
-            if (meshes.Count == 0) return null;
-            var file = new LoadedFile { MainObject = meshes[0].Mesh };
-            for (int i = 0; i < meshes.Count; i++)
-            {
-                var (fid, mesh) = meshes[i];
-                if (mesh == null) continue;
-                mesh.IsPersistentAsset = true;
-                file.Objects[fid] = mesh;
-            }
-            if (!file.Objects.ContainsKey(4300000))
-                file.Objects[4300000] = meshes[0].Mesh;
             return file;
         }
 

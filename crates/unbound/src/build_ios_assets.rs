@@ -564,6 +564,7 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
     let mesh_out = assets_out.join("meshes");
+    let models_out = assets_out.join("models");
     let docs_out = unbound_data_dir.join("docs");
     let raw_out = unbound_data_dir.join("raw");
     let fonts_out = unbound_data_dir.join("fonts");
@@ -572,12 +573,15 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
     let shaders_out = unbound_data_dir.join("shaders");
     fs::create_dir_all(&tex_out)?;
     fs::create_dir_all(&mesh_out)?;
+    fs::create_dir_all(&models_out)?;
     fs::create_dir_all(&docs_out)?;
     fs::create_dir_all(&raw_out)?;
     fs::create_dir_all(&fonts_out)?;
     fs::create_dir_all(&audio_out)?;
     fs::create_dir_all(&scenes_out)?;
     fs::create_dir_all(&shaders_out)?;
+
+    let asset_db = project.asset_db();
 
     let mut index = PackedIosAssetIndex::default();
     let mut res_index = PackedIosResourcesIndex::default();
@@ -652,7 +656,7 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
         }
 
         let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str);
-        let main_file_id = meta_val
+        let mut main_file_id = meta_val
             .get("mainObjectFileID")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
@@ -698,19 +702,32 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
             } else {
                 packed_kind = Some("texture");
             }
-        } else if ext == "obj" || ext == "fbx" {
-            if let Err(err) = pack_single_model(
+        } else if matches!(
+            ext.as_str(),
+            "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
+        ) {
+            match pack_single_model(
                 path,
                 &guid,
+                &rel_str,
                 &meta_val,
                 &project.version,
+                &asset_db,
                 &mesh_out,
+                &models_out,
                 &mut index,
                 &mut summary,
             ) {
-                tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
-            } else {
-                packed_kind = Some("model");
+                Err(err) => {
+                    tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
+                }
+                Ok((model_main_fid, model_doc_rel)) => {
+                    if model_main_fid != 0 {
+                        main_file_id = model_main_fid;
+                    }
+                    doc_rel = model_doc_rel;
+                    packed_kind = Some("model");
+                }
             }
         } else if ext == "mat" {
             if let Ok(mat) = parse_unity_material(path) {
@@ -943,12 +960,41 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
         {
-            if !entry
+            let ext_lower = entry
                 .path()
                 .extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("shader"))
-            {
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext_lower == "shadergraph" {
+                let stem = entry
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Graph");
+                let name = format!("Shader Graphs/{stem}");
+                shader_names.insert(name.clone());
+                if let Ok(text) = fs::read_to_string(entry.path()) {
+                    let is_unlit = text.contains("UniversalUnlitSubTarget")
+                        && !text.contains("UniversalLitSubTarget");
+                    let synth = if is_unlit {
+                        format!("Shader \"{name}\" {{ SubShader {{ Lighting Off Pass {{}} }} }}")
+                    } else {
+                        format!(
+                            "Shader \"{name}\" {{ SubShader {{ Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} }} }} }}"
+                        )
+                    };
+                    shader_headers.entry(name.clone()).or_insert(synth);
+                }
+                let meta_path = PathBuf::from(format!("{}.meta", entry.path().display()));
+                if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                    && let Some(guid) = extract_meta_guid(&meta_text)
+                {
+                    shader_guids.insert(guid, name);
+                }
+                continue;
+            }
+            if ext_lower != "shader" {
                 continue;
             }
             if let Ok(text) = fs::read_to_string(entry.path()) {
@@ -1509,15 +1555,19 @@ pub fn encode_utex(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_single_model(
     path: &Path,
     guid: &str,
+    unity_rel_path: &str,
     meta_val: &unbound_yaml::Value,
     unity_version: &unbound_compat::UnityVersion,
+    asset_db: &unbound_project::AssetDb,
     mesh_out: &Path,
+    models_out: &Path,
     index: &mut PackedIosAssetIndex,
     summary: &mut IosAssetPackSummary,
-) -> Result<()> {
+) -> Result<(i64, String)> {
     let bytes = fs::read(path)?;
     let mtl = unbound_compat::MtlRules::of(unity_version);
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
@@ -1589,7 +1639,38 @@ fn pack_single_model(
         index.mesh_by_guid.entry(guid.to_string()).or_insert(key);
         summary.mesh_count += 1;
     }
-    Ok(())
+
+    // Also emit the full `unbound_bundle::umesh` (`.umdl`) container with FBX/OBJ prefab
+    // hierarchy, submeshes, skinning bone weights/bindposes, AnimationClips, and Avatars so
+    // `Unbound.IosHost` instantiates animated 3D models identically to Android and desktop.
+    let mut main_file_id = 0i64;
+    let mut doc_rel = String::new();
+    if let Some(parsed_guid) = unbound_yaml::Guid::parse(guid) {
+        let docs =
+            unbound_runtime::models::documents(parsed_guid, unity_rel_path, &imported, asset_db);
+        if !docs.is_empty() {
+            main_file_id = docs
+                .iter()
+                .find(|d| d.class_id == 1)
+                .or_else(|| docs.first())
+                .map(|d| d.file_id)
+                .unwrap_or(919132149155446097);
+            let docs_blob = unbound_scene::encode_documents(&docs);
+            let mut mesh_jsons = Vec::with_capacity(imported.meshes.len());
+            for mesh in &imported.meshes {
+                let mut j = unbound_runtime::models::mesh_json(mesh);
+                j["readable"] = serde_json::Value::Bool(imported.settings.is_readable);
+                mesh_jsons.push(serde_json::to_vec(&j)?);
+            }
+            let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_jsons)?;
+            let umdl_name = format!("{guid}.umdl");
+            fs::write(models_out.join(&umdl_name), encoded)?;
+            doc_rel = format!("assets/models/{umdl_name}");
+            summary.packed_doc_count += 1;
+        }
+    }
+
+    Ok((main_file_id, doc_rel))
 }
 
 /// Encodes interleaved vertices (`pos3, normal3, uv2, color4` = 48 bytes/vertex), submesh index
