@@ -296,7 +296,16 @@ pub unsafe extern "C" fn unbound_ios_lifecycle_event(kind: i32, payload: *const 
         )
     };
     if let Some(event) = messages::IosLifecycleEvent::from_code(kind, text) {
-        messages::enqueue_lifecycle_event(event);
+        // Events that pause or terminate the runloop (WillResignActive=2, DidEnterBackground=3,
+        // WillTerminate=5, MemoryWarning=8) must be delivered immediately on the main thread
+        // rather than waiting for the next CADisplayLink frame, which is paused right away.
+        if matches!(kind, 2 | 3 | 5 | 8) && managed::is_booted() {
+            ios_log_info(&format!("lifecycle (immediate) {event:?}"));
+            let (code, payload) = event.to_code_and_payload();
+            managed::dispatch_lifecycle(code, payload);
+        } else {
+            messages::enqueue_lifecycle_event(event);
+        }
     }
 }
 
@@ -432,6 +441,23 @@ pub extern "C" fn unbound_ios_update_display_metrics(
         orientation,
         low_power_mode,
     );
+}
+
+/// Updates cached iOS display cutout rects (`Screen.cutouts`) in Unity bottom-left pixel coordinates.
+///
+/// # Safety
+/// When `count > 0`, `cutouts` must point to `count` valid `IosCutoutRect` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_set_cutouts(
+    cutouts: *const managed::IosCutoutRect,
+    count: i32,
+) {
+    if cutouts.is_null() || count <= 0 {
+        managed::set_cutouts(&[]);
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(cutouts, count as usize) };
+    managed::set_cutouts(slice);
 }
 
 /// Updates the active iOS touch snapshot from `UnityMetalView`.

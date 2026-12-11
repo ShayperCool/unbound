@@ -22,6 +22,8 @@ pub struct IosDeviceMetrics {
     pub safe_area_width: f32,
     pub safe_area_height: f32,
     pub screen_orientation: i32,
+    pub cutouts: *const IosCutoutRect,
+    pub cutout_count: i32,
 }
 
 /// Blittable single touch point matching `Unbound.IosHost.IosTouchPoint`.
@@ -60,6 +62,8 @@ pub struct IosFrameState {
     pub low_power_mode: i32,
     pub touches: *const IosTouchPoint,
     pub touch_count: i32,
+    pub cutouts: *const IosCutoutRect,
+    pub cutout_count: i32,
 }
 
 pub type ManagedBootFn = unsafe extern "C" fn(
@@ -86,7 +90,134 @@ pub struct IosManagedHooks {
     pub shutdown: Option<ManagedShutdownFn>,
 }
 
-#[derive(Debug, Clone)]
+pub const MAX_IOS_TOUCHES: usize = 16;
+pub const MAX_IOS_CUTOUTS: usize = 4;
+
+/// A display cutout rectangle in Unity bottom-left pixel coordinates.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IosCutoutRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Converts UIKit safe-area insets (in points, top-left origin) scaled by `nativeScale` into Unity
+/// bottom-left pixel `safeArea` `[x, y, width, height]` and hardware sensor-housing `cutouts`
+/// (Dynamic Island / notch when a top/left/right inset is >= 44pt; bottom home indicator is excluded).
+pub fn compute_ios_safe_area_and_cutouts(
+    screen_w: i32,
+    screen_h: i32,
+    inset_left_pt: f32,
+    inset_top_pt: f32,
+    inset_right_pt: f32,
+    inset_bottom_pt: f32,
+    scale: f32,
+) -> ([f32; 4], [IosCutoutRect; MAX_IOS_CUTOUTS], usize) {
+    let w = screen_w.max(1) as f32;
+    let h = screen_h.max(1) as f32;
+    let s = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    let left_pt = if inset_left_pt.is_finite() {
+        inset_left_pt.max(0.0)
+    } else {
+        0.0
+    };
+    let top_pt = if inset_top_pt.is_finite() {
+        inset_top_pt.max(0.0)
+    } else {
+        0.0
+    };
+    let right_pt = if inset_right_pt.is_finite() {
+        inset_right_pt.max(0.0)
+    } else {
+        0.0
+    };
+    let bottom_pt = if inset_bottom_pt.is_finite() {
+        inset_bottom_pt.max(0.0)
+    } else {
+        0.0
+    };
+
+    let left_px = (left_pt * s).clamp(0.0, w);
+    let right_px = (right_pt * s).clamp(0.0, w);
+    let top_px = (top_pt * s).clamp(0.0, h);
+    let bottom_px = (bottom_pt * s).clamp(0.0, h);
+    let safe_w = (w - left_px - right_px).max(0.0);
+    let safe_h = (h - top_px - bottom_px).max(0.0);
+    let safe_area = if safe_w > 0.0 && safe_h > 0.0 {
+        [left_px, bottom_px, safe_w, safe_h]
+    } else {
+        [0.0, 0.0, w, h]
+    };
+
+    const CUTOUT_THRESHOLD_PT: f32 = 44.0;
+    let mut cutouts = [IosCutoutRect::default(); MAX_IOS_CUTOUTS];
+    let mut count = 0usize;
+    if top_pt >= CUTOUT_THRESHOLD_PT && top_px > 0.0 && count < MAX_IOS_CUTOUTS {
+        cutouts[count] = IosCutoutRect {
+            x: 0.0,
+            y: (h - top_px).max(0.0),
+            width: w,
+            height: top_px,
+        };
+        count += 1;
+    }
+    if left_pt >= CUTOUT_THRESHOLD_PT && left_px > 0.0 && count < MAX_IOS_CUTOUTS {
+        cutouts[count] = IosCutoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: left_px,
+            height: h,
+        };
+        count += 1;
+    }
+    if right_pt >= CUTOUT_THRESHOLD_PT && right_px > 0.0 && count < MAX_IOS_CUTOUTS {
+        cutouts[count] = IosCutoutRect {
+            x: (w - right_px).max(0.0),
+            y: 0.0,
+            width: right_px,
+            height: h,
+        };
+        count += 1;
+    }
+    (safe_area, cutouts, count)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TouchFrame {
+    points: [IosTouchPoint; MAX_IOS_TOUCHES],
+    count: usize,
+}
+
+impl Default for TouchFrame {
+    fn default() -> Self {
+        Self {
+            points: [IosTouchPoint::default(); MAX_IOS_TOUCHES],
+            count: 0,
+        }
+    }
+}
+
+impl TouchFrame {
+    fn from_slice(touches: &[IosTouchPoint]) -> Self {
+        let mut frame = Self::default();
+        let n = touches.len().min(MAX_IOS_TOUCHES);
+        frame.points[..n].copy_from_slice(&touches[..n]);
+        frame.count = n;
+        frame
+    }
+
+    fn as_slice(&self) -> &[IosTouchPoint] {
+        &self.points[..self.count]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct FrameSnapshot {
     screen_width: i32,
     screen_height: i32,
@@ -97,7 +228,9 @@ struct FrameSnapshot {
     safe_area_height: f32,
     screen_orientation: i32,
     low_power_mode: i32,
-    touches: Vec<IosTouchPoint>,
+    touches: TouchFrame,
+    cutouts: [IosCutoutRect; MAX_IOS_CUTOUTS],
+    cutout_count: usize,
 }
 
 impl Default for FrameSnapshot {
@@ -112,7 +245,9 @@ impl Default for FrameSnapshot {
             safe_area_height: 2556.0,
             screen_orientation: 1, // Portrait
             low_power_mode: 0,
-            touches: Vec::new(),
+            touches: TouchFrame::default(),
+            cutouts: [IosCutoutRect::default(); MAX_IOS_CUTOUTS],
+            cutout_count: 0,
         }
     }
 }
@@ -122,7 +257,7 @@ struct ManagedBridgeState {
     booted: bool,
     native_log_sink: Option<NativeLogSinkFn>,
     snapshot: FrameSnapshot,
-    pending_touch_frames: VecDeque<Vec<IosTouchPoint>>,
+    pending_touch_frames: VecDeque<TouchFrame>,
 }
 
 impl Default for ManagedBridgeState {
@@ -132,7 +267,7 @@ impl Default for ManagedBridgeState {
             booted: false,
             native_log_sink: None,
             snapshot: FrameSnapshot::default(),
-            pending_touch_frames: VecDeque::new(),
+            pending_touch_frames: VecDeque::with_capacity(8),
         }
     }
 }
@@ -265,33 +400,58 @@ pub fn update_display_metrics(
     state.snapshot.low_power_mode = low_power_mode;
 }
 
-/// Queues or updates the active touches snapshot.
+/// Updates cached iOS display cutout rectangles (Unity bottom-left pixels) from `UnityAppController`.
+pub fn set_cutouts(cutouts: &[IosCutoutRect]) {
+    let mut state = bridge()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let n = cutouts.len().min(MAX_IOS_CUTOUTS);
+    state.snapshot.cutouts[..n].copy_from_slice(&cutouts[..n]);
+    state.snapshot.cutout_count = n;
+}
+
+/// Queues or updates the active touches snapshot without heap allocations.
 ///
 /// If UIKit delivers both `Began` (0) and `Ended`/`Canceled` (3/4) before the next `CADisplayLink`
 /// tick (common for fast taps), both snapshots are queued in order so Unity's `EventSystem` always
 /// observes `TouchPhase.Began` on one frame and `TouchPhase.Ended` on the next frame.
+/// Coalesced intermediate `Moved` snapshots accumulate `delta_x`/`delta_y` per `finger_id`.
 pub fn set_touches(touches: &[IosTouchPoint]) {
     let mut state = bridge()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let incoming = TouchFrame::from_slice(touches);
     let has_edge = |list: &[IosTouchPoint]| {
         list.iter()
             .any(|t| t.phase == 0 || t.phase == 3 || t.phase == 4)
     };
     let push_new = match state.pending_touch_frames.back() {
-        Some(last) => (has_edge(last) || has_edge(touches)) && state.pending_touch_frames.len() < 8,
+        Some(last) => {
+            (has_edge(last.as_slice()) || has_edge(incoming.as_slice()))
+                && state.pending_touch_frames.len() < 8
+        }
         None => true,
     };
     if push_new {
-        state.pending_touch_frames.push_back(touches.to_vec());
+        state.pending_touch_frames.push_back(incoming);
     } else if let Some(last) = state.pending_touch_frames.back_mut() {
-        *last = touches.to_vec();
+        let mut merged = incoming;
+        for pt in &mut merged.points[..merged.count] {
+            if let Some(prev) = last.as_slice().iter().find(|p| p.finger_id == pt.finger_id) {
+                pt.delta_x += prev.delta_x;
+                pt.delta_y += prev.delta_y;
+                if pt.phase == 2 && (pt.delta_x != 0.0 || pt.delta_y != 0.0) {
+                    pt.phase = 1;
+                }
+            }
+        }
+        *last = merged;
     }
 }
 
 /// Advances the managed runtime by one frame (`Start`, `FixedUpdate`, `Update`, `Coroutines`, `LateUpdate`).
 pub fn tick_managed(delta_time: f64) -> i32 {
-    let (tick_fn, snapshot) = {
+    let (tick_fn, mut snapshot) = {
         let mut state = bridge()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -302,26 +462,42 @@ pub fn tick_managed(delta_time: f64) -> i32 {
         if let Some(next_touches) = state.pending_touch_frames.pop_front() {
             state.snapshot.touches = next_touches;
         }
-        let snap = state.snapshot.clone();
+        let snap = state.snapshot;
         // Ended (3) and Canceled (4) touches live for a single frame in Unity; Began (0) / Moved (1)
         // transition to Stationary (2) with zero delta on subsequent frames until UIKit sends an update.
-        state
-            .snapshot
-            .touches
-            .retain(|t| t.phase != 3 && t.phase != 4);
-        for t in &mut state.snapshot.touches {
+        let mut write = 0usize;
+        let count = state.snapshot.touches.count;
+        for read in 0..count {
+            let mut t = state.snapshot.touches.points[read];
+            if t.phase == 3 || t.phase == 4 {
+                continue;
+            }
             if t.phase == 0 || t.phase == 1 {
                 t.phase = 2;
                 t.delta_x = 0.0;
                 t.delta_y = 0.0;
             }
+            state.snapshot.touches.points[write] = t;
+            write += 1;
         }
+        state.snapshot.touches.count = write;
         (tick, snap)
     };
 
     let Some(tick) = tick_fn else {
         return 0;
     };
+
+    let dt_f32 = if delta_time > 0.0 && delta_time.is_finite() {
+        delta_time as f32
+    } else {
+        1.0 / 60.0
+    };
+    for t in &mut snapshot.touches.points[..snapshot.touches.count] {
+        if t.delta_time <= 0.0 || !t.delta_time.is_finite() {
+            t.delta_time = dt_f32;
+        }
+    }
 
     let frame = IosFrameState {
         screen_width: snapshot.screen_width,
@@ -333,12 +509,18 @@ pub fn tick_managed(delta_time: f64) -> i32 {
         safe_area_height: snapshot.safe_area_height,
         screen_orientation: snapshot.screen_orientation,
         low_power_mode: snapshot.low_power_mode,
-        touches: if snapshot.touches.is_empty() {
+        touches: if snapshot.touches.count == 0 {
             std::ptr::null()
         } else {
-            snapshot.touches.as_ptr()
+            snapshot.touches.points.as_ptr()
         },
-        touch_count: snapshot.touches.len() as i32,
+        touch_count: snapshot.touches.count as i32,
+        cutouts: if snapshot.cutout_count == 0 {
+            std::ptr::null()
+        } else {
+            snapshot.cutouts.as_ptr()
+        },
+        cutout_count: snapshot.cutout_count as i32,
     };
 
     unsafe { tick(delta_time, &frame) }
@@ -398,7 +580,7 @@ pub fn shutdown_managed() {
         }
         state.booted = false;
         state.pending_touch_frames.clear();
-        state.snapshot.touches.clear();
+        state.snapshot.touches.count = 0;
         state.hooks.shutdown
     };
     if let Some(cb) = shutdown_fn {
@@ -566,6 +748,116 @@ mod tests {
         let phases = OBSERVED_PHASES.lock().unwrap().clone();
         assert_eq!(phases, vec![0, 3, -1]);
 
+        shutdown_managed();
+    }
+
+    #[test]
+    fn ios_safe_area_and_cutouts_dynamic_island_and_non_notched_control() {
+        // iPhone 16 portrait: 1179x2556 @3x, Dynamic Island top=59pt (177px), home indicator bottom=34pt (102px).
+        let (safe, cutouts, count) =
+            compute_ios_safe_area_and_cutouts(1179, 2556, 0.0, 59.0, 0.0, 34.0, 3.0);
+        assert_eq!(safe, [0.0, 102.0, 1179.0, 2556.0 - 177.0 - 102.0]);
+        assert_eq!(count, 1);
+        assert_eq!(
+            cutouts[0],
+            IosCutoutRect {
+                x: 0.0,
+                y: 2556.0 - 177.0,
+                width: 1179.0,
+                height: 177.0,
+            }
+        );
+
+        // iPhone 16 landscape: 2556x1179 @3x, left=59pt, right=59pt, bottom=21pt.
+        let (safe_l, cutouts_l, count_l) =
+            compute_ios_safe_area_and_cutouts(2556, 1179, 59.0, 0.0, 59.0, 21.0, 3.0);
+        assert_eq!(safe_l, [177.0, 63.0, 2556.0 - 354.0, 1179.0 - 63.0]);
+        assert_eq!(count_l, 2);
+        assert_eq!(cutouts_l[0].width, 177.0);
+        assert_eq!(cutouts_l[1].x, 2556.0 - 177.0);
+
+        // Control: non-notched iPad/iPhone SE (top=20pt status bar only) -> 0 cutouts.
+        let (safe_pad, _, count_pad) =
+            compute_ios_safe_area_and_cutouts(1640, 2360, 0.0, 20.0, 0.0, 0.0, 2.0);
+        assert_eq!(safe_pad, [0.0, 0.0, 1640.0, 2320.0]);
+        assert_eq!(count_pad, 0);
+
+        // Edge case: NaN/negative insets & zero scale clamp cleanly without NaN.
+        let (safe_nan, _, count_nan) =
+            compute_ios_safe_area_and_cutouts(1179, 2556, f32::NAN, -10.0, 0.0, f32::NAN, 0.0);
+        assert_eq!(safe_nan, [0.0, 0.0, 1179.0, 2556.0]);
+        assert_eq!(count_nan, 0);
+    }
+
+    static OBSERVED_DELTA_AND_CUTOUTS: Mutex<(f32, f32, i32)> = Mutex::new((0.0, 0.0, 0));
+
+    unsafe extern "C" fn record_delta_and_cutouts(_dt: f64, frame: *const IosFrameState) -> i32 {
+        let f = unsafe { &*frame };
+        let (dx, dy) = if f.touch_count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(f.touches, f.touch_count as usize) };
+            (slice[0].delta_x, slice[0].delta_y)
+        } else {
+            (0.0, 0.0)
+        };
+        *OBSERVED_DELTA_AND_CUTOUTS.lock().unwrap() = (dx, dy, f.cutout_count);
+        0
+    }
+
+    #[test]
+    fn ios_coalesced_moves_accumulate_delta_and_deliver_cutouts() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        register_hooks(IosManagedHooks {
+            boot: Some(fake_boot),
+            tick: Some(record_delta_and_cutouts),
+            send_message: None,
+            lifecycle: None,
+            shutdown: Some(fake_shutdown),
+        });
+        unsafe {
+            assert_eq!(
+                boot_managed(
+                    c"/tmp/Data".as_ptr(),
+                    c"/tmp/Docs".as_ptr(),
+                    c"/tmp/Cache".as_ptr(),
+                    std::ptr::null(),
+                ),
+                0
+            );
+        }
+        set_cutouts(&[IosCutoutRect {
+            x: 0.0,
+            y: 2379.0,
+            width: 1179.0,
+            height: 177.0,
+        }]);
+        // Two Moved snapshots between ticks must accumulate deltas rather than losing the first move.
+        set_touches(&[IosTouchPoint {
+            finger_id: 0,
+            pos_x: 110.0,
+            pos_y: 205.0,
+            raw_pos_x: 100.0,
+            raw_pos_y: 200.0,
+            delta_x: 10.0,
+            delta_y: 5.0,
+            phase: 1,
+            ..Default::default()
+        }]);
+        set_touches(&[IosTouchPoint {
+            finger_id: 0,
+            pos_x: 125.0,
+            pos_y: 220.0,
+            raw_pos_x: 100.0,
+            raw_pos_y: 200.0,
+            delta_x: 15.0,
+            delta_y: 15.0,
+            phase: 1,
+            ..Default::default()
+        }]);
+
+        assert_eq!(tick_managed(1.0 / 60.0), 0);
+        assert_eq!(*OBSERVED_DELTA_AND_CUTOUTS.lock().unwrap(), (25.0, 20.0, 1));
+
+        set_cutouts(&[]);
         shutdown_managed();
     }
 }

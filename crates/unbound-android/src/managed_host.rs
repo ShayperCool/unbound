@@ -4,9 +4,9 @@
 //! `unbound-world`, texture decoding/upload, touch input, and `wgpu` 2D/UI/3D rendering.
 use crate::asset_pack::{AndroidPackManifest, PackedTextureMeta};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Matches `Unbound.Runtime.NativeBuffer` layout.
@@ -405,6 +405,311 @@ pub unsafe extern "C" fn unbound_android_poll_touches(
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_set_target_frame_rate(fps: i32) {
     TARGET_FRAME_RATE.store(fps, Ordering::Relaxed);
+}
+
+// -----------------------------------------------------------------------------
+// Hardware key events (Android Back -> `KeyCode.Escape`), haptics & lifecycle
+// -----------------------------------------------------------------------------
+
+/// Matches `Unbound.AndroidHost.AndroidKeyEvent` C-ABI layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AndroidKeyEvent {
+    pub key_code: i32,
+    pub pressed: i32,
+}
+
+static KEY_QUEUE: OnceLock<Mutex<Vec<AndroidKeyEvent>>> = OnceLock::new();
+static BACK_BUTTON_LEAVES_APP: AtomicBool = AtomicBool::new(false);
+
+pub type AndroidLifecycleCallback =
+    unsafe extern "C" fn(kind: i32, value: i32, payload: *const c_char);
+
+static LIFECYCLE_CALLBACK: Mutex<Option<AndroidLifecycleCallback>> = Mutex::new(None);
+
+fn key_queue() -> &'static Mutex<Vec<AndroidKeyEvent>> {
+    KEY_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(16)))
+}
+
+pub fn push_android_key_event(key_code: i32, pressed: bool) {
+    if key_code <= 0 {
+        return;
+    }
+    if let Ok(mut q) = key_queue().lock() {
+        q.push(AndroidKeyEvent {
+            key_code,
+            pressed: i32::from(pressed),
+        });
+    }
+}
+
+pub fn back_button_leaves_app() -> bool {
+    BACK_BUTTON_LEAVES_APP.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_poll_key_events(
+    out: *mut AndroidKeyEvent,
+    max_count: i32,
+) -> i32 {
+    if out.is_null() || max_count <= 0 {
+        return 0;
+    }
+    let Ok(mut q) = key_queue().lock() else {
+        return 0;
+    };
+    let n = q.len().min(max_count as usize);
+    if n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(q.as_ptr(), out, n);
+        }
+        q.drain(..n);
+    }
+    n as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_set_back_button_leaves_app(leaves: i32) {
+    BACK_BUTTON_LEAVES_APP.store(leaves != 0, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_vibrate() {
+    let _ = crate::jni_bridge::vibrate_device(400);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_register_lifecycle_callback(
+    callback: Option<AndroidLifecycleCallback>,
+) {
+    if let Ok(mut slot) = LIFECYCLE_CALLBACK.lock() {
+        *slot = callback;
+    }
+}
+
+/// Dispatches an Android Activity lifecycle event (`1=Pause`, `2=Focus`, `3=LowMemory`, `4=DeepLink`)
+/// into the registered managed `AndroidEntry.OnLifecycle` callback.
+pub fn dispatch_lifecycle(kind: i32, value: i32, payload: Option<&str>) {
+    let cb = LIFECYCLE_CALLBACK.lock().ok().and_then(|g| *g);
+    let Some(callback) = cb else {
+        return;
+    };
+    match payload.and_then(|s| CString::new(s).ok()) {
+        Some(cstr) => unsafe { callback(kind, value, cstr.as_ptr()) },
+        None => unsafe { callback(kind, value, std::ptr::null()) },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Display metrics (`Screen.safeArea`, `Screen.cutouts`, `Screen.dpi`, `Screen.orientation`)
+// -----------------------------------------------------------------------------
+
+pub const MAX_ANDROID_CUTOUTS: usize = 8;
+
+/// A display cutout rectangle in Unity bottom-left pixel coordinates.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AndroidCutoutRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Blittable display metrics snapshot matching `Unbound.AndroidHost.AndroidDisplayMetrics`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndroidDisplayMetrics {
+    pub version: u64,
+    pub dpi: f32,
+    pub safe_x: f32,
+    pub safe_y: f32,
+    pub safe_width: f32,
+    pub safe_height: f32,
+    pub orientation: i32,
+    pub cutout_count: i32,
+    pub cutouts: [AndroidCutoutRect; MAX_ANDROID_CUTOUTS],
+}
+
+impl Default for AndroidDisplayMetrics {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            dpi: 0.0,
+            safe_x: 0.0,
+            safe_y: 0.0,
+            safe_width: 0.0,
+            safe_height: 0.0,
+            orientation: 0,
+            cutout_count: 0,
+            cutouts: [AndroidCutoutRect::default(); MAX_ANDROID_CUTOUTS],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawAndroidDisplayMetrics {
+    version: u64,
+    dpi: f32,
+    inset_left: i32,
+    inset_top: i32,
+    inset_right: i32,
+    inset_bottom: i32,
+    orientation: i32,
+    cutout_count: usize,
+    raw_cutouts_ltrb: [[i32; 4]; MAX_ANDROID_CUTOUTS],
+}
+
+impl Default for RawAndroidDisplayMetrics {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            dpi: 0.0,
+            inset_left: 0,
+            inset_top: 0,
+            inset_right: 0,
+            inset_bottom: 0,
+            orientation: 0,
+            cutout_count: 0,
+            raw_cutouts_ltrb: [[0; 4]; MAX_ANDROID_CUTOUTS],
+        }
+    }
+}
+
+static DISPLAY_METRICS: OnceLock<Mutex<RawAndroidDisplayMetrics>> = OnceLock::new();
+
+fn display_metrics_slot() -> &'static Mutex<RawAndroidDisplayMetrics> {
+    DISPLAY_METRICS.get_or_init(|| Mutex::new(RawAndroidDisplayMetrics::default()))
+}
+
+/// Converts Android top-left pixel insets `(left, top, right, bottom)` and top-left display cutout
+/// bounding rects `(left, top, right, bottom)` into Unity bottom-left screen pixel coordinates.
+pub fn compute_android_safe_area_and_cutouts(
+    screen_w: i32,
+    screen_h: i32,
+    inset_left: i32,
+    inset_top: i32,
+    inset_right: i32,
+    inset_bottom: i32,
+    raw_cutouts_ltrb: &[[i32; 4]],
+) -> ([f32; 4], [AndroidCutoutRect; MAX_ANDROID_CUTOUTS], usize) {
+    let w = screen_w.max(1);
+    let h = screen_h.max(1);
+    let left = inset_left.clamp(0, w);
+    let right = inset_right.clamp(0, w);
+    let top = inset_top.clamp(0, h);
+    let bottom = inset_bottom.clamp(0, h);
+    let safe_w = w.saturating_sub(left).saturating_sub(right);
+    let safe_h = h.saturating_sub(top).saturating_sub(bottom);
+    let safe_area = if safe_w > 0 && safe_h > 0 {
+        [left as f32, bottom as f32, safe_w as f32, safe_h as f32]
+    } else {
+        [0.0, 0.0, w as f32, h as f32]
+    };
+
+    let mut cutouts = [AndroidCutoutRect::default(); MAX_ANDROID_CUTOUTS];
+    let mut count = 0usize;
+    for &[cl, ct, cr, cb] in raw_cutouts_ltrb {
+        if count >= MAX_ANDROID_CUTOUTS {
+            break;
+        }
+        let l = cl.clamp(0, w);
+        let r = cr.clamp(0, w);
+        let t = ct.clamp(0, h);
+        let b = cb.clamp(0, h);
+        if r > l && b > t {
+            cutouts[count] = AndroidCutoutRect {
+                x: l as f32,
+                y: (h - b) as f32,
+                width: (r - l) as f32,
+                height: (b - t) as f32,
+            };
+            count += 1;
+        }
+    }
+    (safe_area, cutouts, count)
+}
+
+/// Records fresh Android display metrics from `UnityPlayerActivity`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_android_display_metrics(
+    dpi: f32,
+    inset_left: i32,
+    inset_top: i32,
+    inset_right: i32,
+    inset_bottom: i32,
+    orientation: i32,
+    raw_cutouts_ltrb: &[[i32; 4]],
+) {
+    if let Ok(mut slot) = display_metrics_slot().lock() {
+        slot.version = slot.version.wrapping_add(1).max(1);
+        if dpi > 0.0 && dpi.is_finite() {
+            slot.dpi = dpi;
+        }
+        slot.inset_left = inset_left.max(0);
+        slot.inset_top = inset_top.max(0);
+        slot.inset_right = inset_right.max(0);
+        slot.inset_bottom = inset_bottom.max(0);
+        if orientation > 0 {
+            slot.orientation = orientation;
+        }
+        let n = raw_cutouts_ltrb.len().min(MAX_ANDROID_CUTOUTS);
+        slot.cutout_count = n;
+        for (dst, src) in slot.raw_cutouts_ltrb[..n]
+            .iter_mut()
+            .zip(&raw_cutouts_ltrb[..n])
+        {
+            *dst = *src;
+        }
+    }
+}
+
+/// Populates `out` with current Android display metrics converted to Unity bottom-left coordinates
+/// for `(screen_w, screen_h)`. Returns `1` if valid metrics were written, `0` otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_get_display_metrics(
+    screen_w: i32,
+    screen_h: i32,
+    out: *mut AndroidDisplayMetrics,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(slot) = display_metrics_slot().lock() else {
+        return 0;
+    };
+    let raw = *slot;
+    drop(slot);
+    let (safe, cutouts, cutout_count) = compute_android_safe_area_and_cutouts(
+        screen_w,
+        screen_h,
+        raw.inset_left,
+        raw.inset_top,
+        raw.inset_right,
+        raw.inset_bottom,
+        &raw.raw_cutouts_ltrb[..raw.cutout_count],
+    );
+    let orientation = if raw.orientation > 0 {
+        raw.orientation
+    } else if screen_w > screen_h {
+        3 // LandscapeLeft
+    } else {
+        1 // Portrait
+    };
+    unsafe {
+        *out = AndroidDisplayMetrics {
+            version: raw.version,
+            dpi: raw.dpi,
+            safe_x: safe[0],
+            safe_y: safe[1],
+            safe_width: safe[2],
+            safe_height: safe[3],
+            orientation,
+            cutout_count: cutout_count as i32,
+            cutouts,
+        };
+    }
+    1
 }
 
 // -----------------------------------------------------------------------------
@@ -3249,5 +3554,119 @@ mod tests {
         assert_eq!(d.outline_color, emission);
         assert_eq!(d.params, [0.0, 0.9, 0.85, 1.2]);
         assert_eq!(d.pbr_extra, pbr_extra);
+    }
+
+    #[test]
+    fn android_safe_area_and_cutouts_convert_top_left_to_bottom_left_with_edge_cases() {
+        // Portrait Pixel screen (1080x2400): top camera cutout 118px, bottom gesture bar 63px.
+        let raw_cutouts = [[490, 0, 590, 118], [0, 0, 0, 0]]; // second rect is degenerate -> skipped
+        let (safe, cutouts, count) =
+            compute_android_safe_area_and_cutouts(1080, 2400, 0, 118, 0, 63, &raw_cutouts);
+        assert_eq!(safe, [0.0, 63.0, 1080.0, 2400.0 - 118.0 - 63.0]);
+        assert_eq!(count, 1);
+        assert_eq!(
+            cutouts[0],
+            AndroidCutoutRect {
+                x: 490.0,
+                y: 2400.0 - 118.0,
+                width: 100.0,
+                height: 118.0,
+            }
+        );
+
+        // Landscape screen (2400x1080): left cutout 118px, bottom gesture inset 48px.
+        let landscape_cutout = [[0, 490, 118, 590]];
+        let (safe_l, cutouts_l, count_l) =
+            compute_android_safe_area_and_cutouts(2400, 1080, 118, 0, 0, 48, &landscape_cutout);
+        assert_eq!(safe_l, [118.0, 48.0, 2400.0 - 118.0, 1080.0 - 48.0]);
+        assert_eq!(count_l, 1);
+        assert_eq!(
+            cutouts_l[0],
+            AndroidCutoutRect {
+                x: 0.0,
+                y: 1080.0 - 590.0,
+                width: 118.0,
+                height: 100.0,
+            }
+        );
+
+        // Edge case: insets exceeding screen collapse safe area -> falls back cleanly to full screen.
+        let (fallback, _, fallback_cutouts) =
+            compute_android_safe_area_and_cutouts(1080, 2400, 700, 1500, 700, 1500, &[]);
+        assert_eq!(fallback, [0.0, 0.0, 1080.0, 2400.0]);
+        assert_eq!(fallback_cutouts, 0);
+
+        // Negative insets are clamped to 0.
+        let (clamped, _, _) =
+            compute_android_safe_area_and_cutouts(1080, 1920, -20, -10, -5, -15, &[]);
+        assert_eq!(clamped, [0.0, 0.0, 1080.0, 1920.0]);
+
+        // Round-trip via set_android_display_metrics + C-ABI getter.
+        set_android_display_metrics(420.0, 0, 118, 0, 63, 1, &[[490, 0, 590, 118]]);
+        let mut dm = AndroidDisplayMetrics::default();
+        assert_eq!(
+            unsafe { unbound_android_get_display_metrics(1080, 2400, &mut dm) },
+            1
+        );
+        assert!(dm.version >= 1);
+        assert_eq!(dm.dpi, 420.0);
+        assert_eq!(dm.safe_y, 63.0);
+        assert_eq!(dm.safe_height, 2219.0);
+        assert_eq!(dm.orientation, 1);
+        assert_eq!(dm.cutout_count, 1);
+        assert_eq!(dm.cutouts[0].y, 2282.0);
+    }
+
+    #[test]
+    fn android_key_event_queue_back_button_and_lifecycle_dispatch() {
+        // Drain any residual events first.
+        let mut drain_buf = [AndroidKeyEvent::default(); 32];
+        unsafe {
+            unbound_android_poll_key_events(drain_buf.as_mut_ptr(), 32);
+        }
+
+        push_android_key_event(27, true);
+        push_android_key_event(27, false);
+        let mut polled = [AndroidKeyEvent::default(); 8];
+        let count = unsafe { unbound_android_poll_key_events(polled.as_mut_ptr(), 8) };
+        assert_eq!(count, 2);
+        assert_eq!(
+            polled[0],
+            AndroidKeyEvent {
+                key_code: 27,
+                pressed: 1
+            }
+        );
+        assert_eq!(
+            polled[1],
+            AndroidKeyEvent {
+                key_code: 27,
+                pressed: 0
+            }
+        );
+        assert_eq!(
+            unsafe { unbound_android_poll_key_events(polled.as_mut_ptr(), 8) },
+            0
+        );
+
+        unbound_android_set_back_button_leaves_app(1);
+        assert!(back_button_leaves_app());
+        unbound_android_set_back_button_leaves_app(0);
+        assert!(!back_button_leaves_app());
+
+        static LAST_KIND: AtomicI32 = AtomicI32::new(0);
+        static LAST_VAL: AtomicI32 = AtomicI32::new(-1);
+        unsafe extern "C" fn on_life(kind: i32, val: i32, _payload: *const c_char) {
+            LAST_KIND.store(kind, Ordering::SeqCst);
+            LAST_VAL.store(val, Ordering::SeqCst);
+        }
+        unbound_android_register_lifecycle_callback(Some(on_life));
+        dispatch_lifecycle(1, 1, None);
+        assert_eq!(LAST_KIND.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_VAL.load(Ordering::SeqCst), 1);
+        dispatch_lifecycle(2, 0, None);
+        assert_eq!(LAST_KIND.load(Ordering::SeqCst), 2);
+        assert_eq!(LAST_VAL.load(Ordering::SeqCst), 0);
+        unbound_android_register_lifecycle_callback(None);
     }
 }

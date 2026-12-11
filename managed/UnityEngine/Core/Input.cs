@@ -17,16 +17,18 @@ namespace UnityEngine
         static int s_RenderingWidth, s_RenderingHeight;
         static bool s_RenderingPending;
         static Rect? s_SafeAreaOverride;
+        static Rect[] s_CutoutsOverride;
         static float? s_DpiOverride;
         static ScreenOrientation? s_OrientationOverride;
 
-        /// <summary>Updates screen size, DPI, safe area (in pixels, bottom-left origin), and
-        /// orientation from the iOS host.</summary>
-        internal static void SetIosDisplayMetrics(
+        /// <summary>Updates screen size, DPI, safe area (in pixels, bottom-left origin), cutouts,
+        /// and orientation from a mobile host (Android or iOS) with zero allocations when unchanged.</summary>
+        internal static void SetMobileDisplayMetrics(
             int width,
             int height,
             float dpi,
             Rect safeArea,
+            ReadOnlySpan<Rect> cutouts,
             ScreenOrientation orientation)
         {
             if (width > 0 && height > 0)
@@ -35,9 +37,65 @@ namespace UnityEngine
                 s_WindowHeight = height;
                 Resize(width, height);
             }
-            if (dpi > 0f) s_DpiOverride = dpi;
-            s_SafeAreaOverride = safeArea;
+            if (dpi > 0f && float.IsFinite(dpi)) s_DpiOverride = dpi;
+            if (safeArea.width > 0f && safeArea.height > 0f
+                && float.IsFinite(safeArea.x) && float.IsFinite(safeArea.y)
+                && float.IsFinite(safeArea.width) && float.IsFinite(safeArea.height))
+            {
+                float sx = Mathf.Clamp(safeArea.x, 0f, s_Width);
+                float sy = Mathf.Clamp(safeArea.y, 0f, s_Height);
+                float sw = Mathf.Clamp(safeArea.width, 0f, s_Width - sx);
+                float sh = Mathf.Clamp(safeArea.height, 0f, s_Height - sy);
+                s_SafeAreaOverride = sw > 0f && sh > 0f
+                    ? new Rect(sx, sy, sw, sh)
+                    : new Rect(0f, 0f, s_Width, s_Height);
+            }
+            else
+            {
+                s_SafeAreaOverride = new Rect(0f, 0f, s_Width, s_Height);
+            }
+            UpdateCutoutsCache(cutouts);
             if (orientation != ScreenOrientation.Unknown) s_OrientationOverride = orientation;
+        }
+
+        static void UpdateCutoutsCache(ReadOnlySpan<Rect> cutouts)
+        {
+            if (cutouts.Length == 0)
+            {
+                s_CutoutsOverride = Array.Empty<Rect>();
+                return;
+            }
+            var cur = s_CutoutsOverride;
+            if (cur != null && cur.Length == cutouts.Length)
+            {
+                bool same = true;
+                for (int i = 0; i < cutouts.Length; i++)
+                {
+                    if (cur[i] != cutouts[i]) { same = false; break; }
+                }
+                if (same) return;
+            }
+            var next = new Rect[cutouts.Length];
+            cutouts.CopyTo(next);
+            s_CutoutsOverride = next;
+        }
+
+        /// <summary>Updates screen size, DPI, safe area (in pixels, bottom-left origin), and
+        /// orientation from the iOS host.</summary>
+        internal static void SetIosDisplayMetrics(
+            int width,
+            int height,
+            float dpi,
+            Rect safeArea,
+            ScreenOrientation orientation) =>
+            SetMobileDisplayMetrics(width, height, dpi, safeArea, ReadOnlySpan<Rect>.Empty, orientation);
+
+        internal static void ResetMobileDisplayMetricsForTests()
+        {
+            s_SafeAreaOverride = null;
+            s_CutoutsOverride = null;
+            s_DpiOverride = null;
+            s_OrientationOverride = null;
         }
 
         /// <summary>The Game view's size before Play mode's first callback: the Editor's Game view
@@ -206,7 +264,7 @@ namespace UnityEngine
         public static ScreenOrientation orientation
         {
             get => s_OrientationOverride ?? ScreenOrientation.Portrait;
-            set { if (OperatingSystem.IsIOS()) s_OrientationOverride = value; }
+            set { if (OperatingSystem.IsIOS() || ProjectInfo.IsAndroidPlayer) s_OrientationOverride = value; }
         }
         public static bool autorotateToPortrait { get; set; } = true;
         public static bool autorotateToPortraitUpsideDown { get; set; } = true;
@@ -221,7 +279,7 @@ namespace UnityEngine
         public static float brightness { get; set; } = 1f;
         public static Rect safeArea => s_SafeAreaOverride ?? new Rect(0, 0, s_Width, s_Height);
         [Unbound.EditorFaithful("measured: tests/projects/platform (no cutouts)")]
-        public static Rect[] cutouts => Array.Empty<Rect>();
+        public static Rect[] cutouts => s_CutoutsOverride ?? Array.Empty<Rect>();
         /// <summary>The back buffer's sample count: QualitySettings.antiAliasing until a scriptable
         /// render pipeline sets one with <see cref="SetMSAASamples"/>, then that count, unchecked,
         /// also when the anti-aliasing level changes or the pipeline is gone (measured:
@@ -725,7 +783,8 @@ namespace UnityEngine
         {
             s_HasAndroidTouches = true;
             s_AndroidTouches.Clear();
-            for (int i = 0; i < touches.Length; i++) s_AndroidTouches.Add(touches[i]);
+            int limit = multiTouchEnabled ? touches.Length : Math.Min(touches.Length, 1);
+            for (int i = 0; i < limit; i++) s_AndroidTouches.Add(touches[i]);
         }
         static Vector2 s_TouchStart;
         static bool s_SimulatedTouchDown;
@@ -1165,12 +1224,13 @@ namespace UnityEngine
         [Unbound.EditorFaithful("measured: tests/projects/gamepad")]
         public static bool stylusTouchSupported { get { if (Compat.MacPenMeasured) MainThreadCheck.Check("get_stylusTouchSupported"); return false; } }
         public static int touchCount => s_Touches.Count;
-        public static Touch[] touches => s_Touches.ToArray();
+        public static Touch[] touches => s_Touches.Count == 0 ? Array.Empty<Touch>() : s_Touches.ToArray();
 
         internal static void SetIosTouches(ReadOnlySpan<Touch> touches)
         {
             s_Touches.Clear();
-            for (int i = 0; i < touches.Length; i++)
+            int limit = multiTouchEnabled ? touches.Length : Math.Min(touches.Length, 1);
+            for (int i = 0; i < limit; i++)
                 s_Touches.Add(touches[i]);
 
             const int mouse0 = (int)KeyCode.Mouse0;
@@ -1180,35 +1240,59 @@ namespace UnityEngine
             s_MouseDelta = Vector3.zero;
 
             if (!simulateMouseWithTouches)
-                return;
-
-            if (touches.Length > 0)
             {
-                var primary = touches[0];
+                if (wasDown)
+                {
+                    s_Keys[mouse0] = false;
+                    s_Held[mouse0] = false;
+                    s_KeysUp[mouse0] = true;
+                }
+                return;
+            }
+
+            if (limit > 0)
+            {
+                // Pick the first still-active touch (Began/Moved/Stationary) as primary so lifting
+                // finger 0 while finger 1 remains down keeps Mouse0 pressed seamlessly.
+                int primaryIdx = -1;
+                bool anyDown = false;
+                for (int i = 0; i < limit; i++)
+                {
+                    var ph = touches[i].phase;
+                    if (ph is TouchPhase.Began or TouchPhase.Moved or TouchPhase.Stationary)
+                    {
+                        if (primaryIdx < 0) primaryIdx = i;
+                        anyDown = true;
+                    }
+                }
+                if (primaryIdx < 0) primaryIdx = 0;
+                var primary = touches[primaryIdx];
                 var nextPos = new Vector3(primary.position.x, primary.position.y, 0f);
-                if (primary.phase == TouchPhase.Began)
+                if (anyDown)
                 {
+                    if (primary.phase != TouchPhase.Began)
+                        s_MouseDelta = new Vector3(primary.deltaPosition.x, primary.deltaPosition.y, 0f);
                     s_MousePosition = nextPos;
                     s_Keys[mouse0] = true;
-                    s_KeysDown[mouse0] = !wasDown;
+                    s_Held[mouse0] = true;
+                    if (!wasDown)
+                    {
+                        s_KeysDown[mouse0] = true;
+                        s_AnyKeyDown = true;
+                    }
                 }
-                else if (primary.phase == TouchPhase.Moved || primary.phase == TouchPhase.Stationary)
-                {
-                    s_MouseDelta = new Vector3(primary.deltaPosition.x, primary.deltaPosition.y, 0f);
-                    s_MousePosition = nextPos;
-                    s_Keys[mouse0] = true;
-                    s_KeysDown[mouse0] = !wasDown;
-                }
-                else if (primary.phase == TouchPhase.Ended || primary.phase == TouchPhase.Canceled)
+                else
                 {
                     s_MousePosition = nextPos;
                     s_Keys[mouse0] = false;
+                    s_Held[mouse0] = false;
                     s_KeysUp[mouse0] = wasDown;
                 }
             }
             else if (wasDown)
             {
                 s_Keys[mouse0] = false;
+                s_Held[mouse0] = false;
                 s_KeysUp[mouse0] = true;
             }
         }
@@ -1593,6 +1677,255 @@ namespace UnityEngine
 
 namespace Unbound.Runtime
 {
+    /// <summary>Zero-allocation multi-touch state machine shared by mobile hosts and tests.
+    /// Tracks active fingers in stable insertion order, enforces <see cref="UnityEngine.Input.multiTouchEnabled"/>,
+    /// preserves <c>rawPosition</c> and per-frame <c>deltaPosition</c>, increments <c>tapCount</c> on quick
+    /// successive taps, keeps unmoved fingers in <see cref="UnityEngine.TouchPhase.Stationary"/>, and
+    /// defers same-frame <c>Ended</c>/<c>Canceled</c> events to the following frame so fast taps always
+    /// deliver both <c>Began</c> and <c>Ended</c> to scripts and <c>EventSystem</c>.</summary>
+    internal sealed class MobileTouchTracker
+    {
+        public const int MaxTouches = 16;
+        const double MultiTapWindowSeconds = 0.35;
+
+        struct Slot
+        {
+            public int FingerId;
+            public UnityEngine.Vector2 Position;
+            public UnityEngine.Vector2 RawPosition;
+            public UnityEngine.Vector2 DeltaPosition;
+            public float DeltaTime;
+            public int TapCount;
+            public UnityEngine.TouchPhase Phase;
+            public byte DeferredEnd; // 0 = none, 3 = Ended, 4 = Canceled
+            public UnityEngine.Vector2 DeferredPosition;
+            public float Pressure;
+            public float MaxPressure;
+            public float Radius;
+            public float RadiusVariance;
+            public UnityEngine.TouchType Type;
+            public bool BeganThisFrame;
+        }
+
+        readonly Slot[] m_Slots = new Slot[MaxTouches];
+        int m_Count;
+        double m_Clock;
+        float m_LastDt = 1f / 60f;
+        double m_LastTapTime = -10.0;
+        UnityEngine.Vector2 m_LastTapPos;
+        int m_LastTapCount;
+
+        public void Reset()
+        {
+            m_Count = 0;
+            m_Clock = 0.0;
+            m_LastDt = 1f / 60f;
+            m_LastTapTime = -10.0;
+            m_LastTapPos = UnityEngine.Vector2.zero;
+            m_LastTapCount = 0;
+        }
+
+        /// <summary>Advances active touches to a new frame: removes previously ended touches,
+        /// promotes deferred same-frame releases to <c>Ended</c>/<c>Canceled</c>, and transitions
+        /// living touches to <c>Stationary</c> with zero delta.</summary>
+        public void BeginFrame(float dt)
+        {
+            float clampedDt = dt > 0f && float.IsFinite(dt) ? dt : (1f / 60f);
+            m_LastDt = clampedDt;
+            m_Clock += clampedDt;
+
+            int write = 0;
+            for (int read = 0; read < m_Count; read++)
+            {
+                var slot = m_Slots[read];
+                if (slot.Phase is UnityEngine.TouchPhase.Ended or UnityEngine.TouchPhase.Canceled)
+                    continue;
+
+                if (slot.DeferredEnd != 0)
+                {
+                    slot.DeltaPosition = slot.DeferredPosition - slot.Position;
+                    slot.Position = slot.DeferredPosition;
+                    slot.DeltaTime = clampedDt;
+                    slot.Phase = slot.DeferredEnd == 4 ? UnityEngine.TouchPhase.Canceled : UnityEngine.TouchPhase.Ended;
+                    slot.DeferredEnd = 0;
+                    slot.BeganThisFrame = false;
+                }
+                else
+                {
+                    slot.DeltaPosition = UnityEngine.Vector2.zero;
+                    slot.DeltaTime = clampedDt;
+                    slot.Phase = UnityEngine.TouchPhase.Stationary;
+                    slot.BeganThisFrame = false;
+                }
+                m_Slots[write++] = slot;
+            }
+            m_Count = write;
+        }
+
+        /// <summary>Applies a raw platform touch event (Unity bottom-left pixel coordinates).</summary>
+        public void PushEvent(
+            int fingerId,
+            UnityEngine.TouchPhase phase,
+            UnityEngine.Vector2 position,
+            bool multiTouchEnabled,
+            int nativeTapCount = 0,
+            float pressure = 1f,
+            float maxPressure = 1f,
+            float radius = 0f,
+            float radiusVariance = 0f,
+            UnityEngine.TouchType type = UnityEngine.TouchType.Direct)
+        {
+            int idx = FindSlot(fingerId);
+            if (idx < 0)
+            {
+                if (phase is UnityEngine.TouchPhase.Ended or UnityEngine.TouchPhase.Canceled)
+                    return;
+                if (!multiTouchEnabled && HasLivingFinger())
+                    return;
+                if (m_Count >= MaxTouches)
+                    return;
+
+                int tapCount = ComputeTapCount(position, nativeTapCount);
+                m_Slots[m_Count++] = new Slot
+                {
+                    FingerId = fingerId,
+                    Position = position,
+                    RawPosition = position,
+                    DeltaPosition = UnityEngine.Vector2.zero,
+                    DeltaTime = m_LastDt,
+                    TapCount = tapCount,
+                    Phase = UnityEngine.TouchPhase.Began,
+                    DeferredEnd = 0,
+                    DeferredPosition = position,
+                    Pressure = pressure,
+                    MaxPressure = maxPressure,
+                    Radius = radius,
+                    RadiusVariance = radiusVariance,
+                    Type = type,
+                    BeganThisFrame = true,
+                };
+                return;
+            }
+
+            ref var cur = ref m_Slots[idx];
+            if (phase == UnityEngine.TouchPhase.Began)
+            {
+                int tapCount = ComputeTapCount(position, nativeTapCount);
+                cur.Position = position;
+                cur.RawPosition = position;
+                cur.DeltaPosition = UnityEngine.Vector2.zero;
+                cur.DeltaTime = m_LastDt;
+                cur.TapCount = tapCount;
+                cur.Phase = UnityEngine.TouchPhase.Began;
+                cur.DeferredEnd = 0;
+                cur.DeferredPosition = position;
+                cur.Pressure = pressure;
+                cur.MaxPressure = maxPressure;
+                cur.Radius = radius;
+                cur.RadiusVariance = radiusVariance;
+                cur.Type = type;
+                cur.BeganThisFrame = true;
+                return;
+            }
+
+            if (phase is UnityEngine.TouchPhase.Ended or UnityEngine.TouchPhase.Canceled)
+            {
+                if (cur.BeganThisFrame)
+                {
+                    cur.DeferredEnd = phase == UnityEngine.TouchPhase.Canceled ? (byte)4 : (byte)3;
+                    cur.DeferredPosition = position;
+                }
+                else
+                {
+                    cur.DeltaPosition += position - cur.Position;
+                    cur.Position = position;
+                    cur.Phase = phase;
+                }
+                return;
+            }
+
+            // Moved / Stationary
+            if (cur.DeferredEnd != 0 || cur.Phase is UnityEngine.TouchPhase.Ended or UnityEngine.TouchPhase.Canceled)
+                return;
+
+            var delta = position - cur.Position;
+            cur.DeltaPosition += delta;
+            cur.Position = position;
+            cur.Pressure = pressure;
+            cur.MaxPressure = maxPressure;
+            cur.Radius = radius;
+            cur.RadiusVariance = radiusVariance;
+            if (!cur.BeganThisFrame && cur.DeltaPosition.sqrMagnitude > 0f)
+                cur.Phase = UnityEngine.TouchPhase.Moved;
+        }
+
+        /// <summary>Writes the current frame's touches into <paramref name="destination"/> and
+        /// returns the count written (respecting <paramref name="multiTouchEnabled"/>).</summary>
+        public int CopyTo(Span<UnityEngine.Touch> destination, bool multiTouchEnabled)
+        {
+            int limit = Math.Min(m_Count, destination.Length);
+            if (!multiTouchEnabled && limit > 1)
+                limit = 1;
+            for (int i = 0; i < limit; i++)
+            {
+                ref readonly var s = ref m_Slots[i];
+                destination[i] = new UnityEngine.Touch
+                {
+                    fingerId = s.FingerId,
+                    position = s.Position,
+                    rawPosition = s.RawPosition,
+                    deltaPosition = s.DeltaPosition,
+                    deltaTime = s.DeltaTime,
+                    tapCount = s.TapCount,
+                    phase = s.Phase,
+                    type = s.Type,
+                    pressure = s.Pressure,
+                    maximumPossiblePressure = s.MaxPressure,
+                    radius = s.Radius,
+                    radiusVariance = s.RadiusVariance,
+                };
+            }
+            return limit;
+        }
+
+        int FindSlot(int fingerId)
+        {
+            for (int i = 0; i < m_Count; i++)
+                if (m_Slots[i].FingerId == fingerId)
+                    return i;
+            return -1;
+        }
+
+        bool HasLivingFinger()
+        {
+            for (int i = 0; i < m_Count; i++)
+                if (m_Slots[i].Phase is not (UnityEngine.TouchPhase.Ended or UnityEngine.TouchPhase.Canceled))
+                    return true;
+            return false;
+        }
+
+        int ComputeTapCount(UnityEngine.Vector2 position, int nativeTapCount)
+        {
+            if (nativeTapCount > 0)
+            {
+                m_LastTapTime = m_Clock;
+                m_LastTapPos = position;
+                m_LastTapCount = nativeTapCount;
+                return nativeTapCount;
+            }
+            float radius = Math.Max(48f, UnityEngine.Screen.dpi * 0.35f);
+            bool withinTime = (m_Clock - m_LastTapTime) <= MultiTapWindowSeconds;
+            bool withinDist = (position - m_LastTapPos).sqrMagnitude <= radius * radius;
+            if (withinTime && withinDist && m_LastTapCount > 0)
+                m_LastTapCount++;
+            else
+                m_LastTapCount = 1;
+            m_LastTapTime = m_Clock;
+            m_LastTapPos = position;
+            return m_LastTapCount;
+        }
+    }
+
     /// <summary>Key names of the Input Manager ("a", "left shift", "mouse 0", "joystick button 1").</summary>
     internal static class KeyNames
     {

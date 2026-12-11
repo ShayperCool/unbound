@@ -9,11 +9,22 @@ namespace UnityEngine
     [Unbound.EditorFaithful("measured: tests/projects/platform")]
     public partial class Handheld
     {
+        internal static Action VibrateOverride;
+
         public static bool PlayFullScreenMovie(string path, Color bgColor, FullScreenMovieControlMode controlMode, FullScreenMovieScalingMode scalingMode) => true;
         public static bool PlayFullScreenMovie(string path, Color bgColor, FullScreenMovieControlMode controlMode) => true;
         public static bool PlayFullScreenMovie(string path, Color bgColor) => true;
         public static bool PlayFullScreenMovie(string path) => true;
-        public static void Vibrate() => Debug.Log("iPhoneUtils.Vibrate()");
+        public static void Vibrate()
+        {
+            var cb = VibrateOverride;
+            if (cb != null)
+            {
+                cb();
+                return;
+            }
+            Debug.Log("iPhoneUtils.Vibrate()");
+        }
         public static void SetActivityIndicatorStyle(iOS.ActivityIndicatorStyle style) { }
         public static void SetActivityIndicatorStyle(AndroidActivityIndicatorStyle style) { }
         public static int GetActivityIndicatorStyle() => -1;

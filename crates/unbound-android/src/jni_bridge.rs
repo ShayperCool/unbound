@@ -411,6 +411,79 @@ mod android_impl {
         enqueue_lifecycle_event(AndroidLifecycleEvent::TrimMemory(level));
     }
 
+    /// Invoked by `UnityPlayerActivity` when DPI, orientation, `WindowInsets`, or `DisplayCutout`
+    /// bounds are queried or updated.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn Java_com_unity3d_player_UnityPlayerActivity_nativeOnDisplayMetricsChanged(
+        env: *mut JNIEnv,
+        _class: jclass,
+        dpi: jfloat,
+        inset_left: jint,
+        inset_top: jint,
+        inset_right: jint,
+        inset_bottom: jint,
+        orientation: jint,
+        cutout_ltrb_flat: jintArray,
+    ) {
+        let mut cutouts = [[0i32; 4]; crate::managed_host::MAX_ANDROID_CUTOUTS];
+        let mut count = 0usize;
+        if !env.is_null() && !cutout_ltrb_flat.is_null() {
+            let len = unsafe { env_fn!(env, GetArrayLength)(env, cutout_ltrb_flat as jarray) }
+                .max(0) as usize;
+            let quads = (len / 4).min(crate::managed_host::MAX_ANDROID_CUTOUTS);
+            if quads > 0 {
+                let mut raw = [0i32; crate::managed_host::MAX_ANDROID_CUTOUTS * 4];
+                unsafe {
+                    env_fn!(env, GetIntArrayRegion)(
+                        env,
+                        cutout_ltrb_flat,
+                        0,
+                        (quads * 4) as jsize,
+                        raw.as_mut_ptr(),
+                    );
+                }
+                if unsafe { env_fn!(env, ExceptionCheck)(env) } != 0 {
+                    unsafe { env_fn!(env, ExceptionClear)(env) };
+                } else {
+                    for i in 0..quads {
+                        cutouts[i] = [raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]];
+                    }
+                    count = quads;
+                }
+            }
+        }
+        crate::managed_host::set_android_display_metrics(
+            dpi,
+            inset_left,
+            inset_top,
+            inset_right,
+            inset_bottom,
+            orientation,
+            &cutouts[..count],
+        );
+    }
+
+    /// Invoked by `UnityPlayerActivity.dispatchKeyEvent` for hardware Back (`KEYCODE_BACK` -> `KeyCode.Escape`).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn Java_com_unity3d_player_UnityPlayerActivity_nativeOnKeyEvent(
+        _env: *mut JNIEnv,
+        _class: jclass,
+        unity_key_code: jint,
+        pressed: jboolean,
+    ) {
+        crate::managed_host::push_android_key_event(unity_key_code, pressed != 0);
+    }
+
+    /// Queried by `UnityPlayerActivity.dispatchKeyEvent` to check `Input.backButtonLeavesApp`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn Java_com_unity3d_player_UnityPlayerActivity_nativeBackButtonLeavesApp(
+        _env: *mut JNIEnv,
+        _class: jclass,
+    ) -> jboolean {
+        u8::from(crate::managed_host::back_button_leaves_app())
+    }
+
     /// Invoked by `com.unbound.android.UnboundProxyHandler.invoke(...)` to trampoline Java
     /// interface callbacks into C# `AndroidJavaProxy.Invoke(methodName, javaArgs)`.
     #[unsafe(no_mangle)]
@@ -621,6 +694,41 @@ mod android_impl {
             env_fn!(env, DeleteLocalRef)(env, j_lib);
             env_fn!(env, DeleteLocalRef)(env, cls);
             !threw && ok != 0
+        }
+    }
+
+    pub(super) fn vibrate_device_impl(duration_ms: i64) -> bool {
+        let Some(env) = current_env() else {
+            return false;
+        };
+        let activity = current_activity_ptr() as jobject;
+        if activity.is_null() {
+            return false;
+        }
+        unsafe {
+            let cls = env_fn!(env, GetObjectClass)(env, activity);
+            if cls.is_null() {
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+                return false;
+            }
+            let mid =
+                env_fn!(env, GetMethodID)(env, cls, c"vibrateDevice".as_ptr(), c"(J)V".as_ptr());
+            if mid.is_null() {
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+                env_fn!(env, DeleteLocalRef)(env, cls);
+                return false;
+            }
+            env_fn!(env, CallVoidMethod)(env, activity, mid, duration_ms as jlong);
+            let threw = env_fn!(env, ExceptionCheck)(env) != 0;
+            if threw {
+                env_fn!(env, ExceptionClear)(env);
+            }
+            env_fn!(env, DeleteLocalRef)(env, cls);
+            !threw
         }
     }
 
@@ -1861,6 +1969,17 @@ pub fn load_native_library_via_java(so_name: &str) -> bool {
 
 #[cfg(not(target_os = "android"))]
 pub fn load_native_library_via_java(_so_name: &str) -> bool {
+    false
+}
+
+/// Triggers Android device vibration via `UnityPlayerActivity.vibrateDevice(long)` (for `Handheld.Vibrate()`).
+#[cfg(target_os = "android")]
+pub fn vibrate_device(duration_ms: i64) -> bool {
+    android_impl::vibrate_device_impl(duration_ms)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn vibrate_device(_duration_ms: i64) -> bool {
     false
 }
 

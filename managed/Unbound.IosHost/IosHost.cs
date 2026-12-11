@@ -31,6 +31,8 @@ namespace Unbound.IosHost
         public float SafeAreaWidth;
         public float SafeAreaHeight;
         public int ScreenOrientation;
+        public IosCutoutRect* Cutouts;
+        public int CutoutCount;
     }
 
     /// <summary>A single active UITouch forwarded from UnityMetalView.</summary>
@@ -54,6 +56,16 @@ namespace Unbound.IosHost
         public int TouchType;
     }
 
+    /// <summary>A display cutout rectangle in Unity bottom-left pixel coordinates.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IosCutoutRect
+    {
+        public float X;
+        public float Y;
+        public float Width;
+        public float Height;
+    }
+
     /// <summary>Per-frame screen, power, and touch state passed on each CADisplayLink tick.</summary>
     [StructLayout(LayoutKind.Sequential)]
     public unsafe struct IosFrameState
@@ -69,6 +81,8 @@ namespace Unbound.IosHost
         public int LowPowerMode;
         public IosTouchPoint* Touches;
         public int TouchCount;
+        public IosCutoutRect* Cutouts;
+        public int CutoutCount;
     }
 
     /// <summary>Compile-time AOT script registry populated by the generated partial file.</summary>
@@ -166,6 +180,9 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern void unbound_ios_free_bytes(byte* ptr);
 
+        [DllImport("__Internal")]
+        static extern void unbound_ios_vibrate();
+
         static bool DecodeIosImage(ReadOnlySpan<byte> bytes, out int width, out int height, out bool jpeg, out Color32[] pixels)
         {
             width = height = 0;
@@ -230,6 +247,7 @@ namespace Unbound.IosHost
                 SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
                 Native.SetLogCallback(&ForwardLog);
                 Native.DecodeImageOverride = DecodeIosImage;
+                Handheld.VibrateOverride = () => unbound_ios_vibrate();
                 EditorSession.IsPlaying = true;
                 Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
                 Application.SetStackTraceLogType(LogType.Warning, StackTraceLogType.None);
@@ -266,11 +284,21 @@ namespace Unbound.IosHost
                     Rect safeArea = metrics->SafeAreaWidth > 0f && metrics->SafeAreaHeight > 0f
                         ? new Rect(metrics->SafeAreaX, metrics->SafeAreaY, metrics->SafeAreaWidth, metrics->SafeAreaHeight)
                         : new Rect(0f, 0f, w, h);
-                    Screen.SetIosDisplayMetrics(
+                    int bootCutoutCount = metrics->Cutouts != null && metrics->CutoutCount > 0
+                        ? Math.Min(metrics->CutoutCount, 4)
+                        : 0;
+                    Span<Rect> bootCutouts = stackalloc Rect[4];
+                    for (int i = 0; i < bootCutoutCount; i++)
+                    {
+                        ref readonly var c = ref metrics->Cutouts[i];
+                        bootCutouts[i] = new Rect(c.X, c.Y, c.Width, c.Height);
+                    }
+                    Screen.SetMobileDisplayMetrics(
                         w,
                         h,
                         metrics->ScreenDpi > 0f ? metrics->ScreenDpi : 326f,
                         safeArea,
+                        bootCutouts.Slice(0, bootCutoutCount),
                         (ScreenOrientation)metrics->ScreenOrientation);
                 }
 
@@ -335,11 +363,21 @@ namespace Unbound.IosHost
                     Rect safeArea = frame->SafeAreaWidth > 0f && frame->SafeAreaHeight > 0f
                         ? new Rect(frame->SafeAreaX, frame->SafeAreaY, frame->SafeAreaWidth, frame->SafeAreaHeight)
                         : new Rect(0f, 0f, w, h);
-                    Screen.SetIosDisplayMetrics(
+                    int cutoutCount = frame->Cutouts != null && frame->CutoutCount > 0
+                        ? Math.Min(frame->CutoutCount, 4)
+                        : 0;
+                    Span<Rect> cutouts = stackalloc Rect[4];
+                    for (int i = 0; i < cutoutCount; i++)
+                    {
+                        ref readonly var c = ref frame->Cutouts[i];
+                        cutouts[i] = new Rect(c.X, c.Y, c.Width, c.Height);
+                    }
+                    Screen.SetMobileDisplayMetrics(
                         w,
                         h,
                         frame->ScreenDpi > 0f ? frame->ScreenDpi : Screen.dpi,
                         safeArea,
+                        cutouts.Slice(0, cutoutCount),
                         (ScreenOrientation)frame->ScreenOrientation);
                     Device.UpdateIosLowPowerMode(frame->LowPowerMode != 0);
                     ApplyTouches(frame->Touches, frame->TouchCount);
