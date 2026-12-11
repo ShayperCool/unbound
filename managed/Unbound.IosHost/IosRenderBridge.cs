@@ -87,8 +87,12 @@ namespace Unbound.IosHost
     {
         public string Name;
         public string PackPath;
+        public int VertexCount;
         public int SubmeshCount = 1;
         public bool HasBones;
+        public bool HasBounds;
+        public Vector3 BoundsMin;
+        public Vector3 BoundsMax;
         public Mesh ManagedMesh;
     }
 
@@ -107,6 +111,7 @@ namespace Unbound.IosHost
         public string BumpTexGuid;
         public float BumpScale = 1f;
         public float Cutoff;
+        public bool AlphaTest;
         public bool AlphaBlend;
         public Material ManagedMaterial;
     }
@@ -402,6 +407,7 @@ namespace Unbound.IosHost
         {
             Reset();
             s_DataDir = dataDir ?? "";
+            Mesh.DeferredMeshHydrator = EnsurePackedMeshLoadedOnCpu;
             RegisterBuiltinIosShaders();
             EnsureSpriteQuadMesh();
 
@@ -436,12 +442,21 @@ namespace Unbound.IosHost
                     foreach (var prop in meshObj.EnumerateObject())
                     {
                         var v = prop.Value;
+                        bool hasMin = v.TryGetProperty("bounds_min", out var bMinEl);
+                        bool hasMax = v.TryGetProperty("bounds_max", out var bMaxEl);
+                        var bMin = hasMin ? ReadVec3(bMinEl, Vector3.zero) : Vector3.zero;
+                        var bMax = hasMax ? ReadVec3(bMaxEl, Vector3.zero) : Vector3.zero;
+                        bool hasBounds = hasMin && hasMax && (bMin != Vector3.zero || bMax != Vector3.zero);
                         s_MeshesByKey[prop.Name] = new PackedMeshInfo
                         {
                             Name = v.TryGetProperty("name", out var n) ? n.GetString() ?? prop.Name : prop.Name,
                             PackPath = v.TryGetProperty("pack_path", out var p) ? p.GetString() ?? "" : "",
+                            VertexCount = v.TryGetProperty("vertex_count", out var vc) && vc.TryGetInt32(out var vci) ? Math.Max(0, vci) : 0,
                             SubmeshCount = v.TryGetProperty("submesh_count", out var sc) && sc.TryGetInt32(out var sci) ? Math.Max(1, sci) : 1,
                             HasBones = v.TryGetProperty("has_bones", out var hb) && hb.ValueKind == JsonValueKind.True,
+                            HasBounds = hasBounds,
+                            BoundsMin = bMin,
+                            BoundsMax = bMax,
                         };
                         int colon = prop.Name.LastIndexOf(':');
                         if (colon > 0)
@@ -487,6 +502,7 @@ namespace Unbound.IosHost
                             BumpTexGuid = v.TryGetProperty("bump_tex_guid", out var bg) ? bg.GetString() ?? "" : "",
                             BumpScale = v.TryGetProperty("bump_scale", out var bs) && bs.TryGetSingle(out var bsv) ? bsv : 1f,
                             Cutoff = v.TryGetProperty("cutoff", out var co) && co.TryGetSingle(out var cov) ? cov : 0f,
+                            AlphaTest = v.TryGetProperty("alpha_test", out var at) && at.ValueKind == JsonValueKind.True,
                             AlphaBlend = v.TryGetProperty("alpha_blend", out var ab) && ab.ValueKind == JsonValueKind.True,
                         };
                     }
@@ -614,14 +630,25 @@ namespace Unbound.IosHost
             if (info == null) return null;
 
             if (info.ManagedMesh == null)
-            {
-                var mesh = new Mesh { name = info.Name };
-                info.ManagedMesh = mesh;
-                s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
-                if (info.HasBones || info.SubmeshCount > 1)
-                    EnsurePackedMeshLoadedOnCpu(mesh);
-            }
+                info.ManagedMesh = CreateManagedPackedMesh(info);
             return info.ManagedMesh;
+        }
+
+        static Mesh CreateManagedPackedMesh(PackedMeshInfo info)
+        {
+            var mesh = new Mesh { name = info.Name };
+            if (info.HasBounds)
+            {
+                var b = new Bounds();
+                b.SetMinMax(info.BoundsMin, info.BoundsMax);
+                mesh.bounds = b;
+            }
+            mesh.m_DeferredModel = true;
+            mesh.m_DeferredVertexCount = info.VertexCount;
+            s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
+            if (info.HasBones || info.SubmeshCount > 1)
+                mesh.EnsureModelLoaded();
+            return mesh;
         }
 
         internal static bool EnsurePackedMeshLoadedOnCpu(Mesh mesh)
@@ -812,6 +839,7 @@ namespace Unbound.IosHost
 
             mesh.m_PositionsVersion++;
             mesh.m_IndicesVersion++;
+            mesh.m_DeferredModel = false;
             mesh.m_DeformVersion++;
             mesh.m_Dirty = true;
             mesh.RecalculateBounds();
@@ -834,13 +862,7 @@ namespace Unbound.IosHost
                     if (s_MeshesByKey.TryGetValue(key, out var info))
                     {
                         if (info.ManagedMesh == null)
-                        {
-                            var mesh = new Mesh { name = info.Name };
-                            info.ManagedMesh = mesh;
-                            s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
-                            if (info.HasBones || info.SubmeshCount > 1)
-                                EnsurePackedMeshLoadedOnCpu(mesh);
-                        }
+                            info.ManagedMesh = CreateManagedPackedMesh(info);
                         result.Add((fid, info.ManagedMesh));
                     }
                 }
@@ -896,6 +918,13 @@ namespace Unbound.IosHost
                 }
                 if (info.BumpScale != 1f) mat.SetFloat(s_PropBumpScale, info.BumpScale);
                 if (info.Cutoff > 0f) mat.SetFloat(s_PropCutoff, info.Cutoff);
+                if (info.AlphaTest)
+                {
+                    mat.EnableKeyword("_ALPHATEST_ON");
+                    if (mat.renderQueue < 2400) mat.renderQueue = 2450;
+                }
+                if (info.AlphaBlend && mat.renderQueue < 3000)
+                    mat.renderQueue = 3000;
                 if (info.EmissionEnabled)
                 {
                     mat.EnableKeyword("_EMISSION");
@@ -1292,7 +1321,11 @@ namespace Unbound.IosHost
                     var mf = mr.m_GameObject.GetComponent<MeshFilter>();
                     var mesh = mf != null ? mf.sharedMesh : null;
                     if (mesh == null) continue;
-                    if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+                    // Keep single-submesh packed .umesh on the direct GPU upload path (bounds are
+                    // already populated from index.json; CPU readers / MeshCollider still hydrate
+                    // lazily through Mesh.DeferredMeshHydrator).
+                    if (mesh.m_DeferredModel && !s_PackedMeshPathsByInstanceId.ContainsKey(mesh.GetInstanceID()))
+                        mesh.EnsureModelLoaded();
                     bool castShadows = mr.shadowCastingMode != ShadowCastingMode.Off;
                     var model = mr.transform.localToWorldMatrix;
                     if (EnqueueMeshRendererDraws(
@@ -1562,9 +1595,26 @@ namespace Unbound.IosHost
             var shader = mat?.shader;
             string shaderName = shader != null ? (shader.name ?? "") : (meta?.ShaderName ?? "");
             var ps = shader != null ? shader.m_PassState : default;
+
+            // Mirror ResolveMaterialAndState: TMP/font/premultiplied shaders stay on the 2D uber
+            // pipeline and never set StateCastShadows, so exclude them from shadow caster bounds.
+            if (mat != null
+                && shaderName.IndexOf("Sprite", StringComparison.OrdinalIgnoreCase) < 0
+                && shaderName.IndexOf("Bitmap", StringComparison.OrdinalIgnoreCase) < 0
+                && (shaderName.IndexOf("TextMeshPro", StringComparison.OrdinalIgnoreCase) >= 0
+                    || shaderName.IndexOf("Distance Field", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (mat.HasProperty("_FaceDilate") && mat.HasProperty("_FaceColor"))))
+            {
+                return false;
+            }
+
+            ulong blendMode = ResolveBlendMode(mat, meta, shaderName, ps, isCanvas: false, isOpaqueQueue: true);
+            if (blendMode == BlendPremul || blendMode == BlendPremulAdditive)
+                return false;
+
             if (ShaderLab.IsLit3DShader(shaderName, ps, isCanvas: false))
                 return true;
-            return !ps.Parsed && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend;
+            return !ps.Parsed && !ps.LightingOff && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend;
         }
 
         static void BuildAndSubmitPassLighting(
@@ -2008,6 +2058,7 @@ namespace Unbound.IosHost
                 isOverlay: false,
                 isCanvas: false,
                 defaultQueue: 3000,
+                allowLit3D: false,
                 out uint texId,
                 out uint mode,
                 out ulong stateFlags,
@@ -2049,6 +2100,7 @@ namespace Unbound.IosHost
                 isOverlay: false,
                 isCanvas: false,
                 defaultQueue: 2000,
+                allowLit3D: true,
                 out uint texId,
                 out uint mode,
                 out ulong stateFlags,
@@ -2068,7 +2120,7 @@ namespace Unbound.IosHost
                 float metallic = meta?.Metallic ?? 0f;
                 float smoothness = meta?.Smoothness ?? 0.5f;
                 float normalScale = meta?.BumpScale ?? 1f;
-                float alphaCutoff = meta?.Cutoff ?? 0f;
+                float alphaCutoff = 0f;
 
                 if (mat != null)
                 {
@@ -2100,12 +2152,22 @@ namespace Unbound.IosHost
                         }
                     }
 
-                    if ((entry.Queue >= 2400 && entry.Queue < 2600) || mat.IsKeywordEnabled("_ALPHATEST_ON"))
+                    bool isCutout = (entry.Queue >= 2400 && entry.Queue < 2600)
+                        || mat.IsKeywordEnabled("_ALPHATEST_ON")
+                        || (meta != null && meta.AlphaTest);
+                    if (isCutout)
                     {
-                        alphaCutoff = TryGetMaterialFloat(mat, s_PropCutoff, out float cVal)
-                            ? Math.Clamp(cVal, 0.001f, 0.999f)
-                            : 0.5f;
+                        if (TryGetMaterialFloat(mat, s_PropCutoff, out float cVal))
+                            alphaCutoff = Math.Clamp(cVal, 0.001f, 0.999f);
+                        else if (meta != null && meta.Cutoff > 0f)
+                            alphaCutoff = Math.Clamp(meta.Cutoff, 0.001f, 0.999f);
+                        else
+                            alphaCutoff = 0.5f;
                     }
+                }
+                else if (meta != null && meta.AlphaTest)
+                {
+                    alphaCutoff = meta.Cutoff > 0f ? Math.Clamp(meta.Cutoff, 0.001f, 0.999f) : 0.5f;
                 }
 
                 modeParams = new Vector4(0f, metallic, smoothness, normalScale);
@@ -2165,13 +2227,13 @@ namespace Unbound.IosHost
                 isOverlay: false,
                 isCanvas: false,
                 defaultQueue: 3000,
+                allowLit3D: false,
                 out uint texId,
                 out uint mode,
                 out ulong stateFlags,
                 out Color tint,
                 out Color outOrEmis,
                 out Vector4 modeParams);
-            if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
 
             var identity = Matrix4x4.identity;
             EnsureDrawCapacity(drawCount + 1);
@@ -2203,13 +2265,13 @@ namespace Unbound.IosHost
                 isOverlay: false,
                 isCanvas: false,
                 defaultQueue: 3000,
+                allowLit3D: false,
                 out uint texId,
                 out uint mode,
                 out ulong stateFlags,
                 out Color tint,
                 out Color outOrEmis,
                 out Vector4 modeParams);
-            if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
 
             var identity = Matrix4x4.identity;
             EnsureDrawCapacity(drawCount + 1);
@@ -2513,6 +2575,7 @@ namespace Unbound.IosHost
                     isOverlay,
                     isCanvas: true,
                     defaultQueue: 3000,
+                    allowLit3D: false,
                     out uint texId,
                     out uint mode,
                     out ulong stateFlags,
@@ -2564,6 +2627,47 @@ namespace Unbound.IosHost
             return BlendAlpha;
         }
 
+        static ulong ResolveBlendMode(
+            Material mat,
+            PackedMaterialInfo meta,
+            string shaderName,
+            ShaderPassState ps,
+            bool isCanvas,
+            bool isOpaqueQueue)
+        {
+            if (ps.Parsed && ps.HasBlend
+                && (!ps.BlendFromProps || (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))))
+            {
+                return ps.BlendFromProps
+                    ? MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"))
+                    : ps.BlendMode;
+            }
+            if (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
+                return MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"));
+            if (shaderName.IndexOf("PMA Additive", StringComparison.OrdinalIgnoreCase) >= 0
+                || shaderName.IndexOf("SkeletonGraphic Additive", StringComparison.OrdinalIgnoreCase) >= 0)
+                return BlendPremulAdditive;
+            if (shaderName.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0)
+                return BlendAdditive;
+            if (shaderName.IndexOf("Multiply", StringComparison.OrdinalIgnoreCase) >= 0)
+                return BlendMultiply;
+            if (shaderName.IndexOf("Screen", StringComparison.OrdinalIgnoreCase) >= 0
+                && shaderName.IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
+                return BlendScreen;
+            if (shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.IndexOf("Premultiply", StringComparison.OrdinalIgnoreCase) >= 0
+                || shaderName.IndexOf("PMA", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                bool straight = shaderName.IndexOf("Straight", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (mat != null && mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
+                    || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
+                return straight ? BlendAlpha : BlendPremul;
+            }
+            if (isOpaqueQueue && !isCanvas && (meta == null || (!meta.AlphaBlend && meta.ShaderKind != "sprite")))
+                return BlendOpaque;
+            return BlendAlpha;
+        }
+
         static void ResolveMaterialAndState(
             Material mat,
             Texture overrideTex,
@@ -2571,6 +2675,7 @@ namespace Unbound.IosHost
             bool isOverlay,
             bool isCanvas,
             int defaultQueue,
+            bool allowLit3D,
             out uint texId,
             out uint mode,
             out ulong stateFlags,
@@ -2602,53 +2707,7 @@ namespace Unbound.IosHost
             }
 
             // 2. Resolve blend mode from parsed ShaderLab pass state, material properties, or shader family.
-            ulong blendMode;
-            if (ps.Parsed && ps.HasBlend
-                && (!ps.BlendFromProps || (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))))
-            {
-                blendMode = ps.BlendFromProps
-                    ? MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"))
-                    : ps.BlendMode;
-            }
-            else if (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
-            {
-                blendMode = MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"));
-            }
-            else if (shaderName.IndexOf("PMA Additive", StringComparison.OrdinalIgnoreCase) >= 0
-                || shaderName.IndexOf("SkeletonGraphic Additive", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendPremulAdditive;
-            }
-            else if (shaderName.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendAdditive;
-            }
-            else if (shaderName.IndexOf("Multiply", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendMultiply;
-            }
-            else if (shaderName.IndexOf("Screen", StringComparison.OrdinalIgnoreCase) >= 0
-                && shaderName.IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendScreen;
-            }
-            else if (shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.IndexOf("Premultiply", StringComparison.OrdinalIgnoreCase) >= 0
-                || shaderName.IndexOf("PMA", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                bool straight = shaderName.IndexOf("Straight", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (mat != null && mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
-                    || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
-                blendMode = straight ? BlendAlpha : BlendPremul;
-            }
-            else if (isOpaqueQueue && !isCanvas && (meta == null || (!meta.AlphaBlend && meta.ShaderKind != "sprite")))
-            {
-                blendMode = BlendOpaque;
-            }
-            else
-            {
-                blendMode = BlendAlpha;
-            }
+            ulong blendMode = ResolveBlendMode(mat, meta, shaderName, ps, isCanvas, isOpaqueQueue);
 
             // 3. Resolve shader draw mode and material tint.
             // Exclude TextMeshPro/Sprite (inline full-color sprite icons) and Bitmap shaders from SDF mode.
@@ -2724,8 +2783,8 @@ namespace Unbound.IosHost
                 }
                 else
                 {
-                    bool isLit3D = ShaderLab.IsLit3DShader(shaderName, ps, isCanvas)
-                        || (!isCanvas && !ps.Parsed && !ps.LightingOff && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend && isOpaqueQueue);
+                    bool isLit3D = allowLit3D && (ShaderLab.IsLit3DShader(shaderName, ps, isCanvas)
+                        || (!isCanvas && !ps.Parsed && !ps.LightingOff && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend && isOpaqueQueue));
                     if (isLit3D)
                     {
                         mode = DrawModeLit3D;
@@ -2734,7 +2793,12 @@ namespace Unbound.IosHost
                     else
                     {
                         mode = DrawModeUnlit2D;
-                        float cutoff = (mat != null && TryGetMaterialFloat(mat, s_PropCutoff, out float cf)) ? cf : 0f;
+                        bool unlitCutout = (queue >= 2400 && queue < 2600)
+                            || (mat != null && mat.IsKeywordEnabled("_ALPHATEST_ON"))
+                            || (meta != null && meta.AlphaTest);
+                        float cutoff = (unlitCutout && mat != null && TryGetMaterialFloat(mat, s_PropCutoff, out float cf))
+                            ? cf
+                            : 0f;
                         float noAlphaDiscard = blendMode == BlendOpaque ? 1f : 0f;
                         modeParams = new Vector4(0f, 0f, cutoff, noAlphaDiscard);
                     }
@@ -3241,6 +3305,12 @@ namespace Unbound.IosHost
         {
             if (el.ValueKind != JsonValueKind.Array || el.GetArrayLength() < 4) return fallback;
             return new Vector4(el[0].GetSingle(), el[1].GetSingle(), el[2].GetSingle(), el[3].GetSingle());
+        }
+
+        static Vector3 ReadVec3(JsonElement el, Vector3 fallback)
+        {
+            if (el.ValueKind != JsonValueKind.Array || el.GetArrayLength() < 3) return fallback;
+            return new Vector3(el[0].GetSingle(), el[1].GetSingle(), el[2].GetSingle());
         }
 
         static Vector2 ReadVec2(JsonElement el, Vector2 fallback)

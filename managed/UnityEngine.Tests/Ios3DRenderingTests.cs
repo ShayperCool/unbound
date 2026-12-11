@@ -76,6 +76,64 @@ namespace UnityEngine.Tests
                 }");
             Assert.False(commentedOutLit.HasSurfaceOrLit);
             Assert.False(ShaderLab.IsLit3DShader("Custom/CommentedUnlit", commentedOutLit, isCanvas: false));
+
+            // Compacted surface shader header emitted by iOS asset packer must preserve HasSurfaceOrLit.
+            var compactedSurface = ShaderLab.ParsePassState(
+                "Shader \"Custom/PackedSurface\" {\nSubShader {\nTags { \"RenderType\"=\"Opaque\" }\n}\n}\nCGPROGRAM\n#pragma surface surf Standard\nENDCG\n");
+            Assert.True(compactedSurface.Parsed);
+            Assert.True(compactedSurface.HasSurfaceOrLit);
+            Assert.True(ShaderLab.IsLit3DShader("Custom/PackedSurface", compactedSurface, isCanvas: false));
+        }
+
+        [Fact]
+        public void Mesh_DeferredMeshHydrator_HydratesLazilyAndPreservesBounds()
+        {
+            var prev = Mesh.DeferredMeshHydrator;
+            try
+            {
+                int hydrateCalls = 0;
+                var mesh = new Mesh { name = "PackedProp" };
+                var preBounds = new Bounds();
+                preBounds.SetMinMax(new Vector3(-2f, 0f, -3f), new Vector3(2f, 4f, 3f));
+                mesh.bounds = preBounds;
+                mesh.m_DeferredModel = true;
+                mesh.m_DeferredVertexCount = 3;
+
+                Mesh.DeferredMeshHydrator = m =>
+                {
+                    if (!ReferenceEquals(m, mesh)) return false;
+                    hydrateCalls++;
+                    m.m_Vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+                    m.m_Normals = new[] { Vector3.forward, Vector3.forward, Vector3.forward };
+                    m.m_SubMeshes.Clear();
+                    m.m_SubMeshes.Add(new Mesh.SubMesh { Indices = new[] { 0, 1, 2 }, Topology = MeshTopology.Triangles });
+                    return true;
+                };
+
+                // Pre-populated bounds and vertexCount work before CPU hydration.
+                Assert.Equal(3, mesh.vertexCount);
+                Assert.Equal(preBounds.center, mesh.bounds.center);
+                Assert.Equal(preBounds.size, mesh.bounds.size);
+                Assert.Equal(0, hydrateCalls);
+
+                // First CPU read (like MeshCollider.CreateShape / mesh.vertices) triggers lazy hydration once.
+                var verts = mesh.vertices;
+                Assert.Equal(1, hydrateCalls);
+                Assert.Equal(3, verts.Length);
+                Assert.False(mesh.m_DeferredModel);
+                Assert.Equal(preBounds.size, mesh.bounds.size);
+
+                // Subsequent reads do not re-hydrate.
+                var tris = mesh.triangles;
+                Assert.Equal(1, hydrateCalls);
+                Assert.Equal(3, tris.Length);
+
+                Object.DestroyImmediate(mesh);
+            }
+            finally
+            {
+                Mesh.DeferredMeshHydrator = prev;
+            }
         }
 
         [Fact]
@@ -98,9 +156,9 @@ namespace UnityEngine.Tests
                 },
                 normals = new[]
                 {
-                    Vector3.forward,
-                    Vector3.forward,
-                    Vector3.forward,
+                    Vector3.right,
+                    Vector3.right,
+                    Vector3.right,
                 },
                 uv = new[]
                 {
@@ -145,6 +203,12 @@ namespace UnityEngine.Tests
             Assert.InRange(tipWorld.x, -1.05f, -0.95f);
             Assert.InRange(tipWorld.y, 0.95f, 1.05f);
             Assert.InRange(tipWorld.z, -0.05f, 0.05f);
+
+            // Rotating Vector3.right by +90 deg around Z yields Vector3.up.
+            Vector3 tipNormal = drawModel.MultiplyVector(deformed.m_Normals[2]).normalized;
+            Assert.InRange(tipNormal.x, -0.05f, 0.05f);
+            Assert.InRange(tipNormal.y, 0.95f, 1.05f);
+            Assert.InRange(tipNormal.z, -0.05f, 0.05f);
 
             int verBefore = deformed.m_PositionsVersion;
 

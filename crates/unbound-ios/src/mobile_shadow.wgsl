@@ -51,6 +51,7 @@ struct VertexIn {
 struct ShadowOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) color_a: f32,
 };
 
 @vertex
@@ -59,12 +60,13 @@ fn vs_shadow(in: VertexIn) -> ShadowOut {
     let world4 = u_draw.model * vec4<f32>(in.position, 1.0);
     out.clip_pos = u_pass.scene.shadow_vp * world4;
     out.uv = in.uv * u_draw.uv_st.xy + u_draw.uv_st.zw;
+    out.color_a = in.color.a;
     return out;
 }
 
 @fragment
 fn fs_shadow(in: ShadowOut) -> @location(0) vec4<f32> {
-    let alpha = textureSample(t_albedo, s_albedo, in.uv).a * u_draw.base_color.a;
+    let alpha = textureSample(t_albedo, s_albedo, in.uv).a * u_draw.base_color.a * in.color_a;
     if (u_draw.pbr_extra.z > 0.0 && alpha < u_draw.pbr_extra.z) {
         discard;
     }

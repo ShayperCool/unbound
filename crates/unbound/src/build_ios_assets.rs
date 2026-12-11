@@ -64,6 +64,10 @@ pub struct PackedIosMeshMeta {
     pub submesh_count: u32,
     #[serde(default)]
     pub has_bones: bool,
+    #[serde(default)]
+    pub bounds_min: [f32; 3],
+    #[serde(default)]
+    pub bounds_max: [f32; 3],
 }
 
 fn default_one_u32() -> u32 {
@@ -94,6 +98,8 @@ pub struct PackedIosMaterialMeta {
     pub bump_scale: f32,
     #[serde(default)]
     pub cutoff: f32,
+    #[serde(default)]
+    pub alpha_test: bool,
     pub alpha_blend: bool,
 }
 
@@ -994,11 +1000,39 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
 /// `ShaderLab.ParsePassState` + `ShaderLab.Queue` parsing on iOS.
 fn compact_shaderlab_header(source: &str) -> String {
     let has_packed_uv = source.contains("UnpackToVec2");
-    let has_surface = source.to_ascii_lowercase().contains("#pragma surface");
+    let mut has_surface = false;
     let mut out = String::with_capacity(512);
     let mut in_program = false;
+    let mut in_block_comment = false;
     for line in source.lines() {
-        let trimmed = line.trim();
+        // Strip `/* ... */` and `// ...` comments while tracking multiline block comments so
+        // commented-out `#pragma surface` or `CGPROGRAM` lines never trigger false positives.
+        let mut active = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                active.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        let trimmed = active.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         let upper = trimmed.to_ascii_uppercase();
         if !in_program {
             if upper.starts_with("CGPROGRAM")
@@ -1011,22 +1045,28 @@ fn compact_shaderlab_header(source: &str) -> String {
                 in_program = true;
                 continue;
             }
-            if !trimmed.is_empty() && !trimmed.starts_with("//") {
-                out.push_str(trimmed);
-                out.push('\n');
+            out.push_str(trimmed);
+            out.push('\n');
+        } else {
+            if trimmed.to_ascii_lowercase().contains("#pragma surface") {
+                has_surface = true;
             }
-        } else if upper.starts_with("ENDCG")
-            || upper.starts_with("ENDHLSL")
-            || upper.starts_with("ENDGLSL")
-        {
-            in_program = false;
+            if upper.starts_with("ENDCG")
+                || upper.starts_with("ENDHLSL")
+                || upper.starts_with("ENDGLSL")
+            {
+                in_program = false;
+            }
         }
     }
     if has_packed_uv {
         out.push_str("// UnpackToVec2\n");
     }
     if has_surface {
-        out.push_str("// #pragma surface\n");
+        // Emit inside a minimal non-comment program block so `ShaderLab.ParsePassState`
+        // preserves `#pragma surface` after stripping comments while still stripping the block
+        // before tokenizing ShaderLab commands.
+        out.push_str("CGPROGRAM\n#pragma surface surf Standard\nENDCG\n");
     }
     out
 }
@@ -1198,7 +1238,10 @@ fn pack_single_texture(
     summary: &mut IosAssetPackSummary,
 ) -> Result<()> {
     let bytes = fs::read(path)?;
-    let settings = unbound_assets::texture::TextureSettings::read(meta_val, "iPhone");
+    let mut settings = unbound_assets::texture::TextureSettings::read(meta_val, "iPhone");
+    // iOS Metal mobile_lit3d.wgsl unpacks tangent-space XYZ directly (R=X, G=Y, B=Z),
+    // matching Unity iOS UNITY_NO_DXT5nm and flat_normal_texture = [128, 128, 255, 255].
+    settings.normal_maps_xyz = true;
     let imported = unbound_assets::texture::import_texture(path, &bytes, meta_val, settings)?;
     let Some(top_mip) = imported.mips.first() else {
         return Ok(());
@@ -1477,12 +1520,28 @@ fn pack_single_model(
         }
         let uv0 = mesh.uvs.first();
         let mut verts = Vec::with_capacity(mesh.positions.len());
+        let mut bounds_min = [f32::INFINITY; 3];
+        let mut bounds_max = [f32::NEG_INFINITY; 3];
         for i in 0..mesh.positions.len() {
             let pos = mesh.positions[i];
+            for c in 0..3 {
+                if pos[c].is_finite() {
+                    if pos[c] < bounds_min[c] {
+                        bounds_min[c] = pos[c];
+                    }
+                    if pos[c] > bounds_max[c] {
+                        bounds_max[c] = pos[c];
+                    }
+                }
+            }
             let norm = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             let uv = uv0.and_then(|u| u.get(i).copied()).unwrap_or([0.0, 0.0]);
             let col = mesh.colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
             verts.push((pos, norm, uv, col));
+        }
+        if !bounds_min[0].is_finite() || !bounds_max[0].is_finite() {
+            bounds_min = [0.0; 3];
+            bounds_max = [0.0; 3];
         }
 
         let bone_weights: Vec<([f32; 4], [i32; 4])> = mesh
@@ -1515,6 +1574,8 @@ fn pack_single_model(
                 index_count: total_indices as u32,
                 submesh_count: mesh.submeshes.len().max(1) as u32,
                 has_bones: !bone_weights.is_empty() && !mesh.bind_poses.is_empty(),
+                bounds_min,
+                bounds_max,
             },
         );
         index.mesh_by_guid.entry(guid.to_string()).or_insert(key);
@@ -1615,11 +1676,6 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
             .and_then(|v| v.as_ref())
             .map(|r| r.file_id)
             .unwrap_or(46);
-        let keywords = doc
-            .body
-            .get("m_ShaderKeywords")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
         let render_queue = doc
             .body
             .get("m_CustomRenderQueue")
@@ -1628,7 +1684,7 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
 
         let mut color = [1.0f32, 1.0, 1.0, 1.0];
         let mut emission = [0.0f32, 0.0, 0.0];
-        let emission_enabled = keywords.contains("_EMISSION");
+        let emission_enabled = material_has_keyword(&doc.body, "_EMISSION");
         let mut metallic = 0.0f32;
         let mut smoothness = 0.5f32;
         let mut main_tex_guid = String::new();
@@ -1636,9 +1692,12 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
         let mut bump_tex_guid = String::new();
         let mut bump_scale = 1.0f32;
         let mut cutoff = 0.0f32;
+        let mut alpha_test = (2400..2600).contains(&render_queue)
+            || material_has_keyword(&doc.body, "_ALPHATEST_ON");
         let mut alpha_blend = render_queue >= 3000
-            || keywords.contains("_ALPHABLEND_ON")
-            || keywords.contains("_SURFACE_TYPE_TRANSPARENT");
+            || material_has_keyword(&doc.body, "_ALPHABLEND_ON")
+            || material_has_keyword(&doc.body, "_ALPHAPREMULTIPLY_ON")
+            || material_has_keyword(&doc.body, "_SURFACE_TYPE_TRANSPARENT");
 
         if let Some(props) = doc.body.get("m_SavedProperties") {
             if let Some(colors) = props.get("m_Colors").and_then(|v| v.as_seq()) {
@@ -1665,7 +1724,9 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
                                     "_Glossiness" | "_Smoothness" => smoothness = fv as f32,
                                     "_BumpScale" => bump_scale = fv as f32,
                                     "_Cutoff" => cutoff = fv as f32,
+                                    "_Mode" if (0.5..1.5).contains(&fv) => alpha_test = true,
                                     "_Mode" if fv >= 2.0 => alpha_blend = true,
+                                    "_AlphaClip" if fv >= 0.5 => alpha_test = true,
                                     "_Surface" if fv >= 1.0 => alpha_blend = true,
                                     _ => {}
                                 }
@@ -1740,6 +1801,7 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
             bump_tex_guid,
             bump_scale,
             cutoff,
+            alpha_test,
             alpha_blend,
         });
     }
@@ -1758,8 +1820,25 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
         bump_tex_guid: String::new(),
         bump_scale: 1.0,
         cutoff: 0.0,
+        alpha_test: false,
         alpha_blend: false,
     })
+}
+
+/// Checks Unity 6000.0 `m_ValidKeywords` (YAML sequence) and legacy `m_ShaderKeywords`
+/// (space-delimited string) for an exact shader keyword match.
+fn material_has_keyword(body: &unbound_yaml::Value, keyword: &str) -> bool {
+    if let Some(seq) = body.get("m_ValidKeywords").and_then(|v| v.as_seq())
+        && seq.iter().any(|item| item.as_str() == Some(keyword))
+    {
+        return true;
+    }
+    if let Some(legacy) = body.get("m_ShaderKeywords").and_then(|v| v.as_str())
+        && legacy.split_whitespace().any(|tok| tok == keyword)
+    {
+        return true;
+    }
+    false
 }
 
 fn read_mat_color(v: &unbound_yaml::Value, fallback: [f32; 4]) -> [f32; 4] {
@@ -2160,5 +2239,162 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 3);
         assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn compact_shaderlab_header_preserves_uncommented_pragma_surface_only() {
+        let surface_shader = r#"
+Shader "Custom/SurfacePbr" {
+    SubShader {
+        Tags { "RenderType"="Opaque" }
+        CGPROGRAM
+        #pragma surface surf Standard fullforwardshadows
+        void surf(Input IN, inout SurfaceOutputStandard o) {}
+        ENDCG
+    }
+}
+"#;
+        let compacted = compact_shaderlab_header(surface_shader);
+        assert!(
+            compacted.contains("CGPROGRAM\n#pragma surface surf Standard\nENDCG\n"),
+            "compacted header must emit non-comment #pragma surface block: {compacted}"
+        );
+        assert!(!compacted.contains("// #pragma surface"));
+
+        // Control: commented-out #pragma surface must NOT emit surface marker.
+        let commented = r#"
+Shader "Custom/UnlitCommented" {
+    SubShader {
+        Pass {
+            CGPROGRAM
+            // #pragma surface surf Standard
+            /* #pragma surface surf Lambert */
+            ENDCG
+        }
+    }
+}
+"#;
+        let compacted_unlit = compact_shaderlab_header(commented);
+        assert!(
+            !compacted_unlit.contains("#pragma surface"),
+            "commented #pragma surface must be ignored: {compacted_unlit}"
+        );
+    }
+
+    #[test]
+    fn parse_unity_material_reads_unity6_valid_keywords_and_cutout_state() {
+        let dir = std::env::temp_dir().join("unbound-ios-mat-valid-kw-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mat_path = dir.join("CutoutEmissive.mat");
+        fs::write(
+            &mat_path,
+            r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  m_Name: CutoutEmissive
+  m_Shader: {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}
+  m_ValidKeywords:
+  - _EMISSION
+  - _ALPHATEST_ON
+  m_CustomRenderQueue: 2450
+  m_SavedProperties:
+    m_Floats:
+    - _Cutoff: 0.42
+    - _Mode: 1
+    m_Colors:
+    - _EmissionColor: {r: 0.2, g: 0.8, b: 1.0, a: 1.0}
+"#,
+        )
+        .unwrap();
+        let meta = parse_unity_material(&mat_path).unwrap();
+        assert!(meta.emission_enabled);
+        assert!(meta.alpha_test);
+        assert!(!meta.alpha_blend);
+        assert!((meta.cutoff - 0.42).abs() < 1e-4);
+
+        // Control: opaque Standard material with serialized default _Cutoff: 0.5 must NOT be alpha_test.
+        let opaque_path = dir.join("OpaqueStandard.mat");
+        fs::write(
+            &opaque_path,
+            r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  m_Name: OpaqueStandard
+  m_Shader: {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}
+  m_ValidKeywords: []
+  m_CustomRenderQueue: -1
+  m_SavedProperties:
+    m_Floats:
+    - _Cutoff: 0.5
+    - _Mode: 0
+"#,
+        )
+        .unwrap();
+        let opaque = parse_unity_material(&opaque_path).unwrap();
+        assert!(!opaque.emission_enabled);
+        assert!(!opaque.alpha_test);
+        assert!(!opaque.alpha_blend);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_single_texture_normal_map_packs_xyz_not_dxt5nm() {
+        let dir = std::env::temp_dir().join("unbound-ios-normal-xyz-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a 4x4 uncompressed 32-bit TGA normal map with distinctive RGBA=(64, 192, 240, 255)
+        // so XYZ vs DXT5nm ([255, 192, 192, 64]) is unmistakable.
+        let tga_path = dir.join("test_normal.tga");
+        let mut tga = vec![0u8; 18 + 4 * 4 * 4];
+        tga[2] = 2; // uncompressed true-color
+        tga[12] = 4; // width = 4
+        tga[14] = 4; // height = 4
+        tga[16] = 32; // 32 bpp (BGRA)
+        tga[17] = 8; // 8 alpha bits
+        for px in tga[18..].chunks_exact_mut(4) {
+            px.copy_from_slice(&[240, 192, 64, 255]); // B, G, R, A
+        }
+        fs::write(&tga_path, &tga).unwrap();
+
+        let meta_yaml = r#"fileFormatVersion: 2
+guid: 11223344556677889900aabbccddeeff
+TextureImporter:
+  textureType: 1
+  mipmapEnabled: 0
+  textureCompression: 0
+"#;
+        let meta_val = unbound_yaml::parse_value(meta_yaml).unwrap();
+        let mut index = PackedIosAssetIndex::default();
+        let mut summary = IosAssetPackSummary::default();
+        pack_single_texture(
+            &tga_path,
+            "11223344556677889900aabbccddeeff",
+            &meta_val,
+            &dir,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+
+        let utex_bytes = fs::read(dir.join("11223344556677889900aabbccddeeff.utex")).unwrap();
+        // Header is 32 bytes, followed by mip 0 (mw:4, mh:4, len:4 = 12 bytes), then RGBA pixels.
+        let px_offset = 32 + 12;
+        assert!(utex_bytes.len() >= px_offset + 4);
+        let r = utex_bytes[px_offset];
+        let g = utex_bytes[px_offset + 1];
+        let b = utex_bytes[px_offset + 2];
+        assert!(
+            r < 120,
+            "expected XYZ tangent normal R (~64), not DXT5nm R=255 (got rgba=[{r},{g},{b},{}])",
+            utex_bytes[px_offset + 3]
+        );
+        assert!(g > 150, "expected XYZ tangent normal G (~192), got {g}");
+        assert!(b > 180, "expected XYZ tangent normal B (~240), got {b}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

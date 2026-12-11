@@ -38,6 +38,10 @@ namespace UnityEngine
         internal static Func<ulong, string, int, bool> UploadDeferredModelMesh = (handle, guid, index) =>
             Native.UploadModelMesh(handle, guid, index);
 
+        /// <summary>Optional platform hydrator (e.g. mobile packed `.umesh`) invoked by
+        /// <see cref="EnsureModelLoaded"/> before falling back to <see cref="LoadModelMeshJson"/>.</summary>
+        internal static Func<Mesh, bool> DeferredMeshHydrator;
+
         /// <summary>The mesh is being read from its file: its changes are no edits.</summary>
         bool m_Reading;
 
@@ -146,9 +150,12 @@ namespace UnityEngine
             foreach (var s in m_SubMeshes) s.DeferredIndexCount = 0;
             try
             {
-                var json = LoadModelMeshJson(m_ModelGuid, m_ModelMeshIndex);
-                using var doc = JsonDocument.Parse(json);
-                Fill(doc.RootElement);
+                if (DeferredMeshHydrator == null || !DeferredMeshHydrator(this))
+                {
+                    var json = LoadModelMeshJson(m_ModelGuid, m_ModelMeshIndex);
+                    using var doc = JsonDocument.Parse(json);
+                    Fill(doc.RootElement);
+                }
             }
             catch (Exception e)
             {
@@ -162,7 +169,8 @@ namespace UnityEngine
                 m_GraphicsVerticesDirty = wasGfxVertsDirty;
                 m_GraphicsDirtyIndices = wasGfxIndicesDirty;
                 m_PositionsVersion = prevPositionsVersion;
-                m_Bounds = bounds;
+                if (bounds.size != Vector3.zero)
+                    m_Bounds = bounds;
                 m_LoadingModel = false;
             }
         }
