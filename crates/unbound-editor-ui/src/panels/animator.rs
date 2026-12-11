@@ -268,6 +268,7 @@ struct Panel {
     selected: Option<Node>,
     new_state: String,
     new_param: String,
+    parameter_filter: String,
     param_type: usize,
     new_layer: String,
     transition: Transition,
@@ -293,6 +294,143 @@ impl Panel {
     }
 }
 
+pub fn show_parameters(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
+    let theme = &state.theme;
+    let path = &mut state.animator_controller_path;
+    if path.is_empty()
+        && let Some(a) = state.assets.iter().find(|a| asset_is(a, "controller"))
+    {
+        path.clone_from(&a.path);
+    }
+    let id = ui.make_persistent_id("parameter_editor");
+    let mut panel = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<Panel>(id))
+        .unwrap_or_default();
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(540.));
+            ui.horizontal(|ui| {
+                let label = if path.is_empty() {
+                    "No controller"
+                } else {
+                    file_name(path)
+                };
+                widgets::field_combo(ui, theme, "controller", label)
+                    .width((ui.available_width() - 58.).max(70.))
+                    .show_ui(ui, |ui| {
+                        for asset in state.assets.iter().filter(|a| asset_is(a, "controller")) {
+                            if ui
+                                .selectable_label(*path == asset.path, file_name(&asset.path))
+                                .on_hover_text(&asset.path)
+                                .clicked()
+                            {
+                                path.clone_from(&asset.path);
+                            }
+                        }
+                    });
+                let reload =
+                    widgets::small_action(ui, theme, IconKind::Refresh, "Reload controller", false)
+                        .clicked();
+                if !path.is_empty()
+                    && (reload
+                        || panel.path != *path && state.animator_controller_raw["path"] != *path)
+                {
+                    state.animator_controller_raw = Value::Null;
+                    inspect(bridge, path);
+                }
+                if panel.path != *path {
+                    panel = Panel {
+                        path: path.clone(),
+                        ..Default::default()
+                    };
+                }
+                if widgets::small_action(
+                    ui,
+                    theme,
+                    IconKind::Animator,
+                    "Open Animator graph",
+                    false,
+                )
+                .clicked()
+                {
+                    state
+                        .pending_open_tabs
+                        .push(crate::layout::EditorTab::Animator);
+                }
+            });
+            if path.is_empty() {
+                ui.label("No Animator Controller assets found");
+                return;
+            }
+            if state.animator_controller_raw["path"] != *path {
+                ui.label("Controller unavailable. Refresh to retry.");
+                return;
+            }
+            let editor = Editor {
+                bridge,
+                path,
+                layer: 0,
+                writable: !state.status.is_playing,
+            };
+            if !editor.writable {
+                ui.label("Read-only in Play mode");
+            }
+            ui.add_space(6.);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                panel.params(
+                    ui,
+                    theme,
+                    list(&state.animator_controller_raw, "parameters"),
+                    &editor,
+                )
+            });
+        });
+    ui.ctx().data_mut(|d| d.insert_temp(id, panel));
+}
+
+fn parameter_default(ui: &mut Ui, theme: &Theme, p: &Value, editor: &Editor<'_>) {
+    let ty = p["type"].as_str().unwrap_or("?");
+    let key = match ty {
+        "Bool" => "defaultBool",
+        "Int" => "defaultInt",
+        "Float" => "defaultFloat",
+        _ => {
+            ui.colored_label(theme.text_3, ty);
+            return;
+        }
+    };
+    let mut next = None;
+    ui.add_enabled_ui(editor.writable, |ui| {
+        if ty == "Bool" {
+            let mut value = p[key].as_bool().unwrap_or(false);
+            widgets::property_row(ui, theme, ty, false, |ui| {
+                if ui.checkbox(&mut value, "").changed() {
+                    next = Some(json!(value));
+                }
+            });
+        } else if let Some(raw) =
+            super::super::project_settings::commit_text_row(ui, theme, key, ty, &p[key].to_string())
+        {
+            next = if ty == "Int" {
+                raw.trim().parse::<i32>().ok().map(|v| json!(v))
+            } else {
+                raw.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| json!(v))
+            };
+        }
+    });
+    if let Some(v) = next {
+        let mut args = p.clone();
+        args["op"] = json!("add_parameter");
+        args[key] = v;
+        editor.edit(args);
+    }
+}
 pub fn show_animator(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let id = Id::NULL.with("animator_panel");
     let mut panel = ui
@@ -1046,27 +1184,28 @@ impl Panel {
     }
 
     fn params(&mut self, ui: &mut Ui, theme: &Theme, params: &[Value], editor: &Editor<'_>) {
+        widgets::search_field(ui, theme, &mut self.parameter_filter, "Find parameters");
+        let query = self.parameter_filter.trim().to_ascii_lowercase();
+        ui.add_space(3.);
         for p in params {
-            let ty = p["type"].as_str().unwrap_or("?");
-            ui.horizontal(|ui| {
-                if editor.writable && remove(ui, theme, name(p)) {
-                    editor.edit(json!({"op":"remove_parameter","name":name(p)}));
-                }
-                ui.add(egui::Label::new(name(p)).truncate())
-                    .on_hover_text(name(p));
+            if !query.is_empty() && !name(p).to_ascii_lowercase().contains(&query) {
+                continue;
+            }
+            ui.push_id(name(p), |ui| {
+                ui.horizontal(|ui| {
+                    if editor.writable && remove(ui, theme, name(p)) {
+                        editor.edit(json!({"op":"remove_parameter","name":name(p)}));
+                    }
+                    ui.add(egui::Label::new(name(p)).truncate())
+                        .on_hover_text(name(p));
+                });
+                parameter_default(ui, theme, p, editor);
             });
-            let value = match ty {
-                "Float" => format!("Float    {}", p["defaultFloat"]),
-                "Int" => format!("Int    {}", p["defaultInt"]),
-                "Bool" => format!("Bool    {}", p["defaultBool"]),
-                _ => ty.to_owned(),
-            };
-            ui.label(RichText::new(value).monospace().color(theme.text_3));
             ui.separator();
         }
         ui.add_enabled_ui(editor.writable, |ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.new_param)
+                widgets::field_edit(&mut self.new_param)
                     .hint_text("Parameter name")
                     .desired_width(f32::INFINITY),
             );
@@ -1082,7 +1221,10 @@ impl Panel {
                     .icon(widgets::combo_arrow)
                     .show_index(ui, &mut self.param_type, types.len(), |i| types[i]);
                 if ui
-                    .add_enabled(!duplicate && !param.is_empty(), egui::Button::new("+ Add"))
+                    .add_enabled(
+                        !duplicate && !param.is_empty(),
+                        widgets::action_button(theme, "+ Add"),
+                    )
                     .clicked()
                 {
                     editor.edit(

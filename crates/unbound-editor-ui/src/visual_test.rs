@@ -477,7 +477,7 @@ fn profile_fixture(tab: EditorTab) -> EditorApp {
         {"name":"Run","position":[490,120,0],"transitions":[{"to":"Idle"},{"to":"Jump"}]},
         {"name":"Jump","position":[490,260,0],"transitions":[{"to":"Fall"}]},
         {"name":"Fall","position":[230,260,0],"transitions":[{"to":"Idle"}]}
-    ]},{"name":"Upper Body","states":[]}],"parameters":[{"name":"Speed","type":"Float"},{"name":"Grounded","type":"Bool"}]});
+    ]},{"name":"Upper Body","states":[]}],"parameters":[{"name":"Speed","type":"Float","defaultFloat":1.5,"defaultBool":false,"defaultInt":0},{"name":"Grounded","type":"Bool","defaultBool":true,"defaultInt":0,"defaultFloat":0}]});
     app
 }
 
@@ -523,6 +523,11 @@ fn editor_windows() {
             "animator",
             EditorTab::Animator,
             vec!["Idle", "Run", "Base Layer"],
+        ),
+        (
+            "parameters",
+            EditorTab::AnimatorParameter,
+            vec!["Grounded", "Speed", "1.5"],
         ),
         (
             "progress",

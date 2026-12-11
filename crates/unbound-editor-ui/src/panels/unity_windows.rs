@@ -1323,7 +1323,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
 
 #[path = "animator.rs"]
 mod animator;
-pub use animator::show_animator;
+pub use animator::{show_animator, show_parameters};
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
 // 6. Audio Mixer Window

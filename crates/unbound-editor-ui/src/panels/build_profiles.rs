@@ -238,6 +238,7 @@ fn scene_list(ui: &mut Ui, t: &Theme, s: &mut EditorState, b: &EditorBridge) {
                     vec2(width, 22.),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
+                        ui.set_width(width);
                         ui.add(
                             egui::Label::new(RichText::new(name).color(if exists {
                                 t.text

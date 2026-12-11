@@ -24,6 +24,7 @@ pub enum EditorTab {
     // Animation
     Animation,
     Animator,
+    AnimatorParameter,
     // Audio & AI
     AudioMixer,
     Navigation,
@@ -55,6 +56,7 @@ impl EditorTab {
             Self::FrameDebugger => "Frame Debugger".into(),
             Self::Animation => "Animation".into(),
             Self::Animator => "Animator".into(),
+            Self::AnimatorParameter => "Animator Parameter".into(),
             Self::AudioMixer => "Audio Mixer".into(),
             Self::Navigation => "Navigation".into(),
             Self::Profiler => "Profiler".into(),

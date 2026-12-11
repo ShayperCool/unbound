@@ -1291,7 +1291,7 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Lighting => I::Light,
             EditorTab::LightExplorer => I::Bulb,
             EditorTab::Animation => I::Animation,
-            EditorTab::Animator => I::Animator,
+            EditorTab::Animator | EditorTab::AnimatorParameter => I::Animator,
             EditorTab::Profiler => I::Profiler,
             EditorTab::FrameDebugger => I::Layers,
             EditorTab::Navigation => I::Navigation,
@@ -1413,6 +1413,9 @@ impl TabViewer for EditorTabViewer<'_> {
             }
             EditorTab::Animation => {
                 panels::unity_windows::show_animation(ui, self.state, self.bridge)
+            }
+            EditorTab::AnimatorParameter => {
+                panels::unity_windows::show_parameters(ui, self.state, self.bridge)
             }
             EditorTab::Animator => {
                 panels::unity_windows::show_animator(ui, self.state, self.bridge)

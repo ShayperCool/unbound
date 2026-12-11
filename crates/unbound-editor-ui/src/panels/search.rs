@@ -636,6 +636,11 @@ fn standard_editor_windows() -> Vec<(EditorTab, &'static str, IconKind)> {
         (EditorTab::FrameDebugger, "Analysis", IconKind::Camera),
         (EditorTab::Animation, "Animation", IconKind::Animation),
         (EditorTab::Animator, "Animation", IconKind::Animator),
+        (
+            EditorTab::AnimatorParameter,
+            "Animation",
+            IconKind::Animator,
+        ),
         (EditorTab::AudioMixer, "Audio", IconKind::Audio),
         (EditorTab::Navigation, "AI", IconKind::Gizmo),
         (EditorTab::Profiler, "Analysis", IconKind::Settings),

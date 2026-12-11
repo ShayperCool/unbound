@@ -574,7 +574,11 @@ pub fn show_menu_bar(
                         }
                     });
                     ui.menu_button("Animation", |ui| {
-                        for tab in [EditorTab::Animation, EditorTab::Animator] {
+                        for tab in [
+                            EditorTab::Animation,
+                            EditorTab::Animator,
+                            EditorTab::AnimatorParameter,
+                        ] {
                             if ui.button(tab.title()).clicked() {
                                 layout.focus_or_open(tab);
                                 ui.close();
