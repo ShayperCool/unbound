@@ -348,7 +348,6 @@ namespace UnityEngine
                 MainThreadCheck.Check("get_isVirtual");
                 if (m_Handle != 0 && !m_DeferredClipPresent) return State("get_isVirtual").IsVirtual != 0;
                 if (!m_DeferredClipPresent) return false;
-                AudioSystem.CheckMainThread("get_isVirtual");
                 ThrowIfDestroyed();
                 return true;
             }
@@ -1003,14 +1002,14 @@ namespace UnityEngine
 
         AudioSourceState State(string api)
         {
-            AudioSystem.CheckMainThread(api);
+            MainThreadCheck.Check(api);
             ThrowIfDestroyed();
             return m_Handle == 0 ? default : AudioBackend.Current.State(m_Handle);
         }
 
         void Seek(double frames, string api)
         {
-            AudioSystem.CheckMainThread(api);
+            MainThreadCheck.Check(api);
             ThrowIfDestroyed();
             Flush();
             Command(new AudioSourceCommand { Kind = AudioCommandKind.Seek, Time = Math.Max(0.0, frames) });
