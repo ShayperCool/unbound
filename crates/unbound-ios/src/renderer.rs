@@ -10,10 +10,9 @@
 use crate::gfx::{
     self, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, IosLightData, IosSceneLighting, IosVertex,
     PendingMeshUpload, PendingRenderTargetEnsure, PendingTextureUpload, SubmittedFrame,
-    UTEX_FMT_ASTC_4X4_SRGB,
-    UTEX_FMT_ASTC_4X4_UNORM, UTEX_FMT_ASTC_6X6_SRGB, UTEX_FMT_ASTC_6X6_UNORM,
-    UTEX_FMT_ASTC_8X8_SRGB, UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB, UTEX_FMT_RGBA8_UNORM,
-    draw_state,
+    UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM, UTEX_FMT_ASTC_6X6_SRGB,
+    UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB, UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB,
+    UTEX_FMT_RGBA8_UNORM, draw_state,
 };
 use crate::manifest::IosPackManifest;
 use crate::{metal_plugin, plugins};
