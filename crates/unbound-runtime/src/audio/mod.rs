@@ -22,20 +22,29 @@ pub mod normalize;
 pub mod pitch;
 pub mod plugin;
 pub mod protocol;
+pub(crate) mod queue;
 pub(crate) mod ramp;
 pub mod reverb;
 pub mod spatial;
 pub(crate) mod wavetable;
 
 use anyhow::Result;
-pub use mixer::{Clip, Mixer, MixerConfig, SourceParams, StreamProvider};
-use protocol::{AudioFramePacket, AudioStatus, Callback, frame_flags};
+use mixer::SharedRing;
+pub use mixer::{
+    Clip, ClipStore, Mixer, MixerConfig, PreparedClipPcm, SourceParams, StreamProvider,
+};
+use protocol::{
+    AudioFramePacket, AudioSourceCommand, AudioSourceState, AudioStatus, Callback, callback,
+    command, frame_flags, source_flags, voice_state,
+};
+use queue::{AudioCommand, FrameUpdate, LockFreeQueue, Pop, in_audio_callback, invoke_callback};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use unbound_yaml::Value;
@@ -167,7 +176,7 @@ pub fn set_device_opener(opener: Arc<dyn DeviceOpener>) {
 }
 
 /// The dsp clock, readable without the mixer's lock (`AudioSettings.dspTime` is called from
-/// `OnAudioFilterRead`, while the mixer is locked).
+/// `OnAudioFilterRead`, while the mixer is busy).
 #[derive(Default)]
 struct Clock {
     frames: AtomicU64,
@@ -180,9 +189,358 @@ impl Clock {
         self.frames.store(mixer.frames(), Ordering::Release);
     }
 
+    fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Acquire)
+    }
+
     fn seconds(&self) -> f64 {
         let rate = self.rate.load(Ordering::Acquire).max(1);
         self.frames.load(Ordering::Acquire) as f64 / rate as f64
+    }
+}
+
+/// Lock-free configuration & status counters mirrored from [`Mixer`] so queries and `AudioFrame`
+/// never contend on the render lock.
+struct ConfigSnapshot {
+    sample_rate: AtomicU32,
+    buffer_size: AtomicU32,
+    speaker_mode: AtomicI32,
+    real_voices: AtomicU32,
+    playing_sources: AtomicUsize,
+    has_multichannel_clips: AtomicBool,
+    has_active_ambisonic: AtomicBool,
+}
+
+impl Default for ConfigSnapshot {
+    fn default() -> Self {
+        let cfg = MixerConfig::default();
+        Self {
+            sample_rate: AtomicU32::new(cfg.sample_rate),
+            buffer_size: AtomicU32::new(cfg.buffer_size),
+            speaker_mode: AtomicI32::new(cfg.speaker_mode),
+            real_voices: AtomicU32::new(cfg.real_voices as u32),
+            playing_sources: AtomicUsize::new(0),
+            has_multichannel_clips: AtomicBool::new(false),
+            has_active_ambisonic: AtomicBool::new(false),
+        }
+    }
+}
+
+impl ConfigSnapshot {
+    fn store(&self, mixer: &Mixer) {
+        self.sample_rate
+            .store(mixer.config.sample_rate, Ordering::Release);
+        self.buffer_size
+            .store(mixer.config.buffer_size, Ordering::Release);
+        self.speaker_mode
+            .store(mixer.config.speaker_mode, Ordering::Release);
+        self.real_voices
+            .store(mixer.config.real_voices as u32, Ordering::Release);
+        self.playing_sources
+            .store(mixer.playing_sources(), Ordering::Release);
+        self.has_active_ambisonic.store(
+            mixer.plugins.active_ambisonic().is_some(),
+            Ordering::Release,
+        );
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Option<Callback>>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::align_of::<Option<Callback>>() == std::mem::align_of::<usize>());
+
+/// Lock-free storage for the installed managed audio callback pointer.
+#[derive(Default)]
+struct AtomicCallback(AtomicUsize);
+
+impl AtomicCallback {
+    fn store(&self, cb: Option<Callback>) {
+        self.0
+            .store(cb.map_or(0, |f| f as usize), Ordering::Release);
+    }
+
+    fn load(&self) -> Option<Callback> {
+        let raw = self.0.load(Ordering::Acquire);
+        if raw == 0 {
+            None
+        } else {
+            // SAFETY: `raw` was produced by `Callback as usize` in `store`.
+            Some(unsafe { std::mem::transmute::<usize, Callback>(raw) })
+        }
+    }
+}
+
+#[derive(Default)]
+struct PublishedSource {
+    state: AudioSourceState,
+    /// Queued commands for this source not yet drained into `Mixer`.
+    in_flight: u32,
+    clip: u64,
+    flags: u32,
+    pitch: f32,
+    spatial_blend: f32,
+    spatial_blend_scalar: Option<f32>,
+    spatial_blend_curve_2d: bool,
+    released: bool,
+}
+
+impl PublishedSource {
+    fn is_two_d(&self) -> bool {
+        self.spatial_blend <= 0.0
+            && self.spatial_blend_scalar.is_none_or(|v| v <= 0.0)
+            && self.spatial_blend_curve_2d
+    }
+
+    fn as_admission_params(&self) -> SourceParams {
+        SourceParams {
+            clip: self.clip,
+            flags: self.flags,
+            pitch: self.pitch,
+            spatial_blend: if self.is_two_d() { 0.0 } else { 1.0 },
+            ..Default::default()
+        }
+    }
+}
+
+/// Leaf-locked control/query snapshot shared between main thread, callbacks, and the audio thread.
+///
+/// Lock order invariant: NEVER held while acquiring `Engine::mixer` or `ClipStore` or while
+/// invoking any managed callback.
+struct PublishedState {
+    sources: HashMap<u64, PublishedSource>,
+    source_rings: HashMap<u64, SharedRing>,
+    spatializer_floats: HashMap<(u64, i32), f32>,
+    ambisonic_floats: HashMap<(u64, i32), f32>,
+    completed_stream_tokens: Vec<(u64, i32)>,
+}
+
+impl Default for PublishedState {
+    fn default() -> Self {
+        Self {
+            sources: HashMap::with_capacity(64),
+            source_rings: HashMap::with_capacity(16),
+            spatializer_floats: HashMap::new(),
+            ambisonic_floats: HashMap::new(),
+            completed_stream_tokens: Vec::with_capacity(64),
+        }
+    }
+}
+
+/// Reusable scratch buffers owned by a drainer so RT command drains allocate nothing.
+struct DrainScratch {
+    in_flight: Vec<u64>,
+    released: Vec<u64>,
+}
+
+impl DrainScratch {
+    fn new() -> Self {
+        Self {
+            in_flight: Vec::with_capacity(128),
+            released: Vec::with_capacity(16),
+        }
+    }
+}
+
+fn apply_frame_update(mixer: &mut Mixer, frame: FrameUpdate) {
+    mixer.listener = frame.listener;
+    mixer.listener_matrix = frame.listener_matrix;
+    mixer.listener_volume = frame.listener_volume.max(0.0);
+    mixer.has_listener = frame.flags & frame_flags::HAS_LISTENER != 0;
+    mixer.listener_paused = frame.flags & frame_flags::PAUSED != 0;
+    mixer.listener_filter = frame.flags & frame_flags::LISTENER_FILTER != 0;
+    mixer.listener_plan = frame.listener_plan;
+    mixer.surround_effects = frame.flags & frame_flags::SURROUND_EFFECTS != 0;
+    mixer.listener_chain_measured = frame.flags & frame_flags::LISTENER_CHAIN != 0;
+    mixer.update_listener_filters(
+        frame.listener_filters.map_err(anyhow::Error::msg),
+        frame.flags & frame_flags::EFFECT_TRANSITIONS != 0,
+        frame.flags & frame_flags::SURROUND_EFFECTS != 0,
+    );
+    mixer.update_zone(&frame.zone, frame.flags & frame_flags::ZONE_STARTUP != 0);
+    mixer.update_suspension();
+}
+
+/// Drains queued commands into `mixer` while holding `Engine::mixer`.
+///
+/// When `blocking_on_inconsistent` is `false` (real-time audio thread), an in-progress producer
+/// swap stops draining after a short spin so the audio thread never stalls waiting on a preempted
+/// producer; remaining items are picked up on the next render quantum.
+fn drain_commands_locked(
+    mixer: &mut Mixer,
+    queue: &LockFreeQueue<AudioCommand>,
+    published: &RwLock<PublishedState>,
+    config_snapshot: &ConfigSnapshot,
+    clock: &Clock,
+    scratch: &mut DrainScratch,
+    blocking_on_inconsistent: bool,
+) -> bool {
+    if !queue.has_pending() {
+        return false;
+    }
+    scratch.in_flight.clear();
+    scratch.released.clear();
+    let mut drained_any = false;
+    let mut inconsistent_spins = 0u32;
+    loop {
+        // SAFETY: Caller holds `Engine::mixer`, guaranteeing single-consumer access to `queue`.
+        match unsafe { queue.try_pop() } {
+            Pop::Data(cmd) => {
+                drained_any = true;
+                inconsistent_spins = 0;
+                match cmd {
+                    AudioCommand::UpdateSource {
+                        handle,
+                        params,
+                        output_ring,
+                    } => {
+                        if let Some(ring) = output_ring {
+                            mixer.attach_source_output_ring(handle, ring);
+                        }
+                        let _ = mixer.update_source(handle, params);
+                        scratch.in_flight.push(handle);
+                    }
+                    AudioCommand::SourceCommand { handle, command } => {
+                        let _ = mixer.command(handle, &command);
+                        scratch.in_flight.push(handle);
+                    }
+                    AudioCommand::ReleaseSource { handle } => {
+                        mixer.release_source(handle);
+                        scratch.in_flight.push(handle);
+                        scratch.released.push(handle);
+                    }
+                    AudioCommand::SourceSetSpatialize { handle, spatialize } => {
+                        mixer.source_set_spatialize(handle, spatialize);
+                    }
+                    AudioCommand::SetSpatializerFloat {
+                        handle,
+                        index,
+                        value,
+                    } => {
+                        let _ = mixer.set_spatializer_float(handle, index, value);
+                    }
+                    AudioCommand::SetAmbisonicFloat {
+                        handle,
+                        index,
+                        value,
+                    } => {
+                        let _ = mixer.set_ambisonic_float(handle, index, value);
+                    }
+                    AudioCommand::AttachOutputRing { handle, ring } => {
+                        mixer.attach_source_output_ring(handle, ring);
+                    }
+                    AudioCommand::UpdateGroup {
+                        handle,
+                        gain,
+                        pitch,
+                    } => {
+                        mixer.update_group(handle, gain, pitch);
+                    }
+                    AudioCommand::Frame(frame) => {
+                        apply_frame_update(mixer, frame);
+                    }
+                    AudioCommand::SetCallback(cb) => {
+                        mixer.set_callback(cb);
+                    }
+                }
+            }
+            Pop::Empty => break,
+            Pop::Inconsistent => {
+                inconsistent_spins += 1;
+                if !blocking_on_inconsistent && inconsistent_spins >= 64 {
+                    break;
+                }
+                if inconsistent_spins <= 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+    if drained_any {
+        publish_after_mixer_update(
+            mixer,
+            published,
+            config_snapshot,
+            clock,
+            Some(scratch),
+            blocking_on_inconsistent,
+        );
+    }
+    drained_any
+}
+
+/// Refreshes leaf-locked [`PublishedState`], [`ConfigSnapshot`], and [`Clock`] from `mixer`.
+/// When `allow_insert` is `false` (real-time audio thread and reset worker), does zero heap
+/// allocations by only updating pre-registered source entries.
+fn publish_after_mixer_update(
+    mixer: &mut Mixer,
+    published: &RwLock<PublishedState>,
+    config_snapshot: &ConfigSnapshot,
+    clock: &Clock,
+    drained: Option<&DrainScratch>,
+    allow_insert: bool,
+) {
+    clock.store(mixer);
+    config_snapshot
+        .playing_sources
+        .store(mixer.playing_sources(), Ordering::Release);
+    let mut pub_state = published.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(scratch) = drained {
+        for &handle in &scratch.in_flight {
+            if let Some(entry) = pub_state.sources.get_mut(&handle) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
+        }
+        for &handle in &scratch.released {
+            let remove = pub_state
+                .sources
+                .get(&handle)
+                .is_some_and(|e| e.in_flight == 0 && e.released);
+            if remove {
+                pub_state.sources.remove(&handle);
+                pub_state.source_rings.remove(&handle);
+            }
+        }
+    }
+    mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
+    mixer.write_source_states(&mut |handle, state| {
+        if let Some(entry) = pub_state.sources.get_mut(&handle) {
+            if entry.in_flight == 0 && !entry.released {
+                entry.state = state;
+            }
+        } else if allow_insert {
+            pub_state.sources.insert(
+                handle,
+                PublishedSource {
+                    state,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+}
+
+/// Dispatches any buffered `STREAM_VOICE_COMPLETED` tokens on the main thread outside all locks.
+fn dispatch_completed_stream_tokens(published: &RwLock<PublishedState>, callback: &AtomicCallback) {
+    let tokens: Vec<(u64, i32)> = {
+        let mut pub_state = published.write().unwrap_or_else(|e| e.into_inner());
+        if pub_state.completed_stream_tokens.is_empty() {
+            return;
+        }
+        std::mem::take(&mut pub_state.completed_stream_tokens)
+    };
+    if let Some(cb) = callback.load() {
+        for (handle, token) in tokens {
+            invoke_callback(
+                cb,
+                callback::STREAM_VOICE_COMPLETED,
+                handle,
+                std::ptr::null_mut(),
+                0,
+                0,
+                token as i64,
+            );
+        }
     }
 }
 
@@ -201,7 +559,12 @@ struct ResetWorker {
 }
 
 impl ResetWorker {
-    fn new(mixer: Arc<Mutex<Mixer>>, clock: Arc<Clock>) -> std::io::Result<Self> {
+    fn new(
+        mixer: Arc<Mutex<Mixer>>,
+        clock: Arc<Clock>,
+        published: Arc<RwLock<PublishedState>>,
+        config_snapshot: Arc<ConfigSnapshot>,
+    ) -> std::io::Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
         let (finished, completion) = std::sync::mpsc::sync_channel(0);
         let token = NEXT_RENDER_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -226,7 +589,14 @@ impl ResetWorker {
                             Ordering::Relaxed,
                         );
                         mixer.capture_buffer_scope(token, false);
-                        clock.store(&mixer);
+                        publish_after_mixer_update(
+                            &mut mixer,
+                            &published,
+                            &config_snapshot,
+                            &clock,
+                            None,
+                            false,
+                        );
                     }
                     if finished.send(buffer).is_err() {
                         break;
@@ -279,8 +649,16 @@ impl Drop for ResetWorker {
 /// The audio system of the running game.
 pub struct Engine {
     mixer: Arc<Mutex<Mixer>>,
+    clip_store: Arc<RwLock<ClipStore>>,
+    listener_output: SharedRing,
+    listener_output_wanted: Arc<AtomicBool>,
+    cmd_queue: Arc<LockFreeQueue<AudioCommand>>,
+    published: Arc<RwLock<PublishedState>>,
+    config_snapshot: Arc<ConfigSnapshot>,
+    callback: Arc<AtomicCallback>,
     clock: Arc<Clock>,
     device: Mutex<Option<Box<dyn AudioDevice>>>,
+    has_device_flag: AtomicBool,
     /// Seconds the virtual device still owes.
     owed: Mutex<f64>,
     pub settings: ProjectAudioSettings,
@@ -372,11 +750,15 @@ impl Engine {
     ) -> Self {
         let mut mixer = Mixer::new(MixerConfig::default());
         mixer.defer_voice_submission = true;
+        mixer.defer_stream_completion_callbacks = true;
         mixer.output_rules = output_rules;
         mixer.plugins = plugin::PluginRegistry::new(
             settings.spatializer_plugin.clone(),
             settings.ambisonic_decoder_plugin.clone(),
         );
+        let clip_store = mixer.clip_store();
+        let listener_output = mixer.listener_output_ring();
+        let listener_output_wanted = mixer.listener_output_wanted_flag();
         let configuration = AudioConfiguration {
             speaker_mode: settings.speaker_mode,
             dsp_buffer_size: settings.dsp_buffer_size,
@@ -384,10 +766,21 @@ impl Engine {
             num_real_voices: settings.real_voices,
             num_virtual_voices: settings.virtual_voices,
         };
+        let published = Arc::new(RwLock::new(PublishedState::default()));
+        // Eagerly initialize platform RwLock on the control thread so RT publishes allocate nothing.
+        drop(published.read());
         let engine = Self {
             mixer: Arc::new(Mutex::new(mixer)),
+            clip_store,
+            listener_output,
+            listener_output_wanted,
+            cmd_queue: Arc::new(LockFreeQueue::new()),
+            published,
+            config_snapshot: Arc::new(ConfigSnapshot::default()),
+            callback: Arc::new(AtomicCallback::default()),
             clock: Arc::new(Clock::default()),
             device: Mutex::new(None),
+            has_device_flag: AtomicBool::new(false),
             owed: Mutex::new(0.0),
             settings,
             configuration: Mutex::new(configuration),
@@ -406,7 +799,52 @@ impl Engine {
     }
 
     pub fn mixer(&self) -> MutexGuard<'_, Mixer> {
-        self.mixer.lock().unwrap_or_else(|e| e.into_inner())
+        let mut guard = self.mixer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cmd_queue.has_pending() {
+            let mut scratch = DrainScratch::new();
+            drain_commands_locked(
+                &mut guard,
+                &self.cmd_queue,
+                &self.published,
+                &self.config_snapshot,
+                &self.clock,
+                &mut scratch,
+                true,
+            );
+        }
+        guard
+    }
+
+    /// Non-blocking opportunistic drain: if the mixer render lock is currently idle and we are not
+    /// inside an audio callback, drains queued commands and refreshes snapshots; otherwise returns
+    /// immediately without waiting on the real-time audio thread.
+    fn try_flush_commands(&self) {
+        if in_audio_callback() {
+            return;
+        }
+        if let Ok(mut guard) = self.mixer.try_lock() {
+            if self.cmd_queue.has_pending() {
+                let mut scratch = DrainScratch::new();
+                drain_commands_locked(
+                    &mut guard,
+                    &self.cmd_queue,
+                    &self.published,
+                    &self.config_snapshot,
+                    &self.clock,
+                    &mut scratch,
+                    false,
+                );
+            } else {
+                publish_after_mixer_update(
+                    &mut guard,
+                    &self.published,
+                    &self.config_snapshot,
+                    &self.clock,
+                    None,
+                    true,
+                );
+            }
+        }
     }
 
     /// The mixer configuration for `requested` on a device of `device_channels` (None: the
@@ -429,6 +867,41 @@ impl Engine {
         }
     }
 
+    fn build_render_fn(&self) -> RenderFn {
+        let mixer = self.mixer.clone();
+        let cmd_queue = self.cmd_queue.clone();
+        let published = self.published.clone();
+        let config_snapshot = self.config_snapshot.clone();
+        let clock = self.clock.clone();
+        let capturing = self.capturing.clone();
+        let mut drain_scratch = DrainScratch::new();
+        Box::new(move |out, channels| {
+            let mut mixer = mixer.lock().unwrap_or_else(|e| e.into_inner());
+            if capturing.load(Ordering::Acquire) {
+                out.fill(0.0);
+                return;
+            }
+            drain_commands_locked(
+                &mut mixer,
+                &cmd_queue,
+                &published,
+                &config_snapshot,
+                &clock,
+                &mut drain_scratch,
+                false,
+            );
+            mixer.render(out, channels);
+            publish_after_mixer_update(
+                &mut mixer,
+                &published,
+                &config_snapshot,
+                &clock,
+                None,
+                false,
+            );
+        })
+    }
+
     /// Opens the device (or not) and configures the mixer for it.
     fn start(&self, requested: AudioConfiguration, open_device: bool) -> Result<()> {
         let mut rate = if requested.sample_rate > 0 {
@@ -441,18 +914,7 @@ impl Engine {
         let mut device = None;
         if open_device && !self.settings.disable_audio {
             if let Some(opener) = opener {
-                let mixer = self.mixer.clone();
-                let clock = self.clock.clone();
-                let capturing = self.capturing.clone();
-                let render: RenderFn = Box::new(move |out, channels| {
-                    let mut mixer = mixer.lock().unwrap_or_else(|e| e.into_inner());
-                    if capturing.load(Ordering::Acquire) {
-                        out.fill(0.0);
-                        return;
-                    }
-                    mixer.render(out, channels);
-                    clock.store(&mixer);
-                });
+                let render = self.build_render_fn();
                 let wanted = (requested.sample_rate > 0).then_some(requested.sample_rate);
                 match opener.open(wanted, buffer, render) {
                     Ok(opened) => {
@@ -478,9 +940,19 @@ impl Engine {
             mixer.reconfigure(self.mixer_config(requested, rate, device_channels))?;
             mixer.requested_speaker_mode = requested.speaker_mode;
             mixer.discard_output = device.is_none();
-            self.clock.store(&mixer);
+            self.config_snapshot.store(&mixer);
+            publish_after_mixer_update(
+                &mut mixer,
+                &self.published,
+                &self.config_snapshot,
+                &self.clock,
+                None,
+                true,
+            );
         }
+        let has_device = device.is_some();
         *self.device.lock().unwrap() = device;
+        self.has_device_flag.store(has_device, Ordering::Release);
         Ok(())
     }
 
@@ -494,15 +966,18 @@ impl Engine {
     }
 
     pub fn has_device(&self) -> bool {
-        self.device.lock().unwrap().is_some()
+        self.has_device_flag.load(Ordering::Acquire)
+    }
+
+    pub fn active_speaker_mode(&self) -> i32 {
+        self.config_snapshot.speaker_mode.load(Ordering::Acquire)
     }
 
     /// `AudioSettings.GetConfiguration`: the configuration in use (the device's sample rate).
     pub fn configuration(&self) -> AudioConfiguration {
         let mut configuration = *self.configuration.lock().unwrap();
-        let mixer = self.mixer();
-        configuration.sample_rate = mixer.config.sample_rate;
-        configuration.dsp_buffer_size = mixer.config.buffer_size;
+        configuration.sample_rate = self.config_snapshot.sample_rate.load(Ordering::Acquire);
+        configuration.dsp_buffer_size = self.config_snapshot.buffer_size.load(Ordering::Acquire);
         configuration
     }
 
@@ -516,6 +991,9 @@ impl Engine {
         configuration: AudioConfiguration,
         finish_capture_buffer: bool,
     ) -> bool {
+        if in_audio_callback() {
+            return false;
+        }
         let rate = if configuration.sample_rate > 0 {
             configuration.sample_rate
         } else {
@@ -553,7 +1031,12 @@ impl Engine {
             // Unity 6000.0.71f1, tests/projects/mixersuspend reset delivery controls.
             let mut worker = self.reset_worker.lock().unwrap();
             if worker.is_none() {
-                match ResetWorker::new(self.mixer.clone(), self.clock.clone()) {
+                match ResetWorker::new(
+                    self.mixer.clone(),
+                    self.clock.clone(),
+                    self.published.clone(),
+                    self.config_snapshot.clone(),
+                ) {
                     Ok(created) => *worker = Some(created),
                     Err(error) => {
                         tracing::warn!(
@@ -578,6 +1061,7 @@ impl Engine {
             }
         }
         let had_device = self.device.lock().unwrap().take().is_some();
+        self.has_device_flag.store(false, Ordering::Release);
         let open = had_device || OPENER.read().unwrap().is_some();
         if let Err(error) = self.start(configuration, open) {
             tracing::warn!("audio reset failed: {error:#}");
@@ -590,10 +1074,442 @@ impl Engine {
         true
     }
 
+    // ------------------------------------------------------------------ clips (leaf ClipStore)
+
+    pub fn add_clip(&self, handle: u64, clip: Clip) {
+        if clip.channels > 2 {
+            self.config_snapshot
+                .has_multichannel_clips
+                .store(true, Ordering::Release);
+        }
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_clip(handle, clip);
+    }
+
+    pub fn add_clip_pcm(&self, handle: u64, clip: Clip, pcm: PreparedClipPcm) {
+        if clip.channels > 2 {
+            self.config_snapshot
+                .has_multichannel_clips
+                .store(true, Ordering::Release);
+        }
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_clip_pcm(handle, clip, pcm);
+    }
+
+    pub fn add_backed_clip(&self, handle: u64, clip: Clip, backing: String) {
+        if clip.channels > 2 {
+            self.config_snapshot
+                .has_multichannel_clips
+                .store(true, Ordering::Release);
+        }
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_backed_clip(handle, clip, backing);
+    }
+
+    pub fn set_clip_provider(&self, handle: u64, provider: StreamProvider) -> bool {
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_clip_provider(handle, provider)
+    }
+
+    pub fn clip_memory(&self) -> (usize, usize) {
+        self.clip_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clip_memory()
+    }
+
+    pub fn clip_backing_if_unloaded(&self, handle: u64) -> Option<String> {
+        self.clip_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clip_backing_if_unloaded(handle)
+    }
+
+    pub fn set_clip_pcm(
+        &self,
+        handle: u64,
+        pcm: PreparedClipPcm,
+    ) -> (bool, Option<PreparedClipPcm>) {
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_clip_pcm(handle, pcm)
+    }
+
+    pub fn unload_clip_samples(&self, handle: u64) -> (bool, Option<PreparedClipPcm>) {
+        if in_audio_callback() {
+            return (false, None);
+        }
+        self.mixer().unload_clip_samples(handle)
+    }
+
+    pub fn clip_data(&self, handle: u64, offset: usize, data: &mut [f32], write: bool) -> bool {
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clip_data(handle, offset, data, write)
+    }
+
     pub fn release_clip(&self, handle: u64) {
-        // Stop any microphone recording targeting this clip BEFORE locking the mixer.
+        // Stop any microphone recording targeting this clip BEFORE touching clip storage.
         self.microphone.on_clip_released(handle);
-        self.mixer().release_clip(handle);
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_clip(handle);
+    }
+
+    // ------------------------------------------------------------------ lock-free source & group ops
+
+    pub fn update_source(&self, handle: u64, params: SourceParams) -> i32 {
+        let has_multichannel = self
+            .config_snapshot
+            .has_multichannel_clips
+            .load(Ordering::Acquire);
+        if has_multichannel && !self.has_device() && !in_audio_callback() {
+            let mut mixer = self.mixer();
+            let result = mixer.update_source(handle, params);
+            {
+                let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+                let entry = pub_state.sources.entry(handle).or_default();
+                if let Some(src) = mixer.source(handle) {
+                    entry.clip = src.params.clip;
+                    entry.flags = src.params.flags;
+                    entry.pitch = src.params.pitch;
+                    entry.spatial_blend = src.params.spatial_blend;
+                    entry.spatial_blend_scalar = src.params.spatial_blend_scalar;
+                    entry.spatial_blend_curve_2d =
+                        src.params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
+                    entry.released = false;
+                }
+            }
+            publish_after_mixer_update(
+                &mut mixer,
+                &self.published,
+                &self.config_snapshot,
+                &self.clock,
+                None,
+                true,
+            );
+            drop(mixer);
+            dispatch_completed_stream_tokens(&self.published, &self.callback);
+            return result;
+        }
+        let mut rejected = false;
+        if has_multichannel && self.output_rules.multichannel_voices {
+            let speaker_mode = self.config_snapshot.speaker_mode.load(Ordering::Acquire);
+            let has_active_ambi = self
+                .config_snapshot
+                .has_active_ambisonic
+                .load(Ordering::Acquire);
+            let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+            if Mixer::input_mode_rejects_clip(
+                &params,
+                true,
+                speaker_mode,
+                has_active_ambi,
+                store.clip(params.clip),
+            ) {
+                rejected = true;
+            }
+        }
+        let output_ring = {
+            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let entry = pub_state.sources.entry(handle).or_default();
+            entry.in_flight += 1;
+            entry.clip = params.clip;
+            entry.flags = params.flags;
+            entry.pitch = params.pitch;
+            entry.spatial_blend = params.spatial_blend;
+            entry.spatial_blend_scalar = params.spatial_blend_scalar;
+            entry.spatial_blend_curve_2d = params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
+            entry.released = false;
+            if params.has(source_flags::KEEP_OUTPUT)
+                && !pub_state.source_rings.contains_key(&handle)
+            {
+                let ring = SharedRing::new();
+                pub_state.source_rings.insert(handle, ring.clone());
+                Some(ring)
+            } else {
+                None
+            }
+        };
+        self.cmd_queue.push(AudioCommand::UpdateSource {
+            handle,
+            params,
+            output_ring,
+        });
+        if rejected {
+            mixer::INPUT_UNSUPPORTED
+        } else {
+            0
+        }
+    }
+
+    pub fn source_command(&self, handle: u64, cmd: AudioSourceCommand) -> i32 {
+        if !self.has_device() && !in_audio_callback() {
+            let mut mixer = self.mixer();
+            let error = mixer.command_error(handle, &cmd);
+            if error != 0 {
+                return error;
+            }
+            let admitted = mixer.command(handle, &cmd);
+            {
+                let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+                let entry = pub_state.sources.entry(handle).or_default();
+                entry.released = false;
+                if let Some(src) = mixer.source(handle) {
+                    entry.clip = src.params.clip;
+                    entry.flags = src.params.flags;
+                    entry.pitch = src.params.pitch;
+                }
+            }
+            publish_after_mixer_update(
+                &mut mixer,
+                &self.published,
+                &self.config_snapshot,
+                &self.clock,
+                None,
+                true,
+            );
+            return i32::from(admitted);
+        }
+        // Lock-free path for real-time audio mode and re-entrant audio callbacks:
+        // validate admission against ClipStore + PublishedState, update optimistic state, and
+        // enqueue onto the lock-free command queue without touching `Engine::mixer`.
+        let speaker_mode = self.config_snapshot.speaker_mode.load(Ordering::Acquire);
+        let has_active_ambi = self
+            .config_snapshot
+            .has_active_ambisonic
+            .load(Ordering::Acquire);
+        let rate = self
+            .config_snapshot
+            .sample_rate
+            .load(Ordering::Acquire)
+            .max(1);
+        let now = self.clock.frames();
+        let (admission_params, main_clip, current_main_state) = {
+            let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+            match pub_state.sources.get(&handle) {
+                Some(entry) => (entry.as_admission_params(), entry.clip, entry.state.main),
+                None => (SourceParams::default(), 0, voice_state::NONE),
+            }
+        };
+        let (clip_exists, clip_frames, clip_rejected) = {
+            let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+            let target_clip = match cmd.kind {
+                command::PLAY_ONE_SHOT => cmd.clip,
+                command::PLAY | command::SEEK | command::UNPAUSE => main_clip,
+                _ => 0,
+            };
+            let clip = store.clip(target_clip);
+            let rejected = match cmd.kind {
+                command::PLAY | command::PLAY_ONE_SHOT | command::UNPAUSE => {
+                    Mixer::input_mode_rejects_clip(
+                        &admission_params,
+                        self.output_rules.multichannel_voices,
+                        speaker_mode,
+                        has_active_ambi,
+                        clip,
+                    )
+                }
+                _ => false,
+            };
+            (clip.is_some(), clip.map_or(0, |c| c.frames), rejected)
+        };
+        if clip_rejected {
+            return mixer::INPUT_UNSUPPORTED;
+        }
+        let admitted = match cmd.kind {
+            command::PLAY => {
+                current_main_state == voice_state::PAUSED
+                    || (main_clip == 0 && admission_params.has(source_flags::FILTER))
+                    || clip_exists
+            }
+            command::PLAY_ONE_SHOT => clip_exists,
+            command::STOP
+            | command::STOP_MAIN
+            | command::PAUSE
+            | command::UNPAUSE
+            | command::SEEK
+            | command::SET_SCHEDULED_START
+            | command::SET_SCHEDULED_END
+            | command::RESET_COMPONENTS => true,
+            _ => false,
+        };
+        {
+            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let entry = pub_state.sources.entry(handle).or_default();
+            entry.in_flight += 1;
+            entry.released = false;
+            match cmd.kind {
+                command::PLAY if admitted => {
+                    if entry.state.main == voice_state::PAUSED {
+                        entry.state.main = voice_state::PLAYING;
+                    } else {
+                        let start_at = if cmd.time < 0.0 {
+                            now + self.output_rules.scheduled_frame(-cmd.time, rate)
+                        } else {
+                            self.output_rules.scheduled_frame(cmd.time, rate).max(now)
+                        };
+                        entry.state.main = if start_at > now {
+                            voice_state::SCHEDULED
+                        } else {
+                            voice_state::PLAYING
+                        };
+                        entry.state.has_channel = 1;
+                        entry.state.is_virtual = 0;
+                    }
+                }
+                command::PLAY => {
+                    entry.state.main = voice_state::NONE;
+                    entry.state.has_channel = 0;
+                }
+                command::STOP => {
+                    entry.state.main = voice_state::NONE;
+                    entry.state.one_shots = 0;
+                    entry.state.has_channel = 0;
+                    entry.state.position = 0.0;
+                }
+                command::STOP_MAIN => {
+                    entry.state.main = voice_state::NONE;
+                    entry.state.has_channel = 0;
+                    entry.state.position = 0.0;
+                }
+                command::PAUSE => {
+                    if entry.state.main == voice_state::PLAYING
+                        || entry.state.main == voice_state::SCHEDULED
+                    {
+                        entry.state.main = voice_state::PAUSED;
+                    }
+                }
+                command::UNPAUSE => {
+                    if entry.state.main == voice_state::PAUSED {
+                        entry.state.main = voice_state::PLAYING;
+                    }
+                }
+                command::PLAY_ONE_SHOT if admitted => {
+                    entry.state.one_shots += 1;
+                    entry.state.is_virtual = 0;
+                }
+                command::SEEK => {
+                    let pos = cmd.time.clamp(0.0, clip_frames as f64);
+                    entry.state.position = pos;
+                }
+                _ => {}
+            }
+        }
+        self.cmd_queue.push(AudioCommand::SourceCommand {
+            handle,
+            command: cmd,
+        });
+        i32::from(admitted)
+    }
+
+    pub fn source_state(&self, handle: u64) -> AudioSourceState {
+        if !self.has_device() && !in_audio_callback() {
+            let mut mixer = self.mixer();
+            let state = mixer.source_state(handle);
+            publish_after_mixer_update(
+                &mut mixer,
+                &self.published,
+                &self.config_snapshot,
+                &self.clock,
+                None,
+                true,
+            );
+            return state;
+        }
+        self.try_flush_commands();
+        let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+        pub_state
+            .sources
+            .get(&handle)
+            .filter(|e| !e.released)
+            .map_or_else(AudioSourceState::default, |e| e.state)
+    }
+
+    pub fn release_source(&self, handle: u64) {
+        {
+            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let entry = pub_state.sources.entry(handle).or_default();
+            entry.in_flight += 1;
+            entry.released = true;
+            entry.state = AudioSourceState::default();
+        }
+        self.cmd_queue.push(AudioCommand::ReleaseSource { handle });
+    }
+
+    pub fn configure_group(&self, spec: effects::GroupSpec) -> Result<()> {
+        if in_audio_callback() {
+            anyhow::bail!("AudioMixer group topology cannot be configured from an audio callback");
+        }
+        self.mixer().configure_group(spec)
+    }
+
+    pub fn update_group(&self, handle: u64, gain: f32, pitch: f32) {
+        self.cmd_queue.push(AudioCommand::UpdateGroup {
+            handle,
+            gain,
+            pitch,
+        });
+    }
+
+    pub fn output_data(&self, handle: u64, channel: usize, out: &mut [f32], window: i32) -> bool {
+        if handle == 0 {
+            self.listener_output_wanted.store(true, Ordering::Release);
+            Mixer::output_data_from_ring(&self.listener_output, channel, out, window);
+            return true;
+        }
+        if !self.has_device() && !in_audio_callback() {
+            let mut mixer = self.mixer();
+            let ok = mixer.output_data(handle, channel, out, window);
+            if ok && let Some(ring) = mixer.source_output_ring(handle) {
+                self.published
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .source_rings
+                    .entry(handle)
+                    .or_insert(ring);
+            }
+            return ok;
+        }
+        let ring = {
+            let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ring) = pub_state.source_rings.get(&handle) {
+                Some(ring.clone())
+            } else if pub_state.sources.get(&handle).is_some_and(|e| !e.released) {
+                None
+            } else {
+                return false;
+            }
+        };
+        let ring = match ring {
+            Some(ring) => ring,
+            None => {
+                let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+                let ring = pub_state
+                    .source_rings
+                    .entry(handle)
+                    .or_insert_with(SharedRing::new)
+                    .clone();
+                self.cmd_queue.push(AudioCommand::AttachOutputRing {
+                    handle,
+                    ring: ring.clone(),
+                });
+                ring
+            }
+        };
+        Mixer::output_data_from_ring(&ring, channel, out, window);
+        true
     }
 
     pub fn microphone_devices(&self) -> Vec<String> {
@@ -630,7 +1546,7 @@ impl Engine {
             length_sec,
             frequency,
             clip_handle,
-            self.mixer.clone(),
+            self.clip_store.clone(),
         )
     }
 
@@ -664,7 +1580,10 @@ impl Engine {
     /// # Safety
     /// `get_defs` must be a valid `UnityGetAudioEffectDefinitions` function pointer.
     pub unsafe fn register_audio_plugin(&self, get_defs: *const std::ffi::c_void) -> usize {
-        unsafe { self.mixer().register_audio_plugin(get_defs) }
+        let mut mixer = self.mixer();
+        let count = unsafe { mixer.register_audio_plugin(get_defs) };
+        self.config_snapshot.store(&mixer);
+        count
     }
 
     pub fn spatializer_plugin_names(&self) -> Vec<String> {
@@ -676,27 +1595,89 @@ impl Engine {
     }
 
     pub fn set_spatializer_plugin_name(&self, name: &str) -> bool {
-        self.mixer().set_spatializer_plugin_name(name)
+        let mut mixer = self.mixer();
+        let ok = mixer.set_spatializer_plugin_name(name);
+        self.config_snapshot.store(&mixer);
+        ok
     }
 
     pub fn source_set_spatialize(&self, handle: u64, spatialize: bool) {
-        self.mixer().source_set_spatialize(handle, spatialize);
+        self.cmd_queue
+            .push(AudioCommand::SourceSetSpatialize { handle, spatialize });
     }
 
     pub fn set_spatializer_float(&self, handle: u64, index: i32, value: f32) -> bool {
-        self.mixer().set_spatializer_float(handle, index, value)
+        if !self.has_device() && !in_audio_callback() {
+            let ok = self.mixer().set_spatializer_float(handle, index, value);
+            if ok {
+                self.published
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .spatializer_floats
+                    .insert((handle, index), value);
+            }
+            return ok;
+        }
+        self.published
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .spatializer_floats
+            .insert((handle, index), value);
+        self.cmd_queue.push(AudioCommand::SetSpatializerFloat {
+            handle,
+            index,
+            value,
+        });
+        true
     }
 
     pub fn get_spatializer_float(&self, handle: u64, index: i32) -> Option<f32> {
-        self.mixer().get_spatializer_float(handle, index)
+        if !self.has_device() && !in_audio_callback() {
+            return self.mixer().get_spatializer_float(handle, index);
+        }
+        self.published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .spatializer_floats
+            .get(&(handle, index))
+            .copied()
     }
 
     pub fn set_ambisonic_float(&self, handle: u64, index: i32, value: f32) -> bool {
-        self.mixer().set_ambisonic_float(handle, index, value)
+        if !self.has_device() && !in_audio_callback() {
+            let ok = self.mixer().set_ambisonic_float(handle, index, value);
+            if ok {
+                self.published
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ambisonic_floats
+                    .insert((handle, index), value);
+            }
+            return ok;
+        }
+        self.published
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .ambisonic_floats
+            .insert((handle, index), value);
+        self.cmd_queue.push(AudioCommand::SetAmbisonicFloat {
+            handle,
+            index,
+            value,
+        });
+        true
     }
 
     pub fn get_ambisonic_float(&self, handle: u64, index: i32) -> Option<f32> {
-        self.mixer().get_ambisonic_float(handle, index)
+        if !self.has_device() && !in_audio_callback() {
+            return self.mixer().get_ambisonic_float(handle, index);
+        }
+        self.published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ambisonic_floats
+            .get(&(handle, index))
+            .copied()
     }
 
     pub fn mixer_effect_names(&self) -> Vec<String> {
@@ -730,10 +1711,18 @@ impl Engine {
     }
 
     pub fn set_callback(&self, callback: Option<Callback>) {
-        self.mixer().set_callback(callback);
+        self.callback.store(callback);
+        if !self.has_device() && !in_audio_callback() {
+            self.mixer().set_callback(callback);
+        } else {
+            self.cmd_queue.push(AudioCommand::SetCallback(callback));
+        }
     }
 
     pub fn capture_start(&self) -> bool {
+        if in_audio_callback() {
+            return false;
+        }
         // Finish any device block, including its clock update, before handing the mixer to capture.
         let _mixer = self.mixer();
         let started = !self.capturing.swap(true, Ordering::AcqRel);
@@ -751,11 +1740,12 @@ impl Engine {
         if !self.capturing.load(Ordering::Acquire) {
             return 0;
         }
-        let mixer = self.mixer();
         let pending = *self.capture_pending.lock().unwrap();
-        let block = mixer.config.buffer_size.max(1) as f64;
-        (((pending + mixer.config.sample_rate as f64 * delta_time as f64).max(0.0) / block).floor()
-            * block) as u32
+        let buffer_size = self.config_snapshot.buffer_size.load(Ordering::Acquire);
+        let sample_rate = self.config_snapshot.sample_rate.load(Ordering::Acquire);
+        let block = buffer_size.max(1) as f64;
+        (((pending + sample_rate as f64 * delta_time as f64).max(0.0) / block).floor() * block)
+            as u32
     }
 
     pub fn capture_render(
@@ -764,7 +1754,7 @@ impl Engine {
         sinks: Vec<capture::SinkRequest>,
         delta_time: f32,
     ) -> Result<capture::Output> {
-        if !self.capturing.load(Ordering::Acquire) {
+        if in_audio_callback() || !self.capturing.load(Ordering::Acquire) {
             return Ok(capture::Output::default());
         }
         let mut mixer = self.mixer();
@@ -772,7 +1762,14 @@ impl Engine {
         let mut pending = self.capture_pending.lock().unwrap();
         *pending = (*pending + mixer.config.sample_rate as f64 * delta_time as f64).max(0.0)
             - (length / mixer.config.output_channels()) as f64;
-        self.clock.store(&mixer);
+        publish_after_mixer_update(
+            &mut mixer,
+            &self.published,
+            &self.config_snapshot,
+            &self.clock,
+            None,
+            true,
+        );
         Ok(output)
     }
 
@@ -781,7 +1778,7 @@ impl Engine {
     /// scripts read a dsp clock that has already counted it, as the Editor's audio thread has
     /// (tests/projects/dspclock). A real device keeps its own time; capture stops the clock.
     pub fn advance(&self, delta_time: f64) {
-        if self.has_device() || self.capturing.load(Ordering::Acquire) {
+        if in_audio_callback() || self.has_device() || self.capturing.load(Ordering::Acquire) {
             return;
         }
         let mut mixer = self.mixer();
@@ -794,45 +1791,77 @@ impl Engine {
             mixer.advance_virtual(buffers * buffer);
             *owed -= (buffers * buffer) as f64 / rate;
         }
-        self.clock.store(&mixer);
+        publish_after_mixer_update(
+            &mut mixer,
+            &self.published,
+            &self.config_snapshot,
+            &self.clock,
+            None,
+            true,
+        );
     }
 
     /// Once per frame: the listener (the virtual device's time is [`Engine::advance`]'s).
     pub fn frame(&self, packet: &AudioFramePacket) -> AudioStatus {
         crate::state::maybe_trim_idle_models();
         let virtual_device = !self.has_device();
-        let mut mixer = self.mixer();
-        mixer.listener = spatial::Listener {
-            position: packet.listener_position,
-            forward: packet.listener_forward,
-            up: packet.listener_up,
-            velocity: packet.listener_velocity,
-        };
-        mixer.listener_matrix = packet.listener_matrix;
-        mixer.listener_volume = packet.listener_volume.max(0.0);
-        mixer.has_listener = packet.flags & frame_flags::HAS_LISTENER != 0;
-        mixer.listener_paused = packet.flags & frame_flags::PAUSED != 0;
-        mixer.listener_filter = packet.flags & frame_flags::LISTENER_FILTER != 0;
-        mixer.listener_plan = u64::from(packet.listener_plan);
-        mixer.surround_effects = packet.flags & frame_flags::SURROUND_EFFECTS != 0;
-        mixer.listener_chain_measured = packet.flags & frame_flags::LISTENER_CHAIN != 0;
         // SAFETY: native_api passes a packet whose pointers are valid for this call.
-        mixer.update_listener_filters(
-            unsafe { mixer::decode_listener_filters(packet) },
-            packet.flags & frame_flags::EFFECT_TRANSITIONS != 0,
-            packet.flags & frame_flags::SURROUND_EFFECTS != 0,
-        );
-        mixer.update_zone(&packet.zone, packet.flags & frame_flags::ZONE_STARTUP != 0);
-        mixer.update_suspension();
-        self.clock.store(&mixer);
+        let listener_filters =
+            unsafe { mixer::decode_listener_filters(packet) }.map_err(|e| format!("{e:#}"));
+        let update = FrameUpdate {
+            listener: spatial::Listener {
+                position: packet.listener_position,
+                forward: packet.listener_forward,
+                up: packet.listener_up,
+                velocity: packet.listener_velocity,
+            },
+            listener_matrix: packet.listener_matrix,
+            listener_volume: packet.listener_volume.max(0.0),
+            flags: packet.flags,
+            listener_plan: u64::from(packet.listener_plan),
+            listener_filters,
+            zone: packet.zone,
+        };
+        if virtual_device && !in_audio_callback() {
+            let status = {
+                let mut mixer = self.mixer();
+                apply_frame_update(&mut mixer, update);
+                publish_after_mixer_update(
+                    &mut mixer,
+                    &self.published,
+                    &self.config_snapshot,
+                    &self.clock,
+                    None,
+                    true,
+                );
+                AudioStatus {
+                    dsp_time: mixer.dsp_time(),
+                    sample_rate: mixer.config.sample_rate as i32,
+                    buffer_size: mixer.config.buffer_size as i32,
+                    speaker_mode: mixer.config.speaker_mode,
+                    device: 0,
+                    real_voices: mixer.config.real_voices as i32,
+                    playing_sources: mixer.playing_sources() as i32,
+                }
+            };
+            self.cmd_queue.reclaim_overflow();
+            dispatch_completed_stream_tokens(&self.published, &self.callback);
+            return status;
+        }
+        self.cmd_queue.push(AudioCommand::Frame(update));
+        if !in_audio_callback() {
+            self.try_flush_commands();
+            self.cmd_queue.reclaim_overflow();
+            dispatch_completed_stream_tokens(&self.published, &self.callback);
+        }
         AudioStatus {
-            dsp_time: mixer.dsp_time(),
-            sample_rate: mixer.config.sample_rate as i32,
-            buffer_size: mixer.config.buffer_size as i32,
-            speaker_mode: mixer.config.speaker_mode,
+            dsp_time: self.clock.seconds(),
+            sample_rate: self.config_snapshot.sample_rate.load(Ordering::Acquire) as i32,
+            buffer_size: self.config_snapshot.buffer_size.load(Ordering::Acquire) as i32,
+            speaker_mode: self.config_snapshot.speaker_mode.load(Ordering::Acquire),
             device: (!virtual_device) as i32,
-            real_voices: mixer.config.real_voices as i32,
-            playing_sources: mixer.playing_sources() as i32,
+            real_voices: self.config_snapshot.real_voices.load(Ordering::Acquire) as i32,
+            playing_sources: self.config_snapshot.playing_sources.load(Ordering::Acquire) as i32,
         }
     }
 }
@@ -1516,5 +2545,647 @@ mod tests {
             ..engine.configuration()
         }));
         assert_eq!(engine.configuration().sample_rate, 44100);
+    }
+
+    // ------------------------------------------------------------------ RT lock-free & re-entrancy tests
+
+    static REENTRANT_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static REENTRANT_ENGINE: RwLock<Option<Arc<Engine>>> = RwLock::new(None);
+    static REENTRANT_FILTER_CALLS: AtomicU32 = AtomicU32::new(0);
+    static REENTRANT_PCM_CALLS: AtomicU32 = AtomicU32::new(0);
+    static REENTRANT_SAW_PLAYING: AtomicBool = AtomicBool::new(false);
+    static REENTRANT_RELEASE_ON_CALL: AtomicBool = AtomicBool::new(false);
+    static REENTRANT_SLEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" fn reentrant_test_callback(
+        kind: i32,
+        handle: u64,
+        data: *mut f32,
+        frames: i32,
+        channels: i32,
+        _arg: i64,
+    ) {
+        let sleep_ms = REENTRANT_SLEEP_MS.load(Ordering::Acquire);
+        if sleep_ms > 0 && kind == callback::SOURCE_FILTER {
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        }
+        let engine = REENTRANT_ENGINE
+            .read()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .expect("test engine installed");
+        match kind {
+            callback::SOURCE_FILTER => {
+                let call = REENTRANT_FILTER_CALLS.fetch_add(1, Ordering::Relaxed);
+                let _dsp = engine.dsp_time();
+                let state = engine.source_state(handle);
+                if state.main == voice_state::PLAYING {
+                    REENTRANT_SAW_PLAYING.store(true, Ordering::Release);
+                }
+                // Re-entrantly mutate volume, pitch, group gain, clip data, and seek.
+                let new_vol = if call % 2 == 0 { 0.5 } else { 0.25 };
+                let _ = engine.update_source(
+                    handle,
+                    SourceParams {
+                        clip: 1,
+                        group: 5,
+                        volume: new_vol,
+                        pitch: 1.25,
+                        flags: source_flags::FILTER
+                            | source_flags::LOOP
+                            | source_flags::KEEP_OUTPUT,
+                        ..Default::default()
+                    },
+                );
+                engine.update_group(5, 0.75, 1.0);
+                let mut clip_sample = [0.0f32; 2];
+                let _ = engine.clip_data(1, 0, &mut clip_sample, false);
+                clip_sample[0] = 0.25;
+                let _ = engine.clip_data(1, 0, &mut clip_sample, true);
+                let mut out_probe = [0.0f32; 8];
+                let _ = engine.output_data(handle, 0, &mut out_probe, -1);
+                let _ = engine.output_data(0, 0, &mut out_probe, -1);
+                let _ = engine.frame(&AudioFramePacket {
+                    listener_volume: 1.0,
+                    flags: frame_flags::HAS_LISTENER,
+                    ..Default::default()
+                });
+                if REENTRANT_RELEASE_ON_CALL.load(Ordering::Acquire) {
+                    engine.release_source(handle);
+                    engine.release_clip(1);
+                }
+                if !data.is_null() && frames > 0 && channels > 0 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(data, (frames * channels) as usize)
+                    };
+                    for sample in slice {
+                        *sample += 0.125;
+                    }
+                }
+            }
+            callback::PCM_READ => {
+                REENTRANT_PCM_CALLS.fetch_add(1, Ordering::Relaxed);
+                let _dsp = engine.dsp_time();
+                let st = engine.source_state(10);
+                if st.main == voice_state::PLAYING {
+                    REENTRANT_SAW_PLAYING.store(true, Ordering::Release);
+                }
+                let _ = engine.update_source(
+                    10,
+                    SourceParams {
+                        clip: handle,
+                        group: 5,
+                        volume: 0.8,
+                        pitch: 1.0,
+                        flags: source_flags::LOOP,
+                        ..Default::default()
+                    },
+                );
+                let _ = engine.source_command(
+                    10,
+                    AudioSourceCommand {
+                        kind: command::SEEK,
+                        time: 16.0,
+                        ..Default::default()
+                    },
+                );
+                engine.update_group(5, 0.9, 1.0);
+                if REENTRANT_RELEASE_ON_CALL.load(Ordering::Acquire) {
+                    engine.release_source(10);
+                    engine.release_clip(handle);
+                }
+                if !data.is_null() && frames > 0 && channels > 0 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(data, (frames * channels) as usize)
+                    };
+                    slice.fill(0.2);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn reentrant_source_filter_and_pcm_reader_callbacks_never_deadlock_realtime_or_virtual() {
+        let _serial = REENTRANT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for realtime_mode in [false, true] {
+            REENTRANT_FILTER_CALLS.store(0, Ordering::Release);
+            REENTRANT_PCM_CALLS.store(0, Ordering::Release);
+            REENTRANT_SAW_PLAYING.store(false, Ordering::Release);
+            REENTRANT_RELEASE_ON_CALL.store(false, Ordering::Release);
+            REENTRANT_SLEEP_MS.store(0, Ordering::Release);
+
+            let engine = Arc::new(Engine::new(
+                ProjectAudioSettings {
+                    sample_rate: 48000,
+                    dsp_buffer_size: 256,
+                    ..Default::default()
+                },
+                false,
+            ));
+            if realtime_mode {
+                engine.has_device_flag.store(true, Ordering::Release);
+                engine.mixer().discard_output = false;
+            }
+            *REENTRANT_ENGINE.write().unwrap() = Some(engine.clone());
+            engine.set_callback(Some(reentrant_test_callback));
+            engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 48000]));
+            engine.add_clip(
+                2,
+                Clip {
+                    channels: 1,
+                    rate: 48000,
+                    frames: 8192,
+                    stream: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                engine.update_source(
+                    9,
+                    SourceParams {
+                        clip: 1,
+                        group: 5,
+                        volume: 1.0,
+                        pitch: 1.0,
+                        flags: source_flags::FILTER
+                            | source_flags::LOOP
+                            | source_flags::KEEP_OUTPUT,
+                        ..Default::default()
+                    },
+                ),
+                0
+            );
+            assert_eq!(
+                engine.update_source(
+                    10,
+                    SourceParams {
+                        clip: 2,
+                        group: 5,
+                        volume: 1.0,
+                        pitch: 1.0,
+                        flags: source_flags::LOOP,
+                        ..Default::default()
+                    },
+                ),
+                0
+            );
+            assert_eq!(
+                engine.source_command(
+                    9,
+                    AudioSourceCommand {
+                        kind: command::PLAY,
+                        ..Default::default()
+                    },
+                ),
+                1
+            );
+            assert_eq!(
+                engine.source_command(
+                    10,
+                    AudioSourceCommand {
+                        kind: command::PLAY,
+                        ..Default::default()
+                    },
+                ),
+                1
+            );
+            // Submit voices via frame update.
+            let _ = engine.frame(&AudioFramePacket {
+                listener_volume: 1.0,
+                flags: frame_flags::HAS_LISTENER,
+                ..Default::default()
+            });
+            assert_eq!(engine.source_state(9).main, voice_state::PLAYING);
+            assert_eq!(engine.source_state(10).main, voice_state::PLAYING);
+
+            if realtime_mode {
+                let mut render = engine.build_render_fn();
+                let handle = std::thread::spawn(move || {
+                    let mut out = vec![0.0f32; 512 * 2];
+                    for _ in 0..4 {
+                        render(&mut out, 2);
+                    }
+                    out
+                });
+                let out = handle.join().expect("RT render thread must not deadlock");
+                assert!(out.iter().any(|&s| s.abs() > 0.01));
+            } else {
+                engine.advance(0.05);
+            }
+
+            assert!(REENTRANT_FILTER_CALLS.load(Ordering::Acquire) > 0);
+            assert!(REENTRANT_PCM_CALLS.load(Ordering::Acquire) > 0);
+            assert!(REENTRANT_SAW_PLAYING.load(Ordering::Acquire));
+            assert!(engine.dsp_time() > 0.0);
+
+            *REENTRANT_ENGINE.write().unwrap() = None;
+        }
+    }
+
+    #[test]
+    fn callback_releasing_source_and_clip_mid_render_resumes_safely() {
+        let _serial = REENTRANT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        REENTRANT_FILTER_CALLS.store(0, Ordering::Release);
+        REENTRANT_PCM_CALLS.store(0, Ordering::Release);
+        REENTRANT_RELEASE_ON_CALL.store(true, Ordering::Release);
+        REENTRANT_SLEEP_MS.store(0, Ordering::Release);
+
+        let engine = Arc::new(Engine::new(
+            ProjectAudioSettings {
+                sample_rate: 48000,
+                dsp_buffer_size: 256,
+                ..Default::default()
+            },
+            false,
+        ));
+        engine.has_device_flag.store(true, Ordering::Release);
+        engine.mixer().discard_output = false;
+        *REENTRANT_ENGINE.write().unwrap() = Some(engine.clone());
+        engine.set_callback(Some(reentrant_test_callback));
+        engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 48000]));
+        engine.add_clip(
+            2,
+            Clip {
+                channels: 1,
+                rate: 48000,
+                frames: 8192,
+                stream: true,
+                ..Default::default()
+            },
+        );
+        engine.update_source(
+            9,
+            SourceParams {
+                clip: 1,
+                flags: source_flags::FILTER | source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        engine.update_source(
+            10,
+            SourceParams {
+                clip: 2,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        engine.source_command(
+            9,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        engine.source_command(
+            10,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        let _ = engine.frame(&AudioFramePacket {
+            listener_volume: 1.0,
+            flags: frame_flags::HAS_LISTENER,
+            ..Default::default()
+        });
+
+        let mut render = engine.build_render_fn();
+        let mut out = vec![0.0f32; 256 * 2];
+        // First render triggers callbacks which release both sources and clips mid-render.
+        render(&mut out, 2);
+        assert!(REENTRANT_FILTER_CALLS.load(Ordering::Acquire) > 0);
+        assert!(REENTRANT_PCM_CALLS.load(Ordering::Acquire) > 0);
+        // Subsequent render drains the queued releases and produces clean silence with no panic.
+        out.fill(99.0);
+        render(&mut out, 2);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(engine.source_state(9).main, voice_state::NONE);
+        assert_eq!(engine.source_state(10).main, voice_state::NONE);
+
+        REENTRANT_RELEASE_ON_CALL.store(false, Ordering::Release);
+        *REENTRANT_ENGINE.write().unwrap() = None;
+    }
+
+    #[test]
+    fn concurrent_main_thread_and_rt_audio_thread_stress_and_gc_stall_isolation() {
+        let _serial = REENTRANT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        REENTRANT_FILTER_CALLS.store(0, Ordering::Release);
+        REENTRANT_PCM_CALLS.store(0, Ordering::Release);
+        REENTRANT_RELEASE_ON_CALL.store(false, Ordering::Release);
+        REENTRANT_SLEEP_MS.store(0, Ordering::Release);
+
+        let engine = Arc::new(Engine::new(
+            ProjectAudioSettings {
+                sample_rate: 48000,
+                dsp_buffer_size: 256,
+                ..Default::default()
+            },
+            false,
+        ));
+        engine.has_device_flag.store(true, Ordering::Release);
+        engine.mixer().discard_output = false;
+        *REENTRANT_ENGINE.write().unwrap() = Some(engine.clone());
+        engine.set_callback(Some(reentrant_test_callback));
+        engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 48000]));
+        engine.add_clip(
+            2,
+            Clip {
+                channels: 1,
+                rate: 48000,
+                frames: 8192,
+                stream: true,
+                ..Default::default()
+            },
+        );
+        engine.update_source(
+            9,
+            SourceParams {
+                clip: 1,
+                group: 5,
+                flags: source_flags::FILTER | source_flags::LOOP | source_flags::KEEP_OUTPUT,
+                ..Default::default()
+            },
+        );
+        engine.update_source(
+            10,
+            SourceParams {
+                clip: 2,
+                group: 5,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        engine.source_command(
+            9,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        engine.source_command(
+            10,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        let _ = engine.frame(&AudioFramePacket {
+            listener_volume: 1.0,
+            flags: frame_flags::HAS_LISTENER,
+            ..Default::default()
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let rt_stop = stop.clone();
+        let mut render = engine.build_render_fn();
+        let rt_thread = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 256 * 2];
+            let mut blocks = 0u64;
+            while !rt_stop.load(Ordering::Acquire) {
+                render(&mut out, 2);
+                blocks += 1;
+            }
+            blocks
+        });
+
+        // Concurrent main-thread + peer-thread mutations and queries against live RT thread.
+        for i in 0..500u32 {
+            engine.update_source(
+                9,
+                SourceParams {
+                    clip: 1,
+                    group: 5,
+                    volume: (i % 10) as f32 * 0.1,
+                    pitch: 0.5 + (i % 5) as f32 * 0.25,
+                    flags: source_flags::FILTER | source_flags::LOOP | source_flags::KEEP_OUTPUT,
+                    ..Default::default()
+                },
+            );
+            engine.update_group(5, 0.5 + (i % 4) as f32 * 0.1, 1.0);
+            let _ = engine.source_state(9);
+            let _ = engine.source_state(10);
+            let mut probe = [0.0f32; 16];
+            let _ = engine.output_data(9, 0, &mut probe, -1);
+            let _ = engine.clip_data(1, 0, &mut probe[..4], false);
+            if i % 25 == 0 {
+                let _ = engine.source_command(
+                    9,
+                    AudioSourceCommand {
+                        kind: command::PAUSE,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(engine.source_state(9).main, voice_state::PAUSED);
+                let _ = engine.source_command(
+                    9,
+                    AudioSourceCommand {
+                        kind: command::UNPAUSE,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(engine.source_state(9).main, voice_state::PLAYING);
+            }
+            if i % 50 == 0 {
+                let _ = engine.frame(&AudioFramePacket {
+                    listener_volume: 1.0,
+                    flags: frame_flags::HAS_LISTENER,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Simulate a 40ms CoreCLR GC pause inside OnAudioFilterRead and prove the main thread
+        // does not stall on the mixer render mutex.
+        REENTRANT_SLEEP_MS.store(40, Ordering::Release);
+        let before_calls = REENTRANT_FILTER_CALLS.load(Ordering::Acquire);
+        let wait_start = std::time::Instant::now();
+        while REENTRANT_FILTER_CALLS.load(Ordering::Acquire) == before_calls
+            && wait_start.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::yield_now();
+        }
+        let main_start = std::time::Instant::now();
+        for _ in 0..50 {
+            engine.update_source(
+                9,
+                SourceParams {
+                    clip: 1,
+                    group: 5,
+                    volume: 0.75,
+                    flags: source_flags::FILTER | source_flags::LOOP | source_flags::KEEP_OUTPUT,
+                    ..Default::default()
+                },
+            );
+            engine.update_group(5, 1.0, 1.0);
+            let _ = engine.source_state(9);
+            let _ = engine.dsp_time();
+            let _ = engine.frame(&AudioFramePacket {
+                listener_volume: 1.0,
+                flags: frame_flags::HAS_LISTENER,
+                ..Default::default()
+            });
+        }
+        let main_elapsed = main_start.elapsed();
+        REENTRANT_SLEEP_MS.store(0, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        let blocks = rt_thread.join().unwrap();
+        assert!(blocks > 0);
+        assert!(
+            main_elapsed < std::time::Duration::from_millis(25),
+            "main thread stalled for {main_elapsed:?} during a 40ms audio callback pause"
+        );
+
+        *REENTRANT_ENGINE.write().unwrap() = None;
+    }
+
+    #[test]
+    fn rt_command_drain_and_render_allocates_nothing_in_steady_state() {
+        let engine = Engine::new(
+            ProjectAudioSettings {
+                sample_rate: 48000,
+                dsp_buffer_size: 256,
+                ..Default::default()
+            },
+            false,
+        );
+        engine.has_device_flag.store(true, Ordering::Release);
+        engine.mixer().discard_output = false;
+        engine.add_clip(1, Clip::new(1, 48000, vec![0.5; 48000]));
+        engine.update_source(
+            7,
+            SourceParams {
+                clip: 1,
+                group: 2,
+                volume: 0.8,
+                flags: source_flags::LOOP | source_flags::KEEP_OUTPUT,
+                ..Default::default()
+            },
+        );
+        engine.update_group(2, 0.9, 1.0);
+        engine.source_command(
+            7,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        let _ = engine.frame(&AudioFramePacket {
+            listener_volume: 1.0,
+            flags: frame_flags::HAS_LISTENER,
+            ..Default::default()
+        });
+
+        let mut render = engine.build_render_fn();
+        let mut out = vec![0.0f32; 256 * 2];
+        // Warmup first render to install source/group entries.
+        render(&mut out, 2);
+
+        // Enqueue steady-state mutations and verify RT drain + render allocates 0 bytes.
+        for step in 0..8 {
+            engine.update_source(
+                7,
+                SourceParams {
+                    clip: 1,
+                    group: 2,
+                    volume: 0.25 + step as f32 * 0.05,
+                    flags: source_flags::LOOP | source_flags::KEEP_OUTPUT,
+                    ..Default::default()
+                },
+            );
+            engine.update_group(2, 0.8, 1.0);
+            engine.source_command(
+                7,
+                AudioSourceCommand {
+                    kind: command::SEEK,
+                    time: (step * 100) as f64,
+                    ..Default::default()
+                },
+            );
+            allocations::start();
+            render(&mut out, 2);
+            let allocs = allocations::finish();
+            assert_eq!(allocs, 0, "step {step} allocated on RT audio thread");
+            assert!(out.iter().any(|&s| s != 0.0));
+        }
+    }
+
+    #[test]
+    fn deterministic_offline_rendering_remains_bit_exact_through_command_queue() {
+        let run = || {
+            let engine = Engine::new(
+                ProjectAudioSettings {
+                    sample_rate: 48000,
+                    dsp_buffer_size: 256,
+                    ..Default::default()
+                },
+                false,
+            );
+            assert!(engine.capture_start());
+            engine.add_clip(1, Clip::new(1, 48000, vec![0.375; 48000]));
+            engine.update_source(
+                3,
+                SourceParams {
+                    clip: 1,
+                    group: 1,
+                    volume: 0.6,
+                    pitch: 1.1,
+                    flags: source_flags::LOOP,
+                    ..Default::default()
+                },
+            );
+            engine.update_group(1, 0.85, 1.0);
+            assert_eq!(
+                engine.source_command(
+                    3,
+                    AudioSourceCommand {
+                        kind: command::PLAY,
+                        ..Default::default()
+                    },
+                ),
+                1
+            );
+            let _ = engine.frame(&AudioFramePacket {
+                listener_volume: 0.9,
+                flags: frame_flags::HAS_LISTENER,
+                ..Default::default()
+            });
+            let first = engine
+                .capture_render(256 * 2, Vec::new(), 256.0 / 48000.0)
+                .unwrap();
+            engine.update_source(
+                3,
+                SourceParams {
+                    clip: 1,
+                    group: 1,
+                    volume: 0.3,
+                    pitch: 0.9,
+                    flags: source_flags::LOOP,
+                    ..Default::default()
+                },
+            );
+            let second = engine
+                .capture_render(256 * 2, Vec::new(), 256.0 / 48000.0)
+                .unwrap();
+            (first.samples, second.samples)
+        };
+        let (a1, a2) = run();
+        let (b1, b2) = run();
+        assert_eq!(
+            a1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b1.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            a2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert!(a1.iter().any(|&v| v != 0.0));
     }
 }
