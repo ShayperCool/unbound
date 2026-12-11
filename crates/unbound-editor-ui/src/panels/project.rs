@@ -3478,11 +3478,7 @@ mod tests {
                 "UnityEditor.DefaultAsset",
                 true,
             ),
-            make_entry(
-                "Assets/ExampleGame/Art",
-                "UnityEditor.DefaultAsset",
-                true,
-            ),
+            make_entry("Assets/ExampleGame/Art", "UnityEditor.DefaultAsset", true),
             make_entry(
                 "Assets/ExampleGame/Audio/Footstep.wav",
                 "UnityEngine.AudioClip",
