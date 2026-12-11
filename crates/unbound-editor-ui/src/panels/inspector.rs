@@ -92,41 +92,34 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // Top Inspector subbar with Lock toggle and Refresh.
     egui::Frame::NONE
-        .fill(theme.chrome)
+        .fill(theme.panel_alt)
         .stroke(Stroke::new(1.0, theme.border))
-        .inner_margin(Margin::symmetric(8, 4))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             let subbar_w = ui.available_width().max(120.0);
             ui.set_max_width(subbar_w);
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(if state.inspector_lock {
-                            "Inspector (Locked)"
-                        } else {
-                            "Inspector"
-                        })
-                        .size(11.5)
-                        .strong()
-                        .color(if state.inspector_lock {
-                            theme.sem_warn
-                        } else {
-                            theme.text_2
-                        }),
-                    )
-                    .truncate(),
-                );
+                let context = if state.inspector_lock {
+                    "Locked"
+                } else if state.selected_asset_path.is_some() {
+                    "Asset"
+                } else if state.selected_ids.len() > 1 {
+                    "Multiple objects"
+                } else {
+                    "GameObject"
+                };
+                ui.label(RichText::new(context).size(11.5).color(theme.text_2));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let lock_label = if state.inspector_lock {
-                        "Unlock"
-                    } else {
-                        "Lock"
-                    };
-                    if widgets::toolbar_text_btn(
+                    if widgets::toolbar_icon_btn(
                         ui,
                         &theme,
                         state.inspector_lock,
-                        lock_label,
+                        false,
+                        if state.inspector_lock {
+                            IconKind::Lock
+                        } else {
+                            IconKind::Unlock
+                        },
                         "Lock Inspector to the current selection",
                     )
                     .clicked()
@@ -144,15 +137,15 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             state.inspector_lock = true;
                         }
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Refresh").size(10.5).color(theme.text_2),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text("Refresh Inspector")
-                        .clicked()
+                    if widgets::toolbar_icon_btn(
+                        ui,
+                        &theme,
+                        false,
+                        false,
+                        IconKind::Refresh,
+                        "Refresh Inspector",
+                    )
+                    .clicked()
                     {
                         state.inspector_dirty = true;
                     }
@@ -172,12 +165,12 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             let avail_w = ui.available_width().max(120.0);
             ui.set_max_width(avail_w);
             egui::Frame::NONE
-                .inner_margin(Margin::same(8))
+                .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
-                    let inner_w = (avail_w - 16.0).max(120.0);
+                    let inner_w = (avail_w - 8.0).max(120.0);
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     if let Some(node) = inspected_go {
                         show_gameobject_inspector(ui, state, bridge, &theme, &node);
                     } else if let Some(asset_path) = state.selected_asset_path.clone() {
@@ -841,7 +834,7 @@ fn show_component_card(
                         let chev_resp = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
                             .interact(Sense::click());
                         let (c_ico, c_col) = component_icon(&comp.short_name, theme);
-                        widgets::icon_widget(ui, 13.0, c_ico, c_col);
+                        widgets::icon_widget(ui, 16.0, c_ico, c_col);
 
                         if let Some(mut enabled) = comp.enabled
                             && ui.checkbox(&mut enabled, "").changed()
@@ -1213,7 +1206,7 @@ fn show_add_component_popup(
                         .show(ui, |ui| {
                             for script in &script_names {
                                 ui.horizontal(|ui| {
-                                    widgets::icon_widget(ui, 12.0, IconKind::Script, theme.text_2);
+                                    widgets::icon_widget(ui, 12.0, IconKind::Script, theme.sem_ok);
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -1557,7 +1550,7 @@ fn component_icon(short_name: &str, theme: &Theme) -> (IconKind, Color32) {
     {
         (IconKind::RectTool, theme.sem_prefab)
     } else {
-        (IconKind::Script, theme.text_2)
+        (IconKind::Script, theme.sem_ok)
     }
 }
 

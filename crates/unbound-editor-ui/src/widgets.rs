@@ -147,7 +147,7 @@ pub fn toolbar_icon_btn(
             theme.text_2
         };
         ui.painter().rect_filled(rect, theme.small_radius(), fill);
-        let icon_rect = Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
         paint_icon(ui.painter(), icon_rect, icon, fg);
     }
     resp.on_hover_text(tooltip)
@@ -308,7 +308,7 @@ pub fn axis_drag_f32_styled(
     let (tag_bg, tag_fg) = if neutral_tag {
         (theme.elevated, theme.text_2)
     } else {
-        (axis_color, Color32::WHITE)
+        (theme.input, axis_color.lerp_to_gamma(theme.text, 0.27))
     };
     ui.painter().rect_filled(
         tag_rect,
@@ -333,7 +333,7 @@ pub fn axis_drag_f32_styled(
         tag_rect.center(),
         Align2::CENTER_CENTER,
         axis,
-        FontId::proportional(9.5),
+        FontId::proportional(11.0),
         tag_fg,
     );
 
@@ -431,7 +431,7 @@ pub fn axis_drag_i32(
     let (tag_bg, tag_fg) = if neutral_tag {
         (theme.elevated, theme.text_2)
     } else {
-        (axis_color, Color32::WHITE)
+        (theme.input, axis_color.lerp_to_gamma(theme.text, 0.27))
     };
     ui.painter().rect_filled(
         tag_rect,
@@ -456,7 +456,7 @@ pub fn axis_drag_i32(
         tag_rect.center(),
         Align2::CENTER_CENTER,
         axis,
-        FontId::proportional(9.5),
+        FontId::proportional(11.0),
         tag_fg,
     );
 

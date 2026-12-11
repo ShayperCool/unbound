@@ -280,17 +280,14 @@ fn sanitize_dock_json(val: &mut serde_json::Value) {
 pub fn build_preset(preset: LayoutPreset) -> DockState<EditorTab> {
     match preset {
         LayoutPreset::Default => {
-            // Top: [ Hierarchy (19%) | Scene + Game (56%) | Inspector (25%) ]
-            // Bottom: [ Project (56%) | Console (44%) ]
+            // Keep the full-height Inspector visible when switching between files and logs.
             let mut dock = DockState::new(vec![EditorTab::Scene, EditorTab::Game]);
             let surface = dock.main_surface_mut();
-            let [top, bottom] =
-                surface.split_below(NodeIndex::root(), 0.70, vec![EditorTab::Project]);
-            let [_proj, _console] = surface.split_right(bottom, 0.56, vec![EditorTab::Console]);
-            let [_left_mid, _inspector] =
-                surface.split_right(top, 0.76, vec![EditorTab::Inspector]);
-            let [_hierarchy, _center] =
-                surface.split_left(_left_mid, 0.24, vec![EditorTab::Hierarchy]);
+            let [work, _] =
+                surface.split_right(NodeIndex::root(), 0.745, vec![EditorTab::Inspector]);
+            let [top, _] =
+                surface.split_below(work, 0.715, vec![EditorTab::Project, EditorTab::Console]);
+            surface.split_left(top, 0.245, vec![EditorTab::Hierarchy]);
             dock
         }
         LayoutPreset::TwoByThree => {

@@ -6,7 +6,7 @@ use crate::{
     widgets::{self, IconKind},
 };
 use anyhow::{Context, Result};
-use egui::{Color32, CornerRadius, Margin, Pos2, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Ui, vec2};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -1488,7 +1488,7 @@ impl LauncherState {
             .show(root_ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    widgets::icon_widget(ui, 16.0, IconKind::Cube, theme.text);
+                    widgets::icon_widget(ui, 22.0, IconKind::Brand, theme.sem_prefab);
                     ui.label(
                         RichText::new("Unbound Hub")
                             .size(14.5)
@@ -1500,7 +1500,7 @@ impl LauncherState {
                         theme.input,
                         theme.text_2,
                         theme.border,
-                        &format!("Unbound v{}", env!("CARGO_PKG_VERSION")),
+                        concat!("v", env!("CARGO_PKG_VERSION")),
                         true,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1511,9 +1511,9 @@ impl LauncherState {
                                     RichText::new("+ New Project")
                                         .size(12.0)
                                         .strong()
-                                        .color(theme.bg),
+                                        .color(Color32::WHITE),
                                 )
-                                .fill(theme.text)
+                                .fill(theme.sem_play)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(theme.small_radius()),
                             )
@@ -1555,7 +1555,7 @@ impl LauncherState {
                 for (sec, label, icon) in [
                     (HubSection::Projects, "Projects", IconKind::Folder),
                     (HubSection::NewProject, "New Project", IconKind::Plus),
-                    (HubSection::Installs, "Installs", IconKind::Cube),
+                    (HubSection::Installs, "Installs", IconKind::Download),
                     (HubSection::Appearance, "Appearance", IconKind::Settings),
                 ] {
                     let active = self.section == sec;
@@ -1573,8 +1573,8 @@ impl LauncherState {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                widgets::icon_widget(ui, 13.0, icon, fg);
-                                ui.label(RichText::new(label).size(12.5).color(fg));
+                                widgets::icon_widget(ui, 16.0, icon, fg);
+                                ui.label(RichText::new(label).size(13.5).color(fg));
                             });
                         })
                         .response
@@ -1763,7 +1763,17 @@ impl LauncherState {
                                     pin_target = Some(proj.path.clone());
                                 }
 
-                                let info_w = (card_inner_w - 220.0).max(120.0);
+                                let wide = card_inner_w >= 620.;
+                                if wide {
+                                    widgets::icon_widget(
+                                        ui,
+                                        28.,
+                                        IconKind::Prefab,
+                                        theme.sem_prefab,
+                                    );
+                                }
+                                let info_w =
+                                    (card_inner_w - if wide { 405. } else { 220. }).max(100.);
                                 ui.vertical(|ui| {
                                     ui.set_min_width(info_w);
                                     ui.set_max_width(info_w);
@@ -1810,10 +1820,17 @@ impl LauncherState {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         let rel = format_relative_time(proj.last_opened_unix);
                                         let path_str = proj.path.display().to_string();
-                                        let meta = format!("{path_str}  ·  {rel}");
+                                        let meta = if wide {
+                                            format!("{path_str}  ·  {rel}")
+                                        } else {
+                                            format!(
+                                                "{}  ·  {rel}  ·  {path_str}",
+                                                proj.unity_version
+                                            )
+                                        };
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(&meta).size(11.5).color(theme.text_3),
+                                                RichText::new(&meta).size(12.).color(theme.text_2),
                                             )
                                             .truncate(),
                                         )
@@ -1821,6 +1838,15 @@ impl LauncherState {
                                     });
                                 });
 
+                                if wide {
+                                    ui.add_sized(
+                                        vec2(132., 24.),
+                                        egui::Label::new(
+                                            RichText::new(&proj.unity_version).color(theme.text_2),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -2348,35 +2374,18 @@ fn pin_star_button(ui: &mut Ui, theme: &Theme, pinned: bool) -> egui::Response {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(4), theme.hover);
         }
-        let c = rect.center();
-        let r_outer = 6.5_f32;
-        let r_inner = 2.9_f32;
-        let mut pts: Vec<Pos2> = Vec::with_capacity(10);
-        for i in 0..10 {
-            let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
-            let r = if i % 2 == 0 { r_outer } else { r_inner };
-            pts.push(pos2(c.x + angle.cos() * r, c.y + angle.sin() * r));
-        }
-        let col = if pinned {
-            theme.sem_warn
-        } else if resp.hovered() {
-            theme.text_2
-        } else {
-            theme.text_3
-        };
-        if pinned {
-            // Paint 5 triangles from center to keep the concave star crisp and filled.
-            for i in 0..10 {
-                let next = (i + 1) % 10;
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![c, pts[i], pts[next]],
-                    col,
-                    Stroke::NONE,
-                ));
-            }
-        }
-        ui.painter()
-            .add(egui::Shape::closed_line(pts, Stroke::new(1.2, col)));
+        widgets::paint_icon(
+            ui.painter(),
+            rect.shrink(3.),
+            IconKind::Star,
+            if pinned {
+                theme.sem_warn
+            } else if resp.hovered() {
+                theme.text
+            } else {
+                theme.text_3
+            },
+        );
     }
     resp
 }

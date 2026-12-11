@@ -19,7 +19,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // 1. Official Unity 6000.0 Scene View Control Bar
     egui::Frame::NONE
-        .fill(theme.chrome)
+        .fill(theme.panel_alt)
         .stroke(Stroke::new(1.0, theme.border))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
@@ -89,11 +89,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 }
 
                 // Scene Lighting toggle
-                if widgets::toolbar_text_btn(
+                if widgets::toolbar_icon_btn(
                     ui,
                     &theme,
                     state.scene_lighting,
-                    "Light",
+                    false,
+                    IconKind::Light,
                     "Toggle Scene View lighting",
                 )
                 .clicked()
@@ -110,11 +111,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 }
 
                 // Scene Audio toggle
-                if widgets::toolbar_text_btn(
+                if widgets::toolbar_icon_btn(
                     ui,
                     &theme,
                     state.scene_audio,
-                    "Audio",
+                    false,
+                    IconKind::Speaker,
                     "Toggle Scene View audio preview",
                 )
                 .clicked()
@@ -500,7 +502,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // 1. Official Unity 6000.0 Game View Control Bar
     egui::Frame::NONE
-        .fill(theme.chrome)
+        .fill(theme.panel_alt)
         .stroke(Stroke::new(1.0, theme.border))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {

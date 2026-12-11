@@ -1041,7 +1041,61 @@ impl TabViewer for EditorTabViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        tab.title().into()
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &tab.title(),
+            21.,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(12.5),
+                color: egui::Color32::PLACEHOLDER,
+                ..Default::default()
+            },
+        );
+        job.into()
+    }
+
+    fn on_tab_button(&mut self, tab: &mut EditorTab, response: &egui::Response) {
+        use crate::widgets::{IconKind as I, paint_icon};
+        let icon = match tab {
+            EditorTab::Hierarchy => I::Hierarchy,
+            EditorTab::Scene => I::Scene,
+            EditorTab::Game => I::Game,
+            EditorTab::Inspector => I::Inspector,
+            EditorTab::Project => I::Folder,
+            EditorTab::Console => I::Console,
+            EditorTab::Search => I::Search,
+            EditorTab::Lighting => I::Light,
+            EditorTab::LightExplorer => I::Bulb,
+            EditorTab::Animation => I::Animation,
+            EditorTab::Animator => I::Animator,
+            EditorTab::Profiler => I::Profiler,
+            EditorTab::FrameDebugger => I::Layers,
+            EditorTab::Navigation => I::Navigation,
+            EditorTab::AudioMixer => I::Mixer,
+            EditorTab::ProjectSettings | EditorTab::ThemePreferences => I::Settings,
+            EditorTab::SceneValidator => I::Check,
+            EditorTab::BuildSettings => I::Build,
+            EditorTab::PackageManager => I::Package,
+            EditorTab::CustomWindow { .. } => I::Layout,
+        };
+        let painter = response
+            .ctx
+            .layer_painter(response.layer_id)
+            .with_clip_rect(response.interact_rect);
+        let icon_rect = egui::Rect::from_center_size(
+            response.rect.left_center() + egui::vec2(16., 0.),
+            egui::vec2(15., 15.),
+        );
+        paint_icon(
+            &painter,
+            icon_rect,
+            icon,
+            if response.hovered() {
+                self.state.theme.sem_prefab
+            } else {
+                self.state.theme.text_2
+            },
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {

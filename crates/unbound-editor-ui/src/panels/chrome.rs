@@ -60,7 +60,12 @@ pub fn show_menu_bar(
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
+                widgets::icon_widget(ui, 18., IconKind::Brand, theme.sem_prefab);
+                ui.label(RichText::new("Unbound").strong());
+                ui.add_space(6.);
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
 
                 // ── File ──────────────────────────────────────────────────────────────────────
                 ui.menu_button("File", |ui| {
@@ -980,7 +985,11 @@ pub fn show_toolbar(
                     &theme,
                     state.status.is_playing,
                     true,
-                    IconKind::Play,
+                    if state.status.is_playing {
+                        IconKind::Stop
+                    } else {
+                        IconKind::Play
+                    },
                     &format!("Play / Stop ({cmd}+P)"),
                 )
                 .clicked()
@@ -1112,9 +1121,8 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
 
 fn segmented_pill(ui: &mut Ui, theme: &Theme, content: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
-        .fill(theme.chrome)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(5))
+        .fill(theme.panel_alt)
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
