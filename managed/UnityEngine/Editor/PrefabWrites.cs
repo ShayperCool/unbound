@@ -365,14 +365,71 @@ namespace UnityEditor
             Dirty(changed, mode);
         }
 
+        static void RevertWithUndo(
+            PrefabInstanceData data,
+            Action removeStored,
+            Action<PrefabInstances.Snapshot> edit,
+            Object changed,
+            InteractionMode mode,
+            string undoName)
+        {
+            if (mode != InteractionMode.UserAction)
+            {
+                removeStored();
+                Revert(data, edit, changed, mode);
+                return;
+            }
+
+            var beforeSnapshot = PrefabInstances.Capture(data, new ValueReferences());
+            var storedBefore = new List<(ObjectRef, string, string, ObjectRef)>(data.Stored);
+            var refsBefore = new Dictionary<(long, string), Object>(data.ReferenceObjects);
+            bool editedBefore = data.Edited;
+
+            removeStored();
+            var afterSnapshot = beforeSnapshot.Copy();
+            edit(afterSnapshot);
+            PrefabInstances.Merge(data, afterSnapshot.Copy());
+            Dirty(changed, mode);
+
+            var storedAfter = new List<(ObjectRef, string, string, ObjectRef)>(data.Stored);
+            var refsAfter = new Dictionary<(long, string), Object>(data.ReferenceObjects);
+            bool editedAfter = data.Edited;
+
+            void Swap(
+                List<(ObjectRef, string, string, ObjectRef)> stored,
+                Dictionary<(long, string), Object> refObjs,
+                bool edited,
+                PrefabInstances.Snapshot overrides)
+            {
+                data.Stored.Clear();
+                data.Stored.AddRange(stored);
+                data.ReferenceObjects.Clear();
+                foreach (var kv in refObjs) data.ReferenceObjects[kv.Key] = kv.Value;
+                data.Edited = edited;
+                PrefabInstances.Merge(data, overrides.Copy());
+                PrefabInstances.Record(data);
+                Dirty(changed, mode);
+            }
+
+            Undo.RegisterOperation(
+                undoName,
+                () => Swap(storedBefore, refsBefore, editedBefore, beforeSnapshot),
+                () => Swap(storedAfter, refsAfter, editedAfter, afterSnapshot));
+        }
+
         public static void RevertPropertyOverride(SerializedProperty instanceProperty, InteractionMode action)
         {
             if (instanceProperty == null) throw new ArgumentNullException(nameof(instanceProperty));
             var target = instanceProperty.serializedObject.targetObject;
             var data = RequireInstance(target);
             var property = instanceProperty.propertyPath;
-            RemoveStored(data, target, path => PrefabValues.Within(path, property));
-            Revert(data, s => s.Forget(target, path => PrefabValues.Within(path, property)), target, action);
+            RevertWithUndo(
+                data,
+                () => RemoveStored(data, target, path => PrefabValues.Within(path, property)),
+                s => s.Forget(target, path => PrefabValues.Within(path, property)),
+                target,
+                action,
+                "Revert Property Override");
             ObjectChangeEvents.NoteProperties(target);
         }
 
@@ -380,8 +437,13 @@ namespace UnityEditor
         {
             var data = RequireInstance(instanceComponentOrGameObject);
             var o = instanceComponentOrGameObject;
-            RemoveStored(data, o, path => !IsDefaultOverrideProperty(o, path));
-            Revert(data, s => s.Forget(o, path => !IsDefaultOverrideProperty(o, path)), o, action);
+            RevertWithUndo(
+                data,
+                () => RemoveStored(data, o, path => !IsDefaultOverrideProperty(o, path)),
+                s => s.Forget(o, path => !IsDefaultOverrideProperty(o, path)),
+                o,
+                action,
+                "Revert Object Override");
             ObjectChangeEvents.NoteProperties(o);
         }
 
@@ -439,17 +501,33 @@ namespace UnityEditor
             {
                 if (o is not GameObject go || go == null) continue;
                 foreach (var c in go.m_Components.ToArray())
-                    if (c != null && !c.m_Destroyed && !(c is Transform) && PrefabLinks.Of(c) == null) Object.DestroyImmediate(c);
+                    if (c != null && !c.m_Destroyed && !(c is Transform) && PrefabLinks.Of(c) == null)
+                    {
+                        if (action == InteractionMode.UserAction) Undo.DestroyObjectImmediate(c);
+                        else Object.DestroyImmediate(c);
+                    }
                 foreach (var child in go.transform.m_Children.ToArray())
-                    if (PrefabLinks.Of(child.m_GameObject) == null) Object.DestroyImmediate(child.m_GameObject);
+                    if (PrefabLinks.Of(child.m_GameObject) == null)
+                    {
+                        if (action == InteractionMode.UserAction) Undo.DestroyObjectImmediate(child.m_GameObject);
+                        else Object.DestroyImmediate(child.m_GameObject);
+                    }
             }
-            foreach (var o in objects) RemoveStored(data, o, path => !IsDefaultOverrideProperty(o, path));
-            Revert(data, s =>
-            {
-                foreach (var o in objects) s.Forget(o, path => !IsDefaultOverrideProperty(o, path));
-                s.Removed.Clear();
-                s.RemovedGameObjects.Clear();
-            }, instanceRoot, action);
+            RevertWithUndo(
+                data,
+                () =>
+                {
+                    foreach (var o in objects) RemoveStored(data, o, path => !IsDefaultOverrideProperty(o, path));
+                },
+                s =>
+                {
+                    foreach (var o in objects) s.Forget(o, path => !IsDefaultOverrideProperty(o, path));
+                    s.Removed.Clear();
+                    s.RemovedGameObjects.Clear();
+                },
+                instanceRoot,
+                action,
+                "Revert Prefab Instance");
             data.RemovedGameObjectRefs.Clear();
             data.ConflictDroppedSources?.Clear();
             var root = PrefabInstances.RootOf(data);

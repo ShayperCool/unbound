@@ -1283,14 +1283,15 @@ namespace UnityEngine
 
         internal override void OnEngineEnable()
         {
-            m_PendingPlayOnAwake = Compat.MainThreadContextsMeasured && m_PlayOnAwake && m_Resource == null;
+            bool allowPlayOnAwake = !EditorSession.InteractiveEditMode || EditorSession.IsPlaying;
+            m_PendingPlayOnAwake = allowPlayOnAwake && Compat.MainThreadContextsMeasured && m_PlayOnAwake && m_Resource == null;
             m_HasAudioFrame = false;
             m_HasSentPacket = false;
             AudioSystem.Add(this);
             m_HasLastPosition = false;
             m_Velocity = Vector3.zero;
             m_Dirty = true;
-            if (m_PlayOnAwake && m_Resource != null) Play();
+            if (allowPlayOnAwake && m_PlayOnAwake && m_Resource != null) Play();
         }
 
         internal override void OnEngineDisable()
