@@ -23,7 +23,9 @@
 #include <cstdlib>
 #if !defined( _WIN32 )
 	#include <csignal>
-	#include <execinfo.h>
+	#if !defined( __ANDROID__ )
+		#include <execinfo.h>
+	#endif
 	#include <unistd.h>
 #endif
 #include <cmath>
@@ -111,7 +113,16 @@ float s_maxAngularVelocity = 50.0f;
 int s_positionIterations = 6;
 int s_velocityIterations = 1;
 
-#if !defined( _WIN32 )
+#if defined( __ANDROID__ )
+// PhysX's Unix thread implementation queries CPU count via android_getCpuCount on Android.
+extern "C" int android_getCpuCount( void )
+{
+	long n = sysconf( _SC_NPROCESSORS_ONLN );
+	return n > 0 ? static_cast<int>( n ) : 1;
+}
+#endif
+
+#if !defined( _WIN32 ) && !defined( __ANDROID__ )
 // UA3_DEBUG_CRASH=1: a crash in native code prints its stack (addresses for addr2line) to stderr.
 void crash_handler( int signal )
 {
@@ -131,7 +142,7 @@ bool sdk()
 	{
 		return true;
 	}
-#if !defined( _WIN32 )
+#if !defined( _WIN32 ) && !defined( __ANDROID__ )
 	if ( std::getenv( "UA3_DEBUG_CRASH" ) != nullptr )
 	{
 		std::signal( SIGSEGV, crash_handler );

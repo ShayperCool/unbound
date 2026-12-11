@@ -18,6 +18,21 @@
 #include "foundation/PxQuat.h"
 #include "foundation/PxVec4.h"
 
+#if defined( __ANDROID__ )
+#include "SwSolverKernel.h"
+namespace nv
+{
+namespace cloth
+{
+// Scalar fallback on Android (matches ARM64 host builds where NvSimd runs scalar).
+bool neonSolverKernel( SwCloth const&, SwClothData&, SwKernelAllocator&, IterationStateFactory& )
+{
+	return false;
+}
+}
+}
+#endif
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
