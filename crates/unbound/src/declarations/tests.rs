@@ -1034,6 +1034,108 @@ fn surface_options_and_fog_are_not_partial_known_spaces() {
 }
 
 #[test]
+fn measured_surface_options_report_known_spaces_and_passes() {
+    let scratch = Scratch::new("decl-measured-surface-options");
+    scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    scratch.write("CGIncludes/HLSLSupport.cginc", "// stand-in\n");
+    scratch.write("CGIncludes/UnityShaderVariables.cginc", "// stand-in\n");
+    scratch.write("CGIncludes/UnityShaderUtilities.cginc", "// stand-in\n");
+    scratch.write(
+        "Assets/NoFog.shader",
+        "Shader \"Tests/SurfNoFog\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert nofog\nENDCG } }",
+    );
+    scratch.write(
+        "Assets/FullShadows.shader",
+        "Shader \"Tests/SurfFullShadows\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert fullforwardshadows\nENDCG } }",
+    );
+    scratch.write(
+        "Assets/NoDirLm.shader",
+        "Shader \"Tests/SurfNoDirLm\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert nodirlightmap\nENDCG } }",
+    );
+    scratch.write(
+        "Assets/AlphaFade.shader",
+        "Shader \"Tests/SurfAlphaFade\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert alpha:fade\nENDCG } }",
+    );
+    scratch.write(
+        "Assets/Combined.shader",
+        "Shader \"Tests/SurfCombined\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert nofog fullforwardshadows nodirlightmap alpha:fade\nENDCG } }",
+    );
+    scratch.write(
+        "Assets/NoFwdAdd.shader",
+        "Shader \"Tests/SurfNoFwdAdd\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert noforwardadd\nENDCG } }",
+    );
+    let provider = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        scratch.0.join("no-install"),
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let kw_names = |ans: &Value| -> Vec<String> {
+        ans["keywords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let nofog = ask(&provider, "Tests/SurfNoFog");
+    assert_eq!(nofog["keywords_known"], true, "{nofog}");
+    assert_eq!(nofog["subshaders_known"], true, "{nofog}");
+    assert_eq!(
+        nofog["subshaders"][0]["passes"].as_array().unwrap().len(),
+        4
+    );
+    assert!(!kw_names(&nofog).iter().any(|k| k.starts_with("FOG_")));
+
+    let full = ask(&provider, "Tests/SurfFullShadows");
+    assert_eq!(full["keywords_known"], true, "{full}");
+    assert_eq!(full["subshaders_known"], true, "{full}");
+    assert!(kw_names(&full).iter().any(|k| k == "SHADOWS_DEPTH"));
+    assert!(kw_names(&full).iter().any(|k| k == "SHADOWS_CUBE"));
+
+    let nodir = ask(&provider, "Tests/SurfNoDirLm");
+    assert_eq!(nodir["keywords_known"], true, "{nodir}");
+    assert_eq!(nodir["subshaders_known"], true, "{nodir}");
+    assert!(!kw_names(&nodir).iter().any(|k| k == "DIRLIGHTMAP_COMBINED"));
+
+    let fade = ask(&provider, "Tests/SurfAlphaFade");
+    assert_eq!(fade["keywords_known"], true, "{fade}");
+    assert_eq!(fade["subshaders_known"], true, "{fade}");
+    assert_eq!(fade["subshaders"][0]["passes"].as_array().unwrap().len(), 3);
+    assert!(!kw_names(&fade).iter().any(|k| k == "SHADOWS_SCREEN"));
+    assert!(!kw_names(&fade).iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+    assert!(!kw_names(&fade).iter().any(|k| k == "UNITY_HDR_ON"));
+
+    let combined = ask(&provider, "Tests/SurfCombined");
+    assert_eq!(combined["keywords_known"], true, "{combined}");
+    assert_eq!(
+        combined["subshaders"][0]["passes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(!kw_names(&combined).iter().any(|k| k == "SHADOWS_DEPTH"));
+    assert!(!kw_names(&combined).iter().any(|k| k.starts_with("FOG_")));
+    assert!(
+        !kw_names(&combined)
+            .iter()
+            .any(|k| k == "DIRLIGHTMAP_COMBINED")
+    );
+
+    let no_add = ask(&provider, "Tests/SurfNoFwdAdd");
+    assert_eq!(no_add["keywords_known"], true, "{no_add}");
+    assert_eq!(
+        no_add["subshaders"][0]["passes"].as_array().unwrap().len(),
+        3
+    );
+    assert!(!kw_names(&no_add).iter().any(|k| k == "POINT"));
+}
+
+#[test]
 fn lit_fixed_function_spaces_and_their_fallbacks_are_unknown() {
     let scratch = Scratch::new("decl-fixed-lighting");
     scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");

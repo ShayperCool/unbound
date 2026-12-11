@@ -117,12 +117,11 @@ const FULLSHADOWS: [&str; 4] = [
     "SHADOWS_CUBE",
 ];
 const SHADOWCASTER: [&str; 2] = ["SHADOWS_DEPTH", "SHADOWS_CUBE"];
-const PREPASSFINAL: [&str; 7] = [
+const PREPASSFINAL: [&str; 6] = [
     "LIGHTPROBE_SH",
-    "SHADOWS_SHADOWMASK",
     "DYNAMICLIGHTMAP_ON",
+    "SHADOWS_SHADOWMASK",
     "LIGHTMAP_ON",
-    "LIGHTMAP_SHADOW_MIXING",
     "DIRLIGHTMAP_COMBINED",
     "UNITY_HDR_ON",
 ];
@@ -176,10 +175,14 @@ fn declared(pragmas: &[Pragma], placeholders: bool) -> Result<Vec<Declaration>> 
             }
             "multi_compile_particles" => out.push(set(&["SOFTPARTICLES_ON"], Group::Builtin)),
             "multi_compile_fwdbase" | "multi_compile_fwdbasealpha" => {
-                if let Some(option) = rest.first() {
-                    bail!("multi_compile_fwdbase option `{option}` is not measured");
+                let mut d = light(&FWDBASE);
+                for option in rest {
+                    match option.as_str() {
+                        "nodirlightmap" => d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED"),
+                        _ => bail!("multi_compile_fwdbase option `{option}` is not measured"),
+                    }
                 }
-                out.push(light(&FWDBASE));
+                out.push(d);
             }
             "multi_compile_fwdadd" => out.push(light(&FWDADD)),
             "multi_compile_fwdadd_fullshadows" => {
@@ -192,7 +195,16 @@ fn declared(pragmas: &[Pragma], placeholders: bool) -> Result<Vec<Declaration>> 
             }
             "multi_compile_shadowcaster" => out.push(light(&SHADOWCASTER)),
             "multi_compile_shadowcollector" => out.push(light(&SHADOWCOLLECTOR)),
-            "multi_compile_prepassfinal" => out.push(light(&PREPASSFINAL)),
+            "multi_compile_prepassfinal" => {
+                let mut d = light(&PREPASSFINAL);
+                for option in rest {
+                    match option.as_str() {
+                        "nodirlightmap" => d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED"),
+                        _ => bail!("multi_compile_prepassfinal option `{option}` is not measured"),
+                    }
+                }
+                out.push(d);
+            }
             other => {
                 let Some((dynamic, suffix)) = other
                     .strip_prefix("multi_compile")
@@ -350,11 +362,15 @@ impl Space {
     /// The passes Unity generates for a surface shader ([`surface_passes`]): each has the
     /// program's own declarations and those of its kind of pass.
     pub fn add_surface(&mut self, pragmas: &[Pragma], options: &[String]) -> Result<()> {
-        if let Some(option) = options.first() {
+        if let Some(option) = options.iter().find(|o| !is_measured_surface_option(o)) {
             bail!("surface shader option `{option}` is not measured");
         }
         let own = declarations(pragmas)?;
         let has = |w: &str| options.iter().any(|o| o == w);
+        // `alpha:fade` disables shadow reception on both forward passes (matches the Unity
+        // 6000.0.71f1 Editor, tests/projects/surfaceshaderoptions).
+        let no_shadow = has("alpha:fade");
+        let no_dir_lightmap = has("nodirlightmap");
         let builtins = |instancing: bool, fog: bool| {
             let mut d = Vec::new();
             if instancing && !has("noinstancing") {
@@ -371,6 +387,13 @@ impl Space {
                 "ForwardBase" => {
                     list.extend(builtins(true, true));
                     let mut d = set(&FWDBASE, Group::LightPass);
+                    if no_shadow {
+                        d.keywords
+                            .retain(|k| k != "SHADOWS_SHADOWMASK" && k != "SHADOWS_SCREEN");
+                    }
+                    if no_dir_lightmap {
+                        d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED");
+                    }
                     if has("novertexlights") {
                         d.keywords.retain(|k| k != "VERTEXLIGHT_ON");
                     }
@@ -379,14 +402,18 @@ impl Space {
                 "ForwardAdd" => {
                     list.extend(builtins(false, true));
                     let mut d = set(&FWDADD, Group::LightPass);
-                    if has("fullforwardshadows") {
+                    if has("fullforwardshadows") && !no_shadow {
                         d.keywords.extend(FULLSHADOWS.iter().map(|k| k.to_string()));
                     }
                     list.push(d);
                 }
                 "Deferred" => {
                     list.extend(builtins(true, false));
-                    list.push(set(&PREPASSFINAL, Group::LightPass));
+                    let mut d = set(&PREPASSFINAL, Group::LightPass);
+                    if no_dir_lightmap {
+                        d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED");
+                    }
+                    list.push(d);
                 }
                 "Meta" => list.push(set(&["EDITOR_VISUALIZATION"], Group::Global)),
                 "ShadowCaster" => {
@@ -399,6 +426,20 @@ impl Space {
         }
         Ok(())
     }
+}
+
+/// Whether `#pragma surface` option `option` is measured against Unity 6000.0.71f1
+/// (`tests/projects/surfaceshaderoptions` and `tests/projects/materialeditorfields`).
+pub fn is_measured_surface_option(option: &str) -> bool {
+    matches!(
+        option,
+        "noinstancing"
+            | "nofog"
+            | "fullforwardshadows"
+            | "nodirlightmap"
+            | "alpha:fade"
+            | "noforwardadd"
+    )
 }
 
 /// A pass Unity generates for a surface shader.
@@ -731,6 +772,114 @@ mod tests {
     }
 
     #[test]
+    fn measured_surface_options_match_editor_keywords_and_passes() {
+        let user = pragmas(
+            "#pragma shader_feature_local _ SURF_LOCAL
+             #pragma multi_compile _ SURF_GLOBAL",
+        );
+        let run = |opts: &[&str]| {
+            let opts: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+            let mut space = Space::shader();
+            space.add_surface(&user, &opts).unwrap();
+            (
+                surface_passes(&opts).len(),
+                names(&space.keywords)[4..]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let (passes, kws) = run(&["nofog"]);
+        assert_eq!(passes, 4);
+        assert!(!kws.iter().any(|k| k.starts_with("FOG_")));
+        assert!(kws.iter().any(|k| k == "INSTANCING_ON"));
+
+        let (passes, kws) = run(&["fullforwardshadows"]);
+        assert_eq!(passes, 4);
+        assert_eq!(
+            &kws[kws.len() - 5..],
+            [
+                "SHADOWS_DEPTH",
+                "SHADOWS_SOFT",
+                "SHADOWS_CUBE",
+                "UNITY_HDR_ON",
+                "EDITOR_VISUALIZATION",
+            ]
+        );
+
+        let (passes, kws) = run(&["nodirlightmap"]);
+        assert_eq!(passes, 4);
+        assert!(!kws.iter().any(|k| k == "DIRLIGHTMAP_COMBINED"));
+        assert!(kws.iter().any(|k| k == "LIGHTMAP_ON"));
+
+        let (passes, kws) = run(&["alpha:fade"]);
+        assert_eq!(passes, 3);
+        assert!(!kws.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+        assert!(!kws.iter().any(|k| k == "SHADOWS_SCREEN"));
+        assert!(!kws.iter().any(|k| k == "UNITY_HDR_ON"));
+        assert!(kws.iter().any(|k| k == "LIGHTMAP_SHADOW_MIXING"));
+
+        // Control: alpha:fade suppresses fullforwardshadows too.
+        let (passes_af_fs, kws_af_fs) = run(&["alpha:fade", "fullforwardshadows"]);
+        assert_eq!(passes_af_fs, 3);
+        assert_eq!(kws_af_fs, kws);
+
+        let (passes, kws) = run(&["nofog", "fullforwardshadows", "nodirlightmap", "alpha:fade"]);
+        assert_eq!(passes, 3);
+        assert_eq!(
+            kws,
+            [
+                "SURF_GLOBAL",
+                "INSTANCING_ON",
+                "SURF_LOCAL",
+                "DIRECTIONAL",
+                "LIGHTPROBE_SH",
+                "DYNAMICLIGHTMAP_ON",
+                "LIGHTMAP_ON",
+                "LIGHTMAP_SHADOW_MIXING",
+                "VERTEXLIGHT_ON",
+                "POINT",
+                "SPOT",
+                "POINT_COOKIE",
+                "DIRECTIONAL_COOKIE",
+                "EDITOR_VISUALIZATION",
+            ]
+        );
+
+        let (passes, kws) = run(&["noforwardadd"]);
+        assert_eq!(passes, 3);
+        assert!(!kws.iter().any(|k| k == "POINT"));
+        assert!(kws.iter().any(|k| k == "UNITY_HDR_ON"));
+
+        // Direct multi_compile_fwdbase / multi_compile_prepassfinal with nodirlightmap.
+        let mut fwd = Space::shader();
+        fwd.add_program(&pragmas("#pragma multi_compile_fwdbase nodirlightmap"))
+            .unwrap();
+        assert!(
+            !fwd.keywords
+                .iter()
+                .any(|k| k.name == "DIRLIGHTMAP_COMBINED")
+        );
+        assert!(fwd.keywords.iter().any(|k| k.name == "LIGHTMAP_ON"));
+
+        let mut prepass = Space::shader();
+        prepass
+            .add_program(&pragmas("#pragma multi_compile_prepassfinal nodirlightmap"))
+            .unwrap();
+        assert_eq!(
+            names(&prepass.keywords)[4..],
+            [
+                "LIGHTPROBE_SH",
+                "DYNAMICLIGHTMAP_ON",
+                "SHADOWS_SHADOWMASK",
+                "LIGHTMAP_ON",
+                "UNITY_HDR_ON",
+            ]
+        );
+    }
+
+    #[test]
     fn unmeasured_surface_options_and_lightpass_order_are_rejected() {
         let mut space = Space::shader();
         assert!(
@@ -738,7 +887,7 @@ mod tests {
                 .add_program(&pragmas("#pragma multi_compile_lightpass"))
                 .is_err()
         );
-        for option in ["nolightmap", "noshadow", "nofog", "alpha:fade"] {
+        for option in ["nolightmap", "noshadow", "keepalpha", "alpha:premul"] {
             assert!(space.add_surface(&[], &[option.to_string()]).is_err());
         }
         assert_eq!(space.keywords.len(), STEREO.len());

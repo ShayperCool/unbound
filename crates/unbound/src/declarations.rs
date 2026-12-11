@@ -32,7 +32,7 @@ use unbound_shaders::keywords::{Declared, Space};
 use unbound_shaders::precache::{DepRecorder, Deps, FileHashCache, KeyHasher};
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 2;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 3;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -2031,7 +2031,10 @@ impl State {
                 }
                 if let Some(program) = pass.program.as_ref().filter(|p| p.surface) {
                     let options = surface_options(&program.code);
-                    if let Some(option) = options.iter().find(|o| o.as_str() != "noinstancing") {
+                    if let Some(option) = options
+                        .iter()
+                        .find(|o| !unbound_shaders::keywords::is_measured_surface_option(o))
+                    {
                         return Err(Unknown::fixed(format!(
                             "surface shader option `{option}` is not measured"
                         )));

@@ -41,7 +41,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 90;
+pub const FORMAT_VERSION: u32 = 91;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -533,18 +533,18 @@ impl Pragmas {
                         false,
                     ));
                     p.keyword_sets.push((words(&["DYNAMICLIGHTMAP_ON"]), true));
-                    p.keyword_sets
-                        .push((words(&["DIRLIGHTMAP_COMBINED"]), true));
+                    if !rest.iter().any(|w| w == "nodirlightmap") {
+                        p.keyword_sets
+                            .push((words(&["DIRLIGHTMAP_COMBINED"]), true));
+                    }
                     if !rest.iter().any(|w| w == "novertexlight") {
                         p.keyword_sets.push((words(&["VERTEXLIGHT_ON"]), true));
                     }
-                    // The main light's shadows, collected in screen space.
+                    // The main light's shadows, collected in screen space, and shadowmask.
                     if !rest.iter().any(|w| w == "noshadow") {
                         p.keyword_sets.push((words(&["SHADOWS_SCREEN"]), true));
+                        p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
                     }
-                    // Mixed lighting: the shadow mask, and its mixing with realtime shadows
-                    // (UnityShadowLibrary.cginc's table; tests/projects/shadowmaskmix).
-                    p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
                     p.keyword_sets
                         .push((words(&["LIGHTMAP_SHADOW_MIXING"]), true));
                 }
@@ -557,8 +557,10 @@ impl Pragmas {
                         words(&["LIGHTPROBE_SH", "LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON"]),
                         false,
                     ));
-                    p.keyword_sets
-                        .push((words(&["DIRLIGHTMAP_COMBINED"]), true));
+                    if !rest.iter().any(|w| w == "nodirlightmap") {
+                        p.keyword_sets
+                            .push((words(&["DIRLIGHTMAP_COMBINED"]), true));
+                    }
                     p.keyword_sets.push((words(&["DYNAMICLIGHTMAP_ON"]), true));
                     p.keyword_sets.push((words(&["UNITY_HDR_ON"]), true));
                     p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));

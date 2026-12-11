@@ -45,6 +45,8 @@ pub(crate) struct Surface {
     ambient: bool,
     vertex_lights: bool,
     half_as_view: bool,
+    full_forward_shadows: bool,
+    dir_lightmap: bool,
 }
 
 impl Surface {
@@ -67,6 +69,8 @@ impl Surface {
             ambient: true,
             vertex_lights: true,
             half_as_view: false,
+            full_forward_shadows: false,
+            dir_lightmap: true,
         };
         for option in options {
             let (name, value) = match option.split_once(':') {
@@ -91,6 +95,8 @@ impl Surface {
                 ("noambient", None) => s.ambient = false,
                 ("novertexlights", None) => s.vertex_lights = false,
                 ("halfasview", None) => s.half_as_view = true,
+                ("fullforwardshadows", None) => s.full_forward_shadows = true,
+                ("nodirlightmap", None) => s.dir_lightmap = false,
                 ("tessellate", _) => {
                     bail!("#pragma surface {option}: surface shader tessellation is not supported")
                 }
@@ -144,13 +150,29 @@ impl Surface {
         if self.fog {
             line("#pragma multi_compile_fog");
         }
-        line(if add {
-            "#pragma multi_compile_fwdadd"
-        } else if self.vertex_lights {
-            "#pragma multi_compile_fwdbase"
+        if add {
+            if self.full_forward_shadows && self.alpha == Alpha::Opaque {
+                line("#pragma multi_compile_fwdadd_fullshadows");
+            } else {
+                line("#pragma multi_compile_fwdadd");
+            }
         } else {
-            "#pragma multi_compile_fwdbase novertexlight"
-        });
+            let mut pragma = String::from(if self.alpha != Alpha::Opaque {
+                "#pragma multi_compile_fwdbasealpha"
+            } else {
+                "#pragma multi_compile_fwdbase"
+            });
+            if self.alpha != Alpha::Opaque {
+                pragma.push_str(" noshadow");
+            }
+            if !self.dir_lightmap {
+                pragma.push_str(" nodirlightmap");
+            }
+            if !self.vertex_lights {
+                pragma.push_str(" novertexlight");
+            }
+            line(&pragma);
+        }
         line("#include \"UnityShaderUtilities.cginc\"");
         if add {
             line("#ifndef UNITY_PASS_FORWARDADD");
@@ -166,6 +188,9 @@ impl Surface {
         }
         if !self.ambient {
             line("#undef LIGHTPROBE_SH");
+        }
+        if !self.dir_lightmap {
+            line("#undef DIRLIGHTMAP_COMBINED");
         }
         line("#include \"UnityCG.cginc\"");
         line("#include \"Lighting.cginc\"");
@@ -1141,5 +1166,45 @@ void flat (Input IN, inout SurfaceOutput o) { o.Albedo = o.Normal; }
         let missing = Surface::parse(&words("surf Missing")).unwrap();
         let error = missing.analyse(CODE).unwrap_err().to_string();
         assert!(error.contains("LightingMissing"), "{error}");
+    }
+
+    #[test]
+    fn head_emits_option_pragmas_for_forward_base_and_add() {
+        let full = Surface::parse(&words(
+            "surf Standard fullforwardshadows nodirlightmap nofog",
+        ))
+        .unwrap();
+        let base_head = full.head(false, false);
+        assert!(
+            base_head.contains("#pragma multi_compile_fwdbase nodirlightmap\n"),
+            "{base_head}"
+        );
+        assert!(base_head.contains("#undef DIRLIGHTMAP_COMBINED\n"));
+        assert!(!base_head.contains("multi_compile_fog"));
+
+        let add_head = full.head(false, true);
+        assert!(
+            add_head.contains("#pragma multi_compile_fwdadd_fullshadows\n"),
+            "{add_head}"
+        );
+        assert!(!add_head.contains("multi_compile_fog"));
+
+        // Control: alpha:fade uses multi_compile_fwdbasealpha noshadow and suppresses
+        // multi_compile_fwdadd_fullshadows even when fullforwardshadows is also present.
+        let fade_full =
+            Surface::parse(&words("surf Lambert alpha:fade fullforwardshadows")).unwrap();
+        let fade_base = fade_full.head(false, false);
+        assert!(
+            fade_base.contains("#pragma multi_compile_fwdbasealpha noshadow\n"),
+            "{fade_base}"
+        );
+        assert!(fade_base.contains("#pragma multi_compile_fog\n"));
+        assert!(!fade_base.contains("#undef DIRLIGHTMAP_COMBINED"));
+        let fade_add = fade_full.head(false, true);
+        assert!(
+            fade_add.contains("#pragma multi_compile_fwdadd\n"),
+            "{fade_add}"
+        );
+        assert!(!fade_add.contains("multi_compile_fwdadd_fullshadows"));
     }
 }
