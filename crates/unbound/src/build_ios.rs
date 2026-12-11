@@ -5333,6 +5333,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         "Metal",
         "QuartzCore",
         "CoreGraphics",
+        "CoreMotion",
         "AudioToolbox",
         "AVFoundation",
         "Security",
