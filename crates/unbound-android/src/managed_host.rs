@@ -167,11 +167,43 @@ pub mod draw_state {
     pub const STENCIL_WRITE_SHIFT: u32 = 33;
     /// Bit 41: when set, read/write masks come from bits 25..41 instead of defaulting to 0xFF.
     pub const HAS_STENCIL_MASKS: u64 = 1 << 41;
+    /// Bit 42: use the dedicated 3D lit PBR shader pipeline (`vs_lit3d`/`fs_lit3d`) with scene lighting,
+    /// shadow map, and optional normal map bind groups instead of the fast 2D/UI unlit pipeline.
+    pub const LIT_3D_PIPELINE: u64 = 1 << 42;
+    /// Bit 43: draw casts shadows into the directional shadow map pass (excluded from pipeline key).
+    pub const CAST_SHADOWS: u64 = 1 << 43;
+    /// Bit 44: draw receives shadows from the directional shadow map (excluded from pipeline key).
+    pub const RECEIVE_SHADOWS: u64 = 1 << 44;
+    /// Bits 45..47: face culling mode (`0 = None`, `1 = Back`, `2 = Front`).
+    pub const CULL_MODE_SHIFT: u32 = 45;
+    pub const CULL_NONE: u64 = 0;
+    pub const CULL_BACK: u64 = 1;
+    pub const CULL_FRONT: u64 = 2;
 
-    /// Returns the pipeline cache key (everything except dynamic `stencil_ref`).
+    /// Returns the pipeline cache key (everything except dynamic `stencil_ref` and shadow pass bits).
     #[inline]
     pub const fn pipeline_key(flags: u64) -> u64 {
-        flags & !STENCIL_REF_MASK
+        flags & !(STENCIL_REF_MASK | CAST_SHADOWS | RECEIVE_SHADOWS)
+    }
+
+    #[inline]
+    pub const fn is_lit_3d(flags: u64) -> bool {
+        (flags & LIT_3D_PIPELINE) != 0
+    }
+
+    #[inline]
+    pub const fn casts_shadows(flags: u64) -> bool {
+        (flags & CAST_SHADOWS) != 0
+    }
+
+    #[inline]
+    pub const fn receives_shadows(flags: u64) -> bool {
+        (flags & RECEIVE_SHADOWS) != 0
+    }
+
+    #[inline]
+    pub const fn cull_mode(flags: u64) -> u64 {
+        (flags >> CULL_MODE_SHIFT) & 0x3
     }
 
     #[inline]
@@ -192,18 +224,91 @@ pub const CLEAR_NONE: u32 = 0;
 pub const CLEAR_COLOR_AND_DEPTH: u32 = 1;
 pub const CLEAR_DEPTH_ONLY: u32 = 2;
 
+/// Maximum local (point / spot) lights evaluated per lit 3D draw on Android.
+pub const MAX_ANDROID_LOCAL_LIGHTS: usize = 4;
+
+/// A single local (point or spot) light packed for `SceneLightingUniform` (48 bytes, std140).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LocalLightUniform {
+    /// `xyz` = world position, `w` = range (`<= 0` disables slot).
+    pub pos_range: [f32; 4],
+    /// `rgb` = linear color * intensity, `w` = type (`0.0` = Point, `1.0` = Spot).
+    pub color_type: [f32; 4],
+    /// `xyz` = normalized spot forward direction (light -> target), `w` = `cos(outerHalfAngle)`.
+    pub spot_dir_outer: [f32; 4],
+}
+
+/// Per-camera-pass 3D lighting, ambient, fog, and directional shadow parameters (416 bytes, std140).
+/// Layout matches `AndroidSceneLighting` in `managed/Unbound.AndroidHost/AndroidEntry.cs` and
+/// `SceneLighting` in `crates/unbound-android/src/renderer.rs`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneLightingUniform {
+    /// `xyz` = camera world position, `w` = unused.
+    pub camera_pos: [f32; 4],
+    /// `rgb` = linear sky/flat ambient color * intensity, `w` = mode (`0`=Flat, `1`=Trilight, `2`=Skybox).
+    pub ambient_sky: [f32; 4],
+    /// `rgb` = linear equator ambient color * intensity, `w` = unused.
+    pub ambient_equator: [f32; 4],
+    /// `rgb` = linear ground ambient color * intensity, `w` = unused.
+    pub ambient_ground: [f32; 4],
+    /// `xyz` = normalized direction TO primary directional light, `w` = `1.0` if enabled else `0.0`.
+    pub dir_light_dir: [f32; 4],
+    /// `rgb` = linear directional light color * intensity, `w` = shadow strength (`0..=1`).
+    pub dir_light_color: [f32; 4],
+    /// `rgb` = linear fog color, `w` = fog mode (`0`=Off, `1`=Linear, `2`=Exp, `3`=Exp2).
+    pub fog_color: [f32; 4],
+    /// `x` = fog start, `y` = fog end, `z` = fog density, `w` = active local light count (`0..=4`).
+    pub fog_params: [f32; 4],
+    /// Directional light orthographic view-projection matrix (column-major, clip Z in `[0, 1]`).
+    pub shadow_vp: [f32; 16],
+    /// `x` = depth bias, `y` = normal bias, `z` = `1.0 / shadow_map_size` (filled by renderer), `w` = `1.0` if shadows enabled.
+    pub shadow_params: [f32; 4],
+    /// Up to 4 closest enabled point/spot lights.
+    pub local_lights: [LocalLightUniform; MAX_ANDROID_LOCAL_LIGHTS],
+    /// `cos(innerHalfAngle)` for each of the 4 local lights.
+    pub local_spot_inner: [f32; 4],
+}
+
+impl Default for SceneLightingUniform {
+    fn default() -> Self {
+        Self {
+            camera_pos: [0.0, 0.0, 0.0, 0.0],
+            ambient_sky: [0.212, 0.227, 0.259, 2.0],
+            ambient_equator: [0.114, 0.125, 0.133, 0.0],
+            ambient_ground: [0.047, 0.043, 0.035, 0.0],
+            dir_light_dir: [0.45, 0.80, 0.40, 0.0],
+            dir_light_color: [0.0, 0.0, 0.0, 0.0],
+            fog_color: [0.5, 0.5, 0.5, 0.0],
+            fog_params: [0.0, 300.0, 0.01, 0.0],
+            shadow_vp: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            shadow_params: [0.002, 0.02, 1.0 / 2048.0, 0.0],
+            local_lights: [LocalLightUniform::default(); MAX_ANDROID_LOCAL_LIGHTS],
+            local_spot_inner: [1.0; 4],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<SceneLightingUniform>() == 416);
+
 /// A single draw command inside a render pass (either cached `mesh_id != 0` or dynamic vertex/index
 /// slice inside `FrameSceneState::dynamic_vertices` / `dynamic_indices`).
 #[derive(Debug, Clone, Copy)]
 pub struct DrawCmd {
     pub mesh_id: u64,
     pub texture_id: u64,
+    pub bump_texture_id: u64,
     pub state_flags: u64,
     pub model: [f32; 16],
     pub color: [f32; 4],
     pub outline_color: [f32; 4],
     /// `[mode as f32, p1, p2, p3]`.
     pub params: [f32; 4],
+    /// `[receive_shadows, has_bump_map, alpha_cutoff, shading_hint]` for lit 3D draws.
+    pub pbr_extra: [f32; 4],
     /// Screen-space clip rect `[x_min, y_min, x_max, y_max]` (bottom-left origin, in pixels).
     pub clip_rect: [f32; 4],
     pub dynamic_index_start: u32,
@@ -217,6 +322,7 @@ pub struct RenderPassCmd {
     pub clear_flags: u32,
     pub clear_color: [f32; 4],
     pub view_proj: [f32; 16],
+    pub lighting: SceneLightingUniform,
     pub draws: Vec<DrawCmd>,
 }
 
@@ -535,6 +641,7 @@ fn is_runtime_or_system_lib(so_name: &str) -> bool {
     matches!(
         so_name,
         "libunbound.so"
+            | "libunbound_physx.so"
             | "libcoreclr.so"
             | "libcrypto.so"
             | "libssl.so"
@@ -1804,18 +1911,31 @@ pub unsafe extern "C" fn unbound_android_begin_pass(
         clear_flags,
         clear_color: [r, g, b, a],
         view_proj: vp,
+        lighting: SceneLightingUniform::default(),
         draws: Vec::new(),
     });
 }
 
-/// Submits a draw call into the active render pass.
-/// - When `mesh_id != 0`: reuses or uploads a cached GPU mesh (`vertices` = `vertex_count * 12` floats).
-/// - When `mesh_id == 0`: appends vertices & indices into the per-frame dynamic geometry buffer
-///   (used for uGUI `CanvasRenderer`, `TextMeshPro`, `SpriteRenderer`, and animated Spine meshes).
+/// Attaches per-camera-pass 3D lighting, ambient, fog, and directional shadow parameters to the
+/// most recently started render pass.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_submit_draw(
+pub unsafe extern "C" fn unbound_android_set_pass_lighting(lighting: *const SceneLightingUniform) {
+    if lighting.is_null() {
+        return;
+    }
+    let Ok(mut state) = scene_state().lock() else {
+        return;
+    };
+    if let Some(pass) = state.passes.last_mut() {
+        pass.lighting = unsafe { *lighting };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn submit_draw_inner(
     mesh_id: u64,
     texture_id: u64,
+    bump_texture_id: u64,
     mode: u32,
     state_flags: u64,
     vertices: *const f32,
@@ -1826,6 +1946,7 @@ pub unsafe extern "C" fn unbound_android_submit_draw(
     color_4: *const f32,
     outline_color_4: *const f32,
     sdf_params_4: *const f32,
+    pbr_extra_4: *const f32,
     clip_rect_4: *const f32,
 ) {
     let Ok(mut state) = scene_state().lock() else {
@@ -1885,6 +2006,19 @@ pub unsafe extern "C" fn unbound_android_submit_draw(
         params[2] = p[1];
         params[3] = p[2];
     }
+    let mut pbr_extra = [
+        if draw_state::receives_shadows(state_flags) {
+            1.0
+        } else {
+            0.0
+        },
+        if bump_texture_id != 0 { 1.0 } else { 0.0 },
+        0.0,
+        0.0,
+    ];
+    if !pbr_extra_4.is_null() {
+        pbr_extra.copy_from_slice(unsafe { std::slice::from_raw_parts(pbr_extra_4, 4) });
+    }
     let mut clip_rect = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];
     if !clip_rect_4.is_null() {
         clip_rect.copy_from_slice(unsafe { std::slice::from_raw_parts(clip_rect_4, 4) });
@@ -1894,15 +2028,99 @@ pub unsafe extern "C" fn unbound_android_submit_draw(
         pass.draws.push(DrawCmd {
             mesh_id,
             texture_id,
+            bump_texture_id,
             state_flags,
             model,
             color,
             outline_color,
             params,
+            pbr_extra,
             clip_rect,
             dynamic_index_start,
             dynamic_index_count,
         });
+    }
+}
+
+/// Submits a draw call into the active render pass.
+/// - When `mesh_id != 0`: reuses or uploads a cached GPU mesh (`vertices` = `vertex_count * 12` floats).
+/// - When `mesh_id == 0`: appends vertices & indices into the per-frame dynamic geometry buffer
+///   (used for uGUI `CanvasRenderer`, `TextMeshPro`, `SpriteRenderer`, and animated Spine meshes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_submit_draw(
+    mesh_id: u64,
+    texture_id: u64,
+    mode: u32,
+    state_flags: u64,
+    vertices: *const f32,
+    vertex_count: u32,
+    indices: *const u32,
+    index_count: u32,
+    model_16: *const f32,
+    color_4: *const f32,
+    outline_color_4: *const f32,
+    sdf_params_4: *const f32,
+    clip_rect_4: *const f32,
+) {
+    unsafe {
+        submit_draw_inner(
+            mesh_id,
+            texture_id,
+            0,
+            mode,
+            state_flags,
+            vertices,
+            vertex_count,
+            indices,
+            index_count,
+            model_16,
+            color_4,
+            outline_color_4,
+            sdf_params_4,
+            std::ptr::null(),
+            clip_rect_4,
+        );
+    }
+}
+
+/// Submits a lit 3D PBR draw call (with optional normal map texture and PBR extra parameters)
+/// into the active render pass.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_submit_draw_pbr(
+    mesh_id: u64,
+    texture_id: u64,
+    bump_texture_id: u64,
+    mode: u32,
+    state_flags: u64,
+    vertices: *const f32,
+    vertex_count: u32,
+    indices: *const u32,
+    index_count: u32,
+    model_16: *const f32,
+    color_4: *const f32,
+    emission_color_4: *const f32,
+    pbr_params_4: *const f32,
+    pbr_extra_4: *const f32,
+    clip_rect_4: *const f32,
+) {
+    unsafe {
+        submit_draw_inner(
+            mesh_id,
+            texture_id,
+            bump_texture_id,
+            mode,
+            state_flags,
+            vertices,
+            vertex_count,
+            indices,
+            index_count,
+            model_16,
+            color_4,
+            emission_color_4,
+            pbr_params_4,
+            pbr_extra_4,
+            clip_rect_4,
+        );
     }
 }
 
@@ -2192,6 +2410,46 @@ mod android_coreclr {
         }
     }
 
+    /// Preloads `libunbound_physx.so` (PhysX 4.1 + NvCloth + Mbed TLS + libtess2) if packaged
+    /// in the APK native lib directory so P/Invoke resolves it immediately and logs its API version.
+    fn preload_android_physx(native_dir: &str) {
+        if native_dir.is_empty() {
+            return;
+        }
+        let physx = Path::new(native_dir).join("libunbound_physx.so");
+        if !physx.is_file() {
+            return;
+        }
+        let Ok(c_path) = CString::new(physx.to_string_lossy().as_bytes()) else {
+            return;
+        };
+        unsafe {
+            let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                let err = libc::dlerror();
+                let msg = if err.is_null() {
+                    "unknown dlopen error".to_string()
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().into_owned()
+                };
+                crate::android_log_warn(&format!(
+                    "Unbound: preload {} failed: {msg}",
+                    physx.display()
+                ));
+                return;
+            }
+            let ver_sym = libc::dlsym(handle, c"ua3_version".as_ptr());
+            if !ver_sym.is_null() {
+                let ver_fn: unsafe extern "C" fn() -> c_int = std::mem::transmute(ver_sym);
+                let ver = ver_fn();
+                crate::android_log_info(&format!(
+                    "Unbound: preloaded PhysX 4.1 runtime from {} (ua3_version={ver})",
+                    physx.display()
+                ));
+            }
+        }
+    }
+
     /// Disables Rust's small 8 KiB alternate signal stack so CoreCLR/Mono's SIGSEGV handler can
     /// install its own stack and convert null dereferences into `NullReferenceException`.
     fn prepare_thread() {
@@ -2346,6 +2604,7 @@ mod android_coreclr {
                 })
                 .unwrap_or_default();
             preload_android_openssl(&native_dir);
+            preload_android_physx(&native_dir);
             let native_search = if native_dir.is_empty() {
                 "/system/lib64:/vendor/lib64".to_string()
             } else {
@@ -2890,5 +3149,97 @@ mod tests {
         assert_eq!(rgba.len(), 4 * 4 * 4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass_lighting_and_pbr_draw_submission_preserve_lights_shadows_and_bump() {
+        assert_eq!(std::mem::size_of::<LocalLightUniform>(), 48);
+        assert_eq!(std::mem::size_of::<SceneLightingUniform>(), 416);
+
+        let vp = [1.0f32; 16];
+        let model = [2.0f32; 16];
+        let color = [0.8, 0.2, 0.1, 1.0];
+        let emission = [0.5, 0.4, 0.0, 1.0];
+        let pbr_params = [0.9, 0.85, 1.2, 0.0];
+        let pbr_extra = [1.0, 1.0, 0.5, 0.0];
+        let verts = [0.0f32; VERTEX_FLOATS * 3];
+        let indices = [0u32, 1, 2];
+
+        let mut lighting = SceneLightingUniform::default();
+        lighting.camera_pos = [0.0, 3.0, -8.0, 0.0];
+        lighting.ambient_sky = [0.25, 0.35, 0.55, 2.0];
+        lighting.ambient_equator = [0.15, 0.18, 0.22, 0.0];
+        lighting.ambient_ground = [0.08, 0.07, 0.06, 0.0];
+        lighting.dir_light_dir = [0.4, 0.8, 0.45, 1.0];
+        lighting.dir_light_color = [1.2, 1.1, 0.95, 0.85];
+        lighting.fog_color = [0.6, 0.7, 0.8, 1.0];
+        lighting.fog_params = [15.0, 80.0, 0.02, 2.0];
+        lighting.shadow_params = [0.002, 0.03, 1.0 / 2048.0, 1.0];
+        lighting.local_lights[0] = LocalLightUniform {
+            pos_range: [2.0, 2.5, -1.0, 12.0],
+            color_type: [1.0, 0.4, 0.1, 0.0],
+            spot_dir_outer: [0.0, -1.0, 0.0, 0.0],
+        };
+        lighting.local_lights[1] = LocalLightUniform {
+            pos_range: [-3.0, 4.0, 1.0, 18.0],
+            color_type: [0.2, 0.8, 1.0, 1.0],
+            spot_dir_outer: [0.0, -1.0, 0.0, 0.75],
+        };
+        lighting.local_spot_inner = [1.0, 0.9, 1.0, 1.0];
+
+        let lit_flags = draw_state::BLEND_OPAQUE
+            | draw_state::DEPTH_WRITE
+            | (4u64 << draw_state::DEPTH_COMP_SHIFT)
+            | draw_state::LIT_3D_PIPELINE
+            | draw_state::CAST_SHADOWS
+            | draw_state::RECEIVE_SHADOWS;
+        let lit_flags_no_shadow = draw_state::BLEND_OPAQUE
+            | draw_state::DEPTH_WRITE
+            | (4u64 << draw_state::DEPTH_COMP_SHIFT)
+            | draw_state::LIT_3D_PIPELINE;
+        assert_eq!(
+            draw_state::pipeline_key(lit_flags),
+            draw_state::pipeline_key(lit_flags_no_shadow),
+            "shadow cast/receive flags must not split pipeline cache keys"
+        );
+        assert!(draw_state::is_lit_3d(lit_flags));
+        assert!(draw_state::casts_shadows(lit_flags));
+        assert!(draw_state::receives_shadows(lit_flags));
+
+        unsafe {
+            unbound_android_begin_frame();
+            unbound_android_begin_pass(0, CLEAR_COLOR_AND_DEPTH, 0.1, 0.2, 0.3, 1.0, vp.as_ptr());
+            unbound_android_set_pass_lighting(&lighting);
+            unbound_android_submit_draw_pbr(
+                11,
+                101,
+                202,
+                DRAW_MODE_LIT_3D,
+                lit_flags,
+                verts.as_ptr(),
+                3,
+                indices.as_ptr(),
+                3,
+                model.as_ptr(),
+                color.as_ptr(),
+                emission.as_ptr(),
+                pbr_params.as_ptr(),
+                pbr_extra.as_ptr(),
+                std::ptr::null(),
+            );
+        }
+
+        let state = scene_state().lock().unwrap();
+        assert_eq!(state.passes.len(), 1);
+        let pass = &state.passes[0];
+        assert_eq!(pass.lighting, lighting);
+        assert_eq!(pass.draws.len(), 1);
+        let d = &pass.draws[0];
+        assert_eq!(d.mesh_id, 11);
+        assert_eq!(d.texture_id, 101);
+        assert_eq!(d.bump_texture_id, 202);
+        assert_eq!(d.outline_color, emission);
+        assert_eq!(d.params, [0.0, 0.9, 0.85, 1.2]);
+        assert_eq!(d.pbr_extra, pbr_extra);
     }
 }

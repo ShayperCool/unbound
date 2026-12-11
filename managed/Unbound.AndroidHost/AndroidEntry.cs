@@ -98,6 +98,35 @@ internal struct AndroidTouchEvent
     public float Y;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct AndroidLocalLight
+{
+    public float PosX, PosY, PosZ, Range;
+    public float ColR, ColG, ColB, LightType;
+    public float DirX, DirY, DirZ, CosOuter;
+}
+
+/// <summary>Matches <c>SceneLightingUniform</c> (416 bytes, std140) in <c>crates/unbound-android/src/managed_host.rs</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct AndroidSceneLighting
+{
+    public float CamX, CamY, CamZ, CamW;
+    public float AmbSkyR, AmbSkyG, AmbSkyB, AmbMode;
+    public float AmbEqR, AmbEqG, AmbEqB, AmbEqW;
+    public float AmbGndR, AmbGndG, AmbGndB, AmbGndW;
+    public float DirX, DirY, DirZ, DirEnabled;
+    public float DirColR, DirColG, DirColB, ShadowStrength;
+    public float FogR, FogG, FogB, FogMode;
+    public float FogStart, FogEnd, FogDensity, LocalLightCount;
+    public fixed float ShadowVp[16];
+    public float ShadowBias, ShadowNormalBias, ShadowInvSize, ShadowsEnabled;
+    public AndroidLocalLight Local0;
+    public AndroidLocalLight Local1;
+    public AndroidLocalLight Local2;
+    public AndroidLocalLight Local3;
+    public float SpotInner0, SpotInner1, SpotInner2, SpotInner3;
+}
+
 /// <summary>
 /// Native entry points invoked by <c>libunbound.so</c> via <c>coreclr_create_delegate</c>.
 /// Boots Unbound's managed <c>UnityEngine</c> runtime on Android, enables the live JNI bridge,
@@ -136,12 +165,60 @@ public static unsafe class AndroidEntry
     const int StateStencilReadShift = 25;
     const int StateStencilWriteShift = 33;
     const ulong StateHasStencilMasks = 1UL << 41;
+    const ulong StateLit3DPipeline = 1UL << 42;
+    const ulong StateCastShadows = 1UL << 43;
+    const ulong StateReceiveShadows = 1UL << 44;
 
     const uint ClearNone = 0;
     const uint ClearColorAndDepth = 1;
     const uint ClearDepthOnly = 2;
 
-    static readonly Dictionary<int, (int PosVer, int IdxVer)> s_UploadedMeshes = new();
+    static readonly int s_PropMetallic = Shader.PropertyToID("_Metallic");
+    static readonly int s_PropSmoothness = Shader.PropertyToID("_Smoothness");
+    static readonly int s_PropGlossiness = Shader.PropertyToID("_Glossiness");
+    static readonly int s_PropShininess = Shader.PropertyToID("_Shininess");
+    static readonly int s_PropBumpMap = Shader.PropertyToID("_BumpMap");
+    static readonly int s_PropBumpScale = Shader.PropertyToID("_BumpScale");
+    static readonly int s_PropEmissionColor = Shader.PropertyToID("_EmissionColor");
+    static readonly int s_PropCutoff = Shader.PropertyToID("_Cutoff");
+
+    static bool TryGetMaterialFloat(Material mat, int propId, out float value)
+    {
+        if (mat.m_Floats.TryGetValue(propId, out value))
+            return true;
+        if (mat.HasProperty(propId))
+        {
+            value = mat.GetFloat(propId);
+            return true;
+        }
+        value = 0f;
+        return false;
+    }
+
+    static bool TryGetMaterialColor(Material mat, int propId, out Color color)
+    {
+        if (mat.m_Vectors.TryGetValue(propId, out var v))
+        {
+            color = new Color(v.x, v.y, v.z, v.w);
+            return true;
+        }
+        if (mat.HasProperty(propId))
+        {
+            color = mat.GetColor(propId);
+            return true;
+        }
+        color = default;
+        return false;
+    }
+
+    static Texture? TryGetMaterialTexture(Material mat, int propId)
+    {
+        if (mat.m_Textures.TryGetValue(propId, out var slot))
+            return slot.Texture ? slot.Texture : null;
+        return null;
+    }
+
+    static readonly Dictionary<int, (int PosVer, int IdxVer, int SyncVer)> s_UploadedMeshes = new();
     static float[] s_VertexScratch = new float[VertexFloats * 256];
     static uint[] s_IndexScratch = new uint[512];
     static readonly byte[] s_EmptyKeys = new byte[64];
@@ -149,8 +226,11 @@ public static unsafe class AndroidEntry
     static Camera[] s_CameraArrayScratch = new Camera[8];
     static readonly List<Canvas> s_CanvasScratch = new(16);
     static readonly List<Renderer> s_ActiveRenderers = new(128);
+    static readonly List<SkinnedMeshRenderer> s_SkinnedBatchScratch = new(32);
     static readonly List<AndroidDrawEntry> s_OpaqueDraws = new(64);
     static readonly List<AndroidDrawEntry> s_TransparentDraws = new(256);
+    static readonly Light?[] s_LocalLightScratch = new Light?[4];
+    static readonly float[] s_LocalLightDistScratch = new float[4];
     static readonly List<SortingGroup> s_GroupWalkScratch = new(8);
     static readonly Dictionary<int, ActiveTouch> s_ActiveTouches = new(10);
     static readonly List<int> s_TouchRemoveScratch = new(10);
@@ -199,6 +279,9 @@ public static unsafe class AndroidEntry
         public ParticleSystemRenderer.Geometry? ParticleGeom;
         public LineStrip? Strip;
         public int Submesh;
+        public bool IsDynamic;
+        public bool CastShadows;
+        public bool ReceiveShadows;
         public SpriteRenderer? Sprite;
         public Canvas? Canvas;
         public Material? Material;
@@ -330,6 +413,9 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_begin_pass", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeBeginPass(int isOverlay, uint clearFlags, float r, float g, float b, float a, float* viewProj16);
 
+    [DllImport(Lib, EntryPoint = "unbound_android_set_pass_lighting", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeSetPassLighting(AndroidSceneLighting* lighting);
+
     [DllImport(Lib, EntryPoint = "unbound_android_submit_draw", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeSubmitDraw(
         ulong meshId,
@@ -344,6 +430,24 @@ public static unsafe class AndroidEntry
         float* color4,
         float* outlineColor4,
         float* sdfParams4,
+        float* clipRect4);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_submit_draw_pbr", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeSubmitDrawPbr(
+        ulong meshId,
+        ulong textureId,
+        ulong bumpTextureId,
+        uint mode,
+        ulong stateFlags,
+        float* vertices,
+        uint vertexCount,
+        uint* indices,
+        uint indexCount,
+        float* model16,
+        float* color4,
+        float* emissionColor4,
+        float* pbrParams4,
+        float* pbrExtra4,
         float* clipRect4);
 
     // ---- UnmanagedCallersOnly trampolines for NativeApi ----
@@ -638,7 +742,7 @@ public static unsafe class AndroidEntry
             PlayerLoopDriver.Boot(cfg.FirstScene);
 
             s_Initialized = true;
-            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, sortingLayers={SortingLayer.s_Layers.Count}, audio={Native.HasAudio}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
+            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, sortingLayers={SortingLayer.s_Layers.Count}, audio={Native.HasAudio}, physx={PhysicsWorld.IsNativeAvailable()}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
             return 0;
         }
         catch (Exception e)
@@ -1183,7 +1287,7 @@ public static unsafe class AndroidEntry
                     _ => ClearColorAndDepth,
                 };
                 if (ci == 0 && clearFlags == ClearNone) clearFlags = ClearColorAndDepth;
-                Color bg = cam.backgroundColor;
+                Color bg = ResolveCameraClearColor(cam);
                 Matrix4x4 proj = BuildWgpuProjection(cam, aspect);
                 Matrix4x4 vp = proj * cam.worldToCameraMatrix;
                 WriteMatrixColumnMajor(in vp, vpBuf);
@@ -1195,6 +1299,21 @@ public static unsafe class AndroidEntry
 
         // Finally, submit ScreenSpaceOverlay canvases (and ScreenSpaceCamera canvases with null camera).
         SubmitOverlayCanvases(width, height);
+    }
+
+    static Color ResolveCameraClearColor(Camera cam)
+    {
+        if (cam.clearFlags == CameraClearFlags.Skybox)
+        {
+            var sky = RenderSettings.skybox;
+            if (sky != null)
+            {
+                if (sky.HasProperty("_SkyTint")) return sky.GetColor("_SkyTint");
+                if (sky.HasProperty("_Tint")) return sky.GetColor("_Tint");
+                if (sky.HasProperty("_Color")) return sky.GetColor("_Color");
+            }
+        }
+        return cam.backgroundColor;
     }
 
     static float ComputeCameraDistance(Camera cam, Vector3 camPos, Vector3 camForward, TransparencySortMode sortMode, Vector3 sortAxis, Vector3 worldPos)
@@ -1259,7 +1378,28 @@ public static unsafe class AndroidEntry
 
         s_OpaqueDraws.Clear();
         s_TransparentDraws.Clear();
+        s_SkinnedBatchScratch.Clear();
         int seq = 0;
+
+        // Pre-pass: hydrate deferred model meshes and batch-skin visible SkinnedMeshRenderers once per pass.
+        for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
+        {
+            var r = s_ActiveRenderers[ri];
+            if (r is not SkinnedMeshRenderer smr) continue;
+            if ((mask & (1 << smr.gameObject.layer)) == 0) continue;
+            var mesh = smr.sharedMesh;
+            if (mesh == null) continue;
+            if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+            if (smr.NeedsSkinForCurrentPass)
+                s_SkinnedBatchScratch.Add(smr);
+        }
+        if (s_SkinnedBatchScratch.Count > 0)
+            SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_SkinnedBatchScratch));
+
+        bool hasShadowBounds = false;
+        Vector3 shadowMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+        Vector3 shadowMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+        float maxShadowDist = QualitySettings.shadowDistance > 1f ? QualitySettings.shadowDistance : 60f;
 
         for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
         {
@@ -1297,15 +1437,31 @@ public static unsafe class AndroidEntry
                 if (mesh == null) continue;
                 if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
                 if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
-                EnqueueMeshRendererDraws(mr, mesh, mr.m_Materials, mr.GetSharedMaterial(), cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                bool castShadows = mr.m_CastShadows != ShadowCastingMode.Off;
+                if (castShadows)
+                    AccumulateShadowCasterBounds(mr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
+                EnqueueMeshRendererDraws(
+                    mr, mesh, mr.transform.localToWorldMatrix, isDynamic: false,
+                    castShadows, mr.m_ReceiveShadows,
+                    mr.m_Materials, mr.GetSharedMaterial(),
+                    cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
             }
             else if (r is SkinnedMeshRenderer smr)
             {
-                var mesh = smr.sharedMesh;
-                if (mesh == null) continue;
-                if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
-                if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
-                EnqueueMeshRendererDraws(smr, mesh, smr.m_Materials, smr.GetSharedMaterial(), cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                var srcMesh = smr.sharedMesh;
+                if (srcMesh == null) continue;
+                if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
+                var drawMesh = smr.DrawGeometry(out var drawModel);
+                if (drawMesh == null || drawMesh.m_Vertices == null || drawMesh.m_Vertices.Length == 0) continue;
+                bool isDeformed = !ReferenceEquals(drawMesh, srcMesh);
+                bool castShadows = smr.m_CastShadows != ShadowCastingMode.Off;
+                if (castShadows)
+                    AccumulateShadowCasterBounds(smr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
+                EnqueueMeshRendererDraws(
+                    smr, drawMesh, drawModel, isDynamic: isDeformed,
+                    castShadows, smr.m_ReceiveShadows,
+                    smr.m_Materials, smr.GetSharedMaterial(),
+                    cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
             }
             else if (r is ParticleSystemRenderer psr)
             {
@@ -1432,6 +1588,9 @@ public static unsafe class AndroidEntry
         if (s_OpaqueDraws.Count > 1) s_OpaqueDraws.Sort(s_CompareOpaque);
         if (s_TransparentDraws.Count > 1) s_TransparentDraws.Sort(s_CompareTransparent);
 
+        // Submit per-pass 3D scene lighting, ambient, fog, and directional shadow frustum (zero-alloc).
+        BuildAndSubmitPassLighting(cam, mask, hasShadowBounds, shadowMin, shadowMax);
+
         float* modelBuf = stackalloc float[16];
         float* colorBuf = stackalloc float[4];
         float* outlineBuf = stackalloc float[4];
@@ -1444,9 +1603,330 @@ public static unsafe class AndroidEntry
             ExecuteDrawEntry(s_TransparentDraws[i], in camViewProj, screenWidth, screenHeight, modelBuf, colorBuf, outlineBuf, sdfBuf);
     }
 
+    static void AccumulateShadowCasterBounds(
+        Bounds b,
+        Vector3 camPos,
+        float maxDist,
+        ref bool hasBounds,
+        ref Vector3 min,
+        ref Vector3 max)
+    {
+        Vector3 bMin = b.min;
+        Vector3 bMax = b.max;
+        if (!float.IsFinite(bMin.x) || !float.IsFinite(bMax.x)) return;
+        // Clamp very large scene bounds (e.g. giant floor planes) around the camera so shadow texels stay crisp.
+        float halfSpan = Math.Clamp(maxDist, 10f, 80f);
+        bMin.x = Math.Clamp(bMin.x, camPos.x - halfSpan, camPos.x + halfSpan);
+        bMin.y = Math.Clamp(bMin.y, camPos.y - halfSpan, camPos.y + halfSpan);
+        bMin.z = Math.Clamp(bMin.z, camPos.z - halfSpan, camPos.z + halfSpan);
+        bMax.x = Math.Clamp(bMax.x, camPos.x - halfSpan, camPos.x + halfSpan);
+        bMax.y = Math.Clamp(bMax.y, camPos.y - halfSpan, camPos.y + halfSpan);
+        bMax.z = Math.Clamp(bMax.z, camPos.z - halfSpan, camPos.z + halfSpan);
+        if (!hasBounds)
+        {
+            min = bMin;
+            max = bMax;
+            hasBounds = true;
+        }
+        else
+        {
+            if (bMin.x < min.x) min.x = bMin.x;
+            if (bMin.y < min.y) min.y = bMin.y;
+            if (bMin.z < min.z) min.z = bMin.z;
+            if (bMax.x > max.x) max.x = bMax.x;
+            if (bMax.y > max.y) max.y = bMax.y;
+            if (bMax.z > max.z) max.z = bMax.z;
+        }
+    }
+
+    static void BuildAndSubmitPassLighting(
+        Camera cam,
+        int camMask,
+        bool hasShadowBounds,
+        Vector3 shadowMin,
+        Vector3 shadowMax)
+    {
+        AndroidSceneLighting lighting = default;
+        Vector3 camPos = cam.transform.position;
+        lighting.CamX = camPos.x;
+        lighting.CamY = camPos.y;
+        lighting.CamZ = camPos.z;
+
+        // 1. Ambient lighting from RenderSettings (converted to linear space for PBR shading).
+        float ambIntensity = Math.Max(RenderSettings.ambientIntensity, 0f);
+        AmbientMode ambMode = RenderSettings.ambientMode;
+        Color skyLin = RenderSettings.ambientSkyColor.linear;
+        Color eqLin = RenderSettings.ambientEquatorColor.linear;
+        Color gndLin = RenderSettings.ambientGroundColor.linear;
+        if (ambMode == AmbientMode.Flat)
+        {
+            lighting.AmbSkyR = skyLin.r;
+            lighting.AmbSkyG = skyLin.g;
+            lighting.AmbSkyB = skyLin.b;
+            lighting.AmbMode = 0f;
+            lighting.AmbEqR = skyLin.r;
+            lighting.AmbEqG = skyLin.g;
+            lighting.AmbEqB = skyLin.b;
+            lighting.AmbGndR = skyLin.r;
+            lighting.AmbGndG = skyLin.g;
+            lighting.AmbGndB = skyLin.b;
+        }
+        else if (ambMode == AmbientMode.Trilight)
+        {
+            lighting.AmbSkyR = skyLin.r;
+            lighting.AmbSkyG = skyLin.g;
+            lighting.AmbSkyB = skyLin.b;
+            lighting.AmbMode = 1f;
+            lighting.AmbEqR = eqLin.r;
+            lighting.AmbEqG = eqLin.g;
+            lighting.AmbEqB = eqLin.b;
+            lighting.AmbGndR = gndLin.r;
+            lighting.AmbGndG = gndLin.g;
+            lighting.AmbGndB = gndLin.b;
+        }
+        else
+        {
+            // Skybox / Hemisphere ambient scaled by ambientIntensity.
+            lighting.AmbSkyR = skyLin.r * ambIntensity;
+            lighting.AmbSkyG = skyLin.g * ambIntensity;
+            lighting.AmbSkyB = skyLin.b * ambIntensity;
+            lighting.AmbMode = 2f;
+            lighting.AmbEqR = eqLin.r * ambIntensity;
+            lighting.AmbEqG = eqLin.g * ambIntensity;
+            lighting.AmbEqB = eqLin.b * ambIntensity;
+            lighting.AmbGndR = gndLin.r * ambIntensity;
+            lighting.AmbGndG = gndLin.g * ambIntensity;
+            lighting.AmbGndB = gndLin.b * ambIntensity;
+        }
+
+        // 2. Primary directional light (RenderSettings.sun else brightest enabled directional light)
+        //    plus up to 4 closest enabled point/spot lights (zero allocations).
+        Light? primaryDir = null;
+        float bestDirIntensity = -1f;
+        var sun = RenderSettings.sun;
+        if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional
+            && !sun.IsFullyBaked && (sun.cullingMask & camMask) != 0)
+        {
+            primaryDir = sun;
+        }
+
+        int localCount = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            s_LocalLightScratch[i] = null;
+            s_LocalLightDistScratch[i] = float.PositiveInfinity;
+        }
+
+        var enabledLights = Light.s_Enabled;
+        Vector3 focusPos = camPos + cam.transform.forward * 8f;
+        for (int i = 0; i < enabledLights.Count; i++)
+        {
+            var l = enabledLights[i];
+            if (l == null || !l.isActiveAndEnabled || l.IsFullyBaked || l.intensity <= 0.0001f) continue;
+            if ((l.cullingMask & camMask) == 0) continue;
+
+            if (l.type == LightType.Directional)
+            {
+                if (primaryDir == null && l.intensity > bestDirIntensity)
+                {
+                    bestDirIntensity = l.intensity;
+                    primaryDir = l;
+                }
+            }
+            else if (l.type is LightType.Point or LightType.Spot)
+            {
+                if (l.range <= 0.001f) continue;
+                float sqrDist = (l.transform.position - focusPos).sqrMagnitude;
+                // Insert into sorted 4-slot buffer.
+                int insertAt = -1;
+                int limit = Math.Min(localCount + 1, 4);
+                for (int slot = 0; slot < limit; slot++)
+                {
+                    if (sqrDist < s_LocalLightDistScratch[slot])
+                    {
+                        insertAt = slot;
+                        break;
+                    }
+                }
+                if (insertAt >= 0)
+                {
+                    for (int shift = Math.Min(localCount, 3); shift > insertAt; shift--)
+                    {
+                        s_LocalLightScratch[shift] = s_LocalLightScratch[shift - 1];
+                        s_LocalLightDistScratch[shift] = s_LocalLightDistScratch[shift - 1];
+                    }
+                    s_LocalLightScratch[insertAt] = l;
+                    s_LocalLightDistScratch[insertAt] = sqrDist;
+                    if (localCount < 4) localCount++;
+                }
+            }
+        }
+
+        Matrix4x4 shadowVp = Matrix4x4.identity;
+        if (primaryDir != null)
+        {
+            // Direction FROM surface TO light is -transform.forward.
+            Vector3 toLight = -primaryDir.transform.forward;
+            float len = toLight.magnitude;
+            toLight = len > 1e-5f ? (toLight / len) : new Vector3(0.45f, 0.80f, 0.40f).normalized;
+            Color dirCol = primaryDir.FinalColor(linear: true);
+            lighting.DirX = toLight.x;
+            lighting.DirY = toLight.y;
+            lighting.DirZ = toLight.z;
+            lighting.DirEnabled = 1f;
+            lighting.DirColR = dirCol.r;
+            lighting.DirColG = dirCol.g;
+            lighting.DirColB = dirCol.b;
+
+            bool wantShadows = primaryDir.shadows != LightShadows.None
+                && primaryDir.shadowStrength > 0.001f
+                && hasShadowBounds;
+            if (wantShadows)
+            {
+                lighting.ShadowStrength = Math.Clamp(primaryDir.shadowStrength, 0f, 1f);
+                lighting.ShadowBias = Math.Clamp(primaryDir.shadowBias * 0.04f, 0.0005f, 0.01f);
+                lighting.ShadowNormalBias = Math.Clamp(primaryDir.shadowNormalBias * 0.08f, 0.0f, 0.25f);
+                lighting.ShadowsEnabled = 1f;
+                shadowVp = BuildDirectionalShadowMatrix(toLight, shadowMin, shadowMax);
+            }
+        }
+        WriteMatrixColumnMajor(in shadowVp, lighting.ShadowVp);
+
+        // Pack up to 4 point/spot lights.
+        lighting.LocalLightCount = localCount;
+        for (int i = 0; i < localCount; i++)
+        {
+            var l = s_LocalLightScratch[i]!;
+            Vector3 pos = l.transform.position;
+            Color col = l.FinalColor(linear: true);
+            Vector3 fwd = l.transform.forward;
+            float fwdLen = fwd.magnitude;
+            fwd = fwdLen > 1e-5f ? (fwd / fwdLen) : Vector3.forward;
+            float outerHalfRad = Math.Clamp(l.spotAngle * 0.5f, 1f, 89f) * Mathf.Deg2Rad;
+            float innerDeg = l.innerSpotAngle > 0f && l.innerSpotAngle < l.spotAngle
+                ? l.innerSpotAngle
+                : l.spotAngle * 0.7f;
+            float innerHalfRad = Math.Clamp(innerDeg * 0.5f, 0.5f, outerHalfRad * Mathf.Rad2Deg - 0.1f) * Mathf.Deg2Rad;
+
+            var ll = new AndroidLocalLight
+            {
+                PosX = pos.x,
+                PosY = pos.y,
+                PosZ = pos.z,
+                Range = l.range,
+                ColR = col.r,
+                ColG = col.g,
+                ColB = col.b,
+                LightType = l.type == LightType.Spot ? 1f : 0f,
+                DirX = fwd.x,
+                DirY = fwd.y,
+                DirZ = fwd.z,
+                CosOuter = MathF.Cos(outerHalfRad),
+            };
+            float cosInner = MathF.Cos(innerHalfRad);
+            switch (i)
+            {
+                case 0: lighting.Local0 = ll; lighting.SpotInner0 = cosInner; break;
+                case 1: lighting.Local1 = ll; lighting.SpotInner1 = cosInner; break;
+                case 2: lighting.Local2 = ll; lighting.SpotInner2 = cosInner; break;
+                case 3: lighting.Local3 = ll; lighting.SpotInner3 = cosInner; break;
+            }
+        }
+
+        // 3. Distance fog (Unity RenderSettings.fog).
+        if (RenderSettings.fog)
+        {
+            Color fogLin = RenderSettings.fogColor.linear;
+            lighting.FogR = fogLin.r;
+            lighting.FogG = fogLin.g;
+            lighting.FogB = fogLin.b;
+            lighting.FogMode = RenderSettings.fogMode switch
+            {
+                FogMode.Linear => 1f,
+                FogMode.Exponential => 2f,
+                _ => 3f,
+            };
+            lighting.FogStart = RenderSettings.fogStartDistance;
+            lighting.FogEnd = RenderSettings.fogEndDistance;
+            lighting.FogDensity = RenderSettings.fogDensity;
+        }
+
+        NativeSetPassLighting(&lighting);
+    }
+
+    /// <summary>Builds a tightly-fitted column-major orthographic WGPU shadow view-projection matrix
+    /// (clip Z in [0, 1]) enclosing the shadow-casting world AABB along <paramref name="dirToLight"/>.</summary>
+    static Matrix4x4 BuildDirectionalShadowMatrix(Vector3 dirToLight, Vector3 boundsMin, Vector3 boundsMax)
+    {
+        Vector3 center = (boundsMin + boundsMax) * 0.5f;
+        Vector3 extents = (boundsMax - boundsMin) * 0.5f;
+        float radius = MathF.Max(extents.magnitude, 2f);
+
+        Vector3 up = MathF.Abs(dirToLight.y) > 0.95f ? Vector3.forward : Vector3.up;
+        Vector3 right = Vector3.Cross(up, dirToLight).normalized;
+        Vector3 orthoUp = Vector3.Cross(dirToLight, right).normalized;
+
+        // Light view matrix (right-handed camera looking along -dirToLight from `eye` toward `center`).
+        Vector3 eye = center + dirToLight * (radius + 10f);
+        Matrix4x4 view = new Matrix4x4();
+        view.m00 = right.x; view.m01 = right.y; view.m02 = right.z; view.m03 = -Vector3.Dot(right, eye);
+        view.m10 = orthoUp.x; view.m11 = orthoUp.y; view.m12 = orthoUp.z; view.m13 = -Vector3.Dot(orthoUp, eye);
+        view.m20 = dirToLight.x; view.m21 = dirToLight.y; view.m22 = dirToLight.z; view.m23 = -Vector3.Dot(dirToLight, eye);
+        view.m33 = 1f;
+
+        // Project the 8 world AABB corners into light view space for a tight orthographic frustum.
+        float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
+        float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+        float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
+        for (int cx = 0; cx < 2; cx++)
+        {
+            float px = cx == 0 ? boundsMin.x : boundsMax.x;
+            for (int cy = 0; cy < 2; cy++)
+            {
+                float py = cy == 0 ? boundsMin.y : boundsMax.y;
+                for (int cz = 0; cz < 2; cz++)
+                {
+                    float pz = cz == 0 ? boundsMin.z : boundsMax.z;
+                    Vector3 lp = view.MultiplyPoint3x4(new Vector3(px, py, pz));
+                    if (lp.x < minX) minX = lp.x;
+                    if (lp.x > maxX) maxX = lp.x;
+                    if (lp.y < minY) minY = lp.y;
+                    if (lp.y > maxY) maxY = lp.y;
+                    if (lp.z < minZ) minZ = lp.z;
+                    if (lp.z > maxZ) maxZ = lp.z;
+                }
+            }
+        }
+
+        float pad = MathF.Max(1.0f, radius * 0.08f);
+        minX -= pad; maxX += pad;
+        minY -= pad; maxY += pad;
+        // View space looks down -Z, so near/far distances along -Z are (-maxZ) .. (-minZ).
+        float near = MathF.Max(0.1f, -maxZ - pad * 4f);
+        float far = MathF.Max(near + 1f, -minZ + pad * 2f);
+
+        Matrix4x4 proj = new Matrix4x4();
+        float invW = 1f / MathF.Max(maxX - minX, 0.01f);
+        float invH = 1f / MathF.Max(maxY - minY, 0.01f);
+        float invD = 1f / (near - far);
+        proj.m00 = 2f * invW;
+        proj.m03 = -(maxX + minX) * invW;
+        proj.m11 = 2f * invH;
+        proj.m13 = -(maxY + minY) * invH;
+        proj.m22 = invD;
+        proj.m23 = near * invD;
+        proj.m33 = 1f;
+
+        return proj * view;
+    }
+
     static void EnqueueMeshRendererDraws(
         Renderer renderer,
         Mesh mesh,
+        Matrix4x4 model,
+        bool isDynamic,
+        bool castShadows,
+        bool receiveShadows,
         Material[]? mats,
         Material? fallbackMat,
         Camera cam,
@@ -1458,7 +1938,6 @@ public static unsafe class AndroidEntry
         int sortingOrder,
         ref int seq)
     {
-        var model = renderer.transform.localToWorldMatrix;
         float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
         int subCount = mesh.m_SubMeshes.Count;
         for (int sub = 0; sub < subCount; sub++)
@@ -1472,6 +1951,9 @@ public static unsafe class AndroidEntry
                 Kind = DrawEntryKind.MeshSubmesh,
                 Mesh = mesh,
                 Submesh = sub,
+                IsDynamic = isDynamic,
+                CastShadows = castShadows,
+                ReceiveShadows = receiveShadows,
                 Material = mat,
                 Model = model,
                 Color = Color.white,
@@ -1691,28 +2173,110 @@ public static unsafe class AndroidEntry
         outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
         sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
 
+        bool isLit3D = mode == DrawModeLit3D;
+        ulong bumpTexId = 0;
+        float* pbrExtraBuf = stackalloc float[4];
+        if (isLit3D)
+        {
+            var mat = entry.Material;
+            string shaderName = mat?.shader?.name ?? "";
+            bool isLegacyBlinn = ShaderLab.IsLegacyBlinnPhongShader(shaderName);
+            float metallic = 0f;
+            float smoothness = isLegacyBlinn ? 0.15f : 0.5f;
+            float normalScale = 0f;
+            float alphaCutoff = 0f;
+
+            if (mat != null)
+            {
+                if (TryGetMaterialFloat(mat, s_PropMetallic, out float mVal))
+                    metallic = Math.Clamp(mVal, 0f, 1f);
+                if (TryGetMaterialFloat(mat, s_PropSmoothness, out float sVal))
+                    smoothness = Math.Clamp(sVal, 0f, 1f);
+                else if (TryGetMaterialFloat(mat, s_PropGlossiness, out float gVal))
+                    smoothness = Math.Clamp(gVal, 0f, 1f);
+                else if (TryGetMaterialFloat(mat, s_PropShininess, out float shVal))
+                    smoothness = Math.Clamp(shVal, 0f, 1f);
+
+                var bumpTex = TryGetMaterialTexture(mat, s_PropBumpMap);
+                if (bumpTex != null)
+                {
+                    bumpTexId = TextureHandles.Of(bumpTex);
+                    normalScale = TryGetMaterialFloat(mat, s_PropBumpScale, out float bsVal) ? bsVal : 1f;
+                }
+
+                bool hasEmission = mat.IsKeywordEnabled("_EMISSION");
+                if (TryGetMaterialColor(mat, s_PropEmissionColor, out Color em))
+                {
+                    if (hasEmission || em.r > 0.001f || em.g > 0.001f || em.b > 0.001f)
+                    {
+                        // EmissionColor in Unity Standard/URP is already HDR linear or gamma; pass linear RGB.
+                        Color emLin = em.maxColorComponent > 1f ? em : em.linear;
+                        outlineBuf[0] = emLin.r;
+                        outlineBuf[1] = emLin.g;
+                        outlineBuf[2] = emLin.b;
+                        outlineBuf[3] = 1f;
+                    }
+                }
+
+                if ((entry.Queue >= 2400 && entry.Queue < 2600) || mat.IsKeywordEnabled("_ALPHATEST_ON"))
+                {
+                    alphaCutoff = TryGetMaterialFloat(mat, s_PropCutoff, out float cVal) ? Math.Clamp(cVal, 0.001f, 0.999f) : 0.5f;
+                }
+            }
+
+            // Pack PBR params into sdfBuf (maps to params.yzw in shader: metallic, smoothness, normalScale).
+            sdfBuf[0] = metallic;
+            sdfBuf[1] = smoothness;
+            sdfBuf[2] = normalScale;
+            sdfBuf[3] = 0f;
+
+            pbrExtraBuf[0] = entry.ReceiveShadows ? 1f : 0f;
+            pbrExtraBuf[1] = bumpTexId != 0 ? 1f : 0f;
+            pbrExtraBuf[2] = alphaCutoff;
+            pbrExtraBuf[3] = isLegacyBlinn ? 1f : 0f;
+
+            stateFlags |= StateLit3DPipeline;
+            if (entry.CastShadows && entry.Queue <= 2500)
+                stateFlags |= StateCastShadows;
+            if (entry.ReceiveShadows)
+                stateFlags |= StateReceiveShadows;
+        }
+        else if (entry.CastShadows && entry.Queue <= 2500)
+        {
+            stateFlags |= StateCastShadows;
+        }
+
         bool canCacheStatic = entry.Kind == DrawEntryKind.MeshSubmesh
+            && !entry.IsDynamic
             && mesh.m_SubMeshes.Count == 1
-            && mode == DrawModeLit3D;
+            && isLit3D;
         if (canCacheStatic)
         {
             int meshKey = mesh.GetInstanceID();
             ulong meshId = unchecked((ulong)(uint)meshKey);
             bool needUpload = !s_UploadedMeshes.TryGetValue(meshKey, out var ver)
                 || ver.PosVer != mesh.m_PositionsVersion
-                || ver.IdxVer != mesh.m_IndicesVersion;
+                || ver.IdxVer != mesh.m_IndicesVersion
+                || ver.SyncVer != mesh.m_SyncVersion;
             if (needUpload)
             {
                 PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
-                s_UploadedMeshes[meshKey] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion);
+                s_UploadedMeshes[meshKey] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion, mesh.m_SyncVersion);
                 fixed (float* vPtr = s_VertexScratch)
                 fixed (uint* iPtr = s_IndexScratch)
-                    NativeSubmitDraw(meshId, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+                    NativeSubmitDrawPbr(meshId, texId, bumpTexId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
             }
             else
             {
-                NativeSubmitDraw(meshId, texId, mode, stateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+                NativeSubmitDrawPbr(meshId, texId, bumpTexId, mode, stateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
             }
+        }
+        else if (isLit3D)
+        {
+            PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+            fixed (float* vPtr = s_VertexScratch)
+            fixed (uint* iPtr = s_IndexScratch)
+                NativeSubmitDrawPbr(0, texId, bumpTexId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
         }
         else
         {
@@ -2192,18 +2756,8 @@ public static unsafe class AndroidEntry
         }
         else
         {
-            bool isUnlit = isCanvas
-                || ps.LightingOff
-                || (ps.Parsed && !ps.HasSurfaceOrLit)
-                || shaderName.Length == 0
-                || shaderName.StartsWith("UI/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.StartsWith("Sprites/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.Contains("Particles", StringComparison.OrdinalIgnoreCase)
-                || shaderName.Contains("Spine", StringComparison.OrdinalIgnoreCase)
-                || shaderName.Contains("tk2d", StringComparison.OrdinalIgnoreCase);
-
-            mode = isUnlit ? DrawModeUnlit2D : DrawModeLit3D;
+            bool isLit = ShaderLab.IsLit3DShader(shaderName, ps, isCanvas);
+            mode = isLit ? DrawModeLit3D : DrawModeUnlit2D;
 
             if (mat != null)
             {

@@ -5,7 +5,8 @@
 use crate::asset_pack::AndroidPackManifest;
 use crate::managed_host::{
     AndroidGpuIdentity, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, CLEAR_NONE, MeshUpload,
-    RenderPassCmd, TextureUpload, TextureUploadData, VERTEX_FLOATS, draw_state, scene_state,
+    RenderPassCmd, SceneLightingUniform, TextureUpload, TextureUploadData, VERTEX_FLOATS,
+    draw_state, scene_state,
 };
 use crate::plugins;
 use anyhow::{Context, Result};
@@ -15,9 +16,15 @@ use unbound_plugin_api::{RENDERER_OPENGLES30, RENDERER_VULKAN};
 use winit::window::Window;
 
 const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+const SHADOW_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Use the same depth-stencil format as the main pass so GLES3 FBO rebinding replaces both
+/// `GL_DEPTH_ATTACHMENT` and `GL_STENCIL_ATTACHMENT` atomically (`GL_FRAMEBUFFER_COMPLETE`).
+const SHADOW_DEPTH_FORMAT: wgpu::TextureFormat = DEPTH_STENCIL_FORMAT;
 /// Alignment for dynamic uniform buffer slices (guaranteed valid for all Vulkan & GLES3 devices).
 const UNIFORM_STRIDE: usize = 256;
-const UNIFORM_BYTES: u64 = 208;
+const UNIFORM_BYTES: u64 = 224;
+const LIGHTING_STRIDE: usize = 512;
+const LIGHTING_BYTES: u64 = std::mem::size_of::<SceneLightingUniform>() as u64;
 const VERTEX_STRIDE_BYTES: u64 = (VERTEX_FLOATS * std::mem::size_of::<f32>()) as u64;
 
 const SHADER_WGSL: &str = r#"
@@ -36,6 +43,8 @@ struct DrawUniforms {
     clip_rect: vec4<f32>,
     // x = screen_width, y = screen_height, z = surface_is_srgb (0 or 1), w = unused
     screen_info: vec4<f32>,
+    // Reserved for 3D PBR pipeline (keeps identical 224-byte layout in shared dynamic uniform ring).
+    pbr_extra: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -200,7 +209,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return out_col;
     }
 
-    // Mode 0: Lit 3D mesh with directional + fill lighting.
+    // Mode 0 fallback if invoked through unlit pipeline.
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
     let light_dir = normalize(vec3<f32>(0.45, 0.80, 0.55));
@@ -208,6 +217,405 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fill = max(dot(n, vec3<f32>(-0.4, -0.3, -0.6)), 0.0) * 0.20;
     let lit = sample.rgb * in.color.rgb * (0.28 + 0.72 * ndotl + fill);
     return vec4<f32>(lit, sample.a * in.color.a);
+}
+"#;
+
+const SHADOW_SHADER_WGSL: &str = r#"
+struct DrawUniforms {
+    mvp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    outline_color: vec4<f32>,
+    params: vec4<f32>,
+    clip_rect: vec4<f32>,
+    screen_info: vec4<f32>,
+    pbr_extra: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: DrawUniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) vcolor: vec4<f32>,
+};
+
+@vertex
+fn vs_shadow(v: VsIn) -> @builtin(position) vec4<f32> {
+    return u.mvp * vec4<f32>(v.pos, 1.0);
+}
+
+@fragment
+fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let d = clamp(pos.z, 0.0, 1.0);
+    let enc = fract(vec3<f32>(1.0, 255.0, 65025.0) * d);
+    let packed = enc - vec3<f32>(enc.y, enc.z, 0.0) * (1.0 / 255.0);
+    return vec4<f32>(packed, 1.0);
+}
+"#;
+
+const LIT3D_SHADER_WGSL: &str = r#"
+const PI: f32 = 3.14159265359;
+
+struct DrawUniforms {
+    mvp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    // rgb = linear/sRGB emission color, w > 0.5 enables emission
+    emission: vec4<f32>,
+    // x = mode (0), y = metallic (0..1), z = smoothness (0..1), w = normal_scale
+    params: vec4<f32>,
+    clip_rect: vec4<f32>,
+    // x = screen_width, y = screen_height, z = surface_is_srgb (0 or 1), w = unused
+    screen_info: vec4<f32>,
+    // x = receive_shadows (0/1), y = has_bump_map (0/1), z = alpha_cutoff, w = blinn_phong_hint (0/1)
+    pbr_extra: vec4<f32>,
+};
+
+struct LocalLight {
+    pos_range: vec4<f32>,
+    color_type: vec4<f32>,
+    spot_dir_outer: vec4<f32>,
+};
+
+struct SceneLighting {
+    camera_pos: vec4<f32>,
+    ambient_sky: vec4<f32>,
+    ambient_equator: vec4<f32>,
+    ambient_ground: vec4<f32>,
+    dir_light_dir: vec4<f32>,
+    dir_light_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
+    shadow_vp: mat4x4<f32>,
+    shadow_params: vec4<f32>,
+    local_lights: array<LocalLight, 4>,
+    local_spot_inner: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: DrawUniforms;
+
+@group(1) @binding(0)
+var tex_albedo: texture_2d<f32>;
+@group(1) @binding(1)
+var samp_albedo: sampler;
+
+@group(2) @binding(0)
+var<uniform> scene: SceneLighting;
+@group(2) @binding(1)
+var shadow_map: texture_2d<f32>;
+@group(2) @binding(2)
+var shadow_sampler: sampler;
+
+@group(3) @binding(0)
+var tex_bump: texture_2d<f32>;
+@group(3) @binding(1)
+var samp_bump: sampler;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) vcolor: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+};
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_ch(max(rgb.r, 0.0)),
+        srgb_to_linear_ch(max(rgb.g, 0.0)),
+        srgb_to_linear_ch(max(rgb.b, 0.0)),
+    );
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let x = max(c, 0.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_ch(rgb.r),
+        linear_to_srgb_ch(rgb.g),
+        linear_to_srgb_ch(rgb.b),
+    );
+}
+
+@vertex
+fn vs_lit3d(v: VsIn) -> VsOut {
+    var out: VsOut;
+    let world_p = u.model * vec4<f32>(v.pos, 1.0);
+    out.clip_pos = u.mvp * vec4<f32>(v.pos, 1.0);
+    out.world_pos = world_p.xyz;
+    // Exact 3x3 cofactor matrix so non-uniform and mirrored scales preserve surface normals.
+    let c0 = u.model[0].xyz;
+    let c1 = u.model[1].xyz;
+    let c2 = u.model[2].xyz;
+    let n0 = cross(c1, c2);
+    let n1 = cross(c2, c0);
+    let n2 = cross(c0, c1);
+    let det = dot(c0, n0);
+    let adj_n = n0 * v.normal.x + n1 * v.normal.y + n2 * v.normal.z;
+    out.world_normal = select(adj_n, -adj_n, det < 0.0);
+    out.uv = v.uv;
+    // Always work in linear lighting space; tint color arrives in gamma/sRGB from Unity Color.
+    let tint_lin = srgb_to_linear(v.vcolor.rgb * u.color.rgb);
+    out.color = vec4<f32>(tint_lin, v.vcolor.a * u.color.a);
+    return out;
+}
+
+fn perturb_normal_with_derivs(
+    n: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    bump_sample: vec4<f32>,
+    scale: f32,
+) -> vec3<f32> {
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_len = max(dot(t, t), dot(b, b));
+    if (max_len < 1e-10) {
+        return n;
+    }
+    let inv_max = inverseSqrt(max_len);
+    let t_dir = t * inv_max;
+    let b_dir = b * inv_max;
+    let ts_xy = (bump_sample.xy * 2.0 - vec2<f32>(1.0)) * scale;
+    let ts_z = sqrt(max(1.0 - dot(ts_xy, ts_xy), 0.001));
+    return normalize(t_dir * ts_xy.x + b_dir * ts_xy.y + n * ts_z);
+}
+
+fn eval_brdf(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+    blinn_hint: f32,
+) -> vec3<f32> {
+    let ndotl = max(dot(n, l), 0.0);
+    if (ndotl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let h_vec = v + l;
+    let h_len = length(h_vec);
+    let h = select(n, h_vec / h_len, h_len > 0.0001);
+    let ndotv = max(dot(n, v), 0.001);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+
+    if (blinn_hint > 0.5) {
+        let shininess = mix(4.0, 128.0, 1.0 - roughness);
+        let spec_s = pow(ndoth, shininess) * (1.0 - roughness) * 0.5;
+        return (albedo * (1.0 / PI) + vec3<f32>(spec_s)) * ndotl * PI;
+    }
+
+    // Cook-Torrance GGX PBR BRDF.
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom_d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 / max(PI * denom_d * denom_d, 1e-6);
+
+    let k = (roughness + 1.0);
+    let k_dir = (k * k) * 0.125;
+    let gv = ndotv / (ndotv * (1.0 - k_dir) + k_dir);
+    let gl = ndotl / (ndotl * (1.0 - k_dir) + k_dir);
+    let g_smith = gv * gl;
+
+    let f_schlick = f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
+    let spec = (d_ggx * g_smith * f_schlick) / max(4.0 * ndotv * ndotl, 0.001);
+    let kd = (vec3<f32>(1.0) - f_schlick) * (1.0 - metallic);
+    let diff = kd * albedo * (1.0 / PI);
+    return (diff + spec) * ndotl * PI;
+}
+
+fn unpack_shadow_depth(rgba: vec4<f32>) -> f32 {
+    return dot(rgba.rgb, vec3<f32>(1.0, 1.0 / 255.0, 1.0 / 65025.0));
+}
+
+fn sample_directional_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, ndotl: f32) -> f32 {
+    if (scene.shadow_params.w < 0.5 || u.pbr_extra.x < 0.5 || scene.dir_light_color.w <= 0.001) {
+        return 1.0;
+    }
+    let normal_offset = world_normal * scene.shadow_params.y * (1.0 - ndotl * 0.5);
+    let sc = scene.shadow_vp * vec4<f32>(world_pos + normal_offset, 1.0);
+    if (abs(sc.w) < 1e-6) {
+        return 1.0;
+    }
+    let ndc = sc.xyz / sc.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || depth <= 0.0 || depth >= 1.0) {
+        return 1.0;
+    }
+    let bias = max(scene.shadow_params.x * (1.0 - ndotl), scene.shadow_params.x * 0.25);
+    let ref_z = clamp(depth - bias, 0.0, 1.0);
+    let texel = scene.shadow_params.z;
+    var vis = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let off = vec2<f32>(f32(dx), f32(dy)) * texel;
+            let stored_z = unpack_shadow_depth(textureSampleLevel(shadow_map, shadow_sampler, uv + off, 0.0));
+            vis = vis + select(0.0, 1.0, ref_z <= stored_z);
+        }
+    }
+    let pcf = vis * (1.0 / 9.0);
+    return mix(1.0, pcf, clamp(scene.dir_light_color.w, 0.0, 1.0));
+}
+
+fn eval_ambient(n: vec3<f32>) -> vec3<f32> {
+    let mode = i32(scene.ambient_sky.w + 0.5);
+    if (mode == 0) {
+        return scene.ambient_sky.rgb;
+    }
+    if (mode == 1) {
+        // Trilight: sky (+Y), equator (0), ground (-Y).
+        let up = clamp(n.y, 0.0, 1.0);
+        let dn = clamp(-n.y, 0.0, 1.0);
+        let eq = max(1.0 - up - dn, 0.0);
+        return scene.ambient_sky.rgb * up + scene.ambient_equator.rgb * eq + scene.ambient_ground.rgb * dn;
+    }
+    // Skybox / Hemisphere gradient.
+    return mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
+}
+
+@fragment
+fn fs_lit3d(in: VsOut) -> @location(0) vec4<f32> {
+    // Sample textures and screen-space derivatives in uniform control flow before any alpha discard.
+    let sample_raw = textureSample(tex_albedo, samp_albedo, in.uv);
+    let bump_sample = textureSample(tex_bump, samp_bump, in.uv);
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+
+    // If the swapchain is non-sRGB, albedo textures were uploaded as Unorm; linearize them here.
+    let tex_rgb = select(srgb_to_linear(sample_raw.rgb), sample_raw.rgb, u.screen_info.z > 0.5);
+    let albedo = tex_rgb * in.color.rgb;
+    let alpha = sample_raw.a * in.color.a;
+    if (u.pbr_extra.z > 0.0 && alpha < u.pbr_extra.z) {
+        discard;
+    }
+
+    let n_len = length(in.world_normal);
+    var n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
+    let geom_n = n;
+    if (u.pbr_extra.y > 0.5 && abs(u.params.w) > 0.0001) {
+        n = perturb_normal_with_derivs(n, dp1, dp2, duv1, duv2, bump_sample, u.params.w);
+    }
+
+    let to_cam = scene.camera_pos.xyz - in.world_pos;
+    let cam_dist = length(to_cam);
+    let v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / cam_dist, cam_dist > 0.0001);
+
+    let metallic = clamp(u.params.y, 0.0, 1.0);
+    let smoothness = clamp(u.params.z, 0.0, 1.0);
+    let roughness = clamp(1.0 - smoothness, 0.045, 1.0);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let blinn_hint = u.pbr_extra.w;
+
+    // 1. Ambient diffuse + subtle hemisphere indirect specular for metallic/smooth surfaces.
+    let amb_diff = eval_ambient(n) * albedo * (1.0 - metallic * 0.85);
+    let refl = reflect(-v, n);
+    let ndotv = max(dot(n, v), 0.0);
+    let f_env = f0 + (max(vec3<f32>(smoothness), f0) - f0) * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
+    let env_color = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb * 1.45 + vec3<f32>(0.08), refl.y * 0.5 + 0.5);
+    let amb_spec = f_env * env_color * (0.25 + 0.75 * smoothness);
+    var lo = amb_diff + amb_spec;
+
+    // 2. Primary directional light + PCF shadows.
+    if (scene.dir_light_dir.w > 0.5) {
+        let l_dir = normalize(scene.dir_light_dir.xyz);
+        let ndotl_geom = max(dot(geom_n, l_dir), 0.0);
+        let shadow = sample_directional_shadow(in.world_pos, geom_n, ndotl_geom);
+        let brdf = eval_brdf(n, v, l_dir, albedo, metallic, roughness, f0, blinn_hint);
+        lo = lo + brdf * scene.dir_light_color.rgb * shadow;
+    }
+
+    // 3. Up to 4 point/spot local lights.
+    let local_count = min(i32(scene.fog_params.w + 0.5), 4);
+    for (var i: i32 = 0; i < 4; i = i + 1) {
+        if (i >= local_count) {
+            break;
+        }
+        let ll = scene.local_lights[i];
+        let range = ll.pos_range.w;
+        if (range <= 0.001) {
+            continue;
+        }
+        let to_l = ll.pos_range.xyz - in.world_pos;
+        let dist = length(to_l);
+        if (dist >= range) {
+            continue;
+        }
+        let l = select(vec3<f32>(0.0, 1.0, 0.0), to_l / dist, dist > 0.0001);
+        let ratio = dist / range;
+        let r2 = ratio * ratio;
+        let win = max(1.0 - r2 * r2, 0.0);
+        var att = (win * win) / (dist * dist + 1.0);
+        if (ll.color_type.w > 0.5) {
+            // Spot light cone attenuation.
+            let cos_theta = dot(-l, normalize(ll.spot_dir_outer.xyz));
+            let cos_outer = ll.spot_dir_outer.w;
+            let cos_inner = max(scene.local_spot_inner[i], cos_outer + 0.001);
+            att = att * smoothstep(cos_outer, cos_inner, cos_theta);
+        }
+        if (att > 0.0001) {
+            let brdf = eval_brdf(n, v, l, albedo, metallic, roughness, f0, blinn_hint);
+            lo = lo + brdf * ll.color_type.rgb * att;
+        }
+    }
+
+    // 4. Emission.
+    if (u.emission.w > 0.5) {
+        lo = lo + u.emission.rgb;
+    }
+
+    // 5. Distance fog (Unity RenderSettings.fog).
+    let fog_mode = i32(scene.fog_color.w + 0.5);
+    if (fog_mode > 0) {
+        var fog_factor = 1.0;
+        if (fog_mode == 1) {
+            let denom = max(scene.fog_params.y - scene.fog_params.x, 0.001);
+            fog_factor = clamp((scene.fog_params.y - cam_dist) / denom, 0.0, 1.0);
+        } else if (fog_mode == 2) {
+            fog_factor = clamp(exp(-scene.fog_params.z * cam_dist), 0.0, 1.0);
+        } else {
+            let fd = scene.fog_params.z * cam_dist;
+            fog_factor = clamp(exp(-(fd * fd)), 0.0, 1.0);
+        }
+        lo = mix(scene.fog_color.rgb, lo, fog_factor);
+    }
+
+    // Tone-guard bright speculars smoothly while keeping standard colors punchy, then convert if surface is non-sRGB.
+    let out_rgb = select(linear_to_srgb(lo), lo, u.screen_info.z > 0.5);
+    return vec4<f32>(out_rgb, alpha);
 }
 "#;
 
@@ -263,7 +671,21 @@ pub struct AndroidRenderer {
     supports_astc: bool,
     depth_view: wgpu::TextureView,
     shader: wgpu::ShaderModule,
+    lit3d_shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
+    lit3d_pipeline_layout: wgpu::PipelineLayout,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_map_size: u32,
+    _shadow_color_texture: wgpu::Texture,
+    shadow_color_view: wgpu::TextureView,
+    _shadow_depth_texture: wgpu::Texture,
+    shadow_depth_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    lighting_layout: wgpu::BindGroupLayout,
+    lighting_buf: wgpu::Buffer,
+    lighting_bind_group: wgpu::BindGroup,
+    lighting_capacity: usize,
+    lighting_staging: Vec<u8>,
     pipelines: HashMap<u64, wgpu::RenderPipeline>,
     uniform_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
@@ -276,6 +698,7 @@ pub struct AndroidRenderer {
     dynamic_ib: wgpu::Buffer,
     dynamic_ib_capacity_bytes: usize,
     default_white_tex: GpuTexture,
+    default_flat_normal_tex: GpuTexture,
     sampler_linear_clamp: wgpu::Sampler,
     sampler_linear_repeat: wgpu::Sampler,
     sampler_point_clamp: wgpu::Sampler,
@@ -295,14 +718,20 @@ impl AndroidRenderer {
     pub fn new(window: Arc<Window>, manifest: &AndroidPackManifest) -> Result<Self> {
         let ordered = preferred_backend_order(&manifest.graphics_apis);
         let mut last_err = None;
-        for backend in ordered {
-            match Self::try_init_backend(window.clone(), manifest, backend) {
-                Ok(renderer) => return Ok(renderer),
-                Err(err) => {
-                    crate::android_log_warn(&format!(
-                        "Unbound: Android backend {backend:?} unavailable: {err:#}"
-                    ));
-                    last_err = Some(err);
+        // Prefer hardware-accelerated adapters (e.g. Vulkan on real phones, hardware GLES3 on
+        // emulators whose Vulkan ICD is CPU SwiftShader) before falling back to CPU software adapters.
+        for allow_cpu in [false, true] {
+            for &backend in &ordered {
+                match Self::try_init_backend(window.clone(), manifest, backend, allow_cpu) {
+                    Ok(renderer) => return Ok(renderer),
+                    Err(err) => {
+                        if allow_cpu {
+                            crate::android_log_warn(&format!(
+                                "Unbound: Android backend {backend:?} unavailable: {err:#}"
+                            ));
+                        }
+                        last_err = Some(err);
+                    }
                 }
             }
         }
@@ -313,6 +742,7 @@ impl AndroidRenderer {
         window: Arc<Window>,
         manifest: &AndroidPackManifest,
         backend_flag: wgpu::Backends,
+        allow_cpu: bool,
     ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: backend_flag,
@@ -340,6 +770,12 @@ impl AndroidRenderer {
         }
 
         let info = adapter.get_info();
+        if !allow_cpu && info.device_type == wgpu::DeviceType::Cpu {
+            anyhow::bail!(
+                "skipping CPU software adapter '{}' while checking for hardware GPU",
+                info.name
+            );
+        }
         crate::android_log_info(&format!(
             "Unbound: GPU adapter '{}' ({:?}, {:?}, driver='{}')",
             info.name, info.backend, info.device_type, info.driver
@@ -428,6 +864,14 @@ impl AndroidRenderer {
             label: Some("unbound-android-unified-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
         });
+        let lit3d_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unbound-android-lit3d-shader"),
+            source: wgpu::ShaderSource::Wgsl(LIT3D_SHADER_WGSL.into()),
+        });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unbound-android-shadow-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_SHADER_WGSL.into()),
+        });
 
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("unbound-android-uniform-layout"),
@@ -465,11 +909,115 @@ impl AndroidRenderer {
             ],
         });
 
+        let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unbound-android-lighting-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(LIGHTING_BYTES),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ],
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("unbound-android-pipeline-layout"),
             bind_group_layouts: &[Some(&uniform_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
+        let lit3d_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("unbound-android-lit3d-pipeline-layout"),
+                bind_group_layouts: &[
+                    Some(&uniform_layout),
+                    Some(&texture_layout),
+                    Some(&lighting_layout),
+                    Some(&texture_layout),
+                ],
+                immediate_size: 0,
+            });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("unbound-android-shadow-pipeline-layout"),
+                bind_group_layouts: &[Some(&uniform_layout)],
+                immediate_size: 0,
+            });
+        let shadow_pipeline =
+            create_shadow_pipeline(&device, &shadow_pipeline_layout, &shadow_shader);
+
+        let desired_shadow_size = if info.device_type == wgpu::DeviceType::Cpu {
+            1024u32
+        } else {
+            2048u32
+        };
+        let shadow_map_size = desired_shadow_size
+            .min(adapter.limits().max_texture_dimension_2d)
+            .max(512);
+        let shadow_extent = wgpu::Extent3d {
+            width: shadow_map_size,
+            height: shadow_map_size,
+            depth_or_array_layers: 1,
+        };
+        let shadow_color_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unbound-android-shadow-color"),
+            size: shadow_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_color_view =
+            shadow_color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unbound-android-shadow-depth"),
+            size: shadow_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let shadow_depth_view =
+            shadow_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = create_sampler(
+            &device,
+            wgpu::FilterMode::Nearest,
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::ClampToEdge,
+        );
+
+        let initial_lighting_cap = 8usize;
+        let (lighting_buf, lighting_bind_group) = create_lighting_ring(
+            &device,
+            &lighting_layout,
+            &shadow_color_view,
+            &shadow_sampler,
+            initial_lighting_cap,
+        );
 
         let pipelines = HashMap::with_capacity(16);
 
@@ -507,6 +1055,16 @@ impl AndroidRenderer {
             1,
             wgpu::TextureFormat::Rgba8Unorm,
             &[255, 255, 255, 255],
+        );
+        let default_flat_normal_tex = create_gpu_texture(
+            &device,
+            &queue,
+            &texture_layout,
+            &sampler_linear_clamp,
+            1,
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &[128, 128, 255, 255],
         );
 
         let initial_cap = 128usize;
@@ -558,7 +1116,21 @@ impl AndroidRenderer {
             supports_astc,
             depth_view,
             shader,
+            lit3d_shader,
             pipeline_layout,
+            lit3d_pipeline_layout,
+            shadow_pipeline,
+            shadow_map_size,
+            _shadow_color_texture: shadow_color_texture,
+            shadow_color_view,
+            _shadow_depth_texture: shadow_depth_texture,
+            shadow_depth_view,
+            shadow_sampler,
+            lighting_layout,
+            lighting_buf,
+            lighting_bind_group,
+            lighting_capacity: initial_lighting_cap,
+            lighting_staging: vec![0u8; initial_lighting_cap * LIGHTING_STRIDE],
             pipelines,
             uniform_layout,
             texture_layout,
@@ -571,6 +1143,7 @@ impl AndroidRenderer {
             dynamic_ib,
             dynamic_ib_capacity_bytes,
             default_white_tex,
+            default_flat_normal_tex,
             sampler_linear_clamp,
             sampler_linear_repeat,
             sampler_point_clamp,
@@ -857,15 +1430,63 @@ impl AndroidRenderer {
             self.queue.write_buffer(&self.dynamic_ib, 0, i_bytes);
         }
 
-        // Count total draws across all passes and pack uniform ring in one write.
-        let total_draws: usize = self.frame_passes.iter().map(|p| p.draws.len()).sum();
-        if total_draws > self.uniform_capacity {
-            let new_cap = total_draws.next_power_of_two();
+        // Count total main draws + shadow draws across all passes and pack uniform rings in one write.
+        let total_main_draws: usize = self.frame_passes.iter().map(|p| p.draws.len()).sum();
+        let total_shadow_draws: usize = self
+            .frame_passes
+            .iter()
+            .filter(|p| !p.is_overlay && p.lighting.shadow_params[3] > 0.5)
+            .map(|p| {
+                p.draws
+                    .iter()
+                    .filter(|d| draw_state::casts_shadows(d.state_flags))
+                    .count()
+            })
+            .sum();
+        let total_uniform_slots = total_main_draws + total_shadow_draws;
+        if total_uniform_slots > self.uniform_capacity {
+            let new_cap = total_uniform_slots.next_power_of_two();
             let (buf, bg) = create_uniform_ring(&self.device, &self.uniform_layout, new_cap);
             self.uniform_buf = buf;
             self.uniform_bind_group = bg;
             self.uniform_capacity = new_cap;
             self.uniform_staging.resize(new_cap * UNIFORM_STRIDE, 0);
+        }
+
+        let pass_count = self.frame_passes.len();
+        if pass_count > self.lighting_capacity {
+            let new_cap = pass_count.next_power_of_two();
+            let (buf, bg) = create_lighting_ring(
+                &self.device,
+                &self.lighting_layout,
+                &self.shadow_color_view,
+                &self.shadow_sampler,
+                new_cap,
+            );
+            self.lighting_buf = buf;
+            self.lighting_bind_group = bg;
+            self.lighting_capacity = new_cap;
+            self.lighting_staging.resize(new_cap * LIGHTING_STRIDE, 0);
+        }
+        if pass_count > 0 {
+            let inv_shadow = 1.0 / (self.shadow_map_size as f32);
+            for (idx, pass) in self.frame_passes.iter().enumerate() {
+                let mut lighting = pass.lighting;
+                lighting.shadow_params[2] = inv_shadow;
+                let base = idx * LIGHTING_STRIDE;
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        std::ptr::from_ref(&lighting).cast::<u8>(),
+                        LIGHTING_BYTES as usize,
+                    )
+                };
+                self.lighting_staging[base..base + LIGHTING_BYTES as usize].copy_from_slice(bytes);
+            }
+            self.queue.write_buffer(
+                &self.lighting_buf,
+                0,
+                &self.lighting_staging[..pass_count * LIGHTING_STRIDE],
+            );
         }
 
         let screen_info = [
@@ -874,7 +1495,7 @@ impl AndroidRenderer {
             if surface_is_srgb { 1.0 } else { 0.0 },
             0.0,
         ];
-        if total_draws > 0 {
+        if total_uniform_slots > 0 {
             let mut slot = 0usize;
             for pass in &self.frame_passes {
                 for draw in &pass.draws {
@@ -893,13 +1514,29 @@ impl AndroidRenderer {
                         .copy_from_slice(floats_as_bytes(&draw.clip_rect));
                     self.uniform_staging[base + 192..base + 208]
                         .copy_from_slice(floats_as_bytes(&screen_info));
+                    self.uniform_staging[base + 208..base + 224]
+                        .copy_from_slice(floats_as_bytes(&draw.pbr_extra));
+                    slot += 1;
+                }
+            }
+            for pass in &self.frame_passes {
+                if pass.is_overlay || pass.lighting.shadow_params[3] <= 0.5 {
+                    continue;
+                }
+                for draw in &pass.draws {
+                    if !draw_state::casts_shadows(draw.state_flags) {
+                        continue;
+                    }
+                    let smvp = mul_mat4_col_major(&pass.lighting.shadow_vp, &draw.model);
+                    let base = slot * UNIFORM_STRIDE;
+                    self.uniform_staging[base..base + 64].copy_from_slice(floats_as_bytes(&smvp));
                     slot += 1;
                 }
             }
             self.queue.write_buffer(
                 &self.uniform_buf,
                 0,
-                &self.uniform_staging[..total_draws * UNIFORM_STRIDE],
+                &self.uniform_staging[..total_uniform_slots * UNIFORM_STRIDE],
             );
         }
 
@@ -908,10 +1545,19 @@ impl AndroidRenderer {
             for draw in &pass_cmd.draws {
                 let key = draw_state::pipeline_key(draw.state_flags);
                 self.pipelines.entry(key).or_insert_with(|| {
+                    let is_lit = draw_state::is_lit_3d(key);
                     create_pipeline_for_state(
                         &self.device,
-                        &self.pipeline_layout,
-                        &self.shader,
+                        if is_lit {
+                            &self.lit3d_pipeline_layout
+                        } else {
+                            &self.pipeline_layout
+                        },
+                        if is_lit {
+                            &self.lit3d_shader
+                        } else {
+                            &self.shader
+                        },
                         self.config.format,
                         key,
                     )
@@ -957,11 +1603,75 @@ impl AndroidRenderer {
             });
         } else {
             let mut slot = 0usize;
+            let mut shadow_slot = total_main_draws;
             for (pass_idx, pass_cmd) in self.frame_passes.iter().enumerate() {
+                // Optional directional shadow map pass before main camera color pass.
+                if !pass_cmd.is_overlay && pass_cmd.lighting.shadow_params[3] > 0.5 {
+                    let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("unbound-android-shadow-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.shadow_color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.shadow_depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                        }),
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                        multiview_mask: None,
+                    });
+                    spass.set_pipeline(&self.shadow_pipeline);
+                    let mut s_dyn_bound = false;
+                    for draw in &pass_cmd.draws {
+                        if !draw_state::casts_shadows(draw.state_flags) {
+                            continue;
+                        }
+                        let offset = (shadow_slot * UNIFORM_STRIDE) as u32;
+                        spass.set_bind_group(0, &self.uniform_bind_group, &[offset]);
+                        if draw.mesh_id != 0 {
+                            if let Some(gpu_mesh) = self.gpu_meshes.get(&draw.mesh_id) {
+                                spass.set_vertex_buffer(0, gpu_mesh.vertex_buf.slice(..));
+                                spass.set_index_buffer(
+                                    gpu_mesh.index_buf.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                s_dyn_bound = false;
+                                spass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+                            }
+                        } else if draw.dynamic_index_count > 0 {
+                            if !s_dyn_bound {
+                                spass.set_vertex_buffer(0, self.dynamic_vb.slice(..));
+                                spass.set_index_buffer(
+                                    self.dynamic_ib.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                s_dyn_bound = true;
+                            }
+                            let start = draw.dynamic_index_start;
+                            let end = start.saturating_add(draw.dynamic_index_count);
+                            spass.draw_indexed(start..end, 0, 0..1);
+                        }
+                        shadow_slot += 1;
+                    }
+                }
+
                 let clear_col = wgpu::Color {
-                    r: f64::from(pass_cmd.clear_color[0]),
-                    g: f64::from(pass_cmd.clear_color[1]),
-                    b: f64::from(pass_cmd.clear_color[2]),
+                    r: maybe_srgb_to_linear(pass_cmd.clear_color[0], surface_is_srgb),
+                    g: maybe_srgb_to_linear(pass_cmd.clear_color[1], surface_is_srgb),
+                    b: maybe_srgb_to_linear(pass_cmd.clear_color[2], surface_is_srgb),
                     a: f64::from(pass_cmd.clear_color[3]),
                 };
                 let color_load = if pass_idx == 0 || pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH {
@@ -1015,15 +1725,21 @@ impl AndroidRenderer {
                     multiview_mask: None,
                 });
 
+                let lighting_offset = (pass_idx * LIGHTING_STRIDE) as u32;
                 let mut active_pipe_key: Option<u64> = None;
                 let mut active_stencil_ref: Option<u32> = None;
+                let mut lighting_bound = false;
                 let mut dyn_bound = false;
                 for draw in &pass_cmd.draws {
                     let key = draw_state::pipeline_key(draw.state_flags);
+                    let is_lit = draw_state::is_lit_3d(key);
                     if active_pipe_key != Some(key) {
                         if let Some(pipe) = self.pipelines.get(&key) {
                             rpass.set_pipeline(pipe);
                             active_pipe_key = Some(key);
+                            if !is_lit {
+                                lighting_bound = false;
+                            }
                         }
                     }
                     if draw_state::has_stencil(draw.state_flags) {
@@ -1046,6 +1762,21 @@ impl AndroidRenderer {
                     let offset = (slot * UNIFORM_STRIDE) as u32;
                     rpass.set_bind_group(0, &self.uniform_bind_group, &[offset]);
                     rpass.set_bind_group(1, tex_bg, &[]);
+                    if is_lit {
+                        if !lighting_bound {
+                            rpass.set_bind_group(2, &self.lighting_bind_group, &[lighting_offset]);
+                            lighting_bound = true;
+                        }
+                        let bump_bg = if draw.bump_texture_id != 0 {
+                            self.gpu_textures
+                                .get(&draw.bump_texture_id)
+                                .map(|t| &t.bind_group)
+                                .unwrap_or(&self.default_flat_normal_tex.bind_group)
+                        } else {
+                            &self.default_flat_normal_tex.bind_group
+                        };
+                        rpass.set_bind_group(3, bump_bg, &[]);
+                    }
 
                     if draw.mesh_id != 0 {
                         if let Some(gpu_mesh) = self.gpu_meshes.get(&draw.mesh_id) {
@@ -1222,12 +1953,22 @@ fn create_pipeline_for_state(
             shader_location: 3,
         },
     ];
+    let is_lit = draw_state::is_lit_3d(key);
+    let cull_mode = match draw_state::cull_mode(key) {
+        draw_state::CULL_BACK => Some(wgpu::Face::Back),
+        draw_state::CULL_FRONT => Some(wgpu::Face::Front),
+        _ => None,
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("unbound-android-pipeline"),
+        label: Some(if is_lit {
+            "unbound-android-lit3d-pipeline"
+        } else {
+            "unbound-android-pipeline"
+        }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(if is_lit { "vs_lit3d" } else { "vs_main" }),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: VERTEX_STRIDE_BYTES,
@@ -1239,7 +1980,7 @@ fn create_pipeline_for_state(
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
             front_face: wgpu::FrontFace::Cw,
-            cull_mode: None,
+            cull_mode,
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
@@ -1254,7 +1995,7 @@ fn create_pipeline_for_state(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(if is_lit { "fs_lit3d" } else { "fs_main" }),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
@@ -1273,6 +2014,132 @@ fn create_pipeline_for_state(
         multiview_mask: None,
         cache: None,
     })
+}
+
+fn create_shadow_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    let vertex_attrs = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 24,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 32,
+            shader_location: 3,
+        },
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("unbound-android-shadow-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_shadow"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: VERTEX_STRIDE_BYTES,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vertex_attrs,
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: SHADOW_DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_shadow"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: SHADOW_COLOR_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_lighting_ring(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    capacity: usize,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound-android-scene-lighting"),
+        size: (capacity.max(1) * LIGHTING_STRIDE) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound-android-scene-lighting-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(LIGHTING_BYTES),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+        ],
+    });
+    (buf, bg)
+}
+
+fn maybe_srgb_to_linear(c: f32, is_srgb_surface: bool) -> f64 {
+    let x = c.clamp(0.0, 1.0);
+    if !is_srgb_surface {
+        return f64::from(x);
+    }
+    if x <= 0.04045 {
+        f64::from(x / 12.92)
+    } else {
+        f64::from(((x + 0.055) / 1.055).powf(2.4))
+    }
 }
 
 fn create_sampler(
