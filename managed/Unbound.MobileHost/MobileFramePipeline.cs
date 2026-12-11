@@ -111,6 +111,7 @@ namespace Unbound.MobileHost
                 {
                     s_DisplayCameras.Add(c);
                 }
+                s_CameraArrayScratch[i] = null!;
             }
             if (s_OffscreenCameras.Count > 1) s_OffscreenCameras.Sort(s_CompareCameras);
             if (s_DisplayCameras.Count > 1) s_DisplayCameras.Sort(s_CompareCameras);
@@ -201,7 +202,14 @@ namespace Unbound.MobileHost
             // 5. ScreenSpaceOverlay canvases (and ScreenSpaceCamera canvases with null camera).
             int overlayDraws = SubmitOverlayCanvases(backend, w, h, vpBuf);
 
-            backend.FinishFrame(s_DisplayCameras.Count, s_ActiveRenderers.Count, lastOpaqueCount, lastTransparentCount, worldDraws, overlayDraws);
+            int displayCameraCount = s_DisplayCameras.Count;
+            int activeRendererCount = s_ActiveRenderers.Count;
+            s_OffscreenCameras.Clear();
+            s_DisplayCameras.Clear();
+            s_ActiveRenderers.Clear();
+            s_OverlayCanvases.Clear();
+
+            backend.FinishFrame(displayCameraCount, activeRendererCount, lastOpaqueCount, lastTransparentCount, worldDraws, overlayDraws);
         }
 
         /// <summary>Collects active enabled lights into a reusable blittable buffer for native Rust light packing.</summary>
@@ -778,6 +786,7 @@ namespace Unbound.MobileHost
                         isOverlay: false,
                         isCanvas: false,
                         defaultQueue: 3000,
+                        allowLit3D: false,
                         isParticleOrTrail: false,
                         backend.GetPackedMaterialMeta(entry.Material),
                         backend.UseUberLitPacking,
@@ -793,6 +802,7 @@ namespace Unbound.MobileHost
                         isOverlay: false,
                         isCanvas: false,
                         defaultQueue: 2000,
+                        allowLit3D: true,
                         isParticleOrTrail: false,
                         backend.GetPackedMaterialMeta(entry.Material),
                         backend.UseUberLitPacking,
@@ -819,6 +829,7 @@ namespace Unbound.MobileHost
                         isOverlay: false,
                         isCanvas: false,
                         defaultQueue: 3000,
+                        allowLit3D: false,
                         isParticleOrTrail: true,
                         backend.GetPackedMaterialMeta(entry.Material),
                         backend.UseUberLitPacking,
@@ -834,6 +845,7 @@ namespace Unbound.MobileHost
                         isOverlay: false,
                         isCanvas: false,
                         defaultQueue: 3000,
+                        allowLit3D: false,
                         isParticleOrTrail: true,
                         backend.GetPackedMaterialMeta(entry.Material),
                         backend.UseUberLitPacking,
@@ -920,7 +932,7 @@ namespace Unbound.MobileHost
                 var comps = p.m_GameObject.m_Components;
                 for (int i = 0; i < comps.Count; i++)
                 {
-                    if (comps[i] is CanvasGroup cg && !cg.m_Destroyed)
+                    if (comps[i] is CanvasGroup cg && cg.m_Enabled && !cg.m_Destroyed)
                     {
                         alpha *= cg.alpha;
                         if (cg.ignoreParentGroups) return alpha;
@@ -988,7 +1000,7 @@ namespace Unbound.MobileHost
                         if (subCanvas.m_OverrideSorting) return;
                     }
                 }
-                else if (comp is CanvasGroup cg && !cg.m_Destroyed)
+                else if (comp is CanvasGroup cg && cg.m_Enabled && !cg.m_Destroyed)
                 {
                     localAlpha *= cg.alpha;
                     if (cg.ignoreParentGroups) ignoreParent = true;
@@ -1001,11 +1013,14 @@ namespace Unbound.MobileHost
 
             float groupAlpha = ignoreParent ? localAlpha : parentAlpha * localAlpha;
             bool hasMesh = cr != null && !cr.m_Cull && cr.m_Mesh != null;
+            bool emittedPush = false;
             if (hasMesh && (cr!.m_Color.a * groupAlpha) > 0.001f && cr.m_MaterialCount > 0)
             {
-                draws += EmitCanvasRenderer(
+                int pushDraws = EmitCanvasRenderer(
                     backend, cr, t, isOverlay, in rootCanvasMatrix, in viewProj,
                     screenWidth, screenHeight, groupAlpha, usePopMaterials: false);
+                draws += pushDraws;
+                emittedPush = pushDraws > 0;
             }
 
             var children = t.m_Children;
@@ -1016,7 +1031,7 @@ namespace Unbound.MobileHost
                     isOverlay, in viewProj, screenWidth, screenHeight, groupAlpha, ref draws);
             }
 
-            if (hasMesh && cr!.m_PopMaterialCount > 0)
+            if (emittedPush && cr!.m_PopMaterialCount > 0)
             {
                 draws += EmitCanvasRenderer(
                     backend, cr, t, isOverlay, in rootCanvasMatrix, in viewProj,
@@ -1098,6 +1113,7 @@ namespace Unbound.MobileHost
                     isOverlay,
                     isCanvas: true,
                     defaultQueue: 3000,
+                    allowLit3D: false,
                     isParticleOrTrail: false,
                     backend.GetPackedMaterialMeta(mat),
                     backend.UseUberLitPacking,

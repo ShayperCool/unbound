@@ -1128,8 +1128,8 @@ impl IosMetalRenderer {
                 let pass_lit_ubo = PassLitUniforms {
                     view_proj: pass_cmd.view_proj,
                     screen_info: [
-                        self.config.width as f32,
-                        self.config.height as f32,
+                        pass_w as f32,
+                        pass_h as f32,
                         surface_is_srgb,
                         (self.frame_index as f32) / 60.0,
                     ],

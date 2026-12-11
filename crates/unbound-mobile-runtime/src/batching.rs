@@ -1,11 +1,10 @@
-//! Native zero-allocation mobile draw-list partitioning, opaque/transparent sorting (with nested
-//! `SortingGroup` hierarchy), camera-distance metrics, and static-batch deduplication.
+//! Native zero-allocation mobile draw-list partitioning and opaque/transparent sorting (with
+//! nested `SortingGroup` hierarchy).
 //!
 //! Replaces duplicated C# sorting loops in `AndroidEntry.cs` and `IosRenderBridge.cs` so per-frame
 //! sorting executes in native Rust across both Android and iOS.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 /// Render queue threshold separating opaque (`<= 2500`) from transparent (`> 2500`) passes.
 pub const OPAQUE_QUEUE_MAX: i32 = 2500;
@@ -52,10 +51,12 @@ pub fn compare_opaque(a: &DrawSortKey, b: &DrawSortKey) -> Ordering {
 /// `(sorting_layer ASC, sorting_order ASC, distance DESC, group_id ASC, queue ASC, sequence ASC)`.
 #[inline]
 pub fn compare_transparent(a: &DrawSortKey, b: &DrawSortKey) -> Ordering {
+    let depth_a = a.group_depth.clamp(0, 2);
+    let depth_b = b.group_depth.clamp(0, 2);
     let mut level = 0i32;
     loop {
-        let group_a = level < a.group_depth;
-        let group_b = level < b.group_depth;
+        let group_a = level < depth_a;
+        let group_b = level < depth_b;
         let g_a = if level == 0 { a.group0 } else { a.group1 };
         let g_b = if level == 0 { b.group0 } else { b.group1 };
         if group_a && group_b && g_a.id == g_b.id {
@@ -101,8 +102,12 @@ pub fn compare_transparent(a: &DrawSortKey, b: &DrawSortKey) -> Ordering {
             return ord;
         }
 
-        if group_a && group_b && g_a.id != g_b.id {
-            return g_a.id.cmp(&g_b.id);
+        // Total-order tie-breaker across both grouped and ungrouped draws (`None < Some(id)`).
+        let group_key_a = group_a.then_some(g_a.id);
+        let group_key_b = group_b.then_some(g_b.id);
+        let ord = group_key_a.cmp(&group_key_b);
+        if ord != Ordering::Equal {
+            return ord;
         }
 
         break;
@@ -194,71 +199,6 @@ pub unsafe fn sort_draw_keys_ffi(
     }
     if !out_transparent_count.is_null() {
         unsafe { *out_transparent_count = trn_len as i32 };
-    }
-}
-
-/// Computes camera sort distance matching Unity's `TransparencySortMode` (`0`=Default,
-/// `1`=Perspective, `2`=Orthographic, `3`=CustomAxis).
-#[inline]
-pub fn compute_camera_distance(
-    cam_pos: [f32; 3],
-    cam_forward: [f32; 3],
-    sort_mode: i32,
-    sort_axis: [f32; 3],
-    is_orthographic: bool,
-    world_pos: [f32; 3],
-) -> f32 {
-    let dx = world_pos[0] - cam_pos[0];
-    let dy = world_pos[1] - cam_pos[1];
-    let dz = world_pos[2] - cam_pos[2];
-    match sort_mode {
-        2 => dx * cam_forward[0] + dy * cam_forward[1] + dz * cam_forward[2],
-        3 => {
-            world_pos[0] * sort_axis[0] + world_pos[1] * sort_axis[1] + world_pos[2] * sort_axis[2]
-        }
-        1 => dx * dx + dy * dy + dz * dz,
-        _ => {
-            if is_orthographic {
-                dx * cam_forward[0] + dy * cam_forward[1] + dz * cam_forward[2]
-            } else {
-                dx * dx + dy * dy + dz * dz
-            }
-        }
-    }
-}
-
-/// Deduplication key for static-batched combined mesh submeshes so identical `(mesh, submesh,
-/// material)` slices within a single combined mesh are submitted once per pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StaticBatchKey {
-    pub mesh_id: u64,
-    pub submesh_index: u32,
-    pub material_id: u64,
-}
-
-/// Reusable scratch set for deduplicating static-batch draw slices without per-frame allocation.
-#[derive(Default)]
-pub struct StaticBatchDeduplicator {
-    seen: HashSet<StaticBatchKey>,
-}
-
-impl StaticBatchDeduplicator {
-    pub fn new() -> Self {
-        Self {
-            seen: HashSet::with_capacity(64),
-        }
-    }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.seen.clear();
-    }
-
-    /// Returns `true` if this `(mesh, submesh, material)` static-batch slice has not yet been seen
-    /// in the current pass.
-    #[inline]
-    pub fn mark_and_check(&mut self, key: StaticBatchKey) -> bool {
-        self.seen.insert(key)
     }
 }
 
@@ -364,16 +304,68 @@ mod tests {
     }
 
     #[test]
-    fn static_batch_deduplicator_dedups_repeated_slices() {
-        let mut dedup = StaticBatchDeduplicator::new();
-        let k = StaticBatchKey {
-            mesh_id: 7,
-            submesh_index: 2,
-            material_id: 99,
+    fn transparent_sort_preserves_total_order_across_mixed_grouped_ties_and_clamps_depth() {
+        let g1 = SortGroupLevel {
+            id: 1,
+            sorting_layer: 0,
+            sorting_order: 0,
+            distance: 5.0,
         };
-        assert!(dedup.mark_and_check(k));
-        assert!(!dedup.mark_and_check(k));
-        dedup.clear();
-        assert!(dedup.mark_and_check(k));
+        let g2 = SortGroupLevel {
+            id: 2,
+            sorting_layer: 0,
+            sorting_order: 0,
+            distance: 5.0,
+        };
+        let a = DrawSortKey {
+            entry_index: 0,
+            queue: 3000,
+            distance: 5.0,
+            group_depth: 99, // out-of-range depth must clamp to 2 without hanging
+            group0: g1,
+            group1: g1,
+            sequence: 2,
+            ..Default::default()
+        };
+        let b = DrawSortKey {
+            entry_index: 1,
+            queue: 3000,
+            distance: 5.0,
+            group_depth: 0,
+            sequence: 1,
+            ..Default::default()
+        };
+        let c = DrawSortKey {
+            entry_index: 2,
+            queue: 3000,
+            distance: 5.0,
+            group_depth: 1,
+            group0: g2,
+            sequence: 0,
+            ..Default::default()
+        };
+        let items = [a, b, c];
+        // Verify antisymmetry & transitivity across all triples.
+        for x in &items {
+            for y in &items {
+                assert_eq!(
+                    compare_transparent(x, y),
+                    compare_transparent(y, x).reverse()
+                );
+                for z in &items {
+                    if compare_transparent(x, y) == Ordering::Less
+                        && compare_transparent(y, z) == Ordering::Less
+                    {
+                        assert_eq!(compare_transparent(x, z), Ordering::Less);
+                    }
+                }
+            }
+        }
+        // Ungrouped (None) < G1 (Some(1)) < G2 (Some(2)).
+        let mut opq = [0u32; 3];
+        let mut trn = [0u32; 3];
+        let (on, tn) = partition_and_sort_draw_keys(&items, &mut opq, &mut trn);
+        assert_eq!(on, 0);
+        assert_eq!(&trn[..tn], &[1, 0, 2]);
     }
 }

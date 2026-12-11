@@ -1399,7 +1399,7 @@ public static unsafe class AndroidEntry
             var idx = MobileFramePipeline.IndexScratch;
             idx[0] = 0; idx[1] = 1; idx[2] = 2; idx[3] = 0; idx[4] = 2; idx[5] = 3;
 
-            uint mode = resolved.Mode == MobileDrawState.DrawModeLit3D ? MobileDrawState.DrawModeUnlit2D : resolved.Mode;
+            uint mode = resolved.Mode;
             ulong texId = resolved.Texture != null ? TextureHandles.Of(resolved.Texture) : 0UL;
 
             float* modelBuf = stackalloc float[16];
@@ -1434,7 +1434,7 @@ public static unsafe class AndroidEntry
 
         static int SubmitDynamicUnlitDraw(in Matrix4x4 model, in MobileMaterialResolution resolved, uint vCount, uint iCount)
         {
-            uint mode = resolved.Mode == MobileDrawState.DrawModeLit3D ? MobileDrawState.DrawModeUnlit2D : resolved.Mode;
+            uint mode = resolved.Mode;
             ulong texId = resolved.Texture != null ? TextureHandles.Of(resolved.Texture) : 0UL;
             float* modelBuf = stackalloc float[16];
             float* colorBuf = stackalloc float[4];

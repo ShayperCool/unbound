@@ -87,7 +87,7 @@ namespace Unbound.MobileHost
         public MobileSortGroupLevel Group1;
     }
 
-    /// <summary>Matches `unbound_mobile_runtime::lighting::RawSceneLight` (64 bytes).</summary>
+    /// <summary>Matches `unbound_mobile_runtime::lighting::RawSceneLight` (80 bytes).</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct MobileRawSceneLight
     {
@@ -101,7 +101,7 @@ namespace Unbound.MobileHost
         public float InnerSpotAngleDeg, ShadowStrength, ShadowBias, ShadowNormalBias;
     }
 
-    /// <summary>Matches `unbound_mobile_runtime::lighting::SceneLightingInput` (112 bytes).</summary>
+    /// <summary>Matches `unbound_mobile_runtime::lighting::SceneLightingInput` (128 bytes).</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct MobileSceneLightingInput
     {

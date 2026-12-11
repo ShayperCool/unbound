@@ -29,7 +29,7 @@ namespace UnityEngine.Tests
 
             MobileMaterialResolver.Resolve(
                 litMat, null, Color.white, isOverlay: false, isCanvas: false,
-                defaultQueue: 2000, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
+                defaultQueue: 2000, allowLit3D: true, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
                 out var litRes);
             Assert.Equal(MobileDrawState.DrawModeLit3D, litRes.Mode);
             Assert.Equal(MobileDrawState.BlendOpaque, litRes.BlendMode);
@@ -38,17 +38,47 @@ namespace UnityEngine.Tests
             // Control: canvas draw with same material becomes double-sided and non-Lit3D.
             MobileMaterialResolver.Resolve(
                 litMat, null, Color.white, isOverlay: true, isCanvas: true,
-                defaultQueue: 3000, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
+                defaultQueue: 3000, allowLit3D: false, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
                 out var uiRes);
             Assert.NotEqual(MobileDrawState.DrawModeLit3D, uiRes.Mode);
             Assert.Equal(MobileDrawState.StateCullNone, uiRes.StateFlags & (3UL << MobileDrawState.StateCullModeShift));
+
+            // Control: SpriteRenderer path (`allowLit3D: false`) keeps Standard opaque material on Unlit2D with noAlphaDiscard=1.
+            MobileMaterialResolver.Resolve(
+                litMat, null, Color.white, isOverlay: false, isCanvas: false,
+                defaultQueue: 2000, allowLit3D: false, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
+                out var spriteRes);
+            Assert.Equal(MobileDrawState.DrawModeUnlit2D, spriteRes.Mode);
+            Assert.Equal(1f, spriteRes.ModeParams.z, 3);
+
+            // Control: packed metadata fallback (`meta.ShaderKind == "lit"`) must NOT force transparent or parsed unlit shaders into Lit3D.
+            var unlitShader = Shader.Create("Unlit/Texture", 2000);
+            var unlitMat = new Material(unlitShader) { renderQueue = 2000 };
+            unlitMat.SetFloat("_Cutoff", 0.5f);
+            var litMetaTransparent = new MobilePackedMaterialMeta { ShaderKind = "lit", AlphaBlend = true };
+            MobileMaterialResolver.Resolve(
+                unlitMat, null, Color.white, isOverlay: false, isCanvas: false,
+                defaultQueue: 3000, allowLit3D: true, isParticleOrTrail: false, meta: litMetaTransparent, useUberLitPacking: true,
+                out var unlitAlphaMetaRes);
+            Assert.Equal(MobileDrawState.DrawModeUnlit2D, unlitAlphaMetaRes.Mode);
+            // Control: non-cutout unlit material at queue 2000 must keep cutoff == 0 even if `_Cutoff` is set.
+            Assert.Equal(0f, unlitAlphaMetaRes.ModeParams.y, 3);
+
+            // Enabling _ALPHATEST_ON activates unlit alpha cutoff.
+            unlitMat.EnableKeyword("_ALPHATEST_ON");
+            MobileMaterialResolver.Resolve(
+                unlitMat, null, Color.white, isOverlay: false, isCanvas: false,
+                defaultQueue: 2450, allowLit3D: true, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
+                out var unlitCutoutRes);
+            Assert.Equal(MobileDrawState.DrawModeUnlit2D, unlitCutoutRes.Mode);
+            Assert.Equal(0.5f, unlitCutoutRes.ModeParams.y, 3);
 
             // Control: TextMeshPro SDF shader resolves to TMP SDF mode, whereas TMP Sprite stays non-SDF.
             var tmpShader = Shader.Create("TextMeshPro/Mobile/Distance Field", 3000);
             var tmpMat = new Material(tmpShader) { renderQueue = 3000 };
             MobileMaterialResolver.Resolve(
                 tmpMat, null, Color.white, isOverlay: true, isCanvas: true,
-                defaultQueue: 3000, isParticleOrTrail: false, meta: null, useUberLitPacking: false,
+                defaultQueue: 3000, allowLit3D: false, isParticleOrTrail: false, meta: null, useUberLitPacking: false,
                 out var tmpRes);
             Assert.Equal(MobileDrawState.DrawModeTmpSdf, tmpRes.Mode);
 
@@ -56,7 +86,7 @@ namespace UnityEngine.Tests
             var tmpSpriteMat = new Material(tmpSpriteShader) { renderQueue = 3000 };
             MobileMaterialResolver.Resolve(
                 tmpSpriteMat, null, Color.white, isOverlay: true, isCanvas: true,
-                defaultQueue: 3000, isParticleOrTrail: false, meta: null, useUberLitPacking: false,
+                defaultQueue: 3000, allowLit3D: false, isParticleOrTrail: false, meta: null, useUberLitPacking: false,
                 out var tmpSpriteRes);
             Assert.NotEqual(MobileDrawState.DrawModeTmpSdf, tmpSpriteRes.Mode);
         }
@@ -77,21 +107,47 @@ namespace UnityEngine.Tests
             camMain.depth = 0f;
             camMain.clearFlags = CameraClearFlags.SolidColor;
 
+            var goCanvas = new GameObject("OverlayCanvas");
+            var canvas = goCanvas.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            var group = goCanvas.AddComponent<CanvasGroup>();
+            group.alpha = 0f;
+            group.enabled = false; // Disabled CanvasGroup with alpha=0 must NOT hide child UI.
+            var cr = goCanvas.AddComponent<CanvasRenderer>();
+            var uiMesh = new Mesh();
+            uiMesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+            uiMesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+            cr.SetMesh(uiMesh);
+            cr.materialCount = 1;
+            cr.SetMaterial(new Material(Shader.Create("UI/Default", 3000)), 0);
+
             var backend = new RecordingBackend();
             try
             {
                 MobileFramePipeline.SubmitFrame(backend, 800, 600);
                 Assert.True(backend.BeganFrame);
                 Assert.True(backend.FinishedFrame);
-                Assert.True(backend.Passes.Count >= 2);
-                // Offscreen RenderTexture pass executes before display pass even with higher depth.
+                Assert.True(backend.Passes.Count >= 3);
+                // Offscreen RenderTexture pass executes before display pass even with higher depth,
+                // and ScreenSpaceOverlay canvas executes last.
                 Assert.NotEqual(0UL, backend.Passes[0].TargetTexId);
                 Assert.Equal(128u, backend.Passes[0].Width);
                 Assert.Equal(0UL, backend.Passes[1].TargetTexId);
                 Assert.False(backend.Passes[1].IsOverlay);
+                Assert.Equal(0UL, backend.Passes[^1].TargetTexId);
+                Assert.True(backend.Passes[^1].IsOverlay);
+                Assert.Equal(1, backend.CanvasSubmeshDraws);
+
+                // Control: enabling the alpha=0 CanvasGroup must now hide the child CanvasRenderer.
+                group.enabled = true;
+                backend.CanvasSubmeshDraws = 0;
+                MobileFramePipeline.SubmitFrame(backend, 800, 600);
+                Assert.Equal(0, backend.CanvasSubmeshDraws);
             }
             finally
             {
+                UnityEngine.Object.DestroyImmediate(uiMesh);
+                UnityEngine.Object.DestroyImmediate(goCanvas);
                 UnityEngine.Object.DestroyImmediate(goOff);
                 UnityEngine.Object.DestroyImmediate(goMain);
                 rt.Release();
@@ -174,6 +230,7 @@ namespace UnityEngine.Tests
         {
             public bool BeganFrame;
             public bool FinishedFrame;
+            public int CanvasSubmeshDraws;
             public readonly List<(ulong TargetTexId, uint Width, uint Height, bool IsOverlay)> Passes = new();
 
             public bool UseUberLitPacking => true;
@@ -203,7 +260,11 @@ namespace UnityEngine.Tests
             public int EmitParticleGeometry(ParticleSystemRenderer.Geometry geom, Material mat, in MobileMaterialResolution resolved) => 1;
             public int EmitLineStrip(LineStrip strip, Material mat, in MobileMaterialResolution resolved) => 1;
             public int EmitSkybox(in ShaderLab.MobileSkyboxParams sky) => 1;
-            public int EmitCanvasSubmesh(CanvasRenderer cr, Mesh mesh, int subMeshIndex, int[] indices, in Matrix4x4 model, in MobileMaterialResolution resolved, bool hasClip, float clipMinX, float clipMinY, float clipMaxX, float clipMaxY) => 1;
+            public int EmitCanvasSubmesh(CanvasRenderer cr, Mesh mesh, int subMeshIndex, int[] indices, in Matrix4x4 model, in MobileMaterialResolution resolved, bool hasClip, float clipMinX, float clipMinY, float clipMaxX, float clipMaxY)
+            {
+                CanvasSubmeshDraws++;
+                return 1;
+            }
         }
     }
 }

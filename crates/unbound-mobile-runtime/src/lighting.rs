@@ -432,7 +432,7 @@ pub fn build_scene_lighting_uniform(
     let mut primary_dir: Option<&RawSceneLight> = None;
     let mut best_dir_intensity = -1.0f32;
     for l in lights {
-        if l.light_type == 0 && l.is_sun != 0 {
+        if l.light_type == 0 && l.is_sun != 0 && l.intensity > 0.0001 {
             primary_dir = Some(l);
             break;
         }

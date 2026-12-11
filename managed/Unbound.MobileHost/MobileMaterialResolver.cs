@@ -16,6 +16,27 @@ namespace Unbound.MobileHost
         public static readonly int PropBumpScale = Shader.PropertyToID("_BumpScale");
         public static readonly int PropEmissionColor = Shader.PropertyToID("_EmissionColor");
         public static readonly int PropCutoff = Shader.PropertyToID("_Cutoff");
+        static readonly int PropFaceDilate = Shader.PropertyToID("_FaceDilate");
+        static readonly int PropFaceColor = Shader.PropertyToID("_FaceColor");
+        static readonly int PropOutlineColor = Shader.PropertyToID("_OutlineColor");
+        static readonly int PropScaleRatioA = Shader.PropertyToID("_ScaleRatioA");
+        static readonly int PropOutlineWidth = Shader.PropertyToID("_OutlineWidth");
+        static readonly int PropOutlineSoftness = Shader.PropertyToID("_OutlineSoftness");
+        static readonly int PropParamTex = Shader.PropertyToID("_ParamTex");
+        static readonly int PropColor = Shader.PropertyToID("_Color");
+        static readonly int PropBaseColor = Shader.PropertyToID("_BaseColor");
+        static readonly int PropTintColor = Shader.PropertyToID("_TintColor");
+        static readonly int PropLocation = Shader.PropertyToID("_Location");
+        static readonly int PropWidth = Shader.PropertyToID("_Width");
+        static readonly int PropBrightness = Shader.PropertyToID("_Brightness");
+        static readonly int PropStraightAlphaInput = Shader.PropertyToID("_StraightAlphaInput");
+        static readonly int PropColorMask = Shader.PropertyToID("_ColorMask");
+        static readonly int PropStencilComp = Shader.PropertyToID("_StencilComp");
+        static readonly int PropStencilOp = Shader.PropertyToID("_StencilOp");
+        static readonly int PropStencil = Shader.PropertyToID("_Stencil");
+        static readonly int PropStencilRef = Shader.PropertyToID("_StencilRef");
+        static readonly int PropStencilReadMask = Shader.PropertyToID("_StencilReadMask");
+        static readonly int PropStencilWriteMask = Shader.PropertyToID("_StencilWriteMask");
 
         public static bool TryGetMaterialFloat(Material mat, int propId, out float value)
         {
@@ -140,6 +161,7 @@ namespace Unbound.MobileHost
             bool isOverlay,
             bool isCanvas,
             int defaultQueue,
+            bool allowLit3D,
             bool isParticleOrTrail,
             MobilePackedMaterialMeta? meta,
             bool useUberLitPacking,
@@ -174,43 +196,37 @@ namespace Unbound.MobileHost
                 && !shaderName.Contains("Bitmap", StringComparison.OrdinalIgnoreCase)
                 && (shaderName.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
                     || shaderName.Contains("Distance Field", StringComparison.OrdinalIgnoreCase)
-                    || (mat.HasProperty("_FaceDilate") && (!useUberLitPacking || mat.HasProperty("_FaceColor"))));
+                    || (mat.HasProperty(PropFaceDilate) && (!useUberLitPacking || mat.HasProperty(PropFaceColor))));
             bool isPackedUi = isCanvas && (
                 ps.UsesPackedUv
                 || shaderName.Contains("UIShiny", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("UIEffect", StringComparison.OrdinalIgnoreCase)
-                || (mat != null && mat.HasProperty("_ParamTex")));
+                || (mat != null && mat.HasProperty(PropParamTex)));
 
             uint mode;
             if (isTmp)
             {
                 mode = MobileDrawState.DrawModeTmpSdf;
-                if (mat!.HasProperty("_FaceColor"))
-                {
-                    Color fc = mat.GetColor("_FaceColor");
+                if (TryGetMaterialColor(mat!, PropFaceColor, out Color fc))
                     res.Tint = new Color(res.Tint.r * fc.r, res.Tint.g * fc.g, res.Tint.b * fc.b, res.Tint.a * fc.a);
-                }
-                if (mat.HasProperty("_OutlineColor"))
-                    res.OutlineOrEmission = mat.GetColor("_OutlineColor");
-                float dilate = mat.HasProperty("_FaceDilate") ? mat.GetFloat("_FaceDilate") : 0f;
-                float ratioA = useUberLitPacking && mat.HasProperty("_ScaleRatioA") ? mat.GetFloat("_ScaleRatioA") : 1f;
-                float outlineW = mat.HasProperty("_OutlineWidth") ? mat.GetFloat("_OutlineWidth") : 0f;
-                float softness = mat.HasProperty("_OutlineSoftness") ? mat.GetFloat("_OutlineSoftness") : 0f;
+                if (TryGetMaterialColor(mat!, PropOutlineColor, out Color oc))
+                    res.OutlineOrEmission = oc;
+                float dilate = TryGetMaterialFloat(mat!, PropFaceDilate, out float dVal) ? dVal : 0f;
+                float ratioA = useUberLitPacking && TryGetMaterialFloat(mat!, PropScaleRatioA, out float raVal) ? raVal : 1f;
+                float outlineW = TryGetMaterialFloat(mat!, PropOutlineWidth, out float owVal) ? owVal : 0f;
+                float softness = TryGetMaterialFloat(mat!, PropOutlineSoftness, out float osVal) ? osVal : 0f;
                 res.ModeParams = new Vector4(dilate * ratioA, outlineW * ratioA, softness, 0f);
             }
             else if (isPackedUi)
             {
                 mode = MobileDrawState.DrawModePackedUi;
-                if (mat != null && mat.HasProperty("_Color"))
-                {
-                    Color mc = mat.GetColor("_Color");
+                if (mat != null && TryGetMaterialColor(mat, PropColor, out Color mc))
                     res.Tint = new Color(res.Tint.r * mc.r, res.Tint.g * mc.g, res.Tint.b * mc.b, res.Tint.a * mc.a);
-                }
                 if (useUberLitPacking)
                 {
-                    float loc = mat != null && mat.HasProperty("_Location") ? mat.GetFloat("_Location") : 0.5f;
-                    float width = mat != null && mat.HasProperty("_Width") ? mat.GetFloat("_Width") : 0.25f;
-                    float bright = mat != null && mat.HasProperty("_Brightness") ? mat.GetFloat("_Brightness") : 0f;
+                    float loc = mat != null && TryGetMaterialFloat(mat, PropLocation, out float lVal) ? lVal : 0.5f;
+                    float width = mat != null && TryGetMaterialFloat(mat, PropWidth, out float wVal) ? wVal : 0.25f;
+                    float bright = mat != null && TryGetMaterialFloat(mat, PropBrightness, out float bVal) ? bVal : 0f;
                     res.ModeParams = new Vector4(loc, width, bright, 0f);
                 }
                 else if (shaderName.Contains("UIShiny", StringComparison.OrdinalIgnoreCase))
@@ -227,26 +243,25 @@ namespace Unbound.MobileHost
                 {
                     bool isUrp = shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase);
                     Color mc;
-                    if (isPremulBlend && !useUberLitPacking && mat.HasProperty("_Color"))
+                    if (isPremulBlend && !useUberLitPacking && TryGetMaterialColor(mat, PropColor, out Color pc))
                     {
-                        mc = mat.GetColor("_Color");
+                        mc = pc;
                     }
-                    else if (isUrp && mat.HasProperty("_BaseColor"))
+                    else if (isUrp && TryGetMaterialColor(mat, PropBaseColor, out Color ubc))
                     {
-                        mc = mat.GetColor("_BaseColor");
+                        mc = ubc;
                     }
-                    else if (!isUrp && mat.HasProperty("_TintColor"))
+                    else if (!isUrp && TryGetMaterialColor(mat, PropTintColor, out Color tc))
                     {
-                        mc = mat.GetColor("_TintColor");
-                        mc = new Color(MathF.Min(mc.r * 2f, 2f), MathF.Min(mc.g * 2f, 2f), MathF.Min(mc.b * 2f, 2f), MathF.Min(mc.a * 2f, 1f));
+                        mc = new Color(MathF.Min(tc.r * 2f, 2f), MathF.Min(tc.g * 2f, 2f), MathF.Min(tc.b * 2f, 2f), MathF.Min(tc.a * 2f, 1f));
                     }
-                    else if (mat.HasProperty("_BaseColor"))
+                    else if (TryGetMaterialColor(mat, PropBaseColor, out Color bc))
                     {
-                        mc = mat.GetColor("_BaseColor");
+                        mc = bc;
                     }
-                    else if (mat.HasProperty("_Color"))
+                    else if (TryGetMaterialColor(mat, PropColor, out Color c0))
                     {
-                        mc = mat.GetColor("_Color");
+                        mc = c0;
                     }
                     else
                     {
@@ -259,7 +274,7 @@ namespace Unbound.MobileHost
                 {
                     mode = MobileDrawState.DrawModePremul2D;
                     bool explicitStraight = mat != null
-                        && ((mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
+                        && ((TryGetMaterialFloat(mat, PropStraightAlphaInput, out float saVal) && saVal > 0.5f)
                             || mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT")
                             || mat.IsKeywordEnabled("_STRAIGHT_ALPHA_TEXTURE"));
                     bool textureAlreadyPremul = !explicitStraight
@@ -270,10 +285,12 @@ namespace Unbound.MobileHost
                 }
                 else
                 {
-                    bool isLit = !isParticleOrTrail
+                    bool isOpaqueQueue = queue <= 2500;
+                    bool isLit = allowLit3D
+                        && !isParticleOrTrail
                         && !isCanvas
                         && (ShaderLab.IsLit3DShader(shaderName, ps, isCanvas)
-                            || (meta != null && meta.ShaderKind == "lit" && !ps.LightingOff));
+                            || (!ps.Parsed && !ps.LightingOff && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend && isOpaqueQueue));
                     if (isLit)
                     {
                         mode = MobileDrawState.DrawModeLit3D;
@@ -311,7 +328,7 @@ namespace Unbound.MobileHost
             ulong depthComp = depthCompByte;
 
             bool colorWriteOff = ps.Parsed && ps.ColorMaskZero;
-            if (!colorWriteOff && mat != null && mat.HasProperty("_ColorMask") && mat.GetFloat("_ColorMask") == 0f)
+            if (!colorWriteOff && mat != null && TryGetMaterialFloat(mat, PropColorMask, out float cmVal) && cmVal == 0f)
                 colorWriteOff = true;
 
             ulong stencilComp = 8UL;
@@ -323,31 +340,31 @@ namespace Unbound.MobileHost
 
             if (mat != null)
             {
-                if (mat.HasProperty("_StencilComp"))
-                    stencilComp = (ulong)Math.Clamp((int)mat.GetFloat("_StencilComp"), 0, 8);
+                if (TryGetMaterialFloat(mat, PropStencilComp, out float scVal))
+                    stencilComp = (ulong)Math.Clamp((int)scVal, 0, 8);
                 else if (ps.Parsed && ps.HasStencil && ps.StencilComp != 0)
                     stencilComp = ps.StencilComp;
 
-                if (mat.HasProperty("_StencilOp"))
-                    stencilOp = (ulong)Math.Clamp((int)mat.GetFloat("_StencilOp"), 0, 7);
+                if (TryGetMaterialFloat(mat, PropStencilOp, out float soVal))
+                    stencilOp = (ulong)Math.Clamp((int)soVal, 0, 7);
                 else if (ps.Parsed && ps.HasStencil && ps.StencilOp != 0)
                     stencilOp = ps.StencilOp;
 
-                if (mat.HasProperty("_Stencil"))
-                    stencilRef = (ulong)Math.Clamp((int)mat.GetFloat("_Stencil"), 0, 255);
-                else if (mat.HasProperty("_StencilRef"))
-                    stencilRef = (ulong)Math.Clamp((int)mat.GetFloat("_StencilRef"), 0, 255);
+                if (TryGetMaterialFloat(mat, PropStencil, out float stVal))
+                    stencilRef = (ulong)Math.Clamp((int)stVal, 0, 255);
+                else if (TryGetMaterialFloat(mat, PropStencilRef, out float srVal))
+                    stencilRef = (ulong)Math.Clamp((int)srVal, 0, 255);
                 else if (ps.Parsed && ps.HasStencil)
                     stencilRef = ps.StencilRef;
 
-                if (mat.HasProperty("_StencilReadMask"))
+                if (TryGetMaterialFloat(mat, PropStencilReadMask, out float srmVal))
                 {
-                    stencilRead = (ulong)Math.Clamp((int)mat.GetFloat("_StencilReadMask"), 0, 255);
+                    stencilRead = (ulong)Math.Clamp((int)srmVal, 0, 255);
                     hasCustomMasks = true;
                 }
-                if (mat.HasProperty("_StencilWriteMask"))
+                if (TryGetMaterialFloat(mat, PropStencilWriteMask, out float swmVal))
                 {
-                    stencilWrite = (ulong)Math.Clamp((int)mat.GetFloat("_StencilWriteMask"), 0, 255);
+                    stencilWrite = (ulong)Math.Clamp((int)swmVal, 0, 255);
                     hasCustomMasks = true;
                 }
             }

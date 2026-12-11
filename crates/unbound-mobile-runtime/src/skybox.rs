@@ -102,18 +102,6 @@ pub fn build_skybox_cube_indices() -> [u32; SKYBOX_CUBE_INDEX_COUNT] {
     idx
 }
 
-/// Builds a column-major model matrix centered on `cam_pos` with uniform `scale` for rendering a
-/// camera-following skybox cube.
-#[inline]
-pub fn skybox_model_matrix(cam_pos: [f32; 3], scale: f32) -> [f32; 16] {
-    [
-        scale, 0.0, 0.0, 0.0, //
-        0.0, scale, 0.0, 0.0, //
-        0.0, 0.0, scale, 0.0, //
-        cam_pos[0], cam_pos[1], cam_pos[2], 1.0,
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
