@@ -50,6 +50,9 @@ namespace Unbound.Runtime
         internal static Vector3 Pivot { get => s_Pivot; set => s_Pivot = value; }
         internal static float PivotDistance { get => s_PivotDistance; set => s_PivotDistance = Mathf.Clamp(value, 0.25f, 5000f); }
 
+        internal static bool IsEditorCamera(Camera camera) =>
+            camera != null && ReferenceEquals(camera, s_Camera);
+
         internal static bool IsRenderingEditorCamera(Camera camera) =>
             s_RenderingEditCamera && ReferenceEquals(camera, s_Camera);
 
@@ -337,6 +340,7 @@ namespace Unbound.Runtime
             bounds = default;
             sourceCount = 0;
             if (root == null || root.m_Destroyed) return false;
+            if (!includeInactive && !root.activeInHierarchy) return false;
             bool hasBounds = false;
             AccumulateBounds(root.m_Transform, includeChildren, includeRenderers, includeColliders, includeInactive,
                 ref bounds, ref hasBounds, ref sourceCount);

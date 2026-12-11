@@ -35,7 +35,7 @@ namespace Unbound.Runtime
             }
             else if (!string.IsNullOrWhiteSpace(assetPath))
             {
-                ValidateProjectAssetPath(assetPath, "assetPath");
+                assetPath = ValidateProjectAssetPath(assetPath, "assetPath");
                 liveTarget = AssetDatabase.LoadMainAssetAtPath(assetPath);
                 if (liveTarget == null)
                     throw new McpError("not_found", $"Could not load asset at '{assetPath}'.");
@@ -115,10 +115,27 @@ namespace Unbound.Runtime
             }
             finally
             {
-                if (tempGo != null && !tempGo.m_Destroyed)
-                    Object.DestroyImmediate(tempGo);
-                else if (defaultObj != null && !defaultObj.m_Destroyed)
-                    Object.DestroyImmediate(defaultObj);
+                DestroyTempInspectObjectsSilently(defaultObj, tempGo);
+            }
+        }
+
+        static void DestroyTempInspectObjectsSilently(Object defaultObj, GameObject tempGo)
+        {
+            if (tempGo != null && !tempGo.m_Destroyed)
+            {
+                // Destroy silently without firing user OnDisable/OnDestroy callbacks or hierarchy notifications.
+                var comps = tempGo.m_Components;
+                for (int i = comps.Count - 1; i >= 0; i--)
+                {
+                    var c = comps[i];
+                    if (c != null && !c.m_Destroyed) c.MarkDestroyed();
+                }
+                SceneRegistry.RemoveRoot(tempGo);
+                tempGo.MarkDestroyed();
+            }
+            else if (defaultObj != null && !defaultObj.m_Destroyed)
+            {
+                defaultObj.MarkDestroyed();
             }
         }
 
@@ -126,46 +143,49 @@ namespace Unbound.Runtime
         {
             instance = null;
             tempHost = null;
-            if (type == null || type.IsAbstract || type.IsGenericTypeDefinition)
+            if (type == null || type.IsAbstract || type.IsInterface || type.IsGenericTypeDefinition || type.ContainsGenericParameters)
                 return;
 
             try
             {
                 if (type == typeof(GameObject))
                 {
-                    tempHost = new GameObject("__UnboundInspectTemp");
-                    tempHost.hideFlags = HideFlags.HideAndDontSave;
-                    tempHost.SetActive(false);
-                    SceneRegistry.MoveToScene(tempHost, SceneRegistry.Detached);
+                    tempHost = GameObject.CreateDetached("__UnboundInspectTemp");
+                    tempHost.m_IsActive = false;
                     instance = tempHost;
                     return;
                 }
                 if (typeof(Component).IsAssignableFrom(type))
                 {
-                    tempHost = new GameObject("__UnboundInspectTemp");
-                    tempHost.hideFlags = HideFlags.HideAndDontSave;
-                    // Inactive host prevents [ExecuteAlways] OnEnable/Awake side effects during introspection.
-                    tempHost.SetActive(false);
-                    SceneRegistry.MoveToScene(tempHost, SceneRegistry.Detached);
+                    // Base/native-abstract component types cannot be instantiated directly; fall back to reflection.
+                    if (type == typeof(Component) || type == typeof(Behaviour) || type == typeof(MonoBehaviour)
+                        || Compat.NativeComponentIsAbstract(type))
+                        return;
+
+                    tempHost = GameObject.CreateDetached("__UnboundInspectTemp");
+                    tempHost.m_IsActive = false;
                     if (type == typeof(Transform))
                     {
-                        instance = tempHost.transform;
+                        instance = tempHost.m_Transform;
                         return;
                     }
-                    var added = tempHost.AddComponent(type);
+                    // ComponentFactory.Create skips Awake/OnEnable/OnValidate/Lifecycle hooks completely.
+                    var added = ComponentFactory.Create(type, tempHost, deserializing: true);
                     if (added != null)
                     {
                         added.hideFlags = HideFlags.HideAndDontSave;
+                        tempHost.AddComponentToList(added);
                         instance = added;
                         return;
                     }
-                    Object.DestroyImmediate(tempHost);
+                    DestroyTempInspectObjectsSilently(null, tempHost);
                     tempHost = null;
                     return;
                 }
                 if (typeof(ScriptableObject).IsAssignableFrom(type))
                 {
-                    var so = ScriptableObject.CreateInstance(type);
+                    if (type == typeof(ScriptableObject)) return;
+                    var so = ScriptableObject.CreateInstanceWithoutCallbacks(type);
                     if (so != null)
                     {
                         so.hideFlags = HideFlags.HideAndDontSave;
@@ -190,8 +210,7 @@ namespace Unbound.Runtime
             }
             catch
             {
-                if (tempHost != null && !tempHost.m_Destroyed)
-                    Object.DestroyImmediate(tempHost);
+                DestroyTempInspectObjectsSilently(instance, tempHost);
                 tempHost = null;
                 instance = null;
             }
@@ -312,10 +331,12 @@ namespace Unbound.Runtime
             {
                 var names = Enum.GetNames(enumType);
                 var vals = Enum.GetValues(enumType);
+                bool isUlong = Enum.GetUnderlyingType(enumType) == typeof(ulong);
                 for (int i = 0; i < names.Length; i++)
                 {
                     namesArr.Add(names[i]);
-                    valuesArr.Add(Convert.ToInt64(vals.GetValue(i)));
+                    if (isUlong) valuesArr.Add(Convert.ToUInt64(vals.GetValue(i)));
+                    else valuesArr.Add(Convert.ToInt64(vals.GetValue(i)));
                 }
             }
             else if (prop != null && prop.enumNames != null)
@@ -459,7 +480,7 @@ namespace Unbound.Runtime
 
             if (!string.IsNullOrWhiteSpace(materialPath))
             {
-                ValidateProjectAssetPath(materialPath, "materialPath");
+                materialPath = ValidateProjectAssetPath(materialPath, "materialPath");
                 mat = AssetDatabase.LoadAssetAtPath<Material>(materialPath);
                 if (mat == null)
                     throw new McpError("not_found", $"Material asset '{materialPath}' was not found.");
@@ -523,28 +544,28 @@ namespace Unbound.Runtime
                     case ShaderPropertyType.Color:
                     {
                         var def = shader.GetPropertyDefaultVectorValue(i);
-                        entry["defaultValue"] = ToJson(new Color(def.x, def.y, def.z, def.w));
-                        if (mat != null) entry["currentValue"] = ToJson(mat.GetColor(name));
+                        entry["defaultValue"] = SafeColorJson(new Color(def.x, def.y, def.z, def.w));
+                        if (mat != null) entry["currentValue"] = SafeColorJson(mat.GetColor(name));
                         break;
                     }
                     case ShaderPropertyType.Vector:
                     {
-                        entry["defaultValue"] = ToJson(shader.GetPropertyDefaultVectorValue(i));
-                        if (mat != null) entry["currentValue"] = ToJson(mat.GetVector(name));
+                        entry["defaultValue"] = SafeVector4Json(shader.GetPropertyDefaultVectorValue(i));
+                        if (mat != null) entry["currentValue"] = SafeVector4Json(mat.GetVector(name));
                         break;
                     }
                     case ShaderPropertyType.Float:
                     {
-                        entry["defaultValue"] = shader.GetPropertyDefaultFloatValue(i);
-                        if (mat != null) entry["currentValue"] = mat.GetFloat(name);
+                        entry["defaultValue"] = SafeFiniteFloat(shader.GetPropertyDefaultFloatValue(i));
+                        if (mat != null) entry["currentValue"] = SafeFiniteFloat(mat.GetFloat(name));
                         break;
                     }
                     case ShaderPropertyType.Range:
                     {
                         var limits = shader.GetPropertyRangeLimits(i);
-                        entry["range"] = new JsonArray { limits.x, limits.y };
-                        entry["defaultValue"] = shader.GetPropertyDefaultFloatValue(i);
-                        if (mat != null) entry["currentValue"] = mat.GetFloat(name);
+                        entry["range"] = new JsonArray { SafeFiniteFloat(limits.x), SafeFiniteFloat(limits.y) };
+                        entry["defaultValue"] = SafeFiniteFloat(shader.GetPropertyDefaultFloatValue(i));
+                        if (mat != null) entry["currentValue"] = SafeFiniteFloat(mat.GetFloat(name));
                         break;
                     }
                     case ShaderPropertyType.Int:
@@ -590,6 +611,16 @@ namespace Unbound.Runtime
             }
             return result;
         }
+
+        static JsonArray SafeColorJson(Color c) => new JsonArray
+        {
+            SafeFiniteFloat(c.r), SafeFiniteFloat(c.g), SafeFiniteFloat(c.b), SafeFiniteFloat(c.a),
+        };
+
+        static JsonArray SafeVector4Json(Vector4 v) => new JsonArray
+        {
+            SafeFiniteFloat(v.x), SafeFiniteFloat(v.y), SafeFiniteFloat(v.z), SafeFiniteFloat(v.w),
+        };
 
         // ── bounds_get ────────────────────────────────────────────────────────────────────────
 
@@ -810,14 +841,14 @@ namespace Unbound.Runtime
             {
                 var scene = scenes[si];
                 if (scene == null || !scene.IsLoaded) continue;
-                var roots = scene.Roots;
-                for (int ri = 0; ri < roots.Count; ri++)
-                {
-                    var root = roots[ri];
-                    if (root == null || root.m_Destroyed) continue;
-                    AccumulateRuntimeStats(root.m_Transform, ref gameObjectCount, ref activeCameraCount,
-                        ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
-                }
+                AccumulateSceneRuntimeStats(scene, ref gameObjectCount, ref activeCameraCount,
+                    ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
+            }
+            var ddol = SceneRegistry.ExistingDontDestroyOnLoad;
+            if (ddol != null && ddol.IsLoaded && !scenes.Contains(ddol))
+            {
+                AccumulateSceneRuntimeStats(ddol, ref gameObjectCount, ref activeCameraCount,
+                    ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
             }
 
             float unscaledDt = Time.unscaledDeltaTime;
@@ -863,6 +894,25 @@ namespace Unbound.Runtime
             };
         }
 
+        static void AccumulateSceneRuntimeStats(
+            SceneData scene,
+            ref int gameObjectCount,
+            ref int activeCameraCount,
+            ref int activeAudioSourceCount,
+            ref int playingAudioSourceCount,
+            ref int rigidbodyCount,
+            ref int rigidbody2DCount)
+        {
+            var roots = scene.Roots;
+            for (int ri = 0; ri < roots.Count; ri++)
+            {
+                var root = roots[ri];
+                if (root == null || root.m_Destroyed) continue;
+                AccumulateRuntimeStats(root.m_Transform, ref gameObjectCount, ref activeCameraCount,
+                    ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
+            }
+        }
+
         static void AccumulateRuntimeStats(
             Transform t,
             ref int gameObjectCount,
@@ -885,7 +935,7 @@ namespace Unbound.Runtime
                 {
                     var c = comps[i];
                     if (c == null || c.m_Destroyed) continue;
-                    if (c is Camera cam && cam.enabled && !EditModeView.IsRenderingEditorCamera(cam))
+                    if (c is Camera cam && cam.enabled && !EditModeView.IsEditorCamera(cam))
                         activeCameraCount++;
                     else if (c is AudioSource audio && audio.enabled)
                     {

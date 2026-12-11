@@ -392,6 +392,34 @@ namespace UnityEngine.Tests
             Chase = 5,
         }
 
+        public enum InspectUlongFlags : ulong
+        {
+            None = 0,
+            HighBit = 1UL << 63,
+        }
+
+        public sealed class InspectCallbackGuardBehaviour : MonoBehaviour
+        {
+            internal static int CallbackCount;
+            public float speed = 3f;
+            public InspectUlongFlags flags = InspectUlongFlags.HighBit;
+            void Awake() => CallbackCount++;
+            void OnEnable() => CallbackCount++;
+            void OnValidate() => CallbackCount++;
+            void OnDisable() => CallbackCount++;
+            void OnDestroy() => CallbackCount++;
+        }
+
+        public sealed class InspectCallbackGuardAsset : ScriptableObject
+        {
+            internal static int CallbackCount;
+            public int level = 7;
+            void Awake() => CallbackCount++;
+            void OnEnable() => CallbackCount++;
+            void OnDisable() => CallbackCount++;
+            void OnDestroy() => CallbackCount++;
+        }
+
         public sealed class InspectSampleBehaviour : MonoBehaviour
         {
             [Header("Motion")]
@@ -485,6 +513,31 @@ namespace UnityEngine.Tests
                     if (p.GetProperty("propertyPath").GetString() == "m_Controller") sawController = true;
                 Assert.True(sawController);
 
+                // P1-1 & P3-3 controls: type_inspect must NOT invoke user callbacks on MonoBehaviour/ScriptableObject,
+                // must handle ulong-backed enums (> long.MaxValue), and must not log errors on base/abstract Unity types.
+                InspectCallbackGuardBehaviour.CallbackCount = 0;
+                InspectCallbackGuardAsset.CallbackCount = 0;
+                var loggedErrors = new System.Collections.Generic.List<string>();
+                Application.LogCallback onLog = (msg, _, lt) => { if (lt == LogType.Error || lt == LogType.Exception) loggedErrors.Add(msg); };
+                Application.logMessageReceived += onLog;
+                try
+                {
+                    using var guardMb = Exec("type_inspect", new { typeName = typeof(InspectCallbackGuardBehaviour).FullName });
+                    Assert.True(guardMb.RootElement.GetProperty("ok").GetBoolean(), guardMb.RootElement.ToString());
+                    using var guardSo = Exec("type_inspect", new { typeName = typeof(InspectCallbackGuardAsset).FullName });
+                    Assert.True(guardSo.RootElement.GetProperty("ok").GetBoolean(), guardSo.RootElement.ToString());
+                    Assert.Equal(0, InspectCallbackGuardBehaviour.CallbackCount);
+                    Assert.Equal(0, InspectCallbackGuardAsset.CallbackCount);
+
+                    foreach (var baseTypeName in new[] { "MonoBehaviour", "Behaviour", "Component", "Collider", "Renderer" })
+                    {
+                        using var baseDoc = Exec("type_inspect", new { typeName = baseTypeName });
+                        Assert.True(baseDoc.RootElement.GetProperty("ok").GetBoolean(), $"{baseTypeName}: {baseDoc.RootElement}");
+                    }
+                    Assert.Empty(loggedErrors);
+                }
+                finally { Application.logMessageReceived -= onLog; }
+
                 // 2. shader_properties_list by shader name & live material handle (including Range, Texture, Int, and hidden).
                 const string sampleShaderSrc = @"Shader ""Custom/McpInspectTest"" {
                     Properties {
@@ -572,6 +625,15 @@ namespace UnityEngine.Tests
                 Assert.False(bNoChildren.RootElement.GetProperty("result").GetProperty("hasBounds").GetBoolean());
                 Assert.True(bNoChildren.RootElement.GetProperty("result").GetProperty("fallbackToTransform").GetBoolean());
 
+                // P2-5 control: active child under inactive parent returns hasBounds: false when includeInactive is false.
+                var inactiveParent = new GameObject("InactiveParent");
+                var activeChild = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                activeChild.transform.SetParent(inactiveParent.transform, worldPositionStays: false);
+                inactiveParent.SetActive(false);
+                using var bInactiveAncestor = Exec("bounds_get", new { id = EditMcpBridge.MakeHandle(activeChild), includeInactive = false });
+                Assert.False(bInactiveAncestor.RootElement.GetProperty("result").GetProperty("hasBounds").GetBoolean());
+                Object.DestroyImmediate(inactiveParent);
+
                 // 4. scene_raycast: top-down ray hits CompoundProp's ChildBox first, then Floor; ignoreIds skips CompoundProp subtree!
                 using var rcAll = Exec("scene_raycast", new { origin = new[] { 0f, 10f, 0f }, direction = new[] { 0f, -1f, 0f } });
                 Assert.True(rcAll.RootElement.GetProperty("ok").GetBoolean());
@@ -604,21 +666,63 @@ namespace UnityEngine.Tests
                 Assert.True(rcUv.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal("ChildBox", rcUv.RootElement.GetProperty("result").GetProperty("hits")[0].GetProperty("name").GetString());
 
-                // 5. runtime_stats reports live camera/audio/rigidbody/heap telemetry.
+                // P2-6 & P2-9 raycast controls: SphereCollider (outside & inside), rotated BoxCollider, non-uniform/negative scale, layerMask, maxDistance.
+                var sphereOnly = new GameObject("SphereColOnly");
+                sphereOnly.layer = 5;
+                sphereOnly.transform.position = new Vector3(20f, 0f, 0f);
+                var scOnly = sphereOnly.AddComponent<SphereCollider>();
+                scOnly.radius = 2f;
+
+                using var rcSphereOut = Exec("scene_raycast", new { origin = new[] { 20f, 5f, 0f }, direction = new[] { 0f, -1f, 0f }, layerMask = 1 << 5 });
+                Assert.True(rcSphereOut.RootElement.GetProperty("ok").GetBoolean());
+                var sOutHit = rcSphereOut.RootElement.GetProperty("result").GetProperty("hits")[0];
+                Assert.Equal("SphereColOnly", sOutHit.GetProperty("name").GetString());
+                Assert.Equal(3f, sOutHit.GetProperty("distance").GetSingle(), 2);
+                Assert.Equal(1f, sOutHit.GetProperty("normal")[1].GetSingle(), 2);
+
+                // Starting inside SphereCollider returns distance == 0 and normal facing against ray direction.
+                using var rcSphereIn = Exec("scene_raycast", new { origin = new[] { 20f, 0.5f, 0f }, direction = new[] { 0f, -1f, 0f }, layerMask = 1 << 5 });
+                var sInHit = rcSphereIn.RootElement.GetProperty("result").GetProperty("hits")[0];
+                Assert.Equal(0f, sInHit.GetProperty("distance").GetSingle(), 3);
+                Assert.Equal(1f, sInHit.GetProperty("normal")[1].GetSingle(), 2);
+
+                // maxDistance filters out distant hits.
+                using var rcTooShort = Exec("scene_raycast", new { origin = new[] { 20f, 5f, 0f }, direction = new[] { 0f, -1f, 0f }, maxDistance = 1f, layerMask = 1 << 5 });
+                Assert.Equal(0, rcTooShort.RootElement.GetProperty("result").GetProperty("hitCount").GetInt32());
+
+                // Non-uniformly & negatively scaled cube still produces a unit normal facing against the ray.
+                var negCube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                negCube.name = "NegScaledCube";
+                negCube.layer = 6;
+                negCube.transform.position = new Vector3(-20f, 0f, 0f);
+                negCube.transform.localScale = new Vector3(-2f, 4f, 1f);
+                using var rcNeg = Exec("scene_raycast", new { origin = new[] { -20f, 10f, 0f }, direction = new[] { 0f, -1f, 0f }, layerMask = 1 << 6 });
+                var negHit = rcNeg.RootElement.GetProperty("result").GetProperty("hits")[0];
+                Assert.Equal("NegScaledCube", negHit.GetProperty("name").GetString());
+                Assert.Equal(1f, negHit.GetProperty("normal")[1].GetSingle(), 2);
+
+                // 5. runtime_stats reports live camera/audio/rigidbody/heap telemetry (including DontDestroyOnLoad).
                 var camObj = new GameObject("SceneCam");
                 camObj.AddComponent<Camera>();
                 var audioObj = new GameObject("Sfx");
                 audioObj.AddComponent<AudioSource>();
                 floor.AddComponent<Rigidbody>();
+                var ddolObj = new GameObject("PersistentAudio");
+                ddolObj.AddComponent<AudioSource>();
+                Object.DontDestroyOnLoad(ddolObj);
 
-                using var statsDoc = Exec("runtime_stats", new { });
-                Assert.True(statsDoc.RootElement.GetProperty("ok").GetBoolean());
-                var stats = statsDoc.RootElement.GetProperty("result");
-                Assert.Equal("edit", stats.GetProperty("phase").GetString());
-                Assert.Equal(1, stats.GetProperty("activeCameraCount").GetInt32());
-                Assert.Equal(1, stats.GetProperty("activeAudioSourceCount").GetInt32());
-                Assert.Equal(1, stats.GetProperty("rigidbodyCount").GetInt32());
-                Assert.True(stats.GetProperty("managedHeapMb").GetDouble() > 0.0);
+                try
+                {
+                    using var statsDoc = Exec("runtime_stats", new { });
+                    Assert.True(statsDoc.RootElement.GetProperty("ok").GetBoolean());
+                    var stats = statsDoc.RootElement.GetProperty("result");
+                    Assert.Equal("edit", stats.GetProperty("phase").GetString());
+                    Assert.Equal(1, stats.GetProperty("activeCameraCount").GetInt32());
+                    Assert.Equal(2, stats.GetProperty("activeAudioSourceCount").GetInt32());
+                    Assert.Equal(1, stats.GetProperty("rigidbodyCount").GetInt32());
+                    Assert.True(stats.GetProperty("managedHeapMb").GetDouble() > 0.0);
+                }
+                finally { Object.DestroyImmediate(ddolObj); }
             }
             finally
             {

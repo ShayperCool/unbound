@@ -684,8 +684,12 @@ namespace Unbound.Runtime
             if (EditorSession.InteractiveEditMode && EditModeView.IsPlayToggleShortcut(input))
             {
                 EditModeView.TogglePlayModeShortcut();
+                Jobs.JobSystem.Flush();
+                Safety.EndFrame();
+                Jobs.JobSystem.ReclaimFinishedRecords();
                 s_Input = null;
                 FrameTimings.Present();
+                if (s_QuitRequested) Quit();
                 return;
             }
             if ((input->Focused != 0) != Application.isFocused) FocusChanged(input->Focused != 0);
@@ -779,10 +783,13 @@ namespace Unbound.Runtime
             if (EditorSession.InteractiveEditMode)
                 EditModeView.ProcessInput(input);
             MainThreadContext.Instance.RunPending();
-            EditorSession.RunQueuedEditModeUpdate();
-            UnityEditor.EditorApplication.RunEditorCallbacksNow();
-            if (EditorSession.InteractiveEditMode)
-                EditModeView.RenderFrame();
+            if (!EditorSession.IsPlaying)
+            {
+                EditorSession.RunQueuedEditModeUpdate();
+                UnityEditor.EditorApplication.RunEditorCallbacksNow();
+                if (EditorSession.InteractiveEditMode)
+                    EditModeView.RenderFrame();
+            }
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();

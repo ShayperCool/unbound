@@ -440,7 +440,7 @@ namespace Unbound.Runtime
                 return;
 
             var mesh = smr.sharedMesh;
-            bool hasBones = smr.bones != null && smr.bones.Length > 0;
+            bool hasBones = smr.m_Bones != null && smr.m_Bones.Length > 0;
             if (!hasBones && HasPickableTriangles(mesh))
             {
                 TryRaycastMeshTransform(go, mesh, worldRay, maxDistance, PickHitSource.SkinnedMesh, results);
@@ -524,17 +524,25 @@ namespace Unbound.Runtime
                     Vector3 oc = worldRay.origin - center;
                     float b = Vector3.Dot(oc, worldRay.direction);
                     float c = Vector3.Dot(oc, oc) - r * r;
+                    if (c <= 0f)
+                    {
+                        // Ray starts inside or on the sphere: consistent with BoxCollider/Bounds.
+                        Vector3 rev = -worldRay.direction;
+                        Vector3 insideNormal = rev.sqrMagnitude > 1e-12f ? rev.normalized : Vector3.up;
+                        RecordPickHit(go, 0f, worldRay.origin, insideNormal, exact: false, PickHitSource.SphereCollider, results);
+                        return;
+                    }
                     float disc = b * b - c;
                     if (disc >= 0f)
                     {
                         float sqrtDisc = Mathf.Sqrt(disc);
                         float t = -b - sqrtDisc;
-                        if (t < 0f) t = -b + sqrtDisc;
                         if (t >= 0f && t <= maxDistance && float.IsFinite(t))
                         {
                             Vector3 hitPt = worldRay.GetPoint(t);
-                            Vector3 n = (hitPt - center);
+                            Vector3 n = hitPt - center;
                             Vector3 worldNormal = n.sqrMagnitude > 1e-12f ? n.normalized : (-worldRay.direction);
+                            if (Vector3.Dot(worldNormal, worldRay.direction) > 0f) worldNormal = -worldNormal;
                             RecordPickHit(go, t, hitPt, worldNormal, exact: false, PickHitSource.SphereCollider, results);
                         }
                     }

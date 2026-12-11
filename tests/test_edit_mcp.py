@@ -966,7 +966,22 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert clip_read["curveCount"] == 2 and clip_read["loopTime"] is True and abs(clip_read["frameRate"] - 60.0) < 1e-3
         assert (project_dir / "Assets/Animations/CrystalBob.anim").exists()
 
-        # AnimatorController create, inspect, and edit (standard Unity .controller YAML)
+        # Verify atomic error handling on unwritable clip (must NOT create orphan .anim on disk).
+        bad_clip_err = client.call_tool(
+            "animation_clip_set_curve",
+            {
+                "path": "Assets/Animations/ShouldNotExist.anim",
+                "legacy": True,
+                "componentType": "Transform",
+                "propertyName": "localPosition.y",
+                "keys": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 1.0}],
+            },
+            expect_error=True,
+        )
+        assert bad_clip_err["code"] == "unsupported_clip_curve"
+        assert not (project_dir / "Assets/Animations/ShouldNotExist.anim").exists(), "Failed clip creation left orphan file!"
+
+        # AnimatorController create (with 2D [x, y] state position), inspect, and edit (standard Unity .controller YAML)
         ctrl_res = client.call_tool(
             "animator_controller_create",
             {
@@ -976,8 +991,8 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
                     {"name": "Speed", "type": "Float", "defaultFloat": 1.0},
                 ],
                 "states": [
-                    {"name": "Float", "motionPath": "Assets/Animations/CrystalBob.anim", "speed": 1.0},
-                    {"name": "Idle", "speed": 1.0},
+                    {"name": "Float", "motionPath": "Assets/Animations/CrystalBob.anim", "speed": 1.0, "position": [240, 40]},
+                    {"name": "Idle", "speed": 1.0, "position": [240, 140]},
                 ],
                 "defaultState": "Float",
                 "transitions": [
@@ -992,13 +1007,30 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             },
         )
         assert ctrl_res["parameterCount"] == 2 and ctrl_res["layers"][0]["defaultState"] == "Float"
+
+        # Atomic edit rollback check: failing second op must NOT partially apply first op!
+        bad_edit = client.call_tool(
+            "animator_controller_edit",
+            {
+                "path": "Assets/Animations/Crystal.controller",
+                "operations": [
+                    {"op": "add_parameter", "name": "ShouldNotBeAdded", "type": "Trigger"},
+                    {"op": "add_transition", "from": "Idle", "to": "NonExistentState"},
+                ],
+            },
+            expect_error=True,
+        )
+        assert bad_edit["code"] == "not_found"
+        after_bad = client.call_tool("animator_controller_inspect", {"path": "Assets/Animations/Crystal.controller"})
+        assert after_bad["parameterCount"] == 2, f"Failed batch edit mutated controller partially: {after_bad}"
+
         ctrl_edit = client.call_tool(
             "animator_controller_edit",
             {
                 "path": "Assets/Animations/Crystal.controller",
                 "operations": [
                     {"op": "add_parameter", "name": "Pulse", "type": "Trigger"},
-                    {"op": "edit_state", "name": "Float", "speed": 1.5},
+                    {"op": "edit_state", "name": "Float", "speed": 1.5, "position": [260, 60]},
                     {"op": "add_transition", "from": "Idle", "to": "Float", "hasExitTime": False, "duration": 0.15, "conditions": [{"parameter": "Pulse", "mode": "If"}]},
                 ],
             },
