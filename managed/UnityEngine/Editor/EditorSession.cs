@@ -1886,7 +1886,11 @@ namespace Unbound.Runtime
 
         static readonly Dictionary<Type, bool> s_RunsInEditMode = new Dictionary<Type, bool>();
 
-        internal static void ClearDomainCaches() => s_RunsInEditMode.Clear();
+        internal static void ClearDomainCaches()
+        {
+            s_RunsInEditMode.Clear();
+            EditMcpBridge.ClearCustomEditorCache();
+        }
 
         /// <summary>Whether a script's messages run now: always in Play mode; in Edit mode only
         /// for [ExecuteAlways] and [ExecuteInEditMode] scripts.</summary>

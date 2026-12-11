@@ -20,13 +20,17 @@ namespace UnityEditor
             Unmeasured("UnityEditor.EditorGUI.Popup") ? selectedIndex : Popup(position, selectedIndex, displayedOptions, EditorStyles.popup);
 
         public static int Popup(Rect position, int selectedIndex, string[] displayedOptions, GUIStyle style) =>
-            DoPopup(IndentedRect(position), GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position), selectedIndex, Contents(displayedOptions), null, style);
+            EditorGuiStream.IsRecording
+                ? EditorGuiStream.RecordPopup(null, selectedIndex, displayedOptions, isEnum: false)
+                : DoPopup(IndentedRect(position), GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position), selectedIndex, Contents(displayedOptions), null, style);
 
         public static int Popup(Rect position, int selectedIndex, GUIContent[] displayedOptions) =>
             Unmeasured("UnityEditor.EditorGUI.Popup") ? selectedIndex : Popup(position, selectedIndex, displayedOptions, EditorStyles.popup);
 
         public static int Popup(Rect position, int selectedIndex, GUIContent[] displayedOptions, GUIStyle style) =>
-            DoPopup(IndentedRect(position), GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position), selectedIndex, displayedOptions, null, style);
+            EditorGuiStream.IsRecording
+                ? EditorGuiStream.RecordPopup(null, selectedIndex, displayedOptions, isEnum: false)
+                : DoPopup(IndentedRect(position), GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position), selectedIndex, displayedOptions, null, style);
 
         public static int Popup(Rect position, string label, int selectedIndex, string[] displayedOptions) =>
             Unmeasured("UnityEditor.EditorGUI.Popup") ? selectedIndex : Popup(position, label, selectedIndex, displayedOptions, EditorStyles.popup);
@@ -66,6 +70,8 @@ namespace UnityEditor
 
         static int PopupInternal(Rect position, GUIContent label, int selectedIndex, GUIContent[] displayedOptions, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordPopup(label, selectedIndex, displayedOptions, isEnum: false);
             int id = GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position);
             if (label != null) position = PrefixLabel(position, id, label);
             return DoPopup(position, id, selectedIndex, displayedOptions, null, style);

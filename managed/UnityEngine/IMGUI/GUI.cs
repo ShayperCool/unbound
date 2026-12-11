@@ -261,6 +261,11 @@ namespace UnityEngine
         public static void Label(Rect position, GUIContent content, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordLabel(null, content, style);
+                return;
+            }
             if (Current.type != EventType.Repaint) return;
             style.Draw(position, content, false, false, false, false);
             Hover(position, content);
@@ -275,6 +280,12 @@ namespace UnityEngine
         public static void Box(Rect position, GUIContent content, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                if (content != null && !string.IsNullOrEmpty(content.text))
+                    EditorGuiStream.RecordLabel(null, content, style);
+                return;
+            }
             int id = GUIUtility.GetControlID(s_BoxHint, FocusType.Passive);
             if (Current.type != EventType.Repaint) return;
             style.Draw(position, content, id);
@@ -430,6 +441,8 @@ namespace UnityEngine
         public static bool Button(Rect position, GUIContent content, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordButton(content);
             int id = GUIUtility.GetControlID(s_ButtonHint, FocusType.Passive, position);
             return Button(position, id, content, style);
         }
@@ -501,6 +514,8 @@ namespace UnityEngine
         static bool DoRepeatButton(Rect position, GUIContent content, GUIStyle style, FocusType focusType)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordButton(content);
             int id = GUIUtility.GetControlID(s_RepeatButtonHint, focusType, position);
             var e = Current;
             switch (e.GetTypeForControl(id))
@@ -536,12 +551,16 @@ namespace UnityEngine
         public static bool Toggle(Rect position, bool value, GUIContent content, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordToggle(content, value);
             return DoToggle(position, GUIUtility.GetControlID(s_ToggleHint, FocusType.Passive, position), value, content, style);
         }
 
         public static bool Toggle(Rect position, int id, bool value, GUIContent content, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordToggle(content, value);
             return DoToggle(position, id, value, content, style);
         }
 
@@ -669,6 +688,12 @@ namespace UnityEngine
         public static string TextField(Rect position, string text, int maxLength, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                string updated = EditorGuiStream.RecordText((GUIContent)null, text, multiline: false);
+                if (maxLength >= 0 && updated.Length > maxLength) updated = updated.Substring(0, maxLength);
+                return updated;
+            }
             var content = new GUIContent(text);
             DoTextField(position, GUIUtility.GetControlID(FocusType.Keyboard, position), content, false, maxLength, style);
             return content.text;
@@ -681,6 +706,12 @@ namespace UnityEngine
         public static string TextArea(Rect position, string text, int maxLength, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                string updated = EditorGuiStream.RecordText((GUIContent)null, text, multiline: true);
+                if (maxLength >= 0 && updated.Length > maxLength) updated = updated.Substring(0, maxLength);
+                return updated;
+            }
             var content = new GUIContent(text);
             DoTextField(position, GUIUtility.GetControlID(FocusType.Keyboard, position), content, true, maxLength, style);
             return content.text;
@@ -693,6 +724,12 @@ namespace UnityEngine
         public static string PasswordField(Rect position, string password, char maskChar, int maxLength, GUIStyle style)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                string updated = EditorGuiStream.RecordText((GUIContent)null, password, multiline: false);
+                if (maxLength >= 0 && updated.Length > maxLength) updated = updated.Substring(0, maxLength);
+                return updated;
+            }
             var content = new GUIContent(password);
             DoTextField(position, GUIUtility.GetControlID(FocusType.Keyboard, position), content, false, maxLength, style, null, maskChar);
             return content.text;
@@ -884,6 +921,8 @@ namespace UnityEngine
         public static float Slider(Rect position, float value, float size, float start, float end, GUIStyle slider, GUIStyle thumb, bool horiz, int id, GUIStyle thumbExtent = null)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording && size <= 0f)
+                return EditorGuiStream.RecordSlider((GUIContent)null, value, start, end);
             if (id == 0) id = GUIUtility.GetControlID(s_SliderHint, FocusType.Passive, position);
             var e = Current;
             var track = slider.padding.Remove(position);
@@ -1072,6 +1111,11 @@ namespace UnityEngine
             GUIStyle horizontalScrollbar, GUIStyle verticalScrollbar, GUIStyle background)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordBeginScrollView();
+                return scrollPosition;
+            }
             int id = GUIUtility.GetControlID(s_ScrollviewHint, FocusType.Passive);
             var state = (ScrollViewState)GUIUtility.GetStateObject(typeof(ScrollViewState), id);
             if (state.apply)
@@ -1160,6 +1204,11 @@ namespace UnityEngine
         public static void EndScrollView(bool handleScrollWheel)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordEndScrollView();
+                return;
+            }
             if (s_ScrollViewStates == null || s_ScrollViewStates.Count == 0)
             {
                 Debug.LogError("Unmatched EndScrollView");

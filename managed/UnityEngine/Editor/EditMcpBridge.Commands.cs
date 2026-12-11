@@ -35,6 +35,7 @@ namespace Unbound.Runtime
                 ["showGizmos"] = EditModeView.ShowGizmos,
                 ["tool"] = EditModeView.CurrentToolName(),
                 ["pivotSpace"] = EditModeView.CurrentPivotSpaceName(),
+                ["viewportMode"] = EditModeView.RenderGameViewInEditMode ? "game" : "scene",
             };
         }
 
@@ -64,12 +65,26 @@ namespace Unbound.Runtime
             if (GetString(args, "tool") is string toolName && !string.IsNullOrEmpty(toolName))
             {
                 if (!EditModeView.SetToolByName(toolName))
-                    throw new McpError("invalid_argument", $"Unknown editor tool '{toolName}'. Expected 'view', 'move', 'rotate', or 'scale'.");
+                    throw new McpError("invalid_argument", $"Unknown editor tool '{toolName}'. Expected 'view', 'move', 'rotate', 'scale', 'rect', or 'transform'.");
             }
             if (GetString(args, "pivotSpace") is string spaceName && !string.IsNullOrEmpty(spaceName))
             {
                 if (!EditModeView.SetPivotSpaceByName(spaceName))
                     throw new McpError("invalid_argument", $"Unknown pivotSpace '{spaceName}'. Expected 'local' or 'global'.");
+            }
+            if (GetString(args, "viewportMode") is string vpMode && !string.IsNullOrEmpty(vpMode))
+            {
+                switch (vpMode.Trim().ToLowerInvariant())
+                {
+                    case "scene":
+                        EditModeView.RenderGameViewInEditMode = false;
+                        break;
+                    case "game":
+                        EditModeView.RenderGameViewInEditMode = true;
+                        break;
+                    default:
+                        throw new McpError("invalid_argument", $"Unknown viewportMode '{vpMode}'. Expected 'scene' or 'game'.");
+                }
             }
             return BuildEditorCameraNode();
         }
@@ -193,7 +208,7 @@ namespace Unbound.Runtime
             if (GetString(args, "tool") is string toolName && !string.IsNullOrEmpty(toolName))
             {
                 if (!EditModeView.SetToolByName(toolName))
-                    throw new McpError("invalid_argument", $"Unknown editor tool '{toolName}'. Expected 'view', 'move', 'rotate', or 'scale'.");
+                    throw new McpError("invalid_argument", $"Unknown editor tool '{toolName}'. Expected 'view', 'move', 'rotate', 'scale', 'rect', or 'transform'.");
             }
             if (GetString(args, "pivotSpace") is string spaceName && !string.IsNullOrEmpty(spaceName))
             {

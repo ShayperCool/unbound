@@ -50,6 +50,12 @@ namespace UnityEditor
 
         public static void LabelField(Rect position, GUIContent label, GUIContent label2, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordLabel(label, label2, style);
+                return;
+            }
             if (!Compat.InspectorGuiStylesMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.EditorGUI.LabelField");
@@ -99,6 +105,12 @@ namespace UnityEditor
 
         public static void LabelField(GUIContent label, GUIContent label2, GUIStyle style, params GUILayoutOption[] options)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGUI.RequireGUI();
+                EditorGuiStream.RecordLabel(label, label2, style);
+                return;
+            }
             if (!Compat.InspectorGuiStylesMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.EditorGUILayout.LabelField");

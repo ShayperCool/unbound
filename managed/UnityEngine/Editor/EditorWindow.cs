@@ -26,6 +26,7 @@ namespace UnityEditor
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class EditorWindow : ScriptableObject
     {
         static readonly List<EditorWindow> s_Open = new List<EditorWindow>();
+        internal static IReadOnlyList<EditorWindow> OpenWindows => s_Open;
         static readonly HashSet<Type> s_Reported = new HashSet<Type>();
         static EditorWindow s_Focused;
 

@@ -1,4 +1,5 @@
 using System;
+using Unbound.Runtime;
 using UnityEngine;
 
 namespace UnityEditor
@@ -44,6 +45,11 @@ namespace UnityEditor
 
         internal static bool FoldoutInternal(Rect position, bool foldout, GUIContent content, bool toggleOnLabelClick, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                return EditorGuiStream.RecordFoldout(content, foldout, isHeaderGroup: false);
+            }
             Rect originalRect = position;
             Rect contentRect = style.margin.Remove(position);
             if (EditorGUIUtility.hierarchyMode)
@@ -318,6 +324,12 @@ namespace UnityEditor
 
         internal static void SelectableLabelInternal(Rect position, string text, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordLabel("", text ?? "");
+                return;
+            }
             int controlId = GUIUtility.GetControlID(s_SelectableLabelHint, FocusType.Keyboard, position);
             RequireGUI();
 
