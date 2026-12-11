@@ -34,7 +34,7 @@ const ASSET_NATIVE_SOURCES: &[&str] = &[
 ];
 
 /// The producers whose identities the build script makes.
-pub const PRODUCERS: [Producer; 4] = [
+pub const PRODUCERS: [Producer; 5] = [
     Producer {
         env: "UNBOUND_IDENTITY_SHADER_COMPILER",
         crates: &["unbound-shaders"],
@@ -54,5 +54,10 @@ pub const PRODUCERS: [Producer; 4] = [
         env: "UNBOUND_IDENTITY_YAML_SCENE",
         crates: &["unbound-scene"],
         extra_paths: &[],
+    },
+    Producer {
+        env: "UNBOUND_IDENTITY_SPRITE_ATLASES",
+        crates: &[],
+        extra_paths: &["crates/unbound-runtime/src/sprite_atlases.rs"],
     },
 ];

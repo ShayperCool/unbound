@@ -954,9 +954,10 @@ impl Importer for AtlasImporter<'_> {
 
     fn options_key(&self) -> String {
         format!(
-            "textures{}:{}",
+            "textures{}:{}:{}",
             TextureImporter::VERSION,
-            self.textures.options_key()
+            self.textures.options_key(),
+            unbound_source_identity::SPRITE_ATLASES,
         )
     }
 

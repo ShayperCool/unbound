@@ -2022,22 +2022,31 @@ fn compute_android_physx_fingerprint(
     hasher.update(&min_sdk.to_le_bytes());
     hasher.update(clang_id.as_bytes());
 
-    let all_files = sources
+    let mut entries: Vec<(String, &PathBuf)> = sources
         .physx_sources
         .iter()
         .chain(sources.nvcloth_sources.iter())
         .chain(sources.mbedtls_sources.iter())
         .chain(sources.tess_sources.iter())
         .chain(sources.headers.iter())
-        .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim]);
-    for path in all_files {
-        let rel = if let Ok(rel) = path.strip_prefix(workspace_root) {
-            rel.to_string_lossy().replace('\\', "/")
-        } else if let Ok(rel) = path.strip_prefix(&sources.mbedtls_root) {
-            format!("mbedtls/{}", rel.to_string_lossy().replace('\\', "/"))
-        } else {
-            path.to_string_lossy().replace('\\', "/")
-        };
+        .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim])
+        .map(|path| {
+            // Check mbedtls_root before workspace_root so an mbedtls tree nested inside a test
+            // root or workspace still gets a canonical `mbedtls/` prefix.
+            let rel = if let Ok(rel) = path.strip_prefix(&sources.mbedtls_root) {
+                format!("mbedtls/{}", rel.to_string_lossy().replace('\\', "/"))
+            } else if let Ok(rel) = path.strip_prefix(workspace_root) {
+                rel.to_string_lossy().replace('\\', "/")
+            } else {
+                path.to_string_lossy().replace('\\', "/")
+            };
+            (rel, path)
+        })
+        .collect();
+    // Sort by normalized relative key so checkouts whose absolute paths fall on opposite sides of
+    // mbedtls_root lexicographically still hash headers in the exact same order.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, path) in entries {
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         hasher.update(&(rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
@@ -4426,43 +4435,58 @@ mod tests {
             std::env::temp_dir().join(format!("unbound-android-fp-relpath-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
+        // Place mbedtls outside every checkout root, lexicographically between `a_checkout` and
+        // `z_checkout`, to exercise both `strip_prefix(&sources.mbedtls_root)` and checkout-order
+        // independence when headers from both trees are combined and sorted.
+        let shared_mbed_dir = base.join("m_external_mbedtls");
+        fs::create_dir_all(shared_mbed_dir.join("include")).unwrap();
+        let shared_mbed_src = shared_mbed_dir.join("aes.c");
+        let shared_mbed_hdr = shared_mbed_dir.join("include/ssl.h");
+        fs::write(&shared_mbed_src, b"int aes(void) { return 0; }\n").unwrap();
+        fs::write(&shared_mbed_hdr, b"#define MBED_SSL 1\n").unwrap();
+
         let make_tree = |root: &Path, header_subdir: &str| -> AndroidPhysxSources {
             let shim_dir = root.join("native");
             let hdr_dir = shim_dir.join(header_subdir);
-            let mbed_dir = root.join("external_mbedtls");
             fs::create_dir_all(&hdr_dir).unwrap();
-            fs::create_dir_all(&mbed_dir).unwrap();
             let hdr = hdr_dir.join("common.h");
-            let mbed_src = mbed_dir.join("aes.c");
             let physx_shim = shim_dir.join("unbound_physx.cpp");
             let cloth_shim = shim_dir.join("unbound_cloth.cpp");
             let tls_shim = shim_dir.join("unbound_tls.c");
             fs::write(&hdr, b"#define VAL 1\n").unwrap();
-            fs::write(&mbed_src, b"int aes(void) { return 0; }\n").unwrap();
             fs::write(&physx_shim, b"").unwrap();
             fs::write(&cloth_shim, b"").unwrap();
             fs::write(&tls_shim, b"").unwrap();
+            let mut headers = vec![hdr, shared_mbed_hdr.clone()];
+            // Mimic gather_android_physx_sources sorting raw absolute paths before fingerprinting.
+            headers.sort();
             AndroidPhysxSources {
                 physx_includes: vec![],
                 physx_sources: vec![],
                 nvcloth_includes: vec![],
                 nvcloth_sources: vec![],
-                mbedtls_root: mbed_dir,
+                mbedtls_root: shared_mbed_dir.clone(),
                 mbedtls_includes: vec![],
-                mbedtls_sources: vec![mbed_src],
+                mbedtls_sources: vec![shared_mbed_src.clone()],
                 tess_includes: vec![],
                 tess_sources: vec![],
-                headers: vec![hdr],
+                headers,
                 physx_shim,
                 cloth_shim,
                 tls_shim,
             }
         };
 
-        let root_a = base.join("checkout-a");
-        let root_b = base.join("checkout-b");
+        let root_a = base.join("a_checkout");
+        let root_b = base.join("z_checkout");
         let src_a = make_tree(&root_a, "sub_one");
         let src_b_same = make_tree(&root_b, "sub_one");
+        // Verify raw header sort orders actually differ between root_a and root_b.
+        assert_ne!(
+            src_a.headers[0].file_name(),
+            src_b_same.headers[0].file_name(),
+            "test setup must place mbedtls lexicographically between root_a and root_b"
+        );
         let fp_a =
             compute_android_physx_fingerprint(&root_a, &src_a, AndroidAbi::Arm64V8a, 24, "clang")
                 .unwrap();
@@ -4479,7 +4503,7 @@ mod tests {
             "identical relative layouts in different checkouts must share one fingerprint"
         );
 
-        let root_c = base.join("checkout-c");
+        let root_c = base.join("c_checkout");
         let src_c_moved = make_tree(&root_c, "sub_two");
         let fp_c_moved = compute_android_physx_fingerprint(
             &root_c,

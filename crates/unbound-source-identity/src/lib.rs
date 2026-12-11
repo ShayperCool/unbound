@@ -41,6 +41,10 @@ pub const ASSET_IMPORTERS: &str = env!("UNBOUND_IDENTITY_ASSET_IMPORTERS");
 /// The identity of YAML scene/prefab parsing and flattening: `unbound-scene` and `unbound-yaml`.
 pub const YAML_SCENE: &str = env!("UNBOUND_IDENTITY_YAML_SCENE");
 
+/// The identity of runtime sprite-atlas packing (`crates/unbound-runtime/src/sprite_atlases.rs`),
+/// mixed into `AtlasImporter::options_key()` alongside [`ASSET_IMPORTERS`].
+pub const SPRITE_ATLASES: &str = env!("UNBOUND_IDENTITY_SPRITE_ATLASES");
+
 include!("producers.rs");
 
 /// The directory below `parent` of a cache's entries made by code of `identity` in `format`:
@@ -78,6 +82,7 @@ mod keyed_tests {
             BUILTIN_SHADERS,
             ASSET_IMPORTERS,
             YAML_SCENE,
+            SPRITE_ATLASES,
         ];
         assert_eq!(PRODUCERS.len(), built.len());
         for (producer, built) in PRODUCERS.iter().zip(built) {

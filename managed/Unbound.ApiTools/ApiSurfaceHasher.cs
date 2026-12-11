@@ -49,6 +49,14 @@ internal static class ApiSurfaceHasher
                 var doc = XDocument.Load(path);
                 foreach (var elem in doc.Descendants().Where(e => e.Name.LocalName == "DefineConstants"))
                 {
+                    // No-stubs builds run with `-c Debug`; skip Release-only conditional defines.
+                    var condition = (string?)elem.Attribute("Condition")
+                        ?? (string?)elem.Parent?.Attribute("Condition");
+                    if (!string.IsNullOrEmpty(condition)
+                        && condition.Contains("Release", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                     foreach (var raw in elem.Value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                     {
                         if (raw.Length == 0 || raw.StartsWith("$(", StringComparison.Ordinal))
