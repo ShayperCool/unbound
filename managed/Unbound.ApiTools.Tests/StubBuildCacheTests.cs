@@ -516,4 +516,189 @@ namespace UnityEngine
             Directory.Delete(temp, recursive: true);
         }
     }
+
+    [Fact]
+    public void BodyCommentsAndNonConstInitializerEditsHitStubCache()
+    {
+        var temp = TestAssemblies.TempDir();
+        try
+        {
+            var unityDir = Path.Combine(temp, "unity");
+            TestAssemblies.Compile(unityDir, "UnityEngine.CoreModule", @"
+namespace UnityEngine
+{
+    public class Widget
+    {
+        public int Compute(int x) => x;
+        public int Missing() => 0;
+    }
+}");
+            var sourceDir = Path.Combine(temp, "managed", "UnityEngine");
+            var outputDir = Path.Combine(temp, "generated", "6000.0");
+            var implBinDir = Path.Combine(temp, "nostubs");
+            var widgetSource = Path.Combine(sourceDir, "Widget.cs");
+
+            const string v1 = @"
+using System;
+namespace UnityEngine
+{
+    public partial class Widget
+    {
+        private int _cached = 1;
+        public int Value { get { return _cached; } set { _cached = value; } }
+        public int Expr => _cached + 1;
+        public Widget() : base() { _cached = 2; }
+        public int Compute(int x)
+        {
+            int local = x + 1;
+            return Helper(local);
+        }
+        private int Helper(int n)
+        {
+            int step = n * 2;
+            return step;
+        }
+    }
+}";
+            const string v2 = @"
+using System;
+// Top-level comment added
+namespace UnityEngine
+{
+    /// <summary>Updated XML documentation comment.</summary>
+    public partial class Widget
+    {
+        private int _cached = 999; // non-const initializer changed
+        public int Value
+        {
+            get { var v = _cached * 3; return v; }
+            set { _cached = Math.Max(0, value); }
+        }
+        public int Expr { get { return _cached + 42; } }
+        public Widget() { _cached = 123; }
+        public int Compute(int /* inline comment */ x)
+        {
+            // Changed local variable name and logic
+            int renamedLocal = x + 42;
+            return Helper(renamedLocal) + 7;
+        }
+        private int Helper(int n)
+        {
+            int otherLocal = n * 10 - 3;
+            return otherLocal;
+        }
+    }
+}";
+
+            Touch(widgetSource, v1);
+            int buildCalls = 0;
+            var options = new StubGenerationCache.EnsureOptions
+            {
+                ReleaseFamily = "test-family",
+                UnityManagedEngineDir = unityDir,
+                ImplSourceDir = sourceDir,
+                OutputDir = outputDir,
+                BuildNoStubsAssembly = () =>
+                {
+                    buildCalls++;
+                    return TestAssemblies.Compile(implBinDir, "UnityEngine.CoreModule", File.ReadAllText(widgetSource));
+                },
+            };
+
+            var first = StubGenerationCache.EnsureGenerated(options);
+            Assert.False(first.CacheHit);
+            Assert.Equal(1, buildCalls);
+
+            File.WriteAllText(widgetSource, v2);
+            var keyAfterBodyEdit = StubGenerationCache.ComputeInputKey("test-family", unityDir, null, sourceDir);
+            Assert.Equal(first.InputKey, keyAfterBodyEdit);
+
+            var second = StubGenerationCache.EnsureGenerated(options);
+            Assert.True(second.CacheHit);
+            Assert.Equal(1, buildCalls);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ApiSurfaceEditsInvalidateStubCacheInputKey()
+    {
+        var temp = TestAssemblies.TempDir();
+        try
+        {
+            var unityDir = Path.Combine(temp, "unity");
+            TestAssemblies.Compile(unityDir, "UnityEngine.CoreModule",
+                "namespace UnityEngine { public class Base { } }");
+            var sourceDir = Path.Combine(temp, "managed", "UnityEngine");
+            var csproj = Path.Combine(sourceDir, "UnityEngine.csproj");
+            Touch(csproj, "<Project><PropertyGroup><DefineConstants>UNITY_ASSERTIONS</DefineConstants></PropertyGroup></Project>");
+            var file = Path.Combine(sourceDir, "Surface.cs");
+
+            const string baseline = @"
+using System;
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(""FriendA"")]
+namespace UnityEngine
+{
+    public enum Mode { None = 0, Fast = 1 }
+    public interface IThing { void Run(); }
+    public partial class Base { }
+    [Obsolete(""v1"")]
+    public partial class Surface<T> : Base where T : class
+    {
+        public const int Version = 1;
+        private const int PrivateConst = 10;
+        public int Prop { get; protected set; }
+        public Surface() { }
+        public int Calc(int x = 1) => x;
+        protected virtual void Hook(string name) { }
+#if UNITY_ASSERTIONS
+        public void AssertOnly() { }
+#endif
+    }
+}";
+            Touch(file, baseline);
+            string baseKey = StubGenerationCache.ComputeInputKey("test-family", unityDir, null, sourceDir);
+
+            var mutations = new (string Label, string Mutated)[]
+            {
+                ("using directive", baseline.Replace("using System;", "using System;\nusing System.Text;")),
+                ("assembly attribute", baseline.Replace("FriendA", "FriendB")),
+                ("type attribute", baseline.Replace("[Obsolete(\"v1\")]", "[Obsolete(\"v2\")]")),
+                ("base type", baseline.Replace(": Base", ": Base, IThing")),
+                ("generic constraint", baseline.Replace("where T : class", "where T : struct")),
+                ("public const value", baseline.Replace("public const int Version = 1;", "public const int Version = 2;")),
+                ("private const value", baseline.Replace("private const int PrivateConst = 10;", "private const int PrivateConst = 11;")),
+                ("enum member value", baseline.Replace("Fast = 1", "Fast = 2")),
+                ("default parameter value", baseline.Replace("int x = 1", "int x = 2")),
+                ("public signature return type", baseline.Replace("public int Calc(int x = 1)", "public long Calc(int x = 1)")),
+                ("protected modifier", baseline.Replace("protected virtual void Hook", "public virtual void Hook")),
+                ("property accessor modifier", baseline.Replace("protected set;", "private set;")),
+                ("remove public member", baseline.Replace("public int Calc(int x = 1) => x;", "")),
+                ("add public member", baseline.Replace("protected virtual void Hook(string name) { }", "protected virtual void Hook(string name) { }\n        public void Added() { }")),
+                ("add public type", baseline + "\nnamespace UnityEngine { public class AddedType { } }"),
+                ("partial modifier removed", baseline.Replace("public partial class Surface<T>", "public class Surface<T>")),
+                ("private constructor added", baseline.Replace("public Surface() { }", "public Surface() { }\n        private Surface(int x) { }")),
+                ("active #if branch member", baseline.Replace("public void AssertOnly() { }", "public void AssertOnly(int n) { }")),
+                ("syntax error falls back to raw hash", baseline + "\npublic class Broken { @@@"),
+            };
+
+            foreach (var (label, mutated) in mutations)
+            {
+                File.WriteAllText(file, mutated);
+                string key = StubGenerationCache.ComputeInputKey("test-family", unityDir, null, sourceDir);
+                Assert.NotEqual(baseKey, key);
+            }
+
+            // Editing body inside active #if branch still hits the cache.
+            File.WriteAllText(file, baseline.Replace("public void AssertOnly() { }", "public void AssertOnly() { int x = 123; }"));
+            Assert.Equal(baseKey, StubGenerationCache.ComputeInputKey("test-family", unityDir, null, sourceDir));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
 }

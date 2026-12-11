@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Unbound.ApiTools;
 
@@ -19,7 +20,7 @@ namespace Unbound.ApiTools;
 /// </summary>
 public static class StubGenerationCache
 {
-    public const string StampVersion = "unbound-stub-cache-v1";
+    public const string StampVersion = "unbound-stub-cache-v2";
     public const string StampFileName = ".stubgen.stamp";
 
     public sealed class EnsureOptions
@@ -167,19 +168,24 @@ public static class StubGenerationCache
         foreach (var module in moduleFiles)
             FeedUnityAssembly("unity-module", module);
 
-        // Hand-written implementation inputs: Directory.Build.*, UnityEngine.csproj, hand-written *.cs,
-        // and the Unbound.ReaderFields source generator (which emits fields into UnityEngine.CoreModule).
+        // Hand-written implementation inputs: Directory.Build.*, UnityEngine.csproj, hand-written *.cs
+        // (API declaration surface only, ignoring method/accessor bodies and comments), and the
+        // Unbound.ReaderFields source generator (which emits metadata into UnityEngine.CoreModule).
         if (!string.IsNullOrEmpty(implSourceDir) && Directory.Exists(implSourceDir))
         {
             var fullSource = Path.GetFullPath(implSourceDir);
             var managedRoot = Path.GetDirectoryName(fullSource);
+            var projectFiles = new List<string>();
             if (managedRoot != null)
             {
                 foreach (var buildFile in new[] { "Directory.Build.props", "Directory.Build.targets" })
                 {
                     var path = Path.Combine(managedRoot, buildFile);
                     if (File.Exists(path))
+                    {
                         FeedFileContent("managed-build", buildFile, path);
+                        projectFiles.Add(path);
+                    }
                 }
                 var readerFieldsDir = Path.Combine(managedRoot, "Unbound.ReaderFields");
                 if (Directory.Exists(readerFieldsDir))
@@ -192,10 +198,43 @@ public static class StubGenerationCache
                 }
             }
 
-            foreach (var file in EnumerateSourceFiles(fullSource, new[] { ".cs", ".csproj" }))
+            var implFiles = EnumerateSourceFiles(fullSource, new[] { ".cs", ".csproj" }).ToList();
+            var csFiles = new List<(string Rel, string FullPath)>();
+            foreach (var file in implFiles)
             {
                 var rel = Path.GetRelativePath(fullSource, file).Replace(Path.DirectorySeparatorChar, '/');
-                FeedFileContent("impl-source", rel, file);
+                if (string.Equals(Path.GetExtension(file), ".csproj", StringComparison.OrdinalIgnoreCase))
+                {
+                    FeedFileContent("impl-project", rel, file);
+                    projectFiles.Add(file);
+                }
+                else
+                {
+                    csFiles.Add((rel, file));
+                }
+            }
+
+            if (csFiles.Count > 0)
+            {
+                var parseOptions = ApiSurfaceHasher.CreateParseOptions(projectFiles);
+                var hashes = new byte[csFiles.Count][];
+                if (csFiles.Count == 1)
+                {
+                    hashes[0] = ApiSurfaceHasher.HashFile(csFiles[0].FullPath, parseOptions);
+                }
+                else
+                {
+                    Parallel.For(0, csFiles.Count, i =>
+                    {
+                        hashes[i] = ApiSurfaceHasher.HashFile(csFiles[i].FullPath, parseOptions);
+                    });
+                }
+                for (int i = 0; i < csFiles.Count; i++)
+                {
+                    FeedString("impl-api", csFiles[i].Rel);
+                    FeedInt(hashes[i].Length);
+                    hasher.AppendData(hashes[i]);
+                }
             }
         }
 
