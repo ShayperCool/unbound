@@ -524,6 +524,8 @@ namespace UnityEngine.Tests
         {
             bool prevPlaying = EditorSession.IsPlaying;
             bool prevInteractive = EditorSession.InteractiveEditMode;
+            Tool prevTool = Tools.current;
+            bool prevGameView = EditModeView.RenderGameViewInEditMode;
             EditorSession.IsPlaying = false;
             EditorSession.InteractiveEditMode = true;
             try
@@ -555,6 +557,8 @@ namespace UnityEngine.Tests
             finally
             {
                 CleanupOpenScenes();
+                Tools.current = prevTool;
+                EditModeView.RenderGameViewInEditMode = prevGameView;
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
             }
