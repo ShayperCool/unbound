@@ -37,15 +37,34 @@ pub use install::UnityInstall;
 pub use packages::{Package, PackageSource};
 pub use settings::{PlayModeAtlases, Settings};
 
-/// The global cache: `UNBOUND_CACHE`, else `$XDG_CACHE_HOME/unbound`, else `~/.cache/unbound`.
+/// The global cache: `UNBOUND_CACHE`, else `UNBOUND_CACHE_DIR`, else `$XDG_CACHE_HOME/unbound`,
+/// else `%LOCALAPPDATA%\unbound` on Windows and `~/.cache/unbound` elsewhere.
 pub fn cache_root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("UNBOUND_CACHE") {
-        return dir.into();
+    cache_root_with(cfg!(windows), &install::home(), |key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn cache_root_with(
+    is_windows: bool,
+    home: &Path,
+    mut env_path: impl FnMut(&str) -> Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = env_path("UNBOUND_CACHE") {
+        return dir;
     }
-    match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) => PathBuf::from(dir).join("unbound"),
-        None => install::home().join(".cache/unbound"),
+    if let Some(dir) = env_path("UNBOUND_CACHE_DIR") {
+        return dir;
     }
+    if let Some(dir) = env_path("XDG_CACHE_HOME") {
+        return dir.join("unbound");
+    }
+    if is_windows && let Some(local) = env_path("LOCALAPPDATA") {
+        return local.join("unbound");
+    }
+    home.join(".cache/unbound")
 }
 
 /// Options affecting how a project is opened (from Editor command-line arguments).
@@ -353,11 +372,23 @@ fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
         return std::os::unix::fs::symlink(target, to);
         #[cfg(windows)]
-        return if std::fs::metadata(from).is_ok_and(|m| m.is_dir()) {
-            std::os::windows::fs::symlink_dir(target, to)
-        } else {
-            std::os::windows::fs::symlink_file(target, to)
-        };
+        {
+            if std::fs::metadata(from).is_ok_and(|m| m.is_dir()) {
+                if std::os::windows::fs::symlink_dir(&target, to).is_ok() {
+                    return Ok(());
+                }
+                // Without the symbolic-link privilege, fall back to copying the resolved directory.
+                std::fs::create_dir_all(to)?;
+                for entry in std::fs::read_dir(from)? {
+                    let entry = entry?;
+                    copy_entry(&entry.path(), &to.join(entry.file_name()))?;
+                }
+                return Ok(());
+            }
+            return std::os::windows::fs::symlink_file(&target, to)
+                .or_else(|_| std::fs::hard_link(from, to))
+                .or_else(|_| std::fs::copy(from, to).map(|_| ()));
+        }
     } else if kind.is_dir() {
         std::fs::create_dir_all(to)?;
         for entry in std::fs::read_dir(from)? {
@@ -1986,5 +2017,55 @@ mod tests {
         assert!(Project::open_with_options(&clone, &bad).is_err());
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn cache_root_honors_env_overrides_and_windows_localappdata() {
+        let home = Path::new("/users/alice");
+        assert_eq!(
+            cache_root_with(true, home, |k| match k {
+                "UNBOUND_CACHE" => Some(PathBuf::from("/explicit/cache")),
+                "UNBOUND_CACHE_DIR" => Some(PathBuf::from("/ignored/dir")),
+                "XDG_CACHE_HOME" => Some(PathBuf::from("/ignored/xdg")),
+                "LOCALAPPDATA" => Some(PathBuf::from("/ignored/local")),
+                _ => None,
+            }),
+            PathBuf::from("/explicit/cache")
+        );
+        assert_eq!(
+            cache_root_with(true, home, |k| match k {
+                "UNBOUND_CACHE_DIR" => Some(PathBuf::from("/override/cache")),
+                "XDG_CACHE_HOME" => Some(PathBuf::from("/ignored/xdg")),
+                "LOCALAPPDATA" => Some(PathBuf::from("/ignored/local")),
+                _ => None,
+            }),
+            PathBuf::from("/override/cache")
+        );
+        assert_eq!(
+            cache_root_with(true, home, |k| match k {
+                "XDG_CACHE_HOME" => Some(PathBuf::from("/xdg")),
+                "LOCALAPPDATA" => Some(PathBuf::from("/ignored/local")),
+                _ => None,
+            }),
+            PathBuf::from("/xdg/unbound")
+        );
+        assert_eq!(
+            cache_root_with(true, home, |k| match k {
+                "LOCALAPPDATA" => Some(PathBuf::from("/users/alice/AppData/Local")),
+                _ => None,
+            }),
+            PathBuf::from("/users/alice/AppData/Local/unbound")
+        );
+        assert_eq!(
+            cache_root_with(true, home, |_| None),
+            PathBuf::from("/users/alice/.cache/unbound")
+        );
+        assert_eq!(
+            cache_root_with(false, home, |k| match k {
+                "LOCALAPPDATA" => Some(PathBuf::from("/ignored/on/unix")),
+                _ => None,
+            }),
+            PathBuf::from("/users/alice/.cache/unbound")
+        );
     }
 }

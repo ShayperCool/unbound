@@ -157,9 +157,13 @@ pub fn find_dotnet(need: DotnetNeed) -> Result<std::path::PathBuf, String> {
             }
         ));
     }
+    let locations = if cfg!(windows) {
+        r"DOTNET_ROOT, %USERPROFILE%\.dotnet, %ProgramFiles%\dotnet and PATH"
+    } else {
+        "DOTNET_ROOT, ~/.dotnet, /usr/local/share/dotnet, /usr/share/dotnet, /usr/lib/dotnet and PATH"
+    };
     Err(format!(
-        "no .NET {DOTNET_MAJOR} {what} found: the managed engine targets net{DOTNET_MAJOR}.0; looked in DOTNET_ROOT, ~/.dotnet, \
-         /usr/local/share/dotnet, /usr/share/dotnet, /usr/lib/dotnet and PATH{}; install the .NET {DOTNET_MAJOR} SDK or set \
+        "no .NET {DOTNET_MAJOR} {what} found: the managed engine targets net{DOTNET_MAJOR}.0; looked in {locations}{}; install the .NET {DOTNET_MAJOR} SDK or set \
          DOTNET_ROOT to an installation that has it",
         if seen.is_empty() {
             String::new()

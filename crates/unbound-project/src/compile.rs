@@ -178,11 +178,7 @@ fn editor_pref_int(name: &str) -> Option<i64> {
         let dir = PathBuf::from(dir);
         return read(&dir.join("EditorPrefs")).or_else(|| read(&dir.join("prefs")));
     }
-    let own = match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => crate::install::home().join(".cache"),
-    }
-    .join("unbound/EditorPrefs");
+    let own = crate::cache_root().join("EditorPrefs");
     read(&own).or_else(|| {
         if cfg!(target_os = "macos") {
             let output = std::process::Command::new("defaults")

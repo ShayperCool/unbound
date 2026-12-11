@@ -49,10 +49,78 @@ impl StdioTransport {
         Ok(unsafe { File::from_raw_fd(saved_fd) })
     }
 
-    /// Fallback for non-Unix targets where stdout fd duplication is unavailable.
-    #[cfg(not(unix))]
+    /// Duplicates process stdout onto a dedicated [`File`] and redirects standard output to
+    /// standard error on Windows so engine and native stdout writes do not corrupt the MCP stream.
+    #[cfg(windows)]
     pub fn redirect_stdout_to_stderr() -> Result<File> {
-        anyhow::bail!("stdout fd redirection is only supported on Unix platforms")
+        use std::ffi::c_void;
+        use std::os::windows::io::FromRawHandle;
+
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetStdHandle(which: u32) -> *mut c_void;
+            fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
+            fn DuplicateHandle(
+                source_process: *mut c_void,
+                source_handle: *mut c_void,
+                target_process: *mut c_void,
+                target_handle: *mut *mut c_void,
+                desired_access: u32,
+                inherit_handle: i32,
+                options: u32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        let _ = io::stdout().flush();
+
+        let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if stdout_handle.is_null() || stdout_handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        let stderr_handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        if stderr_handle.is_null() || stderr_handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+
+        let current_process = unsafe { GetCurrentProcess() };
+        let mut saved_handle: *mut c_void = std::ptr::null_mut();
+        // inherit_handle = 0 prevents child processes from inheriting the MCP protocol stdout pipe.
+        let duplicated = unsafe {
+            DuplicateHandle(
+                current_process,
+                stdout_handle,
+                current_process,
+                &mut saved_handle,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if duplicated == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+
+        if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, stderr_handle) } == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(saved_handle);
+            }
+            return Err(err.into());
+        }
+
+        Ok(unsafe { File::from_raw_handle(saved_handle) })
+    }
+
+    /// Fallback for targets without Unix or Windows stdout handle redirection.
+    #[cfg(not(any(unix, windows)))]
+    pub fn redirect_stdout_to_stderr() -> Result<File> {
+        anyhow::bail!("stdout handle redirection is not supported on this platform")
     }
 
     /// Spawns the stdio reader/writer loop against process stdin and the dedicated MCP stdout file.

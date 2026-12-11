@@ -194,25 +194,79 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
     })
 }
 
+/// Candidate wgpu backends to try for `device` on `os`.
+///
+/// On Windows, OpenGL Core (X11/EGL) is unavailable; Vulkan runs through wgpu's Vulkan backend
+/// (`--force-vulkan` selects Vulkan strictly, `WGPU_BACKEND` overrides it, and otherwise Windows
+/// tries Vulkan first and falls back to DX12 when no Vulkan adapter is usable).
+fn candidate_backends(
+    device: GraphicsDevice,
+    os: unbound_compat::HostOs,
+    is_windows: bool,
+    forced: bool,
+    env_override: Option<wgpu::Backends>,
+) -> Vec<wgpu::Backends> {
+    let primary = backends_on(device, os);
+    if !is_windows {
+        return vec![primary];
+    }
+    if primary == wgpu::Backends::GL {
+        return Vec::new();
+    }
+    if let Some(explicit) = env_override {
+        return vec![explicit];
+    }
+    if forced {
+        vec![primary]
+    } else {
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12]
+    }
+}
+
 /// Makes the device's GPU device, as the Editor makes its graphics device before Play mode (the
 /// plugins loaded when the game boots find it); false when its backend has no adapter with what
 /// the renderer needs, or no window system it presents to. The window's renderer takes it
 /// ([`take_started`]).
 pub fn start(device: GraphicsDevice) -> bool {
-    let backends = backends(device);
-    if backends == wgpu::Backends::GL && !names_x11_display(std::env::var_os("DISPLAY").as_deref())
-    {
-        // Its EGL display is X11's (below): without one it could draw but not present.
-        tracing::warn!(
-            "the {device} graphics device draws into an X11 window and $DISPLAY names no X11 \
-             display (under Wayland: Xwayland)"
-        );
+    start_with_forced(device, false)
+}
+
+/// [`start`], knowing whether `device` was explicitly forced on the command line (e.g.
+/// `--force-vulkan`, which skips Windows' automatic DX12 fallback).
+pub fn start_with_forced(device: GraphicsDevice, forced: bool) -> bool {
+    let candidates = candidate_backends(
+        device,
+        unbound_compat::HostOs::current(),
+        cfg!(windows),
+        forced,
+        wgpu::Backends::from_env(),
+    );
+    if candidates.is_empty() {
         return false;
     }
-    let Some(resources) = initialize_renderer(backends) else {
+    let mut started = None;
+    let mut used_backend = wgpu::Backends::empty();
+    for backends in candidates {
+        if backends == wgpu::Backends::GL
+            && !names_x11_display(std::env::var_os("DISPLAY").as_deref())
+        {
+            // Its EGL display is X11's (below): without one it could draw but not present.
+            tracing::warn!(
+                "the {device} graphics device draws into an X11 window and $DISPLAY names no X11 \
+                 display (under Wayland: Xwayland)"
+            );
+            return false;
+        }
+        if let Some(resources) = initialize_renderer(backends) {
+            used_backend = backends;
+            started = Some(resources);
+            break;
+        }
+    }
+    let Some(resources) = started else {
         return false;
     };
-    if backends == wgpu::Backends::GL {
+    if used_backend == wgpu::Backends::GL {
         // The OpenGL device draws into an X11 window, as the Linux Editor (an X11 application)
         // does: its EGL display is X11's (vendor/wgpu-sampler/PATCHES.md), and EGL presents to
         // windows of its display's window system only. winit takes Wayland where these name it.
@@ -512,6 +566,29 @@ mod tests {
         assert_eq!(
             backends_on(GraphicsDevice::OpenGLCore, HostOs::MacOs),
             wgpu::Backends::METAL
+        );
+        // Windows skips X11 OpenGL Core, honours --force-vulkan / WGPU_BACKEND, and falls back to DX12.
+        assert_eq!(
+            candidate_backends(GraphicsDevice::OpenGLCore, HostOs::Linux, true, false, None),
+            Vec::<wgpu::Backends>::new()
+        );
+        assert_eq!(
+            candidate_backends(GraphicsDevice::Vulkan, HostOs::Linux, true, false, None),
+            vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12]
+        );
+        assert_eq!(
+            candidate_backends(GraphicsDevice::Vulkan, HostOs::Linux, true, true, None),
+            vec![wgpu::Backends::VULKAN]
+        );
+        assert_eq!(
+            candidate_backends(
+                GraphicsDevice::Vulkan,
+                HostOs::Linux,
+                true,
+                false,
+                Some(wgpu::Backends::DX12),
+            ),
+            vec![wgpu::Backends::DX12]
         );
         assert_eq!(mirror_compare(4), 7);
         assert_eq!(mirror_compare(8), 8);

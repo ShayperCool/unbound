@@ -475,13 +475,23 @@ fn scan_font_dirs() -> Vec<OsFont> {
             PathBuf::from("/Library/Fonts"),
             home.join("Library/Fonts"),
         ]
+    } else if cfg!(windows) {
+        let mut dirs = vec![
+            std::env::var_os("WINDIR")
+                .filter(|v| !v.is_empty())
+                .map(|dir| PathBuf::from(dir).join("Fonts"))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts")),
+        ];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+        }
+        dirs
     } else {
         vec![
             PathBuf::from("/usr/share/fonts"),
             PathBuf::from("/usr/local/share/fonts"),
             home.join(".local/share/fonts"),
             home.join(".fonts"),
-            PathBuf::from("C:\\Windows\\Fonts"),
         ]
     };
     let mut fonts = Vec::new();
