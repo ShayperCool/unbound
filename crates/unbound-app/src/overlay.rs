@@ -45,6 +45,7 @@ pub struct OverlayRenderContext<'a> {
     pub has_engine_frame: bool,
     pub engine_frame_size: (u32, u32),
     pub engine_frame_id: u64,
+    pub engine_frame_is_scene_view: bool,
 }
 
 /// Helper passed to [`EditorOverlay::render`] so the UI can blit the engine's latest

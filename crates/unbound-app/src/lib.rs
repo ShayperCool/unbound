@@ -1454,8 +1454,10 @@ impl App {
             }
             if routing.pass_pointer_to_engine {
                 if let Some([vx, vy, vw, vh]) = routing.viewport_rect_px {
-                    eff_mouse_x = (self.driver.mouse.x - vx).clamp(0.0, vw.max(1.0));
-                    eff_mouse_y = (self.driver.mouse.y - vy).clamp(0.0, vh.max(1.0));
+                    let sx = screen_width.max(1) as f32 / vw.max(1.0);
+                    let sy = screen_height.max(1) as f32 / vh.max(1.0);
+                    eff_mouse_x = ((self.driver.mouse.x - vx) * sx).clamp(0.0, screen_width.max(1) as f32);
+                    eff_mouse_y = ((self.driver.mouse.y - vy) * sy).clamp(0.0, screen_height.max(1) as f32);
                 }
             } else {
                 eff_mouse_buttons = 0;

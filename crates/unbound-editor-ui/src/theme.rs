@@ -1,7 +1,10 @@
 //! Editor color tokens, 4 built-in themes (`Noir` default, `Slate`, `Classic`, `Light`),
 //! Unity semantic accents, JSON theme persistence, and `egui` / `egui_dock` style mapping.
 
-use egui::{Color32, CornerRadius, FontId, Margin, Shadow, Stroke, Style, TextStyle, Visuals};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke,
+    Style, TextStyle, Visuals,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -373,6 +376,8 @@ impl Theme {
     }
 
     pub fn apply_to_egui(&self, ctx: &egui::Context) {
+        install_editor_fonts(ctx);
+
         let mut style = Style::default();
         let mut visuals = if self.dark_mode {
             Visuals::dark()
@@ -458,19 +463,19 @@ impl Theme {
 
         style
             .text_styles
-            .insert(TextStyle::Small, FontId::proportional(10.5));
+            .insert(TextStyle::Small, FontId::proportional(11.0));
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::proportional(12.0));
+            .insert(TextStyle::Body, FontId::proportional(12.5));
         style
             .text_styles
-            .insert(TextStyle::Button, FontId::proportional(11.5));
+            .insert(TextStyle::Button, FontId::proportional(12.0));
         style
             .text_styles
-            .insert(TextStyle::Heading, FontId::proportional(13.5));
+            .insert(TextStyle::Heading, FontId::proportional(15.0));
         style
             .text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(11.0));
+            .insert(TextStyle::Monospace, FontId::monospace(11.5));
 
         let egui_theme = if self.dark_mode {
             egui::Theme::Dark
@@ -549,6 +554,104 @@ impl Theme {
         s.overlay.selection_stroke_width = 1.5;
         s
     }
+}
+
+/// Installs crisp regular-weight OS system proportional and monospace fonts into `ctx`
+/// exactly once per `egui::Context`, preserving egui's built-in fonts as fallbacks so
+/// special glyphs never break.
+pub fn install_editor_fonts(ctx: &egui::Context) {
+    let installed_id = egui::Id::new("unbound_editor_fonts_installed");
+    let already_installed = ctx.data_mut(|d| {
+        if d.get_temp::<bool>(installed_id).unwrap_or(false) {
+            true
+        } else {
+            d.insert_temp(installed_id, true);
+            false
+        }
+    });
+    if already_installed {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    const PROPORTIONAL_CANDIDATES: &[(&str, u32)] = &[
+        ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
+        ("/System/Library/Fonts/SFNS.ttf", 0),
+    ];
+    #[cfg(target_os = "macos")]
+    const MONOSPACE_CANDIDATES: &[(&str, u32)] = &[
+        ("/System/Library/Fonts/SFNSMono.ttf", 0),
+        ("/System/Library/Fonts/Menlo.ttc", 0),
+    ];
+
+    #[cfg(target_os = "linux")]
+    const PROPORTIONAL_CANDIDATES: &[(&str, u32)] = &[
+        ("/usr/share/fonts/truetype/inter/Inter-Regular.ttf", 0),
+        ("/usr/share/fonts/opentype/inter/Inter-Regular.otf", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    ];
+    #[cfg(target_os = "linux")]
+    const MONOSPACE_CANDIDATES: &[(&str, u32)] = &[
+        (
+            "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+            0,
+        ),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+    ];
+
+    #[cfg(target_os = "windows")]
+    const PROPORTIONAL_CANDIDATES: &[(&str, u32)] = &[("C:\\Windows\\Fonts\\segoeui.ttf", 0)];
+    #[cfg(target_os = "windows")]
+    const MONOSPACE_CANDIDATES: &[(&str, u32)] = &[("C:\\Windows\\Fonts\\consola.ttf", 0)];
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    const PROPORTIONAL_CANDIDATES: &[(&str, u32)] = &[];
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    const MONOSPACE_CANDIDATES: &[(&str, u32)] = &[];
+
+    let mut fonts = FontDefinitions::default();
+    let mut loaded_any = false;
+
+    if let Some(sans) = load_first_system_font(PROPORTIONAL_CANDIDATES) {
+        let key = "unbound_system_sans".to_owned();
+        fonts.font_data.insert(key.clone(), Arc::new(sans));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, key);
+        loaded_any = true;
+    }
+
+    if let Some(mono) = load_first_system_font(MONOSPACE_CANDIDATES) {
+        let key = "unbound_system_mono".to_owned();
+        fonts.font_data.insert(key.clone(), Arc::new(mono));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, key);
+        loaded_any = true;
+    }
+
+    if loaded_any {
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn load_first_system_font(candidates: &[(&str, u32)]) -> Option<FontData> {
+    for &(path, index) in candidates {
+        if let Ok(bytes) = std::fs::read(path)
+            && !bytes.is_empty()
+        {
+            let mut data = FontData::from_owned(bytes);
+            data.index = index;
+            return Some(data);
+        }
+    }
+    None
 }
 
 pub fn parse_hex_color(hex: &str) -> Option<Color32> {

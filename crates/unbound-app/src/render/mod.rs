@@ -526,6 +526,7 @@ impl Presenter {
                 has_engine_frame: frame.is_some(),
                 engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
                 engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
+                engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
             };
             {
                 let mut blitter = PresenterViewportBlitter {
@@ -621,6 +622,7 @@ impl Presenter {
                     has_engine_frame: frame.is_some(),
                     engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
                     engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
+                    engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
                 };
                 {
                     let mut blitter = PresenterViewportBlitter {

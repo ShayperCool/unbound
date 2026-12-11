@@ -905,6 +905,8 @@ pub struct Presented {
     pub top_down: bool,
     /// Changes with every frame (bind groups compare it).
     pub frame: u64,
+    /// True when the frame was rendered by the Editor Scene View camera; false for Game View.
+    pub is_scene_view: bool,
     /// Which target of the ring it is.
     pub slot: usize,
 }
@@ -2211,6 +2213,7 @@ pub struct UnityRenderer {
     state: State,
     presented: Arc<Mutex<Option<Presented>>>,
     fixed_game_view: bool,
+    frame_is_scene_view: bool,
     started: Instant,
     warned: HashSet<String>,
     /// Whether the instances an instance multiplier adds to mesh instancing were warned of
@@ -2442,6 +2445,7 @@ impl UnityRenderer {
             },
             presented,
             fixed_game_view: false,
+            frame_is_scene_view: false,
             started: Instant::now(),
             warned: HashSet::default(),
             multiplied_instances_warned: false,
@@ -6229,6 +6233,7 @@ impl UnityRenderer {
                             (screen_width.max(1) as u32, screen_height.max(1) as u32);
                         self.color_space = color_space.clamp(0, 1);
                         self.fixed_game_view = fixed_game_view;
+                        self.frame_is_scene_view = false;
                         self.screen_slot = (self.screen_slot + 1) % self.screens.len();
                         self.screen_touched = false;
                         self.frame_number += 1;
@@ -6661,6 +6666,9 @@ impl UnityRenderer {
                     }
                     &Command::SrpBatching(enabled) => {
                         self.state.srp_batching = enabled;
+                    }
+                    &Command::ViewportTag(is_scene_view) => {
+                        self.frame_is_scene_view = is_scene_view;
                     }
                     &Command::Camera {
                         view,
@@ -8049,6 +8057,7 @@ impl UnityRenderer {
                 color_space: self.color_space,
                 top_down: self.conventions.top_down(true),
                 frame: self.frame_number,
+                is_scene_view: self.frame_is_scene_view,
                 slot,
             });
         }

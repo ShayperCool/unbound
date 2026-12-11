@@ -32,6 +32,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .inner_margin(Margin::symmetric(6, 3)),
         )
         .show(ui, |ui| {
+            let subbar_w = ui.available_width().max(1.0);
+            ui.set_max_width(subbar_w);
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -116,15 +118,23 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         state.console_show_info = !state.console_show_info;
                     }
 
-                    // Search box fills remaining width cleanly.
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        widgets::search_field(
-                            ui,
-                            &theme,
-                            &mut state.console_search,
-                            "Search Console...",
+                    // Search box fills remaining width cleanly without widening the pane.
+                    let rem_w = ui.available_width();
+                    if rem_w >= 72.0 {
+                        ui.allocate_ui_with_layout(
+                            vec2(rem_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(rem_w);
+                                widgets::search_field(
+                                    ui,
+                                    &theme,
+                                    &mut state.console_search,
+                                    "Search Console...",
+                                );
+                            },
                         );
-                    });
+                    }
                 });
             });
         });
@@ -194,6 +204,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     .id_salt("console_detail_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let detail_w = ui.available_width().max(80.0);
+                        ui.set_max_width(detail_w);
                         let mut detail_text = entry.message.clone();
                         if let Some(st) = entry.stack_trace.as_deref()
                             && !st.trim().is_empty()
@@ -205,18 +217,21 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             egui::TextEdit::multiline(&mut detail_text)
                                 .font(FontId::monospace(11.0))
                                 .frame(egui::Frame::NONE)
-                                .desired_width(f32::INFINITY)
+                                .desired_width(detail_w)
                                 .interactive(true),
                         );
                     });
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "Select a console entry to inspect details and stack trace",
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Select a console entry to inspect details and stack trace",
+                            )
+                            .size(11.0)
+                            .color(theme.text_3),
                         )
-                        .size(11.0)
-                        .color(theme.text_3),
+                        .wrap(),
                     );
                 });
             }
@@ -258,6 +273,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show_rows(ui, LOG_ROW_H, display_rows.len(), |ui, range| {
+                    let list_w = ui.available_width().max(1.0);
+                    ui.set_max_width(list_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for idx in range {
                         let row = &display_rows[idx];
@@ -347,7 +364,8 @@ fn paint_log_row(
     let avail_w = ui.available_width().max(1.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, LOG_ROW_H), Sense::click());
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
+        let row_clip = rect.intersect(ui.clip_rect());
+        let painter = ui.painter().with_clip_rect(row_clip);
         if is_selected {
             painter.rect_filled(rect, CornerRadius::ZERO, theme.selected_strong);
         } else if resp.hovered() {
@@ -359,11 +377,11 @@ fn paint_log_row(
         let (icon, icon_col, _) = level_visuals(row.entry.level, theme);
         let icon_rect =
             Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
-        widgets::paint_icon(painter, icon_rect, icon, icon_col);
+        widgets::paint_icon(&painter, icon_rect, icon, icon_col);
 
         // Timestamp
         let ts = format_timestamp(row.entry.timestamp_ms);
-        let ts_galley = painter.layout_no_wrap(ts, FontId::monospace(10.0), theme.text_3);
+        let ts_galley = painter.layout_no_wrap(ts, FontId::monospace(10.5), theme.text_3);
         let ts_x = icon_rect.right() + 7.0;
         painter.galley(
             pos2(ts_x, rect.center().y - ts_galley.size().y * 0.5),
@@ -400,30 +418,45 @@ fn paint_log_row(
             right_edge = pill_rect.left() - 6.0;
         }
 
-        // First line of message
+        // First line of message, strictly truncated with ellipsis to available row width.
         let msg_left = ts_x + ts_galley.size().x + 7.0;
-        let msg_rect = Rect::from_min_max(
-            pos2(msg_left, rect.top()),
-            pos2(right_edge.max(msg_left + 16.0), rect.bottom()),
-        );
-        let first_line = row
-            .entry
-            .message
-            .lines()
-            .next()
-            .unwrap_or(row.entry.message.as_str());
-        let msg_col = match row.entry.level {
-            ConsoleLevel::Error | ConsoleLevel::Assert | ConsoleLevel::Exception => theme.sem_err,
-            ConsoleLevel::Warning => theme.sem_warn,
-            ConsoleLevel::Log => theme.text,
-        };
-        let msg_galley =
-            painter.layout_no_wrap(first_line.to_string(), FontId::proportional(11.5), msg_col);
-        painter.with_clip_rect(msg_rect).galley(
-            pos2(msg_rect.left(), rect.center().y - msg_galley.size().y * 0.5),
-            msg_galley,
-            msg_col,
-        );
+        let msg_w = (right_edge - msg_left).max(0.0);
+        if msg_w >= 8.0 {
+            let msg_rect = Rect::from_min_max(
+                pos2(msg_left, rect.top()),
+                pos2(msg_left + msg_w, rect.bottom()),
+            );
+            let first_line = row
+                .entry
+                .message
+                .lines()
+                .next()
+                .unwrap_or(row.entry.message.as_str());
+            let capped = truncate_str_bytes(first_line, 512);
+            let msg_col = match row.entry.level {
+                ConsoleLevel::Error | ConsoleLevel::Assert | ConsoleLevel::Exception => {
+                    theme.sem_err
+                }
+                ConsoleLevel::Warning => theme.sem_warn,
+                ConsoleLevel::Log => theme.text,
+            };
+            let mut job = egui::text::LayoutJob::single_section(
+                capped.to_owned(),
+                egui::TextFormat::simple(FontId::proportional(11.5), msg_col),
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: msg_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let msg_galley = painter.layout_job(job);
+            painter.with_clip_rect(msg_rect.intersect(row_clip)).galley(
+                pos2(msg_rect.left(), rect.center().y - msg_galley.size().y * 0.5),
+                msg_galley,
+                msg_col,
+            );
+        }
     }
     resp
 }
@@ -496,6 +529,17 @@ fn format_count(n: usize) -> String {
     } else {
         n.to_string()
     }
+}
+
+fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn format_timestamp(timestamp_ms: u64) -> String {

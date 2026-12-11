@@ -180,16 +180,23 @@ pub fn draw_transform_card(
     let mut rot_changed = false;
     let mut scale_changed = false;
 
+    let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(theme.small_radius())
         .show(ui, |ui| {
+            let card_inner_w = (card_avail_w - 2.0).max(118.0);
+            ui.set_min_width(card_inner_w);
+            ui.set_max_width(card_inner_w);
             // Card Header
             egui::Frame::NONE
                 .fill(theme.panel_alt)
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
+                    let hdr_w = (card_inner_w - 16.0).max(100.0);
+                    ui.set_min_width(hdr_w);
+                    ui.set_max_width(hdr_w);
                     ui.horizontal(|ui| {
                         let chev = if collapsed {
                             IconKind::ChevronRight
@@ -202,7 +209,7 @@ pub fn draw_transform_card(
                         let title_resp = ui.add(
                             egui::Label::new(
                                 RichText::new("Transform")
-                                    .size(11.5)
+                                    .size(12.0)
                                     .strong()
                                     .color(theme.text),
                             )
@@ -243,6 +250,9 @@ pub fn draw_transform_card(
                 egui::Frame::NONE
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
+                        let body_w = (card_inner_w - 20.0).max(100.0);
+                        ui.set_min_width(body_w);
+                        ui.set_max_width(body_w);
                         ui.spacing_mut().item_spacing.y = 5.0;
 
                         let pos_row = ui.scope(|ui| {
@@ -497,12 +507,7 @@ pub fn draw_serialized_prop(
         "Integer" | "ArraySize" => {
             let mut v = prop.value.as_i64().unwrap_or(0);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let resp = ui.add(
-                    egui::DragValue::new(&mut v)
-                        .speed(1)
-                        .min_decimals(0)
-                        .max_decimals(0),
-                );
+                let resp = widgets::scalar_drag_i64(ui, theme, &mut v, 1.0);
                 if resp.changed() {
                     pending_commit = Some(json!(v));
                 }
@@ -514,9 +519,11 @@ pub fn draw_serialized_prop(
                 is_unit_range_prop_name(&prop.name) && (-0.01..=1.01).contains(&v);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
                 let resp = if use_unit_slider {
+                    let val_w = ui.available_width().max(60.0);
+                    ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
                     ui.add(egui::Slider::new(&mut v, 0.0..=1.0).max_decimals(3))
                 } else {
-                    ui.add(egui::DragValue::new(&mut v).speed(0.05).max_decimals(4))
+                    widgets::scalar_drag_f32(ui, theme, &mut v, 0.05, 4)
                 };
                 if resp.changed() {
                     pending_commit = Some(json!(v));
@@ -541,9 +548,11 @@ pub fn draw_serialized_prop(
             let mut committed = false;
 
             widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let val_w = ui.available_width().max(60.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut buf)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(val_w)
+                        .clip_text(true)
                         .font(FontId::proportional(11.5)),
                 );
                 has_focus = resp.has_focus();
@@ -595,9 +604,11 @@ pub fn draw_serialized_prop(
 
             let options = enum_options_for_prop(prop);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let val_w = ui.available_width().max(60.0);
                 egui::ComboBox::from_id_salt(("prop_enum", target.id_key(), &prop.property_path))
                     .selected_text(&cur_name)
-                    .width(ui.available_width().max(90.0))
+                    .width(val_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         if !options.is_empty() {
                             for (i, opt) in options.iter().enumerate() {
@@ -636,17 +647,10 @@ pub fn draw_serialized_prop(
             });
         }
         "Vector2Int" => {
-            let [mut x, mut y] = json_to_ivec2(&prop.value);
+            let mut v = json_to_ivec2(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let mut changed = false;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("X").size(10.0).strong().color(theme.sem_x));
-                    changed |= ui.add(egui::DragValue::new(&mut x).speed(1)).changed();
-                    ui.label(RichText::new("Y").size(10.0).strong().color(theme.sem_y));
-                    changed |= ui.add(egui::DragValue::new(&mut y).speed(1)).changed();
-                });
-                if changed {
-                    pending_commit = Some(json!({ "x": x, "y": y }));
+                if widgets::vec2_int_editor(ui, theme, &mut v) {
+                    pending_commit = Some(json!({ "x": v[0], "y": v[1] }));
                 }
             });
         }
@@ -659,19 +663,10 @@ pub fn draw_serialized_prop(
             });
         }
         "Vector3Int" => {
-            let [mut x, mut y, mut z] = json_to_ivec3(&prop.value);
+            let mut v = json_to_ivec3(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let mut changed = false;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("X").size(10.0).strong().color(theme.sem_x));
-                    changed |= ui.add(egui::DragValue::new(&mut x).speed(1)).changed();
-                    ui.label(RichText::new("Y").size(10.0).strong().color(theme.sem_y));
-                    changed |= ui.add(egui::DragValue::new(&mut y).speed(1)).changed();
-                    ui.label(RichText::new("Z").size(10.0).strong().color(theme.sem_z));
-                    changed |= ui.add(egui::DragValue::new(&mut z).speed(1)).changed();
-                });
-                if changed {
-                    pending_commit = Some(json!({ "x": x, "y": y, "z": z }));
+                if widgets::vec3_int_editor(ui, theme, &mut v) {
+                    pending_commit = Some(json!({ "x": v[0], "y": v[1], "z": v[2] }));
                 }
             });
         }
@@ -686,30 +681,7 @@ pub fn draw_serialized_prop(
         "Rect" => {
             let mut r = json_to_rect(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let mut changed = false;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    let w = ((ui.available_width() - 4.0) * 0.5).max(46.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        changed |=
-                            widgets::axis_drag_f32(ui, theme, "X", theme.sem_x, &mut r[0], 0.1, w)
-                                .changed();
-                        changed |=
-                            widgets::axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut r[1], 0.1, w)
-                                .changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        changed |=
-                            widgets::axis_drag_f32(ui, theme, "W", theme.sem_z, &mut r[2], 0.1, w)
-                                .changed();
-                        changed |=
-                            widgets::axis_drag_f32(ui, theme, "H", theme.text_3, &mut r[3], 0.1, w)
-                                .changed();
-                    });
-                });
-                if changed {
+                if widgets::rect_editor(ui, theme, &mut r, 0.1) {
                     pending_commit = Some(json!({
                         "x": r[0],
                         "y": r[1],
@@ -720,32 +692,26 @@ pub fn draw_serialized_prop(
             });
         }
         "RectInt" => {
-            let mut x = prop.value.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let mut y = prop.value.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let mut w = prop
-                .value
-                .get("width")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32;
-            let mut h = prop
-                .value
-                .get("height")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32;
+            let mut r = [
+                prop.value.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                prop.value.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                prop.value
+                    .get("width")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                prop.value
+                    .get("height")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+            ];
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let mut changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("X").size(10.0).color(theme.sem_x));
-                    changed |= ui.add(egui::DragValue::new(&mut x).speed(1)).changed();
-                    ui.label(RichText::new("Y").size(10.0).color(theme.sem_y));
-                    changed |= ui.add(egui::DragValue::new(&mut y).speed(1)).changed();
-                    ui.label(RichText::new("W").size(10.0).color(theme.sem_z));
-                    changed |= ui.add(egui::DragValue::new(&mut w).speed(1)).changed();
-                    ui.label(RichText::new("H").size(10.0).color(theme.text_3));
-                    changed |= ui.add(egui::DragValue::new(&mut h).speed(1)).changed();
-                });
-                if changed {
-                    pending_commit = Some(json!({ "x": x, "y": y, "width": w, "height": h }));
+                if widgets::rect_int_editor(ui, theme, &mut r) {
+                    pending_commit = Some(json!({
+                        "x": r[0],
+                        "y": r[1],
+                        "width": r[2],
+                        "height": r[3],
+                    }));
                 }
             });
         }
@@ -759,7 +725,10 @@ pub fn draw_serialized_prop(
             );
             let mut changed = false;
             widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let val_w = ui.available_width().max(60.0);
                 ui.vertical(|ui| {
+                    ui.set_min_width(val_w);
+                    ui.set_max_width(val_w);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(RichText::new("Center").size(10.0).color(theme.text_3));
                     changed |= widgets::vec3_editor(ui, theme, &mut center, 0.05);
@@ -781,19 +750,15 @@ pub fn draw_serialized_prop(
             let mut sz = json_to_ivec3(sz_v);
             let mut changed = false;
             widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let val_w = ui.available_width().max(60.0);
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Pos").size(10.0).color(theme.text_3));
-                        for v in &mut pos {
-                            changed |= ui.add(egui::DragValue::new(v).speed(1)).changed();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Size").size(10.0).color(theme.text_3));
-                        for v in &mut sz {
-                            changed |= ui.add(egui::DragValue::new(v).speed(1)).changed();
-                        }
-                    });
+                    ui.set_min_width(val_w);
+                    ui.set_max_width(val_w);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(RichText::new("Position").size(10.0).color(theme.text_3));
+                    changed |= widgets::vec3_int_editor(ui, theme, &mut pos);
+                    ui.label(RichText::new("Size").size(10.0).color(theme.text_3));
+                    changed |= widgets::vec3_int_editor(ui, theme, &mut sz);
                 });
             });
             if changed {
@@ -930,13 +895,15 @@ pub fn draw_serialized_prop(
             let mut mask = prop.value.as_i64().unwrap_or(0) as i32;
             let summary = layer_mask_summary(mask, available_layers);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let val_w = ui.available_width().max(60.0);
                 egui::ComboBox::from_id_salt((
                     "prop_layermask",
                     target.id_key(),
                     &prop.property_path,
                 ))
                 .selected_text(summary)
-                .width(ui.available_width().max(90.0))
+                .width(val_w)
+                .truncate()
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(mask == 0, "Nothing").clicked() {
                         mask = 0;
@@ -1009,7 +976,9 @@ pub fn draw_serialized_prop(
             };
 
             widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let val_w = ui.available_width().max(60.0);
                 ui.horizontal(|ui| {
+                    ui.set_max_width(val_w);
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let fill = if is_missing {
                         theme.sem_err_bg
@@ -1028,20 +997,22 @@ pub fn draw_serialized_prop(
                     } else {
                         theme.border
                     };
-                    let btn_w =
-                        (ui.available_width() - if is_assigned { 44.0 } else { 24.0 }).max(60.0);
+                    let trailing_w = if is_assigned { 44.0 } else { 23.0 };
+                    let box_outer_w = (val_w - trailing_w).max(32.0);
+                    let inner_w = (box_outer_w - 14.0).max(18.0);
                     egui::Frame::NONE
                         .fill(fill)
                         .stroke(Stroke::new(1.0, stroke))
                         .corner_radius(theme.small_radius())
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.set_min_width(btn_w);
-                            ui.set_max_width(btn_w);
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.add(
                                 egui::Label::new(RichText::new(&display).size(11.0).color(fg))
                                     .truncate(),
-                            );
+                            )
+                            .on_hover_text(&display);
                         });
                     if ui
                         .add_sized(
@@ -1254,11 +1225,12 @@ pub fn draw_serialized_prop(
                     };
                     widgets::icon_widget(ui, 11.0, ico, theme.text_3);
                     ui.add(
-                        egui::Label::new(RichText::new(&label).size(11.0).color(if overridden {
+                        egui::Label::new(RichText::new(&label).size(11.5).color(if overridden {
                             theme.text
                         } else {
                             theme.text_2
                         }))
+                        .truncate()
                         .sense(Sense::click()),
                     )
                 });
@@ -1408,11 +1380,11 @@ fn draw_array_prop(
         };
         let chev = widgets::icon_widget(ui, 11.0, ico, theme.text_3).interact(Sense::click());
         let lbl_rt = if overridden {
-            RichText::new(label).size(11.0).strong().color(theme.text)
+            RichText::new(label).size(11.5).strong().color(theme.text)
         } else {
-            RichText::new(label).size(11.0).color(theme.text_2)
+            RichText::new(label).size(11.5).color(theme.text_2)
         };
-        let lbl = ui.add(egui::Label::new(lbl_rt).sense(Sense::click()));
+        let lbl = ui.add(egui::Label::new(lbl_rt).truncate().sense(Sense::click()));
         if chev.clicked() || lbl.clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_temp(fold_id, open));
@@ -1561,13 +1533,19 @@ fn draw_array_element_inline(
         Value::Bool(b) => ui.checkbox(b, "").changed(),
         Value::Number(n) => {
             if let Some(mut iv) = n.as_i64() {
-                if ui.add(egui::DragValue::new(&mut iv).speed(1)).changed() {
+                if ui
+                    .add(egui::DragValue::new(&mut iv).speed(1).clip_text(true))
+                    .changed()
+                {
                     *item = json!(iv);
                     return true;
                 }
             } else if let Some(fv) = n.as_f64() {
                 let mut f = fv as f32;
-                if ui.add(egui::DragValue::new(&mut f).speed(0.05)).changed() {
+                if ui
+                    .add(egui::DragValue::new(&mut f).speed(0.05).clip_text(true))
+                    .changed()
+                {
                     *item = json!(f);
                     return true;
                 }
@@ -1575,9 +1553,11 @@ fn draw_array_element_inline(
             false
         }
         Value::String(s) => {
+            let str_w = (ui.available_width() - 82.0).max(40.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(s)
-                    .desired_width(110.0)
+                    .desired_width(str_w)
+                    .clip_text(true)
                     .font(FontId::proportional(11.0)),
             );
             resp.lost_focus() || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
