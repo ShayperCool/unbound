@@ -57,6 +57,48 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void BakeMeshWithZeroBindposeLeavesZeroBoneContributionAtOrigin()
+        {
+            var go = new GameObject("zero bindpose bake control");
+            var bone0 = new GameObject("bone0");
+            var bone1 = new GameObject("bone1");
+            var source = Triangle();
+            var baked = new Mesh();
+            try
+            {
+                go.transform.position = new Vector3(10f, -4f, 6f);
+                bone0.transform.position = new Vector3(10f, -4f, 6f);
+                bone1.transform.position = new Vector3(25f, 12f, -8f);
+                source.boneWeights = new[]
+                {
+                    new BoneWeight { boneIndex0 = 0, weight0 = 0.25f, boneIndex1 = 1, weight1 = 0.75f },
+                    new BoneWeight { boneIndex0 = 0, weight0 = 0.25f, boneIndex1 = 1, weight1 = 0.75f },
+                    new BoneWeight { boneIndex0 = 0, weight0 = 0.25f, boneIndex1 = 1, weight1 = 0.75f },
+                };
+                // Bone 1 has an all-zero singular bindpose (as produced for a zero-scale bone).
+                source.bindposes = new[] { Matrix4x4.identity, Matrix4x4.zero };
+                var skin = go.AddComponent<SkinnedMeshRenderer>();
+                skin.sharedMesh = source;
+                skin.bones = new[] { bone0.transform, bone1.transform };
+                skin.BakeMesh(baked, false);
+                var verts = baked.vertices;
+                // Bone 0 maps each vertex to itself in renderer local space (weight 0.25); bone 1's
+                // zero bindpose must contribute 0 rather than 0.75 * worldToLocal(0).
+                Assert.InRange(Vector3.Distance(verts[0], Vector3.zero), 0f, 1e-5f);
+                Assert.InRange(Vector3.Distance(verts[1], new Vector3(0.25f, 0f, 0f)), 0f, 1e-5f);
+                Assert.InRange(Vector3.Distance(verts[2], new Vector3(0f, 0.25f, 0f)), 0f, 1e-5f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(bone0);
+                Object.DestroyImmediate(bone1);
+                Object.DestroyImmediate(source);
+                Object.DestroyImmediate(baked);
+            }
+        }
+
+        [Fact]
         public void PositionlessStreamsKeepTheirLayoutUntilPositionsAreAssigned()
         {
             var mesh = new Mesh();

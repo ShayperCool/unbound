@@ -1158,7 +1158,9 @@ impl Importer for ModelImporter {
     // 70: drop empty/0-key/out-of-span AnimationCurveNodes, apply removeConstantScaleCurves, and use rest Lcl defaults for unkeyed translation/scale axes.
     // 71: humanoid auto-mapping and extra-root settings.
     // 72: match Unity 6000.0.71f1 nodeNameCollisionStrategy (0/1, empty names, 21201 boundary), file-order mesh asset IDs, pre-scale MikkTSpace + robust tangent normalization, and 8-bit vertex-color quantization before splitting.
-    const VERSION: u32 = 73;
+    // 73: FBX Bake Axis Conversion for animations, skinning, and blend shapes; shared calculated blend-shape normals and MikkTSpace tangents; per-vertex blend-shape skinned bounds; unkeyed near-zero rest scale clamping during pivot/rotation-order conversion.
+    // 74: load FBX smoothing groups when calculating blend-shape normals with imported base normals; normalize imported blend-shape normals before delta subtraction; scope zero-scale pivot conversion to node-local pivots and collapse keyed zero-scale rotations to identity; compute smooth slopes on MotionT/MotionQ curves.
+    const VERSION: u32 = 74;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1539,14 +1541,19 @@ fn import_with(
         };
 
     let mut warnings: Vec<String> = group_warning.into_iter().chain(read_warning).collect();
+    let calc_shape_normals = settings.import_blend_shapes
+        && settings.blend_shape_normals == NormalMode::Calculate
+        && !scene.blend_deformers.is_empty();
     let fbx_smoothing = if reads_fbx_smoothing
         && (settings.normals == NormalMode::Calculate
+            || calc_shape_normals
             || scene.meshes.iter().any(|m| !m.vertex_normal.exists))
     {
         fbx_smoothing::per_mesh(
             bytes,
             &scene,
             settings.normals == NormalMode::Import,
+            calc_shape_normals,
             &mut warnings,
         )?
     } else {
@@ -2317,24 +2324,27 @@ impl<'a> Builder<'a> {
         self.pivots.push(placement);
         let parent_offset = parent.map_or(pivots::ZERO, |p| self.pivots[p as usize].offset());
         let mut scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
+        let mut rotation = unity_rotation(t.rotation);
         // When FBX pivot or rotation-order conversion runs on a node (including axis-permuting
-        // Bake Axis Conversion that changes XYZ to a non-XYZ Euler order before pivot reset),
-        // unkeyed rest scale components within 1e-6 of zero are clamped to 1.0 (matches Unity
-        // 6000.0.71f1, tests/projects/modelbakeaxis ZupRh_ZeroBone_Baked).
-        if !self.obj && self.node_converts_pivots(node, parent) {
-            let scale_animated = self.rest_scale_animated_axes(node);
-            for (k, value) in scale.iter_mut().enumerate() {
-                if !scale_animated[k] && value.abs() <= 1e-6 {
-                    *value = 1.0;
-                }
-            }
+        // Bake Axis Conversion that changes XYZ to a non-XYZ Euler order before pivot reset):
+        // - If the node has no keyed TRS curves in the rest-pose stack, near-zero rest scale
+        //   components within 1e-6 of zero are replaced with 1.0 (matches Unity 6000.0.71f1,
+        //   tests/projects/modelbakeaxis ZupRh_ZeroBone_Baked / ZupRh_ZeroBoneNoPivot_Baked).
+        // - If the node has keyed TRS curves in the rest-pose stack, conversion resamples from
+        //   the unclamped curves/defaults, so an all-zero scale stays zero and collapses the
+        //   decomposed rotation to identity (ZupRh_ZeroBoneAnim_Unbaked / ZupRh_ZeroBoneAnim_Baked).
+        if !self.obj && self.node_converts_pivots(node) {
+            let has_keys = self
+                .rest_pose
+                .is_some_and(|(stack, _)| stack_has_trs_keys(stack, node));
+            apply_pivot_zero_scale(has_keys, t.scale, &mut rotation, &mut scale);
         }
         self.model.nodes.push(ModelNode {
             name,
             parent,
             children: Vec::new(),
             position: self.position(placement.position(t, parent_offset)),
-            rotation: unity_rotation(t.rotation),
+            rotation,
             scale,
             game_object: game_object.into(),
             transform: transform.into(),
@@ -2662,6 +2672,8 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
+                let converts_pivots = !self.obj && self.node_converts_pivots(source);
+                let stack_keyed = converts_pivots && stack_has_trs_keys(stack, source);
                 // Every frame of the range; a pivoted node's position follows its rotation and
                 // scale too, so it is evaluated as placed.
                 let times = frame_times(start, end, fps);
@@ -2671,6 +2683,16 @@ impl<'a> Builder<'a> {
                 for time in times {
                     let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
                     fallback.apply(source, time, &mut t);
+                    let mut raw_rotation = unity_rotation(t.rotation);
+                    let mut raw_scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
+                    if converts_pivots {
+                        apply_pivot_zero_scale(
+                            stack_keyed,
+                            t.scale,
+                            &mut raw_rotation,
+                            &mut raw_scale,
+                        );
+                    }
                     // On the take's times until the curves are made (see `take_key_time`). One
                     // rule for every rig type. A Humanoid clip's transform keys feed the
                     // muscle conversion, whose own sample times follow the same single-precision
@@ -2691,17 +2713,13 @@ impl<'a> Builder<'a> {
                     if channels[1] {
                         rotations.push(Key {
                             time: frame_time,
-                            value: self.baked_rotation(unity_rotation(t.rotation)),
+                            value: self.baked_rotation(raw_rotation),
                         });
                     }
                     if channels[2] {
                         scales.push(Key {
                             time: frame_time,
-                            value: self.baked_scale([
-                                t.scale.x as f32,
-                                t.scale.y as f32,
-                                t.scale.z as f32,
-                            ]),
+                            value: self.baked_scale(raw_scale),
                         });
                     }
                 }
@@ -2712,7 +2730,15 @@ impl<'a> Builder<'a> {
                     let signed = take_signs
                         .entry((stack.element.element_id, index))
                         .or_default()
-                        .at(&stack.anim, source, time_begin, start, fps, self.baked_axes);
+                        .at(
+                            &stack.anim,
+                            source,
+                            time_begin,
+                            start,
+                            fps,
+                            self.baked_axes,
+                            stack_keyed,
+                        );
                     if dot(first, signed) < 0.0 {
                         for key in &mut rotations {
                             key.value = key.value.map(|v| -v);
@@ -2834,7 +2860,7 @@ impl<'a> Builder<'a> {
                 },
             };
             if let Some(node) = motion_node.filter(|_| !no_frames) {
-                floats.extend(self.motion_curves(node, &stack.anim, start, end, fps));
+                floats.extend(self.motion_curves(node, stack, start, end, fps));
             }
             // Event and parameter curve times are normalized to the range's span, its end less
             // its start (frames 1 to 31 at 30 a second: 1, where the last rotation key is at
@@ -2940,7 +2966,7 @@ impl<'a> Builder<'a> {
     fn motion_curves(
         &self,
         node: u32,
-        anim: &ufbx::Anim,
+        stack: &ufbx::AnimStack,
         start: f64,
         end: f64,
         fps: f64,
@@ -2955,16 +2981,29 @@ impl<'a> Builder<'a> {
             at = self.model.nodes[i as usize].parent;
         }
         chain.reverse();
+        let chain_pivot_state: Vec<(bool, bool)> = chain
+            .iter()
+            .map(|&i| {
+                let src = self.sources[i as usize];
+                let converts = !self.obj && self.node_converts_pivots(src);
+                (converts, converts && stack_has_trs_keys(stack, src))
+            })
+            .collect();
         let mut position: [Vec<Key<1>>; 3] = Default::default();
         let mut rotation: [Vec<Key<1>>; 4] = Default::default();
         let mut last: Option<[f32; 4]> = None;
         for time in frame_times(start, end, fps) {
             let (mut p, mut q, mut s) = ([0f32; 3], [0f32, 0.0, 0.0, 1.0], [1f32; 3]);
-            for &i in &chain {
-                let t = ufbx::evaluate_transform(anim, self.sources[i as usize], time);
+            for (&i, &(converts, keyed)) in chain.iter().zip(&chain_pivot_state) {
+                let t = ufbx::evaluate_transform(&stack.anim, self.sources[i as usize], time);
+                let mut raw_rot = unity_rotation(t.rotation);
+                let mut raw_scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
+                if converts {
+                    apply_pivot_zero_scale(keyed, t.scale, &mut raw_rot, &mut raw_scale);
+                }
                 let lp = self.baked_position(self.position(self.placed(i, &t)));
-                let lq = self.baked_rotation(unity_rotation(t.rotation));
-                let ls = self.baked_scale([t.scale.x as f32, t.scale.y as f32, t.scale.z as f32]);
+                let lq = self.baked_rotation(raw_rot);
+                let ls = self.baked_scale(raw_scale);
                 let moved = rotate(q, [lp[0] * s[0], lp[1] * s[1], lp[2] * s[2]]);
                 p = [p[0] + moved[0], p[1] + moved[1], p[2] + moved[2]];
                 q = quat_mul(q, lq);
@@ -2993,8 +3032,8 @@ impl<'a> Builder<'a> {
             path: String::new(),
             attribute,
             class_id: class::ANIMATOR,
+            slopes: curves::key_slopes(&keys, true),
             keys,
-            slopes: Vec::new(),
         };
         let [px, py, pz] = position;
         let [qx, qy, qz, qw] = rotation;
@@ -3060,8 +3099,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Whether FBX pivot or rotation-order conversion runs on `node` during import preprocessing.
-    fn node_converts_pivots(&self, node: &ufbx::Node, parent: Option<u32>) -> bool {
+    /// Whether FBX pivot or rotation-order matrix conversion runs on `node` itself during import
+    /// preprocessing (parent pivot shifts only offset a child's translation and do not run matrix
+    /// conversion on the child).
+    fn node_converts_pivots(&self, node: &ufbx::Node) -> bool {
         if node.is_root {
             return false;
         }
@@ -3079,32 +3120,11 @@ impl<'a> Builder<'a> {
                 p.value_vec4.x != 0.0 || p.value_vec4.y != 0.0 || p.value_vec4.z != 0.0
             })
         };
-        let has_pivots = has_vec("RotationPivot")
+        has_vec("RotationPivot")
             || has_vec("ScalingPivot")
             || has_vec("RotationOffset")
             || has_vec("ScalingOffset")
-            || (rotation_active && (has_vec("PreRotation") || has_vec("PostRotation")));
-        has_pivots || parent.is_some_and(|p| self.pivots[p as usize].shifts_children())
-    }
-
-    /// Per-axis flags indicating whether `node`'s `Lcl Scaling` has a keyed curve in the rest-pose
-    /// animation stack.
-    fn rest_scale_animated_axes(&self, node: &ufbx::Node) -> [bool; 3] {
-        let Some((stack, _)) = self.rest_pose else {
-            return [false; 3];
-        };
-        let mut animated = [false; 3];
-        for layer in stack.layers.iter() {
-            let Some(anim_prop) = ufbx::find_anim_prop(layer, &node.element, "Lcl Scaling") else {
-                continue;
-            };
-            for (k, curve) in anim_prop.anim_value.curves.iter().enumerate() {
-                if curve.as_deref().is_some_and(|c| !c.keyframes.is_empty()) {
-                    animated[k] = true;
-                }
-            }
-        }
-        animated
+            || (rotation_active && (has_vec("PreRotation") || has_vec("PostRotation")))
     }
 
     /// Renderers and meshes, once all nodes exist (bones may come after the mesh node).
@@ -4273,13 +4293,27 @@ impl<'a> Builder<'a> {
                 let normals: Vec<[f32; 3]> = match settings.blend_shape_normals {
                     _ if !with_normals => Vec::new(),
                     NormalMode::None => Vec::new(),
-                    NormalMode::Import => control_points
-                        .iter()
-                        .map(|&cp| {
-                            let n = normal_offsets[cp as usize];
-                            [-n[0] as f32, n[1] as f32, n[2] as f32]
-                        })
-                        .collect(),
+                    NormalMode::Import => {
+                        shaped_wedge_normals = wedges
+                            .iter()
+                            .enumerate()
+                            .map(|(i, w)| {
+                                let base_n = base_wedge_normals[i];
+                                let dn = normal_offsets[mesh.vertex_indices[w.corner] as usize];
+                                normals::normalize_robust([
+                                    base_n[0] - dn[0] as f32,
+                                    base_n[1] + dn[1] as f32,
+                                    base_n[2] + dn[2] as f32,
+                                ])
+                            })
+                            .collect();
+                        wedge_normal_deltas(
+                            &shaped_wedge_normals,
+                            vertex_wedge,
+                            &out.normals,
+                            inverse_scale,
+                        )
+                    }
                     NormalMode::Calculate => {
                         shaped_file_positions = points
                             .iter()
@@ -4305,21 +4339,12 @@ impl<'a> Builder<'a> {
                             settings.normal_smoothing_angle,
                             smoothing,
                         );
-                        let mut deltas = vec![[0f32; 3]; out.positions.len()];
-                        for (v, &wi) in vertex_wedge.iter().enumerate() {
-                            if wi == usize::MAX {
-                                continue;
-                            }
-                            let sn =
-                                normals::transform_normal(shaped_wedge_normals[wi], inverse_scale);
-                            let base_normal = out.normals[v];
-                            deltas[v] = [
-                                sn[0] - base_normal[0],
-                                sn[1] - base_normal[1],
-                                sn[2] - base_normal[2],
-                            ];
-                        }
-                        deltas
+                        wedge_normal_deltas(
+                            &shaped_wedge_normals,
+                            vertex_wedge,
+                            &out.normals,
+                            inverse_scale,
+                        )
                     }
                 };
                 // Blend shape tangents are computed only when the frame has normals (matches
@@ -4348,31 +4373,9 @@ impl<'a> Builder<'a> {
                             })
                             .collect()
                     };
-                    let shaped_normals: std::borrow::Cow<[[f32; 3]]> = if !shaped_wedge_normals
-                        .is_empty()
-                    {
-                        std::borrow::Cow::Borrowed(&shaped_wedge_normals)
-                    } else {
-                        wedges
-                            .iter()
-                            .enumerate()
-                            .map(|(i, w)| {
-                                let base_n = base_wedge_normals[i];
-                                let dn = normal_offsets[mesh.vertex_indices[w.corner] as usize];
-                                let v = [
-                                    base_n[0] - dn[0] as f32,
-                                    base_n[1] + dn[1] as f32,
-                                    base_n[2] + dn[2] as f32,
-                                ];
-                                let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-20);
-                                [v[0] / l, v[1] / l, v[2] / l]
-                            })
-                            .collect::<Vec<_>>()
-                            .into()
-                    };
                     let shaped = tangent_space::face_tangents(
                         &shaped_positions,
-                        &shaped_normals,
+                        &shaped_wedge_normals,
                         wedge_uv0,
                         face_start,
                     );
@@ -4868,12 +4871,89 @@ fn take_rotation(
     node: &ufbx::Node,
     time: f64,
     baked_axes: Option<axes::StaticAxes>,
+    collapse_zero_scale: bool,
 ) -> [f32; 4] {
-    let q = unity_rotation(ufbx::evaluate_transform(anim, node, time).rotation);
+    let t = ufbx::evaluate_transform(anim, node, time);
+    let q = if collapse_zero_scale && is_zero_scale(t.scale) {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        unity_rotation(t.rotation)
+    };
     match baked_axes {
         Some(conv) => axes::normalize_quat(conv.baked_rotation(q)),
         None => q,
     }
+}
+
+/// Whether `node` has at least one keyed `Lcl Translation`, `Lcl Rotation`, or `Lcl Scaling`
+/// curve in `stack`.
+fn stack_has_trs_keys(stack: &ufbx::AnimStack, node: &ufbx::Node) -> bool {
+    for layer in stack.layers.iter() {
+        for prop in ["Lcl Translation", "Lcl Rotation", "Lcl Scaling"] {
+            if let Some(anim_prop) = ufbx::find_anim_prop(layer, &node.element, prop)
+                && anim_prop
+                    .anim_value
+                    .curves
+                    .iter()
+                    .any(|c| c.as_deref().is_some_and(|c| !c.keyframes.is_empty()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether all three scale components are within 1e-6 of zero (a singular zero linear matrix).
+fn is_zero_scale(s: ufbx::Vec3) -> bool {
+    s.x.abs() <= 1e-6 && s.y.abs() <= 1e-6 && s.z.abs() <= 1e-6
+}
+
+/// Applies Unity 6000.0.71f1's zero-scale pivot/rotation-order conversion behavior:
+/// unkeyed nodes replace near-zero rest scale components (`|s| <= 1e-6`) with `1.0`;
+/// nodes with keyed TRS curves keep the unclamped scale and collapse rotation to identity
+/// when all three scale components are zero (`tests/projects/modelbakeaxis`).
+fn apply_pivot_zero_scale(
+    stack_keyed: bool,
+    source_scale: ufbx::Vec3,
+    rotation: &mut [f32; 4],
+    scale: &mut [f32; 3],
+) {
+    if stack_keyed {
+        if is_zero_scale(source_scale) {
+            *rotation = [0.0, 0.0, 0.0, 1.0];
+        }
+    } else {
+        for value in scale.iter_mut() {
+            if value.abs() <= 1e-6 {
+                *value = 1.0;
+            }
+        }
+    }
+}
+
+/// Transforms per-wedge shaped normals by `inverse_scale` and subtracts `base_normals` per split
+/// output vertex.
+fn wedge_normal_deltas(
+    shaped_wedge_normals: &[[f32; 3]],
+    vertex_wedge: &[usize],
+    base_normals: &[[f32; 3]],
+    inverse_scale: [f32; 3],
+) -> Vec<[f32; 3]> {
+    let mut deltas = vec![[0f32; 3]; base_normals.len()];
+    for (v, &wi) in vertex_wedge.iter().enumerate() {
+        if wi == usize::MAX {
+            continue;
+        }
+        let sn = normals::transform_normal(shaped_wedge_normals[wi], inverse_scale);
+        let base_normal = base_normals[v];
+        deltas[v] = [
+            sn[0] - base_normal[0],
+            sn[1] - base_normal[1],
+            sn[2] - base_normal[2],
+        ];
+    }
+    deltas
 }
 
 /// A ufbx rotation in Unity's axes (the X reflection), with the sign ufbx gives it.
@@ -4925,6 +5005,7 @@ impl TakeSigns {
         time: f64,
         fps: f64,
         baked_axes: Option<axes::StaticAxes>,
+        collapse_zero_scale: bool,
     ) -> [f32; 4] {
         let towards = |q: [f32; 4], previous: [f32; 4]| {
             if dot(q, previous) < 0.0 {
@@ -4934,7 +5015,7 @@ impl TakeSigns {
             }
         };
         if self.negated.is_empty() {
-            let raw = take_rotation(anim, node, begin, baked_axes);
+            let raw = take_rotation(anim, node, begin, baked_axes, collapse_zero_scale);
             self.last = importer_sign(raw);
             self.negated.push(self.last != raw);
         }
@@ -4946,17 +5027,27 @@ impl TakeSigns {
                 node,
                 Self::frame_time(begin, fps, self.negated.len()),
                 baked_axes,
+                collapse_zero_scale,
             );
             self.last = towards(raw, self.last);
             self.negated.push(self.last != raw);
         }
-        let raw = take_rotation(anim, node, Self::frame_time(begin, fps, frame), baked_axes);
+        let raw = take_rotation(
+            anim,
+            node,
+            Self::frame_time(begin, fps, frame),
+            baked_axes,
+            collapse_zero_scale,
+        );
         let signed = if self.negated[frame] {
             raw.map(|v| -v)
         } else {
             raw
         };
-        towards(take_rotation(anim, node, time, baked_axes), signed)
+        towards(
+            take_rotation(anim, node, time, baked_axes, collapse_zero_scale),
+            signed,
+        )
     }
 }
 

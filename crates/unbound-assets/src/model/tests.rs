@@ -1275,17 +1275,49 @@ fn baked_axis_conversion_imports_deformers_and_animation() {
             .is_empty()
     );
 
+    // Imported blend shape normals (blendShapeNormalImportMode=Import) normalize base + delta
+    // before subtracting the base normal (matches Unity 6000.0.71f1, tests/projects/modelbakeaxis).
+    let shape_import = load_probe("ZupRh_ShapeImport_Baked");
+    let si_mesh = &shape_import.meshes[0];
+    let si_frame0 = &si_mesh.blend_shapes[0].frames[0];
+    assert_eq!(si_frame0.normals.len(), si_mesh.normals.len());
+    for (b, d) in si_mesh.normals.iter().zip(&si_frame0.normals) {
+        let s = [b[0] + d[0], b[1] + d[1], b[2] + d[2]];
+        let len = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "shaped normal not unit: {s:?}");
+    }
+
     // Under axis-permuting Bake Axis Conversion (Z-up -> Y-up), rotation-order/pivot conversion
-    // replaces unkeyed near-zero rest scale components with 1.0, so Tip has unit scale and a
-    // non-zero bind pose (matches Unity 6000.0.71f1, tests/projects/modelbakeaxis).
-    let zero_bone = load_probe("ZupRh_ZeroBone_Baked");
-    let tip = zero_bone
-        .nodes
-        .iter()
-        .find(|n| n.name == "Tip")
-        .expect("Tip node");
-    assert_eq!(tip.scale, [1.0, 1.0, 1.0]);
-    assert_ne!(zero_bone.meshes[0].bind_poses[2], [0.0; 16]);
+    // replaces unkeyed near-zero rest scale components with 1.0 when the node has no keyed TRS
+    // curves, whereas an unbaked node without its own pivots keeps [0, 0, 0] even under a pivoted
+    // parent, and a pivoted/converted node WITH keyed TRS curves keeps [0, 0, 0] and collapses
+    // rotation to identity (matches Unity 6000.0.71f1, tests/projects/modelbakeaxis).
+    fn find_tip(m: &ImportedModel) -> &ModelNode {
+        m.nodes.iter().find(|n| n.name == "Tip").expect("Tip node")
+    }
+    let zero_baked = load_probe("ZupRh_ZeroBone_Baked");
+    assert_eq!(find_tip(&zero_baked).scale, [1.0, 1.0, 1.0]);
+    assert_ne!(zero_baked.meshes[0].bind_poses[2], [0.0; 16]);
+
+    let zero_unbaked = load_probe("ZupRh_ZeroBone_Unbaked");
+    assert_eq!(find_tip(&zero_unbaked).scale, [0.0, 0.0, 0.0]);
+    assert_eq!(zero_unbaked.meshes[0].bind_poses[2], [0.0; 16]);
+
+    let zero_nopivot_baked = load_probe("ZupRh_ZeroBoneNoPivot_Baked");
+    assert_eq!(find_tip(&zero_nopivot_baked).scale, [1.0, 1.0, 1.0]);
+    assert_ne!(zero_nopivot_baked.meshes[0].bind_poses[2], [0.0; 16]);
+
+    let zero_nopivot_unbaked = load_probe("ZupRh_ZeroBoneNoPivot_Unbaked");
+    assert_eq!(find_tip(&zero_nopivot_unbaked).scale, [0.0, 0.0, 0.0]);
+    assert_eq!(zero_nopivot_unbaked.meshes[0].bind_poses[2], [0.0; 16]);
+
+    for anim_name in ["ZupRh_ZeroBoneAnim_Unbaked", "ZupRh_ZeroBoneAnim_Baked"] {
+        let zero_anim = load_probe(anim_name);
+        let tip = find_tip(&zero_anim);
+        assert_eq!(tip.scale, [0.0, 0.0, 0.0], "{anim_name}");
+        assert_eq!(tip.rotation, [0.0, 0.0, 0.0, 1.0], "{anim_name}");
+        assert_eq!(zero_anim.meshes[0].bind_poses[2], [0.0; 16], "{anim_name}");
+    }
 }
 
 /// Take spans and clip ends as the importer derives them (tests/projects/modelimport
@@ -3628,4 +3660,100 @@ Connections:  {
     );
     // 4 control points + 1 split at vertex 2 = 5 vertices (would be 6 without Color32 quantization).
     assert_eq!(model.meshes[0].positions.len(), 5);
+}
+
+#[test]
+fn calculated_blend_shape_normals_honor_fbx_smoothing_groups_with_imported_base_normals() {
+    // Two triangles folded at ~90 degrees sharing vertices 0 and 2, with authored base vertex
+    // normals AND LayerElementSmoothing putting both faces in smoothing group 1.
+    // With normalImportMode=Import (0), blendShapeNormalImportMode=Calculate (1), and
+    // normalSmoothingSource=FromSmoothingGroups (1), the calculated blend shape normals must
+    // smooth across the shared edge (matching group 1) instead of falling back to hard faces.
+    let fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+Objects:  {
+	Geometry: 100, "Geometry::Fold", "Mesh" {
+		Vertices: *12 { a: 0,0,0, 1,0,0, 0,1,0, 0,0,1 }
+		PolygonVertexIndex: *6 { a: 0,1,-3, 0,2,-4 }
+		LayerElementNormal: 0 {
+			Version: 101
+			Name: ""
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "Direct"
+			Normals: *18 {
+				a: 0,0,1, 0,0,1, 0,0,1,
+				   1,0,0, 1,0,0, 1,0,0
+			}
+		}
+		LayerElementSmoothing: 0 {
+			Version: 102
+			Name: ""
+			MappingInformationType: "ByPolygon"
+			ReferenceInformationType: "Direct"
+			Smoothing: *2 { a: 1,1 }
+		}
+		Layer: 0 {
+			Version: 100
+			LayerElement: { Type: "LayerElementNormal" TypedIndex: 0 }
+			LayerElement: { Type: "LayerElementSmoothing" TypedIndex: 0 }
+		}
+	}
+	Deformer: 450, "Deformer::BlendShape", "BlendShape" { Version: 100 }
+	Deformer: 451, "SubDeformer::Lift", "BlendShapeChannel" {
+		Version: 100
+		DeformPercent: 0
+		FullWeights: *1 { a: 100 }
+	}
+	Geometry: 452, "Geometry::LiftShape", "Shape" {
+		Version: 100
+		Indexes: *1 { a: 3 }
+		Vertices: *3 { a: 0,0,0.5 }
+	}
+	Model: 200, "Model::Fold", "Mesh" { Version: 232 }
+}
+Connections:  {
+	C: "OO",200,0
+	C: "OO",100,200
+	C: "OO",450,100
+	C: "OO",451,450
+	C: "OO",452,451
+}
+"#;
+    let model = import_fbx_text(
+        "Fold.fbx",
+        fbx,
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    importBlendShapes: 1\n  tangentSpace:\n    normalImportMode: 0\n    blendShapeNormalImportMode: 1\n    normalSmoothingSource: 1\n    normalCalculationMode: 4\n    tangentImportMode: 2\n",
+    );
+    let mesh = &model.meshes[0];
+    let frame = &mesh.blend_shapes[0].frames[0];
+    assert_eq!(frame.normals.len(), mesh.positions.len());
+    // Vertices at control point 0 (origin) belong to both faces; because both faces share
+    // smoothing group 1, the shaped normal at origin is averaged across both faces (non-zero
+    // components on both X and Z) instead of being flat-shaded per face.
+    let origin_shaped: Vec<[f32; 3]> = mesh
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0].abs() < 1e-5 && p[1].abs() < 1e-5 && p[2].abs() < 1e-5)
+        .map(|(i, _)| {
+            [
+                mesh.normals[i][0] + frame.normals[i][0],
+                mesh.normals[i][1] + frame.normals[i][1],
+                mesh.normals[i][2] + frame.normals[i][2],
+            ]
+        })
+        .collect();
+    assert_eq!(origin_shaped.len(), 2);
+    for n in &origin_shaped {
+        assert!(
+            n[0].abs() > 0.3 && n[2].abs() > 0.3,
+            "expected smooth blend-shape normal across smoothing group 1, got {n:?}"
+        );
+    }
+    for c in 0..3 {
+        assert!(
+            (origin_shaped[0][c] - origin_shaped[1][c]).abs() < 1e-5,
+            "shared smooth-group edge vertices should share shaped normal: {origin_shaped:?}"
+        );
+    }
 }

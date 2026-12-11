@@ -146,11 +146,15 @@ impl StaticAxes {
     }
 }
 
-/// Normalizes a quaternion cast from f64 to f32 when non-zero.
+/// Normalizes a quaternion cast from f64 to f32 when finite and non-zero.
 pub(super) fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
     let [x, y, z, w] = q;
     let norm = ((x * x + y * y) + (z * z + w * w)).sqrt();
-    if norm > 0.0 { q.map(|v| v / norm) } else { q }
+    if norm > 0.0 && norm.is_finite() {
+        q.map(|v| v / norm)
+    } else {
+        q
+    }
 }
 
 /// The f64 source quaternion can round to a non-unit f32 quaternion. Unity's

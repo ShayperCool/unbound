@@ -856,6 +856,23 @@ namespace UnityEngine
         /// any matrix, fallback, or bone count differs bit-for-bit from the cached skin.</summary>
         bool UpdateBoneMatrices(Mesh mesh, bool rooted, ref SkinCacheState cache)
         {
+            Matrix4x4 toRoot = default, normalToRoot = default;
+            if (rooted)
+            {
+                var root = SkinRoot;
+                toRoot = root.worldToLocalMatrix;
+                normalToRoot = root.localToWorldMatrix.transpose;
+            }
+            return UpdateBoneMatricesInto(mesh, rooted, toRoot, normalToRoot, ref cache);
+        }
+
+        /// <summary>Computes bone skin matrices into <paramref name="cache"/> in world space
+        /// (<paramref name="applyTarget"/> false) or transformed into a custom target space
+        /// (<paramref name="toTarget"/> / <paramref name="normalToTarget"/>).</summary>
+        bool UpdateBoneMatricesInto(
+            Mesh mesh, bool applyTarget, in Matrix4x4 toTarget, in Matrix4x4 normalToTarget,
+            ref SkinCacheState cache)
+        {
             var bindposes = mesh.BindposeData.AsSpan();
             var skeleton = m_Bones.Length == 0 ? SkeletonSkin() : null;
             int boneCount = Math.Min(skeleton != null ? m_SkinNodes.Length : m_Bones.Length, bindposes.Length);
@@ -865,7 +882,7 @@ namespace UnityEngine
                 cache.Matrices = boneCount == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[boneCount];
                 changed = true;
             }
-            if (rooted && (cache.NormalMatrices == null || cache.NormalMatrices.Length < boneCount))
+            if (applyTarget && (cache.NormalMatrices == null || cache.NormalMatrices.Length < boneCount))
             {
                 cache.NormalMatrices = boneCount == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[boneCount];
                 changed = true;
@@ -873,21 +890,16 @@ namespace UnityEngine
             var matrices = cache.Matrices;
             var normalMatrices = cache.NormalMatrices;
 
-            // Into world space; rooted (the pass's skin once its buffer is asked for), into the root bone's space
-            // (tests/projects/vfx skinned/*/buffer): positions and tangents by the root's
-            // inverse, normals by its transpose, which keeps their lighting under a non-uniform
-            // scale (tests/projects/renderapi skinNormal.*). Each bone's world skin matrix is made
-            // first, then taken into the root's space.
+            // Into world space; or into the root bone's / BakeMesh target space (tests/projects/vfx
+            // skinned/*/buffer, renderapi skinNormal.*, modelbakeaxis ZupRh_ZeroBoneNoPivot_Unbaked):
+            // each bone's world skin matrix is made first, then multiplied by the target space so
+            // singular zero bindposes stay zero instead of picking up the target's translation.
             var rendererToWorld = transform.localToWorldMatrix;
-            Matrix4x4 toRoot = default, normalToRoot = default;
             Matrix4x4 fallback, normalFallback;
-            if (rooted)
+            if (applyTarget)
             {
-                var root = SkinRoot;
-                toRoot = root.worldToLocalMatrix;
-                normalToRoot = root.localToWorldMatrix.transpose;
-                normalFallback = normalToRoot * rendererToWorld;
-                fallback = toRoot * rendererToWorld;
+                normalFallback = normalToTarget * rendererToWorld;
+                fallback = toTarget * rendererToWorld;
             }
             else
             {
@@ -897,7 +909,7 @@ namespace UnityEngine
 
             if (!changed)
             {
-                if (!MatrixBitEquals(cache.Fallback, fallback) || (rooted && !MatrixBitEquals(cache.NormalFallback, normalFallback)))
+                if (!MatrixBitEquals(cache.Fallback, fallback) || (applyTarget && !MatrixBitEquals(cache.NormalFallback, normalFallback)))
                     changed = true;
             }
             cache.Fallback = fallback;
@@ -911,7 +923,7 @@ namespace UnityEngine
                 var toWorld = m_SkinRoot > 0 ? rendererToWorld * skeleton.Global(m_SkinRoot).inverseDoublePrecision : rendererToWorld;
                 if (SkinningNative.TryAssembleBoneMatricesFromSkeleton(
                     skeleton.GlobalMatrices(), m_SkinNodes, bindposes, boneCount,
-                    toWorld, rendererToWorld, rooted, toRoot, normalToRoot,
+                    toWorld, rendererToWorld, applyTarget, toTarget, normalToTarget,
                     matrices, normalMatrices, !changed, out bool nativeChanged))
                 {
                     return changed || nativeChanged;
@@ -920,12 +932,12 @@ namespace UnityEngine
                 {
                     int node = m_SkinNodes[b];
                     var world = (node >= 0 ? toWorld * skeleton.Global(node) : rendererToWorld) * bindposes[b];
-                    var next = rooted ? toRoot * world : world;
+                    var next = applyTarget ? toTarget * world : world;
                     if (!changed && !MatrixBitEquals(matrices[b], next)) changed = true;
                     matrices[b] = next;
-                    if (rooted)
+                    if (applyTarget)
                     {
-                        var nextNorm = normalToRoot * world;
+                        var nextNorm = normalToTarget * world;
                         if (!changed && !MatrixBitEquals(normalMatrices[b], nextNorm)) changed = true;
                         normalMatrices[b] = nextNorm;
                     }
@@ -945,7 +957,7 @@ namespace UnityEngine
                     }
                     if (SkinningNative.TryAssembleBoneMatricesFromTransforms(
                         m_NativeBoneRefs, bindposes, boneCount,
-                        rendererToWorld, rooted, toRoot, normalToRoot,
+                        rendererToWorld, applyTarget, toTarget, normalToTarget,
                         Compat.TransformLocalPoseMatrixMeasured,
                         matrices, normalMatrices, !changed, out bool nativeChanged))
                     {
@@ -956,12 +968,12 @@ namespace UnityEngine
                 {
                     var bone = m_Bones[b];
                     var world = (bone != null ? bone.localToWorldMatrix : rendererToWorld) * bindposes[b];
-                    var next = rooted ? toRoot * world : world;
+                    var next = applyTarget ? toTarget * world : world;
                     if (!changed && !MatrixBitEquals(matrices[b], next)) changed = true;
                     matrices[b] = next;
-                    if (rooted)
+                    if (applyTarget)
                     {
-                        var nextNorm = normalToRoot * world;
+                        var nextNorm = normalToTarget * world;
                         if (!changed && !MatrixBitEquals(normalMatrices[b], nextNorm)) changed = true;
                         normalMatrices[b] = nextNorm;
                     }
@@ -1822,6 +1834,8 @@ namespace UnityEngine
 
         public void BakeMesh(Mesh mesh) => BakeMesh(mesh, false);
 
+        ManagedBlendShapeTerm[] m_BakeBlendTerms;
+
         /// <summary>The current pose in the renderer's space (with its scale only when asked).</summary>
         public unsafe void BakeMesh(Mesh mesh, bool useScale)
         {
@@ -1830,11 +1844,15 @@ namespace UnityEngine
             if (m_Mesh == null) return;
             var t = transform;
             var toLocal = useScale ? t.worldToLocalMatrix : Matrix4x4.TRS(t.position, t.rotation, Vector3.one).inverseDoublePrecision;
-            bool skinned = IsSkinned;
-            var source = skinned || HasShapes ? Deform(now: true) : m_Mesh;
+            if (IsSkinned)
+            {
+                BakeSkinnedMesh(mesh, toLocal);
+                return;
+            }
+            var source = HasShapes ? Deform(now: true) : m_Mesh;
             source.EnsureModelLoaded();
             m_Mesh.EnsureModelLoaded();
-            var fromSource = skinned ? toLocal : (useScale ? Matrix4x4.identity : Matrix4x4.Scale(t.lossyScale));
+            var fromSource = useScale ? Matrix4x4.identity : Matrix4x4.Scale(t.lossyScale);
 
             if (ReferenceEquals(mesh, m_Mesh) || ReferenceEquals(mesh, source))
             {
@@ -1907,6 +1925,110 @@ namespace UnityEngine
             mesh.CopyUV0ForBake(m_Mesh);
             mesh.CopyColorsForBake(m_Mesh);
             mesh.CopyTriangleSubMeshesForBake(m_Mesh);
+        }
+
+        void BakeSkinnedMesh(Mesh mesh, in Matrix4x4 toLocal)
+        {
+            var srcMesh = m_Mesh;
+            srcMesh.EnsureModelLoaded();
+            FitWeights();
+            var blendWeights = CollectionsMarshal.AsSpan(m_BlendShapeWeights);
+            bool clampWeights = srcMesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
+            int maxBones = MaxBones;
+
+            // Assemble bone matrices directly in the renderer's bake space (toLocal * boneWorld * bindpose),
+            // matching Unity's BakeMesh (including singular zero bindposes staying zero instead of picking
+            // up toLocal's translation). Leave m_NowSkinCache invalid so world-space Deform(now: true)
+            // never reuses bake-space matrices.
+            m_NowFrame = -1;
+            m_NowSkinCache.Valid = false;
+            UpdateBoneMatricesInto(srcMesh, applyTarget: true, toLocal, toLocal, ref m_NowSkinCache);
+            m_NowSkinCache.Valid = false;
+
+            var srcPositions = srcMesh.m_Vertices;
+            int count = srcPositions.Length;
+            var srcNormals = count > 0 && srcMesh.m_Normals != null && srcMesh.m_Normals.Length == count ? srcMesh.m_Normals : null;
+            var srcTangents = count > 0 && srcMesh.m_Tangents != null && srcMesh.m_Tangents.Length == count ? srcMesh.m_Tangents : null;
+
+            if (ReferenceEquals(mesh, srcMesh))
+            {
+                var dstVerts = new Vector3[count];
+                var dstNorms = srcNormals != null ? new Vector3[count] : null;
+                var dstTans = srcTangents != null ? new Vector4[count] : null;
+                var bounds = SkinBakeTarget(srcMesh, blendWeights, clampWeights, maxBones,
+                    srcPositions, dstVerts, srcNormals, dstNorms, srcTangents, dstTans);
+                var uv = srcMesh.uv;
+                var colors = srcMesh.colors;
+                int subCount = srcMesh.subMeshCount;
+                var tris = new int[subCount][];
+                for (int s = 0; s < subCount; s++)
+                    tris[s] = srcMesh.GetTopology(s) == MeshTopology.Triangles ? srcMesh.GetTriangles(s) : Array.Empty<int>();
+                mesh.Clear();
+                mesh.AdoptDeformedGeometry(dstVerts, dstNorms, dstTans, bounds);
+                mesh.uv = uv;
+                mesh.colors = colors;
+                mesh.subMeshCount = subCount;
+                for (int s = 0; s < subCount; s++) mesh.SetTriangles(tris[s], s);
+                return;
+            }
+
+            mesh.Clear();
+            var bakedVerts = mesh.PrepareBakeVertices(count);
+            bool keepZeroNorms = srcNormals == null && mesh.m_Normals != null;
+            bool keepZeroTans = srcTangents == null && mesh.m_Tangents != null;
+            var bakedNorms = srcNormals != null || keepZeroNorms ? mesh.PrepareBakeNormals(count) : null;
+            var bakedTans = srcTangents != null || keepZeroTans ? mesh.PrepareBakeTangents(count) : null;
+            if (keepZeroNorms) Array.Clear(bakedNorms);
+            if (keepZeroTans) Array.Clear(bakedTans);
+
+            var bakedBounds = count > 0
+                ? SkinBakeTarget(srcMesh, blendWeights, clampWeights, maxBones,
+                    srcPositions, bakedVerts, srcNormals, srcNormals != null ? bakedNorms : null,
+                    srcTangents, srcTangents != null ? bakedTans : null)
+                : default;
+            mesh.AdoptDeformedGeometry(bakedVerts, bakedNorms, bakedTans, bakedBounds);
+            mesh.CopyUV0ForBake(srcMesh);
+            mesh.CopyColorsForBake(srcMesh);
+            mesh.CopyTriangleSubMeshesForBake(srcMesh);
+        }
+
+        Bounds SkinBakeTarget(
+            Mesh srcMesh, ReadOnlySpan<float> blendWeights, bool clampWeights, int maxBones,
+            Vector3[] srcPositions, Vector3[] dstPositions,
+            Vector3[] srcNormals, Vector3[] dstNormals,
+            Vector4[] srcTangents, Vector4[] dstTangents)
+        {
+            var matrices = m_NowSkinCache.Matrices;
+            int boneCount = m_NowSkinCache.BoneCount;
+            var fallback = m_NowSkinCache.Fallback;
+            if (SkinningNative.Enabled)
+            {
+                int blendTermCount = srcMesh.blendShapeCount > 0
+                    ? srcMesh.ResolveBlendShapeTerms(blendWeights, srcPositions.Length, clampWeights, ref m_BakeBlendTerms)
+                    : 0;
+                var varWeights = srcMesh.VariableSkinningWeights;
+                var fixedWeights = varWeights == null ? srcMesh.FixedSkinningWeights : null;
+                if (SkinningNative.TrySkinMesh(
+                    srcPositions.Length, true, true,
+                    srcPositions, dstPositions, srcNormals, dstNormals, srcTangents, dstTangents,
+                    fixedWeights, varWeights,
+                    matrices, matrices, boneCount, fallback, fallback, maxBones,
+                    m_BakeBlendTerms, blendTermCount, out var bounds))
+                {
+                    return bounds;
+                }
+            }
+            if (srcMesh.HasActiveBlendShapes(blendWeights))
+            {
+                Array.Copy(srcPositions, dstPositions, srcPositions.Length);
+                if (srcNormals != null && dstNormals != null) Array.Copy(srcNormals, dstNormals, srcPositions.Length);
+                if (srcTangents != null && dstTangents != null) Array.Copy(srcTangents, dstTangents, srcPositions.Length);
+                srcMesh.AddBlendShapes(blendWeights, dstPositions, dstNormals, dstTangents);
+                return SkinVertices(srcMesh, dstPositions, dstPositions, dstNormals, dstNormals, dstTangents, dstTangents,
+                    matrices, matrices, boneCount, fallback, fallback, maxBones);
+            }
+            return SkinVertices(srcMesh, srcPositions, dstPositions, srcNormals, dstNormals, srcTangents, dstTangents,
+                matrices, matrices, boneCount, fallback, fallback, maxBones);
         }
 
         void BakeMeshAliased(Mesh mesh, Mesh source, Matrix4x4 fromSource)

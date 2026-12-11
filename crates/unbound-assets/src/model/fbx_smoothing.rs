@@ -374,15 +374,25 @@ fn dom_layers(root: &ufbx::DomNode) -> Vec<*const ufbx::DomNode> {
 }
 
 /// Each mesh's smoothing group mask per face corner (`mesh.vertex_indices` order), or `None`
-/// without smoothing; meshes whose normals are imported (or that have no triangles) are skipped.
+/// without smoothing; meshes whose normals are imported and do not calculate blend-shape normals
+/// (or that have no triangles) are skipped.
 pub fn per_mesh(
     bytes: &[u8],
     scene: &ufbx::Scene,
     import_normals: bool,
+    calc_shape_normals: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Option<Vec<u32>>>> {
-    let wanted =
-        |m: &ufbx::Mesh| m.num_triangles > 0 && !(import_normals && m.vertex_normal.exists);
+    let has_blend_shapes = |m: &ufbx::Mesh| {
+        m.blend_deformers
+            .iter()
+            .any(|d| d.channels.iter().any(|c| !c.keyframes.is_empty()))
+    };
+    let wanted = |m: &ufbx::Mesh| {
+        m.num_triangles > 0
+            && (!(import_normals && m.vertex_normal.exists)
+                || (calc_shape_normals && has_blend_shapes(m)))
+    };
     let layers: Vec<Option<&ufbx::DomNode>> = scene
         .meshes
         .iter()
@@ -755,7 +765,7 @@ mod tests {
     fn load(bytes: &[u8]) -> (Vec<u32>, Vec<String>) {
         let scene = scene(bytes);
         let mut warnings = Vec::new();
-        let corners = per_mesh(bytes, &scene, false, &mut warnings)
+        let corners = per_mesh(bytes, &scene, false, false, &mut warnings)
             .unwrap()
             .remove(0)
             .unwrap();
@@ -820,7 +830,7 @@ mod tests {
         assert!(load(&fixture("GroupsAllZero")).0.iter().all(|&g| g == 0));
         let bytes = fixture("GroupsPoints");
         let scene = scene(&bytes);
-        let corners = per_mesh(&bytes, &scene, false, &mut Vec::new())
+        let corners = per_mesh(&bytes, &scene, false, false, &mut Vec::new())
             .unwrap()
             .remove(0)
             .unwrap();
@@ -936,6 +946,6 @@ Objects: {
 Connections: { C: "OO",1,2 }
 "#;
         let scene = scene(bytes);
-        assert!(per_mesh(bytes, &scene, false, &mut Vec::new()).unwrap()[0].is_none());
+        assert!(per_mesh(bytes, &scene, false, false, &mut Vec::new()).unwrap()[0].is_none());
     }
 }
