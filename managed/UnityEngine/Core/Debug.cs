@@ -409,9 +409,12 @@ namespace Unbound.Runtime
                 return;
             }
             // The Editor has no such messages: the game's log handlers (in-game consoles, crash
-            // reporting) do not see them, only Unbound's console does.
+            // reporting) and Editor Console entries do not see them, only Unbound's console does.
             if (exception != null || message == null || !message.StartsWith(DiagnosticPrefix, StringComparison.Ordinal))
+            {
+                UnityEditor.LogEntries.Record(type, message, stackTrace, context);
                 UnityEngine.Application.Internal_InvokeLogCallbacks(message, stackTrace, type);
+            }
             Native.Log((int)type, text);
             ConsoleLog.Append(text);
         }
