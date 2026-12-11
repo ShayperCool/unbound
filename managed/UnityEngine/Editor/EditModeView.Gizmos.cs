@@ -57,16 +57,16 @@ namespace Unbound.Runtime
         const float PlaneHandleMax = 0.48f;
         const int RingSegments = 48;
 
-        static readonly Color s_GizmoRed = new Color(0.95f, 0.22f, 0.22f, 1.0f);
-        static readonly Color s_GizmoGreen = new Color(0.22f, 0.85f, 0.28f, 1.0f);
-        static readonly Color s_GizmoBlue = new Color(0.24f, 0.50f, 0.98f, 1.0f);
+        static readonly Color s_GizmoRed = new Color(1.0f, 0.32f, 0.30f, 1.0f);
+        static readonly Color s_GizmoGreen = new Color(0.38f, 0.90f, 0.40f, 1.0f);
+        static readonly Color s_GizmoBlue = new Color(0.22f, 0.54f, 1.00f, 1.0f);
         static readonly Color s_GizmoYellow = new Color(1.0f, 0.92f, 0.15f, 1.0f);
         static readonly Color s_GizmoCenter = new Color(0.86f, 0.86f, 0.90f, 1.0f);
         static readonly Color s_GizmoViewRing = new Color(0.90f, 0.92f, 0.96f, 0.85f);
         static readonly Color s_GizmoRect = new Color(0.32f, 0.78f, 1.0f, 0.95f);
-        static readonly Color s_GizmoPlaneXY = new Color(0.24f, 0.50f, 0.98f, 0.36f);
-        static readonly Color s_GizmoPlaneXZ = new Color(0.22f, 0.85f, 0.28f, 0.36f);
-        static readonly Color s_GizmoPlaneYZ = new Color(0.95f, 0.22f, 0.22f, 0.36f);
+        static readonly Color s_GizmoPlaneXY = new Color(0.22f, 0.54f, 1.00f, 0.24f);
+        static readonly Color s_GizmoPlaneXZ = new Color(0.38f, 0.90f, 0.40f, 0.24f);
+        static readonly Color s_GizmoPlaneYZ = new Color(1.0f, 0.32f, 0.30f, 0.24f);
         static readonly Color s_GizmoPlaneHighlight = new Color(1.0f, 0.92f, 0.15f, 0.58f);
 
         static readonly Quaternion s_RotToX = Quaternion.Euler(0f, 0f, -90f);
@@ -90,7 +90,7 @@ namespace Unbound.Runtime
         static Mesh s_CenterCubeMesh;
         static Mesh s_PlaneQuadMesh;
         static Mesh s_PlaneBorderMesh;
-        static Mesh s_TorusRingMesh;
+        static Mesh s_HalfRingMesh;
 
         static GizmoHandle s_HoverHandle = GizmoHandle.None;
         static GizmoHandle s_ActiveHandle = GizmoHandle.None;
@@ -242,6 +242,8 @@ namespace Unbound.Runtime
                 if (!s_Is2DMode)
                     DrawAxisArrow(origin, basis, s_RotToZ, scaleVec, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
 
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(origin, basis, scaleVec * 0.62f),
+                    highlighted == GizmoHandle.Center ? s_GizmoYellow : s_GizmoCenter, lit: false);
                 DrawPlaneHandle(origin, basis, s_PlaneXYRot, scaleVec,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoPlaneHighlight : s_GizmoPlaneXY,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoYellow : s_GizmoBlue);
@@ -258,21 +260,16 @@ namespace Unbound.Runtime
             if (tool == Tool.Rotate || tool == Tool.Transform)
             {
                 var ringScale = tool == Tool.Transform ? scaleVec * 0.72f : scaleVec;
+                var eye = camera.orthographic ? -camera.transform.forward : (camera.transform.position - origin).normalized;
                 if (!s_Is2DMode)
                 {
-                    Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingXRot, ringScale),
-                        highlighted == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed, lit: false);
-                    Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingYRot, ringScale),
-                        highlighted == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen, lit: false);
+                    DrawRing(origin, basis * s_RingXRot, eye, ringScale, highlighted == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed);
+                    DrawRing(origin, basis * s_RingYRot, eye, ringScale, highlighted == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen);
                 }
-                Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, basis * s_RingZRot, ringScale),
-                    highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue, lit: false);
-                if (tool == Tool.Rotate && camera != null && !camera.m_Destroyed)
-                {
-                    var viewRot = camera.transform.rotation;
-                    Gizmos.DrawEditorSolidMesh(s_TorusRingMesh, Matrix4x4.TRS(origin, viewRot, scaleVec * 1.18f),
-                        highlighted == GizmoHandle.ViewRing ? s_GizmoYellow : s_GizmoViewRing, lit: false);
-                }
+                DrawRing(origin, basis * s_RingZRot, eye, ringScale, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
+                if (tool == Tool.Rotate)
+                    DrawRing(origin, camera.transform.rotation, Vector3.zero, scaleVec * 1.18f,
+                        highlighted == GizmoHandle.ViewRing ? s_GizmoYellow : s_GizmoViewRing);
             }
             else if (tool == Tool.Scale)
             {
@@ -293,7 +290,7 @@ namespace Unbound.Runtime
                 Gizmos.DrawEditorLine(tr, tl, highlighted == GizmoHandle.RectEdgeT ? s_GizmoYellow : bodyCol);
                 Gizmos.DrawEditorLine(tl, bl, highlighted == GizmoHandle.RectEdgeL ? s_GizmoYellow : bodyCol);
 
-                Vector3 handleScale = new Vector3(size * 0.42f, size * 0.42f, size * 0.42f);
+                Vector3 handleScale = new Vector3(size * 0.62f, size * 0.62f, size * 0.62f);
                 Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(bl, basis, handleScale),
                     highlighted == GizmoHandle.RectCornerBL ? s_GizmoYellow : s_GizmoRect, lit: false);
                 Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(br, basis, handleScale),
@@ -302,10 +299,33 @@ namespace Unbound.Runtime
                     highlighted == GizmoHandle.RectCornerTR ? s_GizmoYellow : s_GizmoRect, lit: false);
                 Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(tl, basis, handleScale),
                     highlighted == GizmoHandle.RectCornerTL ? s_GizmoYellow : s_GizmoRect, lit: false);
+                var edgeScale = handleScale * 0.72f;
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS((bl + br) * 0.5f, basis, edgeScale),
+                    highlighted == GizmoHandle.RectEdgeB ? s_GizmoYellow : s_GizmoRect, lit: false);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS((br + tr) * 0.5f, basis, edgeScale),
+                    highlighted == GizmoHandle.RectEdgeR ? s_GizmoYellow : s_GizmoRect, lit: false);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS((tr + tl) * 0.5f, basis, edgeScale),
+                    highlighted == GizmoHandle.RectEdgeT ? s_GizmoYellow : s_GizmoRect, lit: false);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS((tl + bl) * 0.5f, basis, edgeScale),
+                    highlighted == GizmoHandle.RectEdgeL ? s_GizmoYellow : s_GizmoRect, lit: false);
                 Vector3 rectCenter = (bl + br + tr + tl) * 0.25f;
                 Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(rectCenter, basis, handleScale * 0.75f),
                     highlighted == GizmoHandle.RectBody ? s_GizmoYellow : s_GizmoCenter, lit: false);
             }
+        }
+
+        // The cached semicircle occupies +Y in its local plane. Aim it towards the
+        // camera and fade its opposite half, keeping face-on handles continuous.
+        static void DrawRing(Vector3 origin, Quaternion basis, Vector3 eye, Vector3 scale, Color color)
+        {
+            var local = Quaternion.Inverse(basis) * eye;
+            float tilt = Mathf.Sqrt(local.x * local.x + local.y * local.y);
+            if (tilt > 0.001f)
+                basis *= Quaternion.AngleAxis(Mathf.Atan2(-local.x, local.y) * Mathf.Rad2Deg, Vector3.forward);
+            var back = color;
+            back.a *= 1f - Mathf.Clamp01(tilt * 3f) * 0.68f;
+            Gizmos.DrawEditorSolidMesh(s_HalfRingMesh, Matrix4x4.TRS(origin, basis, scale), color, lit: false);
+            Gizmos.DrawEditorSolidMesh(s_HalfRingMesh, Matrix4x4.TRS(origin, basis * new Quaternion(0f, 0f, 1f, 0f), scale), back, lit: false);
         }
 
         static void DrawAxisArrow(Vector3 origin, Quaternion basis, Quaternion axisRot, Vector3 scaleVec, Color color)
@@ -1064,19 +1084,19 @@ namespace Unbound.Runtime
         static void EnsureTransformGizmoMeshes()
         {
             if (s_ShaftMesh == null || s_ShaftMesh.m_Destroyed)
-                s_ShaftMesh = BuildCylinderY(radius: 0.026f, y0: 0f, y1: 0.80f, segments: 12);
+                s_ShaftMesh = BuildCylinderY(radius: 0.013f, y0: 0f, y1: 0.86f, segments: 12);
             if (s_ConeMesh == null || s_ConeMesh.m_Destroyed)
-                s_ConeMesh = BuildConeY(radius: 0.085f, y0: 0.78f, y1: 1.05f, segments: 14);
+                s_ConeMesh = BuildConeY(radius: 0.068f, y0: 0.84f, y1: 1.05f, segments: 14);
             if (s_CubeTipMesh == null || s_CubeTipMesh.m_Destroyed)
                 s_CubeTipMesh = BuildBox(new Vector3(0f, 0.90f, 0f), new Vector3(0.14f, 0.14f, 0.14f));
             if (s_CenterCubeMesh == null || s_CenterCubeMesh.m_Destroyed)
-                s_CenterCubeMesh = BuildBox(Vector3.zero, new Vector3(0.18f, 0.18f, 0.18f));
+                s_CenterCubeMesh = BuildBox(Vector3.zero, Vector3.one * 0.14f);
             if (s_PlaneQuadMesh == null || s_PlaneQuadMesh.m_Destroyed)
                 s_PlaneQuadMesh = BuildDoubleSidedQuadXY(PlaneHandleMin, PlaneHandleMax);
             if (s_PlaneBorderMesh == null || s_PlaneBorderMesh.m_Destroyed)
                 s_PlaneBorderMesh = BuildQuadBorderXY(PlaneHandleMin, PlaneHandleMax);
-            if (s_TorusRingMesh == null || s_TorusRingMesh.m_Destroyed)
-                s_TorusRingMesh = BuildTorusXY(majorRadius: 1.0f, minorRadius: 0.024f, majorSegs: RingSegments, minorSegs: 6);
+            if (s_HalfRingMesh == null || s_HalfRingMesh.m_Destroyed)
+                s_HalfRingMesh = BuildHalfRingXY(majorRadius: 1.0f, minorRadius: 0.0105f, majorSegs: RingSegments, minorSegs: 6);
         }
 
         static Mesh BuildCylinderY(float radius, float y0, float y1, int segments)
@@ -1216,15 +1236,15 @@ namespace Unbound.Runtime
             return BuildLineMesh(new List<Vector3> { p0, p1, p1, p2, p2, p3, p3, p0 });
         }
 
-        static Mesh BuildTorusXY(float majorRadius, float minorRadius, int majorSegs, int minorSegs)
+        static Mesh BuildHalfRingXY(float majorRadius, float minorRadius, int majorSegs, int minorSegs)
         {
-            var verts = new Vector3[majorSegs * minorSegs];
-            var norms = new Vector3[majorSegs * minorSegs];
+            var verts = new Vector3[(majorSegs + 1) * minorSegs];
+            var norms = new Vector3[(majorSegs + 1) * minorSegs];
             var tris = new int[majorSegs * minorSegs * 6];
 
-            for (int i = 0; i < majorSegs; i++)
+            for (int i = 0; i <= majorSegs; i++)
             {
-                float u = i * (Mathf.PI * 2f / majorSegs);
+                float u = i * (Mathf.PI / majorSegs);
                 float cu = Mathf.Cos(u), su = Mathf.Sin(u);
                 for (int j = 0; j < minorSegs; j++)
                 {
@@ -1240,7 +1260,7 @@ namespace Unbound.Runtime
             int ti = 0;
             for (int i = 0; i < majorSegs; i++)
             {
-                int inext = (i + 1) % majorSegs;
+                int inext = i + 1;
                 for (int j = 0; j < minorSegs; j++)
                 {
                     int jnext = (j + 1) % minorSegs;

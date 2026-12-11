@@ -6,7 +6,6 @@ use serde_json::json;
 
 /// Renders the interactive Scene viewport overlays:
 /// - Play Mode border and top-center status pill
-/// - Top-left tool / pivot space / snap status pills
 /// - Top-right 3D Orientation Gizmo with clickable axis snap handles and Persp/Iso toggle
 pub fn paint_scene_overlays(
     ui: &mut Ui,
@@ -89,35 +88,6 @@ pub fn paint_scene_overlays(
     }
 }
 
-#[allow(dead_code)]
-fn paint_hud_pill(
-    painter: &egui::Painter,
-    min: Pos2,
-    text: &str,
-    bg: Color32,
-    border: Color32,
-    fg: Color32,
-) -> f32 {
-    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), fg);
-    let w = galley.size().x + 14.0;
-    let rect = Rect::from_min_size(min, vec2(w, 20.0));
-    painter.rect(
-        rect,
-        CornerRadius::same(5),
-        bg,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(10.5),
-        fg,
-    );
-    w
-}
-
 struct AxisHandle {
     label: &'static str,
     dir: [f32; 3],
@@ -137,26 +107,13 @@ fn paint_orientation_gizmo(
 ) {
     let theme = &state.theme;
     let center = pos2(vp_rect.right() - 48.0, vp_rect.top() + 46.0);
-    let arm_len = 25.0;
+    let arm_len = 29.0;
     let gizmo_bounds = Rect::from_center_size(pos2(center.x, center.y + 10.0), vec2(84.0, 102.0));
 
     // Prevent viewport mouse forwarding when interacting with the orientation gizmo.
     if ui.rect_contains_pointer(gizmo_bounds) {
         state.scene_viewport_hovered = false;
     }
-
-    // Subtle translucent backdrop disc behind the gizmo for readability on bright scenes
-    let disc_bg = if theme.dark_mode {
-        Color32::from_rgba_unmultiplied(12, 12, 16, 128)
-    } else {
-        Color32::from_rgba_unmultiplied(242, 242, 246, 165)
-    };
-    painter.circle(
-        center,
-        36.0,
-        disc_bg,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 140, 52)),
-    );
 
     let (cam_right, cam_up, cam_forward) = camera_basis_from_euler(state.scene_cam_euler);
 
@@ -205,159 +162,100 @@ fn paint_orientation_gizmo(
         },
     ];
 
-    // Project every axis into camera space:
-    // cx = right (+screen X), cy = up (-screen Y), cz = forward (+into screen, further away).
-    struct Projected {
-        idx: Option<usize>, // None = center cube
-        screen_pos: Pos2,
-        depth: f32,
-    }
-
-    let mut items = Vec::with_capacity(7);
-    items.push(Projected {
-        idx: None,
-        screen_pos: center,
-        depth: 0.0,
+    // Project the same world basis for the cube, its six handles and their hit regions.
+    let project = |v| vec2(dot3(v, cam_right), -dot3(v, cam_up));
+    let mut order = [0, 1, 2, 3, 4, 5];
+    order.sort_unstable_by(|&a, &b| {
+        dot3(handles[b].dir, cam_forward).total_cmp(&dot3(handles[a].dir, cam_forward))
     });
-    for (i, h) in handles.iter().enumerate() {
-        let cx = dot3(h.dir, cam_right);
-        let cy = dot3(h.dir, cam_up);
-        let cz = dot3(h.dir, cam_forward);
-        let pos = pos2(center.x + cx * arm_len, center.y - cy * arm_len);
-        items.push(Projected {
-            idx: Some(i),
-            screen_pos: pos,
-            depth: cz,
-        });
-    }
-
-    // Painter's algorithm: largest depth (furthest into screen) drawn first, closest drawn last.
-    items.sort_by(|a, b| {
-        b.depth
-            .partial_cmp(&a.depth)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let mut hovered_axis: Option<usize> = None;
-    // Pick the front-most handle under the pointer (iterate closest-first).
-    if let Some(pp) = pointer_pos {
-        for item in items.iter().rev() {
-            if let Some(i) = item.idx {
-                let hit_r = if handles[i].positive { 9.5 } else { 7.5 };
-                if item.screen_pos.distance(pp) <= hit_r {
-                    hovered_axis = Some(i);
-                    break;
-                }
+    let endpoints = handles.each_ref().map(|h| project(h.dir) * arm_len);
+    let pointer = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|p| vp_rect.contains(*p));
+    let over_cube = pointer.is_some_and(|p| p.distance(center) <= 9.);
+    let hovered_axis = pointer.filter(|_| !over_cube).and_then(|p| {
+        order.iter().rev().copied().find(|&i| {
+            let axis = endpoints[i];
+            if axis.length() < 10. {
+                return false;
             }
+            let t = ((p - center).dot(axis) / axis.length_sq()).clamp(0.4, 1.);
+            (center + axis * t).distance(p) <= 7.
+        })
+    });
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(48);
+    mesh.reserve_triangles(24);
+    let mut triangle = |points: [Pos2; 3], color| {
+        let start = mesh.vertices.len() as u32;
+        for point in points {
+            mesh.colored_vertex(point, color);
         }
+        mesh.add_triangle(start, start + 1, start + 2);
+    };
+    for &i in &order {
+        let h = &handles[i];
+        let axis = endpoints[i];
+        if axis.length() < 10. {
+            continue;
+        }
+        let dir = axis.normalized();
+        let side = dir.rot90() * 5.8;
+        let tip = center + dir * 6.;
+        let base = center + axis;
+        let tint = if hovered_axis == Some(i) {
+            Color32::from_rgb(255, 213, 88)
+        } else if h.positive {
+            brighten(h.color, 24)
+        } else {
+            Color32::from_rgb(177, 186, 202)
+        };
+        triangle([tip, base - side, base], tint);
+        triangle([tip, base, base + side], tint.gamma_multiply(0.76));
     }
-
-    // Draw sorted gizmo elements
-    for item in &items {
-        match item.idx {
-            None => {
-                // Center cube
-                let cube_rect = Rect::from_center_size(center, vec2(11.0, 11.0));
-                let cube_fill = if theme.dark_mode {
-                    Color32::from_rgb(76, 78, 88)
-                } else {
-                    Color32::from_rgb(172, 174, 184)
-                };
-                painter.rect(
-                    cube_rect,
-                    CornerRadius::same(2),
-                    cube_fill,
-                    Stroke::new(1.0, theme.border_strong),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            Some(i) => {
-                let h = &handles[i];
-                let is_hovered = hovered_axis == Some(i);
-                let front_factor = ((-item.depth + 1.0) * 0.5).clamp(0.25, 1.0);
-                let tip = item.screen_pos;
-
-                if h.positive {
-                    // Stem line from center to sphere/cone tip
-                    let line_alpha = ((0.55 + 0.45 * front_factor) * 255.0).round() as u8;
-                    let stem_col = Color32::from_rgba_unmultiplied(
-                        h.color.r(),
-                        h.color.g(),
-                        h.color.b(),
-                        line_alpha,
-                    );
-                    painter.line_segment([center, tip], Stroke::new(2.0, stem_col));
-
-                    // Axis sphere tip
-                    let radius = if is_hovered { 8.5 } else { 7.2 };
-                    let fill = if is_hovered {
-                        brighten(h.color, 26)
-                    } else {
-                        h.color
-                    };
-                    painter.circle(
-                        tip,
-                        radius,
-                        fill,
-                        Stroke::new(
-                            if is_hovered { 1.4 } else { 0.8 },
-                            Color32::from_white_alpha(if is_hovered { 210 } else { 85 }),
-                        ),
-                    );
-                    painter.text(
-                        tip,
-                        Align2::CENTER_CENTER,
-                        h.label,
-                        FontId::proportional(9.0),
-                        Color32::WHITE,
-                    );
-                } else {
-                    // Negative axis subtle stub + muted sphere
-                    let stub_alpha = if is_hovered { 210 } else { 110 };
-                    let stub_col = Color32::from_rgba_unmultiplied(
-                        h.color.r(),
-                        h.color.g(),
-                        h.color.b(),
-                        stub_alpha,
-                    );
-                    painter.line_segment([center, tip], Stroke::new(1.2, stub_col));
-                    let radius = if is_hovered { 6.5 } else { 4.8 };
-                    painter.circle(
-                        tip,
-                        radius,
-                        stub_col,
-                        Stroke::new(
-                            1.0,
-                            if is_hovered {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_white_alpha(55)
-                            },
-                        ),
-                    );
-                    if is_hovered {
-                        painter.text(
-                            tip,
-                            Align2::CENTER_CENTER,
-                            h.label,
-                            FontId::proportional(8.0),
-                            Color32::WHITE,
-                        );
-                    }
-                }
-            }
+    // Draw only the three camera-facing faces, with fixed per-axis shading.
+    let unit = [endpoints[0], endpoints[2], endpoints[4]].map(|v| v * (6.5 / arm_len));
+    for i in 0..3 {
+        let face = center - unit[i] * cam_forward[i].signum();
+        let u = unit[(i + 1) % 3];
+        let v = unit[(i + 2) % 3];
+        let tint = if over_cube {
+            Color32::from_rgb(255, 219, 109)
+        } else {
+            Color32::from_gray([165, 246, 209][i])
+        };
+        triangle([face - u - v, face + u - v, face + u + v], tint);
+        triangle([face - u - v, face + u + v, face - u + v], tint);
+    }
+    painter.add(mesh);
+    for i in [0, 2, 4] {
+        let axis = endpoints[i];
+        if axis.length() < 17. {
+            continue;
+        }
+        let label_pos = center + axis.normalized() * 36.;
+        for (offset, color) in [
+            (vec2(1., 1.), Color32::BLACK),
+            (vec2(0., 0.), Color32::WHITE),
+        ] {
+            painter.text(
+                label_pos + offset,
+                Align2::CENTER_CENTER,
+                handles[i].label,
+                FontId::proportional(11.),
+                color,
+            );
         }
     }
 
     // Handle click on any axis handle
-    let gizmo_hit_rect = Rect::from_center_size(center, vec2(74.0, 74.0));
+    let gizmo_hit_rect = Rect::from_center_size(center, vec2(80.0, 80.0));
     let gizmo_resp = ui.interact(
         gizmo_hit_rect,
         ui.scope_id().with("scene_orientation_gizmo"),
         Sense::click(),
     );
-    if hovered_axis.is_some() {
+    if hovered_axis.is_some() || over_cube {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if gizmo_resp.clicked()
@@ -390,7 +288,7 @@ fn paint_orientation_gizmo(
     }
 
     // Clickable Persp / Iso toggle label directly below the orientation gizmo
-    let proj_rect = Rect::from_center_size(pos2(center.x, center.y + 44.0), vec2(52.0, 18.0));
+    let proj_rect = Rect::from_center_size(pos2(center.x, center.y + 50.0), vec2(52.0, 18.0));
     let proj_resp = ui.interact(
         proj_rect,
         ui.scope_id().with("scene_gizmo_proj_toggle"),
@@ -427,7 +325,7 @@ fn paint_orientation_gizmo(
             theme.text_2
         },
     );
-    if proj_resp.clicked() {
+    if proj_resp.clicked() || (gizmo_resp.clicked() && over_cube) {
         state.scene_orthographic = !state.scene_orthographic;
         if !state.scene_orthographic {
             state.scene_2d_mode = false;

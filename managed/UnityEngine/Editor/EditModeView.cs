@@ -59,14 +59,14 @@ namespace Unbound.Runtime
         static Mesh s_FrustumMesh;
 
         static readonly Color s_DefaultBackground = new Color(0.19f, 0.22f, 0.27f, 1f);
-        static readonly Color s_GridMinorColor = new Color(0.45f, 0.48f, 0.54f, 0.24f);
-        static readonly Color s_GridMajorColor = new Color(0.58f, 0.62f, 0.68f, 0.44f);
+        static readonly Color s_GridMinorColor = new Color(0.45f, 0.48f, 0.54f, 0.14f);
+        static readonly Color s_GridMajorColor = new Color(0.58f, 0.62f, 0.68f, 0.28f);
         static readonly Color s_AxisXColor = new Color(0.90f, 0.28f, 0.28f, 0.90f);
         static readonly Color s_AxisYColor = new Color(0.28f, 0.82f, 0.36f, 0.90f);
         static readonly Color s_AxisZColor = new Color(0.28f, 0.52f, 0.96f, 0.90f);
         static readonly Color s_SelectionColor = new Color(1.0f, 0.58f, 0.12f, 0.95f);
-        static readonly Color s_SelectionWireColor = new Color(1.0f, 0.60f, 0.14f, 0.42f);
-        static readonly Color s_ColliderGizmoColor = new Color(0.57f, 0.96f, 0.54f, 0.85f);
+        static readonly Color s_SelectionWireColor = new Color(1.0f, 0.60f, 0.14f, 0.19f);
+        static readonly Color s_ColliderGizmoColor = new Color(0.57f, 0.96f, 0.54f, 0.58f);
         static readonly Color s_CameraGizmoColor = new Color(0.85f, 0.90f, 1.0f, 0.85f);
         static readonly Color s_LightGizmoColor = new Color(1.0f, 0.92f, 0.40f, 0.90f);
 
@@ -353,7 +353,7 @@ namespace Unbound.Runtime
             if (s_ShowGrid) DrawGrid(camera);
             if (s_ShowGizmos)
             {
-                DrawGizmos();
+                DrawGizmos(camera);
                 DrawTransformGizmoOverlay(camera);
             }
         }
@@ -377,9 +377,9 @@ namespace Unbound.Runtime
 
             float minorAlpha = s_GridMinorColor.a * (1f - frac * 0.85f);
             Color minorInnerCol = new Color(s_GridMinorColor.r, s_GridMinorColor.g, s_GridMinorColor.b, minorAlpha);
-            Color minorOuterCol = new Color(s_GridMinorColor.r, s_GridMinorColor.g, s_GridMinorColor.b, minorAlpha * 0.22f);
+            Color minorOuterCol = new Color(s_GridMinorColor.r, s_GridMinorColor.g, s_GridMinorColor.b, minorAlpha * 0.09f);
             Color majorInnerCol = s_GridMajorColor;
-            Color majorOuterCol = new Color(s_GridMajorColor.r, s_GridMajorColor.g, s_GridMajorColor.b, s_GridMajorColor.a * 0.24f);
+            Color majorOuterCol = new Color(s_GridMajorColor.r, s_GridMajorColor.g, s_GridMajorColor.b, s_GridMajorColor.a * 0.15f);
 
             if (s_Is2DMode)
             {
@@ -420,7 +420,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static void DrawGizmos()
+        static void DrawGizmos(Camera camera)
         {
             EnsureGizmoUnitMeshes();
 
@@ -443,6 +443,7 @@ namespace Unbound.Runtime
             }
 
             // Scene-wide lightweight camera frustum and light markers.
+            var facing = camera.transform.rotation;
             var scenes = SceneRegistry.Loaded;
             for (int si = 0; si < scenes.Count; si++)
             {
@@ -453,7 +454,7 @@ namespace Unbound.Runtime
                 {
                     var root = roots[ri];
                     if (root == null || root.m_Destroyed) continue;
-                    DrawHierarchyGizmos(root.m_Transform);
+                    DrawHierarchyGizmos(root.m_Transform, facing);
                 }
             }
         }
@@ -670,7 +671,9 @@ namespace Unbound.Runtime
             }
         }
 
-        static void DrawHierarchyGizmos(Transform t)
+        static readonly Color s_LightMarker = new Color(1f, 0.86f, 0.48f, 0.7f);
+
+        static void DrawHierarchyGizmos(Transform t, Quaternion facing)
         {
             var go = t.m_GameObject;
             if (go == null || go.m_Destroyed || !go.m_IsActive) return;
@@ -683,16 +686,15 @@ namespace Unbound.Runtime
                     if (!Selection.Contains(go))
                         DrawCameraFrustum(cam, t, fullRange: false);
                 }
-                else if (c is Light light)
+                else if (c is Light && !Selection.Contains(go))
                 {
-                    var pos = t.position;
-                    Gizmos.DrawEditorWireCube(pos, new Vector3(0.28f, 0.28f, 0.28f), s_LightGizmoColor);
-                    if (!Selection.Contains(go) && (light.type == LightType.Directional || light.type == LightType.Spot))
-                        Gizmos.DrawEditorLine(pos, pos + t.forward * 1.4f, s_LightGizmoColor);
+                    // Keep the full range and direction guides for selected lights.
+                    var marker = Matrix4x4.TRS(t.position, facing, Vector3.one * 0.09f);
+                    Gizmos.DrawEditorWireMesh(s_UnitCircleXY, marker, s_LightMarker);
                 }
             }
             for (int i = 0; i < t.m_Children.Count; i++)
-                DrawHierarchyGizmos(t.m_Children[i]);
+                DrawHierarchyGizmos(t.m_Children[i], facing);
         }
 
         static void EnsureGridMeshes()
