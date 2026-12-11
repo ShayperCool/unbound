@@ -58,25 +58,41 @@ namespace UnityEngine
             if (orientation != ScreenOrientation.Unknown) s_OrientationOverride = orientation;
         }
 
+        static bool IsValidCutout(in Rect r) =>
+            float.IsFinite(r.x) && float.IsFinite(r.y)
+            && float.IsFinite(r.width) && float.IsFinite(r.height)
+            && r.width > 0f && r.height > 0f;
+
         static void UpdateCutoutsCache(ReadOnlySpan<Rect> cutouts)
         {
-            if (cutouts.Length == 0)
+            int validCount = 0;
+            for (int i = 0; i < cutouts.Length; i++)
+            {
+                if (IsValidCutout(in cutouts[i])) validCount++;
+            }
+            if (validCount == 0)
             {
                 s_CutoutsOverride = Array.Empty<Rect>();
                 return;
             }
             var cur = s_CutoutsOverride;
-            if (cur != null && cur.Length == cutouts.Length)
+            if (cur != null && cur.Length == validCount)
             {
                 bool same = true;
+                int idx = 0;
                 for (int i = 0; i < cutouts.Length; i++)
                 {
-                    if (cur[i] != cutouts[i]) { same = false; break; }
+                    if (!IsValidCutout(in cutouts[i])) continue;
+                    if (cur[idx++] != cutouts[i]) { same = false; break; }
                 }
                 if (same) return;
             }
-            var next = new Rect[cutouts.Length];
-            cutouts.CopyTo(next);
+            var next = new Rect[validCount];
+            int write = 0;
+            for (int i = 0; i < cutouts.Length; i++)
+            {
+                if (IsValidCutout(in cutouts[i])) next[write++] = cutouts[i];
+            }
             s_CutoutsOverride = next;
         }
 
@@ -1226,15 +1242,57 @@ namespace UnityEngine
         public static int touchCount => s_Touches.Count;
         public static Touch[] touches => s_Touches.Count == 0 ? Array.Empty<Touch>() : s_Touches.ToArray();
 
+        static int s_IosPrimaryFingerId = -1;
+
         internal static void SetIosTouches(ReadOnlySpan<Touch> touches)
         {
             s_Touches.Clear();
-            int limit = multiTouchEnabled ? touches.Length : Math.Min(touches.Length, 1);
-            for (int i = 0; i < limit; i++)
-                s_Touches.Add(touches[i]);
+            if (multiTouchEnabled)
+            {
+                int firstLiving = -1;
+                for (int i = 0; i < touches.Length; i++)
+                {
+                    s_Touches.Add(touches[i]);
+                    if (firstLiving < 0 && touches[i].phase is not (TouchPhase.Ended or TouchPhase.Canceled))
+                        firstLiving = touches[i].fingerId;
+                }
+                s_IosPrimaryFingerId = firstLiving;
+            }
+            else
+            {
+                bool matched = false;
+                if (s_IosPrimaryFingerId >= 0)
+                {
+                    for (int i = 0; i < touches.Length; i++)
+                    {
+                        if (touches[i].fingerId == s_IosPrimaryFingerId)
+                        {
+                            s_Touches.Add(touches[i]);
+                            if (touches[i].phase is TouchPhase.Ended or TouchPhase.Canceled)
+                                s_IosPrimaryFingerId = -1;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) s_IosPrimaryFingerId = -1;
+                }
+                if (!matched && s_IosPrimaryFingerId < 0)
+                {
+                    for (int i = 0; i < touches.Length; i++)
+                    {
+                        if (touches[i].phase == TouchPhase.Began)
+                        {
+                            s_Touches.Add(touches[i]);
+                            s_IosPrimaryFingerId = touches[i].fingerId;
+                            break;
+                        }
+                    }
+                }
+            }
 
             const int mouse0 = (int)KeyCode.Mouse0;
             bool wasDown = s_Keys[mouse0];
+            s_AnyKeyDown = false;
             s_KeysDown[mouse0] = false;
             s_KeysUp[mouse0] = false;
             s_MouseDelta = Vector3.zero;
@@ -1250,15 +1308,16 @@ namespace UnityEngine
                 return;
             }
 
-            if (limit > 0)
+            int activeCount = s_Touches.Count;
+            if (activeCount > 0)
             {
                 // Pick the first still-active touch (Began/Moved/Stationary) as primary so lifting
                 // finger 0 while finger 1 remains down keeps Mouse0 pressed seamlessly.
                 int primaryIdx = -1;
                 bool anyDown = false;
-                for (int i = 0; i < limit; i++)
+                for (int i = 0; i < activeCount; i++)
                 {
-                    var ph = touches[i].phase;
+                    var ph = s_Touches[i].phase;
                     if (ph is TouchPhase.Began or TouchPhase.Moved or TouchPhase.Stationary)
                     {
                         if (primaryIdx < 0) primaryIdx = i;
@@ -1266,7 +1325,7 @@ namespace UnityEngine
                     }
                 }
                 if (primaryIdx < 0) primaryIdx = 0;
-                var primary = touches[primaryIdx];
+                var primary = s_Touches[primaryIdx];
                 var nextPos = new Vector3(primary.position.x, primary.position.y, 0f);
                 if (anyDown)
                 {
@@ -1780,7 +1839,7 @@ namespace Unbound.Runtime
             {
                 if (phase is UnityEngine.TouchPhase.Ended or UnityEngine.TouchPhase.Canceled)
                     return;
-                if (!multiTouchEnabled && HasLivingFinger())
+                if (!multiTouchEnabled && m_Count > 0)
                     return;
                 if (m_Count >= MaxTouches)
                     return;
@@ -1894,14 +1953,6 @@ namespace Unbound.Runtime
                 if (m_Slots[i].FingerId == fingerId)
                     return i;
             return -1;
-        }
-
-        bool HasLivingFinger()
-        {
-            for (int i = 0; i < m_Count; i++)
-                if (m_Slots[i].Phase is not (UnityEngine.TouchPhase.Ended or UnityEngine.TouchPhase.Canceled))
-                    return true;
-            return false;
         }
 
         int ComputeTapCount(UnityEngine.Vector2 position, int nativeTapCount)

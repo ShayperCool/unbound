@@ -5463,11 +5463,31 @@ fn generate_ios_app_icon_catalog(project_root: &Path, xcode_dir: &Path) -> Resul
     )?;
 
     let icon_dst = appiconset.join("Icon-1024.png");
-    if let Some(src_icon) = find_project_ios_icon(project_root)
-        && resize_icon_to_png(&src_icon, &icon_dst, 1024, true).is_ok()
-        && icon_dst.is_file()
-    {
-        return Ok(());
+    if let Some(src_icon) = find_project_ios_icon(project_root) {
+        if resize_icon_to_png(&src_icon, &icon_dst, 1024, true).is_ok() && icon_dst.is_file() {
+            return Ok(());
+        }
+        // Fallback via macOS `sips` for formats not decoded by the Rust `image` crate (e.g. PSD/TIFF/WebP),
+        // then re-run `resize_icon_to_png` so the final 1024x1024 PNG is guaranteed opaque RGB8.
+        #[cfg(target_os = "macos")]
+        {
+            let tmp_png = appiconset.join(".sips-tmp.png");
+            let sips_ok = Command::new("/usr/bin/sips")
+                .args(["-s", "format", "png", "-z", "1024", "1024"])
+                .arg(&src_icon)
+                .arg("--out")
+                .arg(&tmp_png)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let converted = sips_ok
+                && resize_icon_to_png(&tmp_png, &icon_dst, 1024, true).is_ok()
+                && icon_dst.is_file();
+            let _ = fs::remove_file(&tmp_png);
+            if converted {
+                return Ok(());
+            }
+        }
     }
 
     // Clean fallback solid/gradient 1024x1024 opaque RGB PNG when no PlayerSettings icon is set.
@@ -6006,7 +6026,7 @@ void unbound_ios_set_native_log_sink(UnboundIosNativeLogSink sink);
 void unbound_ios_register_managed_hooks(const UnboundIosManagedHooks* hooks);
 int32_t unbound_ios_boot_managed(const char* data_dir, const char* docs_dir, const char* cache_dir, const UnboundIosDeviceMetrics* metrics);
 void unbound_ios_update_display_metrics(int32_t width, int32_t height, float dpi, float safe_x, float safe_y, float safe_w, float safe_h, int32_t orientation, int32_t low_power_mode);
-void unbound_ios_set_cutouts(const UnboundIosCutoutRect* cutouts, int32_t count);
+void unbound_ios_update_display_metrics_from_insets(int32_t width, int32_t height, float scale, float dpi, float inset_left_pt, float inset_top_pt, float inset_right_pt, float inset_bottom_pt, int32_t orientation, int32_t low_power_mode);
 void unbound_ios_set_touches(const UnboundIosTouchPoint* touches, int32_t count);
 void unbound_ios_managed_log(int32_t level, const uint8_t* utf8, int32_t length);
 void unbound_ios_gfx_upload_mesh(uint32_t mesh_id, const void* vertices, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
@@ -6288,30 +6308,6 @@ static int32_t UnboundCurrentScreenOrientation(UIView* view) {
     }
 }
 
-static int32_t UnboundBuildCutouts(
-    UIEdgeInsets insets,
-    CGFloat scale,
-    int32_t width,
-    int32_t height,
-    UnboundIosCutoutRect outRects[4])
-{
-    int32_t count = 0;
-    const CGFloat thresholdPt = 44.0;
-    if (insets.top >= thresholdPt && count < 4) {
-        float h = (float)(insets.top * scale);
-        outRects[count++] = (UnboundIosCutoutRect){ 0.0f, MAX(0.0f, (float)height - h), (float)width, h };
-    }
-    if (insets.left >= thresholdPt && count < 4) {
-        float w = (float)(insets.left * scale);
-        outRects[count++] = (UnboundIosCutoutRect){ 0.0f, 0.0f, w, (float)height };
-    }
-    if (insets.right >= thresholdPt && count < 4) {
-        float w = (float)(insets.right * scale);
-        outRects[count++] = (UnboundIosCutoutRect){ MAX(0.0f, (float)width - w), 0.0f, w, (float)height };
-    }
-    return count;
-}
-
 static void UnboundSyncViewMetrics(UIView* view) {
     if (view == nil) {
         return;
@@ -6326,26 +6322,18 @@ static void UnboundSyncViewMetrics(UIView* view) {
     int32_t width = (int32_t)MAX(1.0, view.bounds.size.width * scale);
     int32_t height = (int32_t)MAX(1.0, view.bounds.size.height * scale);
     UIEdgeInsets insets = view.safeAreaInsets;
-    float left = (float)(insets.left * scale);
-    float right = (float)(insets.right * scale);
-    float top = (float)(insets.top * scale);
-    float bottom = (float)(insets.bottom * scale);
-    float safeW = MAX(1.0f, (float)width - left - right);
-    float safeH = MAX(1.0f, (float)height - top - bottom);
     int32_t lowPower = [NSProcessInfo processInfo].lowPowerModeEnabled ? 1 : 0;
-    unbound_ios_update_display_metrics(
+    unbound_ios_update_display_metrics_from_insets(
         width,
         height,
+        (float)scale,
         UnboundEstimateScreenDpi(scale),
-        left,
-        bottom, // Unity Screen.safeArea uses bottom-left origin.
-        safeW,
-        safeH,
+        (float)insets.left,
+        (float)insets.top,
+        (float)insets.right,
+        (float)insets.bottom,
         UnboundCurrentScreenOrientation(view),
         lowPower);
-    UnboundIosCutoutRect cutouts[4];
-    int32_t cutoutCount = UnboundBuildCutouts(insets, scale, width, height, cutouts);
-    unbound_ios_set_cutouts(cutouts, cutoutCount);
 }
 
 // Lifecycle codes matching `crates/unbound-ios/src/messages.rs`.
@@ -6474,6 +6462,7 @@ extern "C" void UnityPause(int pause) {
 typedef struct {
     void* touchPtr;
     int32_t fingerId;
+    uint64_t order;
     float rawX;
     float rawY;
     NSTimeInterval lastTimestamp;
@@ -6482,6 +6471,7 @@ typedef struct {
 
 @implementation UnityMetalView {
     UnboundActiveTouchSlot _touchSlots[16];
+    uint64_t _nextTouchOrder;
 }
 
 + (Class)layerClass {
@@ -6493,6 +6483,7 @@ typedef struct {
     if (self != nil) {
         self.multipleTouchEnabled = YES;
         memset(_touchSlots, 0, sizeof(_touchSlots));
+        _nextTouchOrder = 0;
     }
     return self;
 }
@@ -6502,6 +6493,7 @@ typedef struct {
     for (int i = 0; i < 16; i++) {
         if (_touchSlots[i].active && _touchSlots[i].touchPtr == ptr) {
             if (isBegan) {
+                _touchSlots[i].order = ++_nextTouchOrder;
                 _touchSlots[i].rawX = px;
                 _touchSlots[i].rawY = py;
                 _touchSlots[i].lastTimestamp = touch.timestamp;
@@ -6514,6 +6506,7 @@ typedef struct {
             _touchSlots[i].active = YES;
             _touchSlots[i].touchPtr = ptr;
             _touchSlots[i].fingerId = i;
+            _touchSlots[i].order = ++_nextTouchOrder;
             _touchSlots[i].rawX = px;
             _touchSlots[i].rawY = py;
             _touchSlots[i].lastTimestamp = touch.timestamp;
@@ -6563,6 +6556,7 @@ typedef struct {
     }
     CGFloat viewHeightPx = MAX(1.0, self.bounds.size.height * scale);
     UnboundIosTouchPoint points[16];
+    uint64_t orders[16];
     BOOL seenInEvent[16];
     memset(seenInEvent, 0, sizeof(seenInEvent));
     int32_t count = 0;
@@ -6590,9 +6584,11 @@ typedef struct {
         float rawY = py;
         float dt = 1.0f / 60.0f;
         int32_t fingerId = count;
+        uint64_t order = UINT64_MAX;
         if (slotIdx >= 0) {
             seenInEvent[slotIdx] = YES;
             fingerId = _touchSlots[slotIdx].fingerId;
+            order = _touchSlots[slotIdx].order;
             rawX = _touchSlots[slotIdx].rawX;
             rawY = _touchSlots[slotIdx].rawY;
             NSTimeInterval elapsed = t.timestamp - _touchSlots[slotIdx].lastTimestamp;
@@ -6622,11 +6618,27 @@ typedef struct {
         pt.radius = (float)(t.majorRadius * scale);
         pt.radius_variance = (float)(t.majorRadiusTolerance * scale);
         pt.touch_type = (t.type == UITouchTypePencil) ? 2 : 0;
-        points[count++] = pt;
+        points[count] = pt;
+        orders[count] = order;
+        count++;
         if (slotIdx >= 0 && (phase == 3 || phase == 4)) {
             _touchSlots[slotIdx].active = NO;
             _touchSlots[slotIdx].touchPtr = NULL;
         }
+    }
+    // Sort touches by monotonic insertion order so `NSSet` hash iteration never reorders
+    // `Input.GetTouch(0)` or flips the primary touch across frames.
+    for (int32_t i = 1; i < count; i++) {
+        UnboundIosTouchPoint keyPt = points[i];
+        uint64_t keyOrder = orders[i];
+        int32_t j = i - 1;
+        while (j >= 0 && orders[j] > keyOrder) {
+            points[j + 1] = points[j];
+            orders[j + 1] = orders[j];
+            j--;
+        }
+        points[j + 1] = keyPt;
+        orders[j + 1] = keyOrder;
     }
     // Clear any stale slots no longer referenced by UIKit.
     for (int i = 0; i < 16; i++) {
@@ -6784,13 +6796,11 @@ typedef struct {
         NSString* modelId = UnboundMachineModelIdentifier();
         NSString* vendorId = [UIDevice currentDevice].identifierForVendor.UUIDString ?: @"";
 
-        UIEdgeInsets insets = self.unityView.safeAreaInsets;
-        float left = (float)(insets.left * scale);
-        float right = (float)(insets.right * scale);
-        float top = (float)(insets.top * scale);
-        float bottom = (float)(insets.bottom * scale);
+        // Populate Rust's single-source-of-truth display metrics & cutouts before booting managed code.
+        UnboundSyncViewMetrics(self.unityView);
 
         UnboundIosDeviceMetrics metrics;
+        memset(&metrics, 0, sizeof(metrics));
         metrics.system_version_utf8 = sysVersion.UTF8String;
         metrics.machine_model_utf8 = modelId.UTF8String;
         metrics.vendor_identifier_utf8 = vendorId.UTF8String;
@@ -6808,17 +6818,7 @@ typedef struct {
         metrics.screen_width = (int32_t)width;
         metrics.screen_height = (int32_t)height;
         metrics.screen_dpi = UnboundEstimateScreenDpi(scale);
-        metrics.safe_area_x = left;
-        metrics.safe_area_y = bottom;
-        metrics.safe_area_width = MAX(1.0f, (float)width - left - right);
-        metrics.safe_area_height = MAX(1.0f, (float)height - top - bottom);
         metrics.screen_orientation = UnboundCurrentScreenOrientation(self.unityView);
-
-        UnboundIosCutoutRect bootCutouts[4];
-        int32_t bootCutoutCount = UnboundBuildCutouts(insets, scale, (int32_t)width, (int32_t)height, bootCutouts);
-        metrics.cutouts = bootCutoutCount > 0 ? bootCutouts : NULL;
-        metrics.cutout_count = bootCutoutCount;
-        unbound_ios_set_cutouts(bootCutouts, bootCutoutCount);
 
         unbound_ios_boot_managed(
             dataPath.UTF8String,

@@ -85,7 +85,7 @@ mod app_loop {
     use winit::application::ApplicationHandler;
     use winit::event::{ElementState, TouchPhase, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-    use winit::keyboard::{Key, KeyCode as WinitKeyCode, NamedKey, NativeKeyCode, PhysicalKey};
+    use winit::keyboard::{Key, KeyCode as WinitKeyCode, NamedKey, PhysicalKey};
     use winit::platform::android::EventLoopBuilderExtAndroid;
     use winit::platform::android::activity::AndroidApp;
     use winit::window::{Window, WindowAttributes, WindowId};
@@ -265,15 +265,18 @@ mod app_loop {
                     );
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
-                    let is_back_or_escape = matches!(
+                    // Android hardware Back (`KEYCODE_BACK` / Android(4) / GoBack) is forwarded
+                    // directly by `UnityPlayerActivity.dispatchKeyEvent` so we do not double-push
+                    // `KeyCode.Escape` when `Input.backButtonLeavesApp == true` lets the key pass
+                    // through to `NativeActivity`. Still map external keyboard Escape / BrowserBack.
+                    let is_external_escape = matches!(
                         event.physical_key,
                         PhysicalKey::Code(WinitKeyCode::Escape | WinitKeyCode::BrowserBack)
-                            | PhysicalKey::Unidentified(NativeKeyCode::Android(4))
                     ) || matches!(
                         event.logical_key,
-                        Key::Named(NamedKey::Escape | NamedKey::GoBack | NamedKey::BrowserBack)
+                        Key::Named(NamedKey::Escape | NamedKey::BrowserBack)
                     );
-                    if is_back_or_escape {
+                    if is_external_escape {
                         crate::managed_host::push_android_key_event(
                             27, // UnityEngine.KeyCode.Escape
                             event.state == ElementState::Pressed,

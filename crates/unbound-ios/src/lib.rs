@@ -300,6 +300,13 @@ pub unsafe extern "C" fn unbound_ios_lifecycle_event(kind: i32, payload: *const 
         // WillTerminate=5, MemoryWarning=8) must be delivered immediately on the main thread
         // rather than waiting for the next CADisplayLink frame, which is paused right away.
         if matches!(kind, 2 | 3 | 5 | 8) && managed::is_booted() {
+            // Drain any previously queued lifecycle events first so immediate pause/background/
+            // terminate notifications can never overtake earlier foreground/active callbacks.
+            for queued in messages::drain_lifecycle_events() {
+                ios_log_info(&format!("lifecycle (flushed) {queued:?}"));
+                let (q_code, q_payload) = queued.to_code_and_payload();
+                managed::dispatch_lifecycle(q_code, q_payload);
+            }
             ios_log_info(&format!("lifecycle (immediate) {event:?}"));
             let (code, payload) = event.to_code_and_payload();
             managed::dispatch_lifecycle(code, payload);
@@ -443,21 +450,33 @@ pub extern "C" fn unbound_ios_update_display_metrics(
     );
 }
 
-/// Updates cached iOS display cutout rects (`Screen.cutouts`) in Unity bottom-left pixel coordinates.
-///
-/// # Safety
-/// When `count > 0`, `cutouts` must point to `count` valid `IosCutoutRect` elements.
+/// Updates live iOS display metrics and sensor-housing cutouts from raw UIKit `safeAreaInsets`
+/// (in points) using `managed::compute_ios_safe_area_and_cutouts` as the single source of truth.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_ios_set_cutouts(
-    cutouts: *const managed::IosCutoutRect,
-    count: i32,
+pub extern "C" fn unbound_ios_update_display_metrics_from_insets(
+    width: i32,
+    height: i32,
+    scale: f32,
+    dpi: f32,
+    inset_left_pt: f32,
+    inset_top_pt: f32,
+    inset_right_pt: f32,
+    inset_bottom_pt: f32,
+    orientation: i32,
+    low_power_mode: i32,
 ) {
-    if cutouts.is_null() || count <= 0 {
-        managed::set_cutouts(&[]);
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(cutouts, count as usize) };
-    managed::set_cutouts(slice);
+    managed::update_display_metrics_from_insets(
+        width,
+        height,
+        scale,
+        dpi,
+        inset_left_pt,
+        inset_top_pt,
+        inset_right_pt,
+        inset_bottom_pt,
+        orientation,
+        low_power_mode,
+    );
 }
 
 /// Updates the active iOS touch snapshot from `UnityMetalView`.
@@ -794,5 +813,65 @@ pub unsafe extern "C" fn unbound_ios_bundle_load_documents(
             write_rust_buffer(msg.into_bytes(), out_ptr, out_len);
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static RECORDED_LIFECYCLE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn fake_boot(
+        _data: *const c_char,
+        _docs: *const c_char,
+        _cache: *const c_char,
+        _metrics: *const managed::IosDeviceMetrics,
+    ) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn record_lifecycle(kind: i32, _payload: *const c_char) {
+        RECORDED_LIFECYCLE.lock().unwrap().push(kind);
+    }
+
+    unsafe extern "C" fn fake_shutdown() {}
+
+    #[test]
+    fn immediate_lifecycle_event_flushes_earlier_queued_events_in_fifo_order() {
+        let _mg = managed::TEST_LOCK.lock().unwrap();
+        let _lg = messages::LIFECYCLE_TEST_LOCK.lock().unwrap();
+        let _ = messages::drain_lifecycle_events();
+        RECORDED_LIFECYCLE.lock().unwrap().clear();
+
+        managed::register_hooks(managed::IosManagedHooks {
+            boot: Some(fake_boot),
+            tick: None,
+            send_message: None,
+            lifecycle: Some(record_lifecycle),
+            shutdown: Some(fake_shutdown),
+        });
+        unsafe {
+            assert_eq!(
+                managed::boot_managed(
+                    c"/tmp/Data".as_ptr(),
+                    c"/tmp/Docs".as_ptr(),
+                    c"/tmp/Cache".as_ptr(),
+                    std::ptr::null(),
+                ),
+                0
+            );
+            // Queue foreground + active (deferred to next CADisplayLink), then immediately
+            // interrupt with WillResignActive (2) before a render tick runs.
+            unbound_ios_lifecycle_event(4, std::ptr::null()); // WillEnterForeground
+            unbound_ios_lifecycle_event(1, std::ptr::null()); // DidBecomeActive
+            unbound_ios_lifecycle_event(2, std::ptr::null()); // WillResignActive (immediate)
+        }
+
+        assert_eq!(*RECORDED_LIFECYCLE.lock().unwrap(), vec![4, 1, 2]);
+        assert!(messages::drain_lifecycle_events().is_empty());
+
+        managed::shutdown_managed();
     }
 }

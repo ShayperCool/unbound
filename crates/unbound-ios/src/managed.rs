@@ -105,7 +105,11 @@ pub struct IosCutoutRect {
 
 /// Converts UIKit safe-area insets (in points, top-left origin) scaled by `nativeScale` into Unity
 /// bottom-left pixel `safeArea` `[x, y, width, height]` and hardware sensor-housing `cutouts`
-/// (Dynamic Island / notch when a top/left/right inset is >= 44pt; bottom home indicator is excluded).
+/// (Dynamic Island / notch when the sensor-housing edge inset is >= 44pt; bottom home indicator is
+/// excluded). `screen_orientation` follows Unity's `ScreenOrientation` enum (`1`=Portrait,
+/// `2`=PortraitUpsideDown, `3`=LandscapeLeft, `4`=LandscapeRight) so symmetrical landscape safe-area
+/// insets report only the physical sensor-housing edge.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_ios_safe_area_and_cutouts(
     screen_w: i32,
     screen_h: i32,
@@ -114,6 +118,7 @@ pub fn compute_ios_safe_area_and_cutouts(
     inset_right_pt: f32,
     inset_bottom_pt: f32,
     scale: f32,
+    screen_orientation: i32,
 ) -> ([f32; 4], [IosCutoutRect; MAX_IOS_CUTOUTS], usize) {
     let w = screen_w.max(1) as f32;
     let h = screen_h.max(1) as f32;
@@ -158,32 +163,85 @@ pub fn compute_ios_safe_area_and_cutouts(
     const CUTOUT_THRESHOLD_PT: f32 = 44.0;
     let mut cutouts = [IosCutoutRect::default(); MAX_IOS_CUTOUTS];
     let mut count = 0usize;
-    if top_pt >= CUTOUT_THRESHOLD_PT && top_px > 0.0 && count < MAX_IOS_CUTOUTS {
-        cutouts[count] = IosCutoutRect {
-            x: 0.0,
-            y: (h - top_px).max(0.0),
-            width: w,
-            height: top_px,
-        };
-        count += 1;
-    }
-    if left_pt >= CUTOUT_THRESHOLD_PT && left_px > 0.0 && count < MAX_IOS_CUTOUTS {
-        cutouts[count] = IosCutoutRect {
-            x: 0.0,
-            y: 0.0,
-            width: left_px,
-            height: h,
-        };
-        count += 1;
-    }
-    if right_pt >= CUTOUT_THRESHOLD_PT && right_px > 0.0 && count < MAX_IOS_CUTOUTS {
-        cutouts[count] = IosCutoutRect {
-            x: (w - right_px).max(0.0),
-            y: 0.0,
-            width: right_px,
-            height: h,
-        };
-        count += 1;
+    match screen_orientation {
+        // Portrait: sensor housing is on the top edge.
+        1 => {
+            if top_pt >= CUTOUT_THRESHOLD_PT && top_px > 0.0 {
+                cutouts[count] = IosCutoutRect {
+                    x: 0.0,
+                    y: (h - top_px).max(0.0),
+                    width: w,
+                    height: top_px,
+                };
+                count += 1;
+            }
+        }
+        // PortraitUpsideDown: sensor housing is on the bottom edge.
+        2 => {
+            if bottom_pt >= CUTOUT_THRESHOLD_PT && bottom_px > 0.0 {
+                cutouts[count] = IosCutoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w,
+                    height: bottom_px,
+                };
+                count += 1;
+            }
+        }
+        // Unity LandscapeLeft (UIInterfaceOrientationLandscapeRight): top of device rotated
+        // counter-clockwise, so the sensor housing sits on the left edge only.
+        3 => {
+            if left_pt >= CUTOUT_THRESHOLD_PT && left_px > 0.0 {
+                cutouts[count] = IosCutoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: left_px,
+                    height: h,
+                };
+                count += 1;
+            }
+        }
+        // Unity LandscapeRight (UIInterfaceOrientationLandscapeLeft): top of device rotated
+        // clockwise, so the sensor housing sits on the right edge only.
+        4 => {
+            if right_pt >= CUTOUT_THRESHOLD_PT && right_px > 0.0 {
+                cutouts[count] = IosCutoutRect {
+                    x: (w - right_px).max(0.0),
+                    y: 0.0,
+                    width: right_px,
+                    height: h,
+                };
+                count += 1;
+            }
+        }
+        // Unknown orientation: infer a single sensor-housing edge from aspect and insets.
+        _ => {
+            if top_pt >= CUTOUT_THRESHOLD_PT && top_px > 0.0 {
+                cutouts[count] = IosCutoutRect {
+                    x: 0.0,
+                    y: (h - top_px).max(0.0),
+                    width: w,
+                    height: top_px,
+                };
+                count += 1;
+            } else if left_pt >= CUTOUT_THRESHOLD_PT && left_px > 0.0 {
+                cutouts[count] = IosCutoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: left_px,
+                    height: h,
+                };
+                count += 1;
+            } else if right_pt >= CUTOUT_THRESHOLD_PT && right_px > 0.0 {
+                cutouts[count] = IosCutoutRect {
+                    x: (w - right_px).max(0.0),
+                    y: 0.0,
+                    width: right_px,
+                    height: h,
+                };
+                count += 1;
+            }
+        }
     }
     (safe_area, cutouts, count)
 }
@@ -326,36 +384,66 @@ pub unsafe fn boot_managed(
     cache_dir: *const c_char,
     metrics: *const IosDeviceMetrics,
 ) -> i32 {
-    let boot_fn = {
+    let (boot_fn, resolved_metrics, cutouts_buf) = {
         let mut state = bridge()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !metrics.is_null() {
-            let m = unsafe { *metrics };
+        let resolved = if !metrics.is_null() {
+            let mut m = unsafe { *metrics };
             if m.screen_width > 0 && m.screen_height > 0 {
                 state.snapshot.screen_width = m.screen_width;
                 state.snapshot.screen_height = m.screen_height;
+            } else {
+                m.screen_width = state.snapshot.screen_width;
+                m.screen_height = state.snapshot.screen_height;
             }
             if m.screen_dpi > 0.0 {
                 state.snapshot.screen_dpi = m.screen_dpi;
+            } else {
+                m.screen_dpi = state.snapshot.screen_dpi;
             }
             if m.safe_area_width > 0.0 && m.safe_area_height > 0.0 {
                 state.snapshot.safe_area_x = m.safe_area_x;
                 state.snapshot.safe_area_y = m.safe_area_y;
                 state.snapshot.safe_area_width = m.safe_area_width;
                 state.snapshot.safe_area_height = m.safe_area_height;
+            } else {
+                m.safe_area_x = state.snapshot.safe_area_x;
+                m.safe_area_y = state.snapshot.safe_area_y;
+                m.safe_area_width = state.snapshot.safe_area_width;
+                m.safe_area_height = state.snapshot.safe_area_height;
             }
-            state.snapshot.screen_orientation = m.screen_orientation;
+            if m.screen_orientation != 0 {
+                state.snapshot.screen_orientation = m.screen_orientation;
+            } else {
+                m.screen_orientation = state.snapshot.screen_orientation;
+            }
             state.snapshot.low_power_mode = m.low_power_mode;
-        }
-        state.hooks.boot
+            Some(m)
+        } else {
+            None
+        };
+        (
+            state.hooks.boot,
+            resolved,
+            (state.snapshot.cutouts, state.snapshot.cutout_count),
+        )
     };
 
     let Some(boot) = boot_fn else {
         return 0;
     };
 
-    let rc = unsafe { boot(data_dir, docs_dir, cache_dir, metrics) };
+    let rc = if let Some(mut resolved) = resolved_metrics {
+        let (cutouts, cutout_count) = cutouts_buf;
+        if resolved.cutouts.is_null() && resolved.cutout_count == 0 && cutout_count > 0 {
+            resolved.cutouts = cutouts.as_ptr();
+            resolved.cutout_count = cutout_count as i32;
+        }
+        unsafe { boot(data_dir, docs_dir, cache_dir, &resolved) }
+    } else {
+        unsafe { boot(data_dir, docs_dir, cache_dir, std::ptr::null()) }
+    };
     if rc == 0 {
         let mut state = bridge()
             .lock()
@@ -363,6 +451,53 @@ pub unsafe fn boot_managed(
         state.booted = true;
     }
     rc
+}
+
+/// Updates cached display metrics and cutouts from raw UIKit safe-area insets (in points) using
+/// `compute_ios_safe_area_and_cutouts` as the single source of truth.
+#[allow(clippy::too_many_arguments)]
+pub fn update_display_metrics_from_insets(
+    width: i32,
+    height: i32,
+    scale: f32,
+    dpi: f32,
+    inset_left_pt: f32,
+    inset_top_pt: f32,
+    inset_right_pt: f32,
+    inset_bottom_pt: f32,
+    orientation: i32,
+    low_power_mode: i32,
+) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let (safe_area, cutouts, cutout_count) = compute_ios_safe_area_and_cutouts(
+        w,
+        h,
+        inset_left_pt,
+        inset_top_pt,
+        inset_right_pt,
+        inset_bottom_pt,
+        scale,
+        orientation,
+    );
+    let mut state = bridge()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.snapshot.screen_width = w;
+    state.snapshot.screen_height = h;
+    if dpi > 0.0 && dpi.is_finite() {
+        state.snapshot.screen_dpi = dpi;
+    }
+    state.snapshot.safe_area_x = safe_area[0];
+    state.snapshot.safe_area_y = safe_area[1];
+    state.snapshot.safe_area_width = safe_area[2];
+    state.snapshot.safe_area_height = safe_area[3];
+    if orientation != 0 {
+        state.snapshot.screen_orientation = orientation;
+    }
+    state.snapshot.low_power_mode = low_power_mode;
+    state.snapshot.cutouts = cutouts;
+    state.snapshot.cutout_count = cutout_count;
 }
 
 /// Updates cached display metrics from `UnityAppController`.
@@ -400,15 +535,8 @@ pub fn update_display_metrics(
     state.snapshot.low_power_mode = low_power_mode;
 }
 
-/// Updates cached iOS display cutout rectangles (Unity bottom-left pixels) from `UnityAppController`.
-pub fn set_cutouts(cutouts: &[IosCutoutRect]) {
-    let mut state = bridge()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let n = cutouts.len().min(MAX_IOS_CUTOUTS);
-    state.snapshot.cutouts[..n].copy_from_slice(&cutouts[..n]);
-    state.snapshot.cutout_count = n;
-}
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Queues or updates the active touches snapshot without heap allocations.
 ///
@@ -440,6 +568,7 @@ pub fn set_touches(touches: &[IosTouchPoint]) {
             if let Some(prev) = last.as_slice().iter().find(|p| p.finger_id == pt.finger_id) {
                 pt.delta_x += prev.delta_x;
                 pt.delta_y += prev.delta_y;
+                pt.delta_time += prev.delta_time;
                 if pt.phase == 2 && (pt.delta_x != 0.0 || pt.delta_y != 0.0) {
                     pt.phase = 1;
                 }
@@ -594,7 +723,6 @@ mod tests {
     use std::ffi::CStr;
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static BOOT_CALLS: AtomicI32 = AtomicI32::new(0);
     static TICK_CALLS: AtomicI32 = AtomicI32::new(0);
     static MSG_CALLS: AtomicI32 = AtomicI32::new(0);
@@ -755,7 +883,7 @@ mod tests {
     fn ios_safe_area_and_cutouts_dynamic_island_and_non_notched_control() {
         // iPhone 16 portrait: 1179x2556 @3x, Dynamic Island top=59pt (177px), home indicator bottom=34pt (102px).
         let (safe, cutouts, count) =
-            compute_ios_safe_area_and_cutouts(1179, 2556, 0.0, 59.0, 0.0, 34.0, 3.0);
+            compute_ios_safe_area_and_cutouts(1179, 2556, 0.0, 59.0, 0.0, 34.0, 3.0, 1);
         assert_eq!(safe, [0.0, 102.0, 1179.0, 2556.0 - 177.0 - 102.0]);
         assert_eq!(count, 1);
         assert_eq!(
@@ -768,38 +896,61 @@ mod tests {
             }
         );
 
-        // iPhone 16 landscape: 2556x1179 @3x, left=59pt, right=59pt, bottom=21pt.
-        let (safe_l, cutouts_l, count_l) =
-            compute_ios_safe_area_and_cutouts(2556, 1179, 59.0, 0.0, 59.0, 21.0, 3.0);
-        assert_eq!(safe_l, [177.0, 63.0, 2556.0 - 354.0, 1179.0 - 63.0]);
-        assert_eq!(count_l, 2);
-        assert_eq!(cutouts_l[0].width, 177.0);
-        assert_eq!(cutouts_l[1].x, 2556.0 - 177.0);
+        // iPhone 16 LandscapeLeft (Unity=3, UIInterfaceOrientationLandscapeRight): UIKit reports
+        // symmetrical left=59pt and right=59pt, but the physical Dynamic Island is on the left edge only.
+        let (safe_ll, cutouts_ll, count_ll) =
+            compute_ios_safe_area_and_cutouts(2556, 1179, 59.0, 0.0, 59.0, 21.0, 3.0, 3);
+        assert_eq!(safe_ll, [177.0, 63.0, 2556.0 - 354.0, 1179.0 - 63.0]);
+        assert_eq!(count_ll, 1);
+        assert_eq!(
+            cutouts_ll[0],
+            IosCutoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: 177.0,
+                height: 1179.0,
+            }
+        );
+
+        // iPhone 16 LandscapeRight (Unity=4, UIInterfaceOrientationLandscapeLeft): physical sensor housing on right only.
+        let (safe_lr, cutouts_lr, count_lr) =
+            compute_ios_safe_area_and_cutouts(2556, 1179, 59.0, 0.0, 59.0, 21.0, 3.0, 4);
+        assert_eq!(safe_lr, [177.0, 63.0, 2556.0 - 354.0, 1179.0 - 63.0]);
+        assert_eq!(count_lr, 1);
+        assert_eq!(
+            cutouts_lr[0],
+            IosCutoutRect {
+                x: 2556.0 - 177.0,
+                y: 0.0,
+                width: 177.0,
+                height: 1179.0,
+            }
+        );
 
         // Control: non-notched iPad/iPhone SE (top=20pt status bar only) -> 0 cutouts.
         let (safe_pad, _, count_pad) =
-            compute_ios_safe_area_and_cutouts(1640, 2360, 0.0, 20.0, 0.0, 0.0, 2.0);
+            compute_ios_safe_area_and_cutouts(1640, 2360, 0.0, 20.0, 0.0, 0.0, 2.0, 1);
         assert_eq!(safe_pad, [0.0, 0.0, 1640.0, 2320.0]);
         assert_eq!(count_pad, 0);
 
         // Edge case: NaN/negative insets & zero scale clamp cleanly without NaN.
         let (safe_nan, _, count_nan) =
-            compute_ios_safe_area_and_cutouts(1179, 2556, f32::NAN, -10.0, 0.0, f32::NAN, 0.0);
+            compute_ios_safe_area_and_cutouts(1179, 2556, f32::NAN, -10.0, 0.0, f32::NAN, 0.0, 1);
         assert_eq!(safe_nan, [0.0, 0.0, 1179.0, 2556.0]);
         assert_eq!(count_nan, 0);
     }
 
-    static OBSERVED_DELTA_AND_CUTOUTS: Mutex<(f32, f32, i32)> = Mutex::new((0.0, 0.0, 0));
+    static OBSERVED_DELTA_AND_CUTOUTS: Mutex<(f32, f32, f32, i32)> = Mutex::new((0.0, 0.0, 0.0, 0));
 
     unsafe extern "C" fn record_delta_and_cutouts(_dt: f64, frame: *const IosFrameState) -> i32 {
         let f = unsafe { &*frame };
-        let (dx, dy) = if f.touch_count > 0 {
+        let (dx, dy, dt) = if f.touch_count > 0 {
             let slice = unsafe { std::slice::from_raw_parts(f.touches, f.touch_count as usize) };
-            (slice[0].delta_x, slice[0].delta_y)
+            (slice[0].delta_x, slice[0].delta_y, slice[0].delta_time)
         } else {
-            (0.0, 0.0)
+            (0.0, 0.0, 0.0)
         };
-        *OBSERVED_DELTA_AND_CUTOUTS.lock().unwrap() = (dx, dy, f.cutout_count);
+        *OBSERVED_DELTA_AND_CUTOUTS.lock().unwrap() = (dx, dy, dt, f.cutout_count);
         0
     }
 
@@ -813,6 +964,7 @@ mod tests {
             lifecycle: None,
             shutdown: Some(fake_shutdown),
         });
+        update_display_metrics_from_insets(1179, 2556, 3.0, 460.0, 0.0, 59.0, 0.0, 34.0, 1, 0);
         unsafe {
             assert_eq!(
                 boot_managed(
@@ -824,13 +976,7 @@ mod tests {
                 0
             );
         }
-        set_cutouts(&[IosCutoutRect {
-            x: 0.0,
-            y: 2379.0,
-            width: 1179.0,
-            height: 177.0,
-        }]);
-        // Two Moved snapshots between ticks must accumulate deltas rather than losing the first move.
+        // Two Moved snapshots between ticks must accumulate deltas and delta_time.
         set_touches(&[IosTouchPoint {
             finger_id: 0,
             pos_x: 110.0,
@@ -839,6 +985,7 @@ mod tests {
             raw_pos_y: 200.0,
             delta_x: 10.0,
             delta_y: 5.0,
+            delta_time: 0.008,
             phase: 1,
             ..Default::default()
         }]);
@@ -850,14 +997,17 @@ mod tests {
             raw_pos_y: 200.0,
             delta_x: 15.0,
             delta_y: 15.0,
+            delta_time: 0.009,
             phase: 1,
             ..Default::default()
         }]);
 
         assert_eq!(tick_managed(1.0 / 60.0), 0);
-        assert_eq!(*OBSERVED_DELTA_AND_CUTOUTS.lock().unwrap(), (25.0, 20.0, 1));
+        let (dx, dy, dt, cutouts) = *OBSERVED_DELTA_AND_CUTOUTS.lock().unwrap();
+        assert_eq!((dx, dy, cutouts), (25.0, 20.0, 1));
+        assert!((dt - 0.017).abs() < 1e-5);
 
-        set_cutouts(&[]);
+        update_display_metrics_from_insets(1179, 2556, 3.0, 460.0, 0.0, 0.0, 0.0, 0.0, 1, 0);
         shutdown_managed();
     }
 }
