@@ -3363,7 +3363,7 @@ fn bake_scripted_importer_assets(
 fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
     let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
     let meta_text = fs::read_to_string(&meta_path).ok()?;
-    let meta = unbound_yaml::parse_value(&meta_text).ok()?;
+    let meta = unbound_yaml::parse_meta_value(&meta_text).ok()?;
     let settings = unbound_assets::texture::TextureSettings::read(&meta, "Android");
     let mut sprites = Vec::new();
     if let Some(imp) = meta.get("TextureImporter") {

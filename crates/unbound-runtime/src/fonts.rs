@@ -252,7 +252,7 @@ pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
         let asset = db.by_guid(guid).context("no such asset")?;
         let meta = std::fs::read_to_string(format!("{}.meta", asset.file.display()))
             .ok()
-            .and_then(|text| unbound_yaml::parse_value(&text).ok())
+            .and_then(|text| unbound_yaml::parse_meta_value(&text).ok())
             .unwrap_or(unbound_yaml::Value::Null);
         settings = Some(FontSettings::read(&meta));
         (

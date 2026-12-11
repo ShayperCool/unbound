@@ -4161,7 +4161,7 @@ fn compile_ios_scripts(
             }
             let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
             if let Ok(meta_text) = fs::read_to_string(&meta_path)
-                && let Ok(meta_val) = unbound_yaml::parse_value(&meta_text)
+                && let Ok(meta_val) = unbound_yaml::parse_meta_value(&meta_text)
                 && let Some(guid) = meta_val
                     .get("guid")
                     .and_then(|v| v.as_str())
@@ -4370,7 +4370,7 @@ fn compile_ios_scripts(
         plugin_dll_paths.push(dest);
         let meta_path = PathBuf::from(format!("{}.meta", plugin.file.display()));
         if let Ok(meta_text) = fs::read_to_string(&meta_path)
-            && let Ok(meta_val) = unbound_yaml::parse_value(&meta_text)
+            && let Ok(meta_val) = unbound_yaml::parse_meta_value(&meta_text)
             && let Some(guid) = meta_val
                 .get("guid")
                 .and_then(|v| v.as_str())

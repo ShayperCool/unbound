@@ -541,7 +541,13 @@ fn parse_meta(bytes: &[u8]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let text = std::str::from_utf8(bytes).context("not UTF-8")?;
-    unbound_yaml::parse_value(text)
+    let (value, recovered) = unbound_yaml::parse_meta_value_with_recovery(text)?;
+    if recovered {
+        tracing::warn!(
+            "a .meta file contains merge conflict markers; recovered its GUID and fell back to default importer settings"
+        );
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -917,6 +923,38 @@ mod tests {
             .unwrap();
         assert_ne!(override_key, key);
         assert_eq!(override_header, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_asset_when_meta_contains_merge_conflict_markers() {
+        let dir = temp_dir("conflict-meta");
+        let (source, meta) = (dir.join("model.obj"), dir.join("model.obj.meta"));
+        fs::write(&source, b"123456").unwrap();
+        fs::write(
+            &meta,
+            "fileFormatVersion: 2\n<<<<<<< HEAD\nguid: 0123456789abcdef0123456789abcdef\n=======\nguid: fedcba9876543210fedcba9876543210\n>>>>>>> branch\nn: 42\n",
+        )
+        .unwrap();
+        let importer = Counting(AtomicUsize::new(0));
+        let cache = AssetCache::new(dir.join("cache"));
+        // Recovers without error and falls back to default settings (`n` omitted -> -1).
+        let (out, outcome) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(*out, (6, -1));
+        assert_eq!(outcome, Outcome::Imported);
+
+        // Control: genuine malformed non-conflict YAML still fails.
+        let (bad_src, bad_meta) = (dir.join("bad.obj"), dir.join("bad.obj.meta"));
+        fs::write(&bad_src, b"123").unwrap();
+        fs::write(
+            &bad_meta,
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\n: [unclosed\n",
+        )
+        .unwrap();
+        assert!(cache.get_or_import(&importer, &bad_src, &bad_meta).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

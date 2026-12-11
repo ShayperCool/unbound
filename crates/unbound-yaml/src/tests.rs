@@ -1194,3 +1194,102 @@ fn value_size_and_parsed_collection_capacities_are_compact() {
     };
     assert_eq!(s.capacity(), 2);
 }
+
+#[test]
+fn parse_meta_value_recovers_merge_conflicts_and_rejects_malformed_yaml() {
+    // Fast path: valid .meta parses cleanly with recovered=false.
+    let valid = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  isReadable: 1\n";
+    let (val, recovered) = parse_meta_value_with_recovery(valid).unwrap();
+    assert!(!recovered);
+    assert_eq!(
+        val.path("TextureImporter.isReadable").unwrap().as_i64(),
+        Some(1)
+    );
+
+    // Standard 7-char conflict around guid: recovers first GUID as a guid-only map.
+    let conflict_guid = concat!(
+        "fileFormatVersion: 2\n",
+        "<<<<<<< HEAD\n",
+        "guid: 11111111111111111111111111111111\n",
+        "=======\n",
+        "guid: 22222222222222222222222222222222\n",
+        ">>>>>>> branch\n",
+        "ModelImporter:\n",
+        "  meshes:\n",
+        "    globalScale: 2\n",
+    );
+    let (val, recovered) = parse_meta_value_with_recovery(conflict_guid).unwrap();
+    assert!(recovered);
+    assert_eq!(val.get("fileFormatVersion").unwrap().as_str(), Some("2"));
+    assert_eq!(
+        val.get("guid").unwrap().as_str(),
+        Some("11111111111111111111111111111111")
+    );
+    assert!(val.get("ModelImporter").is_none());
+
+    // 8-char conflict markers with path suffix and CRLF + UTF-8 BOM.
+    let conflict_8 = concat!(
+        "\u{feff}fileFormatVersion: 2\r\n",
+        "<<<<<<<< HEAD:Assets/Dir.meta\r\n",
+        "guid: AABBCCDD00112233445566778899AABB\r\n",
+        "========\r\n",
+        "guid: 99999999999999999999999999999999\r\n",
+        ">>>>>>>> main:Assets/Other.meta\r\n",
+        "folderAsset: yes\r\n",
+    );
+    let (val, recovered) = parse_meta_value_with_recovery(conflict_8).unwrap();
+    assert!(recovered);
+    assert_eq!(
+        val.get("guid").unwrap().as_str(),
+        Some("aabbccdd00112233445566778899aabb")
+    );
+
+    // Conflict inside an importer section keeps an empty importer map (default settings, not guid-only).
+    let conflict_body = concat!(
+        "fileFormatVersion: 2\n",
+        "guid: 33333333333333333333333333333333\n",
+        "TextureImporter:\n",
+        "  serializedVersion: 13\n",
+        "<<<<<<< HEAD\n",
+        "  isReadable: 1\n",
+        "||||||| base\n",
+        "  isReadable: 0\n",
+        "=======\n",
+        "  isReadable: 0\n",
+        ">>>>>>> branch\n",
+    );
+    let (val, recovered) = parse_meta_value_with_recovery(conflict_body).unwrap();
+    assert!(recovered);
+    assert_eq!(
+        val.get("guid").unwrap().as_str(),
+        Some("33333333333333333333333333333333")
+    );
+    assert_eq!(
+        val.get("TextureImporter")
+            .unwrap()
+            .as_map()
+            .unwrap()
+            .0
+            .len(),
+        0
+    );
+
+    // Controls: non-conflict malformed YAML and conflict without valid GUID still return Err.
+    assert!(
+        parse_meta_value(
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\n: [unclosed\n"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_meta_value(
+            "fileFormatVersion: 2\n<<<<<<< HEAD\nguid: not-a-guid\n=======\n>>>>>>> branch\n"
+        )
+        .is_err()
+    );
+    assert!(!is_conflict_marker_line("<<<<<< short"));
+    assert!(!is_conflict_marker_line("<<<<<<<nospace"));
+    assert!(is_conflict_marker_line("<<<<<<< HEAD"));
+    assert!(is_conflict_marker_line("========"));
+    assert!(is_conflict_marker_line("||||||| base"));
+}

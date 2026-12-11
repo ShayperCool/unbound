@@ -885,7 +885,7 @@ pub(crate) fn execution_orders(graph: &unbound_project::Graph) -> BTreeMap<Strin
             let Ok(text) = std::fs::read_to_string(&meta) else {
                 continue;
             };
-            let Some(order) = unbound_yaml::parse_value(&text)
+            let Some(order) = unbound_yaml::parse_meta_value(&text)
                 .ok()
                 .and_then(|meta| execution_order(&meta))
             else {

@@ -129,7 +129,7 @@ const EDITOR_OS: &str = if cfg!(target_os = "macos") {
 /// of a `.meta` without any.
 pub fn native_plugin(file: &Path, path: &str) -> Option<Plugin> {
     let meta = std::fs::read_to_string(format!("{}.meta", file.display())).ok()?;
-    let meta = unbound_yaml::parse_value(&meta).ok()?;
+    let meta = unbound_yaml::parse_meta_value(&meta).ok()?;
     Some(native_plugin_from_meta(file, path, &meta))
 }
 
@@ -246,7 +246,7 @@ pub fn read_plugin(file: &Path, path: String, mutable: bool) -> Option<Plugin> {
         return None;
     }
     let meta = match std::fs::read_to_string(format!("{}.meta", file.display())) {
-        Ok(text) => unbound_yaml::parse_value(&text).ok()?,
+        Ok(text) => unbound_yaml::parse_meta_value(&text).ok()?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !mutable {
                 // The Editor's warning for such a file, once per file (the plugins are listed

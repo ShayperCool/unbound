@@ -340,10 +340,52 @@ pub fn changes(
 
 /// The `guid:`, the `labels:`, the importer section's name and its AssetBundle name and variant
 /// of a `.meta`; the rest is parsed by the importer that needs it.
+///
+/// Files with merge conflict markers recover the first valid `guid:` line and omit damaged
+/// importer settings; files with unrecoverable YAML syntax errors are ignored (empty header),
+/// matching the Unity 6000.0.71f1 Editor (`tests/projects/metayamlresilience`).
 pub fn read_meta_header(meta: &Path) -> MetaHeader {
     let Ok(text) = std::fs::read_to_string(meta) else {
         return MetaHeader::default();
     };
+    if meta_needs_yaml_validation(&text) {
+        match unbound_yaml::parse_meta_value_with_recovery(&text) {
+            Ok((value, recovered)) => {
+                if recovered {
+                    tracing::warn!(
+                        "The GUID inside '{}' cannot be extracted by the YAML Parser. Attempting to extract it via string matching instead.",
+                        meta.display()
+                    );
+                    let (guid, _) = meta_header(&value);
+                    let importer = value.as_map().and_then(|m| {
+                        m.iter()
+                            .find(|(k, _)| k.ends_with("Importer"))
+                            .map(|(k, _)| k.to_string())
+                    });
+                    return MetaHeader {
+                        guid,
+                        labels: Vec::new(),
+                        importer,
+                        bundle: Bundle::default(),
+                    };
+                }
+                let (guid, labels) = meta_header(&value);
+                return MetaHeader {
+                    guid,
+                    labels,
+                    importer: importer_section(&text),
+                    bundle: bundle(&text),
+                };
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "The contents of '{}' could not be parsed ({err:#}); ignoring asset.",
+                    meta.display()
+                );
+                return MetaHeader::default();
+            }
+        }
+    }
     let (guid, labels) = header(text.as_str());
     MetaHeader {
         guid,
@@ -351,6 +393,68 @@ pub fn read_meta_header(meta: &Path) -> MetaHeader {
         importer: importer_section(&text),
         bundle: bundle(&text),
     }
+}
+
+/// Fast linear check for lines that need YAML validation or merge-conflict recovery: conflict
+/// markers, leading `:` without a key, or unbalanced flow brackets (`[...]` / `{...}`).
+fn meta_needs_yaml_validation(text: &str) -> bool {
+    let mut brackets: i32 = 0;
+    let mut braces: i32 = 0;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if unbound_yaml::is_conflict_marker_line(line) {
+            return true;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            return true;
+        }
+        let mut quote: Option<u8> = None;
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == b'\\' && q == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        quote = None;
+                    }
+                }
+                None => match b {
+                    b'\'' | b'"' => quote = Some(b),
+                    b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => break,
+                    b'[' => brackets += 1,
+                    b']' => {
+                        brackets -= 1;
+                        if brackets < 0 {
+                            return true;
+                        }
+                    }
+                    b'{' => braces += 1,
+                    b'}' => {
+                        braces -= 1;
+                        if braces < 0 {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+    }
+    brackets != 0 || braces != 0
 }
 
 /// The importer section's `assetBundleName` and `assetBundleVariant` (the keys every importer's
@@ -394,7 +498,7 @@ pub fn read_meta_guid(meta: &Path) -> Option<Guid> {
 pub(crate) fn authored_meta_guid(meta: &Path) -> Option<Guid> {
     let text = std::fs::read_to_string(meta).ok()?;
     let scalar = text.as_str().scalar("guid")?;
-    Guid::parse(scalar).or_else(|| meta_header(&unbound_yaml::parse_value(&text).ok()?).0)
+    Guid::parse(scalar).or_else(|| meta_header(&unbound_yaml::parse_meta_value(&text).ok()?).0)
 }
 
 /// The database metadata reader, shared with field coverage. The file scanner retains its
@@ -682,5 +786,56 @@ mod db_tests {
         assert_eq!(db.len(), 2);
         db.remove_path("Assets/Nothing.asset");
         assert_eq!(db.len(), 2);
+    }
+
+    #[test]
+    fn read_meta_header_recovers_conflict_markers_and_ignores_malformed_yaml() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-assetdb-meta-resil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let conflict_guid = dir.join("ConflictGuid.obj.meta");
+        std::fs::write(
+            &conflict_guid,
+            "fileFormatVersion: 2\n<<<<<<< HEAD\nguid: 00000000000000000000000000000001\n=======\nguid: 00000000000000000000000000000002\n>>>>>>> branch\nModelImporter:\n  meshes:\n    globalScale: 2\n",
+        )
+        .unwrap();
+        let h = read_meta_header(&conflict_guid);
+        assert_eq!(h.guid, Some(Guid(1)));
+        assert_eq!(h.importer, None);
+
+        let conflict_body = dir.join("ConflictBody.png.meta");
+        std::fs::write(
+            &conflict_body,
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000003\nTextureImporter:\n<<<<<<< HEAD\n  isReadable: 1\n=======\n  isReadable: 0\n>>>>>>> branch\n",
+        )
+        .unwrap();
+        let h_body = read_meta_header(&conflict_body);
+        assert_eq!(h_body.guid, Some(Guid(3)));
+        assert_eq!(h_body.importer.as_deref(), Some("TextureImporter"));
+
+        // Control: non-conflict YAML syntax error ignores the asset (no GUID).
+        let malformed = dir.join("Malformed.txt.meta");
+        std::fs::write(
+            &malformed,
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000004\n: [unclosed\n",
+        )
+        .unwrap();
+        assert_eq!(read_meta_header(&malformed).guid, None);
+
+        // Control: valid meta with quoted brackets stays on the fast path.
+        let valid_quoted = dir.join("ValidQuoted.txt.meta");
+        std::fs::write(
+            &valid_quoted,
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000005\nTextScriptImporter:\n  userData: '[unclosed in quotes'\n",
+        )
+        .unwrap();
+        assert!(!meta_needs_yaml_validation(
+            &std::fs::read_to_string(&valid_quoted).unwrap()
+        ));
+        assert_eq!(read_meta_header(&valid_quoted).guid, Some(Guid(5)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

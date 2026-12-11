@@ -2428,7 +2428,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let asset = db.by_guid(guid).context("no such asset")?;
             let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
             let mut meta = match std::fs::read_to_string(&meta_path) {
-                Ok(text) => unbound_yaml::parse_value(&text)?,
+                Ok(text) => unbound_yaml::parse_meta_value(&text)?,
                 Err(_) => unbound_yaml::Value::Map(Default::default()),
             };
             if let unbound_yaml::Value::Map(map) = &mut meta {
@@ -4215,7 +4215,7 @@ fn imported_model(guid: Guid) -> Result<Arc<unbound_assets::ImportedModel>> {
         if s.new_meta_measured
             && std::fs::read_to_string(&meta)
                 .ok()
-                .and_then(|text| unbound_yaml::parse_value(&text).ok())
+                .and_then(|text| unbound_yaml::parse_meta_value(&text).ok())
                 .is_some_and(|value| unbound_assets::new_meta::names_no_importer(&value))
         {
             tracing::warn!(
@@ -4918,8 +4918,15 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
     let mut meta = if asset.is_root() {
         unbound_yaml::Value::Map(Default::default())
     } else {
-        let text = std::fs::read_to_string(format!("{}.meta", asset.file.display()))?;
-        unbound_yaml::parse_value(&text)?
+        let meta_path = format!("{}.meta", asset.file.display());
+        let text = std::fs::read_to_string(&meta_path)?;
+        let (value, recovered) = unbound_yaml::parse_meta_value_with_recovery(&text)?;
+        if recovered {
+            tracing::warn!(
+                "The GUID inside '{meta_path}' cannot be extracted by the YAML Parser; recovered via string matching and default importer settings."
+            );
+        }
+        value
     };
     // A .meta holding its GUID alone: the oldest settings of the importers that read those there
     // (a texture's, a sound's), as their imports read them, before a tree's settings apply.
@@ -5054,7 +5061,7 @@ fn plugin_default_section(request: &str) -> Result<String> {
     };
     let Some(meta) = std::fs::read_to_string(format!("{}.meta", asset.file.display()))
         .ok()
-        .and_then(|text| unbound_yaml::parse_value(&text).ok())
+        .and_then(|text| unbound_yaml::parse_meta_value(&text).ok())
     else {
         return none();
     };
@@ -5216,7 +5223,7 @@ fn note_guid_only_texture(s: &RuntimeState, asset: &unbound_project::assetdb::As
     }
     let guid_only = std::fs::read_to_string(meta)
         .ok()
-        .and_then(|text| unbound_yaml::parse_value(&text).ok())
+        .and_then(|text| unbound_yaml::parse_meta_value(&text).ok())
         .is_some_and(|value| unbound_assets::new_meta::names_no_importer(&value));
     if guid_only {
         guid_only_cube(s, asset);
@@ -6321,7 +6328,7 @@ fn upload_imported(
             // The importer retains float32 working pixels for both HDR storage formats.
             // Honour the target's explicit RGBAFloat override instead of narrowing it to Half.
             let meta = source.context("a floating-point atlas page")?.1;
-            let document = unbound_yaml::parse_value(&std::fs::read_to_string(meta)?)?;
+            let document = unbound_yaml::parse_meta_value(&std::fs::read_to_string(meta)?)?;
             let settings = unbound_assets::meta::importer(&document, "TextureImporter");
             match unbound_assets::texture::platform_format(settings, &importer.build_target) {
                 Some(20) => 9, // TextureImporterFormat.RGBAFloat -> TexturePacket RGBAFloat.

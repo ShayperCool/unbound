@@ -235,7 +235,7 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
             } else {
                 std::fs::read_to_string(meta_path(&asset.file))
                     .ok()
-                    .and_then(|t| unbound_yaml::parse_value(&t).ok())
+                    .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
                     .unwrap_or_default()
             };
             definition(&asset.file, &bytes, &meta).ok()
@@ -294,7 +294,7 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
             } else {
                 std::fs::read_to_string(meta_path(&master_asset.file))
                     .ok()
-                    .and_then(|t| unbound_yaml::parse_value(&t).ok())
+                    .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
                     .unwrap_or_default()
             };
             definition(&master_asset.file, &bytes, &m_meta)
@@ -740,7 +740,7 @@ fn render_mesh(sprite: &SpriteDef) -> (Vec<[f32; 2]>, Vec<u16>) {
 fn secondary_guids(meta: &Path) -> Vec<Guid> {
     let Some(value) = std::fs::read_to_string(meta)
         .ok()
-        .and_then(|t| unbound_yaml::parse_value(&t).ok())
+        .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
     else {
         return Vec::new();
     };
@@ -913,7 +913,7 @@ impl Importer for AtlasImporter<'_> {
         let bytes = std::fs::read(source)?;
         let meta = std::fs::read_to_string(meta_path(source))
             .ok()
-            .and_then(|t| unbound_yaml::parse_value(&t).ok())
+            .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
             .unwrap_or_default();
         let def = definition(source, &bytes, &meta)?;
         let mut files = Vec::new();
@@ -924,7 +924,7 @@ impl Importer for AtlasImporter<'_> {
             files.push(master.file.clone());
             let master_meta = std::fs::read_to_string(meta_path(&master.file))
                 .ok()
-                .and_then(|t| unbound_yaml::parse_value(&t).ok())
+                .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
                 .unwrap_or_default();
             if let Ok(master_def) =
                 definition(&master.file, &std::fs::read(&master.file)?, &master_meta)

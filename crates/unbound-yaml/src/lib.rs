@@ -34,6 +34,95 @@ pub fn parse_value(text: &str) -> Result<Value> {
     parser.parse_block(0)
 }
 
+/// Whether `line` is a version-control merge conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`,
+/// or `|||||||`, 7 or more repeated marker characters at column 0 followed by whitespace or EOL).
+pub fn is_conflict_marker_line(line: &str) -> bool {
+    let bytes = line.trim_end_matches(['\r', '\n']).as_bytes();
+    if bytes.len() < 7 {
+        return false;
+    }
+    let ch = bytes[0];
+    if !matches!(ch, b'<' | b'=' | b'>' | b'|') {
+        return false;
+    }
+    let run = bytes.iter().take_while(|&&b| b == ch).count();
+    if run < 7 {
+        return false;
+    }
+    matches!(bytes.get(run), None | Some(b' ' | b'\t'))
+}
+
+/// Parses a Unity `.meta` file, recovering when version-control conflict markers prevent YAML
+/// parsing (matches the Unity 6000.0.71f1 Editor, `tests/projects/metayamlresilience`).
+///
+/// Valid `.meta` files take the fast path (`parse_value`) with zero extra work. When YAML parsing
+/// fails on a file containing merge conflict markers and a valid 32-hex `guid:` line:
+/// - If the conflict occurs before any top-level `*Importer:` section, recovers a guid-only map
+///   (`fileFormatVersion` + `guid`), matching Unity's GUID string-matching fallback.
+/// - If a top-level `*Importer:` section appeared before the first conflict marker, keeps an
+///   empty section for that importer so it uses its default settings rather than guid-only ones.
+/// - Non-conflict YAML syntax errors (such as unclosed flow collections) still return `Err`.
+pub fn parse_meta_value(text: &str) -> Result<Value> {
+    parse_meta_value_with_recovery(text).map(|(value, _)| value)
+}
+
+/// Like [`parse_meta_value`], also reporting whether conflict-marker fallback recovery was used.
+pub fn parse_meta_value_with_recovery(text: &str) -> Result<(Value, bool)> {
+    match parse_value(text) {
+        Ok(value) => Ok((value, false)),
+        Err(err) => {
+            let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+            let Some(conflict_offset) = first_conflict_marker_offset(clean) else {
+                return Err(err);
+            };
+            let Some(guid) = extract_meta_guid(clean) else {
+                return Err(err);
+            };
+            let prefix = &clean[..conflict_offset];
+            let format_version = prefix
+                .lines()
+                .find_map(|line| line.strip_prefix("fileFormatVersion:"))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "2".to_string());
+            let mut map = Map::default();
+            map.insert("fileFormatVersion", Value::Scalar(format_version));
+            map.insert("guid", Value::Scalar(guid));
+            if let Some(importer) = top_level_importer_section(prefix) {
+                map.insert(&importer, Value::Map(Map::default()));
+            }
+            Ok((Value::Map(map), true))
+        }
+    }
+}
+
+fn first_conflict_marker_offset(text: &str) -> Option<usize> {
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        if is_conflict_marker_line(raw) {
+            return Some(offset);
+        }
+        offset += raw.len();
+    }
+    None
+}
+
+fn extract_meta_guid(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let value = line.strip_prefix("guid:")?.trim();
+        (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| value.to_ascii_lowercase())
+    })
+}
+
+fn top_level_importer_section(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let trimmed = line.trim_end_matches('\r');
+        let key = trimmed.strip_suffix(':')?;
+        (!key.starts_with([' ', '\t']) && key.ends_with("Importer")).then(|| key.to_string())
+    })
+}
+
 /// Parses a tagged multi-document file. Documents are parsed in parallel.
 pub fn parse_documents(text: &str) -> Result<Vec<Document>> {
     parse_documents_with(text, false)

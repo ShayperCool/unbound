@@ -851,7 +851,7 @@ pub(super) fn settings_report(
                 let asset_path = format!("{}.meta", asset.path);
                 let input = std::fs::read_to_string(&file)
                     .context("reading importer metadata")
-                    .and_then(|text| unbound_yaml::parse_value(&text));
+                    .and_then(|text| unbound_yaml::parse_meta_value(&text));
                 let mut body = match input {
                     Ok(body) => body,
                     Err(error) => {

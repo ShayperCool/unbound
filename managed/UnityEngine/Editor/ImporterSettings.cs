@@ -960,13 +960,20 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>Read/Write: the meshes section's in older .meta layouts, else the animations
-        /// section's (the native importer reads the same).</summary>
-        string ReadableKey => MetaSettings.Find(m_Settings, "meshes.isReadable") != null ? "meshes.isReadable" : "animations.isReadable";
+        bool HasSerializedVersion => MetaSettings.Find(m_Settings, "serializedVersion") != null;
+
+        /// <summary>Read/Write: the meshes section's in older .meta layouts (or unversioned metas
+        /// that set it), else the animations section's. An empty/guid-only section without
+        /// <c>serializedVersion</c> defaults to true (matches Unity 6000.0.71f1,
+        /// tests/projects/metayamlresilience).</summary>
+        string ReadableKey => (!HasSerializedVersion || I("serializedVersion") < 19300)
+            && MetaSettings.Find(m_Settings, "meshes.isReadable") != null
+            ? "meshes.isReadable"
+            : "animations.isReadable";
 
         public bool isReadable
         {
-            get { CheckImporterState("get_isReadable"); return B(ReadableKey); }
+            get { CheckImporterState("get_isReadable"); return B(ReadableKey, !HasSerializedVersion); }
             set { CheckImporterState("set_isReadable"); SetB(ReadableKey, value); }
         }
 
