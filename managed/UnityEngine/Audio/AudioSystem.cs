@@ -360,8 +360,8 @@ namespace Unbound.Runtime
 
         // ------------------------------------------------------------------ threading
 
-        /// <summary>The audio API may only be used on the main thread outside the mixer's callbacks
-        /// (where the mixer is busy).</summary>
+        /// <summary>Audio lifecycle and capture entry points (such as AudioRenderer and
+        /// AudioSettings.Reset) may only run on the main thread outside audio callbacks.</summary>
         internal static bool IsCallerAllowed() => !MainThreadCheck.t_InAudioCallback && MainThreadCheck.Allowed;
 
         internal static void CheckMainThread(string api)
@@ -832,7 +832,7 @@ namespace Unbound.Runtime
                 s_Status = AudioBackend.Current.Frame(frame);
             }
             FlushPendingUnloads();
-            AudioFilters.InstalledListenerPlan(frame.ListenerPlan);
+            AudioFilters.InstalledListenerPlan(frame.ListenerPlan, asyncDevice: s_Status.Device != 0);
             frame.Filters = null;
         }
 
@@ -882,6 +882,8 @@ namespace Unbound.Runtime
 
         static readonly ConcurrentDictionary<ulong, Action<float[], int>[]> s_Filters = new ConcurrentDictionary<ulong, Action<float[], int>[]>();
         static readonly ConcurrentDictionary<uint, Action<float[], int>[]> s_ListenerPlans = new();
+        static readonly uint[] s_RetiringListenerPlans = new uint[4];
+        static int s_RetiringPlanSlot;
         static Action<float[], int>[] s_ListenerPlanScripts;
         static uint s_ListenerPlanGeneration, s_InstalledListenerPlan;
         internal static uint ListenerPlan { get; private set; }
@@ -1086,13 +1088,26 @@ namespace Unbound.Runtime
             return scripts != null;
         }
 
-        // Frame() returns after the previous audio callback finishes. A callback that starts
-        // after that uses the installed frame's plan, so the previous plan can now retire.
-        internal static void InstalledListenerPlan(uint plan)
+        // With a synchronous virtual device, Frame() has already installed `plan`, so `previous`
+        // can retire immediately. With a real-time device, Frame() enqueues lock-free, so retain
+        // replaced plans across several frames so an in-flight audio block never misses its plan.
+        internal static void InstalledListenerPlan(uint plan, bool asyncDevice = false)
         {
             uint previous = s_InstalledListenerPlan;
             s_InstalledListenerPlan = plan;
-            if (previous != 0 && previous != plan) s_ListenerPlans.TryRemove(previous, out _);
+            uint toRetire = previous != 0 && previous != plan ? previous : 0;
+            if (!asyncDevice)
+            {
+                if (toRetire != 0) s_ListenerPlans.TryRemove(toRetire, out _);
+            }
+            else
+            {
+                uint evicted = s_RetiringListenerPlans[s_RetiringPlanSlot];
+                s_RetiringListenerPlans[s_RetiringPlanSlot] = toRetire;
+                s_RetiringPlanSlot = (s_RetiringPlanSlot + 1) % s_RetiringListenerPlans.Length;
+                if (evicted != 0 && evicted != plan && evicted != s_InstalledListenerPlan)
+                    s_ListenerPlans.TryRemove(evicted, out _);
+            }
             if (plan == 0)
             {
                 ListenerPlan = 0;
@@ -1104,6 +1119,8 @@ namespace Unbound.Runtime
         {
             s_Filters.TryRemove(ListenerKey, out _);
             s_ListenerPlans.Clear();
+            Array.Clear(s_RetiringListenerPlans, 0, s_RetiringListenerPlans.Length);
+            s_RetiringPlanSlot = 0;
             s_ListenerPlanScripts = null;
             ListenerPlan = s_InstalledListenerPlan = 0;
         }

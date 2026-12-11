@@ -29,6 +29,9 @@ namespace UnityEngine.Audio
         internal readonly Dictionary<string, string> m_Exposed = new Dictionary<string, string>(StringComparer.Ordinal);
         /// <summary>Parameter GUID → value set by the snapshots.</summary>
         internal readonly Dictionary<string, float> m_Values = new Dictionary<string, float>();
+        /// <summary>Guards exposed parameter override maps so SetFloat/GetFloat/ClearFloat remain
+        /// safe when called concurrently with AudioSystem.Update.</summary>
+        readonly object m_ParamLock = new object();
         /// <summary>Exposed parameters set by SetFloat (they no longer follow the snapshots).</summary>
         internal readonly Dictionary<string, float> m_Overrides = new Dictionary<string, float>();
         internal readonly Dictionary<string, float> m_Defaults = new Dictionary<string, float>();
@@ -200,8 +203,11 @@ namespace UnityEngine.Audio
                 if (Trace.AudioOn) Trace.Audio($"SetFloat '{name}' on mixer '{m_Name}': not an exposed parameter");
                 return false;
             }
-            m_PendingClears.Remove(guid);
-            m_Overrides[guid] = value;
+            lock (m_ParamLock)
+            {
+                m_PendingClears.Remove(guid);
+                m_Overrides[guid] = value;
+            }
             if (Trace.AudioOn) Trace.Audio($"SetFloat '{name}' = {value} on mixer '{m_Name}'");
             return true;
         }
@@ -214,7 +220,10 @@ namespace UnityEngine.Audio
                 && !SupportsTimedSidechain(guid, m_TransitionTypes, m_UpdateMode)
                 && m_To.TryGetValue(guid, out var target) && target != SnapshotValue(guid))
                 throw new NotSupportedException("AudioMixer ClearFloat would enable an unmeasured timed snapshot change to a Send level or Duck Volume parameter");
-            m_PendingClears.Add(guid);
+            lock (m_ParamLock)
+            {
+                m_PendingClears.Add(guid);
+            }
             return true;
         }
 
@@ -231,19 +240,22 @@ namespace UnityEngine.Audio
                 value = 0f;
                 return false;
             }
-            if (!m_PendingClears.Contains(guid))
+            lock (m_ParamLock)
             {
-                value = Value(guid);
+                if (!m_PendingClears.Contains(guid))
+                {
+                    value = ValueLocked(guid);
+                    return true;
+                }
+                // Documented (6000.0 AudioMixer.GetFloat): after ClearFloat the snapshot value. The
+                // 6000.0.71f1 captures add one exception: an override already submitted to audio
+                // (mixerfilters set_lp) reads until the audio update consumes the clear, unlike a
+                // set/clear before submission (audiodistortion mix_clear).
+                if (Compat.MixerClearFloatSubmissionMeasured && m_SubmittedOverrides.TryGetValue(guid, out value))
+                    return true;
+                value = m_Values.TryGetValue(guid, out var snapshot) ? snapshot : m_Defaults.TryGetValue(guid, out var fallback) ? fallback : 0f;
                 return true;
             }
-            // Documented (6000.0 AudioMixer.GetFloat): after ClearFloat the snapshot value. The
-            // 6000.0.71f1 captures add one exception: an override already submitted to audio
-            // (mixerfilters set_lp) reads until the audio update consumes the clear, unlike a
-            // set/clear before submission (audiodistortion mix_clear).
-            if (Compat.MixerClearFloatSubmissionMeasured && m_SubmittedOverrides.TryGetValue(guid, out value))
-                return true;
-            value = m_Values.TryGetValue(guid, out var snapshot) ? snapshot : m_Defaults.TryGetValue(guid, out var fallback) ? fallback : 0f;
-            return true;
         }
 
         internal float GetAbsoluteAudibilityFromGroup(AudioMixerGroup group) => group == null ? 0f : group.EffectiveGain(0);
@@ -262,12 +274,30 @@ namespace UnityEngine.Audio
             return false;
         }
 
-        internal bool HasOverride(string guid) => HasDspOverride(guid) && !m_PendingClears.Contains(guid);
-        internal bool HasDspOverride(string guid) => m_Overrides.ContainsKey(guid);
-        internal float SnapshotValue(string guid) => m_Values.TryGetValue(guid, out var value) ? value : m_Defaults.TryGetValue(guid, out value) ? value : 0f;
+        internal bool HasOverride(string guid)
+        {
+            lock (m_ParamLock) return m_Overrides.ContainsKey(guid) && !m_PendingClears.Contains(guid);
+        }
+
+        internal bool HasDspOverride(string guid)
+        {
+            lock (m_ParamLock) return m_Overrides.ContainsKey(guid);
+        }
+
+        internal float SnapshotValue(string guid)
+        {
+            lock (m_ParamLock)
+                return m_Values.TryGetValue(guid, out var value) ? value : m_Defaults.TryGetValue(guid, out value) ? value : 0f;
+        }
 
         /// <summary>A parameter's current value.</summary>
         internal float Value(string guid)
+        {
+            if (guid == null) return 0f;
+            lock (m_ParamLock) return ValueLocked(guid);
+        }
+
+        float ValueLocked(string guid)
         {
             if (guid == null) return 0f;
             if (m_Overrides.TryGetValue(guid, out var v)) return v;
@@ -307,33 +337,36 @@ namespace UnityEngine.Audio
         /// <summary>Advances a snapshot transition (scaled or unscaled time, by update mode).</summary>
         internal void Tick(float scaledDelta, float unscaledDelta)
         {
-            if (m_PendingClears.Count == 0 && m_Overrides.Count == 0 && m_SubmittedOverrides.Count == 0
-                && m_InstantTarget == null && m_To == null)
-                return;
-            foreach (var guid in m_PendingClears) m_Overrides.Remove(guid);
-            m_PendingClears.Clear();
-            m_SubmittedOverrides.Clear();
-            foreach (var pair in m_Overrides) m_SubmittedOverrides[pair.Key] = pair.Value;
-            if (m_InstantTarget != null)
+            lock (m_ParamLock)
             {
-                foreach (var pair in m_InstantTarget) m_Values[pair.Key] = pair.Value;
-                m_InstantTarget = null;
+                if (m_PendingClears.Count == 0 && m_Overrides.Count == 0 && m_SubmittedOverrides.Count == 0
+                    && m_InstantTarget == null && m_To == null)
+                    return;
+                foreach (var guid in m_PendingClears) m_Overrides.Remove(guid);
+                m_PendingClears.Clear();
+                m_SubmittedOverrides.Clear();
+                foreach (var pair in m_Overrides) m_SubmittedOverrides[pair.Key] = pair.Value;
+                if (m_InstantTarget != null)
+                {
+                    foreach (var pair in m_InstantTarget) m_Values[pair.Key] = pair.Value;
+                    m_InstantTarget = null;
+                }
+                if (m_To == null) return;
+                float delta = m_UpdateMode == AudioMixerUpdateMode.UnscaledTime ? unscaledDelta : scaledDelta;
+                m_Elapsed += delta;
+                // Accumulate normalized progress, preserving rounding across changing frame durations.
+                // Unity 6000.0.71f1, tests/projects/audiodistortion live snapshot controls.
+                m_Progress += m_Duration > 0f ? delta / m_Duration : 1f;
+                float t = m_Duration > 0f
+                    ? Mathf.Clamp01(Compat.MixerSnapshotProgressMeasured ? m_Progress : m_Elapsed / m_Duration) : 1f;
+                foreach (var pair in m_To)
+                {
+                    float from = m_From.TryGetValue(pair.Key, out var f) ? f : (m_Defaults.TryGetValue(pair.Key, out var d) ? d : 0f);
+                    m_TransitionTypes.TryGetValue(pair.Key, out var type);
+                    m_Values[pair.Key] = Interpolate(type, from, pair.Value, t);
+                }
+                if (t >= 1f) m_To = null;
             }
-            if (m_To == null) return;
-            float delta = m_UpdateMode == AudioMixerUpdateMode.UnscaledTime ? unscaledDelta : scaledDelta;
-            m_Elapsed += delta;
-            // Accumulate normalized progress, preserving rounding across changing frame durations.
-            // Unity 6000.0.71f1, tests/projects/audiodistortion live snapshot controls.
-            m_Progress += m_Duration > 0f ? delta / m_Duration : 1f;
-            float t = m_Duration > 0f
-                ? Mathf.Clamp01(Compat.MixerSnapshotProgressMeasured ? m_Progress : m_Elapsed / m_Duration) : 1f;
-            foreach (var pair in m_To)
-            {
-                float from = m_From.TryGetValue(pair.Key, out var f) ? f : (m_Defaults.TryGetValue(pair.Key, out var d) ? d : 0f);
-                m_TransitionTypes.TryGetValue(pair.Key, out var type);
-                m_Values[pair.Key] = Interpolate(type, from, pair.Value, t);
-            }
-            if (t >= 1f) m_To = null;
         }
 
         /// <summary>UnityEditor.Audio.ParameterTransitionType: Lerp, Smoothstep, Squared, SquareRoot,
