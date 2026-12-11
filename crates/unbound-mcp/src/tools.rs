@@ -2712,7 +2712,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             "Clears baked NavMesh data from the live NavMesh world (and optionally deletes the persisted NavMesh.asset file).",
             json!({
                 "scene": { "type": "string", "description": "Optional open scene selector." },
-                "all": { "type": "boolean", "default": true, "description": "Clear all live NavMeshData instances across scenes." },
+                "all": { "type": "boolean", "description": "Clear all live NavMeshData instances across scenes (defaults to true when 'scene' is omitted, false when 'scene' is specified)." },
                 "deleteAsset": { "type": "boolean", "default": false, "description": "Also delete the scene's NavMesh.asset (or explicit assetPath)." },
                 "assetPath": { "type": "string", "description": "Optional explicit Assets/.../*.asset path to delete when deleteAsset is true." }
             }),

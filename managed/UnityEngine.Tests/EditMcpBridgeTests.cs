@@ -2329,6 +2329,8 @@ namespace UnityEngine.Tests
             public string[] tags = new[] { "alpha" };
             public Wave5NestedStats nested = new Wave5NestedStats { multiplier = 1.0f, maxWave = 5 };
             public Material themeMaterial;
+            [HideInInspector]
+            public int hiddenSecret = 42;
         }
 
         [Fact]
@@ -2420,6 +2422,28 @@ namespace UnityEngine.Tests
                 Assert.False(badRemove.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal("invalid_argument", badRemove.RootElement.GetProperty("error").GetProperty("code").GetString());
 
+                // Regression (P2-1): create: true on existing ID rejected; create: false on unknown name rejected; empty rename rejected.
+                using var badCreateExistingId = Exec("navmesh_settings_set", new
+                {
+                    agents = new object[] { new { agentTypeID = 0, name = "DupHumanoid", create = true } },
+                });
+                Assert.False(badCreateExistingId.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("already_exists", badCreateExistingId.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var badUnknownName = Exec("navmesh_settings_set", new
+                {
+                    agents = new object[] { new { name = "TypoAgent", agentRadius = 0.7f } },
+                });
+                Assert.False(badUnknownName.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("not_found", badUnknownName.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var badEmptyName = Exec("navmesh_settings_set", new
+                {
+                    agents = new object[] { new { agentTypeID = 0, name = "   " } },
+                });
+                Assert.False(badEmptyName.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badEmptyName.RootElement.GetProperty("error").GetProperty("code").GetString());
+
                 // ── 2. navmesh_bake / navmesh_query / navmesh_clear ───────────────────────────
                 CleanupOpenScenes();
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
@@ -2458,8 +2482,26 @@ namespace UnityEngine.Tests
                 Assert.True(br.GetProperty("polygonCount").GetInt32() > 0);
                 Assert.True(br.GetProperty("vertexCount").GetInt32() > 0);
                 Assert.True(br.GetProperty("saved").GetBoolean());
-                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Nav", "Wave5NavMesh.asset")));
-                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Nav", "Wave5NavMesh.asset.meta")));
+                Assert.False(string.IsNullOrEmpty(br.GetProperty("assetGuid").GetString()));
+                string savedNavMeshPath = Path.Combine(tempDir, "Assets", "Nav", "Wave5NavMesh.asset");
+                Assert.True(File.Exists(savedNavMeshPath));
+                Assert.True(File.Exists(savedNavMeshPath + ".meta"));
+
+                // Regression (P2-7): invalid numeric collectGeometry rejected cleanly.
+                using var badGeom = Exec("navmesh_bake", new { collectGeometry = "999", saveAsset = false });
+                Assert.False(badGeom.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badGeom.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // Regression (P2-8): reload persisted NavMesh.asset YAML via NavMeshData.ReadSerialized and verify tile + path round-trip!
+                {
+                    var navDocs = UnityYamlText.Parse(File.ReadAllText(savedNavMeshPath));
+                    Assert.Single(navDocs);
+                    var reloadedData = new UnityEngine.AI.NavMeshData();
+                    reloadedData.ReadSerialized(navDocs[0].Body.ToNode(), null);
+                    Assert.Equal(br.GetProperty("tileCount").GetInt32(), reloadedData.m_Tiles.Count);
+                    Assert.True(reloadedData.m_Tiles.Sum(t => t.header.polyCount) > 0);
+                    UnityEngine.Object.DestroyImmediate(reloadedData);
+                }
 
                 // SamplePosition hit on walkable floor vs miss far off-mesh.
                 using var sampleHit = Exec("navmesh_query", new
@@ -2531,6 +2573,19 @@ namespace UnityEngine.Tests
                 });
                 Assert.True(blockedPath.RootElement.GetProperty("ok").GetBoolean());
                 Assert.NotEqual("PathComplete", blockedPath.RootElement.GetProperty("result").GetProperty("status").GetString());
+
+                // Regression (P1-1): navmesh_clear with invalid or non-.asset path fails atomically without clearing live NavMesh!
+                using var badClearTraversal = Exec("navmesh_clear", new { deleteAsset = true, assetPath = "../escape.asset" });
+                Assert.False(badClearTraversal.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badClearTraversal.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var badClearNonAsset = Exec("navmesh_clear", new { deleteAsset = true, assetPath = "Assets/Shaders/Wave5Custom.shader" });
+                Assert.False(badClearNonAsset.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badClearNonAsset.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.True(File.Exists(Path.Combine(tempDir, "Assets", "Shaders", "Wave5Custom.shader")));
+                // Live NavMesh must still be intact after the rejected clear calls.
+                Assert.True(Exec("navmesh_query", new { operation = "sample_position", position = new[] { -5f, 0f, 0f }, maxDistance = 2.0f })
+                    .RootElement.GetProperty("result").GetProperty("hit").GetBoolean());
 
                 // navmesh_clear clears live world & deletes asset.
                 using var clearRes = Exec("navmesh_clear", new
@@ -2648,6 +2703,18 @@ namespace UnityEngine.Tests
                 using var matAfterRedo = Exec("material_get", new { path = "Assets/Materials/Wave5Hero.mat" });
                 Assert.Equal(3000, matAfterRedo.RootElement.GetProperty("result").GetProperty("renderQueue").GetInt32());
 
+                // Regression (P1-3): switching shader while passing old-shader-only property must fail atomically with not_found.
+                using var badSwitchWithOldProp = Exec("material_set", new
+                {
+                    path = "Assets/Materials/Wave5Hero.mat",
+                    shader = "Custom/Wave5Unlit",
+                    properties = new Dictionary<string, object> { ["_Metallic"] = 0.5f },
+                });
+                Assert.False(badSwitchWithOldProp.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("not_found", badSwitchWithOldProp.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.Equal("Custom/Wave5Test", Exec("material_get", new { path = "Assets/Materials/Wave5Hero.mat" })
+                    .RootElement.GetProperty("result").GetProperty("shader").GetProperty("name").GetString());
+
                 // Shader switch + Undo rollback.
                 using var matSwitchShader = Exec("material_set", new
                 {
@@ -2701,6 +2768,21 @@ namespace UnityEngine.Tests
                 Assert.Equal(2.5f, soFields.GetProperty("nested").GetProperty("multiplier").GetSingle(), 3);
                 Assert.Equal(2, soFields.GetProperty("tags").GetArrayLength());
                 Assert.Equal("Assets/Materials/Wave5Hero.mat", soFields.GetProperty("themeMaterial").GetProperty("assetPath").GetString());
+                Assert.False(soFields.TryGetProperty("hiddenSecret", out _));
+
+                // Regression (P2-2): includeHidden: true surfaces [HideInInspector] fields.
+                using var soGetHidden = Exec("scriptable_object_get", new { path = "Assets/Configs/Wave5Config.asset", includeHidden = true });
+                Assert.True(soGetHidden.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(42, soGetHidden.RootElement.GetProperty("result").GetProperty("fields").GetProperty("hiddenSecret").GetInt32());
+
+                // Regression (P2-4): m_Script cannot be mutated via scriptable_object_set.
+                using var soBadScript = Exec("scriptable_object_set", new
+                {
+                    path = "Assets/Configs/Wave5Config.asset",
+                    fields = new Dictionary<string, object> { ["m_Script"] = (object)null },
+                });
+                Assert.False(soBadScript.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", soBadScript.RootElement.GetProperty("error").GetProperty("code").GetString());
 
                 using var soSingleField = Exec("scriptable_object_get", new { path = "Assets/Configs/Wave5Config.asset", field = "nested.maxWave" });
                 Assert.True(soSingleField.RootElement.GetProperty("ok").GetBoolean());
@@ -2765,6 +2847,29 @@ namespace UnityEngine.Tests
                 using var histEmpty = Exec("undo_history_get", new { });
                 Assert.Equal(0, histEmpty.RootElement.GetProperty("result").GetProperty("undoCount").GetInt32());
 
+                // Regression (P1-2 & P2-5): Play-mode light/camera configure must not push phantom Undo groups, and undo_redo rejects Play mode.
+                EditorSession.IsPlaying = true;
+                try
+                {
+                    using var playLight = Exec("light_configure", new { id = lightGoId, intensity = 1.5f });
+                    Assert.True(playLight.RootElement.GetProperty("ok").GetBoolean());
+                    using var playCam = Exec("camera_configure", new { id = camGoId, fieldOfView = 65f });
+                    Assert.True(playCam.RootElement.GetProperty("ok").GetBoolean());
+                    using var histAfterPlay = Exec("undo_history_get", new { });
+                    Assert.Equal(0, histAfterPlay.RootElement.GetProperty("result").GetProperty("undoCount").GetInt32());
+                    using var playUndoBlocked = Exec("undo_redo", new { action = "undo" });
+                    Assert.False(playUndoBlocked.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.Equal("invalid_phase", playUndoBlocked.RootElement.GetProperty("error").GetProperty("code").GetString());
+                }
+                finally
+                {
+                    EditorSession.IsPlaying = false;
+                }
+                // Reset defaults for Edit-mode undo test below.
+                Exec("light_configure", new { id = lightGoId, intensity = 1.0f }).Dispose();
+                Exec("camera_configure", new { id = camGoId, fieldOfView = 60f }).Dispose();
+                Undo.ClearAll();
+
                 // Invalid clip planes rejected with zero mutation.
                 using var badCam = Exec("camera_configure", new { id = camGoId, nearClipPlane = 50f, farClipPlane = 10f });
                 Assert.False(badCam.RootElement.GetProperty("ok").GetBoolean());
@@ -2823,18 +2928,23 @@ namespace UnityEngine.Tests
                 Assert.False(cw.GetProperty("allowHDR").GetBoolean());
                 Assert.False(cw.GetProperty("allowMSAA").GetBoolean());
 
-                // Inspect undo history and perform 2-step undo + 2-step redo!
+                // Inspect undo history (exact 1:1 group count == 2!) and perform 2-step undo + 2-step redo!
                 using var hist = Exec("undo_history_get", new { limit = 10 });
                 Assert.True(hist.RootElement.GetProperty("ok").GetBoolean());
                 var h = hist.RootElement.GetProperty("result");
                 Assert.True(h.GetProperty("canUndo").GetBoolean());
                 Assert.False(h.GetProperty("canRedo").GetBoolean());
-                Assert.True(h.GetProperty("undoCount").GetInt32() >= 2);
+                Assert.Equal(2, h.GetProperty("undoCount").GetInt32());
+                Assert.Equal(2, h.GetProperty("undoStack").GetArrayLength());
+                Assert.Equal("Configure KeyLight", h.GetProperty("undoStack")[0].GetString());
+                Assert.Equal("Configure HeroCam", h.GetProperty("undoStack")[1].GetString());
                 Assert.Equal("Configure HeroCam", h.GetProperty("latestUndo").GetString());
 
                 using var undoTwo = Exec("undo_redo", new { action = "undo", steps = 2 });
                 Assert.True(undoTwo.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(2, undoTwo.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+                Assert.Equal(0, undoTwo.RootElement.GetProperty("result").GetProperty("undoCount").GetInt32());
+                Assert.Equal(2, undoTwo.RootElement.GetProperty("result").GetProperty("redoCount").GetInt32());
                 Assert.True(undoTwo.RootElement.GetProperty("result").GetProperty("canRedo").GetBoolean());
 
                 // Verify both Camera and Light rolled back!
@@ -2849,8 +2959,18 @@ namespace UnityEngine.Tests
                 // Redo 2 steps -> restores both!
                 using var redoTwo = Exec("undo_redo", new { action = "redo", steps = 2 });
                 Assert.Equal(2, redoTwo.RootElement.GetProperty("result").GetProperty("performed").GetInt32());
+                Assert.Equal(2, redoTwo.RootElement.GetProperty("result").GetProperty("undoCount").GetInt32());
+                Assert.Equal(0, redoTwo.RootElement.GetProperty("result").GetProperty("redoCount").GetInt32());
                 Assert.Equal("Spot", Exec("light_configure", new { id = lightGoId }).RootElement.GetProperty("result").GetProperty("type").GetString());
                 Assert.True(Exec("camera_configure", new { id = camGoId }).RootElement.GetProperty("result").GetProperty("orthographic").GetBoolean());
+
+                // Regression (P2-5): undo_redo rejected while explicit undo group is open.
+                using var openGrp = Exec("undo_begin_group", new { name = "ExplicitGroup" });
+                Assert.True(openGrp.RootElement.GetProperty("ok").GetBoolean());
+                using var blockedDuringGroup = Exec("undo_redo", new { action = "undo" });
+                Assert.False(blockedDuringGroup.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_operation", blockedDuringGroup.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Exec("undo_end_group", new { }).Dispose();
 
                 // batch_execute with undoGroupName must reject undo_redo cleanly.
                 using var badBatchUndo = Exec("batch_execute", new

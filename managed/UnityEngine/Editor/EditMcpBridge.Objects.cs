@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using UnityEditor;
@@ -482,6 +484,14 @@ namespace Unbound.Runtime
 
         static JsonNode HandleUndoRedo(JsonElement args)
         {
+            RequireEditMode("undo_redo");
+            if (s_ExplicitUndoGroup.HasValue)
+            {
+                throw new McpError(
+                    "invalid_operation",
+                    "Cannot call 'undo_redo' while an explicit Undo group from 'undo_begin_group' is open. Call 'undo_end_group' first.");
+            }
+
             string action = RequireString(args, "action").Trim().ToLowerInvariant();
             if (action != "undo" && action != "redo")
                 throw new McpError("invalid_argument", $"Parameter 'action' must be 'undo' or 'redo', got '{action}'.");
@@ -525,11 +535,41 @@ namespace Unbound.Runtime
             return BuildUndoHistoryNode(limitArg ?? 50);
         }
 
+        static readonly FieldInfo s_UndoStackField = typeof(Undo).GetField("s_Undo", BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly FieldInfo s_RedoStackField = typeof(Undo).GetField("s_Redo", BindingFlags.Static | BindingFlags.NonPublic);
+        static PropertyInfo s_UndoGroupDisplayNameProp;
+
+        static bool TryReadUndoGroupNames(List<string> undoGroups, List<string> redoGroups)
+        {
+            if (s_UndoStackField == null || s_RedoStackField == null) return false;
+            if (s_UndoStackField.GetValue(null) is not IList undoList || s_RedoStackField.GetValue(null) is not IList redoList)
+                return false;
+
+            string GetGroupDisplayName(object group)
+            {
+                if (group == null) return "";
+                s_UndoGroupDisplayNameProp ??= group.GetType().GetProperty("DisplayName", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                return s_UndoGroupDisplayNameProp?.GetValue(group) as string ?? "";
+            }
+
+            undoGroups.Clear();
+            for (int i = 0; i < undoList.Count; i++)
+                undoGroups.Add(GetGroupDisplayName(undoList[i]));
+
+            redoGroups.Clear();
+            // s_Redo stores the next-to-redo group at the top (last index).
+            for (int i = redoList.Count - 1; i >= 0; i--)
+                redoGroups.Add(GetGroupDisplayName(redoList[i]));
+
+            return true;
+        }
+
         static JsonObject BuildUndoHistoryNode(int limit)
         {
             var undoNames = new List<string>();
             var redoNames = new List<string>();
-            Undo.GetRecords(undoNames, redoNames);
+            if (!TryReadUndoGroupNames(undoNames, redoNames))
+                Undo.GetRecords(undoNames, redoNames);
 
             var undoArr = new JsonArray();
             int undoStart = Math.Max(0, undoNames.Count - limit);

@@ -98,11 +98,14 @@ namespace Unbound.Runtime
                 if (doubleSidedGI.HasValue) mat.doubleSidedGI = doubleSidedGI.Value;
 
                 EnsureParentFolderExists(path);
-                if (overwrite && AssetDatabase.AssetPathExists(path))
-                    AssetDatabase.DeleteAsset(path);
-
                 AssetDatabase.CreateAsset(mat, path);
                 AssetDatabase.SaveAssets();
+
+                string fullPath = string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+                    ? null
+                    : Path.Combine(ProjectInfo.ProjectPath, path);
+                if (!AssetDatabase.AssetPathExists(path) && (string.IsNullOrEmpty(fullPath) || !File.Exists(fullPath)))
+                    throw new McpError("invalid_operation", $"Failed to create Material asset '{path}'.");
 
                 var loaded = AssetDatabase.LoadAssetAtPath<Material>(path) ?? mat;
                 var result = SerializeMaterialDetails(loaded, path, includeHidden: false);
@@ -129,6 +132,8 @@ namespace Unbound.Runtime
             RequireEditMode("material_set");
             var (mat, assetPath) = ResolveMaterialTarget(args);
             bool save = GetBool(args, "save") ?? true;
+            if (!string.IsNullOrEmpty(assetPath))
+                EnsureMutableProjectAssetPath(assetPath, "material_set");
             if (save && mat.IsPersistentAsset)
                 RequireWritableProject("material_set");
 
@@ -138,7 +143,8 @@ namespace Unbound.Runtime
                 nextShader = ResolveShaderOrThrow(shaderArg, "shader");
 
             var effectiveShader = nextShader ?? mat.shader;
-            var propOps = ParseMaterialPropertyOps(mat, effectiveShader, args);
+            // When switching shaders, validate properties strictly against nextShader (not the old material's properties).
+            var propOps = ParseMaterialPropertyOps(nextShader != null ? null : mat, effectiveShader, args);
 
             List<string> replaceKeywords = ParseNullableStringList(args, "keywords");
             List<string> enableKeywords = ParseNullableStringList(args, "enableKeywords");
@@ -152,35 +158,40 @@ namespace Unbound.Runtime
             bool? enableInstancing = GetBool(args, "enableInstancing");
             bool? doubleSidedGI = GetBool(args, "doubleSidedGI");
 
-            var before = mat.CaptureUndoSnapshot();
+            bool hasWrites = nextShader != null || propOps.Count > 0
+                || replaceKeywords != null || enableKeywords != null || disableKeywords != null
+                || renderQueue.HasValue || enableInstancing.HasValue || doubleSidedGI.HasValue;
 
-            int undoGroup = BeginToolUndo(args, $"Modify Material {mat.name}");
-            if (nextShader != null)
-                mat.shader = nextShader;
-
-            ApplyMaterialPropertyOps(mat, propOps);
-
-            if (replaceKeywords != null)
+            bool saved = false;
+            if (hasWrites)
             {
-                mat.shaderKeywords = replaceKeywords.ToArray();
-            }
-            else
-            {
-                if (enableKeywords != null)
-                    foreach (var kw in enableKeywords)
-                        if (!string.IsNullOrEmpty(kw)) mat.EnableKeyword(kw);
-                if (disableKeywords != null)
-                    foreach (var kw in disableKeywords)
-                        if (!string.IsNullOrEmpty(kw)) mat.DisableKeyword(kw);
-            }
+                var before = mat.CaptureUndoSnapshot();
 
-            if (renderQueue.HasValue) mat.renderQueue = renderQueue.Value;
-            if (enableInstancing.HasValue) mat.enableInstancing = enableInstancing.Value;
-            if (doubleSidedGI.HasValue) mat.doubleSidedGI = doubleSidedGI.Value;
+                int undoGroup = BeginToolUndo(args, $"Modify Material {mat.name}");
+                if (nextShader != null)
+                    mat.shader = nextShader;
 
-            var after = mat.CaptureUndoSnapshot();
-            if (!EditorSession.IsPlaying)
-            {
+                ApplyMaterialPropertyOps(mat, propOps);
+
+                if (replaceKeywords != null)
+                {
+                    mat.shaderKeywords = replaceKeywords.ToArray();
+                }
+                else
+                {
+                    if (enableKeywords != null)
+                        foreach (var kw in enableKeywords)
+                            if (!string.IsNullOrEmpty(kw)) mat.EnableKeyword(kw);
+                    if (disableKeywords != null)
+                        foreach (var kw in disableKeywords)
+                            if (!string.IsNullOrEmpty(kw)) mat.DisableKeyword(kw);
+                }
+
+                if (renderQueue.HasValue) mat.renderQueue = renderQueue.Value;
+                if (enableInstancing.HasValue) mat.enableInstancing = enableInstancing.Value;
+                if (doubleSidedGI.HasValue) mat.doubleSidedGI = doubleSidedGI.Value;
+
+                var after = mat.CaptureUndoSnapshot();
                 string opName = EffectiveUndoName(args, $"Modify Material {mat.name}");
                 Undo.RegisterOperation(
                     opName,
@@ -196,18 +207,18 @@ namespace Unbound.Runtime
                         mat.RestoreUndoSnapshot(after);
                         EditorUtility.SetDirty(mat);
                     });
-            }
-            EndToolUndo(undoGroup);
+                EndToolUndo(undoGroup);
 
-            EditorUtility.SetDirty(mat);
-            bool saved = false;
-            if (save && mat.IsPersistentAsset)
-            {
-                AssetDatabase.SaveAssets();
-                saved = true;
+                EditorUtility.SetDirty(mat);
+                if (save && mat.IsPersistentAsset)
+                {
+                    AssetDatabase.SaveAssets();
+                    saved = true;
+                }
             }
 
             var result = SerializeMaterialDetails(mat, assetPath, includeHidden: false);
+            result["modified"] = hasWrites;
             result["saved"] = saved;
             return result;
         }

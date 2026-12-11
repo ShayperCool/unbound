@@ -2059,6 +2059,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert light_before["modified"] is False
         cam_before = client.call_tool("camera_configure", {"id": bt5_cam_id})
         assert cam_before["modified"] is False
+        undo_hist_before = client.call_tool("undo_history_get", {"limit": 50})
 
         light_cfg = client.call_tool(
             "light_configure",
@@ -2096,7 +2097,8 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert cam_cfg["modified"] is True and abs(cam_cfg["fieldOfView"] - 68.0) < 1e-3
 
         undo_hist = client.call_tool("undo_history_get", {"limit": 20})
-        assert undo_hist["canUndo"] is True and undo_hist["undoCount"] >= 2
+        assert undo_hist["canUndo"] is True
+        assert undo_hist["undoCount"] == undo_hist_before["undoCount"] + 2, f"Expected +2 exact undo groups: {undo_hist_before} -> {undo_hist}"
         assert undo_hist["latestUndo"] == "BT5 Configure Camera", f"Unexpected latestUndo: {undo_hist}"
 
         # Roll back Camera & Light in one 2-step undo_redo call!
