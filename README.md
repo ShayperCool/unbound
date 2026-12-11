@@ -280,12 +280,15 @@ and `Application.persistentDataPath` are the Editor's own unless you pass `--pla
 
 ## Interactive Edit Mode & MCP Setup
 
-`unbound edit` opens a Unity project in **Interactive Edit Mode** with a built-in **Rust-hosted
-MCP server** (`crates/unbound-mcp`), letting you or an AI agent edit scenes, GameObjects,
-components, serialized properties, prefabs, assets, importers, and project settings, render live
-or headless screenshots, drive Play-mode input, recompile scripts with in-process domain reload,
-and run EditMode/PlayMode tests—without dropping the MCP connection across Play transitions or
-domain reloads.
+`unbound edit` opens a Unity project in **Interactive Edit Mode** with a Unity-style interactive
+Scene View (RMB fly-look + WASD/QE, Alt+LMB orbit, MMB pan, scroll zoom, `F` frame, LMB raycast
+picking with overlap cycling & multi-select, and 3D Move/Rotate/Scale gizmos on `Q`/`W`/`E`/`R`/`X`
+with grouped `Cmd/Ctrl+Z` Undo) and a built-in **Rust-hosted MCP server** (`crates/unbound-mcp`),
+letting you and AI agents share live selection and edit scenes, GameObjects, components, serialized
+properties, prefabs, assets, importers, and project settings, render live or headless screenshots
+(including `ScreenSpaceOverlay` UI), drive Play-mode input, recompile scripts with in-process domain
+reload, and run EditMode/PlayMode tests—without dropping the MCP connection across Play transitions
+or domain reloads.
 
 ### Launch `unbound edit`
 

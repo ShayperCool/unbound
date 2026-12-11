@@ -97,10 +97,10 @@ Then connect your MCP client to `http://127.0.0.1:7842/mcp` (health check at `ht
 All main-thread tools also accept optional `wait` (boolean, default `true`) and `timeoutMs` (integer, default `30000`) to control behavior when a transition (`EnteringPlay`, `ExitingPlay`, `Compiling`, `ReloadingDomain`) is in progress.
 
 ### Session & Play Mode
-- `session_status` — Phase (`starting`, `edit`, `entering_play`, `play`, `paused`, `exiting_play`, `compiling`, `reloading_domain`, `shutting_down`), compile diagnostics summary, console counts, open scenes, undo/redo availability, editor camera state.
+- `session_status` — Phase (`starting`, `edit`, `entering_play`, `play`, `paused`, `exiting_play`, `compiling`, `reloading_domain`, `shutting_down`), compile diagnostics summary, console counts, open scenes, undo/redo availability, editor camera state, live `selectedIds`/`activeSelectionId`, and active `editorTool`/`pivotSpace`.
 - `session_close` — Safe exit policy: refuses with a list of dirty scenes unless `save: true` or `discard: true` is passed.
-- `play_enter` — Snapshots all open scenes (including unsaved edits and `isDirty` flags) into private `LibraryUnbound/EditSession/PlaySnapshots/`, honors `EditorSettings.enterPlayModeOptions` (with optional `disableDomainReload` / `disableSceneReload` overrides), and enters Play mode.
-- `play_stop` — Destroys runtime objects and restores every pre-Play scene with its exact unsaved edits and `isDirty` state.
+- `play_enter` — Snapshots all open scenes (including unsaved edits and `isDirty` flags) into private `LibraryUnbound/EditSession/PlaySnapshots/`, honors `EditorSettings.enterPlayModeOptions` (with optional `disableDomainReload` / `disableSceneReload` overrides), and enters Play mode. Aborts cleanly without modifying the Edit scene if snapshotting fails.
+- `play_stop` — Destroys runtime objects and restores every pre-Play scene with its exact unsaved edits, `PrefabInstance` overrides, and `isDirty` state.
 - `play_pause`, `play_resume`, `play_step` (`frames`)
 
 ### Scenes
@@ -109,18 +109,18 @@ All main-thread tools also accept optional `wait` (boolean, default `true`) and 
 - `scene_close` (`scene`, `remove`), `scene_set_active` (`scene`)
 - `scene_save` (`scene`, `path`), `scene_save_as` (`scene`, `path`, `saveAsCopy`), `scene_save_all`
 - `scene_hierarchy` (`scene`, `rootId`, `maxDepth`, `includeComponents`)
-- `scene_find` (`name`, `matchMode`: `substring` | `exact` | `regex`, `path`, `tag`, `layer`, `componentType`, `prefabAssetPath`, `scene`, `maxDepth`, `offset`, `limit`)
+- `scene_find` (`name`, `matchMode`: `substring` | `exact` | `regex`, `path`, `tag`, `layer`, `componentType`, `prefabAssetPath`, `scene`, `maxDepth`, `offset`, `limit`) — Returns `{ total, offset, limit, results: [...] }`.
 
 ### GameObjects, Transforms, Components, Properties & Undo
 - `gameobject_create` (`name`, `primitive`: `Cube` | `Sphere` | `Capsule` | `Cylinder` | `Plane` | `Quad`, `parentId`, `scene`, transform, `active`, `tag`, `layer`)
 - `gameobject_duplicate`, `gameobject_delete`, `gameobject_modify` (`name`, `active`, `parentId`, `worldPositionStays`, `siblingIndex`, `tag`, `layer`, `select`)
 - `transform_get`, `transform_set` (`space`: `local` | `world`, `position`, `rotation`, `eulerAngles`, `localScale`)
 - `component_add`, `component_remove`, `component_set_enabled`, `component_reorder` (`direction`: `up` | `down` or `targetIndex`)
-- `property_get`, `property_set` — Universal `SerializedObject` / `SerializedProperty` reader and writer supporting numbers, `string`, `bool`, `enum` (by name or integer), `Vector2/3/4`, `Vector2Int/3Int`, `Quaternion`, `Color`, `Rect/RectInt`, `Bounds/BoundsInt`, `AnimationCurve`, `Gradient`, arrays/lists, nested structs/classes, and `ObjectReference` (by handle, component ID, asset path, or GUID). Strict validation ensures bad paths or type mismatches never leave partial mutations.
+- `property_get`, `property_set` — Universal `SerializedObject` / `SerializedProperty` reader and writer supporting MonoBehaviours, ScriptableObjects, and core built-in components (`Transform`, `RectTransform`, `Camera`, `Light`, `Rigidbody`, `BoxCollider`/`SphereCollider`/`CapsuleCollider`/`MeshCollider`, `MeshFilter`, `MeshRenderer`, `Canvas`/`CanvasGroup`/`CanvasRenderer`) with numbers, `string`, `bool`, `enum` (by name or integer), `Vector2/3/4`, `Vector2Int/3Int`, `Quaternion`, `Color`, `Rect/RectInt`, `Bounds/BoundsInt`, `AnimationCurve`, `Gradient`, arrays/lists, nested structs/classes, and `ObjectReference` (by handle, component ID, asset path, or GUID). Strict validation ensures bad paths or type mismatches never leave partial mutations.
 - `undo_begin_group`, `undo_end_group`, `undo`, `redo`
 
 ### Prefabs
-- `prefab_instantiate` (`assetPath`, `parentId`, `scene`, transform)
+- `prefab_instantiate` (`assetPath`, `name`, `parentId`, `scene`, transform)
 - `prefab_overrides_get`, `prefab_override_apply`, `prefab_override_revert` (whole instance, object, or property)
 - `prefab_create` (`gameObjectId`, `assetPath`, `connect`), `prefab_unpack` (`OutermostRoot` | `Completely`)
 - `prefab_edit_open`, `prefab_edit_save`, `prefab_edit_close` — Edit prefab assets directly in an isolated preview stage using the standard GameObject/Component/Property tools.
@@ -129,14 +129,34 @@ All main-thread tools also accept optional `wait` (boolean, default `true`) and 
 - `asset_list`, `asset_find`, `asset_info` (GUID, type, labels, importer, dependencies)
 - `asset_create` (`kind`: `folder` | `material` | `scriptableObject` | `script` | `animationClip` | `prefab` | `text`)
 - `asset_copy`, `asset_move`, `asset_delete`, `asset_refresh`, `asset_reimport`
-- `asset_property_get`, `asset_property_set`, `importer_get`, `importer_set`
+- `asset_property_get`, `asset_property_set` (for `Material` assets, supports direct shader property names such as `_Color`, `_BaseColor`, `_Metallic`, `_Glossiness`, `_MainTex` in addition to raw `SerializedProperty` paths), `importer_get`, `importer_set`
 - `project_settings_get`, `project_settings_set` (`buildScenes`, `tags`, `layers`, `player`, `editor`, or arbitrary `ProjectSettings/*.asset`)
 
-### Camera, Screenshots, Input & Wait
-- `editor_camera_get`, `editor_camera_set` (`position`, `rotation`/`eulerAngles`, `fov`, `orthographic`, `orthographicSize`, `nearClip`, `farClip`, `backgroundColor`, `showGrid`, `showGizmos`), `editor_camera_focus`
-- `screenshot` (`source`: `editor_camera` | `game_view` | `camera`, `cameraId`/`cameraPath`, `width`, `height`, `savePath`) — Returns MCP `image/png` content plus metadata.
-- `input_mouse` (`move`, `down`, `up`, `click`, `drag`, `scroll`), `input_key` (`down`, `up`, `press`), `input_text`
+### Camera, Selection, Transform Tools, Screenshots, Input & Wait
+- `editor_camera_get`, `editor_camera_set` (`position`, `rotation`/`eulerAngles`, `fov`, `orthographic`, `orthographicSize`, `nearClip`, `farClip`, `backgroundColor`, `showGrid`, `showGizmos`, `tool`, `pivotSpace`), `editor_camera_focus`
+- `editor_selection_get`, `editor_selection_set` (`id`, `ids`, `activeId`, `clear`) — Reads or updates the live Edit-viewport selection (`Selection.activeGameObject` / `Selection.objects`) shared with the interactive viewport.
+- `editor_tool_set` (`tool`: `view` | `move` | `rotate` | `scale`, `pivotSpace`: `local` | `global`, `showGrid`, `showGizmos`) — Controls the active 3D transform gizmo tool and orientation.
+- `screenshot` (`source`: `editor_camera` | `game_view` | `camera`, `cameraId`/`cameraPath`, `width`, `height`, `savePath`) — Returns MCP `image/png` content plus metadata. `game_view` composites both camera rendering and `ScreenSpaceOverlay` UI canvases.
+- `input_mouse` (`move`, `down`, `up`, `click`, `drag`, `scroll`), `input_key` (`down`, `up`, `press` with `holdFrames`), `input_text` — In headless `--fixed-fps` Play mode, prefer `input_key(action: "press", holdFrames: N)` (or `play_pause` + `play_step`) for exact frame-count determinism instead of separate `down`/`wait_frames`/`up` calls, since the Play loop ticks between sequential RPC requests.
 - `wait_frames` (`frames`), `wait_for` (`object_exists`, `object_missing`, `property`, `console_log`)
+
+## Interactive Viewport Controls (Edit Mode)
+
+When running `unbound edit` in a window (without `--headless`), the viewport provides Unity-style Scene View controls in Edit mode without ever interfering with Play-mode game input:
+
+| Control | Action |
+| --- | --- |
+| **RMB drag** | Free-look yaw/pitch rotation |
+| **RMB + `W`/`A`/`S`/`D` / `Q`/`E` (+ `Shift`)** | Fly forward/back/strafe/down/up (hold `Shift` for 3× speed) |
+| **Alt + LMB drag** | Orbit around the current pivot (selected object center or focus point) |
+| **MMB drag** (or **`Q`** Hand tool + **LMB drag**) | Pan parallel to the view plane, scaled to pivot distance |
+| **Scroll wheel** | Dolly zoom toward pivot (or adjust `orthographicSize` in orthographic mode) |
+| **`F`** | Frame/focus the selected GameObject's bounds |
+| **LMB click** | Raycast pick scene objects (exact mesh triangle hit with AABB broadphase); repeat clicks cycle overlapping hits; **Shift/Cmd/Ctrl + click** toggles multi-select; click empty space clears selection |
+| **`Q` / `W` / `E` / `R`** (when RMB not held) | Switch transform tool: **View (Hand)**, **Move**, **Rotate**, **Scale** |
+| **`X`** | Toggle **Local / Global** transform gizmo handle orientation |
+| **Gizmo drag (LMB)** | Drag constant-screen-size 3D Move arrows/planar squares, Rotate circles, or Scale axes/center cube; records a single grouped Undo step and marks the scene dirty on release |
+| **`Cmd/Ctrl+Z`** / **`Cmd/Ctrl+Shift+Z` / `Ctrl+Y`** | Undo / Redo |
 
 ### Console, Compilation, Tests & Editor Commands
 - `console_read` (`levels`, `search`, `regex`, `offset`, `limit`), `console_clear`
