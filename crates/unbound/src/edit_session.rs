@@ -6,16 +6,16 @@
 //! script recompilation, and in-process domain reloads.
 
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     process::Command,
-    sync::{mpsc::SyncSender, Arc},
+    sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 use unbound_mcp::{
-    parse_nunit_xml, CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer,
-    SessionPhase, ToolOutput,
+    CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
+    parse_nunit_xml,
 };
 use unbound_runtime::{FrameInput, Game};
 

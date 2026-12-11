@@ -1889,6 +1889,16 @@ namespace UnityEngine.Tests
                 CleanupOpenScenes();
 
                 // ── 1. tags_layers_get / tags_layers_set ──────────────────────────────────────
+                // Regression (P2-4): invalid tags_layers_set must NOT materialize TagManager.asset on disk.
+                string tagMgrPath = Path.Combine(tempDir, "ProjectSettings", "TagManager.asset");
+                Assert.False(File.Exists(tagMgrPath));
+                using var tlInvalidBeforeCreate = Exec("tags_layers_set", new
+                {
+                    layers = new { set = new object[] { new { index = 5, name = "Illegal" } } },
+                });
+                Assert.False(tlInvalidBeforeCreate.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(File.Exists(tagMgrPath));
+
                 using var tlSet = Exec("tags_layers_set", new
                 {
                     tags = new { add = new[] { "Hazard", "Pickup" } },
@@ -1981,6 +1991,13 @@ namespace UnityEngine.Tests
                 Assert.Equal("not_found", bsMissing.RootElement.GetProperty("error").GetProperty("code").GetString());
 
                 // ── 3. quality_settings_get / quality_settings_set ────────────────────────────
+                // Regression (P2-4): invalid quality_settings_set must NOT materialize QualitySettings.asset on disk.
+                string qualityAssetPath = Path.Combine(tempDir, "ProjectSettings", "QualitySettings.asset");
+                Assert.False(File.Exists(qualityAssetPath));
+                using var qsInvalidBeforeCreate = Exec("quality_settings_set", new { currentLevel = "NonExistentLevel" });
+                Assert.False(qsInvalidBeforeCreate.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(File.Exists(qualityAssetPath));
+
                 // Regression (Battle-Test #5): quality_settings_get before QualitySettings.asset exists
                 // must expose the exact 6 standard Unity levels that quality_settings_set materializes.
                 using var qsInit = Exec("quality_settings_get", new { level = "High" });
@@ -2201,6 +2218,10 @@ namespace UnityEngine.Tests
                 badColGo.AddComponent<BoxCollider>();
                 var badMeshColGo = new GameObject("EmptyMeshCol");
                 badMeshColGo.AddComponent<MeshCollider>();
+                // Regression (P2-3): flipped 2D sprite/collider with negative X scale must NOT be flagged as invalid_collider_scale.
+                var flipped2DGo = new GameObject("FlippedSprite2D");
+                flipped2DGo.transform.localScale = new Vector3(-1f, 1f, 1f);
+                flipped2DGo.AddComponent<BoxCollider2D>();
 
                 using var valLive = Exec("scene_validate", new { });
                 Assert.True(valLive.RootElement.GetProperty("ok").GetBoolean());
@@ -2211,6 +2232,8 @@ namespace UnityEngine.Tests
                 Assert.Contains("invalid_collider_scale", codes);
                 Assert.Contains("missing_mesh_collider_mesh", codes);
                 Assert.Contains("scene_unsaved", codes);
+                Assert.DoesNotContain(vl.GetProperty("issues").EnumerateArray(),
+                    i => i.GetProperty("gameObjectPath").GetString() == "FlippedSprite2D");
 
                 // Validate standalone broken prefab file (missing script, missing asset ref, zero scale collider, missing MeshCollider.sharedMesh)
                 using var valPrefab = Exec("scene_validate", new { assetPath = "Assets/Prefabs/BrokenProp.prefab" });

@@ -1430,10 +1430,36 @@ namespace UnityEngine
             w.Bool("BypassEffects", m_BypassEffects);
             w.Bool("BypassListenerEffects", m_BypassListenerEffects);
             w.Bool("BypassReverbZones", m_BypassReverbZones);
-            w.AnimationCurveField("rolloffCustomCurve", m_RolloffCurve);
-            w.AnimationCurveField("panLevelCustomCurve", m_SpatialBlendCurve);
-            w.AnimationCurveField("spreadCustomCurve", m_SpreadCurve);
-            w.AnimationCurveField("reverbZoneMixCustomCurve", m_ReverbZoneMixCurve);
+            w.AnimationCurveField("rolloffCustomCurve", WithDefaultWeights(m_RolloffCurve));
+            w.AnimationCurveField("panLevelCustomCurve", WithDefaultWeights(m_SpatialBlendCurve));
+            w.AnimationCurveField("spreadCustomCurve", WithDefaultWeights(m_SpreadCurve));
+            w.AnimationCurveField("reverbZoneMixCustomCurve", WithDefaultWeights(m_ReverbZoneMixCurve));
+        }
+
+        static AnimationCurve WithDefaultWeights(AnimationCurve curve)
+        {
+            if (curve == null) return null;
+            var keys = curve.keys;
+            bool needsPatch = false;
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (keys[i].inWeight == 0f && keys[i].outWeight == 0f && keys[i].weightedMode == WeightedMode.None)
+                {
+                    needsPatch = true;
+                    break;
+                }
+            }
+            if (!needsPatch) return curve;
+            const float defaultWeight = 1f / 3f;
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (keys[i].inWeight == 0f && keys[i].outWeight == 0f && keys[i].weightedMode == WeightedMode.None)
+                {
+                    keys[i].inWeight = defaultWeight;
+                    keys[i].outWeight = defaultWeight;
+                }
+            }
+            return new AnimationCurve(keys) { preWrapMode = curve.preWrapMode, postWrapMode = curve.postWrapMode };
         }
     }
 }

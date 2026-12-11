@@ -276,6 +276,7 @@ namespace Unbound.Runtime
                     ["Android"] = PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Android) ?? "",
                     ["iOS"] = PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.iOS) ?? "",
                     ["WebGL"] = PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.WebGL) ?? "",
+                    ["Server"] = PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Server) ?? "",
                 },
             };
         }
@@ -331,14 +332,19 @@ namespace Unbound.Runtime
             System.IO.File.WriteAllText(path, sb.ToString());
         }
 
-        static NamedBuildTarget ResolveNamedBuildTarget(string name) => name?.ToLowerInvariant() switch
+        static NamedBuildTarget ResolveNamedBuildTarget(string name)
         {
-            "android" => NamedBuildTarget.Android,
-            "ios" => NamedBuildTarget.iOS,
-            "webgl" => NamedBuildTarget.WebGL,
-            "server" => NamedBuildTarget.Server,
-            _ => NamedBuildTarget.Standalone,
-        };
+            if (string.IsNullOrEmpty(name)) return NamedBuildTarget.Standalone;
+            return name.ToLowerInvariant() switch
+            {
+                "standalone" => NamedBuildTarget.Standalone,
+                "android" => NamedBuildTarget.Android,
+                "ios" => NamedBuildTarget.iOS,
+                "webgl" => NamedBuildTarget.WebGL,
+                "server" => NamedBuildTarget.Server,
+                _ => throw new McpError("invalid_argument", $"Unknown buildTarget '{name}'. Expected Standalone, Android, iOS, WebGL, or Server."),
+            };
+        }
 
         internal static void RequireWritableProject(string toolName)
         {
@@ -394,14 +400,25 @@ namespace Unbound.Runtime
             if (!hasTags && !hasLayers && !hasSorting)
                 throw new McpError("invalid_argument", "tags_layers_set requires at least one of 'tags', 'layers', or 'sortingLayers'.");
 
-            EnsureTagManagerExists();
-            var settingsFile = SettingsAssets.AtPath("ProjectSettings/TagManager.asset");
-            if (settingsFile?.Body == null)
-                throw new McpError("not_found", "ProjectSettings/TagManager.asset could not be loaded.");
+            // Read existing TagManager.asset if present, else validate against default state BEFORE creating any file on disk.
+            var existingBody = SettingsAssets.ReadBody("TagManager");
+            List<string> customTags;
+            string[] layers;
+            List<(string Name, uint UniqueId, bool Locked)> sortingLayers;
+            string[] renderingLayers;
+            if (existingBody != null)
+            {
+                ReadTagManagerState(existingBody, out customTags, out layers, out sortingLayers, out renderingLayers);
+            }
+            else
+            {
+                customTags = new List<string>();
+                layers = TagManager.DefaultLayers();
+                sortingLayers = new List<(string, uint, bool)> { ("Default", 0u, false) };
+                renderingLayers = new[] { "Default" };
+            }
 
-            ReadTagManagerState(settingsFile.Body, out var customTags, out var layers, out var sortingLayers, out var renderingLayers);
-
-            // Apply all edits to cloned working copies first so any validation failure leaves state untouched.
+            // Apply all edits to cloned working copies first so any validation failure leaves disk & memory untouched.
             var nextCustomTags = new List<string>(customTags);
             var nextLayers = (string[])layers.Clone();
             var nextSorting = new List<(string Name, uint UniqueId, bool Locked)>(sortingLayers);
@@ -412,6 +429,11 @@ namespace Unbound.Runtime
                 ApplyLayerEdits(RequireObjectArg(layersEl, "layers"), nextLayers);
             if (hasSorting)
                 ApplySortingLayerEdits(RequireObjectArg(sortingEl, "sortingLayers"), nextSorting);
+
+            EnsureTagManagerExists();
+            var settingsFile = SettingsAssets.AtPath("ProjectSettings/TagManager.asset");
+            if (settingsFile?.Body == null)
+                throw new McpError("not_found", "ProjectSettings/TagManager.asset could not be loaded.");
 
             WriteTagManagerState(settingsFile.Body, nextCustomTags, nextLayers, nextSorting, renderingLayers);
             SettingsAssets.Applied(settingsFile);
@@ -439,17 +461,17 @@ namespace Unbound.Runtime
                     customTags.Add(s);
             }
 
-            layers = TagManager.DefaultLayers();
             var layerSeq = node.Get("layers")?.Seq();
             if (layerSeq != null)
             {
-                int idx = 0;
+                var authored = new List<string>(32);
                 foreach (var entry in layerSeq)
-                {
-                    if (idx >= 32) break;
-                    if (idx >= 8) layers[idx] = entry.AsString() ?? "";
-                    idx++;
-                }
+                    authored.Add(entry.AsString() ?? "");
+                layers = TagManager.NormalizeLayerNames(authored);
+            }
+            else
+            {
+                layers = TagManager.DefaultLayers();
             }
 
             sortingLayers = new List<(string, uint, bool)>();
@@ -1160,7 +1182,7 @@ namespace Unbound.Runtime
                     if (!string.IsNullOrEmpty(sp) && string.Equals(scenes[i].path, sp, StringComparison.OrdinalIgnoreCase))
                     {
                         listed = true;
-                        if (scenes[i].enabled)
+                        if (scenes[i].enabled && !enabledInBuild)
                         {
                             enabledInBuild = true;
                             enabledIdx = curEnabled;
@@ -1262,6 +1284,23 @@ namespace Unbound.Runtime
             if (!hasCurrentLevel && !hasPatch)
                 throw new McpError("invalid_argument", "quality_settings_set requires 'currentLevel' or at least one quality setting to update.");
 
+            // Validate level/currentLevel selectors BEFORE materializing QualitySettings.asset on disk.
+            var existingQualityBody = SettingsAssets.ReadBody("QualitySettings");
+            int targetCurrent;
+            int patchLevelIdx;
+            if (existingQualityBody?.Get("m_QualitySettings") is YText existingSeq && existingSeq.Kind == YKind.Seq && existingSeq.Items.Count > 0)
+            {
+                int existingCurrent = Math.Clamp(existingQualityBody.ToNode().Int("m_CurrentQuality", 0), 0, existingSeq.Items.Count - 1);
+                targetCurrent = hasCurrentLevel ? ResolveQualityLevelArg(args, "currentLevel", existingSeq, existingCurrent) : existingCurrent;
+                patchLevelIdx = ResolveQualityLevelArg(args, "level", existingSeq, targetCurrent);
+            }
+            else
+            {
+                int defaultCurrent = s_DefaultQualityPresets.Length - 1;
+                targetCurrent = hasCurrentLevel ? ResolveDefaultQualityLevelArg(args, "currentLevel", defaultCurrent) : defaultCurrent;
+                patchLevelIdx = ResolveDefaultQualityLevelArg(args, "level", targetCurrent);
+            }
+
             EnsureQualitySettingsExists();
             var settingsFile = SettingsAssets.AtPath("ProjectSettings/QualitySettings.asset");
             if (settingsFile?.Body == null)
@@ -1270,10 +1309,6 @@ namespace Unbound.Runtime
             var levelsSeq = settingsFile.Body.Get("m_QualitySettings");
             if (levelsSeq == null || levelsSeq.Kind != YKind.Seq || levelsSeq.Items.Count == 0)
                 throw new McpError("invalid_operation", "QualitySettings.asset contains no m_QualitySettings entries.");
-
-            int existingCurrent = Math.Clamp(settingsFile.Body.ToNode().Int("m_CurrentQuality", 0), 0, levelsSeq.Items.Count - 1);
-            int targetCurrent = hasCurrentLevel ? ResolveQualityLevelArg(args, "currentLevel", levelsSeq, existingCurrent) : existingCurrent;
-            int patchLevelIdx = ResolveQualityLevelArg(args, "level", levelsSeq, targetCurrent);
 
             SettingsAssets.Edit("QualitySettings", body =>
             {
@@ -1436,35 +1471,33 @@ namespace Unbound.Runtime
             new("Ultra",     4, 2, 3, 4, 150f, 2, 2, 1, 2f,   4, 1),
         };
 
+        static int ResolveDefaultQualityLevelArg(JsonElement args, string propName, int defaultIndex)
+        {
+            if (!TryProp(args, propName, out var el) || el.ValueKind == JsonValueKind.Null)
+                return defaultIndex;
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int idx))
+            {
+                if (idx < 0 || idx >= s_DefaultQualityPresets.Length)
+                    throw new McpError("invalid_argument", $"Quality level index {idx} is out of range (0..{s_DefaultQualityPresets.Length - 1}).");
+                return idx;
+            }
+            if (el.ValueKind == JsonValueKind.String)
+            {
+                string targetName = el.GetString() ?? "";
+                for (int i = 0; i < s_DefaultQualityPresets.Length; i++)
+                    if (string.Equals(s_DefaultQualityPresets[i].Name, targetName, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                throw new McpError("not_found", $"Quality level '{targetName}' was not found.");
+            }
+            throw new McpError("type_mismatch", $"'{propName}' must be a quality level index or name string.");
+        }
+
         static JsonObject BuildLiveQualitySettingsFallback(JsonElement args)
         {
             // When QualitySettings.asset has not been materialized yet, expose the exact 6 standard Unity
             // quality levels that quality_settings_set will create so get and set agree on level indices/names.
             int currentLevel = s_DefaultQualityPresets.Length - 1;
-            int selectedLevel = currentLevel;
-            if (TryProp(args, "level", out var lvlEl) && lvlEl.ValueKind != JsonValueKind.Null)
-            {
-                if (lvlEl.ValueKind == JsonValueKind.Number && lvlEl.TryGetInt32(out int idx))
-                {
-                    if (idx < 0 || idx >= s_DefaultQualityPresets.Length)
-                        throw new McpError("invalid_argument", $"Quality level index {idx} is out of range (0..{s_DefaultQualityPresets.Length - 1}).");
-                    selectedLevel = idx;
-                }
-                else if (lvlEl.ValueKind == JsonValueKind.String)
-                {
-                    string targetName = lvlEl.GetString() ?? "";
-                    int found = -1;
-                    for (int i = 0; i < s_DefaultQualityPresets.Length; i++)
-                        if (string.Equals(s_DefaultQualityPresets[i].Name, targetName, StringComparison.OrdinalIgnoreCase)) { found = i; break; }
-                    if (found < 0)
-                        throw new McpError("not_found", $"Quality level '{targetName}' was not found.");
-                    selectedLevel = found;
-                }
-                else
-                {
-                    throw new McpError("type_mismatch", "'level' must be a quality level index or name string.");
-                }
-            }
+            int selectedLevel = ResolveDefaultQualityLevelArg(args, "level", currentLevel);
 
             var namesArr = new JsonArray();
             var levelsArr = new JsonArray();
@@ -1530,41 +1563,133 @@ namespace Unbound.Runtime
         {
             if (body == null) return;
             var rootNode = body.ToNode();
-            var seq = rootNode.Get("m_QualitySettings")?.Seq();
-            if (seq == null) return;
+            var seqNode = rootNode.Get("m_QualitySettings");
+            if (seqNode == null || seqNode.Kind != YKind.Seq || seqNode.Items == null || seqNode.Items.Length == 0) return;
+            var seq = seqNode.Items;
 
-            var names = new List<string>();
-            var levelDicts = new List<Dictionary<string, JsonElement>>();
-            foreach (var lvl in seq)
+            string activePlatform = BuildPipeline.GetBuildTargetGroupName(EditorUserBuildSettingsInfo.ActiveGroup);
+            if (string.IsNullOrEmpty(activePlatform)) activePlatform = "Standalone";
+
+            var allLevels = new List<(string Name, (string Guid, long FileId)? Pipeline, string[] ExcludedPlatforms)>(seq.Length);
+            var filtered = new List<(int AssetIndex, YNode Node)>(seq.Length);
+
+            for (int i = 0; i < seq.Length; i++)
             {
-                names.Add(lvl.Str("name", "Default"));
-                var d = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+                var lvl = seq[i];
+                string name = lvl.Str("name", "Default");
+                var excludedList = new List<string>();
+                bool isExcluded = false;
+                foreach (var ex in lvl.Get("excludedTargetPlatforms")?.Seq() ?? Array.Empty<YNode>())
                 {
-                    ["pixelLightCount"] = JsonSerializer.SerializeToElement(lvl.Int("pixelLightCount", 4)),
-                    ["shadows"] = JsonSerializer.SerializeToElement(lvl.Int("shadows", 2)),
-                    ["shadowResolution"] = JsonSerializer.SerializeToElement(lvl.Int("shadowResolution", 2)),
-                    ["shadowProjection"] = JsonSerializer.SerializeToElement(lvl.Int("shadowProjection", 1)),
-                    ["shadowCascades"] = JsonSerializer.SerializeToElement(lvl.Int("shadowCascades", 4)),
-                    ["shadowDistance"] = JsonSerializer.SerializeToElement(lvl.Float("shadowDistance", 50f)),
-                    ["anisotropicTextures"] = JsonSerializer.SerializeToElement(lvl.Int("anisotropicTextures", 1)),
-                    ["antiAliasing"] = JsonSerializer.SerializeToElement(lvl.Int("antiAliasing", 0)),
-                    ["vSyncCount"] = JsonSerializer.SerializeToElement(lvl.Int("vSyncCount", 1)),
-                    ["lodBias"] = JsonSerializer.SerializeToElement(lvl.Float("lodBias", 1f)),
-                    ["maximumLODLevel"] = JsonSerializer.SerializeToElement(lvl.Int("maximumLODLevel", 0)),
-                    ["softParticles"] = JsonSerializer.SerializeToElement(lvl.Bool("softParticles", false) ? 1 : 0),
-                    ["softVegetation"] = JsonSerializer.SerializeToElement(lvl.Bool("softVegetation", false) ? 1 : 0),
-                    ["realtimeReflectionProbes"] = JsonSerializer.SerializeToElement(lvl.Bool("realtimeReflectionProbes", false) ? 1 : 0),
-                    ["globalTextureMipmapLimit"] = JsonSerializer.SerializeToElement(lvl.Int("globalTextureMipmapLimit", 0)),
-                    ["skinWeights"] = JsonSerializer.SerializeToElement(lvl.Int("skinWeights", 4)),
-                };
+                    string exName = ex.AsString() ?? "";
+                    if (!string.IsNullOrEmpty(exName))
+                    {
+                        excludedList.Add(exName);
+                        if (string.Equals(exName, activePlatform, StringComparison.Ordinal))
+                            isExcluded = true;
+                    }
+                }
+                (string Guid, long FileId)? pipelineRef = null;
+                var crp = lvl.Ref("customRenderPipeline");
+                if (!crp.IsNull && !string.IsNullOrEmpty(crp.Guid) && crp.FileId != 0)
+                    pipelineRef = (crp.Guid, crp.FileId);
+
+                allLevels.Add((name, pipelineRef, excludedList.ToArray()));
+                if (!isExcluded)
+                    filtered.Add((i, lvl));
+            }
+
+            if (filtered.Count == 0)
+            {
+                for (int i = 0; i < seq.Length; i++)
+                    filtered.Add((i, seq[i]));
+            }
+
+            var existingDicts = QualitySettings.s_LevelSettings;
+            var names = new string[filtered.Count];
+            var levelDicts = new List<Dictionary<string, JsonElement>>(filtered.Count);
+
+            for (int f = 0; f < filtered.Count; f++)
+            {
+                var lvl = filtered[f].Node;
+                names[f] = lvl.Str("name", "Default");
+                // Preserve any existing keys (such as mipmap limit groups or platform-specific entries) and update edited ones.
+                var d = (existingDicts != null && f < existingDicts.Count && existingDicts[f] != null)
+                    ? new Dictionary<string, JsonElement>(existingDicts[f], StringComparer.Ordinal)
+                    : new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+
+                d["pixelLightCount"] = JsonSerializer.SerializeToElement(lvl.Int("pixelLightCount", 4));
+                d["shadows"] = JsonSerializer.SerializeToElement(lvl.Int("shadows", 2));
+                d["shadowResolution"] = JsonSerializer.SerializeToElement(lvl.Int("shadowResolution", 2));
+                d["shadowProjection"] = JsonSerializer.SerializeToElement(lvl.Int("shadowProjection", 1));
+                d["shadowCascades"] = JsonSerializer.SerializeToElement(lvl.Int("shadowCascades", 4));
+                d["shadowDistance"] = JsonSerializer.SerializeToElement(lvl.Float("shadowDistance", 50f));
+                d["shadowNearPlaneOffset"] = JsonSerializer.SerializeToElement(lvl.Float("shadowNearPlaneOffset", 3f));
+                d["shadowCascade2Split"] = JsonSerializer.SerializeToElement(lvl.Float("shadowCascade2Split", 1f / 3f));
+                var split4 = lvl.Get("shadowCascade4Split");
+                if (split4 != null && split4.Kind == YKind.Map)
+                {
+                    d["shadowCascade4Split"] = JsonSerializer.SerializeToElement(new[]
+                    {
+                        split4.Float("x", 0.06666667f),
+                        split4.Float("y", 0.2f),
+                        split4.Float("z", 0.46666667f),
+                    });
+                }
+                d["shadowmaskMode"] = JsonSerializer.SerializeToElement(lvl.Int("shadowmaskMode", 0));
+                d["anisotropicTextures"] = JsonSerializer.SerializeToElement(lvl.Int("anisotropicTextures", 1));
+                d["antiAliasing"] = JsonSerializer.SerializeToElement(lvl.Int("antiAliasing", 0));
+                d["vSyncCount"] = JsonSerializer.SerializeToElement(lvl.Int("vSyncCount", 1));
+                d["lodBias"] = JsonSerializer.SerializeToElement(lvl.Float("lodBias", 1f));
+                d["maximumLODLevel"] = JsonSerializer.SerializeToElement(lvl.Int("maximumLODLevel", 0));
+                d["softParticles"] = JsonSerializer.SerializeToElement(lvl.Bool("softParticles", false) ? 1 : 0);
+                d["softVegetation"] = JsonSerializer.SerializeToElement(lvl.Bool("softVegetation", false) ? 1 : 0);
+                d["realtimeReflectionProbes"] = JsonSerializer.SerializeToElement(lvl.Bool("realtimeReflectionProbes", false) ? 1 : 0);
+                d["billboardsFaceCameraPosition"] = JsonSerializer.SerializeToElement(lvl.Bool("billboardsFaceCameraPosition", false) ? 1 : 0);
+                d["useLegacyDetailDistribution"] = JsonSerializer.SerializeToElement(lvl.Bool("useLegacyDetailDistribution", false) ? 1 : 0);
+                d["globalTextureMipmapLimit"] = JsonSerializer.SerializeToElement(lvl.Int("globalTextureMipmapLimit", 0));
+                d["skinWeights"] = JsonSerializer.SerializeToElement(lvl.Int("skinWeights", 4));
+                d["streamingMipmapsActive"] = JsonSerializer.SerializeToElement(lvl.Bool("streamingMipmapsActive", false) ? 1 : 0);
+                d["streamingMipmapsMemoryBudget"] = JsonSerializer.SerializeToElement(lvl.Float("streamingMipmapsMemoryBudget", 512f));
+                d["streamingMipmapsRenderersPerFrame"] = JsonSerializer.SerializeToElement(lvl.Int("streamingMipmapsRenderersPerFrame", 512));
+                d["streamingMipmapsMaxLevelReduction"] = JsonSerializer.SerializeToElement(lvl.Int("streamingMipmapsMaxLevelReduction", 2));
+                d["streamingMipmapsAddAllCameras"] = JsonSerializer.SerializeToElement(lvl.Bool("streamingMipmapsAddAllCameras", true) ? 1 : 0);
+                d["streamingMipmapsMaxFileIORequests"] = JsonSerializer.SerializeToElement(lvl.Int("streamingMipmapsMaxFileIORequests", 1024));
+                d["terrainQualityOverrides"] = JsonSerializer.SerializeToElement(lvl.Int("terrainQualityOverrides", 0));
+                d["terrainPixelError"] = JsonSerializer.SerializeToElement(lvl.Float("terrainPixelError", 1f));
+                d["terrainDetailDensityScale"] = JsonSerializer.SerializeToElement(lvl.Float("terrainDetailDensityScale", 1f));
+                d["terrainBasemapDistance"] = JsonSerializer.SerializeToElement(lvl.Float("terrainBasemapDistance", 1000f));
+                d["terrainDetailDistance"] = JsonSerializer.SerializeToElement(lvl.Float("terrainDetailDistance", 80f));
+                d["terrainTreeDistance"] = JsonSerializer.SerializeToElement(lvl.Float("terrainTreeDistance", 5000f));
+                d["terrainBillboardStart"] = JsonSerializer.SerializeToElement(lvl.Float("terrainBillboardStart", 50f));
+                d["terrainFadeLength"] = JsonSerializer.SerializeToElement(lvl.Float("terrainFadeLength", 5f));
+                d["terrainMaxTrees"] = JsonSerializer.SerializeToElement(lvl.Float("terrainMaxTrees", 50f));
+                d["particleRaycastBudget"] = JsonSerializer.SerializeToElement(lvl.Int("particleRaycastBudget", 4096));
+                d["realtimeGICPUUsage"] = JsonSerializer.SerializeToElement(lvl.Int("realtimeGICPUUsage", 25));
+                d["asyncUploadTimeSlice"] = JsonSerializer.SerializeToElement(lvl.Int("asyncUploadTimeSlice", 2));
+                d["asyncUploadBufferSize"] = JsonSerializer.SerializeToElement(lvl.Int("asyncUploadBufferSize", 16));
+                d["asyncUploadPersistentBuffer"] = JsonSerializer.SerializeToElement(lvl.Bool("asyncUploadPersistentBuffer", true) ? 1 : 0);
+                d["resolutionScalingFixedDPIFactor"] = JsonSerializer.SerializeToElement(lvl.Float("resolutionScalingFixedDPIFactor", 1f));
                 levelDicts.Add(d);
             }
-            if (names.Count == 0) return;
 
-            QualitySettings.Internal_SetNames(names.ToArray());
+            int rawCurrent = Math.Max(0, rootNode.Int("m_CurrentQuality", 0));
+            int offeredCurrent;
+            if (rawCurrent >= seq.Length)
+            {
+                offeredCurrent = filtered.Count - 1;
+            }
+            else
+            {
+                offeredCurrent = 0;
+                for (int f = 0; f < filtered.Count; f++)
+                    if (filtered[f].AssetIndex == rawCurrent) { offeredCurrent = f; break; }
+            }
+
+            QualitySettings.Internal_SetAllLevels(allLevels);
+            QualitySettings.Internal_SetNames(names);
             QualitySettings.s_LevelSettings = levelDicts;
-            int current = Math.Clamp(rootNode.Int("m_CurrentQuality", 0), 0, names.Count - 1);
-            QualitySettings.SetQualityLevel(current, applyExpensiveChanges: true);
+            QualitySettings.SetQualityLevel(offeredCurrent, applyExpensiveChanges: true);
         }
 
         static void EnsureQualitySettingsExists()

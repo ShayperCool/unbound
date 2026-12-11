@@ -269,11 +269,11 @@ namespace UnityEngine.Tests
             using var engine = MainThreadCheck.Engine();
             var b = Build();
             // A class without its own writer (the test's precondition).
-            Assert.False(ImportedPrefabDocuments.Writable(typeof(AudioSource)));
-            var source = b.Child.AddComponent<AudioSource>();
-            b.File.Objects[999] = source;
+            Assert.False(ImportedPrefabDocuments.Writable(typeof(AudioReverbZone)));
+            var zone = b.Child.AddComponent<AudioReverbZone>();
+            b.File.Objects[999] = zone;
             var e = Assert.Throws<NotSupportedException>(() => ImportedPrefabDocuments.Write(b.File, b.Root));
-            Assert.Contains("AudioSource", e.Message);
+            Assert.Contains("AudioReverbZone", e.Message);
             Assert.Contains(b.File.Path, e.Message);
         }
 

@@ -252,12 +252,12 @@ namespace UnityEngine.Tests
                 filter.sharedMesh = mesh;
 
                 // A new component Unbound has no writer for would be saved with the release's defaults.
-                var source = go.AddComponent<AudioSource>();
+                var reverbZone = go.AddComponent<AudioReverbZone>();
                 m_Messages.Values.Clear();
                 Assert.False(SceneFiles.Save(scene, "Assets/Saved.unity"));
-                Assert.Contains(m_Messages.Values, m => m.Contains("new AudioSource components"));
+                Assert.Contains(m_Messages.Values, m => m.Contains("new AudioReverbZone components"));
                 Assert.Equal(text, File.ReadAllText(Path.Combine(project, "Assets/Saved.unity")));
-                Object.DestroyImmediate(source);
+                Object.DestroyImmediate(reverbZone);
 
                 // Lighting Settings made by script are no asset to name.
                 scene.LightingSettings = new LightingSettings();
