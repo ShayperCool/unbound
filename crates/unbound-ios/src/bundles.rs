@@ -29,7 +29,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
         "bundle-close" => close_bundle_request(request),
         "bundle-cache-form" => bundle_cache_form_request(request),
         "model-mesh" => model_mesh_request(request),
-        "model-messages" => Ok("[]".to_string()),
+        "model-messages" => Ok("{\"errors\":[]}".to_string()),
         "upload-model-mesh" => Ok("{}".to_string()),
         other => bail!("unsupported iOS native call '{other}'"),
     }
