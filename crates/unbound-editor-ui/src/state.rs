@@ -411,8 +411,16 @@ pub struct CustomWindowEntry {
 }
 
 #[derive(Clone, Debug)]
+pub enum PickerTarget {
+    Component(String),
+    Asset(String),
+    Inspector { go_id: String, comp_id: String },
+    Window(String),
+}
+
+#[derive(Clone, Debug)]
 pub struct ObjectPickerState {
-    pub target_comp_id: String,
+    pub target: PickerTarget,
     pub property_path: String,
     pub expected_type: String,
     pub search: String,

@@ -786,7 +786,7 @@ pub fn property_row(
             vec2(label_w, 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.set_max_width(label_w);
+                ui.set_width(label_w);
                 let lbl_text = if is_overridden {
                     egui::RichText::new(label)
                         .size(11.5)

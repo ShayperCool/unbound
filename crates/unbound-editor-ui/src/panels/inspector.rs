@@ -200,9 +200,6 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     }
                 });
         });
-
-    // Floating searchable Object Picker modal (renders when active).
-    property_drawers::show_object_picker_modal(ui.ctx(), state, bridge);
 }
 
 fn show_gameobject_inspector(
@@ -940,13 +937,21 @@ fn show_component_card(
                             if let Some(err) = &stream.error {
                                 ui.colored_label(theme.sem_err, err);
                             }
-                            let events = imgui_stream::render_gui_stream(
+                            let mut events = imgui_stream::render_gui_stream(
                                 ui,
                                 theme,
                                 &comp_id,
-                                &state.assets,
                                 &stream.commands,
                                 &mut state.inspector_custom_foldouts,
+                            );
+                            property_drawers::handle_picker_event(
+                                &mut events,
+                                &mut state.object_picker,
+                                bridge,
+                                || crate::state::PickerTarget::Inspector {
+                                    go_id: go_id.to_string(),
+                                    comp_id: comp_id.clone(),
+                                },
                             );
                             if !events.is_empty() {
                                 bridge.mutate_tagged(

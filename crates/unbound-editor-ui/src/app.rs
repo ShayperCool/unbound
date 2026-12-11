@@ -1177,13 +1177,18 @@ impl TabViewer for EditorTabViewer<'_> {
                                     if let Some(err) = &entry.stream.error {
                                         ui.colored_label(self.state.theme.sem_err, err);
                                     }
-                                    let events = imgui_stream::render_gui_stream(
+                                    let mut events = imgui_stream::render_gui_stream(
                                         ui,
                                         &self.state.theme,
                                         &id_owned,
-                                        &self.state.assets,
                                         &entry.stream.commands,
                                         &mut self.state.custom_window_foldouts,
+                                    );
+                                    panels::property_drawers::handle_picker_event(
+                                        &mut events,
+                                        &mut self.state.object_picker,
+                                        self.bridge,
+                                        || crate::state::PickerTarget::Window(id_owned.clone()),
                                     );
                                     if !events.is_empty() {
                                         self.bridge.mutate_tagged(
@@ -1487,6 +1492,11 @@ impl EditorOverlay for EditorApp {
                     }
                 });
 
+            panels::property_drawers::show_object_picker_modal(
+                &egui_ctx,
+                &mut self.state,
+                &self.bridge,
+            );
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
         });
 

@@ -4,7 +4,9 @@
 
 use crate::{
     bridge::{EditorBridge, RequestTag},
-    state::{AssetEntry, EditorState, ObjectPickerState, SerializedProp, TransformData},
+    state::{
+        AssetEntry, EditorState, ObjectPickerState, PickerTarget, SerializedProp, TransformData,
+    },
     theme::Theme,
     widgets::{self, IconKind},
 };
@@ -33,10 +35,10 @@ impl<'a> PropTarget<'a> {
         }
     }
 
-    fn picker_target_key(self) -> String {
+    fn picker_target(self) -> PickerTarget {
         match self {
-            Self::Component { comp_id, .. } => comp_id.to_string(),
-            Self::Asset { asset_path } => format!("asset:{asset_path}"),
+            Self::Component { comp_id, .. } => PickerTarget::Component(comp_id.to_string()),
+            Self::Asset { asset_path } => PickerTarget::Asset(asset_path.to_string()),
         }
     }
 
@@ -1277,27 +1279,12 @@ pub fn draw_serialized_prop(
     }
 
     if open_picker {
-        let expected_type = clean_object_type_name(&prop.type_name);
-        let query_id = object_picker
-            .as_ref()
-            .map(|p| p.query_id.wrapping_add(1))
-            .unwrap_or(1);
-        *object_picker = Some(ObjectPickerState {
-            target_comp_id: target.picker_target_key(),
-            property_path: prop.property_path.clone(),
-            expected_type: expected_type.clone(),
-            search: String::new(),
-            query_id,
-            results: Vec::new(),
-        });
-        let mut args = json!({ "limit": 200 });
-        if !expected_type.is_empty() && expected_type != "Object" {
-            args["type"] = json!(expected_type);
-        }
-        bridge.request(
-            "asset_find",
-            args,
-            RequestTag::ObjectPickerSearch { query_id },
+        open_picker_for(
+            object_picker,
+            bridge,
+            target.picker_target(),
+            prop.property_path.clone(),
+            clean_object_type_name(&prop.type_name),
         );
     }
 
@@ -1536,27 +1523,12 @@ fn draw_array_element_inline(
             if widgets::object_field(ui, theme, ui.available_width() - 82., "None", false, false)
                 .clicked()
             {
-                let query_id = object_picker
-                    .as_ref()
-                    .map(|p| p.query_id.wrapping_add(1))
-                    .unwrap_or(1);
-                let expected = clean_object_type_name(type_name);
-                *object_picker = Some(ObjectPickerState {
-                    target_comp_id: target.picker_target_key(),
-                    property_path: elem_path,
-                    expected_type: expected.clone(),
-                    search: String::new(),
-                    query_id,
-                    results: Vec::new(),
-                });
-                let mut args = json!({ "limit": 200 });
-                if !expected.is_empty() && expected != "Object" {
-                    args["type"] = json!(expected);
-                }
-                bridge.request(
-                    "asset_find",
-                    args,
-                    RequestTag::ObjectPickerSearch { query_id },
+                open_picker_for(
+                    object_picker,
+                    bridge,
+                    target.picker_target(),
+                    elem_path,
+                    clean_object_type_name(type_name),
                 );
             }
             false
@@ -1596,27 +1568,12 @@ fn draw_array_element_inline(
                 )
                 .clicked()
                 {
-                    let query_id = object_picker
-                        .as_ref()
-                        .map(|p| p.query_id.wrapping_add(1))
-                        .unwrap_or(1);
-                    let expected = clean_object_type_name(type_name);
-                    *object_picker = Some(ObjectPickerState {
-                        target_comp_id: target.picker_target_key(),
-                        property_path: elem_path,
-                        expected_type: expected.clone(),
-                        search: String::new(),
-                        query_id,
-                        results: Vec::new(),
-                    });
-                    let mut args = json!({ "limit": 200 });
-                    if !expected.is_empty() && expected != "Object" {
-                        args["type"] = json!(expected);
-                    }
-                    bridge.request(
-                        "asset_find",
-                        args,
-                        RequestTag::ObjectPickerSearch { query_id },
+                    open_picker_for(
+                        object_picker,
+                        bridge,
+                        target.picker_target(),
+                        elem_path,
+                        clean_object_type_name(type_name),
                     );
                 }
                 false
@@ -1643,13 +1600,68 @@ fn draw_array_element_inline(
     }
 }
 
+pub fn handle_picker_event(
+    events: &mut Vec<crate::imgui_stream::GuiEvent>,
+    picker: &mut Option<ObjectPickerState>,
+    bridge: &EditorBridge,
+    target: impl FnOnce() -> PickerTarget,
+) {
+    if let Some(pos) = events.iter().position(|event| event.kind == "pick") {
+        let event = events.remove(pos);
+        open_picker_for(
+            picker,
+            bridge,
+            target(),
+            event.control_id,
+            event.value.as_str().unwrap_or("Object").to_owned(),
+        );
+    }
+}
+
+fn open_picker_for(
+    slot: &mut Option<ObjectPickerState>,
+    bridge: &EditorBridge,
+    target: PickerTarget,
+    property_path: String,
+    expected_type: String,
+) {
+    let mut picker = ObjectPickerState {
+        target,
+        property_path,
+        expected_type,
+        search: String::new(),
+        query_id: 0,
+        results: Vec::new(),
+    };
+    search_picker(&mut picker, bridge);
+    *slot = Some(picker);
+}
+
+fn search_picker(picker: &mut ObjectPickerState, bridge: &EditorBridge) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_QUERY: AtomicU64 = AtomicU64::new(1);
+    picker.query_id = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
+    picker.results.clear();
+    let mut args = json!({"query":picker.search,"limit":200});
+    if !picker.expected_type.is_empty() && picker.expected_type != "Object" {
+        args["type"] = json!(picker.expected_type);
+    }
+    bridge.request(
+        "asset_find",
+        args,
+        RequestTag::ObjectPickerSearch {
+            query_id: picker.query_id,
+        },
+    );
+}
+
 /// Renders the floating searchable Object Picker modal when `state.object_picker` is active.
 pub fn show_object_picker_modal(
     ctx: &egui::Context,
     state: &mut EditorState,
     bridge: &EditorBridge,
 ) {
-    let Some(mut picker) = state.object_picker.clone() else {
+    let Some(mut picker) = state.object_picker.take() else {
         return;
     };
     let theme = state.theme.clone();
@@ -1683,7 +1695,7 @@ pub fn show_object_picker_modal(
 
             let query_lower = picker.search.trim().to_ascii_lowercase();
             let type_lower = picker.expected_type.to_ascii_lowercase();
-            let is_scene_candidate_type = !picker.target_comp_id.starts_with("asset:")
+            let is_scene_candidate_type = matches!(picker.target, PickerTarget::Component(_))
                 && matches!(
                     type_lower.as_str(),
                     "" | "object"
@@ -1893,33 +1905,38 @@ pub fn show_object_picker_modal(
         });
 
     if let Some(val) = picked_value {
-        if let Some(asset_path) = picker.target_comp_id.strip_prefix("asset:") {
-            bridge.mutate(
+        let gui_events = || {
+            [crate::imgui_stream::GuiEvent {
+                control_id: picker.property_path.clone(),
+                kind: "change".into(),
+                value: if val.is_null() {
+                    Value::Null
+                } else {
+                    json!({"assetPath": val})
+                },
+            }]
+        };
+        match picker.target {
+            PickerTarget::Asset(asset_path) => bridge.mutate(
                 "asset_property_set",
-                json!({
-                    "path": asset_path,
-                    "propertyPath": picker.property_path,
-                    "value": val,
-                    "save": true,
-                }),
-                "Assign Asset Reference",
-                false,
-                true,
-                true,
-            );
-        } else {
-            bridge.mutate(
+                json!({"path":asset_path, "propertyPath":picker.property_path, "value":val, "save":true}),
+                "Assign Asset Reference", false, true, true,
+            ),
+            PickerTarget::Component(comp_id) => bridge.mutate(
                 "property_set",
-                json!({
-                    "targetId": picker.target_comp_id,
-                    "propertyPath": picker.property_path,
-                    "value": val,
-                }),
-                "Assign Object Reference",
-                false,
-                true,
-                false,
-            );
+                json!({"targetId":comp_id, "propertyPath":picker.property_path, "value":val}),
+                "Assign Object Reference", false, true, false,
+            ),
+            PickerTarget::Window(window_id) => bridge.mutate_tagged(
+                "_editor_gui_window_render",
+                json!({"windowId":window_id, "events":gui_events()}),
+                RequestTag::CustomWindowRender { window_id },
+            ),
+            PickerTarget::Inspector { go_id, comp_id } => bridge.mutate_tagged(
+                "_editor_gui_inspector",
+                json!({"targetId":comp_id, "events":gui_events()}),
+                RequestTag::InspectorCustomGui { go_id, comp_id },
+            ),
         }
         state.object_picker = None;
         return;
@@ -1931,23 +1948,8 @@ pub fn show_object_picker_modal(
     }
 
     if trigger_search {
-        picker.query_id = picker.query_id.wrapping_add(1);
-        let mut args = json!({
-            "query": picker.search,
-            "limit": 200,
-        });
-        if !picker.expected_type.is_empty() && picker.expected_type != "Object" {
-            args["type"] = json!(picker.expected_type);
-        }
-        bridge.request(
-            "asset_find",
-            args,
-            RequestTag::ObjectPickerSearch {
-                query_id: picker.query_id,
-            },
-        );
+        search_picker(&mut picker, bridge);
     }
-
     state.object_picker = Some(picker);
 }
 
