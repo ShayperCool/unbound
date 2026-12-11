@@ -90,7 +90,7 @@ class ErrorCallback : public PxErrorCallback
 public:
 	void reportError( PxErrorCode::Enum code, const char* message, const char* file, int line ) override
 	{
-		if ( code == PxErrorCode::eDEBUG_INFO || code == PxErrorCode::ePERF_WARNING )
+		if ( code == PxErrorCode::eDEBUG_INFO || code == PxErrorCode::eDEBUG_WARNING || code == PxErrorCode::ePERF_WARNING )
 		{
 			return;
 		}
@@ -154,6 +154,10 @@ bool sdk()
 	{
 		return false;
 	}
+	// Suppress PhysX debug and performance diagnostics (including the 0-tolerance mesh welding
+	// debug warning when cooking with eWELD_VERTICES), matching the Unity 6000.0.71f1 Editor.
+	s_foundation->setErrorLevel( static_cast<PxErrorCode::Enum>(
+		~( PxErrorCode::eDEBUG_INFO | PxErrorCode::eDEBUG_WARNING | PxErrorCode::ePERF_WARNING ) ) );
 	PxTolerancesScale scale;
 	s_physics = PxCreatePhysics( PX_PHYSICS_VERSION, *s_foundation, scale, false, nullptr );
 	if ( s_physics == nullptr )
