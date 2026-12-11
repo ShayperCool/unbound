@@ -267,6 +267,20 @@ namespace UnityEngine.Tests
             public void Execute(int index) => Data[index] = index;
         }
 
+        struct UncheckedDeallocateParallelForJob : IJobParallelFor
+        {
+            [NativeDisableContainerSafetyRestriction]
+            [DeallocateOnJobCompletion]
+            public NativeArray<int> Data;
+            public void Execute(int index) => Data[index] = index;
+        }
+
+        struct ManagedFieldParallelForJob : IJobParallelFor
+        {
+            public string ManagedRef;
+            public void Execute(int index) { }
+        }
+
         struct ReadOnlyForJob : IJobFor
         {
             [ReadOnly] public NativeArray<int> Input;
@@ -299,6 +313,15 @@ namespace UnityEngine.Tests
                 {
                     Result[0] = 1;
                 }
+                try
+                {
+                    AtomicSafetyHandle.CheckGetSecondaryDataPointerAndThrow(default);
+                    Result[1] = 0;
+                }
+                catch (ObjectDisposedException ex) when (ex.Message.Contains("has been deallocated"))
+                {
+                    Result[1] = 1;
+                }
             }
         }
 
@@ -316,20 +339,45 @@ namespace UnityEngine.Tests
                 var zero = new ReadOnlyParallelForJob().Schedule(0, 16, upstream);
                 Assert.Equal(upstream, zero);
 
-                // Control: even a container currently locked by an unrelated unsynced job does not
-                // fail safety checks when arrayLength == 0, whereas arrayLength == 1 reports the conflict.
-                Assert.Equal(default, new ReadOnlyParallelForJob { Input = upstreamData, Output = upstreamData }.Schedule(0, 16));
+                // Control: a container locked by an unrelated unsynced writer does not fail safety
+                // checks when arrayLength == 0, whereas arrayLength == 1 reports the dependency conflict.
+                Assert.Equal(default, new ReadOnlyForJob { Input = upstreamData }.Schedule(0, default));
                 var conflict = Assert.Throws<InvalidOperationException>(() =>
-                    new ReadOnlyParallelForJob { Input = upstreamData, Output = upstreamData }.Schedule(1, 16));
-                Assert.Contains("aliasing", conflict.Message);
+                    new ReadOnlyForJob { Input = upstreamData }.Schedule(1, default));
+                Assert.Contains("you must include", conflict.Message);
+
+                // Control: direct JobsUtility.ScheduleParallelFor with ScheduleMode.Run, length 0,
+                // and a non-default dependency completes the dependency and returns default.
+                unsafe
+                {
+                    var runJob = new ReadOnlyParallelForJob();
+                    var runRefl = JobsUtility.CreateJobReflectionData(typeof(ReadOnlyParallelForJob),
+                        new IJobParallelForExtensions.ParallelForJobStruct<ReadOnlyParallelForJob>.ExecuteJobFunction(
+                            IJobParallelForExtensions.ParallelForJobStruct<ReadOnlyParallelForJob>.Execute));
+                    var runParams = new JobsUtility.JobScheduleParameters(
+                        UnsafeUtility.AddressOf(ref runJob), runRefl, upstream, ScheduleMode.Run);
+                    var runHandle = JobsUtility.ScheduleParallelFor(ref runParams, 0, 16);
+                    Assert.Equal(default, runHandle);
+                    upstream = default;
+                    Assert.Equal(3, upstreamData[3]);
+                }
 
                 // IJobFor single/parallel/run and IJobParallelFor.Run also early-out on length 0.
-                Assert.Equal(upstream, new ReadOnlyForJob().Schedule(0, upstream));
-                Assert.Equal(upstream, new ReadOnlyForJob().ScheduleParallel(0, 16, upstream));
+                var upstream2 = new WriteJob { Data = upstreamData }.Schedule();
+                upstream = upstream2;
+                Assert.Equal(upstream2, new ReadOnlyForJob().Schedule(0, upstream2));
+                Assert.Equal(upstream2, new ReadOnlyForJob().ScheduleParallel(0, 16, upstream2));
                 new ReadOnlyForJob().Run(0);
                 new ReadOnlyParallelForJob().Run(0);
 
-                zero.Complete();
+                // Control: layout errors (e.g., managed reference field) are skipped at length 0
+                // without [DeallocateOnJobCompletion], and still thrown at length 1.
+                Assert.Equal(upstream2, new ManagedFieldParallelForJob { ManagedRef = "x" }.Schedule(0, 16, upstream2));
+                var layoutErr = Assert.Throws<InvalidOperationException>(() =>
+                    new ManagedFieldParallelForJob { ManagedRef = "x" }.Schedule(1, 16, upstream2));
+                Assert.Contains("not a value type", layoutErr.Message);
+
+                upstream2.Complete();
                 upstream = default;
                 Assert.Equal(3, upstreamData[3]);
 
@@ -363,6 +411,14 @@ namespace UnityEngine.Tests
             var runData = new NativeArray<int>(4, Allocator.TempJob);
             new DeallocateParallelForJob { Data = runData }.Run(0);
             Assert.Throws<ObjectDisposedException>(() => _ = runData[0]);
+
+            // Control: [NativeDisableContainerSafetyRestriction] + [DeallocateOnJobCompletion]
+            // still prevents the zero-length early-out and deallocates the container on completion.
+            var uncheckedData = new NativeArray<int>(4, Allocator.TempJob);
+            var uncheckedHandle = new UncheckedDeallocateParallelForJob { Data = uncheckedData }.Schedule(0, 16);
+            Assert.NotEqual(default, uncheckedHandle);
+            uncheckedHandle.Complete();
+            Assert.Throws<ObjectDisposedException>(() => _ = uncheckedData[0]);
         }
 
         [Fact]
@@ -388,6 +444,12 @@ namespace UnityEngine.Tests
                 var err = Assert.Throws<InvalidOperationException>(() => new ReadOnlyTransformJob().Schedule(nonEmpty));
                 Assert.Contains("has not been assigned or constructed", err.Message);
 
+                // Control: default and disposed TransformAccessArray fail before scheduling.
+                Assert.Throws<NullReferenceException>(() => new ReadOnlyTransformJob().Schedule(default));
+                var disposed = new TransformAccessArray(0);
+                disposed.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => new ReadOnlyTransformJob().Schedule(disposed));
+
                 // Control: [DeallocateOnJobCompletion] still validates and deallocates even when empty.
                 Assert.Throws<InvalidOperationException>(() => new DeallocateTransformJob().Schedule(empty));
                 var toFree = new NativeArray<int>(2, Allocator.TempJob);
@@ -409,11 +471,12 @@ namespace UnityEngine.Tests
         [Fact]
         public void DefaultSafetyHandleDeallocateInsideJobThrowsInvalidOperationException()
         {
-            var result = new NativeArray<int>(1, Allocator.TempJob);
+            var result = new NativeArray<int>(2, Allocator.TempJob);
             try
             {
                 new CheckDefaultDeallocateInsideJob { Result = result }.Run();
                 Assert.Equal(1, result[0]);
+                Assert.Equal(1, result[1]);
             }
             finally
             {

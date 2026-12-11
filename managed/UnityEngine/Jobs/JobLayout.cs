@@ -135,6 +135,7 @@ namespace Unbound.Runtime.Jobs
                         var free = new Container { Path = fieldPath, Access = ContainerAccess.ReadWrite };
                         // A deferred view of a list still takes the list's buffer when the job starts.
                         Deferred(free, fieldType, offset);
+                        Deallocate(free, field, fieldType, offset, fieldPath);
                         ScanInsideContainer(fieldType, offset, fieldPath, free, depth + 1);
                         Unchecked.Add(free);
                         continue;
@@ -153,15 +154,7 @@ namespace Unbound.Runtime.Jobs
                         container.MaxOffset = FieldOffset(fieldType, "m_MaxIndex", offset);
                     }
                     Deferred(container, fieldType, offset);
-                    if (field.IsDefined(typeof(DeallocateOnJobCompletionAttribute), false))
-                    {
-                        if (!fieldType.IsDefined(typeof(NativeContainerSupportsDeallocateOnJobCompletionAttribute), false))
-                            Error ??= $"{fieldPath} uses [DeallocateOnJobCompletion] but the native container does not support deallocating the memory from a job.";
-                        container.DeallocateOnCompletion = true;
-                        HasDeallocateOnCompletion = true;
-                        container.BufferOffset = FieldOffset(fieldType, "m_Buffer", offset);
-                        container.AllocatorOffset = FieldOffset(fieldType, "m_AllocatorLabel", offset);
-                    }
+                    Deallocate(container, field, fieldType, offset, fieldPath);
                     ScanInsideContainer(fieldType, offset, fieldPath, container, depth + 1);
                     Containers.Add(container);
                     continue;
@@ -204,6 +197,18 @@ namespace Unbound.Runtime.Jobs
                 }
                 ScanInsideContainer(fieldType, offset, path + "." + field.Name, container, depth + 1);
             }
+        }
+
+        /// <summary>Records [DeallocateOnJobCompletion] metadata on a container (checked or unchecked).</summary>
+        void Deallocate(Container container, FieldInfo field, Type fieldType, int offset, string fieldPath)
+        {
+            if (!field.IsDefined(typeof(DeallocateOnJobCompletionAttribute), false)) return;
+            if (!fieldType.IsDefined(typeof(NativeContainerSupportsDeallocateOnJobCompletionAttribute), false))
+                Error ??= $"{fieldPath} uses [DeallocateOnJobCompletion] but the native container does not support deallocating the memory from a job.";
+            container.DeallocateOnCompletion = true;
+            HasDeallocateOnCompletion = true;
+            container.BufferOffset = FieldOffset(fieldType, "m_Buffer", offset);
+            container.AllocatorOffset = FieldOffset(fieldType, "m_AllocatorLabel", offset);
         }
 
         /// <summary>A container that may be a deferred view of a list (NativeList.AsDeferredJobArray):

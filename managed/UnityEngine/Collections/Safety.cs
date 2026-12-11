@@ -735,6 +735,10 @@ namespace Unbound.Runtime
             new ObjectDisposedException(null, CustomMessage(handle.staticSafetyId, AtomicSafetyErrorType.Deallocated)
                 ?? $"The {TypeName(handle.staticSafetyId)} has been deallocated, it is not allowed to access it");
 
+        static Exception DeallocatedFromJob(in AtomicSafetyHandle handle) =>
+            new InvalidOperationException(CustomMessage(handle.staticSafetyId, AtomicSafetyErrorType.DeallocatedFromJob)
+                ?? "The native container may not be deallocated on a job.");
+
         static string Operation(int operation) => operation switch
         {
             Read => "read from",
@@ -749,8 +753,7 @@ namespace Unbound.Runtime
             if (handle.versionNode == IntPtr.Zero)
             {
                 if (operation == Dispose && Jobs.JobSystem.IsExecutingJob)
-                    throw new InvalidOperationException(CustomMessage(handle.staticSafetyId, AtomicSafetyErrorType.DeallocatedFromJob)
-                        ?? "The native container may not be deallocated on a job.");
+                    throw DeallocatedFromJob(handle);
                 throw Deallocated(handle);
             }
             int word = Volatile.Read(ref *(int*)handle.versionNode);
@@ -761,8 +764,7 @@ namespace Unbound.Runtime
                 if ((handle.version & VersionMask) != (word & VersionMask)) throw Deallocated(handle);
                 if ((word & operation) == 0) return;
                 if (operation == Dispose)
-                    throw new InvalidOperationException(CustomMessage(handle.staticSafetyId, AtomicSafetyErrorType.DeallocatedFromJob)
-                        ?? "The native container may not be deallocated on a job.");
+                    throw DeallocatedFromJob(handle);
                 if (operation == Write && (shadow.Access & Jobs.ContainerAccess.Write) != 0 && IsSecondary(handle))
                     throw new InvalidOperationException($"The {type} has been declared as [ReadOnly], but you are writing to it.");
                 if (operation == Write)

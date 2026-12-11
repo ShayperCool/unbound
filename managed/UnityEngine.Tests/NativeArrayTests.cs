@@ -93,9 +93,12 @@ namespace UnityEngine.Tests
             Assert.Contains("has been deallocated", secondary.Message);
             var bump = Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckWriteAndBumpSecondaryVersion(def));
             Assert.Contains("has been deallocated", bump.Message);
-            // Control: inline CheckReadAndThrow / CheckWriteAndThrow still dereference versionNode directly.
+            // Control: inline CheckReadAndThrow / CheckWriteAndThrow / CheckExistsAndThrow /
+            // IsHandleValid still dereference versionNode directly.
             Assert.Throws<NullReferenceException>(() => AtomicSafetyHandle.CheckReadAndThrow(def));
             Assert.Throws<NullReferenceException>(() => AtomicSafetyHandle.CheckWriteAndThrow(def));
+            Assert.Throws<NullReferenceException>(() => AtomicSafetyHandle.CheckExistsAndThrow(def));
+            Assert.Throws<NullReferenceException>(() => AtomicSafetyHandle.IsHandleValid(def));
         }
 
         struct Wrapper { public string s; }

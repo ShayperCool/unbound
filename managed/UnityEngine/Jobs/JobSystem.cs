@@ -573,10 +573,17 @@ namespace Unbound.Runtime.Jobs
             // work (matches the Unity 6000.0.71f1 Editor).
             if (!layout.HasDeallocateOnCompletion)
             {
-                if (kind == Kind.ParallelFor && deferredList == null && arrayLength == 0)
+                bool zeroLength = (kind == Kind.ParallelFor && deferredList == null && arrayLength == 0) ||
+                    ((kind == Kind.Transform || kind == Kind.TransformReadOnly) && TransformAccessArrayData.From(transforms).Count == 0);
+                if (zeroLength)
+                {
+                    if (mode == ScheduleMode.Run)
+                    {
+                        if (parameters.Dependency.jobGroup != 0) Complete(parameters.Dependency);
+                        return default;
+                    }
                     return parameters.Dependency;
-                if ((kind == Kind.Transform || kind == Kind.TransformReadOnly) && TransformAccessArrayData.From(transforms).Count == 0)
-                    return parameters.Dependency;
+                }
             }
             if (layout.Error != null) throw new InvalidOperationException(layout.Error);
             var dependency = TryFindAndRetain(parameters.Dependency);
@@ -648,10 +655,19 @@ namespace Unbound.Runtime.Jobs
                     foreach (int offset in layout.NullOnSchedule) *(IntPtr*)(record.Data + offset) = IntPtr.Zero;
                     foreach (var container in layout.Unchecked)
                     {
+                        AtomicSafetyHandle firstHandle = default;
                         foreach (int offset in container.Handles)
                         {
                             ref var handle = ref *(AtomicSafetyHandle*)(record.Data + offset);
+                            if (firstHandle.versionNode == IntPtr.Zero) firstHandle = handle;
                             if (handle.versionNode != IntPtr.Zero && Safety.IsAlive(handle)) Safety.PatchForJob(ref handle, record, ContainerAccess.ReadWrite, 0);
+                        }
+                        if (container.DeallocateOnCompletion && container.BufferOffset >= 0 && container.AllocatorOffset >= 0)
+                        {
+                            var buffer = *(IntPtr*)(source + container.BufferOffset);
+                            var allocator = *(Allocator*)(source + container.AllocatorOffset);
+                            if (buffer != IntPtr.Zero && allocator > Allocator.None)
+                                record.Deallocations.Add((buffer, allocator, firstHandle));
                         }
                     }
                     foreach (var (container, offset, handle) in handles)
