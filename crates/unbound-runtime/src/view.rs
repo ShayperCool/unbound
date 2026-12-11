@@ -180,60 +180,120 @@ fn link(target: &Path, at: &Path) -> Result<()> {
         .with_context(|| format!("linking {} to {}", at.display(), target.display()))
 }
 
+#[cfg(any(windows, test))]
+fn verified_dir_link(at: &Path) -> bool {
+    std::fs::metadata(at).is_ok_and(|m| m.is_dir()) && std::fs::read_dir(at).is_ok()
+}
+
+#[cfg(any(windows, test))]
+fn verified_file_link(at: &Path) -> bool {
+    std::fs::metadata(at).is_ok_and(|m| m.is_file())
+}
+
+#[cfg(any(windows, test))]
+fn remove_unusable_entry(at: &Path) {
+    if std::fs::symlink_metadata(at).is_ok() {
+        let _ = std::fs::remove_dir(at).or_else(|_| std::fs::remove_file(at));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn link_dir_with_fallback(
+    target: &Path,
+    at: &Path,
+    try_symlink: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    try_junction: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if try_symlink(target, at).is_ok() && verified_dir_link(at) {
+        return Ok(());
+    }
+    remove_unusable_entry(at);
+    if try_junction(target, at).is_ok() && verified_dir_link(at) {
+        return Ok(());
+    }
+    remove_unusable_entry(at);
+    mirror_dir_hardlink(target, at)
+}
+
+#[cfg(any(windows, test))]
+fn link_file_with_fallback(
+    target: &Path,
+    at: &Path,
+    try_symlink: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if try_symlink(target, at).is_ok() && verified_file_link(at) {
+        return Ok(());
+    }
+    remove_unusable_entry(at);
+    std::fs::hard_link(target, at).or_else(|_| std::fs::copy(target, at).map(|_| ()))
+}
+
 /// Windows: a symbolic link where the account may make one (Developer Mode or elevation), else a
-/// directory junction for a folder (or a recursive copy if junctions are unavailable on the
-/// volume) and a hard link (or, across volumes, a copy) for a file.
+/// directory junction for a folder (or a hardlink-mirrored directory copy when neither symlinks
+/// nor junctions work, e.g. on non-NTFS volumes or stubbed compatibility layers) and a hard link
+/// (or, across volumes, a copy) for a file. Every symlink/junction attempt is verified on disk
+/// before returning success.
 #[cfg(windows)]
 fn link(target: &Path, at: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     let context = || format!("linking {} to {}", at.display(), target.display());
     if target.is_dir() {
-        if std::os::windows::fs::symlink_dir(target, at).is_ok() {
-            return Ok(());
-        }
-        // cmd's mklink takes neither verbatim (`\\?\`) paths nor forward slashes; pass raw_arg so
-        // paths containing spaces are not double-mangled by cmd /C quote stripping.
-        let plain = |path: &Path| {
-            let text = path.to_string_lossy().replace('/', "\\");
-            text.strip_prefix(r"\\?\")
-                .map(str::to_string)
-                .unwrap_or(text)
-        };
-        let quote = |text: &str| format!("\"{}\"", text.replace('"', ""));
-        let cmdline = format!(
-            "/C mklink /J {} {}",
-            quote(&plain(at)),
-            quote(&plain(target))
-        );
-        let status = std::process::Command::new("cmd")
-            .raw_arg(&cmdline)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if status.is_ok_and(|s| s.success()) {
-            return Ok(());
-        }
-        // Fall back to a recursive copy on filesystems/environments that disallow both symlinks
-        // and NTFS junctions.
-        copy_dir_recursive(target, at).with_context(context)
+        link_dir_with_fallback(
+            target,
+            at,
+            |src, dst| std::os::windows::fs::symlink_dir(src, dst),
+            |src, dst| {
+                // cmd's mklink takes neither verbatim (`\\?\`) paths nor forward slashes; pass
+                // raw_arg so paths containing spaces are not double-mangled by cmd /C quote stripping.
+                let plain = |path: &Path| {
+                    let text = path.to_string_lossy().replace('/', "\\");
+                    text.strip_prefix(r"\\?\")
+                        .map(str::to_string)
+                        .unwrap_or(text)
+                };
+                let quote = |text: &str| format!("\"{}\"", text.replace('"', ""));
+                let cmdline = format!("/C mklink /J {} {}", quote(&plain(dst)), quote(&plain(src)));
+                let status = std::process::Command::new("cmd")
+                    .raw_arg(&cmdline)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("mklink /J failed"))
+                }
+            },
+        )
+        .with_context(context)
     } else {
-        std::os::windows::fs::symlink_file(target, at)
-            .or_else(|_| std::fs::hard_link(target, at))
-            .or_else(|_| std::fs::copy(target, at).map(|_| ()))
-            .with_context(context)
+        link_file_with_fallback(target, at, |src, dst| {
+            std::os::windows::fs::symlink_file(src, dst)
+        })
+        .with_context(context)
     }
 }
 
-#[cfg(windows)]
-fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+#[cfg(any(windows, test))]
+fn mirror_dir_hardlink(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let src = entry.path();
         let dst = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&src, &dst)?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            match std::fs::metadata(&src) {
+                Ok(meta) if meta.is_dir() => mirror_dir_hardlink(&src, &dst)?,
+                Ok(meta) if meta.is_file() => {
+                    std::fs::hard_link(&src, &dst)
+                        .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
+                }
+                _ => {}
+            }
+        } else if file_type.is_dir() {
+            mirror_dir_hardlink(&src, &dst)?;
         } else {
             std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
         }
@@ -529,6 +589,57 @@ mod tests {
             assert!(!view_lib.join("Unbound").exists());
             assert!(!view_lib.join("unity.txt").exists());
         }
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn silent_stub_symlinks_fall_back_to_hardlink_mirror_and_leave_sources_intact() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-view-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let src_dir = base.join("src/Assets/Sub");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_asset = src_dir.join("hello.txt");
+        std::fs::write(&src_asset, "asset-data").unwrap();
+        let src_file = base.join("src/manifest.json");
+        std::fs::write(&src_file, r#"{"ok":true}"#).unwrap();
+
+        let view = base.join("view");
+        std::fs::create_dir_all(&view).unwrap();
+        let dst_dir = view.join("Assets");
+        let dst_file = view.join("manifest.json");
+
+        // Simulate a stubbed symlink API that returns Ok(()) without creating any file/dir,
+        // and a junction command that fails with Unsupported.
+        link_dir_with_fallback(
+            &base.join("src/Assets"),
+            &dst_dir,
+            |_src, _dst| Ok(()),
+            |_src, _dst| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        )
+        .unwrap();
+        link_file_with_fallback(&src_file, &dst_file, |_src, _dst| Ok(())).unwrap();
+
+        assert!(verified_dir_link(&dst_dir));
+        assert!(verified_file_link(&dst_file));
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("Sub/hello.txt")).unwrap(),
+            "asset-data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dst_file).unwrap(),
+            r#"{"ok":true}"#
+        );
+
+        // Clearing the mirrored view removes only the view entries, never the source files.
+        std::fs::remove_dir_all(&view).unwrap();
+        assert_eq!(std::fs::read_to_string(&src_asset).unwrap(), "asset-data");
+        assert_eq!(
+            std::fs::read_to_string(&src_file).unwrap(),
+            r#"{"ok":true}"#
+        );
 
         std::fs::remove_dir_all(&base).unwrap();
     }

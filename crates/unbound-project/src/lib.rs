@@ -374,10 +374,14 @@ fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
         #[cfg(windows)]
         {
             if std::fs::metadata(from).is_ok_and(|m| m.is_dir()) {
-                if std::os::windows::fs::symlink_dir(&target, to).is_ok() {
+                if std::os::windows::fs::symlink_dir(&target, to).is_ok()
+                    && std::fs::metadata(to).is_ok_and(|m| m.is_dir())
+                    && std::fs::read_dir(to).is_ok()
+                {
                     return Ok(());
                 }
-                // Without the symbolic-link privilege, fall back to copying the resolved directory.
+                let _ = std::fs::remove_dir(to).or_else(|_| std::fs::remove_file(to));
+                // Without working symlinks, fall back to copying the resolved directory.
                 std::fs::create_dir_all(to)?;
                 for entry in std::fs::read_dir(from)? {
                     let entry = entry?;
@@ -385,9 +389,13 @@ fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
                 }
                 return Ok(());
             }
-            return std::os::windows::fs::symlink_file(&target, to)
-                .or_else(|_| std::fs::hard_link(from, to))
-                .or_else(|_| std::fs::copy(from, to).map(|_| ()));
+            if std::os::windows::fs::symlink_file(&target, to).is_ok()
+                && std::fs::metadata(to).is_ok_and(|m| m.is_file())
+            {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(to);
+            return std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()));
         }
     } else if kind.is_dir() {
         std::fs::create_dir_all(to)?;
