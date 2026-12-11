@@ -213,6 +213,8 @@ namespace Unbound.IosHost
 
         static bool s_Booted;
         static string s_DataDir = "";
+        static readonly Rect[] s_CutoutScratch = new Rect[4];
+        static readonly Touch[] s_TouchScratch = new Touch[16];
 
         [UnmanagedCallersOnly]
         static void ForwardLog(int level, byte* utf8, int length)
@@ -285,20 +287,19 @@ namespace Unbound.IosHost
                         ? new Rect(metrics->SafeAreaX, metrics->SafeAreaY, metrics->SafeAreaWidth, metrics->SafeAreaHeight)
                         : new Rect(0f, 0f, w, h);
                     int bootCutoutCount = metrics->Cutouts != null && metrics->CutoutCount > 0
-                        ? Math.Min(metrics->CutoutCount, 4)
+                        ? Math.Min(metrics->CutoutCount, s_CutoutScratch.Length)
                         : 0;
-                    Span<Rect> bootCutouts = stackalloc Rect[4];
                     for (int i = 0; i < bootCutoutCount; i++)
                     {
                         ref readonly var c = ref metrics->Cutouts[i];
-                        bootCutouts[i] = new Rect(c.X, c.Y, c.Width, c.Height);
+                        s_CutoutScratch[i] = new Rect(c.X, c.Y, c.Width, c.Height);
                     }
                     Screen.SetMobileDisplayMetrics(
                         w,
                         h,
                         metrics->ScreenDpi > 0f ? metrics->ScreenDpi : 326f,
                         safeArea,
-                        bootCutouts.Slice(0, bootCutoutCount),
+                        new ReadOnlySpan<Rect>(s_CutoutScratch, 0, bootCutoutCount),
                         (ScreenOrientation)metrics->ScreenOrientation);
                 }
 
@@ -364,20 +365,19 @@ namespace Unbound.IosHost
                         ? new Rect(frame->SafeAreaX, frame->SafeAreaY, frame->SafeAreaWidth, frame->SafeAreaHeight)
                         : new Rect(0f, 0f, w, h);
                     int cutoutCount = frame->Cutouts != null && frame->CutoutCount > 0
-                        ? Math.Min(frame->CutoutCount, 4)
+                        ? Math.Min(frame->CutoutCount, s_CutoutScratch.Length)
                         : 0;
-                    Span<Rect> cutouts = stackalloc Rect[4];
                     for (int i = 0; i < cutoutCount; i++)
                     {
                         ref readonly var c = ref frame->Cutouts[i];
-                        cutouts[i] = new Rect(c.X, c.Y, c.Width, c.Height);
+                        s_CutoutScratch[i] = new Rect(c.X, c.Y, c.Width, c.Height);
                     }
                     Screen.SetMobileDisplayMetrics(
                         w,
                         h,
                         frame->ScreenDpi > 0f ? frame->ScreenDpi : Screen.dpi,
                         safeArea,
-                        cutouts.Slice(0, cutoutCount),
+                        new ReadOnlySpan<Rect>(s_CutoutScratch, 0, cutoutCount),
                         (ScreenOrientation)frame->ScreenOrientation);
                     Device.UpdateIosLowPowerMode(frame->LowPowerMode != 0);
                     ApplyTouches(frame->Touches, frame->TouchCount);
@@ -489,8 +489,7 @@ namespace Unbound.IosHost
                 Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
                 return;
             }
-            int clamped = count > 16 ? 16 : count;
-            Span<Touch> buffer = stackalloc Touch[clamped];
+            int clamped = count > s_TouchScratch.Length ? s_TouchScratch.Length : count;
             for (int i = 0; i < clamped; i++)
             {
                 ref readonly var src = ref nativeTouches[i];
@@ -509,9 +508,9 @@ namespace Unbound.IosHost
                     radiusVariance = src.RadiusVariance,
                     type = (TouchType)src.TouchType,
                 };
-                buffer[i] = t;
+                s_TouchScratch[i] = t;
             }
-            Input.SetIosTouches(buffer);
+            Input.SetIosTouches(new ReadOnlySpan<Touch>(s_TouchScratch, 0, clamped));
         }
 
         static string LoadManifest(
