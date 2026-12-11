@@ -17,7 +17,10 @@ use egui_dock::{DockArea, TabViewer};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use unbound_app::overlay::{
@@ -48,10 +51,15 @@ pub struct EditorApp {
     last_scene_window_mode: ActiveViewportKind,
     rmb_held: bool,
     frame_counter: u64,
+    reopen_launcher_flag: Arc<AtomicBool>,
 }
 
 impl EditorApp {
-    pub fn new(bridge: Arc<EditorBridge>, initial_theme: ThemePreset) -> Self {
+    pub fn new(
+        bridge: Arc<EditorBridge>,
+        initial_theme: ThemePreset,
+        reopen_launcher_flag: Arc<AtomicBool>,
+    ) -> Self {
         let ctx = egui::Context::default();
         let state = EditorState::new(initial_theme);
         state.theme.apply_to_egui(&ctx);
@@ -69,6 +77,7 @@ impl EditorApp {
             last_scene_window_mode: ActiveViewportKind::Scene,
             rmb_held: false,
             frame_counter: 0,
+            reopen_launcher_flag,
         }
     }
 
@@ -1294,6 +1303,9 @@ impl EditorOverlay for EditorApp {
     fn on_resize(&mut self, _width: u32, _height: u32) {}
 
     fn shutdown(&mut self) {
+        if self.state.reopen_launcher_requested {
+            self.reopen_launcher_flag.store(true, Ordering::SeqCst);
+        }
         let _ = self.layout.save_to_disk();
         self.viewport_target = None;
         self.renderer = None;

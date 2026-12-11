@@ -80,9 +80,11 @@ STANDARD = {
     'MIT-0': 'MIT-0.txt',
     'Apache-2.0': 'Apache-2.0.txt',
     'BSL-1.0': 'BSL-1.0.txt',
+    'OFL-1.1': 'OFL-1.1.txt',
+    'Ubuntu-font-1.0': 'Ubuntu-font-1.0.txt',
 }
 # Of alternatives (`A OR B`), the one whose text is printed.
-PREFERENCE = ['MIT', 'MIT-0', 'Apache-2.0', 'BSL-1.0']
+PREFERENCE = ['MIT', 'MIT-0', 'Apache-2.0', 'BSL-1.0', 'OFL-1.1', 'Ubuntu-font-1.0']
 
 
 def standard_texts(name, expression, copyright):
