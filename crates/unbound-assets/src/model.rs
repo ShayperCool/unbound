@@ -402,9 +402,12 @@ impl ModelSettings {
             import_animation: boolean(imp, "importAnimation").unwrap_or(true),
             sort_hierarchy_by_name: boolean(imp, "meshes.sortHierarchyByName").unwrap_or(true),
             preserve_hierarchy: boolean(imp, "meshes.preserveHierarchy").unwrap_or(false),
+            // Read/Write: older metas place `isReadable` under `meshes:` while 6000.0 metas write
+            // it under `animations:`. An empty/unversioned section without `serializedVersion`
+            // defaults to true (matches Unity 6000.0.71f1, tests/projects/metayamlresilience).
             is_readable: boolean(imp, "meshes.isReadable")
                 .or_else(|| boolean(imp, "animations.isReadable"))
-                .unwrap_or(false),
+                .unwrap_or(int(imp, "serializedVersion").is_none()),
             // A meta without `fileIdsGeneration` hashes names (generation 1) when its importer
             // version is 20100 or older, else paths (measured: tests/projects/modelfileids OldMeta,
             // OldMetaGen2); a model without a meta is imported as new.
@@ -1160,7 +1163,8 @@ impl Importer for ModelImporter {
     // 72: match Unity 6000.0.71f1 nodeNameCollisionStrategy (0/1, empty names, 21201 boundary), file-order mesh asset IDs, pre-scale MikkTSpace + robust tangent normalization, and 8-bit vertex-color quantization before splitting.
     // 73: FBX Bake Axis Conversion for animations, skinning, and blend shapes; shared calculated blend-shape normals and MikkTSpace tangents; per-vertex blend-shape skinned bounds; unkeyed near-zero rest scale clamping during pivot/rotation-order conversion.
     // 74: load FBX smoothing groups when calculating blend-shape normals with imported base normals; normalize imported blend-shape normals before delta subtraction; scope zero-scale pivot conversion to node-local pivots and collapse keyed zero-scale rotations to identity; compute smooth slopes on MotionT/MotionQ curves.
-    const VERSION: u32 = 74;
+    // 75: match Unity 6000.0.71f1 ModelImporter.isReadable serializedVersion >= 19300 and unversioned default.
+    const VERSION: u32 = 75;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source

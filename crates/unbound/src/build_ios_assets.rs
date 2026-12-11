@@ -1304,7 +1304,7 @@ where
 fn read_asset_guid_and_meta(path: &Path, rel_str: &str) -> (String, unbound_yaml::Value) {
     let meta_path = PathBuf::from(format!("{}.meta", path.display()));
     if let Ok(text) = fs::read_to_string(&meta_path)
-        && let Ok(val) = unbound_yaml::parse_value(&text)
+        && let Ok(val) = unbound_yaml::parse_meta_value(&text)
         && let Some(guid) = val
             .get("guid")
             .and_then(|v| v.as_str())

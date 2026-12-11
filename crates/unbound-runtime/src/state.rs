@@ -7486,9 +7486,9 @@ mod tests {
     }
 
     /// The Read/Write Enabled setting where the committed 6000.0.71f1 probe metas write it (under
-    /// `animations:`) and under `meshes:`, on and off. A meta without the setting, or no meta, takes
-    /// the importer's fallback, off: the 6000.0 Manual's FBX Importer Model tab says "By default,
-    /// this option is disabled". That an omitted key reads as that default is not measured.
+    /// `animations:`) and under `meshes:` for older/synthetic metas. A versioned meta omitting
+    /// `isReadable` defaults to off, while an empty or unversioned meta without `serializedVersion`
+    /// defaults to on (matches Unity 6000.0.71f1, `tests/projects/metayamlresilience`).
     #[test]
     fn model_mesh_answers_carry_the_read_write_setting() {
         let on = "ModelImporter:\n  serializedVersion: 22200\n  animations:\n    isReadable: 1\n  meshes:\n    globalScale: 1\n";
@@ -7500,7 +7500,7 @@ mod tests {
             (off, false),
             (meshes_on, true),
             (unset, false),
-            ("", false),
+            ("", true),
         ];
         for (meta, readable) in cases {
             let model = imported_triangle(meta);

@@ -320,7 +320,7 @@ impl AssetCache {
                             fs::read(meta).with_context(|| format!("reading {}", meta.display()))?
                         }
                     };
-                    parsed = parse_meta(&meta_bytes)
+                    parsed = parse_meta(meta, &meta_bytes)
                         .with_context(|| format!("parsing {}", meta.display()))?;
                     &parsed
                 }
@@ -536,7 +536,7 @@ fn decode_entry<T: for<'de> Deserialize<'de>>(bytes: Vec<u8>) -> Result<T> {
     Ok(postcard::from_bytes(&payload)?)
 }
 
-fn parse_meta(bytes: &[u8]) -> Result<Value> {
+fn parse_meta(meta: &Path, bytes: &[u8]) -> Result<Value> {
     if bytes.is_empty() {
         return Ok(Value::Null);
     }
@@ -544,7 +544,8 @@ fn parse_meta(bytes: &[u8]) -> Result<Value> {
     let (value, recovered) = unbound_yaml::parse_meta_value_with_recovery(text)?;
     if recovered {
         tracing::warn!(
-            "a .meta file contains merge conflict markers; recovered its GUID and fell back to default importer settings"
+            "'{}' contains merge conflict markers; recovered its GUID and fell back to default importer settings",
+            meta.display()
         );
     }
     Ok(value)
@@ -916,7 +917,7 @@ mod tests {
 
         // Changing in-memory settings invalidates the header key immediately.
         cache
-            .set_settings(&meta, parse_meta(b"n: 99\n").unwrap())
+            .set_settings(&meta, parse_meta(&meta, b"n: 99\n").unwrap())
             .unwrap();
         let (override_key, override_header) = cache
             .get_header::<_, Summary>(&importer, &source, &meta)

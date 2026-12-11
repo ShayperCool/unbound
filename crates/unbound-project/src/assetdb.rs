@@ -396,8 +396,10 @@ pub fn read_meta_header(meta: &Path) -> MetaHeader {
 }
 
 /// Fast linear check for lines that need YAML validation or merge-conflict recovery: conflict
-/// markers, leading `:` without a key, or unbalanced flow brackets (`[...]` / `{...}`).
+/// markers, leading tabs or `:`, column-0 non-mapping lines, unclosed quotes, or unbalanced flow
+/// brackets (`[...]` / `{...}`).
 fn meta_needs_yaml_validation(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut brackets: i32 = 0;
     let mut braces: i32 = 0;
     for raw in text.lines() {
@@ -405,11 +407,27 @@ fn meta_needs_yaml_validation(text: &str) -> bool {
         if unbound_yaml::is_conflict_marker_line(line) {
             return true;
         }
-        let trimmed = line.trim_start();
+        if line.starts_with('\t') {
+            return true;
+        }
+        let trimmed = line.trim_start_matches(' ');
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with(':') {
+        if trimmed.starts_with('\t') || trimmed.starts_with(':') {
+            return true;
+        }
+        if brackets == 0
+            && braces == 0
+            && line.len() == trimmed.len()
+            && trimmed != "---"
+            && trimmed != "..."
+            && trimmed != "-"
+            && !trimmed.starts_with("- ")
+            && !trimmed.starts_with(']')
+            && !trimmed.starts_with('}')
+            && !trimmed.contains(':')
+        {
             return true;
         }
         let mut quote: Option<u8> = None;
@@ -432,7 +450,15 @@ fn meta_needs_yaml_validation(text: &str) -> bool {
                     }
                 }
                 None => match b {
-                    b'\'' | b'"' => quote = Some(b),
+                    b'\'' | b'"'
+                        if i == 0
+                            || matches!(
+                                bytes[i - 1],
+                                b' ' | b'\t' | b':' | b'-' | b',' | b'[' | b'{'
+                            ) =>
+                    {
+                        quote = Some(b);
+                    }
                     b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => break,
                     b'[' => brackets += 1,
                     b']' => {
@@ -452,6 +478,9 @@ fn meta_needs_yaml_validation(text: &str) -> bool {
                 },
             }
             i += 1;
+        }
+        if quote.is_some() {
+            return true;
         }
     }
     brackets != 0 || braces != 0
@@ -824,17 +853,53 @@ mod db_tests {
         .unwrap();
         assert_eq!(read_meta_header(&malformed).guid, None);
 
-        // Control: valid meta with quoted brackets stays on the fast path.
+        // Control: valid meta with quoted brackets or plain apostrophe stays on the fast path.
         let valid_quoted = dir.join("ValidQuoted.txt.meta");
         std::fs::write(
             &valid_quoted,
-            "fileFormatVersion: 2\nguid: 00000000000000000000000000000005\nTextScriptImporter:\n  userData: '[unclosed in quotes'\n",
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000005\nTextScriptImporter:\n  userData: '[unclosed in quotes'\n  assetBundleName: hero's_bundle\n",
         )
         .unwrap();
         assert!(!meta_needs_yaml_validation(
             &std::fs::read_to_string(&valid_quoted).unwrap()
         ));
         assert_eq!(read_meta_header(&valid_quoted).guid, Some(Guid(5)));
+
+        // BOM-prefixed merge conflict on line 1 still triggers recovery.
+        let bom_conflict = dir.join("BomConflict.txt.meta");
+        std::fs::write(
+            &bom_conflict,
+            "\u{feff}<<<<<<< HEAD\nguid: 00000000000000000000000000000006\n=======\nguid: 00000000000000000000000000000007\n>>>>>>> branch\n",
+        )
+        .unwrap();
+        assert_eq!(read_meta_header(&bom_conflict).guid, Some(Guid(6)));
+
+        // Tab-indented line routes through the full YAML validator instead of the fast path.
+        assert!(meta_needs_yaml_validation(
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000009\n\tbad: 1\n"
+        ));
+
+        // Malformed non-conflict cases: column-0 bare scalar, unclosed quote, and an apostrophe
+        // inside a flow mapping before an unclosed bracket must all be rejected.
+        for (name, body) in [
+            (
+                "BareScalar.txt.meta",
+                "fileFormatVersion: 2\nguid: 00000000000000000000000000000008\nnot_valid_yaml\n",
+            ),
+            (
+                "UnclosedQuote.txt.meta",
+                "fileFormatVersion: 2\nguid: 0000000000000000000000000000000a\nTextScriptImporter:\n  userData: \"unclosed\n",
+            ),
+            (
+                "ApostropheFlow.txt.meta",
+                "fileFormatVersion: 2\nguid: 0000000000000000000000000000000b\nTextScriptImporter:\n  userData: {a: Hero's, b: [unclosed}\n",
+            ),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            assert!(meta_needs_yaml_validation(body), "{name}");
+            assert_eq!(read_meta_header(&p).guid, None, "{name}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -72,6 +72,35 @@ fn reads_6000_settings() {
     assert_eq!(s.animation_type, 0);
 }
 
+#[test]
+fn reads_is_readable_by_serialized_version_and_unversioned_default() {
+    // Versioned meta omitting isReadable defaults to false; explicit animations.isReadable applies.
+    assert!(
+        !ModelSettings::read(&meta("ModelImporter:\n  serializedVersion: 21300\n")).is_readable
+    );
+    assert!(
+        ModelSettings::read(&meta(
+            "ModelImporter:\n  serializedVersion: 21300\n  animations:\n    isReadable: 1\n"
+        ))
+        .is_readable
+    );
+    // Legacy serializedVersion < 19300 honors meshes.isReadable.
+    assert!(
+        ModelSettings::read(&meta(
+            "ModelImporter:\n  serializedVersion: 19200\n  meshes:\n    isReadable: 1\n"
+        ))
+        .is_readable
+    );
+    // Empty/unversioned meta without serializedVersion defaults to true.
+    assert!(
+        ModelSettings::read(&meta(
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000001\nModelImporter: {}\n"
+        ))
+        .is_readable
+    );
+    assert!(ModelSettings::read(&unbound_yaml::Value::Null).is_readable);
+}
+
 /// Two groups, each also named as an object (which the importer does not read); the first a
 /// triangle in the XY plane facing +Z.
 const OBJ: &str = "o Shape

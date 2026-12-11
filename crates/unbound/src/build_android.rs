@@ -2856,7 +2856,7 @@ fn bake_android_models(
             } else {
                 let meta_val = std::str::from_utf8(&meta_bytes)
                     .ok()
-                    .and_then(|s| unbound_yaml::parse_value(s).ok())
+                    .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
                     .unwrap_or(unbound_yaml::Value::Null);
                 let imported = importer
                     .import(&job.source_path, &source_bytes, &meta_val)
@@ -2967,7 +2967,7 @@ fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool) {
     let Ok(text) = fs::read_to_string(&meta_path) else {
         return (false, false);
     };
-    let Ok(val) = unbound_yaml::parse_value(&text) else {
+    let Ok(val) = unbound_yaml::parse_meta_value(&text) else {
         return (false, false);
     };
     let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
