@@ -18,3 +18,6 @@ egui_dock = { version = "0.23", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 wgpu = { version = "30", default-features = false, features = ["std"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[build-dependencies]
+resvg = { version = "0.51", default-features = false }
