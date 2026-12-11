@@ -211,6 +211,8 @@ def create_test_project(project_dir: Path) -> None:
         json.dumps(
             {
                 "dependencies": {
+                    "com.unity.modules.animation": "1.0.0",
+                    "com.unity.modules.audio": "1.0.0",
                     "com.unity.modules.imgui": "1.0.0",
                     "com.unity.modules.jsonserialize": "1.0.0",
                     "com.unity.modules.physics": "1.0.0",
