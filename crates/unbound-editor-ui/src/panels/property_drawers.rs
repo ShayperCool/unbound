@@ -980,53 +980,10 @@ pub fn draw_serialized_prop(
                 ui.horizontal(|ui| {
                     ui.set_max_width(val_w);
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let fill = if is_missing {
-                        theme.sem_err_bg
-                    } else {
-                        theme.input
-                    };
-                    let fg = if is_missing {
-                        theme.sem_err
-                    } else if is_assigned {
-                        theme.text
-                    } else {
-                        theme.text_3
-                    };
-                    let stroke = if is_missing {
-                        theme.sem_err
-                    } else {
-                        theme.border
-                    };
-                    let trailing_w = if is_assigned { 44.0 } else { 23.0 };
-                    let box_outer_w = (val_w - trailing_w).max(32.0);
-                    let inner_w = (box_outer_w - 14.0).max(18.0);
-                    egui::Frame::NONE
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0, stroke))
-                        .corner_radius(theme.small_radius())
-                        .inner_margin(Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.set_min_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            ui.add(
-                                egui::Label::new(RichText::new(&display).size(11.0).color(fg))
-                                    .truncate(),
-                            )
-                            .on_hover_text(&display);
-                        });
-                    if ui
-                        .add_sized(
-                            vec2(20.0, 20.0),
-                            egui::Button::new(RichText::new("...").size(10.5).color(theme.text_2))
-                                .fill(theme.elevated)
-                                .stroke(Stroke::new(1.0, theme.border))
-                                .corner_radius(theme.small_radius()),
-                        )
-                        .on_hover_text(format!("Select {expected_type}"))
-                        .clicked()
-                    {
-                        open_picker = true;
-                    }
+                    let w = if is_assigned { val_w - 23. } else { val_w };
+                    open_picker =
+                        widgets::object_field(ui, theme, w, &display, is_missing, is_assigned)
+                            .clicked();
                     if is_assigned
                         && ui
                             .add_sized(
@@ -1576,10 +1533,7 @@ fn draw_array_element_inline(
         }
         Value::Null => {
             let elem_path = format!("{parent_path}.Array.data[{index}]");
-            ui.label(RichText::new("None").size(10.5).color(theme.text_3));
-            if ui
-                .small_button("...")
-                .on_hover_text("Pick Object")
+            if widgets::object_field(ui, theme, ui.available_width() - 82., "None", false, false)
                 .clicked()
             {
                 let query_id = object_picker
@@ -1624,13 +1578,23 @@ fn draw_array_element_inline(
                 false
             } else if let Some(name) = map.get("name").and_then(|v| v.as_str()) {
                 let elem_path = format!("{parent_path}.Array.data[{index}]");
-                ui.add(
-                    egui::Label::new(RichText::new(name).size(11.0).color(theme.text)).truncate(),
-                );
-                if ui
-                    .small_button("...")
-                    .on_hover_text("Pick Object")
-                    .clicked()
+                let missing = map.get("missing").and_then(Value::as_bool).unwrap_or(false);
+                let display = if missing {
+                    "Missing"
+                } else if name.is_empty() {
+                    "None"
+                } else {
+                    name
+                };
+                if widgets::object_field(
+                    ui,
+                    theme,
+                    ui.available_width() - 82.,
+                    display,
+                    missing,
+                    !name.is_empty(),
+                )
+                .clicked()
                 {
                     let query_id = object_picker
                         .as_ref()
@@ -1719,22 +1683,23 @@ pub fn show_object_picker_modal(
 
             let query_lower = picker.search.trim().to_ascii_lowercase();
             let type_lower = picker.expected_type.to_ascii_lowercase();
-            let is_scene_candidate_type = matches!(
-                type_lower.as_str(),
-                "" | "object"
-                    | "gameobject"
-                    | "transform"
-                    | "component"
-                    | "monobehaviour"
-                    | "behaviour"
-                    | "camera"
-                    | "light"
-                    | "rigidbody"
-                    | "collider"
-                    | "audiosource"
-                    | "animator"
-                    | "recttransform"
-            );
+            let is_scene_candidate_type = !picker.target_comp_id.starts_with("asset:")
+                && matches!(
+                    type_lower.as_str(),
+                    "" | "object"
+                        | "gameobject"
+                        | "transform"
+                        | "component"
+                        | "monobehaviour"
+                        | "behaviour"
+                        | "camera"
+                        | "light"
+                        | "rigidbody"
+                        | "collider"
+                        | "audiosource"
+                        | "animator"
+                        | "recttransform"
+                );
 
             // Merge RPC `asset_find` results with local cached `state.assets` fallback.
             let asset_items: Vec<&AssetEntry> = if !picker.results.is_empty() {

@@ -79,6 +79,7 @@ pub fn render_gui_stream(
     ui: &mut Ui,
     theme: &Theme,
     id_prefix: &str,
+    assets: &[crate::state::AssetEntry],
     cmds: &[GuiCmd],
     foldouts: &mut HashMap<String, bool>,
 ) -> Vec<GuiEvent> {
@@ -88,6 +89,7 @@ pub fn render_gui_stream(
         ui,
         theme,
         id_prefix,
+        assets,
         cmds,
         &mut idx,
         None,
@@ -101,6 +103,7 @@ fn render_slice(
     ui: &mut Ui,
     theme: &Theme,
     id_prefix: &str,
+    assets: &[crate::state::AssetEntry],
     cmds: &[GuiCmd],
     idx: &mut usize,
     stop_kind: Option<&str>,
@@ -124,6 +127,7 @@ fn render_slice(
                         ui,
                         theme,
                         id_prefix,
+                        assets,
                         cmds,
                         idx,
                         Some("horizontal_end"),
@@ -138,6 +142,7 @@ fn render_slice(
                         ui,
                         theme,
                         id_prefix,
+                        assets,
                         cmds,
                         idx,
                         Some("vertical_end"),
@@ -156,6 +161,7 @@ fn render_slice(
                             ui,
                             theme,
                             id_prefix,
+                            assets,
                             cmds,
                             idx,
                             Some("scroll_end"),
@@ -171,6 +177,7 @@ fn render_slice(
                         ui,
                         theme,
                         id_prefix,
+                        assets,
                         cmds,
                         idx,
                         Some("disabled_end"),
@@ -216,6 +223,7 @@ fn render_slice(
                             ui,
                             theme,
                             id_prefix,
+                            assets,
                             cmds,
                             idx,
                             Some("foldout_end"),
@@ -230,7 +238,7 @@ fn render_slice(
             "horizontal_end" | "vertical_end" | "scroll_end" | "disabled_end" | "foldout_end" => {}
             _ => {
                 ui.add_enabled_ui(cmd.enabled, |ui| {
-                    render_leaf(ui, theme, id_prefix, cmd, events);
+                    render_leaf(ui, theme, id_prefix, assets, cmd, events);
                 });
             }
         }
@@ -254,6 +262,7 @@ fn render_leaf(
     ui: &mut Ui,
     theme: &Theme,
     id_prefix: &str,
+    assets: &[crate::state::AssetEntry],
     cmd: &GuiCmd,
     events: &mut Vec<GuiEvent>,
 ) {
@@ -570,30 +579,53 @@ fn render_leaf(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             widgets::property_row(ui, theme, &cmd.label, false, |ui| {
-                let bg = if is_missing {
-                    theme.sem_err_bg
-                } else {
-                    theme.input
-                };
-                let fg = if is_missing {
-                    theme.sem_err
-                } else {
-                    theme.text
-                };
-                egui::Frame::NONE
-                    .fill(bg)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if is_missing {
-                            theme.sem_err
-                        } else {
-                            theme.border
-                        },
-                    ))
-                    .corner_radius(theme.small_radius())
-                    .inner_margin(egui::Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(display).size(11.0).color(fg));
+                let assigned = cmd
+                    .value
+                    .get("instanceId")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    != 0;
+                let field = widgets::object_field(
+                    ui,
+                    theme,
+                    ui.available_width(),
+                    if is_missing { "Missing" } else { &display },
+                    is_missing,
+                    assigned,
+                );
+                egui::Popup::from_toggle_button_response(&field)
+                    .width(280.)
+                    .show(|ui| {
+                        let mut choose = |ui: &mut Ui, value: Value| {
+                            events.push(GuiEvent {
+                                control_id: cmd.id.clone(),
+                                kind: "change".into(),
+                                value,
+                            });
+                            ui.close();
+                        };
+                        if ui.button("None").clicked() {
+                            choose(ui, Value::Null);
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(240.)
+                            .show(ui, |ui| {
+                                for asset in assets.iter().filter(|a| {
+                                    !a.is_folder
+                                        && (cmd.object_type.is_empty()
+                                            || cmd.object_type == "Object"
+                                            || a.short_type == cmd.object_type
+                                            || a.asset_type == cmd.object_type)
+                                }) {
+                                    if ui
+                                        .add(egui::Button::new(&asset.name).truncate())
+                                        .on_hover_text(&asset.path)
+                                        .clicked()
+                                    {
+                                        choose(ui, json!({"assetPath":asset.path}));
+                                    }
+                                }
+                            });
                     });
             });
         }

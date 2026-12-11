@@ -1127,6 +1127,7 @@ impl TabViewer for EditorTabViewer<'_> {
                                         ui,
                                         &self.state.theme,
                                         &id_owned,
+                                        &self.state.assets,
                                         &entry.stream.commands,
                                         &mut self.state.custom_window_foldouts,
                                     );

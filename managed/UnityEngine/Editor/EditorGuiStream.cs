@@ -839,6 +839,15 @@ namespace Unbound.Runtime
                     obj = null;
                     MarkChanged();
                 }
+                else if (ev.Value is JsonObject asset && TryReadString(asset["assetPath"], out string path))
+                {
+                    var found = AssetDatabase.LoadAssetAtPath(path, objType ?? typeof(Object));
+                    if (found != null && (objType == null || objType.IsInstanceOfType(found)))
+                    {
+                        obj = found;
+                        MarkChanged();
+                    }
+                }
                 else if (TryReadInt(ev.Value, out int instanceId))
                 {
                     var found = instanceId == 0 ? null : ObjectRegistry.FindById(instanceId);

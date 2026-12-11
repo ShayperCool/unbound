@@ -951,6 +951,7 @@ fn show_component_card(
                                 ui,
                                 theme,
                                 &comp_id,
+                                &state.assets,
                                 &stream.commands,
                                 &mut state.inspector_custom_foldouts,
                             );

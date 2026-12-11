@@ -12,7 +12,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
         return;
     }
     let ctx = painter.ctx();
-    let key = egui::Id::new("unbound_icon_atlas");
+    let key = egui::Id::NULL.with("unbound_icon_atlas");
     let texture = ctx
         .data(|d| d.get_temp::<egui::TextureId>(key))
         .unwrap_or_else(|| {
@@ -48,6 +48,66 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
     let uv = Rect::from_min_size((start / atlas).to_pos2(), vec2(size, size) / atlas);
     let dest = Rect::from_center_size(rect.center(), vec2(side, side));
     painter.image(texture, dest, uv, color);
+}
+
+/// The right edge is reserved before laying out the name, even for a missing reference.
+pub fn object_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    width: f32,
+    name: &str,
+    missing: bool,
+    assigned: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(22.), 22.), Sense::click());
+    let button = Rect::from_min_size(pos2(rect.right() - 22., rect.top()), vec2(22., 22.));
+    let hover = resp.hovered() && ui.is_enabled();
+    let border = if hover {
+        theme.sem_prefab
+    } else if missing {
+        theme.sem_err
+    } else {
+        theme.border_strong
+    };
+    ui.painter().rect(
+        rect,
+        theme.small_radius(),
+        if missing {
+            theme.sem_err_bg
+        } else {
+            theme.input
+        },
+        Stroke::new(1., border),
+        egui::StrokeKind::Inside,
+    );
+    let fg = if missing {
+        theme.sem_err
+    } else if assigned {
+        theme.text
+    } else {
+        theme.text_2
+    };
+    let label = Rect::from_min_max(rect.left_top() + vec2(6., 0.), button.left_bottom());
+    if label.width() > 0. {
+        ui.put(
+            label,
+            egui::Label::new(egui::RichText::new(name).size(11.5).color(fg))
+                .truncate()
+                .sense(Sense::hover()),
+        );
+    }
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(button.center(), vec2(16., 16.)),
+        IconKind::ObjectPicker,
+        if hover {
+            theme.sem_prefab
+        } else {
+            theme.text_2
+        },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(name)
 }
 
 /// Allocates a small icon widget and paints `icon`.
@@ -1056,5 +1116,45 @@ pub fn asset_icon_and_color(
         (IconKind::Animator, theme.sem_warn)
     } else {
         (IconKind::Asset, theme.text_2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_picker_stays_inside_narrow_fields_and_accepts_clicks() {
+        let theme = Theme::default();
+        for (name, missing, assigned) in [
+            ("None (Transform)", false, false),
+            ("Missing (Material)", true, true),
+            ("Very long object reference (AudioClip)", false, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut clicked = false;
+            let mut rect = Rect::NOTHING;
+            for down in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput::default();
+                if let Some(pressed) = down {
+                    let pos = rect.right_center() - vec2(11., 0.);
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let output = ctx.run_ui(input, |ui| {
+                    let response = object_field(ui, &theme, 60., name, missing, assigned);
+                    rect = response.rect;
+                    clicked |= response.clicked();
+                });
+                assert_eq!(rect.width(), 60.);
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Mesh(m) if m.vertices.len()==4 && m.vertices.iter().all(|v| rect.contains(v.pos) && v.pos.x>=rect.right()-22.))));
+            }
+            assert!(clicked);
+        }
     }
 }
