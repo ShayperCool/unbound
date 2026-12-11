@@ -519,6 +519,13 @@ namespace Unity.Collections
             internal int m_Length;
             internal AtomicSafetyHandle m_Safety;
 
+            internal ReadOnly(void* buffer, int length)
+            {
+                m_Buffer = buffer;
+                m_Length = length;
+                m_Safety = default;
+            }
+
             internal ReadOnly(void* buffer, int length, ref AtomicSafetyHandle safety)
             {
                 m_Buffer = buffer;
