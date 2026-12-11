@@ -1997,9 +1997,12 @@ fn read_mat_color(v: &unbound_yaml::Value, fallback: [f32; 4]) -> [f32; 4] {
 
 /// Core mobile 3D lit + unlit + 2D sprite/Spine/TMP/UI/VFX WGSL shaders packed on host and loaded
 /// directly by `crates/unbound-ios/src/renderer.rs`.
-pub const IOS_MOBILE_UBER_WGSL: &str = include_str!("../../unbound-ios/src/mobile_uber.wgsl");
-pub const IOS_MOBILE_LIT3D_WGSL: &str = include_str!("../../unbound-ios/src/mobile_lit3d.wgsl");
-pub const IOS_MOBILE_SHADOW_WGSL: &str = include_str!("../../unbound-ios/src/mobile_shadow.wgsl");
+pub const IOS_MOBILE_UBER_WGSL: &str =
+    include_str!("../../unbound-mobile-runtime/src/mobile_uber.wgsl");
+pub const IOS_MOBILE_LIT3D_WGSL: &str =
+    include_str!("../../unbound-mobile-runtime/src/mobile_lit3d.wgsl");
+pub const IOS_MOBILE_SHADOW_WGSL: &str =
+    include_str!("../../unbound-mobile-runtime/src/mobile_shadow.wgsl");
 
 /// Matching host-precompiled Metal Shading Language (MSL) shader compiled into `shaders.metallib`
 /// during `unbound build ios` to validate Metal syntax against the selected iOS SDK.
