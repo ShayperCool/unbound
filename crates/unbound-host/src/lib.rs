@@ -30,7 +30,7 @@ unsafe impl Send for ManagedRuntime {}
 unsafe impl Sync for ManagedRuntime {}
 
 mod dotnet_install;
-pub use dotnet_install::{DOTNET_MAJOR, DotnetNeed, find_dotnet};
+pub use dotnet_install::{DOTNET_EXE, DOTNET_MAJOR, DotnetNeed, find_dotnet};
 
 /// The .NET installation that runs the managed engine: the first of `DOTNET_ROOT`, `~/.dotnet`,
 /// the system locations and `PATH` with the .NET runtime the engine targets (one with other
