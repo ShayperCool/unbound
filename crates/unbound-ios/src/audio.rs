@@ -206,7 +206,7 @@ fn i16_to_f32(s: i16) -> f32 {
 enum LazyClipSource {
     /// Compressed FSB5 bank slice + subsound index kept in memory so lazy decode still succeeds
     /// even after `AssetBundle.Unload(false)` closes the source bundle.
-    Fsb5 { bytes: Vec<u8>, subsound: usize },
+    Fsb5 { bytes: Arc<[u8]>, subsound: usize },
     /// Project asset GUID (packed audio file remains on disk under `Data/unbound/audio/`).
     AssetGuid(String),
 }
@@ -432,13 +432,19 @@ impl MixerState {
                 self.listener_position,
                 right,
             );
-            let (pan_l, pan_r) = pan_gains(pan);
-            let base_gain = if muted || !self.has_listener {
+            let (pan_l, pan_r) = pan_gains(if pan.is_finite() { pan } else { 0.0 });
+            let raw_gain = p.volume * group.gain * listener_vol * spatial_gain;
+            let base_gain = if muted || !self.has_listener || !raw_gain.is_finite() {
                 0.0
             } else {
-                (p.volume * group.gain * listener_vol * spatial_gain).clamp(0.0, 4.0)
+                raw_gain.clamp(0.0, 4.0)
             };
-            let pitch = (p.pitch * group.pitch).clamp(-16.0, 16.0);
+            let raw_pitch = p.pitch * group.pitch;
+            let pitch = if raw_pitch.is_finite() {
+                raw_pitch.clamp(-16.0, 16.0)
+            } else {
+                0.0
+            };
 
             if src.main_state == voice_state::SCHEDULED && dsp_end_sec >= src.scheduled_start {
                 src.main_state = voice_state::PLAYING;
@@ -449,8 +455,12 @@ impl MixerState {
                     if clip.frames > 0 && clip.channels > 0 && pitch != 0.0 {
                         let step = (clip.frequency as f64 / rate) * f64::from(pitch);
                         let end_limit = if src.has_scheduled_end {
-                            ((src.scheduled_end - dsp_start_sec) * rate).clamp(0.0, frames as f64)
-                                as usize
+                            let rem = (src.scheduled_end - dsp_start_sec) * rate;
+                            if rem.is_finite() {
+                                rem.clamp(0.0, frames as f64) as usize
+                            } else {
+                                frames
+                            }
                         } else {
                             frames
                         };
@@ -485,9 +495,18 @@ impl MixerState {
                         continue;
                     }
                     if let Some(clip) = self.clips.get(&os.clip) {
-                        if clip.frames > 0 && clip.channels > 0 && pitch != 0.0 {
+                        if clip.frames > 0 && clip.channels > 0 {
+                            if pitch == 0.0 {
+                                alive += 1;
+                                continue;
+                            }
                             let step = (clip.frequency as f64 / rate) * f64::from(pitch.abs());
-                            let g = (base_gain * os.volume_scale).clamp(0.0, 4.0);
+                            let raw_os_gain = base_gain * os.volume_scale;
+                            let g = if raw_os_gain.is_finite() {
+                                raw_os_gain.clamp(0.0, 4.0)
+                            } else {
+                                0.0
+                            };
                             let finished = mix_clip_voice(
                                 clip,
                                 &mut os.position,
@@ -518,9 +537,19 @@ impl MixerState {
         let ring_len = self.output_ring_l.len();
         for f in 0..frames {
             let base = f * channels;
-            let l = out[base].clamp(-1.0, 1.0);
+            let raw_l = out[base];
+            let l = if raw_l.is_finite() {
+                raw_l.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             let r = if channels >= 2 {
-                out[base + 1].clamp(-1.0, 1.0)
+                let raw_r = out[base + 1];
+                if raw_r.is_finite() {
+                    raw_r.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
             } else {
                 l
             };
@@ -570,10 +599,13 @@ fn mix_clip_voice(
     let total = clip.frames;
     let ch = clip.channels;
     let samples = &clip.samples;
-    if total == 0 || ch == 0 || samples.len() < total * ch {
+    if total == 0 || ch == 0 || samples.len() < total * ch || !step.is_finite() || !pos.is_finite()
+    {
         return true;
     }
     let total_f = total as f64;
+    let gain_l = if gain_l.is_finite() { gain_l } else { 0.0 };
+    let gain_r = if gain_r.is_finite() { gain_r } else { 0.0 };
     let audible = gain_l.abs() > 1e-6 || gain_r.abs() > 1e-6;
 
     for f in 0..frames {
@@ -1046,13 +1078,20 @@ pub fn resume_device() {
         let mut slot = eng.queue.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = slot.as_ref() {
             if handle.resume() {
+                eng.has_device.store(true, Ordering::Release);
                 return;
             }
+            eng.has_device.store(false, Ordering::Release);
             *slot = None;
         }
-        if let Ok(handle) = audio_queue::AudioQueueHandle::open_and_start() {
-            eng.has_device.store(true, Ordering::Release);
-            *slot = Some(handle);
+        match audio_queue::AudioQueueHandle::open_and_start() {
+            Ok(handle) => {
+                eng.has_device.store(true, Ordering::Release);
+                *slot = Some(handle);
+            }
+            Err(_) => {
+                eng.has_device.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -1191,7 +1230,7 @@ fn probe_bundle_clip(key: &str) -> Result<ClipData> {
         frequency: sound.rate,
         samples: Vec::new(),
         lazy_source: Some(LazyClipSource::Fsb5 {
-            bytes: fsb_bytes,
+            bytes: Arc::from(fsb_bytes),
             subsound,
         }),
     })
@@ -1281,8 +1320,10 @@ fn ensure_clip_decoded(handle: u64) {
     match decoded {
         Ok(mut clip) => {
             clip.lazy_source = Some(source);
-            if let Ok(mut m) = engine().mixer.lock() {
-                m.clips.insert(handle, Arc::new(clip));
+            if let Ok(mut m) = engine().mixer.lock()
+                && let Some(slot) = m.clips.get_mut(&handle)
+            {
+                *slot = Arc::new(clip);
             }
         }
         Err(err) => {
@@ -1505,10 +1546,7 @@ pub unsafe extern "C" fn unbound_ios_audio_decode_clip(
                 channels: s.channels,
                 frequency: s.rate,
                 samples: Vec::new(),
-                lazy_source: Some(LazyClipSource::Fsb5 {
-                    bytes: slice.to_vec(),
-                    subsound: 0,
-                }),
+                lazy_source: None,
             })
         } else {
             decode_fsb5_bytes(slice, 0)
@@ -2197,5 +2235,47 @@ mod tests {
             unbound_ios_audio_release_source(src_handle);
             unbound_ios_audio_release_clip(clip_handle);
         }
+    }
+
+    #[test]
+    fn mixer_keeps_one_shots_at_zero_pitch_and_sanitizes_nan_params() {
+        let mut mixer = MixerState::new();
+        let dsp = AtomicU64::new(0);
+        mixer.clips.insert(
+            1,
+            Arc::new(ClipData {
+                frames: 64,
+                channels: 1,
+                frequency: 48_000,
+                samples: vec![16_384; 64],
+                lazy_source: None,
+            }),
+        );
+        let mut src = SourceEntry::default();
+        src.params.clip = 1;
+        src.params.volume = 1.0;
+        src.params.pitch = 0.0;
+        src.one_shots[0] = OneShotVoice {
+            clip: 1,
+            position: 0.0,
+            volume_scale: 1.0,
+            active: true,
+        };
+        src.one_shot_count = 1;
+        mixer.sources.insert(10, src);
+
+        let mut out = vec![0.0f32; 32 * 2];
+        mixer.render_interleaved(&mut out, 2, &dsp);
+        assert_eq!(mixer.sources[&10].one_shot_count, 1);
+        assert!(mixer.sources[&10].one_shots[0].active);
+
+        // NaN pitch/volume/pan must never poison output samples.
+        let s = mixer.sources.get_mut(&10).unwrap();
+        s.params.pitch = f32::NAN;
+        s.params.volume = f32::NAN;
+        s.params.pan_stereo = f32::NAN;
+        s.main_state = voice_state::PLAYING;
+        mixer.render_interleaved(&mut out, 2, &dsp);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }

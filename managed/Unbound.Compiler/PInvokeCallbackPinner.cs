@@ -21,7 +21,7 @@ namespace Unbound.Compiler;
 ///    delegates (avoiding CoreCLR/NativeAOT's generic-delegate marshalling restriction).
 /// 3. Preserves NativeAOT struct marshalling metadata for concrete structs referenced via
 ///    <c>typeof(S)</c> alongside <c>[DllImport]</c> / <c>Marshal.SizeOf</c>.
-/// 4. Redirects <c>string.GetHashCode()</c> to deterministic <c>Unbound.MonoString.GetHashCode</c>
+/// 4. Redirects <c>string.GetHashCode()</c> to deterministic inline <c>__UnboundIos.__Pin.StringHash</c>
 ///    so Unity packages that persist 32-bit string hashes (e.g. Addressables binary catalogs)
 ///    match Mono/IL2CPP under .NET 10 NativeAOT.
 /// </summary>
