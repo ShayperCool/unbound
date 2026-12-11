@@ -310,14 +310,12 @@ impl Router {
 
     pub fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         if req.jsonrpc != "2.0" {
-            return req.id.map(|id| {
-                JsonRpcResponse::err(
-                    id,
-                    INVALID_REQUEST,
-                    format!("Unsupported jsonrpc version '{}'", req.jsonrpc),
-                    None,
-                )
-            });
+            return Some(JsonRpcResponse::err(
+                req.id.unwrap_or(Value::Null),
+                INVALID_REQUEST,
+                format!("Unsupported jsonrpc version '{}'", req.jsonrpc),
+                None,
+            ));
         }
 
         // JSON-RPC 2.0 notifications omit `id`: dispatch their side effects before requiring
@@ -810,6 +808,21 @@ mod tests {
         let null_id_val: Value = serde_json::from_str(&null_id_ping).unwrap();
         assert_eq!(null_id_val["id"], Value::Null);
         assert_eq!(null_id_val["result"], json!({}));
+
+        // Wrong jsonrpc version MUST return INVALID_REQUEST both with and without `id`.
+        let bad_ver_with_id = router
+            .handle_message(r#"{"jsonrpc":"1.0","id":7,"method":"ping"}"#)
+            .unwrap();
+        let bad_ver_with_id_val: Value = serde_json::from_str(&bad_ver_with_id).unwrap();
+        assert_eq!(bad_ver_with_id_val["id"], 7);
+        assert_eq!(bad_ver_with_id_val["error"]["code"], INVALID_REQUEST);
+
+        let bad_ver_no_id = router
+            .handle_message(r#"{"jsonrpc":"1.0","method":"ping"}"#)
+            .unwrap();
+        let bad_ver_no_id_val: Value = serde_json::from_str(&bad_ver_no_id).unwrap();
+        assert_eq!(bad_ver_no_id_val["id"], Value::Null);
+        assert_eq!(bad_ver_no_id_val["error"]["code"], INVALID_REQUEST);
 
         let ping = router
             .handle_message(r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)

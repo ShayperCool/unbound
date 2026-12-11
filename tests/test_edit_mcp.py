@@ -44,7 +44,6 @@ class McpStdioClient:
         self.tool_schemas: dict[str, dict] = {}
         self.stderr_lines: list[str] = []
         self.http_url: str | None = None
-        self.http_auth_token: str | None = None
         self.http_session_file: Path | None = None
         self._http_ready = threading.Event()
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
@@ -58,24 +57,21 @@ class McpStdioClient:
             m = re.search(r"MCP HTTP listening on (http://\S+)", line)
             if m:
                 self.http_url = m.group(1)
-            m_tok = re.search(r"MCP HTTP auth token: (\S+)", line)
-            if m_tok:
-                self.http_auth_token = m_tok.group(1)
             m_sf = re.search(r"MCP HTTP session file: (.+)$", line)
             if m_sf:
                 self.http_session_file = Path(m_sf.group(1).strip())
-            if self.http_url and self.http_auth_token:
+            if self.http_url and self.http_session_file:
                 self._http_ready.set()
 
-    def wait_for_http_url(self, timeout: float = 30.0) -> tuple[str, str]:
+    def wait_for_http_session(self, timeout: float = 30.0) -> tuple[str, Path]:
         if not self._http_ready.wait(timeout):
             raise RuntimeError(
-                "Timed out waiting for MCP HTTP URL and auth token on stderr.\n"
+                "Timed out waiting for MCP HTTP URL and session file on stderr.\n"
                 + "\n".join(self.stderr_lines[-40:])
             )
         assert self.http_url is not None
-        assert self.http_auth_token is not None
-        return self.http_url, self.http_auth_token
+        assert self.http_session_file is not None
+        return self.http_url, self.http_session_file
 
     def send_raw(self, obj: dict) -> None:
         assert self.proc.stdin is not None
@@ -702,16 +698,24 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert any(r["uri"] == "unbound://session/status" for r in resources)
 
         # Wait until Edit phase is ready (session_status answers immediately even during Starting).
-        http_url, http_token = client.wait_for_http_url(timeout=60.0)
-        assert len(http_token) >= 32, f"Expected CSPRNG Bearer token, got {http_token!r}"
+        http_url, reported_session_file = client.wait_for_http_session(timeout=60.0)
         session_file = project_dir / "Library/Unbound/EditSession/mcp-http.json"
+        assert reported_session_file.resolve() == session_file.resolve(), (
+            f"Expected session file {session_file}, stderr reported {reported_session_file}"
+        )
         assert session_file.exists(), f"Missing MCP HTTP session file at {session_file}"
         if os.name == "posix":
             file_mode = stat.S_IMODE(session_file.stat().st_mode)
             assert file_mode == 0o600, f"Expected 0600 permissions on {session_file}, got {oct(file_mode)}"
+            dir_mode = stat.S_IMODE(session_file.parent.stat().st_mode)
+            assert dir_mode == 0o700, f"Expected 0700 permissions on {session_file.parent}, got {oct(dir_mode)}"
         sf_data = json.loads(session_file.read_text(encoding="utf-8"))
         assert sf_data["httpUrl"] == http_url
-        assert sf_data["authToken"] == http_token
+        http_token = sf_data["authToken"]
+        assert len(http_token) >= 32, f"Expected CSPRNG Bearer token, got {http_token!r}"
+        assert all(http_token not in line for line in client.stderr_lines), (
+            "Raw Bearer auth token must not be printed to stderr"
+        )
 
         deadline = time.time() + 90.0
         status = None

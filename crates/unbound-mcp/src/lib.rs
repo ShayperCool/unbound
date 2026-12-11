@@ -96,10 +96,6 @@ impl McpServer {
             )?;
             let url = server.http_url().to_string();
             let token = server.auth_token().to_string();
-            if let Some(path) = config.http_session_file {
-                http::write_session_file(&path, &url, &token)?;
-                http_session_file = Some(path);
-            }
             http_addr = Some(server.addr());
             http_url = Some(url);
             http_auth_token = Some(token);
@@ -134,6 +130,17 @@ impl McpServer {
         } else {
             None
         };
+
+        // Write the session discovery file only after both HTTP and stdio initialization succeed
+        // so a failed startup never leaves an orphaned session file behind.
+        if let (Some(path), Some(url), Some(token)) = (
+            config.http_session_file,
+            http_url.as_deref(),
+            http_auth_token.as_deref(),
+        ) {
+            http::write_session_file(&path, url, token)?;
+            http_session_file = Some(path);
+        }
 
         Ok(Self {
             shared,
@@ -188,11 +195,12 @@ impl McpServer {
         if let Some(mut http) = self.http_server.take() {
             http.shutdown();
         }
-        if let (Some(path), Some(token)) = (
+        if let (Some(path), Some(url), Some(token)) = (
             self.http_session_file.take(),
+            self.http_url.as_deref(),
             self.http_auth_token.as_deref(),
         ) {
-            http::remove_session_file_if_owned(&path, token);
+            http::remove_session_file_if_owned(&path, url, token);
         }
     }
 }

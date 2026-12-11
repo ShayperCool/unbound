@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use axum::{
     Router,
     extract::{Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version, header},
     middleware::{self, Next},
     response::{
         IntoResponse, Response,
@@ -36,7 +36,7 @@ struct HttpState {
     shared: Arc<SharedState>,
     router: Arc<McpRouter>,
     http_url: String,
-    bound_port: u16,
+    bound_addr: SocketAddr,
     auth_token: Arc<str>,
     sessions: Arc<SessionTracker>,
     shutdown_rx: watch::Receiver<bool>,
@@ -157,11 +157,8 @@ fn validate_configured_token(token: &str) -> Result<String> {
     if token.is_empty() {
         bail!("MCP HTTP auth token must not be empty");
     }
-    if token
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        bail!("MCP HTTP auth token must not contain whitespace or control characters");
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("MCP HTTP auth token must contain only printable non-whitespace ASCII characters");
     }
     Ok(token.to_string())
 }
@@ -180,16 +177,26 @@ fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
     std::hint::black_box(len_diff | usize::from(byte_diff)) == 0
 }
 
-/// Accepts only loopback host authorities matching `bound_port`:
-/// `127.0.0.1:<port>`, `localhost:<port>` (case-insensitive), or `[::1]:<port>`
-/// (and omits `:<port>` only when `bound_port == 80`).
-fn is_allowed_loopback_host(host: &str, bound_port: u16) -> bool {
+fn is_allowed_loopback_hostname(hostname: &str, bound_addr: SocketAddr) -> bool {
+    if hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "[::1]"
+    {
+        return true;
+    }
+    match bound_addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback() && hostname == ip.to_string(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback() && hostname == format!("[{ip}]"),
+    }
+}
+
+/// Accepts only loopback host authorities matching `bound_addr.port()`:
+/// `127.0.0.1:<port>`, `localhost:<port>` (case-insensitive), `[::1]:<port>`,
+/// or the exact bound loopback IP (omitting `:<port>` only when `port == 80`).
+fn is_allowed_loopback_host(host: &str, bound_addr: SocketAddr) -> bool {
+    let bound_port = bound_addr.port();
     if host.is_empty() || host.trim() != host {
         return false;
     }
-    if bound_port == 80
-        && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]")
-    {
+    if bound_port == 80 && is_allowed_loopback_hostname(host, bound_addr) {
         return true;
     }
     let Some((hostname, port_str)) = host.rsplit_once(':') else {
@@ -207,36 +214,43 @@ fn is_allowed_loopback_host(host: &str, bound_port: u16) -> bool {
     if port != bound_port {
         return false;
     }
-    hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "[::1]"
+    is_allowed_loopback_hostname(hostname, bound_addr)
 }
 
-/// Accepts only exact loopback HTTP origins matching `bound_port`:
-/// `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>`.
-fn is_allowed_loopback_origin(origin: &str, bound_port: u16) -> bool {
+/// Accepts only exact loopback HTTP origins matching `bound_addr`:
+/// `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`,
+/// or `http://<bound-loopback-ip>:<port>`.
+fn is_allowed_loopback_origin(origin: &str, bound_addr: SocketAddr) -> bool {
     const HTTP_SCHEME: &str = "http://";
     if origin.len() <= HTTP_SCHEME.len()
         || !origin.as_bytes()[..HTTP_SCHEME.len()].eq_ignore_ascii_case(HTTP_SCHEME.as_bytes())
     {
         return false;
     }
-    is_allowed_loopback_host(&origin[HTTP_SCHEME.len()..], bound_port)
+    is_allowed_loopback_host(&origin[HTTP_SCHEME.len()..], bound_addr)
 }
 
-fn validate_host_headers(headers: &HeaderMap, bound_port: u16) -> bool {
-    let mut iter = headers.get_all(header::HOST).iter();
-    let Some(first) = iter.next() else {
-        return false;
-    };
-    if iter.next().is_some() {
-        return false;
+fn validate_request_host(request: &Request, bound_addr: SocketAddr) -> bool {
+    let mut iter = request.headers().get_all(header::HOST).iter();
+    if let Some(first) = iter.next() {
+        if iter.next().is_some() {
+            return false;
+        }
+        let Ok(host_str) = first.to_str() else {
+            return false;
+        };
+        return is_allowed_loopback_host(host_str, bound_addr);
     }
-    let Ok(host_str) = first.to_str() else {
-        return false;
-    };
-    is_allowed_loopback_host(host_str, bound_port)
+    // HTTP/2 carries the host authority in `:authority` (exposed via URI authority).
+    if request.version() == Version::HTTP_2
+        && let Some(authority) = request.uri().authority()
+    {
+        return is_allowed_loopback_host(authority.as_str(), bound_addr);
+    }
+    false
 }
 
-fn validate_origin_headers(headers: &HeaderMap, bound_port: u16) -> bool {
+fn validate_origin_headers(headers: &HeaderMap, bound_addr: SocketAddr) -> bool {
     let mut iter = headers.get_all(header::ORIGIN).iter();
     let Some(first) = iter.next() else {
         // Non-browser CLI/MCP clients omit Origin; Bearer authentication still applies.
@@ -248,7 +262,7 @@ fn validate_origin_headers(headers: &HeaderMap, bound_port: u16) -> bool {
     let Ok(origin_str) = first.to_str() else {
         return false;
     };
-    is_allowed_loopback_origin(origin_str, bound_port)
+    is_allowed_loopback_origin(origin_str, bound_addr)
 }
 
 fn validate_bearer_auth(headers: &HeaderMap, expected_token: &str) -> bool {
@@ -305,13 +319,12 @@ async fn security_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    let headers = request.headers();
-
-    if !validate_host_headers(headers, state.bound_port) {
+    if !validate_request_host(&request, state.bound_addr) {
         return forbidden_response("Forbidden: invalid Host header");
     }
 
-    if !validate_origin_headers(headers, state.bound_port) {
+    let headers = request.headers();
+    if !validate_origin_headers(headers, state.bound_addr) {
         return forbidden_response("Forbidden: invalid Origin header");
     }
 
@@ -323,7 +336,7 @@ async fn security_middleware(
 }
 
 /// Writes the local MCP HTTP session discovery metadata (`pid`, `httpUrl`, `authToken`)
-/// atomically with owner-only (`0600` on Unix) permissions.
+/// atomically with owner-only (`0700` dir / `0600` file on Unix) permissions.
 pub fn write_session_file(path: &Path, http_url: &str, auth_token: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
@@ -332,6 +345,11 @@ pub fn write_session_file(path: &Path, http_url: &str, auth_token: &str) -> Resu
                 parent.display()
             )
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let payload = format!(
@@ -405,17 +423,22 @@ pub fn write_session_file(path: &Path, http_url: &str, auth_token: &str) -> Resu
     write_res
 }
 
-/// Removes a session discovery file only if it still matches `expected_token`.
-pub fn remove_session_file_if_owned(path: &Path, expected_token: &str) {
+/// Removes a session discovery file only if it still belongs to this process, URL, and token.
+pub fn remove_session_file_if_owned(path: &Path, expected_url: &str, expected_token: &str) {
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return;
     };
-    if let Some(tok) = val.get("authToken").and_then(|v| v.as_str())
-        && constant_time_eq(expected_token.as_bytes(), tok.as_bytes())
-    {
+    let pid_matches =
+        val.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(std::process::id()));
+    let url_matches = val.get("httpUrl").and_then(|v| v.as_str()) == Some(expected_url);
+    let token_matches = val
+        .get("authToken")
+        .and_then(|v| v.as_str())
+        .is_some_and(|tok| constant_time_eq(expected_token.as_bytes(), tok.as_bytes()));
+    if pid_matches && url_matches && token_matches {
         let _ = fs::remove_file(path);
     }
 }
@@ -448,6 +471,12 @@ impl HttpServer {
         mcp_router: Arc<McpRouter>,
         auth_token: Option<String>,
     ) -> Result<Self> {
+        if !addr.ip().is_loopback() {
+            bail!(
+                "MCP HTTP server only binds loopback addresses (127.0.0.1, ::1, etc.); refusing non-loopback address {addr}"
+            );
+        }
+
         let token_str = match auth_token {
             Some(tok) => validate_configured_token(&tok)?,
             None => generate_auth_token()?,
@@ -476,7 +505,7 @@ impl HttpServer {
             shared,
             router: mcp_router,
             http_url: http_url.clone(),
-            bound_port: bound_addr.port(),
+            bound_addr,
             auth_token: Arc::clone(&auth_token),
             sessions: Arc::new(SessionTracker::new()),
             shutdown_rx: shutdown_rx.clone(),
@@ -1040,6 +1069,72 @@ mod tests {
         );
         assert_eq!(status, 403);
 
+        // Missing Host header -> 403 (or 400 from HTTP/1.1 parser)
+        let (status, _, _) = http_request_raw(
+            addr,
+            "POST",
+            "/mcp",
+            None,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &valid_auth),
+            ],
+            ping_body,
+        );
+        assert!(
+            status == 400 || status == 403,
+            "missing Host must be rejected with 400/403, got {status}"
+        );
+
+        // Duplicate Host header -> 403 (or 400 from HTTP/1.1 parser)
+        let (status, _, _) = http_request_raw(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&valid_host),
+            &[
+                ("Host", "evil.example:8080"),
+                ("Content-Type", "application/json"),
+                ("Authorization", &valid_auth),
+            ],
+            ping_body,
+        );
+        assert!(
+            status == 400 || status == 403,
+            "duplicate Host must be rejected with 400/403, got {status}"
+        );
+
+        // Duplicate Authorization header -> 401 Unauthorized
+        let (status, _, _) = http_request_raw(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&valid_host),
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &valid_auth),
+                ("Authorization", &valid_auth),
+            ],
+            ping_body,
+        );
+        assert_eq!(status, 401);
+
+        // Unauthenticated unknown route -> 401 Unauthorized (never leaks 404 before auth)
+        let (status, _, _) =
+            http_request_raw(addr, "GET", "/does-not-exist", Some(&valid_host), &[], "");
+        assert_eq!(status, 401);
+
+        // Cross-origin OPTIONS preflight -> 403 Forbidden
+        let (status, _, _) = http_request_raw(
+            addr,
+            "OPTIONS",
+            "/mcp",
+            Some(&valid_host),
+            &[("Origin", "https://evil.example")],
+            "",
+        );
+        assert_eq!(status, 403);
+
         // 4. Valid loopback Host + valid Bearer token with NO Origin -> 200 OK
         for good_host in [
             format!("127.0.0.1:{port}"),
@@ -1109,7 +1204,31 @@ mod tests {
         assert_ne!(t1, t2);
         assert!(validate_configured_token("invalid token").is_err());
         assert!(validate_configured_token("").is_err());
+        assert!(validate_configured_token("non-ascii-\u{00e9}").is_err());
         assert!(validate_configured_token("valid-token_123").is_ok());
+
+        // Non-loopback bind addresses must be refused at startup.
+        let shared = Arc::new(SharedState::new());
+        let (tx, _rx) = std_mpsc::channel();
+        let router = Arc::new(McpRouter::new(Arc::clone(&shared), tx));
+        assert!(
+            HttpServer::start(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), shared, router)
+                .is_err()
+        );
+
+        // Direct unit coverage for port-80 and malformed host authorities.
+        let addr_80 = SocketAddr::from((Ipv4Addr::LOCALHOST, 80));
+        assert!(is_allowed_loopback_host("localhost", addr_80));
+        assert!(is_allowed_loopback_host("127.0.0.1", addr_80));
+        assert!(is_allowed_loopback_host("[::1]", addr_80));
+        assert!(is_allowed_loopback_host("127.0.0.1:80", addr_80));
+        let addr_8080 = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+        assert!(!is_allowed_loopback_host("127.0.0.1:08080", addr_8080));
+        assert!(!is_allowed_loopback_host(" 127.0.0.1:8080", addr_8080));
+        assert!(!is_allowed_loopback_host("user@127.0.0.1:8080", addr_8080));
+        assert!(!is_allowed_loopback_host("127.0.0.2:8080", addr_8080));
+        let alt_loopback = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 8080));
+        assert!(is_allowed_loopback_host("127.0.0.2:8080", alt_loopback));
     }
 
     #[test]
@@ -1121,10 +1240,12 @@ mod tests {
         let path = dir.join("EditSession").join("mcp-http.json");
         let tok_a = generate_auth_token().unwrap();
         let tok_b = generate_auth_token().unwrap();
+        let url_a = "http://127.0.0.1:12345/mcp";
+        let url_b = "http://127.0.0.1:54321/mcp";
 
-        write_session_file(&path, "http://127.0.0.1:12345/mcp", &tok_a).unwrap();
+        write_session_file(&path, url_a, &tok_a).unwrap();
         let content: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(content["httpUrl"], "http://127.0.0.1:12345/mcp");
+        assert_eq!(content["httpUrl"], url_a);
         assert_eq!(content["authToken"], tok_a);
         assert_eq!(content["pid"], std::process::id());
 
@@ -1133,14 +1254,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "session file must have 0600 permissions");
+            let dir_mode = fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "session dir must have 0700 permissions");
         }
 
-        // Wrong token must NOT delete a newer session's file.
-        remove_session_file_if_owned(&path, &tok_b);
+        // Wrong token or wrong URL must NOT delete a newer session's file.
+        remove_session_file_if_owned(&path, url_a, &tok_b);
+        assert!(path.exists());
+        remove_session_file_if_owned(&path, url_b, &tok_a);
         assert!(path.exists());
 
-        // Matching token deletes it cleanly.
-        remove_session_file_if_owned(&path, &tok_a);
+        // Matching pid + url + token deletes it cleanly.
+        remove_session_file_if_owned(&path, url_a, &tok_a);
         assert!(!path.exists());
 
         let _ = fs::remove_dir_all(&dir);
