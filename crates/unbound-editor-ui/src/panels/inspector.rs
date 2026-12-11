@@ -96,20 +96,25 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .stroke(Stroke::new(1.0, theme.border))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
+            let subbar_w = ui.available_width().max(120.0);
+            ui.set_max_width(subbar_w);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if state.inspector_lock {
-                        "Inspector (Locked)"
-                    } else {
-                        "Inspector"
-                    })
-                    .size(11.0)
-                    .strong()
-                    .color(if state.inspector_lock {
-                        theme.sem_warn
-                    } else {
-                        theme.text_2
-                    }),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if state.inspector_lock {
+                            "Inspector (Locked)"
+                        } else {
+                            "Inspector"
+                        })
+                        .size(11.5)
+                        .strong()
+                        .color(if state.inspector_lock {
+                            theme.sem_warn
+                        } else {
+                            theme.text_2
+                        }),
+                    )
+                    .truncate(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lock_label = if state.inspector_lock {
@@ -164,9 +169,14 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .id_salt("inspector_main_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let avail_w = ui.available_width().max(120.0);
+            ui.set_max_width(avail_w);
             egui::Frame::NONE
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
+                    let inner_w = (avail_w - 16.0).max(120.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     if let Some(node) = inspected_go {
                         show_gameobject_inspector(ui, state, bridge, &theme, &node);
@@ -183,12 +193,15 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                     .strong()
                                     .color(theme.text_2),
                             );
-                            ui.label(
-                                RichText::new(
-                                    "Select a GameObject in Hierarchy or an Asset in Project.",
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Select a GameObject in Hierarchy or an Asset in Project.",
+                                    )
+                                    .size(11.0)
+                                    .color(theme.text_3),
                                 )
-                                .size(11.0)
-                                .color(theme.text_3),
+                                .wrap(),
                             );
                         });
                     }
@@ -209,16 +222,21 @@ fn show_gameobject_inspector(
     let go_id = node.id.clone();
 
     // 1. GameObject Header
+    let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(theme.panel_alt)
         .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(theme.small_radius())
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
+            let inner_w = (card_avail_w - 18.0).max(100.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 6.0;
 
             // Row 1: Active checkbox | Icon | Name field | Static checkbox
             ui.horizontal(|ui| {
+                ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let mut active = node.active_self;
                 if ui
@@ -251,10 +269,11 @@ fn show_gameobject_inspector(
                     state.inspector_name_edit = Some((go_id.clone(), node.name.clone()));
                 }
                 if let Some((_, ref mut name_buf)) = state.inspector_name_edit {
-                    let name_w = (ui.available_width() - 62.0).max(80.0);
+                    let name_w = (ui.available_width() - 74.0).max(40.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(name_buf)
                             .desired_width(name_w)
+                            .clip_text(true)
                             .font(FontId::proportional(12.0)),
                     );
                     let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -303,12 +322,14 @@ fn show_gameobject_inspector(
             let cur_layer_name = state.layer_name(node.layer);
 
             ui.horizontal(|ui| {
+                ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let combo_w = ((inner_w - 86.0) * 0.5).floor().max(48.0);
                 ui.label(RichText::new("Tag").size(11.0).color(theme.text_2));
-                let combo_w = ((ui.available_width() - 88.0) * 0.5).max(76.0);
                 egui::ComboBox::from_id_salt(("insp_tag", &go_id))
                     .selected_text(&node.tag)
                     .width(combo_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for tag in &tags {
                             if ui.selectable_label(&node.tag == tag, tag).clicked()
@@ -330,6 +351,7 @@ fn show_gameobject_inspector(
                 egui::ComboBox::from_id_salt(("insp_layer", &go_id))
                     .selected_text(&cur_layer_name)
                     .width(combo_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for &(idx, ref lname) in &layers {
                             if ui
@@ -405,10 +427,11 @@ fn show_gameobject_inspector(
 
     // 5. Add Component Button & Searchable Categorized Popup
     ui.add_space(6.0);
+    let add_btn_w = (ui.available_width() - 16.0).clamp(100.0, 260.0);
     ui.vertical_centered(|ui| {
         if ui
             .add_sized(
-                vec2((ui.available_width() - 24.0).clamp(160.0, 260.0), 26.0),
+                vec2(add_btn_w, 26.0),
                 egui::Button::new(
                     RichText::new("Add Component")
                         .size(12.0)
@@ -468,6 +491,7 @@ fn show_prefab_bar(
         .corner_radius(theme.small_radius())
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().max(80.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 widgets::icon_widget(ui, 13.0, IconKind::Prefab, theme.sem_prefab);
@@ -635,17 +659,23 @@ fn show_prefab_bar(
                                                         entry.target_name, entry.property_path
                                                     )
                                                 };
-                                                ui.label(
-                                                    RichText::new(title)
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(theme.text),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(title)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(theme.text),
+                                                    )
+                                                    .truncate(),
                                                 );
                                                 if !entry.value.is_empty() {
-                                                    ui.label(
-                                                        RichText::new(&entry.value)
-                                                            .size(10.0)
-                                                            .color(theme.text_3),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&entry.value)
+                                                                .size(10.0)
+                                                                .color(theme.text_3),
+                                                        )
+                                                        .truncate(),
                                                     );
                                                 }
                                             });
@@ -784,16 +814,23 @@ fn show_component_card(
     let mut action_paste = false;
     let mut action_reset = false;
 
+    let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(theme.small_radius())
         .show(ui, |ui| {
+            let card_inner_w = (card_avail_w - 2.0).max(118.0);
+            ui.set_min_width(card_inner_w);
+            ui.set_max_width(card_inner_w);
             // Component Card Header
             egui::Frame::NONE
                 .fill(theme.panel_alt)
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
+                    let hdr_w = (card_inner_w - 16.0).max(100.0);
+                    ui.set_min_width(hdr_w);
+                    ui.set_max_width(hdr_w);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let chev = if collapsed {
@@ -819,15 +856,27 @@ fn show_component_card(
                             );
                         }
 
-                        let title_resp = ui.add(
-                            egui::Label::new(
-                                RichText::new(&comp.short_name)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(theme.text),
+                        let title_max_w =
+                            (ui.available_width() - if has_custom { 82.0 } else { 36.0 }).max(40.0);
+                        let title_resp = ui
+                            .allocate_ui_with_layout(
+                                vec2(title_max_w, 18.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(title_max_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&comp.short_name)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(theme.text),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    )
+                                },
                             )
-                            .sense(Sense::click()),
-                        );
+                            .inner;
                         if chev_resp.clicked() || title_resp.clicked() {
                             toggle_collapse = true;
                         }
@@ -890,6 +939,9 @@ fn show_component_card(
                 egui::Frame::NONE
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
+                        let body_w = (card_inner_w - 20.0).max(100.0);
+                        ui.set_min_width(body_w);
+                        ui.set_max_width(body_w);
                         ui.spacing_mut().item_spacing.y = 5.0;
                         if let Some(stream) = custom_gui {
                             if let Some(err) = &stream.error {
@@ -1263,22 +1315,32 @@ fn show_asset_inspector(
     let (ico, col) = widgets::asset_icon_and_color(&full_type, asset_path, is_folder, theme);
 
     // Header Card
+    let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(theme.panel_alt)
         .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(theme.small_radius())
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
+            let inner_w = (card_avail_w - 22.0).max(100.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.horizontal(|ui| {
                 widgets::icon_widget(ui, 20.0, ico, col);
+                let title_w = (inner_w - 102.0).max(60.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width(title_w);
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(file_name)
-                            .size(13.0)
-                            .strong()
-                            .color(theme.text),
-                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(file_name)
+                                .size(13.0)
+                                .strong()
+                                .color(theme.text),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(file_name);
                     widgets::pill_badge(
                         ui,
                         theme.elevated,
@@ -1342,20 +1404,27 @@ fn show_asset_inspector(
             });
             widgets::property_row(ui, theme, "Importer", false, |ui| {
                 let short_imp = importer_type.rsplit('.').next().unwrap_or(&importer_type);
-                ui.label(RichText::new(short_imp).size(11.0).color(theme.text_2))
-                    .on_hover_text(&importer_type);
+                ui.add(
+                    egui::Label::new(RichText::new(short_imp).size(11.0).color(theme.text_2))
+                        .truncate(),
+                )
+                .on_hover_text(&importer_type);
             });
         });
 
     // Editable Asset Serialized Properties
     let available_layers = state.available_layers();
     if !state.inspected_asset_props.is_empty() {
+        let props_card_w = ui.available_width().max(120.0);
         egui::Frame::NONE
             .fill(theme.panel)
             .stroke(Stroke::new(1.0, theme.border))
             .corner_radius(theme.small_radius())
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
+                let inner_w = (props_card_w - 22.0).max(100.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.label(
                     RichText::new("Asset Properties")
                         .size(11.5)
@@ -1397,6 +1466,7 @@ fn show_asset_inspector(
         .corner_radius(theme.small_radius())
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().max(80.0));
             egui::CollapsingHeader::new(
                 RichText::new(format!("Dependencies ({})", deps.len()))
                     .size(11.5)

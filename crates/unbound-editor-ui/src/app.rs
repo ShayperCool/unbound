@@ -8,8 +8,9 @@ use crate::{
     shortcuts::{self, ShortcutAction},
     state::{
         ActiveViewportKind, AssetEntry, ComponentSummary, CustomWindowEntry, DynamicMenuItem,
-        EditorState, EditorTool, GameObjectNode, PivotSpace, PrefabOverrideEntry,
-        PrefabOverridesData, ProfilerSample, SceneTree, SerializedProp, TransformData,
+        EditorState, EditorTool, GameObjectNode, GamePlayFocusMode, PivotMode, PivotSpace,
+        PrefabOverrideEntry, PrefabOverridesData, ProfilerSample, SceneTree, SerializedProp,
+        TransformData,
     },
     theme::ThemePreset,
 };
@@ -42,13 +43,18 @@ pub struct EditorApp {
     ctx: egui::Context,
     winit_state: Option<egui_winit::State>,
     renderer: Option<egui_wgpu::Renderer>,
-    viewport_target: Option<ViewportGpuTarget>,
+    scene_viewport_target: Option<ViewportGpuTarget>,
+    game_viewport_target: Option<ViewportGpuTarget>,
     state: EditorState,
     layout: EditorDockLayout,
     bridge: Arc<EditorBridge>,
     response_scratch: Vec<GuiToolResponse>,
     last_runtime_stats_poll: Instant,
     last_scene_window_mode: ActiveViewportKind,
+    last_render_both_viewports: bool,
+    last_render_scene_in_play: bool,
+    native_shortcuts_synced: bool,
+    maximized_for_play: bool,
     rmb_held: bool,
     frame_counter: u64,
     reopen_launcher_flag: Arc<AtomicBool>,
@@ -68,44 +74,49 @@ impl EditorApp {
             ctx,
             winit_state: None,
             renderer: None,
-            viewport_target: None,
+            scene_viewport_target: None,
+            game_viewport_target: None,
             state,
             layout: EditorDockLayout::new(),
             bridge,
             response_scratch: Vec::with_capacity(32),
             last_runtime_stats_poll: now - Duration::from_secs(5),
             last_scene_window_mode: ActiveViewportKind::Scene,
+            last_render_both_viewports: false,
+            last_render_scene_in_play: false,
+            native_shortcuts_synced: false,
+            maximized_for_play: false,
             rmb_held: false,
             frame_counter: 0,
             reopen_launcher_flag,
         }
     }
 
-    fn ensure_viewport_target(
-        &mut self,
+    fn ensure_named_viewport_target<'a>(
+        renderer: &mut egui_wgpu::Renderer,
+        slot: &'a mut Option<ViewportGpuTarget>,
+        label: &'static str,
         device: &wgpu::Device,
         desired_size: (u32, u32),
     ) -> Option<(
-        &wgpu::TextureView,
+        &'a wgpu::TextureView,
         (u32, u32),
         wgpu::TextureFormat,
         egui::TextureId,
     )> {
-        let renderer = self.renderer.as_mut()?;
         let w = desired_size.0.clamp(64, 4096);
         let h = desired_size.1.clamp(64, 4096);
         // Non-sRGB Rgba8Unorm: Presenter's blit shader outputs exact sRGB-encoded pixels when
         // target_format.is_srgb() == false, and egui samples them 1:1 into the Unorm surface.
         let format = wgpu::TextureFormat::Rgba8Unorm;
 
-        let needs_recreate = self
-            .viewport_target
+        let needs_recreate = slot
             .as_ref()
             .is_none_or(|t| t.size != (w, h) || t.format != format);
 
         if needs_recreate {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("unbound editor viewport target"),
+                label: Some(label),
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
@@ -120,7 +131,7 @@ impl EditorApp {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            if let Some(existing) = self.viewport_target.as_mut() {
+            if let Some(existing) = slot.as_mut() {
                 renderer.update_egui_texture_from_wgpu_texture(
                     device,
                     &view,
@@ -134,7 +145,7 @@ impl EditorApp {
             } else {
                 let egui_id =
                     renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear);
-                self.viewport_target = Some(ViewportGpuTarget {
+                *slot = Some(ViewportGpuTarget {
                     texture,
                     view,
                     egui_id,
@@ -144,7 +155,7 @@ impl EditorApp {
             }
         }
 
-        let target = self.viewport_target.as_ref()?;
+        let target = slot.as_ref()?;
         Some((&target.view, target.size, target.format, target.egui_id))
     }
 
@@ -162,7 +173,9 @@ impl EditorApp {
         }
 
         // 1. Read live engine StatusSnapshot from SharedState (cheap RwLock clone).
+        let was_playing = self.state.status.is_playing;
         let snap = self.bridge.shared().snapshot();
+        let now_playing = snap.is_playing;
         let gen_changed = snap.session_generation != self.state.last_seen_generation;
         if gen_changed {
             self.state.last_seen_generation = snap.session_generation;
@@ -171,7 +184,41 @@ impl EditorApp {
             self.state.dynamic_menus_dirty = true;
         }
 
-        // Sync editor camera telemetry, tool, pivot space, and selection from status snapshot.
+        // Handle Play Mode entry / exit focus & layout transitions cleanly.
+        if !was_playing && now_playing {
+            match self.state.game_play_mode {
+                GamePlayFocusMode::PlayFocused => {
+                    self.layout.focus_or_open(EditorTab::Game);
+                    self.state.active_viewport_kind = ActiveViewportKind::Game;
+                    self.state.game_viewport_focused = true;
+                    self.state.scene_viewport_focused = false;
+                }
+                GamePlayFocusMode::PlayMaximized => {
+                    self.layout.focus_or_open(EditorTab::Game);
+                    self.layout.toggle_maximize_tab(EditorTab::Game);
+                    self.maximized_for_play = true;
+                    self.state.active_viewport_kind = ActiveViewportKind::Game;
+                    self.state.game_viewport_focused = true;
+                    self.state.scene_viewport_focused = false;
+                }
+                GamePlayFocusMode::PlayUnfocused => {}
+            }
+        } else if was_playing && !now_playing {
+            if self.maximized_for_play {
+                self.layout.restore_from_maximize();
+                self.maximized_for_play = false;
+            }
+            self.layout.focus_or_open(EditorTab::Scene);
+            self.state.active_viewport_kind = ActiveViewportKind::Scene;
+            self.state.scene_viewport_focused = true;
+            self.state.game_viewport_focused = false;
+            self.state.hierarchy_dirty = true;
+            self.state.inspector_dirty = true;
+            // Force immediate Scene View sync back to Edit mode.
+            self.last_scene_window_mode = ActiveViewportKind::Game;
+        }
+
+        // Sync editor camera telemetry, tool, pivot space, pivot mode, and selection from status snapshot.
         self.state.active_tool = EditorTool::from_mcp_str(&snap.editor_tool);
         self.state.pivot_space = PivotSpace::from_mcp_str(&snap.pivot_space);
         if let Some(cam) = snap.editor_camera.as_object() {
@@ -190,20 +237,33 @@ impl EditorApp {
             if let Some(ortho) = cam.get("orthographic").and_then(|v| v.as_bool()) {
                 self.state.scene_orthographic = ortho;
             }
+            if let Some(is_2d) = cam.get("is2D").and_then(|v| v.as_bool()) {
+                self.state.scene_2d_mode = is_2d;
+            }
             if let Some(grid) = cam.get("showGrid").and_then(|v| v.as_bool()) {
                 self.state.scene_show_grid = grid;
             }
             if let Some(gizmos) = cam.get("showGizmos").and_then(|v| v.as_bool()) {
                 self.state.scene_show_gizmos = gizmos;
             }
+            if let Some(pm) = cam.get("pivotMode").and_then(|v| v.as_str()) {
+                self.state.pivot_mode = PivotMode::from_mcp_str(pm);
+            }
         }
         if snap.selected_ids != self.state.selected_ids
             || snap.active_selection_id != self.state.active_selection_id
         {
+            let prev_active = self.state.active_selection_id.clone();
             self.state.selected_ids = snap.selected_ids.clone();
             self.state.active_selection_id = snap.active_selection_id.clone();
-            if self.state.active_selection_id.is_some() {
+            if let Some(new_active) = self.state.active_selection_id.clone() {
                 self.state.selected_asset_path = None;
+                if prev_active.as_deref() != Some(new_active.as_str())
+                    && self.state.last_clicked_hierarchy_id.as_deref() != Some(new_active.as_str())
+                {
+                    // Selection changed from Scene View click/pick: auto-expand ancestors & scroll!
+                    self.state.reveal_in_hierarchy(&new_active);
+                }
             }
             self.state.inspector_dirty = true;
         }
@@ -351,10 +411,21 @@ impl EditorApp {
             }
         }
 
-        // Keep Scene/Game viewport rendering synced in Edit mode when switching tabs.
-        if !self.state.status.is_playing
-            && self.state.active_viewport_kind != self.last_scene_window_mode
+        // Sync native overlay shortcut ownership once on startup, plus Scene/Game dual-viewport flags.
+        let both_visible =
+            self.state.scene_viewport_rect.is_some() && self.state.game_viewport_rect.is_some();
+        let want_scene_in_play =
+            self.state.status.is_playing && self.state.scene_viewport_rect.is_some();
+        let viewport_mode_changed = !self.state.status.is_playing
+            && self.state.active_viewport_kind != self.last_scene_window_mode;
+        if !self.native_shortcuts_synced
+            || both_visible != self.last_render_both_viewports
+            || want_scene_in_play != self.last_render_scene_in_play
+            || viewport_mode_changed
         {
+            self.native_shortcuts_synced = true;
+            self.last_render_both_viewports = both_visible;
+            self.last_render_scene_in_play = want_scene_in_play;
             self.last_scene_window_mode = self.state.active_viewport_kind;
             let mode = match self.state.active_viewport_kind {
                 ActiveViewportKind::Scene => "scene",
@@ -362,9 +433,14 @@ impl EditorApp {
             };
             self.bridge.request(
                 "editor_camera_set",
-                json!({ "viewportMode": mode }),
+                json!({
+                    "nativeOverlayOwnsShortcuts": true,
+                    "viewportMode": mode,
+                    "renderBothViewports": both_visible,
+                    "renderSceneInPlayMode": want_scene_in_play,
+                }),
                 RequestTag::Action {
-                    label: "Switch Viewport".into(),
+                    label: "Sync Viewport".into(),
                     refresh_hierarchy: false,
                     refresh_inspector: false,
                     refresh_assets: false,
@@ -567,25 +643,42 @@ impl EditorApp {
             RequestTag::PackagesList => self.state.packages_raw = val,
             RequestTag::SceneValidate => self.state.validation_report_raw = val,
             RequestTag::RuntimeStats => {
-                let draw_calls = val
-                    .get("rendering")
-                    .and_then(|r| r.get("drawCalls"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                let set_pass_calls = val
-                    .get("rendering")
-                    .and_then(|r| r.get("setPassCalls"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                let triangles = val
-                    .get("rendering")
-                    .and_then(|r| r.get("triangles"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                let native = if self.state.native_game_stats.draw_calls > 0
+                    || self.state.native_game_stats.render_passes > 0
+                {
+                    self.state.native_game_stats
+                } else {
+                    self.state.native_render_stats
+                };
+                let draw_calls = if native.draw_calls > 0 {
+                    native.draw_calls
+                } else {
+                    val.get("rendering")
+                        .and_then(|r| r.get("drawCalls"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32
+                };
+                let set_pass_calls = if native.set_pass_calls > 0 {
+                    native.set_pass_calls
+                } else {
+                    val.get("rendering")
+                        .and_then(|r| r.get("setPassCalls"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32
+                };
+                let triangles = if native.triangles > 0 {
+                    native.triangles
+                } else {
+                    val.get("rendering")
+                        .and_then(|r| r.get("triangles"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                };
                 let mem_mb = val
                     .get("memory")
                     .and_then(|m| m.get("totalAllocatedMb"))
                     .and_then(|v| v.as_f64())
+                    .or_else(|| val.get("managedHeapMb").and_then(|v| v.as_f64()))
                     .unwrap_or(0.0) as f32;
                 if self.state.profiler_recording {
                     if self.state.profiler_history.len() >= 240 {
@@ -742,6 +835,14 @@ impl EditorApp {
                 }
                 ShortcutAction::TogglePivotMode => {
                     self.state.pivot_mode = self.state.pivot_mode.toggle();
+                    self.bridge.mutate(
+                        "editor_camera_set",
+                        json!({ "pivotMode": self.state.pivot_mode.as_mcp_str() }),
+                        "Toggle Pivot Mode",
+                        false,
+                        false,
+                        false,
+                    );
                 }
                 ShortcutAction::TogglePivotSpace => {
                     self.state.pivot_space = self.state.pivot_space.toggle();
@@ -928,6 +1029,8 @@ struct EditorTabViewer<'a> {
     bridge: &'a EditorBridge,
     hovered_tab: &'a mut Option<EditorTab>,
     closed_custom_windows: &'a mut Vec<String>,
+    tabs_to_close: &'a mut Vec<EditorTab>,
+    tab_to_maximize: &'a mut Option<EditorTab>,
 }
 
 impl TabViewer for EditorTabViewer<'_> {
@@ -1057,6 +1160,21 @@ impl TabViewer for EditorTabViewer<'_> {
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
 
+    fn scroll_bars(&self, _tab: &Self::Tab) -> [bool; 2] {
+        [false, false]
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab, _path: egui_dock::NodePath) {
+        if ui.button("Maximize / Restore").clicked() {
+            *self.tab_to_maximize = Some(tab.clone());
+            ui.close();
+        }
+        if ui.button("Close Tab").clicked() {
+            self.tabs_to_close.push(tab.clone());
+            ui.close();
+        }
+    }
+
     fn clear_background(&self, tab: &Self::Tab) -> bool {
         !matches!(tab, EditorTab::Scene | EditorTab::Game)
     }
@@ -1130,12 +1248,19 @@ impl EditorOverlay for EditorApp {
             (None, (sz.width.max(64), sz.height.max(64)))
         };
 
-        let pointer_in_vp = match self.state.active_viewport_kind {
-            ActiveViewportKind::Scene => {
-                self.state.scene_viewport_hovered || self.state.viewport_pointer_dragging
-            }
-            ActiveViewportKind::Game => {
-                self.state.game_viewport_hovered || self.state.viewport_pointer_dragging
+        let pointer_in_vp = if self.state.status.is_playing {
+            self.state.cursor_locked
+                || self.state.game_viewport_hovered
+                || (self.state.active_viewport_kind == ActiveViewportKind::Game
+                    && self.state.viewport_pointer_dragging)
+        } else {
+            match self.state.active_viewport_kind {
+                ActiveViewportKind::Scene => {
+                    self.state.scene_viewport_hovered || self.state.viewport_pointer_dragging
+                }
+                ActiveViewportKind::Game => {
+                    self.state.game_viewport_hovered || self.state.viewport_pointer_dragging
+                }
             }
         };
         let modal_blocking = self.state.quick_search_open
@@ -1163,6 +1288,9 @@ impl EditorOverlay for EditorApp {
 
     fn render(&mut self, ctx: &OverlayRenderContext<'_>, blitter: &mut dyn ViewportBlitter) {
         let ui_start = Instant::now();
+        self.state.native_render_stats = ctx.render_stats;
+        self.state.native_game_stats = ctx.game_render_stats;
+        self.state.cursor_locked = ctx.cursor_locked;
         self.sync_from_shared_and_bridge();
 
         if self.state.theme_dirty {
@@ -1170,25 +1298,41 @@ impl EditorOverlay for EditorApp {
             self.state.theme_dirty = false;
         }
 
-        // 1. Blit latest engine frame into our persistent egui viewport texture (zero alloc steady-state).
+        // 1. Blit separate Scene View and Game View GPU frames into dedicated persistent egui
+        // viewport textures so Scene View never displays Game View / Play Mode UI and vice versa.
         let scale = ctx.window.scale_factor().max(1.0) as f32;
-        let desired_vp_size = match self.state.active_viewport_kind {
-            ActiveViewportKind::Scene => self.state.scene_viewport_rect,
-            ActiveViewportKind::Game => self.state.game_viewport_rect,
-        }
-        .map(|r| {
-            (
-                (r.width() * scale).round().clamp(64.0, 4096.0) as u32,
-                (r.height() * scale).round().clamp(64.0, 4096.0) as u32,
-            )
-        })
-        .unwrap_or_else(|| {
-            if ctx.engine_frame_size.0 >= 64 && ctx.engine_frame_size.1 >= 64 {
-                ctx.engine_frame_size
-            } else {
-                (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
-            }
-        });
+        let scene_desired = self
+            .state
+            .scene_viewport_rect
+            .map(|r| {
+                (
+                    (r.width() * scale).round().clamp(64.0, 4096.0) as u32,
+                    (r.height() * scale).round().clamp(64.0, 4096.0) as u32,
+                )
+            })
+            .unwrap_or_else(|| {
+                if ctx.scene_frame_size.0 >= 64 && ctx.scene_frame_size.1 >= 64 {
+                    ctx.scene_frame_size
+                } else {
+                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
+                }
+            });
+        let game_desired = self
+            .state
+            .game_viewport_rect
+            .map(|r| {
+                (
+                    (r.width() * scale).round().clamp(64.0, 4096.0) as u32,
+                    (r.height() * scale).round().clamp(64.0, 4096.0) as u32,
+                )
+            })
+            .unwrap_or_else(|| {
+                if ctx.game_frame_size.0 >= 64 && ctx.game_frame_size.1 >= 64 {
+                    ctx.game_frame_size
+                } else {
+                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
+                }
+            });
 
         let mut encoder = ctx
             .device
@@ -1196,13 +1340,36 @@ impl EditorOverlay for EditorApp {
                 label: Some("unbound editor ui frame"),
             });
 
-        if ctx.has_engine_frame
-            && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
-                self.ensure_viewport_target(ctx.device, desired_vp_size)
-        {
-            if blitter.blit_latest_frame(&mut encoder, vp_view, vp_size, vp_fmt) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            if ctx.has_scene_frame
+                && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
+                    Self::ensure_named_viewport_target(
+                        renderer,
+                        &mut self.scene_viewport_target,
+                        "unbound editor scene viewport target",
+                        ctx.device,
+                        scene_desired,
+                    )
+                && blitter.blit_scene_frame(&mut encoder, vp_view, vp_size, vp_fmt)
+            {
+                self.state.scene_viewport_texture_id = Some(egui_id);
+                self.state.scene_viewport_texture_size = vp_size;
                 self.state.viewport_texture_id = Some(egui_id);
                 self.state.viewport_texture_size = vp_size;
+            }
+            if ctx.has_game_frame
+                && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
+                    Self::ensure_named_viewport_target(
+                        renderer,
+                        &mut self.game_viewport_target,
+                        "unbound editor game viewport target",
+                        ctx.device,
+                        game_desired,
+                    )
+                && blitter.blit_game_frame(&mut encoder, vp_view, vp_size, vp_fmt)
+            {
+                self.state.game_viewport_texture_id = Some(egui_id);
+                self.state.game_viewport_texture_size = vp_size;
             }
         }
 
@@ -1219,10 +1386,21 @@ impl EditorOverlay for EditorApp {
 
         let mut shortcut_actions = Vec::new();
         let mut closed_custom_windows = Vec::new();
+        let mut tabs_to_close = Vec::new();
+        let mut tab_to_maximize = None;
         let full_output = self.ctx.run_ui(raw_input, |ui| {
             let egui_ctx = ui.ctx().clone();
             let hier_focused = matches!(self.layout.hovered_tab, Some(EditorTab::Hierarchy));
-            shortcut_actions = shortcuts::collect_shortcuts(&egui_ctx, self.rmb_held, hier_focused);
+            let game_owns_input = self.state.status.is_playing
+                && (self.state.game_viewport_focused
+                    || self.state.game_viewport_hovered
+                    || self.state.active_viewport_kind == ActiveViewportKind::Game);
+            shortcut_actions = shortcuts::collect_shortcuts(
+                &egui_ctx,
+                self.rmb_held,
+                hier_focused,
+                game_owns_input,
+            );
 
             panels::chrome::show_menu_bar(ui, &mut self.state, &mut self.layout, &self.bridge);
             panels::chrome::show_toolbar(ui, &mut self.state, &mut self.layout, &self.bridge);
@@ -1239,9 +1417,13 @@ impl EditorOverlay for EditorApp {
                             bridge: &self.bridge,
                             hovered_tab: &mut hovered_tab,
                             closed_custom_windows: &mut closed_custom_windows,
+                            tabs_to_close: &mut tabs_to_close,
+                            tab_to_maximize: &mut tab_to_maximize,
                         };
                         DockArea::new(&mut self.layout.dock_state)
                             .style(dock_style)
+                            .show_close_buttons(false)
+                            .show_leaf_close_all_buttons(false)
                             .show_leaf_collapse_buttons(false)
                             .show_inside(ui, &mut viewer);
                     }
@@ -1252,6 +1434,16 @@ impl EditorOverlay for EditorApp {
 
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
         });
+
+        for tab in tabs_to_close {
+            if let EditorTab::CustomWindow { window_id, .. } = &tab {
+                closed_custom_windows.push(window_id.clone());
+            }
+            self.layout.close_tab(&tab);
+        }
+        if let Some(tab) = tab_to_maximize {
+            self.layout.toggle_maximize_tab(tab);
+        }
 
         // If only one viewport tab is currently visible in the dock, route to it automatically.
         match (
@@ -1346,7 +1538,8 @@ impl EditorOverlay for EditorApp {
             self.reopen_launcher_flag.store(true, Ordering::SeqCst);
         }
         let _ = self.layout.save_to_disk();
-        self.viewport_target = None;
+        self.scene_viewport_target = None;
+        self.game_viewport_target = None;
         self.renderer = None;
         self.winit_state = None;
     }
@@ -1593,6 +1786,15 @@ fn parse_assets(v: &Value) -> Vec<AssetEntry> {
                 .and_then(|x| x.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| asset_type.rsplit('.').next().unwrap_or(&asset_type).into());
+            let labels = a
+                .get("labels")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(AssetEntry {
                 path,
                 name,
@@ -1601,6 +1803,7 @@ fn parse_assets(v: &Value) -> Vec<AssetEntry> {
                 short_type,
                 is_folder: a.get("isFolder").and_then(|x| x.as_bool()).unwrap_or(false),
                 parent_folder,
+                labels,
             })
         })
         .collect()

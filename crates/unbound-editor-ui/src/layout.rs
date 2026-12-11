@@ -179,6 +179,27 @@ impl EditorDockLayout {
         }
     }
 
+    /// Closes a specific tab from the dock tree.
+    pub fn close_tab(&mut self, tab: &EditorTab) {
+        if self.maximized_tab.as_ref() == Some(tab) {
+            self.restore_from_maximize();
+        }
+        if let Some(loc) = self.dock_state.find_tab(tab) {
+            self.dock_state.remove_tab(loc);
+        }
+    }
+
+    /// Maximizes a specific tab (or restores if already maximized).
+    pub fn toggle_maximize_tab(&mut self, tab: EditorTab) {
+        if self.maximized_tab.is_some() {
+            self.restore_from_maximize();
+            return;
+        }
+        let prev = std::mem::replace(&mut self.dock_state, DockState::new(vec![tab.clone()]));
+        self.saved_before_maximize = Some(prev);
+        self.maximized_tab = Some(tab);
+    }
+
     /// Toggles `Shift+Space` maximization for the currently hovered (or focused) tab.
     pub fn toggle_maximize_hovered(&mut self) {
         if self.maximized_tab.is_some() {

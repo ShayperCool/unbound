@@ -68,6 +68,13 @@ pub enum PivotMode {
 }
 
 impl PivotMode {
+    pub const fn as_mcp_str(self) -> &'static str {
+        match self {
+            Self::Pivot => "pivot",
+            Self::Center => "center",
+        }
+    }
+
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Pivot => "Pivot",
@@ -79,6 +86,13 @@ impl PivotMode {
         match self {
             Self::Pivot => Self::Center,
             Self::Center => Self::Pivot,
+        }
+    }
+
+    pub fn from_mcp_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "center" => Self::Center,
+            _ => Self::Pivot,
         }
     }
 }
@@ -129,6 +143,14 @@ pub enum SceneShadingMode {
 }
 
 impl SceneShadingMode {
+    pub const fn as_int(self) -> i32 {
+        match self {
+            Self::Shaded => 0,
+            Self::Wireframe => 1,
+            Self::ShadedWireframe => 2,
+        }
+    }
+
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Shaded => "Shaded",
@@ -144,17 +166,19 @@ pub enum GameAspect {
     Free,
     Aspect16x9,
     Aspect16x10,
-    FullHd1920x1080,
     Portrait9x16,
+    FullHd1920x1080,
+    Hd1280x720,
 }
 
 impl GameAspect {
-    pub const ALL: [GameAspect; 5] = [
+    pub const ALL: [GameAspect; 6] = [
         Self::Free,
         Self::Aspect16x9,
         Self::Aspect16x10,
-        Self::FullHd1920x1080,
         Self::Portrait9x16,
+        Self::FullHd1920x1080,
+        Self::Hd1280x720,
     ];
 
     pub const fn display_name(self) -> &'static str {
@@ -162,17 +186,69 @@ impl GameAspect {
             Self::Free => "Free Aspect",
             Self::Aspect16x9 => "16:9",
             Self::Aspect16x10 => "16:10",
-            Self::FullHd1920x1080 => "1920x1080",
             Self::Portrait9x16 => "9:16",
+            Self::FullHd1920x1080 => "1920x1080",
+            Self::Hd1280x720 => "1280x720",
         }
     }
 
     pub const fn ratio(self) -> Option<f32> {
         match self {
             Self::Free => None,
-            Self::Aspect16x9 | Self::FullHd1920x1080 => Some(16.0 / 9.0),
+            Self::Aspect16x9 | Self::FullHd1920x1080 | Self::Hd1280x720 => Some(16.0 / 9.0),
             Self::Aspect16x10 => Some(16.0 / 10.0),
             Self::Portrait9x16 => Some(9.0 / 16.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GamePlayFocusMode {
+    #[default]
+    PlayFocused,
+    PlayMaximized,
+    PlayUnfocused,
+}
+
+impl GamePlayFocusMode {
+    pub const ALL: [GamePlayFocusMode; 3] =
+        [Self::PlayFocused, Self::PlayMaximized, Self::PlayUnfocused];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::PlayFocused => "Play Focused",
+            Self::PlayMaximized => "Play Maximized",
+            Self::PlayUnfocused => "Play Unfocused",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectBrowserLayout {
+    #[default]
+    TwoColumn,
+    OneColumn,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectSearchScope {
+    #[default]
+    All,
+    Assets,
+    Packages,
+    CurrentFolder,
+}
+
+impl ProjectSearchScope {
+    pub const ALL: [ProjectSearchScope; 4] =
+        [Self::All, Self::Assets, Self::Packages, Self::CurrentFolder];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::All => "In All",
+            Self::Assets => "In Assets",
+            Self::Packages => "In Packages",
+            Self::CurrentFolder => "In Current Folder",
         }
     }
 }
@@ -315,6 +391,7 @@ pub struct AssetEntry {
     pub short_type: String,
     pub is_folder: bool,
     pub parent_folder: String,
+    pub labels: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -383,25 +460,44 @@ pub struct EditorState {
     pub pivot_space: PivotSpace,
     pub scene_shading: SceneShadingMode,
     pub scene_2d_mode: bool,
+    pub scene_lighting: bool,
+    pub scene_audio: bool,
+    pub scene_effects_enabled: bool,
+    pub scene_effect_skybox: bool,
+    pub scene_effect_fog: bool,
+    pub scene_effect_flares: bool,
+    pub scene_effect_particles: bool,
+    pub scene_effect_animated_materials: bool,
     pub scene_show_grid: bool,
     pub scene_show_gizmos: bool,
     pub scene_fov: f32,
+    pub scene_ortho_size: f32,
     pub scene_fly_speed: f32,
     pub scene_lock_to_selected: bool,
     pub scene_orthographic: bool,
     pub scene_snap_enabled: bool,
     pub scene_snap_step: f32,
+    pub scene_rotate_snap_step: f32,
+    pub scene_scale_snap_step: f32,
     pub scene_cam_pos: [f32; 3],
     pub scene_cam_euler: [f32; 3],
     pub scene_cam_pivot: [f32; 3],
+    pub scene_saved_3d_cam: Option<([f32; 3], [f32; 3], [f32; 3], bool)>,
+    pub game_display: u8,
     pub game_aspect: GameAspect,
     pub game_scale: f32,
+    pub game_play_mode: GamePlayFocusMode,
     pub game_mute_audio: bool,
     pub game_show_stats: bool,
+    pub game_show_gizmos: bool,
 
     // Viewport Texture & Routing
     pub viewport_texture_id: Option<egui::TextureId>,
     pub viewport_texture_size: (u32, u32),
+    pub scene_viewport_texture_id: Option<egui::TextureId>,
+    pub scene_viewport_texture_size: (u32, u32),
+    pub game_viewport_texture_id: Option<egui::TextureId>,
+    pub game_viewport_texture_size: (u32, u32),
     pub active_viewport_kind: ActiveViewportKind,
     pub scene_viewport_rect: Option<egui::Rect>,
     pub game_viewport_rect: Option<egui::Rect>,
@@ -417,6 +513,7 @@ pub struct EditorState {
     pub active_selection_id: Option<String>,
     pub last_clicked_hierarchy_id: Option<String>,
     pub hierarchy_expanded: HashSet<String>,
+    pub hierarchy_scroll_to_id: Option<String>,
     pub hierarchy_search: String,
     pub hierarchy_rename: Option<(String, String)>,
     pub hierarchy_drag_id: Option<String>,
@@ -444,6 +541,8 @@ pub struct EditorState {
 
     // Project Browser
     pub assets: Vec<AssetEntry>,
+    pub project_layout: ProjectBrowserLayout,
+    pub project_search_scope: ProjectSearchScope,
     pub project_current_folder: String,
     pub project_expanded_folders: HashSet<String>,
     pub project_search: String,
@@ -529,6 +628,9 @@ pub struct EditorState {
     pub fps_smoothed: f32,
     pub frame_ms_smoothed: f32,
     pub ui_ms_smoothed: f32,
+    pub native_render_stats: unbound_app::overlay::RenderStats,
+    pub native_game_stats: unbound_app::overlay::RenderStats,
+    pub cursor_locked: bool,
     pub last_frame_instant: Instant,
     pub status_toast: Option<(String, Instant)>,
     pub pending_open_tabs: Vec<crate::layout::EditorTab>,
@@ -561,23 +663,42 @@ impl EditorState {
             pivot_space: PivotSpace::Local,
             scene_shading: SceneShadingMode::Shaded,
             scene_2d_mode: false,
+            scene_lighting: true,
+            scene_audio: false,
+            scene_effects_enabled: true,
+            scene_effect_skybox: true,
+            scene_effect_fog: true,
+            scene_effect_flares: true,
+            scene_effect_particles: true,
+            scene_effect_animated_materials: true,
             scene_show_grid: true,
             scene_show_gizmos: true,
             scene_fov: 60.0,
+            scene_ortho_size: 5.0,
             scene_fly_speed: 6.0,
             scene_lock_to_selected: false,
             scene_orthographic: false,
             scene_snap_enabled: false,
             scene_snap_step: 0.25,
+            scene_rotate_snap_step: 15.0,
+            scene_scale_snap_step: 0.1,
             scene_cam_pos: [0.0, 5.0, -10.0],
             scene_cam_euler: [20.0, 0.0, 0.0],
             scene_cam_pivot: [0.0, 0.0, 0.0],
+            scene_saved_3d_cam: None,
+            game_display: 0,
             game_aspect: GameAspect::Free,
             game_scale: 1.0,
+            game_play_mode: GamePlayFocusMode::PlayFocused,
             game_mute_audio: false,
             game_show_stats: false,
+            game_show_gizmos: false,
             viewport_texture_id: None,
             viewport_texture_size: (0, 0),
+            scene_viewport_texture_id: None,
+            scene_viewport_texture_size: (0, 0),
+            game_viewport_texture_id: None,
+            game_viewport_texture_size: (0, 0),
             active_viewport_kind: ActiveViewportKind::Scene,
             scene_viewport_rect: None,
             game_viewport_rect: None,
@@ -591,6 +712,7 @@ impl EditorState {
             active_selection_id: None,
             last_clicked_hierarchy_id: None,
             hierarchy_expanded: HashSet::new(),
+            hierarchy_scroll_to_id: None,
             hierarchy_search: String::new(),
             hierarchy_rename: None,
             hierarchy_drag_id: None,
@@ -614,6 +736,8 @@ impl EditorState {
             prefab_overrides_popup_open: false,
             inspector_dirty: true,
             assets: Vec::new(),
+            project_layout: ProjectBrowserLayout::TwoColumn,
+            project_search_scope: ProjectSearchScope::All,
             project_current_folder: "Assets".into(),
             project_expanded_folders: expanded_folders,
             project_search: String::new(),
@@ -720,6 +844,9 @@ impl EditorState {
             fps_smoothed: 60.0,
             frame_ms_smoothed: 16.6,
             ui_ms_smoothed: 0.4,
+            native_render_stats: unbound_app::overlay::RenderStats::default(),
+            native_game_stats: unbound_app::overlay::RenderStats::default(),
+            cursor_locked: false,
             last_frame_instant: now,
             status_toast: None,
             pending_open_tabs: Vec::new(),
@@ -742,6 +869,35 @@ impl EditorState {
 
     pub fn open_tab(&mut self, tab: crate::layout::EditorTab) {
         self.pending_open_tabs.push(tab);
+    }
+
+    /// Expands every ancestor foldout of `target_id` in the Hierarchy tree and queues a
+    /// scroll-into-view request so clicking an object in Scene View immediately reveals it.
+    pub fn reveal_in_hierarchy(&mut self, target_id: &str) -> bool {
+        fn find_path(nodes: &[GameObjectNode], target_id: &str, path: &mut Vec<String>) -> bool {
+            for n in nodes {
+                if n.id == target_id {
+                    return true;
+                }
+                path.push(n.id.clone());
+                if find_path(&n.children, target_id, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut ancestors = Vec::new();
+        for scene in &self.scenes {
+            if find_path(&scene.roots, target_id, &mut ancestors) {
+                for anc in ancestors {
+                    self.hierarchy_expanded.insert(anc);
+                }
+                self.hierarchy_scroll_to_id = Some(target_id.to_string());
+                return true;
+            }
+        }
+        false
     }
 
     /// Finds a GameObject node by its MCP handle ID anywhere in the cached scene hierarchy.

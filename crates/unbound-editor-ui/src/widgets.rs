@@ -596,21 +596,27 @@ pub fn toolbar_text_btn(
 /// Compact search input with leading magnifying glass icon and trailing clear `x`.
 pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -> bool {
     let mut changed = false;
+    let max_w = ui.available_width();
     egui::Frame::NONE
         .fill(theme.input)
         .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(theme.small_radius())
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
+            let inner_w = (max_w - 14.0).max(40.0);
+            ui.set_max_width(inner_w);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 icon_widget(ui, 12.0, IconKind::Search, theme.text_3);
+                let clear_reserve = if text.is_empty() { 2.0 } else { 20.0 };
+                let edit_w = (ui.available_width() - clear_reserve).max(24.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(text)
-                        .hint_text(egui::RichText::new(hint).color(theme.text_3).size(11.0))
+                        .hint_text(egui::RichText::new(hint).color(theme.text_3).size(11.5))
                         .frame(egui::Frame::NONE)
                         .font(FontId::proportional(11.5))
-                        .desired_width(f32::INFINITY),
+                        .clip_text(true)
+                        .desired_width(edit_w),
                 );
                 if resp.changed() {
                     changed = true;
@@ -633,52 +639,108 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
     changed
 }
 
-/// Unity-style RGB axis-tagged numeric drag-scrub field (`X`, `Y`, `Z`, `W`).
-pub fn axis_drag_f32(
+/// W-axis purple accent matching the editor palette (`#8B5CF6`).
+const SEM_W: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
+
+/// Applies borderless DragValue visuals inside a unified `.num-box` cell scope.
+fn apply_borderless_drag_style(
+    child: &mut Ui,
+    theme: &Theme,
+    field_rect: Rect,
+    has_left_tag: bool,
+) {
+    let inner_r = if has_left_tag {
+        CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: 3,
+            se: 3,
+        }
+    } else {
+        CornerRadius::same(3)
+    };
+    let style = child.style_mut();
+    style.drag_value_text_style = egui::TextStyle::Monospace;
+    style.spacing.button_padding = vec2(5.0, 0.0);
+    style.spacing.interact_size = vec2(field_rect.width().max(1.0), field_rect.height().max(1.0));
+    let v = &mut style.visuals;
+    v.extreme_bg_color = Color32::TRANSPARENT;
+    v.selection.stroke = Stroke::NONE;
+    v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.inactive.corner_radius = inner_r;
+    v.widgets.hovered.bg_fill = theme.hover;
+    v.widgets.hovered.weak_bg_fill = theme.hover;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.corner_radius = inner_r;
+    v.widgets.active.bg_fill = theme.selected;
+    v.widgets.active.weak_bg_fill = theme.selected;
+    v.widgets.active.bg_stroke = Stroke::NONE;
+    v.widgets.active.corner_radius = inner_r;
+}
+
+/// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`).
+/// When `neutral_tag` is `true`, the left tag uses subtle `theme.elevated` fill with `theme.text_2`
+/// text (ideal for `Rect` X/Y/W/H cells).
+#[allow(clippy::too_many_arguments)]
+pub fn axis_drag_f32_styled(
     ui: &mut Ui,
     theme: &Theme,
     axis: &str,
     axis_color: Color32,
+    neutral_tag: bool,
     value: &mut f32,
     speed: f64,
     width: f32,
 ) -> Response {
-    let tag_w = 15.0;
+    let cell_w = width.max(32.0);
     let total_h = 22.0;
-    let (outer, _) = ui.allocate_exact_size(vec2(width.max(46.0), total_h), Sense::hover());
-    let tag_rect = Rect::from_min_size(outer.min, vec2(tag_w, total_h));
-    let field_rect = Rect::from_min_max(pos2(outer.min.x + tag_w, outer.min.y), outer.max);
+    let tag_w = 16.0_f32.min((cell_w * 0.4).floor());
+    let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
+    let inner = outer.shrink(1.0);
+    let tag_rect = Rect::from_min_size(inner.min, vec2(tag_w, inner.height()));
+    let field_rect = Rect::from_min_max(pos2(tag_rect.right(), inner.top()), inner.max);
 
-    ui.painter().rect(
-        outer,
-        CornerRadius::same(4),
-        theme.input,
-        Stroke::new(1.0, theme.border),
-        egui::StrokeKind::Inside,
-    );
+    // 1. Unified outer fill + flush left axis-tag strip
+    ui.painter()
+        .rect_filled(outer, CornerRadius::same(4), theme.input);
+    let (tag_bg, tag_fg) = if neutral_tag {
+        (theme.elevated, theme.text_2)
+    } else {
+        (axis_color, Color32::WHITE)
+    };
     ui.painter().rect_filled(
         tag_rect,
         CornerRadius {
-            nw: 4,
-            sw: 4,
+            nw: 3,
+            sw: 3,
             ne: 0,
             se: 0,
         },
-        axis_color,
+        tag_bg,
     );
+    if neutral_tag {
+        ui.painter().line_segment(
+            [
+                pos2(tag_rect.right(), tag_rect.top()),
+                pos2(tag_rect.right(), tag_rect.bottom()),
+            ],
+            Stroke::new(1.0, theme.border),
+        );
+    }
     ui.painter().text(
         tag_rect.center(),
         Align2::CENTER_CENTER,
         axis,
         FontId::proportional(9.5),
-        Color32::WHITE,
+        tag_fg,
     );
 
-    // Allow scrubbing on the colored axis tag as well as the drag value itself.
+    // 2. Scrubbing on the left axis tag
     let tag_resp = ui.interact(
         tag_rect,
-        ui.scope_id()
-            .with(("axis_tag", axis, outer.min.x as i32, outer.min.y as i32)),
+        outer_resp.id.with(("axis_tag", axis)),
         Sense::drag(),
     );
     let mut tag_changed = false;
@@ -690,23 +752,273 @@ pub fn axis_drag_f32(
         tag_changed = true;
     }
 
+    // 3. Borderless DragValue inside remaining width
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(field_rect.shrink2(vec2(3.0, 1.0)))
+            .max_rect(field_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let mut dv_resp = child.add(egui::DragValue::new(value).speed(speed).max_decimals(3));
+    child.set_clip_rect(field_rect.intersect(ui.clip_rect()));
+    apply_borderless_drag_style(&mut child, theme, field_rect, true);
+    let mut dv_resp = child.add(
+        egui::DragValue::new(value)
+            .speed(speed)
+            .max_decimals(3)
+            .min_size(vec2(
+                field_rect.width().max(1.0),
+                field_rect.height().max(1.0),
+            ))
+            .clip_text(true),
+    );
     if tag_changed {
         dv_resp.mark_changed();
     }
+
+    // 4. Outer 1px border (highlights on hover or focus/drag)
+    let is_focused = dv_resp.has_focus() || dv_resp.dragged() || tag_resp.dragged();
+    let is_hovered = outer_resp.hovered() || dv_resp.hovered() || tag_resp.hovered();
+    let border_col = if is_focused {
+        theme.sem_prefab
+    } else if is_hovered {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    ui.painter().rect_stroke(
+        outer,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    dv_resp
+}
+
+/// Unity-style RGB axis-tagged numeric drag-scrub field (`X`, `Y`, `Z`, `W`).
+pub fn axis_drag_f32(
+    ui: &mut Ui,
+    theme: &Theme,
+    axis: &str,
+    axis_color: Color32,
+    value: &mut f32,
+    speed: f64,
+    width: f32,
+) -> Response {
+    axis_drag_f32_styled(ui, theme, axis, axis_color, false, value, speed, width)
+}
+
+/// Unified single-bordered `.num-box` + flush `.axis-tag` integer drag-scrub field (`i32`).
+#[allow(clippy::too_many_arguments)]
+pub fn axis_drag_i32(
+    ui: &mut Ui,
+    theme: &Theme,
+    axis: &str,
+    axis_color: Color32,
+    neutral_tag: bool,
+    value: &mut i32,
+    width: f32,
+) -> Response {
+    let cell_w = width.max(32.0);
+    let total_h = 22.0;
+    let tag_w = 16.0_f32.min((cell_w * 0.4).floor());
+    let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
+    let inner = outer.shrink(1.0);
+    let tag_rect = Rect::from_min_size(inner.min, vec2(tag_w, inner.height()));
+    let field_rect = Rect::from_min_max(pos2(tag_rect.right(), inner.top()), inner.max);
+
+    ui.painter()
+        .rect_filled(outer, CornerRadius::same(4), theme.input);
+    let (tag_bg, tag_fg) = if neutral_tag {
+        (theme.elevated, theme.text_2)
+    } else {
+        (axis_color, Color32::WHITE)
+    };
+    ui.painter().rect_filled(
+        tag_rect,
+        CornerRadius {
+            nw: 3,
+            sw: 3,
+            ne: 0,
+            se: 0,
+        },
+        tag_bg,
+    );
+    if neutral_tag {
+        ui.painter().line_segment(
+            [
+                pos2(tag_rect.right(), tag_rect.top()),
+                pos2(tag_rect.right(), tag_rect.bottom()),
+            ],
+            Stroke::new(1.0, theme.border),
+        );
+    }
+    ui.painter().text(
+        tag_rect.center(),
+        Align2::CENTER_CENTER,
+        axis,
+        FontId::proportional(9.5),
+        tag_fg,
+    );
+
+    let tag_id = outer_resp.id.with(("axis_tag_i32", axis));
+    let tag_resp = ui.interact(tag_rect, tag_id, Sense::drag());
+    let mut tag_changed = false;
+    if tag_resp.hovered() || tag_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if tag_resp.dragged() {
+        let mut accum = ui.data_mut(|d| d.get_temp::<f32>(tag_id).unwrap_or(0.0));
+        accum += tag_resp.drag_delta().x * 0.25;
+        let step = accum.trunc() as i32;
+        if step != 0 {
+            *value = value.saturating_add(step);
+            accum -= step as f32;
+            tag_changed = true;
+        }
+        ui.data_mut(|d| d.insert_temp(tag_id, accum));
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(tag_id));
+    }
+
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(field_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(field_rect.intersect(ui.clip_rect()));
+    apply_borderless_drag_style(&mut child, theme, field_rect, true);
+    let mut dv_resp = child.add(
+        egui::DragValue::new(value)
+            .speed(0.5)
+            .min_decimals(0)
+            .max_decimals(0)
+            .min_size(vec2(
+                field_rect.width().max(1.0),
+                field_rect.height().max(1.0),
+            ))
+            .clip_text(true),
+    );
+    if tag_changed {
+        dv_resp.mark_changed();
+    }
+
+    let is_focused = dv_resp.has_focus() || dv_resp.dragged() || tag_resp.dragged();
+    let is_hovered = outer_resp.hovered() || dv_resp.hovered() || tag_resp.hovered();
+    let border_col = if is_focused {
+        theme.sem_prefab
+    } else if is_hovered {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    ui.painter().rect_stroke(
+        outer,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    dv_resp
+}
+
+/// Sleek single-bordered `.num-box` drag input for scalar `f32` inspector properties.
+pub fn scalar_drag_f32(
+    ui: &mut Ui,
+    theme: &Theme,
+    value: &mut f32,
+    speed: f64,
+    max_decimals: usize,
+) -> Response {
+    let cell_w = ui.available_width().max(48.0);
+    let total_h = 22.0;
+    let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
+    let inner = outer.shrink(1.0);
+
+    ui.painter()
+        .rect_filled(outer, CornerRadius::same(4), theme.input);
+
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(inner.intersect(ui.clip_rect()));
+    apply_borderless_drag_style(&mut child, theme, inner, false);
+    let dv_resp = child.add(
+        egui::DragValue::new(value)
+            .speed(speed)
+            .max_decimals(max_decimals)
+            .min_size(vec2(inner.width().max(1.0), inner.height().max(1.0)))
+            .clip_text(true),
+    );
+
+    let is_focused = dv_resp.has_focus() || dv_resp.dragged();
+    let is_hovered = outer_resp.hovered() || dv_resp.hovered();
+    let border_col = if is_focused {
+        theme.sem_prefab
+    } else if is_hovered {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    ui.painter().rect_stroke(
+        outer,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+    dv_resp
+}
+
+/// Sleek single-bordered `.num-box` drag input for scalar `i64` inspector properties.
+pub fn scalar_drag_i64(ui: &mut Ui, theme: &Theme, value: &mut i64, speed: f64) -> Response {
+    let cell_w = ui.available_width().max(48.0);
+    let total_h = 22.0;
+    let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
+    let inner = outer.shrink(1.0);
+
+    ui.painter()
+        .rect_filled(outer, CornerRadius::same(4), theme.input);
+
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(inner.intersect(ui.clip_rect()));
+    apply_borderless_drag_style(&mut child, theme, inner, false);
+    let dv_resp = child.add(
+        egui::DragValue::new(value)
+            .speed(speed)
+            .min_decimals(0)
+            .max_decimals(0)
+            .min_size(vec2(inner.width().max(1.0), inner.height().max(1.0)))
+            .clip_text(true),
+    );
+
+    let is_focused = dv_resp.has_focus() || dv_resp.dragged();
+    let is_hovered = outer_resp.hovered() || dv_resp.hovered();
+    let border_col = if is_focused {
+        theme.sem_prefab
+    } else if is_hovered {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    ui.painter().rect_stroke(
+        outer,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
     dv_resp
 }
 
 /// Unity-style 3-component `Vector3` field with X red, Y green, Z blue tags.
 pub fn vec3_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> bool {
-    let avail = ui.available_width().max(150.0);
+    let avail = ui.available_width().max(1.0);
     let gap = 4.0;
-    let w = ((avail - gap * 2.0) / 3.0).max(46.0);
+    let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -719,9 +1031,9 @@ pub fn vec3_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> 
 
 /// Unity-style 2-component `Vector2` field with X red, Y green tags.
 pub fn vec2_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 2], speed: f64) -> bool {
-    let avail = ui.available_width().max(100.0);
+    let avail = ui.available_width().max(1.0);
     let gap = 4.0;
-    let w = ((avail - gap) / 2.0).max(46.0);
+    let w = ((avail - gap) / 2.0).floor().max(32.0);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -731,23 +1043,127 @@ pub fn vec2_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 2], speed: f64) -> 
     changed
 }
 
-/// Unity-style 4-component `Vector4` field with X/Y/Z/W tags.
+/// Unity-style 4-component `Vector4` / `Quaternion` field with X/Y/Z/W tags (`W` = `#8B5CF6`).
+/// Automatically wraps cleanly into 2 rows of 2 cells when narrow to prevent horizontal overflow.
 pub fn vec4_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 4], speed: f64) -> bool {
-    let avail = ui.available_width().max(188.0);
-    let gap = 3.0;
-    let w = ((avail - gap * 3.0) / 4.0).max(44.0);
+    let avail = ui.available_width().max(1.0);
+    let mut changed = false;
+    if avail >= 184.0 {
+        let gap = 3.0;
+        let w = ((avail - gap * 3.0) / 4.0).floor().max(32.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
+            changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
+            changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
+            changed |= axis_drag_f32(ui, theme, "W", SEM_W, &mut v[3], speed, w).changed();
+        });
+    } else {
+        let gap = 4.0;
+        let w = ((avail - gap) / 2.0).floor().max(32.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                changed |=
+                    axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
+                changed |=
+                    axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                changed |=
+                    axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
+                changed |= axis_drag_f32(ui, theme, "W", SEM_W, &mut v[3], speed, w).changed();
+            });
+        });
+    }
+    changed
+}
+
+/// Unity-style 2x2 `Rect` field (`X`/`Y` on row 1, `W`/`H` on row 2) with uniform subtle neutral tags.
+pub fn rect_editor(ui: &mut Ui, theme: &Theme, r: &mut [f32; 4], speed: f64) -> bool {
+    let avail = ui.available_width().max(1.0);
+    let gap = 4.0;
+    let w = ((avail - gap) / 2.0).floor().max(32.0);
+    let mut changed = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            changed |=
+                axis_drag_f32_styled(ui, theme, "X", theme.elevated, true, &mut r[0], speed, w)
+                    .changed();
+            changed |=
+                axis_drag_f32_styled(ui, theme, "Y", theme.elevated, true, &mut r[1], speed, w)
+                    .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            changed |=
+                axis_drag_f32_styled(ui, theme, "W", theme.elevated, true, &mut r[2], speed, w)
+                    .changed();
+            changed |=
+                axis_drag_f32_styled(ui, theme, "H", theme.elevated, true, &mut r[3], speed, w)
+                    .changed();
+        });
+    });
+    changed
+}
+
+/// Unity-style 2-component `Vector2Int` field with X red, Y green tags.
+pub fn vec2_int_editor(ui: &mut Ui, theme: &Theme, v: &mut [i32; 2]) -> bool {
+    let avail = ui.available_width().max(1.0);
+    let gap = 4.0;
+    let w = ((avail - gap) / 2.0).floor().max(32.0);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
-        changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
-        changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
-        changed |= axis_drag_f32(ui, theme, "W", theme.text_3, &mut v[3], speed, w).changed();
+        changed |= axis_drag_i32(ui, theme, "X", theme.sem_x, false, &mut v[0], w).changed();
+        changed |= axis_drag_i32(ui, theme, "Y", theme.sem_y, false, &mut v[1], w).changed();
+    });
+    changed
+}
+
+/// Unity-style 3-component `Vector3Int` field with X red, Y green, Z blue tags.
+pub fn vec3_int_editor(ui: &mut Ui, theme: &Theme, v: &mut [i32; 3]) -> bool {
+    let avail = ui.available_width().max(1.0);
+    let gap = 4.0;
+    let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        changed |= axis_drag_i32(ui, theme, "X", theme.sem_x, false, &mut v[0], w).changed();
+        changed |= axis_drag_i32(ui, theme, "Y", theme.sem_y, false, &mut v[1], w).changed();
+        changed |= axis_drag_i32(ui, theme, "Z", theme.sem_z, false, &mut v[2], w).changed();
+    });
+    changed
+}
+
+/// Unity-style 2x2 `RectInt` field (`X`/`Y` on row 1, `W`/`H` on row 2) with uniform subtle neutral tags.
+pub fn rect_int_editor(ui: &mut Ui, theme: &Theme, r: &mut [i32; 4]) -> bool {
+    let avail = ui.available_width().max(1.0);
+    let gap = 4.0;
+    let w = ((avail - gap) / 2.0).floor().max(32.0);
+    let mut changed = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            changed |= axis_drag_i32(ui, theme, "X", theme.elevated, true, &mut r[0], w).changed();
+            changed |= axis_drag_i32(ui, theme, "Y", theme.elevated, true, &mut r[1], w).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            changed |= axis_drag_i32(ui, theme, "W", theme.elevated, true, &mut r[2], w).changed();
+            changed |= axis_drag_i32(ui, theme, "H", theme.elevated, true, &mut r[3], w).changed();
+        });
     });
     changed
 }
 
 /// Unity-style 2-column Inspector property row with optional Prefab Override blue bar & bold label.
+/// Strictly clamps label and value widths to prevent horizontal overflow or left-side label clipping.
 pub fn property_row(
     ui: &mut Ui,
     theme: &Theme,
@@ -756,19 +1172,42 @@ pub fn property_row(
     add_value: impl FnOnce(&mut Ui),
 ) {
     let row_start = ui.cursor().min;
-    let label_w = (ui.available_width() * 0.36).clamp(84.0, 148.0);
-    let resp = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let lbl_text = if is_overridden {
-            egui::RichText::new(label)
-                .size(11.0)
-                .strong()
-                .color(theme.text)
-        } else {
-            egui::RichText::new(label).size(11.0).color(theme.text_2)
-        };
-        ui.add_sized(vec2(label_w, 20.0), egui::Label::new(lbl_text).truncate());
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), add_value);
+    let avail_w = ui.available_width().max(120.0);
+    let gap = 8.0;
+    let label_w = (avail_w * 0.38)
+        .clamp(80.0, 145.0)
+        .min((avail_w - 68.0).max(40.0));
+    let val_w = (avail_w - label_w - gap).max(60.0);
+
+    let resp = ui.horizontal_top(|ui| {
+        ui.set_max_width(avail_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            vec2(label_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(label_w);
+                let lbl_text = if is_overridden {
+                    egui::RichText::new(label)
+                        .size(11.5)
+                        .strong()
+                        .color(theme.text)
+                } else {
+                    egui::RichText::new(label).size(11.5).color(theme.text_2)
+                };
+                ui.add(egui::Label::new(lbl_text).truncate())
+                    .on_hover_text(label);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(val_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(val_w);
+                ui.set_max_width(val_w);
+                add_value(ui);
+            },
+        );
     });
     if is_overridden {
         let bar = Rect::from_min_max(
@@ -782,7 +1221,7 @@ pub fn property_row(
 
 /// Unity-style Color swatch with bottom alpha bar and optional HDR badge.
 pub fn color_swatch_button(ui: &mut Ui, theme: &Theme, rgba: [f32; 4], hdr: bool) -> Response {
-    let w = ui.available_width().max(64.0);
+    let w = ui.available_width().max(32.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let top = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - 4.0));
@@ -857,7 +1296,7 @@ pub fn color_swatch_button(ui: &mut Ui, theme: &Theme, rgba: [f32; 4], hdr: bool
 
 /// Renders an AnimationCurve preview box with keyframes.
 pub fn curve_preview(ui: &mut Ui, theme: &Theme, keys: &[(f32, f32)], height: f32) -> Response {
-    let w = ui.available_width().max(80.0);
+    let w = ui.available_width().max(32.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     if ui.is_rect_visible(rect) {
         ui.painter().rect(
@@ -918,7 +1357,7 @@ pub fn gradient_preview(
     stops: &[(f32, [f32; 4])],
     height: f32,
 ) -> Response {
-    let w = ui.available_width().max(80.0);
+    let w = ui.available_width().max(32.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     if ui.is_rect_visible(rect) {
         let steps = 24usize;
