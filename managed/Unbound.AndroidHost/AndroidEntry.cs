@@ -185,6 +185,9 @@ public static unsafe class AndroidEntry
     const uint DrawModeAlphaFont = 3;
     const uint DrawModePremul2D = 4;
     const uint DrawModePackedUi = 5;
+    const uint DrawModeSkyboxProcedural = 6;
+    const uint DrawModeSkyboxSixSided = 7;
+    const uint DrawModeSkyboxPanoramic = 8;
 
     // Packed state_flags matching `draw_state` in `crates/unbound-android/src/managed_host.rs`.
     const ulong BlendAlpha = 0;
@@ -219,6 +222,28 @@ public static unsafe class AndroidEntry
     static readonly int s_PropBumpScale = Shader.PropertyToID("_BumpScale");
     static readonly int s_PropEmissionColor = Shader.PropertyToID("_EmissionColor");
     static readonly int s_PropCutoff = Shader.PropertyToID("_Cutoff");
+    static readonly int s_PropSkyTint = Shader.PropertyToID("_SkyTint");
+    static readonly int s_PropGroundColor = Shader.PropertyToID("_GroundColor");
+    static readonly int s_PropAtmosphereThickness = Shader.PropertyToID("_AtmosphereThickness");
+    static readonly int s_PropExposure = Shader.PropertyToID("_Exposure");
+    static readonly int s_PropRotation = Shader.PropertyToID("_Rotation");
+    static readonly int s_PropSunDisk = Shader.PropertyToID("_SunDisk");
+    static readonly int s_PropSunSize = Shader.PropertyToID("_SunSize");
+    static readonly int s_PropSunSizeConvergence = Shader.PropertyToID("_SunSizeConvergence");
+    static readonly int s_PropTint = Shader.PropertyToID("_Tint");
+    static readonly int s_PropTex = Shader.PropertyToID("_Tex");
+    static readonly int s_PropMainTex = Shader.PropertyToID("_MainTex");
+    static readonly int[] s_PropSkyFaceTex =
+    {
+        Shader.PropertyToID("_FrontTex"),
+        Shader.PropertyToID("_BackTex"),
+        Shader.PropertyToID("_LeftTex"),
+        Shader.PropertyToID("_RightTex"),
+        Shader.PropertyToID("_UpTex"),
+        Shader.PropertyToID("_DownTex"),
+    };
+    const ulong SkyboxCubeMeshId = 0xFFFF_FFFF_0000_0001UL;
+    static bool s_SkyboxCubeUploaded;
 
     static bool TryGetMaterialFloat(Material mat, int propId, out float value)
     {
@@ -1465,7 +1490,7 @@ public static unsafe class AndroidEntry
     {
         if (cam.clearFlags == CameraClearFlags.Skybox)
         {
-            var sky = RenderSettings.skybox;
+            var sky = Skybox.Of(cam);
             if (sky != null)
             {
                 if (sky.HasProperty("_SkyTint")) return sky.GetColor("_SkyTint");
@@ -1761,8 +1786,173 @@ public static unsafe class AndroidEntry
         for (int i = 0; i < s_OpaqueDraws.Count; i++)
             ExecuteDrawEntry(s_OpaqueDraws[i], in camViewProj, screenWidth, screenHeight, modelBuf, colorBuf, outlineBuf, sdfBuf);
 
+        if (cam.clearFlags == CameraClearFlags.Skybox)
+            SubmitCameraSkybox(cam, modelBuf, colorBuf, outlineBuf, sdfBuf);
+
         for (int i = 0; i < s_TransparentDraws.Count; i++)
             ExecuteDrawEntry(s_TransparentDraws[i], in camViewProj, screenWidth, screenHeight, modelBuf, colorBuf, outlineBuf, sdfBuf);
+    }
+
+    static readonly float[] s_SkyboxCubeVerts = BuildSkyboxCubeVertices();
+    static readonly uint[] s_SkyboxCubeIndices = BuildSkyboxCubeIndices();
+
+    // 6 inward-facing unit cube faces: +Z(Front), -Z(Back), +X(Left), -X(Right), +Y(Up), -Y(Down).
+    static float[] BuildSkyboxCubeVertices()
+    {
+        var verts = new float[24 * VertexFloats];
+        void SetFace(int face,
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            float x2, float y2, float z2,
+            float x3, float y3, float z3)
+        {
+            void Put(int vi, float x, float y, float z, float u, float v)
+            {
+                int o = (face * 4 + vi) * VertexFloats;
+                verts[o] = x; verts[o + 1] = y; verts[o + 2] = z;
+                verts[o + 3] = x; verts[o + 4] = y; verts[o + 5] = z;
+                verts[o + 6] = u; verts[o + 7] = v;
+                verts[o + 8] = 1f; verts[o + 9] = 1f; verts[o + 10] = 1f; verts[o + 11] = 1f;
+            }
+            Put(0, x0, y0, z0, 0f, 0f);
+            Put(1, x1, y1, z1, 1f, 0f);
+            Put(2, x2, y2, z2, 1f, 1f);
+            Put(3, x3, y3, z3, 0f, 1f);
+        }
+        // Front (+Z)
+        SetFace(0, -1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f, 1f, -1f, 1f, 1f);
+        // Back (-Z)
+        SetFace(1, 1f, -1f, -1f, -1f, -1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f);
+        // Left (+X in Unity 6-sided skybox convention)
+        SetFace(2, 1f, -1f, 1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f);
+        // Right (-X)
+        SetFace(3, -1f, -1f, -1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f);
+        // Up (+Y)
+        SetFace(4, -1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, -1f, -1f, 1f, -1f);
+        // Down (-Y)
+        SetFace(5, -1f, -1f, -1f, 1f, -1f, -1f, 1f, -1f, 1f, -1f, -1f, 1f);
+        return verts;
+    }
+
+    static uint[] BuildSkyboxCubeIndices()
+    {
+        var idx = new uint[36];
+        for (int f = 0; f < 6; f++)
+        {
+            uint b = (uint)(f * 4);
+            int o = f * 6;
+            idx[o] = b; idx[o + 1] = b + 2; idx[o + 2] = b + 1;
+            idx[o + 3] = b; idx[o + 4] = b + 3; idx[o + 5] = b + 2;
+        }
+        return idx;
+    }
+
+    static void SubmitCameraSkybox(
+        Camera cam,
+        float* modelBuf,
+        float* colorBuf,
+        float* outlineBuf,
+        float* sdfBuf)
+    {
+        var sky = Skybox.Of(cam);
+        if (sky == null) return;
+        var kind = ShaderLab.ClassifySkyboxKind(sky);
+        if (kind == MobileSkyboxKind.None) return;
+
+        // Depth test LessEqual (4), depth write OFF, opaque blend, double-sided.
+        const ulong skyStateFlags = BlendOpaque | (4UL << StateDepthCompShift);
+        float scale = MathF.Max(1f, cam.nearClipPlane * 2f);
+        Vector3 camPos = cam.transform.position;
+
+        if (kind == MobileSkyboxKind.Procedural)
+        {
+            var model = Matrix4x4.TRS(camPos, Quaternion.identity, new Vector3(scale, scale, scale));
+            WriteMatrixColumnMajor(in model, modelBuf);
+
+            Color skyTint = TryGetMaterialColor(sky, s_PropSkyTint, out var st) ? st : new Color(0.5f, 0.5f, 0.5f, 1f);
+            Color groundCol = TryGetMaterialColor(sky, s_PropGroundColor, out var gc) ? gc : new Color(0.369f, 0.349f, 0.341f, 1f);
+            float exposure = TryGetMaterialFloat(sky, s_PropExposure, out var exp) ? exp : 1.3f;
+            float atm = TryGetMaterialFloat(sky, s_PropAtmosphereThickness, out var at) ? at : 1f;
+            float sunDisk = TryGetMaterialFloat(sky, s_PropSunDisk, out var sd) ? sd : 2f;
+            if (sky.IsKeywordEnabled("_SUNDISK_NONE")) sunDisk = 0f;
+            float sunSize = TryGetMaterialFloat(sky, s_PropSunSize, out var ss) ? ss : 0.04f;
+            float sunConv = TryGetMaterialFloat(sky, s_PropSunSizeConvergence, out var sc) ? sc : 5f;
+
+            var sun = RenderSettings.sun;
+            Vector3 toSun = new Vector3(0.32f, 0.76f, -0.56f).normalized;
+            float sunIntensity = 0f;
+            if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional)
+            {
+                toSun = (-sun.transform.forward).normalized;
+                sunIntensity = Math.Max(sun.intensity, 0f);
+            }
+
+            colorBuf[0] = skyTint.r; colorBuf[1] = skyTint.g; colorBuf[2] = skyTint.b; colorBuf[3] = exposure;
+            outlineBuf[0] = groundCol.r; outlineBuf[1] = groundCol.g; outlineBuf[2] = groundCol.b; outlineBuf[3] = atm;
+            sdfBuf[0] = sunDisk; sdfBuf[1] = sunConv; sdfBuf[2] = sunIntensity; sdfBuf[3] = 0f;
+            float* sunBuf = stackalloc float[4];
+            sunBuf[0] = toSun.x; sunBuf[1] = toSun.y; sunBuf[2] = toSun.z; sunBuf[3] = sunSize;
+
+            if (!s_SkyboxCubeUploaded)
+            {
+                s_SkyboxCubeUploaded = true;
+                fixed (float* vp = s_SkyboxCubeVerts)
+                fixed (uint* ip = s_SkyboxCubeIndices)
+                    NativeSubmitDrawPbr(SkyboxCubeMeshId, 0, 0, DrawModeSkyboxProcedural, skyStateFlags, vp, 24, ip, 36, modelBuf, colorBuf, outlineBuf, sdfBuf, sunBuf, null);
+            }
+            else
+            {
+                NativeSubmitDrawPbr(SkyboxCubeMeshId, 0, 0, DrawModeSkyboxProcedural, skyStateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, sunBuf, null);
+            }
+            return;
+        }
+
+        float rotDeg = TryGetMaterialFloat(sky, s_PropRotation, out var rd) ? rd : 0f;
+        var rotModel = Matrix4x4.TRS(camPos, Quaternion.Euler(0f, -rotDeg, 0f), new Vector3(scale, scale, scale));
+        WriteMatrixColumnMajor(in rotModel, modelBuf);
+
+        Color tint = TryGetMaterialColor(sky, s_PropTint, out var tc) ? tc : new Color(0.5f, 0.5f, 0.5f, 1f);
+        float texExposure = TryGetMaterialFloat(sky, s_PropExposure, out var te) ? te : 1f;
+        colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = 1f;
+        outlineBuf[0] = 0f; outlineBuf[1] = 0f; outlineBuf[2] = 0f; outlineBuf[3] = 0f;
+        sdfBuf[0] = texExposure; sdfBuf[1] = 0f; sdfBuf[2] = 0f; sdfBuf[3] = 0f;
+
+        if (kind == MobileSkyboxKind.SixSided)
+        {
+            uint* faceIdx = stackalloc uint[6];
+            faceIdx[0] = 0; faceIdx[1] = 2; faceIdx[2] = 1;
+            faceIdx[3] = 0; faceIdx[4] = 3; faceIdx[5] = 2;
+            fixed (float* allVerts = s_SkyboxCubeVerts)
+            {
+                for (int f = 0; f < 6; f++)
+                {
+                    var faceTex = TryGetMaterialTexture(sky, s_PropSkyFaceTex[f]);
+                    ulong faceTexId = faceTex != null ? TextureHandles.Of(faceTex) : 0UL;
+                    float* vPtr = allVerts + f * 4 * VertexFloats;
+                    NativeSubmitDraw(0, faceTexId, DrawModeSkyboxSixSided, skyStateFlags, vPtr, 4, faceIdx, 6, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+                }
+            }
+            return;
+        }
+
+        // Panoramic or Cubemap skybox: sample equirectangular/2D texture via direction-to-UV mode 8.
+        Texture? panoTex = kind == MobileSkyboxKind.Cubemap
+            ? (TryGetMaterialTexture(sky, s_PropTex) ?? TryGetMaterialTexture(sky, s_PropMainTex))
+            : (TryGetMaterialTexture(sky, s_PropMainTex) ?? TryGetMaterialTexture(sky, s_PropTex));
+        ulong panoTexId = panoTex != null ? TextureHandles.Of(panoTex) : 0UL;
+        if (panoTexId == 0) return;
+
+        if (!s_SkyboxCubeUploaded)
+        {
+            s_SkyboxCubeUploaded = true;
+            fixed (float* vp = s_SkyboxCubeVerts)
+            fixed (uint* ip = s_SkyboxCubeIndices)
+                NativeSubmitDraw(SkyboxCubeMeshId, panoTexId, DrawModeSkyboxPanoramic, skyStateFlags, vp, 24, ip, 36, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+        }
+        else
+        {
+            NativeSubmitDraw(SkyboxCubeMeshId, panoTexId, DrawModeSkyboxPanoramic, skyStateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+        }
     }
 
     static void AccumulateShadowCasterBounds(
@@ -2267,7 +2457,8 @@ public static unsafe class AndroidEntry
             out ulong stateFlags,
             out Color tint,
             out Color outlineCol,
-            out Vector4 sdfParams);
+            out Vector4 sdfParams,
+            isParticleOrTrail: true);
         if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
 
         WriteMatrixColumnMajor(in entry.Model, modelBuf);
@@ -2302,7 +2493,8 @@ public static unsafe class AndroidEntry
             out ulong stateFlags,
             out Color tint,
             out Color outlineCol,
-            out Vector4 sdfParams);
+            out Vector4 sdfParams,
+            isParticleOrTrail: true);
         if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
 
         WriteMatrixColumnMajor(in entry.Model, modelBuf);
@@ -2767,19 +2959,6 @@ public static unsafe class AndroidEntry
         sy = (cy * invW * 0.5f + 0.5f) * h;
     }
 
-    static ulong MapBlendFactors(int src, int dst)
-    {
-        // UnityEngine.Rendering.BlendMode: 0=Zero, 1=One, 2=DstColor, 3=SrcColor,
-        // 4=OneMinusDstColor, 5=SrcAlpha, 6=OneMinusSrcColor, 7=DstAlpha, 8=OneMinusDstAlpha, 10=OneMinusSrcAlpha
-        if (src == 1 && dst == 0) return BlendOpaque;
-        if (src == 1 && dst == 10) return BlendPremul;
-        if (src == 5 && dst == 1) return BlendAdditive;
-        if (src == 1 && dst == 1) return BlendPremulAdditive;
-        if (src == 2 && dst == 0) return BlendMultiply;
-        if (src == 4 && dst == 1) return BlendScreen;
-        return BlendAlpha;
-    }
-
     static void ResolveMaterialAndState(
         Material? mat,
         Texture? overrideTex,
@@ -2792,7 +2971,8 @@ public static unsafe class AndroidEntry
         out ulong stateFlags,
         out Color tint,
         out Color outlineCol,
-        out Vector4 sdfParams)
+        out Vector4 sdfParams,
+        bool isParticleOrTrail = false)
     {
         texId = 0;
         tint = baseTint;
@@ -2803,7 +2983,6 @@ public static unsafe class AndroidEntry
         string shaderName = shader?.name ?? "";
         var ps = shader != null ? shader.m_PassState : default;
         int queue = mat != null ? mat.renderQueue : defaultQueue;
-        bool isOpaqueQueue = queue <= 2500;
 
         // 1. Resolve albedo texture.
         Texture? tex = overrideTex;
@@ -2814,45 +2993,9 @@ public static unsafe class AndroidEntry
             if (tex == null) tex = mat.mainTexture;
         }
 
-        // 2. Resolve blend mode from parsed ShaderLab state, material properties, or shader family.
-        ulong blendMode;
-        if (ps.Parsed && ps.HasBlend)
-        {
-            if (ps.BlendFromProps && mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
-                blendMode = MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"));
-            else
-                blendMode = ps.BlendMode;
-        }
-        else if (shaderName.Contains("PMA Additive", StringComparison.OrdinalIgnoreCase)
-            || shaderName.Contains("SkeletonGraphic Additive", StringComparison.OrdinalIgnoreCase))
-        {
-            blendMode = BlendPremulAdditive;
-        }
-        else if (shaderName.Contains("Additive", StringComparison.OrdinalIgnoreCase))
-        {
-            blendMode = BlendAdditive;
-        }
-        else if (shaderName.Contains("Multiply", StringComparison.OrdinalIgnoreCase))
-        {
-            blendMode = BlendMultiply;
-        }
-        else if (shaderName.Contains("Screen", StringComparison.OrdinalIgnoreCase) && shaderName.Contains("Spine", StringComparison.OrdinalIgnoreCase))
-        {
-            blendMode = BlendScreen;
-        }
-        else if (shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase)
-            || shaderName.Contains("Premultiply", StringComparison.OrdinalIgnoreCase))
-        {
-            blendMode = BlendPremul;
-        }
-        else if (isOpaqueQueue && !isCanvas)
-        {
-            blendMode = BlendOpaque;
-        }
-        else
-        {
-            blendMode = BlendAlpha;
-        }
+        // 2. Resolve blend mode via shared mobile ShaderLab classifier (supports URP & Legacy Particles).
+        byte blendByte = ShaderLab.ResolveMobileBlendMode(shaderName, ps, mat, queue, isCanvas, isParticleOrTrail);
+        ulong blendMode = blendByte;
 
         // 3. Resolve shader draw mode and material tint.
         // Exclude TextMeshPro/Sprite (inline full-color sprite icons) and Bitmap shaders from SDF mode.
@@ -2932,7 +3075,12 @@ public static unsafe class AndroidEntry
             if (mat != null)
             {
                 Color mc = Color.white;
-                if (mat.HasProperty("_TintColor"))
+                bool isUrp = shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase);
+                if (isUrp && mat.HasProperty("_BaseColor"))
+                {
+                    mc = mat.GetColor("_BaseColor");
+                }
+                else if (mat.HasProperty("_TintColor"))
                 {
                     mc = mat.GetColor("_TintColor");
                     // Unity's Legacy/Mobile Particle shaders multiply _TintColor * 2.0.
@@ -2962,45 +3110,9 @@ public static unsafe class AndroidEntry
         if (tex != null) texId = TextureHandles.Of(tex);
 
         // 4. Resolve depth write, depth compare, color mask, and stencil state -> packed `stateFlags`.
-        bool depthWrite;
-        if (isOverlay)
-        {
-            depthWrite = false;
-        }
-        else if (ps.Parsed && ps.HasZWrite)
-        {
-            depthWrite = ps.ZWriteFromProp && mat != null && mat.HasProperty("_ZWrite")
-                ? mat.GetFloat("_ZWrite") > 0.5f
-                : ps.ZWrite;
-        }
-        else if (isCanvas)
-        {
-            depthWrite = false;
-        }
-        else
-        {
-            depthWrite = isOpaqueQueue;
-        }
-
-        ulong depthComp;
-        if (isOverlay)
-        {
-            depthComp = 8UL; // Always
-        }
-        else if (ps.Parsed && (ps.ZTest != 0 || ps.ZTestFromProp))
-        {
-            depthComp = ps.ZTestFromProp && mat != null && mat.HasProperty("_ZTest")
-                ? (ulong)Math.Clamp((int)mat.GetFloat("_ZTest"), 1, 8)
-                : (ps.ZTest != 0 ? (ulong)ps.ZTest : 4UL);
-        }
-        else if (isCanvas)
-        {
-            depthComp = 4UL; // LessEqual (allows DepthMask quads in ScreenSpaceCamera passes!)
-        }
-        else
-        {
-            depthComp = 4UL; // LessEqual
-        }
+        var (depthWrite, depthCompByte) = ShaderLab.ResolveMobileDepthState(
+            ps, mat, queue, blendByte, isOverlay, isCanvas, isParticleOrTrail);
+        ulong depthComp = depthCompByte;
 
         bool colorWriteOff = ps.Parsed && ps.ColorMaskZero;
         if (!colorWriteOff && mat != null && mat.HasProperty("_ColorMask") && mat.GetFloat("_ColorMask") == 0f)

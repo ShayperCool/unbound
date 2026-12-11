@@ -545,6 +545,8 @@ struct PackedTextureMeta {
     aniso_level: i32,
     readable: bool,
     alpha_is_transparency: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_cubemap: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sprites: Vec<PackedSpriteMeta>,
 }
@@ -3365,6 +3367,11 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
             }
         }
     }
+    let is_cubemap = meta
+        .get("TextureImporter")
+        .and_then(|imp| imp.get("textureShape"))
+        .and_then(|v| v.as_i64())
+        == Some(2);
     Some(PackedTextureMeta {
         srgb: settings.srgb,
         filter_mode: settings.filter as i32,
@@ -3375,6 +3382,7 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
         readable: settings.is_readable,
         alpha_is_transparency: settings.alpha_is_transparency
             && settings.format_alpha != Some(false),
+        is_cubemap,
         sprites,
     })
 }

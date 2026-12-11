@@ -7,6 +7,15 @@ using UnityEngine.Rendering;
 
 namespace Unbound.Runtime
 {
+    internal enum MobileSkyboxKind : byte
+    {
+        None = 0,
+        Procedural = 1,
+        SixSided = 2,
+        Panoramic = 3,
+        Cubemap = 4,
+    }
+
     /// <summary>Compact first-pass ShaderLab render state parsed once per imported shader
     /// (zero per-frame parsing on mobile/standalone renderers).</summary>
     internal struct ShaderPassState
@@ -302,6 +311,192 @@ namespace Unbound.Runtime
                 || shaderName.Equals("VertexLit", StringComparison.OrdinalIgnoreCase)
                 || shaderName.StartsWith("Bumped ", StringComparison.OrdinalIgnoreCase)
                 || shaderName.Contains("Simple Lit", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Maps Unity <c>BlendMode</c> src/dst enum integers to compact mobile blend codes
+        /// (<c>0=Alpha, 1=Opaque, 2=Premul, 3=Additive, 4=PremulAdditive, 5=Multiply, 6=Screen</c>).</summary>
+        internal static byte MapBlendFactors(int src, int dst)
+        {
+            if (src == 1 && dst == 0) return 1;  // Opaque
+            if (src == 1 && dst == 10) return 2; // Premul
+            if (src == 5 && dst == 1) return 3;  // Additive
+            if (src == 1 && dst == 1) return 4;  // PremulAdditive
+            if (src == 2 && dst == 0) return 5;  // Multiply
+            if (src == 4 && dst == 1) return 6;  // Screen
+            return 0;                            // Alpha
+        }
+
+        /// <summary>Resolves the mobile GPU blend mode for a draw from ShaderLab pass state,
+        /// URP/Built-in material blend properties (<c>_SrcBlend</c>/<c>_DstBlend</c>/<c>_Blend</c>/<c>_Surface</c>),
+        /// and shader family conventions.</summary>
+        internal static byte ResolveMobileBlendMode(
+            string shaderName,
+            ShaderPassState ps,
+            Material mat,
+            int queue,
+            bool isCanvas,
+            bool isParticleOrTrail,
+            bool forceAlphaFallback = false)
+        {
+            bool isOpaqueQueue = queue <= 2500;
+            bool urpTransparent = mat != null
+                && ((mat.HasProperty("_Surface") && mat.GetFloat("_Surface") >= 0.5f)
+                    || mat.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT"));
+
+            if (ps.Parsed && ps.HasBlend
+                && (!ps.BlendFromProps || (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))))
+            {
+                return ps.BlendFromProps
+                    ? MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"))
+                    : ps.BlendMode;
+            }
+
+            bool isTransparentPass = !isOpaqueQueue || urpTransparent || isParticleOrTrail || forceAlphaFallback;
+            if (isTransparentPass && mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
+            {
+                int src = (int)mat.GetFloat("_SrcBlend");
+                int dst = (int)mat.GetFloat("_DstBlend");
+                // Ignore default opaque (1,0) on transparent particle/URP materials if _Blend or keywords specify blending.
+                if (!(src == 1 && dst == 0 && (urpTransparent || isParticleOrTrail)))
+                    return MapBlendFactors(src, dst);
+            }
+
+            if (isTransparentPass && mat != null && mat.HasProperty("_Blend"))
+            {
+                int urpBlend = (int)mat.GetFloat("_Blend");
+                // URP Surface/Particles _Blend: 0=Alpha, 1=Premultiply, 2=Additive, 3=Multiply
+                if (urpBlend == 1) return 2;
+                if (urpBlend == 2) return 3;
+                if (urpBlend == 3) return 5;
+            }
+
+            if (shaderName.IndexOf("PMA Additive", StringComparison.OrdinalIgnoreCase) >= 0
+                || shaderName.IndexOf("SkeletonGraphic Additive", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return 4; // PremulAdditive
+            }
+            if (shaderName.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0)
+                return 3; // Additive
+            if (shaderName.IndexOf("Multiply", StringComparison.OrdinalIgnoreCase) >= 0)
+                return 5; // Multiply
+            if (shaderName.IndexOf("Screen", StringComparison.OrdinalIgnoreCase) >= 0
+                && shaderName.IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return 6; // Screen
+            }
+            if (shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.IndexOf("Premultiply", StringComparison.OrdinalIgnoreCase) >= 0
+                || shaderName.IndexOf("PMA", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                bool straight = shaderName.IndexOf("Straight", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (mat != null && mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
+                    || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
+                return straight ? (byte)0 : (byte)2;
+            }
+            if (isOpaqueQueue && !urpTransparent && !isCanvas && !forceAlphaFallback && !isParticleOrTrail)
+                return 1; // Opaque
+            return 0; // Alpha
+        }
+
+        /// <summary>Resolves mobile depth-write and Unity <c>CompareFunction</c> depth-test state.
+        /// Guarantees 3D transparent <c>ParticleSystem</c>, <c>TrailRenderer</c>, and <c>LineRenderer</c>
+        /// draws depth-test against opaque 3D geometry (<c>LessEqual</c>) without writing depth.</summary>
+        internal static (bool DepthWrite, byte DepthComp) ResolveMobileDepthState(
+            ShaderPassState ps,
+            Material mat,
+            int queue,
+            byte blendMode,
+            bool isOverlay,
+            bool isCanvas,
+            bool isParticleOrTrail)
+        {
+            if (isOverlay)
+                return (false, 8); // Always
+
+            bool isOpaque = queue <= 2500 && blendMode == 1;
+            bool depthWrite;
+            if (isParticleOrTrail)
+            {
+                if (!isOpaque)
+                {
+                    depthWrite = false;
+                }
+                else if (ps.Parsed && ps.HasZWrite)
+                {
+                    depthWrite = ps.ZWriteFromProp && mat != null && mat.HasProperty("_ZWrite")
+                        ? mat.GetFloat("_ZWrite") > 0.5f
+                        : ps.ZWrite;
+                }
+                else if (mat != null && mat.HasProperty("_ZWrite"))
+                {
+                    depthWrite = mat.GetFloat("_ZWrite") > 0.5f;
+                }
+                else
+                {
+                    depthWrite = true;
+                }
+            }
+            else if (ps.Parsed && ps.HasZWrite)
+            {
+                depthWrite = ps.ZWriteFromProp && mat != null && mat.HasProperty("_ZWrite")
+                    ? mat.GetFloat("_ZWrite") > 0.5f
+                    : ps.ZWrite;
+            }
+            else if (isCanvas)
+            {
+                depthWrite = false;
+            }
+            else if (mat != null && mat.HasProperty("_ZWrite") && !isOpaque)
+            {
+                depthWrite = mat.GetFloat("_ZWrite") > 0.5f;
+            }
+            else
+            {
+                depthWrite = isOpaque;
+            }
+
+            byte depthComp;
+            if (ps.Parsed && (ps.ZTest != 0 || ps.ZTestFromProp))
+            {
+                depthComp = ps.ZTestFromProp && mat != null && mat.HasProperty("_ZTest")
+                    ? (byte)Math.Clamp((int)mat.GetFloat("_ZTest"), 1, 8)
+                    : (ps.ZTest != 0 ? ps.ZTest : (byte)4);
+            }
+            else
+            {
+                depthComp = 4; // LessEqual
+            }
+
+            return (depthWrite, depthComp);
+        }
+
+        /// <summary>Classifies a Unity skybox material for mobile skybox rendering.</summary>
+        internal static MobileSkyboxKind ClassifySkyboxKind(Material skyMaterial)
+        {
+            if (skyMaterial == null) return MobileSkyboxKind.None;
+            string name = skyMaterial.shader?.name ?? "";
+            if (name.Equals("Skybox/Procedural", StringComparison.OrdinalIgnoreCase))
+                return MobileSkyboxKind.Procedural;
+            if (name.Equals("Skybox/6 Sided", StringComparison.OrdinalIgnoreCase))
+                return MobileSkyboxKind.SixSided;
+            if (name.Equals("Skybox/Panoramic", StringComparison.OrdinalIgnoreCase))
+                return MobileSkyboxKind.Panoramic;
+            if (name.Equals("Skybox/Cubemap", StringComparison.OrdinalIgnoreCase))
+                return MobileSkyboxKind.Cubemap;
+            if (name.IndexOf("Skybox", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (skyMaterial.HasProperty("_FrontTex")) return MobileSkyboxKind.SixSided;
+                if (skyMaterial.HasProperty("_Tex")) return MobileSkyboxKind.Cubemap;
+                if (skyMaterial.HasProperty("_MainTex")) return MobileSkyboxKind.Panoramic;
+                return MobileSkyboxKind.Procedural;
+            }
+            if (skyMaterial.HasProperty("_FrontTex") && skyMaterial.HasProperty("_BackTex"))
+                return MobileSkyboxKind.SixSided;
+            if (skyMaterial.HasProperty("_SkyTint") && skyMaterial.HasProperty("_GroundColor"))
+                return MobileSkyboxKind.Procedural;
+            if (skyMaterial.HasProperty("_Tex"))
+                return MobileSkyboxKind.Cubemap;
+            return MobileSkyboxKind.None;
         }
 
         static byte ParseCompareFunction(string name)

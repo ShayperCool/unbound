@@ -33,11 +33,14 @@ struct DrawUniforms {
     model: mat4x4<f32>,
     color: vec4<f32>,
     outline_color: vec4<f32>,
-    // x = mode (0=Lit3D, 1=Unlit2D, 2=TmpSdf, 3=AlphaFont, 4=Premul2D, 5=PackedUi)
+    // x = mode (0=Lit3D, 1=Unlit2D, 2=TmpSdf, 3=AlphaFont, 4=Premul2D, 5=PackedUi,
+    //           6=SkyboxProcedural, 7=Skybox6Sided, 8=SkyboxPanoramic)
     // mode 2 (TmpSdf): y = sdf_dilate, z = sdf_outline_width, w = sdf_softness
     // mode 1 (Unlit2D): w > 0.5 disables alpha discard (for Blend Off opaque shaders)
     // mode 4 (Premul2D): y > 0.5 premultiplies straight-alpha texture sample in shader
     // mode 5 (PackedUi): y = shiny_location, z = shiny_width, w = shiny_brightness
+    // mode 6 (SkyboxProcedural): y = sun_disk_mode, z = sun_convergence, w = sun_intensity
+    // mode 7/8 (Skybox6Sided/Panoramic): y = exposure
     params: vec4<f32>,
     // [x_min, y_min, x_max, y_max] in Unity bottom-left screen pixels
     clip_rect: vec4<f32>,
@@ -100,16 +103,24 @@ fn unpack_vec2_4096(val: f32) -> vec2<f32> {
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     var out: VsOut;
-    out.clip_pos = u.mvp * vec4<f32>(v.pos, 1.0);
     let mode = i32(u.params.x + 0.5);
-    if (mode == 5) {
-        // Unpack 4096-packed (u, v) from uv.x and normalized effect coord from uv.y.
-        out.uv = unpack_vec2_4096(v.uv.x);
-        let packed_extra = unpack_vec2_4096(v.uv.y);
-        out.world_normal = vec3<f32>(packed_extra.x, packed_extra.y, 1.0);
-    } else {
-        out.world_normal = (u.model * vec4<f32>(v.normal, 0.0)).xyz;
+    let clip = u.mvp * vec4<f32>(v.pos, 1.0);
+    if (mode >= 6 && mode <= 8) {
+        // Push skybox to the far depth plane (z/w ~= 1.0) so it renders behind all opaque geometry.
+        out.clip_pos = vec4<f32>(clip.xy, clip.w * 0.999999, clip.w);
+        out.world_normal = v.pos;
         out.uv = v.uv;
+    } else {
+        out.clip_pos = clip;
+        if (mode == 5) {
+            // Unpack 4096-packed (u, v) from uv.x and normalized effect coord from uv.y.
+            out.uv = unpack_vec2_4096(v.uv.x);
+            let packed_extra = unpack_vec2_4096(v.uv.y);
+            out.world_normal = vec3<f32>(packed_extra.x, packed_extra.y, 1.0);
+        } else {
+            out.world_normal = (u.model * vec4<f32>(v.normal, 0.0)).xyz;
+            out.uv = v.uv;
+        }
     }
     let tint_rgb = maybe_linear(v.vcolor.rgb * u.color.rgb, u.screen_info.z);
     out.color = vec4<f32>(tint_rgb, v.vcolor.a * u.color.a);
@@ -128,6 +139,54 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let sample = textureSample(tex_albedo, samp_albedo, in.uv);
     let mode = i32(u.params.x + 0.5);
+
+    if (mode == 6) {
+        // Procedural Skybox: u.color.rgb = _SkyTint (gamma), u.color.a = _Exposure,
+        // u.outline_color.rgb = _GroundColor (gamma), u.outline_color.a = _AtmosphereThickness,
+        // u.pbr_extra = [sun_dir.xyz, sun_size], u.params.yzw = [sun_disk_mode, sun_conv, sun_intensity].
+        let dir = normalize(in.world_normal);
+        let sky_tint = maybe_linear(u.color.rgb, u.screen_info.z);
+        let ground_col = maybe_linear(u.outline_color.rgb, u.screen_info.z);
+        let exposure = max(u.color.a, 0.0);
+        let atm = clamp(u.outline_color.a, 0.0, 5.0);
+        let up = clamp(dir.y, 0.0, 1.0);
+        let horizon_pow = mix(3.6, 1.25, clamp(atm * 0.35, 0.0, 1.0));
+        let horizon = pow(1.0 - up, horizon_pow);
+        let zenith = sky_tint * mix(0.28, 0.95, clamp(atm * 0.6, 0.0, 1.0));
+        let haze = mix(sky_tint * 1.25, vec3<f32>(0.78, 0.84, 0.92) * (0.45 + sky_tint), clamp(atm * 0.45, 0.0, 1.0));
+        var sky = mix(zenith, haze, horizon);
+        let sky_blend = smoothstep(-0.06, 0.02, dir.y);
+        var col = mix(ground_col, sky, sky_blend);
+        if (u.params.y > 0.5 && u.params.w > 0.001 && dir.y > -0.05) {
+            let sun_len = length(u.pbr_extra.xyz);
+            let sun_dir = select(vec3<f32>(0.0, 0.6, -0.8), u.pbr_extra.xyz / sun_len, sun_len > 1e-4);
+            let cos_theta = dot(dir, sun_dir);
+            let sun_size = clamp(u.pbr_extra.w, 0.004, 0.4);
+            let mie = pow(max(cos_theta, 0.0), 12.0) * 0.25 * clamp(atm, 0.2, 2.5);
+            let disk_edge = 1.0 - sun_size * sun_size * 0.85;
+            let disk_t = clamp((cos_theta - (disk_edge - sun_size * 0.35)) / max(sun_size * 0.35, 1e-4), 0.0, 1.0);
+            let disk = pow(disk_t, max(u.params.z, 1.0));
+            let sun_col = vec3<f32>(1.0, 0.96, 0.88) * u.params.w;
+            col = col + sun_col * (mie + disk * 4.0) * sky_blend;
+        }
+        return vec4<f32>(col * exposure, 1.0);
+    }
+
+    if (mode == 7) {
+        // 6-Sided Skybox face: _Tint * 2.0 * _Exposure.
+        let out_rgb = sample.rgb * in.color.rgb * (2.0 * max(u.params.y, 0.0));
+        return vec4<f32>(out_rgb, 1.0);
+    }
+
+    if (mode == 8) {
+        // Panoramic / equirectangular Cubemap Skybox.
+        let d = normalize(in.world_normal);
+        let pu = atan2(d.x, d.z) * 0.15915494 + 0.5;
+        let pv = asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5;
+        let pano = textureSampleLevel(tex_albedo, samp_albedo, vec2<f32>(pu, pv), 0.0);
+        let out_rgb = pano.rgb * in.color.rgb * (2.0 * max(u.params.y, 0.0));
+        return vec4<f32>(out_rgb, 1.0);
+    }
 
     if (mode == 2) {
         // TextMeshPro SDF text rendering (atlas stored in alpha channel).

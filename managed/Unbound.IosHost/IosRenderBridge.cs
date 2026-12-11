@@ -48,7 +48,9 @@ namespace Unbound.IosHost
         public int Width;
         public int Height;
         public bool Srgb;
+        public bool IsCubemap;
         public Texture2D ManagedTexture;
+        public Cubemap ManagedCubemap;
     }
 
     internal sealed class PackedMeshInfo
@@ -102,6 +104,9 @@ namespace Unbound.IosHost
         const uint DrawModeAlphaFont = 3;
         const uint DrawModePremul2D = 4;
         const uint DrawModePackedUi = 5;
+        const uint DrawModeSkyboxProcedural = 6;
+        const uint DrawModeSkyboxSixSided = 7;
+        const uint DrawModeSkyboxPanoramic = 8;
 
         const ulong BlendAlpha = 0;
         const ulong BlendOpaque = 1;
@@ -243,6 +248,12 @@ namespace Unbound.IosHost
         static uint s_NextNativeTexId = 10;
         static uint s_SpriteQuadMeshId;
         static Mesh s_SpriteQuadMesh;
+        static uint s_SkyboxCubeMeshId;
+        static readonly uint[] s_SkyboxFaceMeshIds = new uint[6];
+        static readonly string[] s_SkyFacePropNames =
+        {
+            "_FrontTex", "_BackTex", "_LeftTex", "_RightTex", "_UpTex", "_DownTex"
+        };
 
         // Transient dynamic mesh ID pool (100..999) reused every frame for particles, trails, and lines.
         const uint DynamicMeshIdBase = 100;
@@ -326,6 +337,8 @@ namespace Unbound.IosHost
             s_BuiltinPrimitiveMeshes.Clear();
             s_SpriteQuadMeshId = 0;
             s_SpriteQuadMesh = null;
+            s_SkyboxCubeMeshId = 0;
+            Array.Clear(s_SkyboxFaceMeshIds, 0, s_SkyboxFaceMeshIds.Length);
             s_LoggedSceneDraws = false;
         }
 
@@ -357,6 +370,7 @@ namespace Unbound.IosHost
                             Width = v.TryGetProperty("width", out var w) && w.TryGetInt32(out var wi) ? wi : 1,
                             Height = v.TryGetProperty("height", out var h) && h.TryGetInt32(out var hi) ? hi : 1,
                             Srgb = !v.TryGetProperty("srgb", out var sr) || sr.GetBoolean(),
+                            IsCubemap = v.TryGetProperty("is_cubemap", out var ic) && ic.ValueKind == JsonValueKind.True,
                         };
                     }
                 }
@@ -496,7 +510,15 @@ namespace Unbound.IosHost
             Ensure("Legacy Shaders/Diffuse", 2000);
             Ensure("Universal Render Pipeline/Lit", 2000);
             Ensure("Universal Render Pipeline/Simple Lit", 2000);
+            Ensure("Universal Render Pipeline/Complex Lit", 2000);
             Ensure("Universal Render Pipeline/Unlit", 2000);
+            Ensure("Universal Render Pipeline/Particles/Unlit", 3000);
+            Ensure("Universal Render Pipeline/Particles/Lit", 3000);
+            Ensure("Universal Render Pipeline/Particles/Simple Lit", 3000);
+            Ensure("Skybox/Procedural", 1000);
+            Ensure("Skybox/6 Sided", 1000);
+            Ensure("Skybox/Cubemap", 1000);
+            Ensure("Skybox/Panoramic", 1000);
         }
 
         internal static Mesh ResolveMesh(string guid, long fileId)
@@ -573,6 +595,25 @@ namespace Unbound.IosHost
                     result.Add((4300000, fallback));
             }
             return result;
+        }
+
+        internal static bool IsPackedCubemap(string guid)
+            => !string.IsNullOrEmpty(guid)
+                && s_TexturesByGuid.TryGetValue(guid, out var info)
+                && info.IsCubemap;
+
+        internal static Cubemap ResolveCubemap(string guid)
+        {
+            if (string.IsNullOrEmpty(guid) || !s_TexturesByGuid.TryGetValue(guid, out var info))
+                return null;
+            if (info.ManagedCubemap == null)
+            {
+                var cube = new Cubemap(Math.Max(1, Math.Min(info.Width, info.Height)), TextureFormat.RGBA32, mipChain: false);
+                cube.name = info.Name;
+                info.ManagedCubemap = cube;
+                s_PackedTexPathsByInstanceId[cube.GetInstanceID()] = info.PackPath;
+            }
+            return info.ManagedCubemap;
         }
 
         internal static Texture2D ResolveTexture(string guid)
@@ -1150,6 +1191,8 @@ namespace Unbound.IosHost
             int drawCount = 0;
             for (int i = 0; i < s_OpaqueDraws.Count; i++)
                 EmitDrawEntry(s_OpaqueDraws[i], in camViewProj, screenWidth, screenHeight, ref drawCount);
+            if (cam.clearFlags == CameraClearFlags.Skybox)
+                EmitCameraSkybox(cam, ref drawCount);
             for (int i = 0; i < s_TransparentDraws.Count; i++)
                 EmitDrawEntry(s_TransparentDraws[i], in camViewProj, screenWidth, screenHeight, ref drawCount);
 
@@ -1448,6 +1491,176 @@ namespace Unbound.IosHost
                 s_DirtyMeshesThisFrame.Add(mesh);
         }
 
+        static void EnsureSkyboxMeshesUploaded()
+        {
+            if (s_SkyboxCubeMeshId != 0) return;
+
+            var allVerts = new IosVertex[24];
+            var allIdx = new uint[36];
+            void SetFace(int face,
+                float x0, float y0, float z0,
+                float x1, float y1, float z1,
+                float x2, float y2, float z2,
+                float x3, float y3, float z3)
+            {
+                void Put(int vi, float x, float y, float z, float u, float v)
+                {
+                    allVerts[face * 4 + vi] = new IosVertex
+                    {
+                        Px = x, Py = y, Pz = z,
+                        Nx = x, Ny = y, Nz = z,
+                        U = u, V = v,
+                        Cr = 1f, Cg = 1f, Cb = 1f, Ca = 1f,
+                    };
+                }
+                Put(0, x0, y0, z0, 0f, 0f);
+                Put(1, x1, y1, z1, 1f, 0f);
+                Put(2, x2, y2, z2, 1f, 1f);
+                Put(3, x3, y3, z3, 0f, 1f);
+
+                uint b = (uint)(face * 4);
+                int o = face * 6;
+                allIdx[o] = b; allIdx[o + 1] = b + 2; allIdx[o + 2] = b + 1;
+                allIdx[o + 3] = b; allIdx[o + 4] = b + 3; allIdx[o + 5] = b + 2;
+            }
+            SetFace(0, -1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f, 1f, -1f, 1f, 1f);
+            SetFace(1, 1f, -1f, -1f, -1f, -1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f);
+            SetFace(2, 1f, -1f, 1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f);
+            SetFace(3, -1f, -1f, -1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f);
+            SetFace(4, -1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, -1f, -1f, 1f, -1f);
+            SetFace(5, -1f, -1f, -1f, 1f, -1f, -1f, 1f, -1f, 1f, -1f, -1f, 1f);
+
+            s_SkyboxCubeMeshId = s_NextNativeMeshId++;
+            fixed (IosVertex* vp = allVerts)
+            fixed (uint* ip = allIdx)
+                unbound_ios_gfx_upload_mesh(s_SkyboxCubeMeshId, vp, 24, ip, 36);
+
+            uint* faceIdx = stackalloc uint[6];
+            faceIdx[0] = 0; faceIdx[1] = 2; faceIdx[2] = 1;
+            faceIdx[3] = 0; faceIdx[4] = 3; faceIdx[5] = 2;
+            fixed (IosVertex* allPtr = allVerts)
+            {
+                for (int f = 0; f < 6; f++)
+                {
+                    uint fid = s_NextNativeMeshId++;
+                    unbound_ios_gfx_upload_mesh(fid, allPtr + f * 4, 4, faceIdx, 6);
+                    s_SkyboxFaceMeshIds[f] = fid;
+                }
+            }
+        }
+
+        static void EmitCameraSkybox(Camera cam, ref int drawCount)
+        {
+            var sky = Skybox.Of(cam);
+            if (sky == null) return;
+            var kind = ShaderLab.ClassifySkyboxKind(sky);
+            if (kind == MobileSkyboxKind.None) return;
+
+            EnsureSkyboxMeshesUploaded();
+            const ulong skyFlags = BlendOpaque | (4UL << StateDepthCompShift) | StateDoubleSided;
+            float scale = MathF.Max(1f, cam.nearClipPlane * 2f);
+            var camPos = cam.transform.position;
+
+            if (kind == MobileSkyboxKind.Procedural)
+            {
+                var model = Matrix4x4.TRS(camPos, Quaternion.identity, new Vector3(scale, scale, scale));
+                var skyTint = sky.HasProperty("_SkyTint") ? sky.GetColor("_SkyTint") : new Color(0.5f, 0.5f, 0.5f, 1f);
+                var groundCol = sky.HasProperty("_GroundColor") ? sky.GetColor("_GroundColor") : new Color(0.369f, 0.349f, 0.341f, 1f);
+                float exposure = sky.HasProperty("_Exposure") ? sky.GetFloat("_Exposure") : 1.3f;
+                float atm = sky.HasProperty("_AtmosphereThickness") ? sky.GetFloat("_AtmosphereThickness") : 1f;
+                float sunDisk = sky.HasProperty("_SunDisk") ? sky.GetFloat("_SunDisk") : 2f;
+                if (sky.IsKeywordEnabled("_SUNDISK_NONE")) sunDisk = 0f;
+                float sunSize = sky.HasProperty("_SunSize") ? sky.GetFloat("_SunSize") : 0.04f;
+                float sunConv = sky.HasProperty("_SunSizeConvergence") ? sky.GetFloat("_SunSizeConvergence") : 5f;
+
+                var sun = RenderSettings.sun;
+                Vector3 toSun = new Vector3(0.32f, 0.76f, -0.56f).normalized;
+                float sunIntensity = 0f;
+                if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional)
+                {
+                    toSun = (-sun.transform.forward).normalized;
+                    sunIntensity = Math.Max(sun.intensity, 0f);
+                }
+
+                EnsureDrawCapacity(drawCount + 1);
+                ref var item = ref s_DrawBuf[drawCount++];
+                WriteDrawItem(
+                    ref item,
+                    in model,
+                    new Color(skyTint.r, skyTint.g, skyTint.b, exposure),
+                    new Color(groundCol.r, groundCol.g, groundCol.b, atm),
+                    new Vector4(toSun.x, toSun.y, toSun.z, sunSize),
+                    DrawModeSkyboxProcedural,
+                    new Vector4(0f, sunDisk, sunConv, sunIntensity),
+                    s_SkyboxCubeMeshId,
+                    0u,
+                    skyFlags,
+                    hasClip: false,
+                    0f, 0f, 0f, 0f);
+                return;
+            }
+
+            float rotDeg = sky.HasProperty("_Rotation") ? sky.GetFloat("_Rotation") : 0f;
+            var rotModel = Matrix4x4.TRS(camPos, Quaternion.Euler(0f, -rotDeg, 0f), new Vector3(scale, scale, scale));
+            var tint = sky.HasProperty("_Tint") ? sky.GetColor("_Tint") : new Color(0.5f, 0.5f, 0.5f, 1f);
+            float texExposure = sky.HasProperty("_Exposure") ? sky.GetFloat("_Exposure") : 1f;
+
+            if (kind == MobileSkyboxKind.SixSided)
+            {
+                for (int f = 0; f < 6; f++)
+                {
+                    Texture faceTex = sky.HasProperty(s_SkyFacePropNames[f]) ? sky.GetTexture(s_SkyFacePropNames[f]) : null;
+                    uint faceTexId = faceTex != null ? EnsureTextureUploaded(faceTex) : 0u;
+                    EnsureDrawCapacity(drawCount + 1);
+                    ref var item = ref s_DrawBuf[drawCount++];
+                    WriteDrawItem(
+                        ref item,
+                        in rotModel,
+                        new Color(tint.r, tint.g, tint.b, 1f),
+                        Color.clear,
+                        new Vector4(1f, 1f, 0f, 0f),
+                        DrawModeSkyboxSixSided,
+                        new Vector4(0f, texExposure, 0f, 0f),
+                        s_SkyboxFaceMeshIds[f],
+                        faceTexId,
+                        skyFlags,
+                        hasClip: false,
+                        0f, 0f, 0f, 0f);
+                }
+                return;
+            }
+
+            Texture panoTex = null;
+            if (kind == MobileSkyboxKind.Cubemap)
+            {
+                if (sky.HasProperty("_Tex")) panoTex = sky.GetTexture("_Tex");
+                if (panoTex == null && sky.HasProperty("_MainTex")) panoTex = sky.GetTexture("_MainTex");
+            }
+            else
+            {
+                if (sky.HasProperty("_MainTex")) panoTex = sky.GetTexture("_MainTex");
+                if (panoTex == null && sky.HasProperty("_Tex")) panoTex = sky.GetTexture("_Tex");
+            }
+            uint panoTexId = panoTex != null ? EnsureTextureUploaded(panoTex) : 0u;
+            if (panoTexId == 0u) return;
+
+            EnsureDrawCapacity(drawCount + 1);
+            ref var panoItem = ref s_DrawBuf[drawCount++];
+            WriteDrawItem(
+                ref panoItem,
+                in rotModel,
+                new Color(tint.r, tint.g, tint.b, 1f),
+                Color.clear,
+                new Vector4(1f, 1f, 0f, 0f),
+                DrawModeSkyboxPanoramic,
+                new Vector4(0f, texExposure, 0f, 0f),
+                s_SkyboxCubeMeshId,
+                panoTexId,
+                skyFlags,
+                hasClip: false,
+                0f, 0f, 0f, 0f);
+        }
+
         static void EmitParticleDraw(ParticleSystemRenderer.Geometry geom, Material mat, ref int drawCount)
         {
             uint meshId = UploadDynamicParticleGeometry(geom);
@@ -1455,7 +1668,7 @@ namespace Unbound.IosHost
 
             ResolveMaterialAndState(
                 mat,
-                overrideTex: null,
+                overrideTex: geom.Texture,
                 Color.white,
                 isOverlay: false,
                 isCanvas: false,
@@ -1465,7 +1678,8 @@ namespace Unbound.IosHost
                 out ulong stateFlags,
                 out Color tint,
                 out Color outOrEmis,
-                out Vector4 modeParams);
+                out Vector4 modeParams,
+                isParticleOrTrail: true);
 
             var identity = Matrix4x4.identity;
             EnsureDrawCapacity(drawCount + 1);
@@ -1502,7 +1716,8 @@ namespace Unbound.IosHost
                 out ulong stateFlags,
                 out Color tint,
                 out Color outOrEmis,
-                out Vector4 modeParams);
+                out Vector4 modeParams,
+                isParticleOrTrail: true);
 
             var identity = Matrix4x4.identity;
             EnsureDrawCapacity(drawCount + 1);
@@ -1844,19 +2059,6 @@ namespace Unbound.IosHost
             sy = (cy * invW * 0.5f + 0.5f) * h;
         }
 
-        static ulong MapBlendFactors(int src, int dst)
-        {
-            // UnityEngine.Rendering.BlendMode: 0=Zero, 1=One, 2=DstColor, 3=SrcColor,
-            // 4=OneMinusDstColor, 5=SrcAlpha, 6=OneMinusSrcColor, 7=DstAlpha, 8=OneMinusDstAlpha, 10=OneMinusSrcAlpha
-            if (src == 1 && dst == 0) return BlendOpaque;
-            if (src == 1 && dst == 10) return BlendPremul;
-            if (src == 5 && dst == 1) return BlendAdditive;
-            if (src == 1 && dst == 1) return BlendPremulAdditive;
-            if (src == 2 && dst == 0) return BlendMultiply;
-            if (src == 4 && dst == 1) return BlendScreen;
-            return BlendAlpha;
-        }
-
         static void ResolveMaterialAndState(
             Material mat,
             Texture overrideTex,
@@ -1869,7 +2071,8 @@ namespace Unbound.IosHost
             out ulong stateFlags,
             out Color tint,
             out Color outOrEmis,
-            out Vector4 modeParams)
+            out Vector4 modeParams,
+            bool isParticleOrTrail = false)
         {
             texId = 0;
             tint = baseTint;
@@ -1894,54 +2097,11 @@ namespace Unbound.IosHost
                 if (tex == null) tex = mat.mainTexture;
             }
 
-            // 2. Resolve blend mode from parsed ShaderLab pass state, material properties, or shader family.
-            ulong blendMode;
-            if (ps.Parsed && ps.HasBlend
-                && (!ps.BlendFromProps || (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))))
-            {
-                blendMode = ps.BlendFromProps
-                    ? MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"))
-                    : ps.BlendMode;
-            }
-            else if (mat != null && mat.HasProperty("_SrcBlend") && mat.HasProperty("_DstBlend"))
-            {
-                blendMode = MapBlendFactors((int)mat.GetFloat("_SrcBlend"), (int)mat.GetFloat("_DstBlend"));
-            }
-            else if (shaderName.IndexOf("PMA Additive", StringComparison.OrdinalIgnoreCase) >= 0
-                || shaderName.IndexOf("SkeletonGraphic Additive", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendPremulAdditive;
-            }
-            else if (shaderName.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendAdditive;
-            }
-            else if (shaderName.IndexOf("Multiply", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendMultiply;
-            }
-            else if (shaderName.IndexOf("Screen", StringComparison.OrdinalIgnoreCase) >= 0
-                && shaderName.IndexOf("Spine", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                blendMode = BlendScreen;
-            }
-            else if (shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase)
-                || shaderName.IndexOf("Premultiply", StringComparison.OrdinalIgnoreCase) >= 0
-                || shaderName.IndexOf("PMA", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                bool straight = shaderName.IndexOf("Straight", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (mat != null && mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
-                    || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
-                blendMode = straight ? BlendAlpha : BlendPremul;
-            }
-            else if (isOpaqueQueue && !isCanvas && (meta == null || (!meta.AlphaBlend && meta.ShaderKind != "sprite")))
-            {
-                blendMode = BlendOpaque;
-            }
-            else
-            {
-                blendMode = BlendAlpha;
-            }
+            // 2. Resolve blend mode via shared mobile ShaderLab classifier (supports URP & Legacy Particles).
+            bool metaAlphaFallback = meta != null && (meta.AlphaBlend || meta.ShaderKind == "sprite");
+            byte blendByte = ShaderLab.ResolveMobileBlendMode(
+                shaderName, ps, mat, queue, isCanvas, isParticleOrTrail, metaAlphaFallback);
+            ulong blendMode = blendByte;
 
             // 3. Resolve shader draw mode and material tint.
             // Exclude TextMeshPro/Sprite (inline full-color sprite icons) and Bitmap shaders from SDF mode.
@@ -1990,9 +2150,29 @@ namespace Unbound.IosHost
             {
                 if (mat != null)
                 {
-                    Color mc = mat.HasProperty("_Color") ? mat.GetColor("_Color")
-                        : (mat.HasProperty("_BaseColor") ? mat.GetColor("_BaseColor")
-                        : (mat.HasProperty("_TintColor") ? mat.GetColor("_TintColor") : (meta?.Color ?? Color.white)));
+                    bool isUrp = shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase);
+                    Color mc;
+                    if (isUrp && mat.HasProperty("_BaseColor"))
+                    {
+                        mc = mat.GetColor("_BaseColor");
+                    }
+                    else if (!isUrp && mat.HasProperty("_TintColor"))
+                    {
+                        mc = mat.GetColor("_TintColor");
+                        mc = new Color(MathF.Min(mc.r * 2f, 2f), MathF.Min(mc.g * 2f, 2f), MathF.Min(mc.b * 2f, 2f), MathF.Min(mc.a * 2f, 1f));
+                    }
+                    else if (mat.HasProperty("_BaseColor"))
+                    {
+                        mc = mat.GetColor("_BaseColor");
+                    }
+                    else if (mat.HasProperty("_Color"))
+                    {
+                        mc = mat.GetColor("_Color");
+                    }
+                    else
+                    {
+                        mc = meta?.Color ?? Color.white;
+                    }
                     tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
                 }
 
@@ -2015,19 +2195,12 @@ namespace Unbound.IosHost
                 }
                 else
                 {
-                    bool isLit3D = !isCanvas
+                    bool isLit3D = !isParticleOrTrail
+                        && !isCanvas
                         && isOpaqueQueue
                         && blendMode == BlendOpaque
-                        && !ps.LightingOff
-                        && (ps.HasSurfaceOrLit
-                            || shaderName == "Standard"
-                            || shaderName.IndexOf("Lit", StringComparison.OrdinalIgnoreCase) >= 0
-                            || shaderName.IndexOf("Diffuse", StringComparison.OrdinalIgnoreCase) >= 0
-                            || (meta != null && meta.ShaderKind == "lit"))
-                        && shaderName.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) < 0
-                        && shaderName.IndexOf("Sprites", StringComparison.OrdinalIgnoreCase) < 0
-                        && shaderName.IndexOf("Particles", StringComparison.OrdinalIgnoreCase) < 0
-                        && shaderName.IndexOf("UI/", StringComparison.OrdinalIgnoreCase) < 0;
+                        && (ShaderLab.IsLit3DShader(shaderName, ps, isCanvas)
+                            || (meta != null && meta.ShaderKind == "lit" && !ps.LightingOff));
                     if (isLit3D)
                     {
                         mode = DrawModeLit3D;
@@ -2063,41 +2236,9 @@ namespace Unbound.IosHost
             if (tex != null) texId = EnsureTextureUploaded(tex);
 
             // 4. Resolve depth write, depth compare, color mask, and stencil state -> packed `stateFlags`.
-            bool depthWrite;
-            if (isOverlay)
-            {
-                depthWrite = false;
-            }
-            else if (ps.Parsed && ps.HasZWrite)
-            {
-                depthWrite = ps.ZWriteFromProp && mat != null && mat.HasProperty("_ZWrite")
-                    ? mat.GetFloat("_ZWrite") > 0.5f
-                    : ps.ZWrite;
-            }
-            else if (isCanvas)
-            {
-                depthWrite = false;
-            }
-            else
-            {
-                depthWrite = isOpaqueQueue && blendMode == BlendOpaque;
-            }
-
-            ulong depthComp;
-            if (isOverlay)
-            {
-                depthComp = 8UL; // Always
-            }
-            else if (ps.Parsed && (ps.ZTest != 0 || ps.ZTestFromProp))
-            {
-                depthComp = ps.ZTestFromProp && mat != null && mat.HasProperty("_ZTest")
-                    ? (ulong)Math.Clamp((int)mat.GetFloat("_ZTest"), 1, 8)
-                    : (ps.ZTest != 0 ? (ulong)ps.ZTest : 4UL);
-            }
-            else
-            {
-                depthComp = 4UL; // LessEqual (allows DepthMask quads in ScreenSpaceCamera passes)
-            }
+            var (depthWrite, depthCompByte) = ShaderLab.ResolveMobileDepthState(
+                ps, mat, queue, blendByte, isOverlay, isCanvas, isParticleOrTrail);
+            ulong depthComp = depthCompByte;
 
             bool colorWriteOff = ps.Parsed && ps.ColorMaskZero;
             if (!colorWriteOff && mat != null && mat.HasProperty("_ColorMask") && mat.GetFloat("_ColorMask") == 0f)

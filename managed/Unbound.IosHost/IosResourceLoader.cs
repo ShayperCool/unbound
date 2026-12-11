@@ -134,6 +134,10 @@ namespace Unbound.IosHost
                 BuiltinObjects.ExtraClasses[fid] = 48;
             }
             SeedExtraShader(46, "Standard");
+            SeedExtraShader(103, "Skybox/Cubemap");
+            SeedExtraShader(104, "Skybox/6 Sided");
+            SeedExtraShader(105, "Skybox/Panoramic");
+            SeedExtraShader(106, "Skybox/Procedural");
             SeedExtraShader(200, "Particles/Standard Unlit");
             SeedExtraShader(201, "Particles/Standard Surface");
             SeedExtraShader(10750, "Unlit/Texture");
@@ -818,6 +822,16 @@ namespace Unbound.IosHost
             tex.IsPersistentAsset = true;
             var file = new LoadedFile { MainObject = tex };
             file.Objects[2800000] = tex;
+            if (IosRenderBridge.IsPackedCubemap(info.Guid))
+            {
+                var cube = IosRenderBridge.ResolveCubemap(info.Guid);
+                if (cube != null)
+                {
+                    cube.IsPersistentAsset = true;
+                    file.MainObject = cube;
+                    file.Objects[8900000] = cube;
+                }
+            }
             foreach (var (spriteFileId, sprite) in IosRenderBridge.ResolveAllSpritesForTexture(info.Guid))
             {
                 if (sprite == null) continue;

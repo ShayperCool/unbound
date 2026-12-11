@@ -48,6 +48,8 @@ pub struct PackedIosTextureMeta {
     pub height: u32,
     pub format: String,
     pub srgb: bool,
+    #[serde(default)]
+    pub is_cubemap: bool,
     pub wrap_mode: u32,
     pub filter_mode: u32,
     pub raw_bytes: u64,
@@ -1308,6 +1310,11 @@ fn pack_single_texture(
         .unwrap_or(guid)
         .to_string();
 
+    let is_cubemap = meta_val
+        .get("TextureImporter")
+        .and_then(|imp| imp.get("textureShape"))
+        .and_then(|v| v.as_i64())
+        == Some(2);
     index.textures.insert(
         guid.to_string(),
         PackedIosTextureMeta {
@@ -1317,6 +1324,7 @@ fn pack_single_texture(
             height,
             format: fmt_label.to_string(),
             srgb,
+            is_cubemap,
             wrap_mode,
             filter_mode,
             raw_bytes,

@@ -1,4 +1,4 @@
-// UNBOUND_MOBILE_UBER_WGSL_V2
+// UNBOUND_MOBILE_UBER_WGSL_V3
 struct LightData {
     pos_type: vec4<f32>,
     dir_range: vec4<f32>,
@@ -16,12 +16,18 @@ struct DrawUniforms {
     base_color: vec4<f32>,
     outline_or_emission: vec4<f32>,
     uv_st: vec4<f32>,
-    // x = mode (0=Lit3D, 1=Unlit2D, 2=TmpSdf, 3=AlphaFont, 4=Premul2D, 5=PackedUi)
+    // x = mode (0=Lit3D, 1=Unlit2D, 2=TmpSdf, 3=AlphaFont, 4=Premul2D, 5=PackedUi,
+    //           6=SkyboxProcedural, 7=Skybox6Sided, 8=SkyboxPanoramic)
     // mode 0 (Lit3D): y = smoothness, z = alpha_cutoff
     // mode 1 (Unlit2D): z = alpha_cutoff, w > 0.5 disables alpha discard (Blend Off opaque)
     // mode 2 (TmpSdf): y = sdf_dilate, z = sdf_outline_width, w = sdf_softness
     // mode 4 (Premul2D): y > 0.5 premultiplies straight-alpha texture sample in shader
     // mode 5 (PackedUi): y = shiny_location, z = shiny_width, w = shiny_brightness
+    // mode 6 (SkyboxProcedural): y = sun_disk_mode, z = sun_convergence, w = sun_intensity;
+    //                            base_color = [sky_tint.rgb, exposure],
+    //                            outline_or_emission = [ground.rgb, atm_thickness],
+    //                            uv_st = [sun_dir.xyz, sun_size]
+    // mode 7/8 (Skybox6Sided/Panoramic): y = exposure
     params: vec4<f32>,
     // [x_min, y_min, x_max, y_max] in Unity bottom-left screen pixels
     clip_rect: vec4<f32>,
@@ -58,18 +64,25 @@ fn unpack_vec2_4096(val: f32) -> vec2<f32> {
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     let world4 = u_draw.model * vec4<f32>(in.position, 1.0);
-    out.clip_pos = u_frame.view_proj * world4;
+    let clip = u_frame.view_proj * world4;
     out.world_pos = world4.xyz;
     let mode = i32(u_draw.params.x + 0.5);
-    if (mode == 5) {
-        out.uv = unpack_vec2_4096(in.uv.x) * u_draw.uv_st.xy + u_draw.uv_st.zw;
-        let extra = unpack_vec2_4096(in.uv.y);
-        out.world_normal = vec3<f32>(extra.x, extra.y, 1.0);
+    if (mode >= 6 && mode <= 8) {
+        out.clip_pos = vec4<f32>(clip.xy, clip.w * 0.999999, clip.w);
+        out.world_normal = in.position;
+        out.uv = in.uv;
     } else {
-        let n3 = mat3x3<f32>(u_draw.model[0].xyz, u_draw.model[1].xyz, u_draw.model[2].xyz) * in.normal;
-        let nlen = length(n3);
-        out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), n3 / nlen, nlen > 1e-5);
-        out.uv = in.uv * u_draw.uv_st.xy + u_draw.uv_st.zw;
+        out.clip_pos = clip;
+        if (mode == 5) {
+            out.uv = unpack_vec2_4096(in.uv.x) * u_draw.uv_st.xy + u_draw.uv_st.zw;
+            let extra = unpack_vec2_4096(in.uv.y);
+            out.world_normal = vec3<f32>(extra.x, extra.y, 1.0);
+        } else {
+            let n3 = mat3x3<f32>(u_draw.model[0].xyz, u_draw.model[1].xyz, u_draw.model[2].xyz) * in.normal;
+            let nlen = length(n3);
+            out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), n3 / nlen, nlen > 1e-5);
+            out.uv = in.uv * u_draw.uv_st.xy + u_draw.uv_st.zw;
+        }
     }
     out.color = in.color;
     return out;
@@ -86,6 +99,49 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(t_albedo, s_albedo, in.uv);
     let tint = u_draw.base_color * in.color;
     let mode = i32(u_draw.params.x + 0.5);
+
+    if (mode == 6) {
+        let dir = normalize(in.world_normal);
+        let sky_tint = u_draw.base_color.rgb;
+        let exposure = max(u_draw.base_color.a, 0.0);
+        let ground_col = u_draw.outline_or_emission.rgb;
+        let atm = clamp(u_draw.outline_or_emission.a, 0.0, 5.0);
+        let up = clamp(dir.y, 0.0, 1.0);
+        let horizon_pow = mix(3.6, 1.25, clamp(atm * 0.35, 0.0, 1.0));
+        let horizon = pow(1.0 - up, horizon_pow);
+        let zenith = sky_tint * mix(0.28, 0.95, clamp(atm * 0.6, 0.0, 1.0));
+        let haze = mix(sky_tint * 1.25, vec3<f32>(0.78, 0.84, 0.92) * (0.45 + sky_tint), clamp(atm * 0.45, 0.0, 1.0));
+        let sky = mix(zenith, haze, horizon);
+        let sky_blend = smoothstep(-0.06, 0.02, dir.y);
+        var col = mix(ground_col, sky, sky_blend);
+        if (u_draw.params.y > 0.5 && u_draw.params.w > 0.001 && dir.y > -0.05) {
+            let sun_len = length(u_draw.uv_st.xyz);
+            let sun_dir = select(vec3<f32>(0.0, 0.6, -0.8), u_draw.uv_st.xyz / sun_len, sun_len > 1e-4);
+            let cos_theta = dot(dir, sun_dir);
+            let sun_size = clamp(u_draw.uv_st.w, 0.004, 0.4);
+            let mie = pow(max(cos_theta, 0.0), 12.0) * 0.25 * clamp(atm, 0.2, 2.5);
+            let disk_edge = 1.0 - sun_size * sun_size * 0.85;
+            let disk_t = clamp((cos_theta - (disk_edge - sun_size * 0.35)) / max(sun_size * 0.35, 1e-4), 0.0, 1.0);
+            let disk = pow(disk_t, max(u_draw.params.z, 1.0));
+            let sun_col = vec3<f32>(1.0, 0.96, 0.88) * u_draw.params.w;
+            col = col + sun_col * (mie + disk * 4.0) * sky_blend;
+        }
+        return vec4<f32>(col * exposure, 1.0);
+    }
+
+    if (mode == 7) {
+        let out_rgb = texel.rgb * u_draw.base_color.rgb * (2.0 * max(u_draw.params.y, 0.0));
+        return vec4<f32>(out_rgb, 1.0);
+    }
+
+    if (mode == 8) {
+        let d = normalize(in.world_normal);
+        let pu = atan2(d.x, d.z) * 0.15915494 + 0.5;
+        let pv = asin(clamp(d.y, -1.0, 1.0)) * 0.31830989 + 0.5;
+        let pano = textureSampleLevel(t_albedo, s_albedo, vec2<f32>(pu, pv), 0.0);
+        let out_rgb = pano.rgb * u_draw.base_color.rgb * (2.0 * max(u_draw.params.y, 0.0));
+        return vec4<f32>(out_rgb, 1.0);
+    }
 
     if (mode == 2) {
         let dist = texel.a;

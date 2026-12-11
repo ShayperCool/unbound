@@ -29,6 +29,9 @@ pub const DRAW_MODE_TMP_SDF: u32 = 2;
 pub const DRAW_MODE_ALPHA_FONT: u32 = 3;
 pub const DRAW_MODE_PREMUL_2D: u32 = 4;
 pub const DRAW_MODE_PACKED_UI: u32 = 5;
+pub const DRAW_MODE_SKYBOX_PROCEDURAL: u32 = 6;
+pub const DRAW_MODE_SKYBOX_6SIDED: u32 = 7;
+pub const DRAW_MODE_SKYBOX_PANORAMIC: u32 = 8;
 
 /// Packed 64-bit GPU render pipeline + stencil state bit layout shared with `Unbound.IosHost`.
 pub mod draw_state {
@@ -597,7 +600,7 @@ pub fn parse_umesh(bytes: &[u8]) -> Result<(Vec<IosVertex>, Vec<u32>)> {
 
 /// Version header line embedded at the top of `mobile_uber.wgsl` so stale packed shaders fall back
 /// cleanly to the runtime's matching WGSL source.
-pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V2";
+pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V3";
 
 /// Loads the host-precompiled WGSL shader from `Data/unbound/shaders/` (falling back to the
 /// built-in shader string if a standalone bundle does not include a shader pack or uses an older
