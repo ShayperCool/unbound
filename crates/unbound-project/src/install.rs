@@ -36,7 +36,12 @@ impl UnityInstall {
 
     pub fn at(path: &Path, version: UnityVersion) -> Result<Self> {
         let mut path = path.to_path_buf();
-        if path.file_name().is_some_and(|n| n == "Unity") && path.is_file() {
+        if path.file_name().is_some_and(|n| {
+            n == "Unity"
+                || n.to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Unity.exe"))
+        }) && path.is_file()
+        {
             path.pop();
         }
         let Some(data) = data_dir(&path) else {
@@ -53,15 +58,18 @@ impl UnityInstall {
         self.data.parent()?.parent()
     }
 
-    /// The `Unity` executable: `Editor/Unity` on Linux, `Unity.app/Contents/MacOS/Unity` on macOS
-    /// (or `<data>/../Contents/MacOS/Unity` when running on macOS from an unpacked archive, where
-    /// `EditorApplication.applicationPath` is `<data>/..` and packages append `Contents/MacOS/Unity`).
+    /// The `Unity` executable: `Editor/Unity` on Linux, `Editor/Unity.exe` on Windows,
+    /// `Unity.app/Contents/MacOS/Unity` on macOS (or `<data>/../Contents/MacOS/Unity` when running
+    /// on macOS from an unpacked archive, where `EditorApplication.applicationPath` is `<data>/..`
+    /// and packages append `Contents/MacOS/Unity`).
     pub fn editor_executable(&self) -> PathBuf {
         let mac = self.data.join("MacOS/Unity");
         if mac.is_file() {
             mac
         } else if cfg!(target_os = "macos") {
             self.data.join("../Contents/MacOS/Unity")
+        } else if cfg!(windows) {
+            self.data.join("../Unity.exe")
         } else {
             self.data.join("../Unity")
         }
@@ -234,16 +242,44 @@ pub fn playback_engines(data: &Path) -> Vec<PathBuf> {
 }
 
 /// Where Unity Hub installs editors: `~/Unity/Hub/Editor`, on macOS also
-/// `/Applications/Unity/Hub/Editor`, and the Hub's own install path setting.
+/// `/Applications/Unity/Hub/Editor`, on Windows `%ProgramFiles%\Unity\Hub\Editor` and
+/// `%ProgramFiles(x86)%\Unity\Hub\Editor`, and the Hub's own install path setting.
 pub fn hub_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![home().join("Unity/Hub/Editor")];
-    if cfg!(target_os = "macos") {
+    hub_dirs_with(&home(), cfg!(target_os = "macos"), cfg!(windows), |key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn hub_dirs_with(
+    home: &Path,
+    is_macos: bool,
+    is_windows: bool,
+    mut env_path: impl FnMut(&str) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if is_windows {
+        let program_files = env_path("ProgramFiles")
+            .or_else(|| env_path("ProgramW6432"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        dirs.push(program_files.join("Unity/Hub/Editor"));
+        let program_files_x86 = env_path("ProgramFiles(x86)")
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+        dirs.push(program_files_x86.join("Unity/Hub/Editor"));
+    }
+    dirs.push(home.join("Unity/Hub/Editor"));
+    if is_macos {
         dirs.push(PathBuf::from("/Applications/Unity/Hub/Editor"));
     }
-    let config = if cfg!(target_os = "macos") {
-        home().join("Library/Application Support/UnityHub")
+    let config = if is_macos {
+        home.join("Library/Application Support/UnityHub")
+    } else if is_windows {
+        env_path("APPDATA")
+            .unwrap_or_else(|| home.join("AppData/Roaming"))
+            .join("UnityHub")
     } else {
-        home().join(".config/UnityHub")
+        home.join(".config/UnityHub")
     };
     // The Hub stores its "Installs location" as a JSON string.
     if let Ok(text) = std::fs::read_to_string(config.join("secondaryInstallPath.json"))
@@ -252,7 +288,8 @@ pub fn hub_dirs() -> Vec<PathBuf> {
     {
         dirs.insert(0, PathBuf::from(path));
     }
-    dirs.dedup();
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
     dirs
 }
 
@@ -366,11 +403,61 @@ mod tests {
             unpacked_install.editor_executable(),
             unpacked_data.join("../Contents/MacOS/Unity")
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        assert_eq!(
+            unpacked_install.editor_executable(),
+            unpacked_data.join("../Unity.exe")
+        );
+        #[cfg(not(any(target_os = "macos", windows)))]
         assert_eq!(
             unpacked_install.editor_executable(),
             unpacked_data.join("../Unity")
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_hub_dirs_include_program_files_fallback_and_secondary_install_path() {
+        let root = std::env::temp_dir().join(format!("unbound-winhub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let appdata = root.join("Roaming");
+        std::fs::create_dir_all(appdata.join("UnityHub")).unwrap();
+        let custom = root.join("CustomEditors");
+        std::fs::write(
+            appdata.join("UnityHub/secondaryInstallPath.json"),
+            serde_json::to_string(&custom.to_string_lossy()).unwrap(),
+        )
+        .unwrap();
+
+        let pf = root.join("Program Files");
+        let pf86 = root.join("Program Files (x86)");
+        let home = root.join("User");
+        let dirs = hub_dirs_with(&home, false, true, |key| match key {
+            "ProgramFiles" => Some(pf.clone()),
+            "ProgramFiles(x86)" => Some(pf86.clone()),
+            "APPDATA" => Some(appdata.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            dirs,
+            vec![
+                custom,
+                pf.join("Unity/Hub/Editor"),
+                pf86.join("Unity/Hub/Editor"),
+                home.join("Unity/Hub/Editor"),
+            ]
+        );
+
+        // `UnityInstall::at` also accepts `Unity.exe`.
+        let editor = root.join("6000.0.71f1/Editor");
+        let data = editor.join("Data");
+        std::fs::create_dir_all(data.join("Managed")).unwrap();
+        std::fs::create_dir_all(data.join("Resources")).unwrap();
+        let exe = editor.join("Unity.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let install = UnityInstall::at(&exe, "6000.0.71f1".parse().unwrap()).unwrap();
+        assert_eq!(install.data, data);
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

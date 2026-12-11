@@ -44,6 +44,25 @@ pub fn dotnet_sdk_root() -> Result<PathBuf> {
     find_dotnet(DotnetNeed::Sdk).map_err(anyhow::Error::msg)
 }
 
+/// `path` canonicalized without Windows' verbatim `\\?\` prefix, which can confuse `hostfxr`
+/// and .NET path helpers when mixed with `/` separators.
+fn canonical_host_path(path: &Path) -> std::io::Result<PathBuf> {
+    let resolved = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(plain) = text.strip_prefix(r"\\?\")
+            && plain.as_bytes().get(1) == Some(&b':')
+        {
+            return Ok(PathBuf::from(plain));
+        }
+    }
+    Ok(resolved)
+}
+
 /// Where the managed engine was built: `UNBOUND_MANAGED_DIR`, `managed/` beside the executable or
 /// one level up (a release archive's `bin/`), or the workspace's `target/managed`.
 pub fn managed_dir() -> Result<PathBuf> {
@@ -53,7 +72,7 @@ pub fn managed_dir() -> Result<PathBuf> {
     let mut candidates = Vec::new();
     // Through a symlink (an installation linked into ~/.local/bin), the real executable's
     // directory: macOS reports the path the program was started by.
-    if let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize())
+    if let Ok(exe) = std::env::current_exe().and_then(|exe| canonical_host_path(&exe))
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("managed"));
@@ -146,10 +165,10 @@ impl ManagedRuntime {
         }
         ensure_thread_prepared();
         let root = dotnet_root()?;
-        let managed_dir = managed_dir()?.canonicalize()?;
+        let managed_dir = canonical_host_path(&managed_dir()?)?;
         let hostfxr = Hostfxr::load_from_path(latest_hostfxr(&root)?).context("loading hostfxr")?;
         let config = PdCString::from_os_str(managed_dir.join("Unbound.Host.runtimeconfig.json"))?;
-        let dotnet_exe = PdCString::from_os_str(root.join("dotnet"))?;
+        let dotnet_exe = PdCString::from_os_str(root.join(dotnet_install::DOTNET_EXE))?;
         let mut context = hostfxr
             .initialize_for_runtime_config_with_host_path(config, dotnet_exe)
             .context("initializing the .NET runtime")?;

@@ -30,7 +30,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=UNBOUND_SKIP_MANAGED_BUILD");
     println!("cargo:rerun-if-env-changed=UNBOUND_UNITY");
     println!("cargo:rerun-if-env-changed=UNBOUND_CACHE");
+    println!("cargo:rerun-if-env-changed=UNBOUND_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=XDG_CACHE_HOME");
+    println!("cargo:rerun-if-env-changed=LOCALAPPDATA");
     println!("cargo:rerun-if-env-changed=UNBOUND_REQUIRE_API_REFERENCE");
     if std::env::var_os("UNBOUND_SKIP_MANAGED_BUILD").is_some() {
         return;

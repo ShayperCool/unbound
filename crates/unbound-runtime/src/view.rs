@@ -181,39 +181,64 @@ fn link(target: &Path, at: &Path) -> Result<()> {
 }
 
 /// Windows: a symbolic link where the account may make one (Developer Mode or elevation), else a
-/// directory junction for a folder and a hard link (or, across volumes, a copy) for a file.
+/// directory junction for a folder (or a recursive copy if junctions are unavailable on the
+/// volume) and a hard link (or, across volumes, a copy) for a file.
 #[cfg(windows)]
 fn link(target: &Path, at: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
     let context = || format!("linking {} to {}", at.display(), target.display());
     if target.is_dir() {
         if std::os::windows::fs::symlink_dir(target, at).is_ok() {
             return Ok(());
         }
-        // cmd's mklink takes neither verbatim (`\\?\`) paths nor forward slashes.
+        // cmd's mklink takes neither verbatim (`\\?\`) paths nor forward slashes; pass raw_arg so
+        // paths containing spaces are not double-mangled by cmd /C quote stripping.
         let plain = |path: &Path| {
             let text = path.to_string_lossy().replace('/', "\\");
             text.strip_prefix(r"\\?\")
                 .map(str::to_string)
                 .unwrap_or(text)
         };
+        let quote = |text: &str| format!("\"{}\"", text.replace('"', ""));
+        let cmdline = format!(
+            "/C mklink /J {} {}",
+            quote(&plain(at)),
+            quote(&plain(target))
+        );
         let status = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(plain(at))
-            .arg(plain(target))
+            .raw_arg(&cmdline)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .with_context(context)?;
-        anyhow::ensure!(status.success(), "{}: mklink /J failed", context());
-        Ok(())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+        // Fall back to a recursive copy on filesystems/environments that disallow both symlinks
+        // and NTFS junctions.
+        copy_dir_recursive(target, at).with_context(context)
     } else {
         std::os::windows::fs::symlink_file(target, at)
             .or_else(|_| std::fs::hard_link(target, at))
             .or_else(|_| std::fs::copy(target, at).map(|_| ()))
             .with_context(context)
     }
+}
+
+#[cfg(windows)]
+fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else {
+            std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The packages as the Package Manager reports them (`PackageInfo`).

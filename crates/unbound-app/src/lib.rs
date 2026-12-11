@@ -414,6 +414,12 @@ pub fn start_device(device: unbound_compat::GraphicsDevice) -> bool {
     render::device::start(device)
 }
 
+/// [`start_device`], distinguishing a device explicitly forced on the command line (such as
+/// `--force-vulkan`, which skips Windows' automatic DX12 fallback).
+pub fn start_device_with_forced(device: unbound_compat::GraphicsDevice, forced: bool) -> bool {
+    render::device::start_with_forced(device, forced)
+}
+
 /// Offers the graphics device's own plugin interfaces (`IUnityGraphicsVulkan` on Vulkan,
 /// `IUnityGraphicsMetal` on Metal), before any plugin loads; their device handles are filled
 /// once the renderer is up. On OpenGL Core the Vulkan interfaces are answered too, as the Editor

@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 /// The CPU time the calling thread has used so far.
+#[cfg(unix)]
 pub fn thread_cpu_time() -> Duration {
     let mut t = libc::timespec {
         tv_sec: 0,
@@ -14,6 +15,50 @@ pub fn thread_cpu_time() -> Duration {
     let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
     assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+/// The CPU time the calling thread has used so far (kernel + user time from `GetThreadTimes`).
+#[cfg(windows)]
+pub fn thread_cpu_time() -> Duration {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    impl FileTime {
+        fn as_u64(&self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: all four out-pointers point to valid stack `FileTime` structs.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    // FILETIME units are 100-nanosecond intervals.
+    let ticks_100ns = kernel.as_u64().saturating_add(user.as_u64());
+    Duration::from_nanos(ticks_100ns.saturating_mul(100))
 }
 
 /// The least CPU times of `a` and of `b` on the calling thread over `runs` runs of each, taken in

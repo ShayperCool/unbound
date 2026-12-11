@@ -41,8 +41,8 @@ winit = { version = "0.30", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# Windows answers as the Linux Editor (unbound-graphics HostOs) and draws its Vulkan device.
-wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+# Windows answers as the Linux Editor (unbound-graphics HostOs) and draws with Vulkan or DX12.
+wgpu = { version = "30", default-features = false, features = ["vulkan", "dx12"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["metal"] }

@@ -327,6 +327,8 @@ pub fn prepare(
     // Application.persistentDataPath as the Editor of this OS has it.
     let persistent = if cfg!(target_os = "macos") {
         unbound_project::install::home().join("Library/Application Support")
+    } else if cfg!(windows) {
+        unbound_project::install::home().join("AppData/LocalLow")
     } else {
         unbound_project::install::home().join(".config/unity3d")
     }

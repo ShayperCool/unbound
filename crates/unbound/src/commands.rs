@@ -246,7 +246,7 @@ fn choose_graphics_device(
         );
     }
     let device = unbound_compat::select_device(&request, os, |d| {
-        let starts = !windowed || unbound_app::start_device(d);
+        let starts = !windowed || unbound_app::start_device_with_forced(d, forced == Some(d));
         if !starts {
             tracing::warn!("the {d} graphics device did not start; trying the next one");
         }
