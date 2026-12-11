@@ -492,7 +492,20 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         tools_list = client.request("tools/list")
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 75, f"Expected 75 tools, got {len(tool_names)}"
+        assert len(tool_names) == 85, f"Expected 85 tools, got {len(tool_names)}"
+        for required_superpower in (
+            "type_inspect",
+            "shader_properties_list",
+            "bounds_get",
+            "scene_raycast",
+            "animation_clip_get",
+            "animation_clip_set_curve",
+            "animator_controller_create",
+            "animator_controller_inspect",
+            "animator_controller_edit",
+            "runtime_stats",
+        ):
+            assert required_superpower in tool_names, f"Missing tool {required_superpower} from tools/list"
         resources = client.request("resources/list")["resources"]
         assert any(r["uri"] == "unbound://session/status" for r in resources)
 
@@ -877,6 +890,145 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         verify_png_not_all_black(gv_shot_path)
         print("      Verified non-black 320x180 PNG screenshots, visible 3D gizmos, picking, hotkeys, and gizmo drag+undo.")
 
+        # ── Section 9 & 10: Agent Superpowers (Introspection, Spatial, Animation/Animator YAML, Telemetry) ──
+        print("[6.5/10] Testing Agent Superpowers (type_inspect, shader_properties_list, bounds_get, scene_raycast, anim/controller YAML, runtime_stats)...")
+        inspected_actor = client.call_tool("type_inspect", {"typeName": "McpTestActor"})
+        assert inspected_actor["isMonoBehaviour"] is True
+        actor_prop_paths = {p["propertyPath"] for p in inspected_actor["properties"]}
+        assert "speed" in actor_prop_paths and "label" in actor_prop_paths
+
+        inspected_light = client.call_tool("type_inspect", {"typeName": "Light"})
+        light_props = {p["propertyPath"]: p for p in inspected_light["properties"]}
+        assert "m_Intensity" in light_props and "m_Type" in light_props
+        assert light_props["m_Type"]["propertyType"] == "Enum"
+        assert "Directional" in light_props["m_Type"]["enumNames"]
+
+        std_shader = client.call_tool("shader_properties_list", {"shader": "Standard"})
+        std_names = {p["name"]: p for p in std_shader["properties"]}
+        assert "_Color" in std_names and "_Metallic" in std_names and "_MainTex" in std_names
+        assert std_names["_Metallic"]["type"] == "Range" and len(std_names["_Metallic"]["range"]) == 2
+
+        mat_shader = client.call_tool("shader_properties_list", {"materialPath": "Assets/Materials/TestMat.mat"})
+        mat_names = {p["name"]: p for p in mat_shader["properties"]}
+        assert "_Color" in mat_names and "currentValue" in mat_names["_Color"]
+
+        # Spatial bounds & raycast surface placement
+        floor_pad = client.call_tool(
+            "gameobject_create",
+            {"name": "RaycastFloor", "primitive": "Cube", "position": [0, -0.5, 8], "localScale": [6, 1, 6]},
+        )
+        floor_bounds = client.call_tool("bounds_get", {"id": floor_pad["id"]})
+        assert floor_bounds["hasBounds"] is True
+        assert abs(floor_bounds["max"][1] - 0.0) < 1e-2
+        assert abs(floor_bounds["size"][0] - 6.0) < 1e-2
+
+        rc = client.call_tool(
+            "scene_raycast",
+            {"origin": [0, 5, 8], "direction": [0, -1, 0], "maxDistance": 20},
+        )
+        assert rc["hitCount"] >= 1
+        assert rc["hits"][0]["objectId"] == floor_pad["id"]
+        assert abs(rc["hits"][0]["point"][1] - 0.0) < 1e-2
+        assert abs(rc["hits"][0]["normal"][1] - 1.0) < 1e-2
+
+        # AnimationClip authoring & readback (standard Unity .anim YAML)
+        clip_res = client.call_tool(
+            "animation_clip_set_curve",
+            {
+                "path": "Assets/Animations/CrystalBob.anim",
+                "sampleRate": 60,
+                "loopTime": True,
+                "curves": [
+                    {
+                        "relativePath": "",
+                        "componentType": "Transform",
+                        "propertyName": "localPosition.y",
+                        "tangentMode": "linear",
+                        "keys": [
+                            {"time": 0.0, "value": 1.0},
+                            {"time": 0.5, "value": 2.5},
+                            {"time": 1.0, "value": 1.0},
+                        ],
+                    },
+                    {
+                        "relativePath": "",
+                        "componentType": "Transform",
+                        "propertyName": "localEulerAnglesRaw.y",
+                        "tangentMode": "linear",
+                        "keys": [
+                            {"time": 0.0, "value": 0.0},
+                            {"time": 1.0, "value": 360.0},
+                        ],
+                    },
+                ],
+            },
+        )
+        assert clip_res["saved"] is True and clip_res["curveCount"] == 2
+        assert clip_res["settings"]["loopTime"] is True
+        clip_read = client.call_tool("animation_clip_get", {"path": "Assets/Animations/CrystalBob.anim"})
+        assert clip_read["curveCount"] == 2 and abs(clip_read["frameRate"] - 60.0) < 1e-3
+        assert (project_dir / "Assets/Animations/CrystalBob.anim").exists()
+
+        # AnimatorController create, inspect, and edit (standard Unity .controller YAML)
+        ctrl_res = client.call_tool(
+            "animator_controller_create",
+            {
+                "path": "Assets/Animations/Crystal.controller",
+                "parameters": [
+                    {"name": "Active", "type": "Bool", "defaultBool": False},
+                    {"name": "Speed", "type": "Float", "defaultFloat": 1.0},
+                ],
+                "states": [
+                    {"name": "Float", "motionPath": "Assets/Animations/CrystalBob.anim", "speed": 1.0},
+                    {"name": "Idle", "speed": 1.0},
+                ],
+                "defaultState": "Float",
+                "transitions": [
+                    {
+                        "from": "Float",
+                        "to": "Idle",
+                        "hasExitTime": False,
+                        "duration": 0.2,
+                        "conditions": [{"parameter": "Active", "mode": "If"}],
+                    }
+                ],
+            },
+        )
+        assert ctrl_res["parameterCount"] == 2 and ctrl_res["layers"][0]["defaultState"] == "Float"
+        ctrl_edit = client.call_tool(
+            "animator_controller_edit",
+            {
+                "path": "Assets/Animations/Crystal.controller",
+                "operations": [
+                    {"op": "add_parameter", "name": "Pulse", "type": "Trigger"},
+                    {"op": "edit_state", "name": "Float", "speed": 1.5},
+                    {"op": "add_transition", "from": "Idle", "to": "Float", "hasExitTime": False, "duration": 0.15, "conditions": [{"parameter": "Pulse", "mode": "If"}]},
+                ],
+            },
+        )
+        assert ctrl_edit["parameterCount"] == 3 and ctrl_edit["saved"] is True
+        ctrl_insp = client.call_tool("animator_controller_inspect", {"path": "Assets/Animations/Crystal.controller"})
+        float_state = next(s for s in ctrl_insp["layers"][0]["states"] if s["name"] == "Float")
+        assert abs(float_state["speed"] - 1.5) < 1e-3
+        assert float_state["motionPath"] == "Assets/Animations/CrystalBob.anim"
+        assert (project_dir / "Assets/Animations/Crystal.controller").exists()
+
+        # Attach Animator + controller to a crystal placed on RaycastFloor!
+        crystal = client.call_tool(
+            "gameobject_create",
+            {"name": "AnimatedCrystal", "primitive": "Cube", "position": [0, 1.0, 8], "localScale": [0.5, 0.5, 0.5]},
+        )
+        crystal_anim = client.call_tool("component_add", {"gameObjectId": crystal["id"], "type": "Animator"})
+        client.call_tool(
+            "property_set",
+            {"targetId": crystal_anim["id"], "propertyPath": "m_Controller", "value": "Assets/Animations/Crystal.controller"},
+        )
+        client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
+
+        edit_stats = client.call_tool("runtime_stats")
+        assert edit_stats["phase"] == "Edit" and edit_stats["isPlaying"] is False
+        assert edit_stats["managedHeapMb"] > 0
+
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
         print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")
         marker = client.call_tool(
@@ -910,7 +1062,19 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         )
         assert wait_log["matched"] is True
 
-        # Test Pause, Step, Resume, WaitFrames, and runtime-only mutation
+        # Test Pause, Step, Resume, WaitFrames, runtime_stats in Play mode, and runtime-only mutation
+        play_stats = client.call_tool("runtime_stats")
+        assert play_stats["isPlaying"] is True and play_stats["phase"] == "Play"
+        assert play_stats["frameCount"] >= 1 and play_stats["activeCameraCount"] >= 1
+        assert play_stats["timeScale"] > 0
+
+        # Verify AnimatedCrystal moved via Animator playback!
+        crystal_play = client.call_tool("scene_find", {"name": "AnimatedCrystal", "matchMode": "exact"})
+        assert crystal_play["total"] == 1
+        client.call_tool("wait_frames", {"frames": 15})
+        crystal_tr = client.call_tool("transform_get", {"id": crystal_play["results"][0]["id"]})
+        assert crystal_tr["position"][1] > 1.05, f"Expected Animator to animate crystal Y > 1.05, got {crystal_tr['position']}"
+
         client.call_tool("play_pause")
         assert client.call_tool("session_status")["isPaused"] is True
         client.call_tool("play_step", {"frames": 2})

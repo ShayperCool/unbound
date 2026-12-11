@@ -483,5 +483,111 @@ namespace UnityEngine.Tests
                 Undo.ClearAll();
             }
         }
+
+        [Fact]
+        public unsafe void ProductivityShortcutsDuplicateDeleteAndPlayToggleBehaveCleanly()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                var scene = SceneRegistry.Active;
+
+                // 1. Cmd/Ctrl+D duplicates top-level selection without double-duplicating selected children, with grouped Undo.
+                var parent = new GameObject("RootProp");
+                parent.transform.position = new Vector3(1f, 2f, 3f);
+                var child = new GameObject("ChildProp");
+                child.transform.SetParent(parent.transform, worldPositionStays: false);
+                var sibling = new GameObject("SiblingProp");
+                scene.IsDirty = false;
+                Selection.objects = new Object[] { parent, child, sibling };
+                Undo.ClearAll();
+
+                int dupCount = EditModeView.DuplicateSelectionShortcut();
+                Assert.Equal(2, dupCount);
+                Assert.Equal(4, scene.Roots.Count); // parent, sibling, parent clone, sibling clone
+                Assert.True(scene.IsDirty);
+                Assert.Equal(2, Selection.gameObjects.Length);
+                Assert.DoesNotContain(parent, Selection.gameObjects);
+                Assert.DoesNotContain(sibling, Selection.gameObjects);
+
+                // Single Undo removes both duplicates.
+                Undo.PerformUndo();
+                Assert.Equal(2, scene.Roots.Count);
+
+                // 2. Delete / Backspace deletes top-level selection with single grouped Undo record.
+                Selection.objects = new Object[] { parent, child, sibling };
+                Undo.ClearAll();
+                scene.IsDirty = false;
+                int delCount = EditModeView.DeleteSelectionShortcut();
+                Assert.Equal(2, delCount);
+                Assert.Empty(scene.Roots);
+                Assert.Empty(Selection.gameObjects);
+                Assert.True(scene.IsDirty);
+                Assert.True(Undo.HasUndo());
+                Assert.Equal("Delete Selection", Undo.GetCurrentGroupName());
+
+                // 3. Play-mode isolation: Edit-mode shortcuts are no-ops during Play mode.
+                var playGuardObj = new GameObject("PlayGuard");
+                Selection.activeGameObject = playGuardObj;
+                EditorSession.IsPlaying = true;
+                Assert.Equal(0, EditModeView.DuplicateSelectionShortcut());
+                Assert.Equal(0, EditModeView.DeleteSelectionShortcut());
+                Assert.False(EditModeView.SaveOpenScenesShortcut());
+                EditorSession.IsPlaying = false;
+                Assert.False(playGuardObj.m_Destroyed);
+
+                // 4. Cmd/Ctrl+P detection accepts Cmd+P and Ctrl+P, rejects Ctrl+Shift+P (pause), Alt+Ctrl+P, and bare P.
+                byte* keys = stackalloc byte[64];
+                var keyEv = new KeyEvent { Key = (int)KeyCode.P, Pressed = 1 };
+                var frame = new FrameInput { Keys = keys, KeyEvents = &keyEv, KeyEventCount = 1 };
+
+                void ClearKeys() { for (int i = 0; i < 64; i++) keys[i] = 0; }
+                void SetKey(KeyCode k) { int v = (int)k; keys[v >> 3] |= (byte)(1 << (v & 7)); }
+
+                // Bare P -> false.
+                ClearKeys();
+                Assert.False(EditModeView.IsPlayToggleShortcut(&frame));
+
+                // LeftCommand + P -> true.
+                ClearKeys();
+                SetKey(KeyCode.LeftCommand);
+                Assert.True(EditModeView.IsPlayToggleShortcut(&frame));
+
+                // LeftControl + P -> true.
+                ClearKeys();
+                SetKey(KeyCode.LeftControl);
+                Assert.True(EditModeView.IsPlayToggleShortcut(&frame));
+
+                // Ctrl + Shift + P -> false (must not hijack pause shortcut).
+                ClearKeys();
+                SetKey(KeyCode.LeftControl);
+                SetKey(KeyCode.LeftShift);
+                Assert.False(EditModeView.IsPlayToggleShortcut(&frame));
+
+                // Ctrl + Alt + P -> false.
+                ClearKeys();
+                SetKey(KeyCode.LeftControl);
+                SetKey(KeyCode.LeftAlt);
+                Assert.False(EditModeView.IsPlayToggleShortcut(&frame));
+
+                // Key release (Pressed = 0) -> false.
+                ClearKeys();
+                SetKey(KeyCode.LeftCommand);
+                keyEv.Pressed = 0;
+                Assert.False(EditModeView.IsPlayToggleShortcut(&frame));
+            }
+            finally
+            {
+                EditModeView.CancelInteraction();
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
     }
 }

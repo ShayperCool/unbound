@@ -357,6 +357,268 @@ namespace UnityEngine.Tests
                 }
                 Assert.Equal(beforeW, Screen.width);
                 Assert.Equal(beforeH, Screen.height);
+
+                // Animator & AudioSource native serialized properties
+                var animGo = new GameObject("AnimatedNode");
+                var anim = animGo.AddComponent<Animator>();
+                var audio = animGo.AddComponent<AudioSource>();
+                using var setRootMotion = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(anim), propertyPath = "m_ApplyRootMotion", value = true });
+                Assert.True(setRootMotion.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(anim.applyRootMotion);
+                using var setVol = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(audio), propertyPath = "m_Volume", value = 0.42f });
+                Assert.True(setVol.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(0.42f, audio.volume, 3);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Serializable]
+        public struct InspectNestedConfig
+        {
+            public float speed;
+            public bool enabled;
+        }
+
+        public enum InspectMode
+        {
+            Idle = 0,
+            Patrol = 2,
+            Chase = 5,
+        }
+
+        public sealed class InspectSampleBehaviour : MonoBehaviour
+        {
+            [Header("Motion")]
+            [Tooltip("Movement speed in m/s")]
+            [Range(0.5f, 25f)]
+            public float moveSpeed = 4.5f;
+
+            [Min(1)]
+            public int maxCharges = 3;
+
+            public InspectMode mode = InspectMode.Patrol;
+            public InspectNestedConfig config = new InspectNestedConfig { speed = 2.5f, enabled = true };
+            public Material targetMaterial;
+
+            [HideInInspector]
+            public string internalNote = "secret";
+        }
+
+        [Fact]
+        public void SuperpowerIntrospectionSpatialAndTelemetryToolsWork()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+
+                // 1. type_inspect by typeName on custom MonoBehaviour with attributes, enum, nested struct, hidden field.
+                using var inspectCustom = Exec("type_inspect", new { typeName = typeof(InspectSampleBehaviour).FullName });
+                Assert.True(inspectCustom.RootElement.GetProperty("ok").GetBoolean());
+                var customProps = inspectCustom.RootElement.GetProperty("result").GetProperty("properties");
+                bool foundMoveSpeed = false, foundMode = false, foundConfig = false, foundHidden = false, foundMat = false;
+                foreach (var p in customProps.EnumerateArray())
+                {
+                    string path = p.GetProperty("propertyPath").GetString();
+                    if (path == "moveSpeed")
+                    {
+                        foundMoveSpeed = true;
+                        Assert.Equal("Float", p.GetProperty("propertyType").GetString());
+                        Assert.Equal(4.5f, p.GetProperty("defaultValue").GetSingle(), 3);
+                        Assert.Equal("Movement speed in m/s", p.GetProperty("tooltip").GetString());
+                        Assert.Equal("Motion", p.GetProperty("header").GetString());
+                        Assert.Equal(0.5f, p.GetProperty("range").GetProperty("min").GetSingle(), 3);
+                        Assert.Equal(25f, p.GetProperty("range").GetProperty("max").GetSingle(), 3);
+                    }
+                    else if (path == "mode")
+                    {
+                        foundMode = true;
+                        Assert.Equal("Enum", p.GetProperty("propertyType").GetString());
+                        var names = p.GetProperty("enumNames");
+                        var vals = p.GetProperty("enumValues");
+                        Assert.Equal("Patrol", names[1].GetString());
+                        Assert.Equal(2, vals[1].GetInt64());
+                        Assert.Equal(5, vals[2].GetInt64());
+                    }
+                    else if (path == "config")
+                    {
+                        foundConfig = true;
+                        Assert.True(p.TryGetProperty("children", out var children));
+                        Assert.Equal(2, children.GetArrayLength());
+                    }
+                    else if (path == "targetMaterial")
+                    {
+                        foundMat = true;
+                        Assert.Equal("ObjectReference", p.GetProperty("propertyType").GetString());
+                        Assert.Contains("Material", p.GetProperty("objectReferenceType").GetString());
+                    }
+                    else if (path == "internalNote")
+                    {
+                        foundHidden = true;
+                    }
+                }
+                Assert.True(foundMoveSpeed && foundMode && foundConfig && foundMat);
+                Assert.False(foundHidden);
+
+                // includeHidden: true surfaces [HideInInspector] fields.
+                using var inspectHidden = Exec("type_inspect", new { typeName = typeof(InspectSampleBehaviour).FullName, includeHidden = true });
+                Assert.True(inspectHidden.RootElement.GetProperty("ok").GetBoolean());
+                bool sawHiddenNow = false;
+                foreach (var p in inspectHidden.RootElement.GetProperty("result").GetProperty("properties").EnumerateArray())
+                    if (p.GetProperty("propertyPath").GetString() == "internalNote") sawHiddenNow = true;
+                Assert.True(sawHiddenNow);
+
+                // type_inspect on built-in Animator surfaces m_Controller.
+                using var inspectAnim = Exec("type_inspect", new { typeName = "Animator" });
+                Assert.True(inspectAnim.RootElement.GetProperty("ok").GetBoolean());
+                bool sawController = false;
+                foreach (var p in inspectAnim.RootElement.GetProperty("result").GetProperty("properties").EnumerateArray())
+                    if (p.GetProperty("propertyPath").GetString() == "m_Controller") sawController = true;
+                Assert.True(sawController);
+
+                // 2. shader_properties_list by shader name & live material handle (including Range, Texture, Int, and hidden).
+                const string sampleShaderSrc = @"Shader ""Custom/McpInspectTest"" {
+                    Properties {
+                        _MainTex (""Albedo (RGB)"", 2D) = ""white"" {}
+                        _Color (""Tint Color"", Color) = (1, 1, 1, 1)
+                        _Metallic (""Metallic"", Range(0, 1)) = 0.25
+                        _Count (""Count"", Int) = 4
+                        [HideInInspector] _HiddenFlag (""Hidden"", Float) = 1
+                    }
+                    SubShader { Pass {} }
+                }";
+                var customShader = ShaderUtil.CreateShaderAsset(sampleShaderSrc);
+                var mat = new Material(customShader);
+                mat.SetColor("_Color", new Color(0.2f, 0.8f, 0.4f, 1f));
+                try
+                {
+                    using var shaderProps = Exec("shader_properties_list", new { shader = "Custom/McpInspectTest" });
+                    Assert.True(shaderProps.RootElement.GetProperty("ok").GetBoolean(), shaderProps.RootElement.ToString());
+                    var sList = shaderProps.RootElement.GetProperty("result").GetProperty("properties");
+                    bool sawColor = false, sawMetallic = false, sawMainTex = false, sawHidden = false;
+                    foreach (var sp in sList.EnumerateArray())
+                    {
+                        string n = sp.GetProperty("name").GetString();
+                        if (n == "_Color") sawColor = true;
+                        if (n == "_Metallic")
+                        {
+                            sawMetallic = true;
+                            Assert.Equal("Range", sp.GetProperty("type").GetString());
+                            Assert.Equal(0f, sp.GetProperty("range")[0].GetSingle(), 3);
+                            Assert.Equal(1f, sp.GetProperty("range")[1].GetSingle(), 3);
+                        }
+                        if (n == "_MainTex") sawMainTex = true;
+                        if (n == "_HiddenFlag") { sawHidden = true; Assert.True(sp.GetProperty("hidden").GetBoolean()); }
+                    }
+                    Assert.True(sawColor && sawMetallic && sawMainTex && sawHidden);
+
+                    using var shaderVisibleOnly = Exec("shader_properties_list", new { shader = "Custom/McpInspectTest", includeHidden = false });
+                    Assert.True(shaderVisibleOnly.RootElement.GetProperty("ok").GetBoolean());
+                    foreach (var sp in shaderVisibleOnly.RootElement.GetProperty("result").GetProperty("properties").EnumerateArray())
+                        Assert.NotEqual("_HiddenFlag", sp.GetProperty("name").GetString());
+
+                    using var matProps = Exec("shader_properties_list", new { materialId = EditMcpBridge.MakeHandle(mat) });
+                    Assert.True(matProps.RootElement.GetProperty("ok").GetBoolean(), matProps.RootElement.ToString());
+                    bool checkedColor = false;
+                    foreach (var sp in matProps.RootElement.GetProperty("result").GetProperty("properties").EnumerateArray())
+                    {
+                        if (sp.GetProperty("name").GetString() == "_Color")
+                        {
+                            var cv = sp.GetProperty("currentValue");
+                            Assert.Equal(0.2f, cv[0].GetSingle(), 3);
+                            Assert.Equal(0.8f, cv[1].GetSingle(), 3);
+                            checkedColor = true;
+                        }
+                    }
+                    Assert.True(checkedColor);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(mat);
+                    Shader.Unregister(customShader);
+                    Object.DestroyImmediate(customShader);
+                }
+
+                // 3. bounds_get on compound hierarchy & empty fallback.
+                var floor = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                floor.name = "Floor";
+                floor.transform.position = new Vector3(0f, -0.5f, 0f);
+                floor.transform.localScale = new Vector3(10f, 1f, 10f);
+
+                var propRoot = new GameObject("CompoundProp");
+                propRoot.transform.position = new Vector3(0f, 2f, 0f);
+                var propChild = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                propChild.name = "ChildBox";
+                propChild.transform.SetParent(propRoot.transform, worldPositionStays: false);
+                propChild.transform.localPosition = new Vector3(0f, 0.5f, 0f);
+
+                using var bCompound = Exec("bounds_get", new { id = EditMcpBridge.MakeHandle(propRoot) });
+                Assert.True(bCompound.RootElement.GetProperty("ok").GetBoolean());
+                var bRes = bCompound.RootElement.GetProperty("result");
+                Assert.True(bRes.GetProperty("hasBounds").GetBoolean());
+                Assert.Equal(2.0f, bRes.GetProperty("min")[1].GetSingle(), 2);
+                Assert.Equal(3.0f, bRes.GetProperty("max")[1].GetSingle(), 2);
+
+                using var bNoChildren = Exec("bounds_get", new { id = EditMcpBridge.MakeHandle(propRoot), includeChildren = false });
+                Assert.False(bNoChildren.RootElement.GetProperty("result").GetProperty("hasBounds").GetBoolean());
+                Assert.True(bNoChildren.RootElement.GetProperty("result").GetProperty("fallbackToTransform").GetBoolean());
+
+                // 4. scene_raycast: top-down ray hits CompoundProp's ChildBox first, then Floor; ignoreIds skips CompoundProp subtree!
+                using var rcAll = Exec("scene_raycast", new { origin = new[] { 0f, 10f, 0f }, direction = new[] { 0f, -1f, 0f } });
+                Assert.True(rcAll.RootElement.GetProperty("ok").GetBoolean());
+                var hits = rcAll.RootElement.GetProperty("result").GetProperty("hits");
+                Assert.Equal(2, hits.GetArrayLength());
+                Assert.Equal("ChildBox", hits[0].GetProperty("name").GetString());
+                Assert.Equal(3f, hits[0].GetProperty("point")[1].GetSingle(), 2);
+                Assert.Equal(1f, hits[0].GetProperty("normal")[1].GetSingle(), 2);
+                Assert.Equal("Floor", hits[1].GetProperty("name").GetString());
+                Assert.Equal(0f, hits[1].GetProperty("point")[1].GetSingle(), 2);
+                Assert.Equal(1f, hits[1].GetProperty("normal")[1].GetSingle(), 2);
+
+                using var rcIgnore = Exec("scene_raycast", new
+                {
+                    origin = new[] { 0f, 10f, 0f },
+                    direction = new[] { 0f, -1f, 0f },
+                    ignoreIds = new[] { EditMcpBridge.MakeHandle(propRoot) },
+                });
+                Assert.True(rcIgnore.RootElement.GetProperty("ok").GetBoolean());
+                var igHits = rcIgnore.RootElement.GetProperty("result").GetProperty("hits");
+                Assert.Equal(1, igHits.GetArrayLength());
+                Assert.Equal("Floor", igHits[0].GetProperty("name").GetString());
+
+                // screenUv raycast from editor_camera centered on ChildBox.
+                var cam = EditModeView.EnsureCamera();
+                cam.transform.position = new Vector3(0f, 2.5f, -5f);
+                cam.transform.rotation = Quaternion.identity;
+                EditModeView.SyncFromCameraTransform();
+                using var rcUv = Exec("scene_raycast", new { screenUv = new[] { 0.5f, 0.5f } });
+                Assert.True(rcUv.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("ChildBox", rcUv.RootElement.GetProperty("result").GetProperty("hits")[0].GetProperty("name").GetString());
+
+                // 5. runtime_stats reports live camera/audio/rigidbody/heap telemetry.
+                var camObj = new GameObject("SceneCam");
+                camObj.AddComponent<Camera>();
+                var audioObj = new GameObject("Sfx");
+                audioObj.AddComponent<AudioSource>();
+                floor.AddComponent<Rigidbody>();
+
+                using var statsDoc = Exec("runtime_stats", new { });
+                Assert.True(statsDoc.RootElement.GetProperty("ok").GetBoolean());
+                var stats = statsDoc.RootElement.GetProperty("result");
+                Assert.Equal("Edit", stats.GetProperty("phase").GetString());
+                Assert.Equal(1, stats.GetProperty("activeCameraCount").GetInt32());
+                Assert.Equal(1, stats.GetProperty("activeAudioSourceCount").GetInt32());
+                Assert.Equal(1, stats.GetProperty("rigidbodyCount").GetInt32());
+                Assert.True(stats.GetProperty("managedHeapMb").GetDouble() > 0.0);
             }
             finally
             {
