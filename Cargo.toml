@@ -41,6 +41,7 @@ unbound-source-identity = { path = "crates/unbound-source-identity" }
 unbound-mcp = { path = "crates/unbound-mcp" }
 unbound-mobile-runtime = { path = "crates/unbound-mobile-runtime" }
 unbound-plugin-api = { path = "crates/unbound-plugin-api" }
+unbound-editor-ui = { path = "crates/unbound-editor-ui" }
 
 [profile.dev]
 opt-level = 1

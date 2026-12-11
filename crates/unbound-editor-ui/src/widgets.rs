@@ -1,0 +1,1081 @@
+//! Reusable Unity-style custom widgets and crisp vector icons painted directly with `egui::Painter`.
+
+use crate::theme::Theme;
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2,
+};
+
+/// Vector icon glyphs painted cleanly at any HiDPI scale factor (zero missing font tofu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconKind {
+    Cube,
+    Prefab,
+    Camera,
+    Light,
+    Folder,
+    FolderOpen,
+    Script,
+    Material,
+    Texture,
+    Audio,
+    Scene,
+    Shader,
+    Mesh,
+    Animation,
+    Animator,
+    Asset,
+    Play,
+    Pause,
+    Step,
+    ViewTool,
+    MoveTool,
+    RotateTool,
+    ScaleTool,
+    RectTool,
+    TransformTool,
+    Search,
+    Info,
+    Warning,
+    Error,
+    Plus,
+    ChevronRight,
+    ChevronDown,
+    DotsVertical,
+    Grid,
+    Gizmo,
+    Settings,
+}
+
+/// Paints a crisp vector icon inside `rect` using `color`.
+pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.5;
+    let stroke = Stroke::new((s * 0.19).clamp(1.2, 2.0), color);
+
+    match icon {
+        IconKind::Cube | IconKind::Prefab => {
+            let pts = [
+                pos2(c.x, c.y - s * 0.85),
+                pos2(c.x + s * 0.78, c.y - s * 0.42),
+                pos2(c.x + s * 0.78, c.y + s * 0.42),
+                pos2(c.x, c.y + s * 0.85),
+                pos2(c.x - s * 0.78, c.y + s * 0.42),
+                pos2(c.x - s * 0.78, c.y - s * 0.42),
+            ];
+            if icon == IconKind::Prefab {
+                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 46);
+                painter.add(egui::Shape::convex_polygon(pts.to_vec(), fill, stroke));
+            } else {
+                painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
+            }
+            painter.line_segment([c, pts[1]], stroke);
+            painter.line_segment([c, pts[5]], stroke);
+            painter.line_segment([c, pts[3]], stroke);
+        }
+        IconKind::Camera => {
+            let body = Rect::from_min_max(
+                pos2(c.x - s * 0.85, c.y - s * 0.45),
+                pos2(c.x + s * 0.25, c.y + s * 0.45),
+            );
+            painter.rect_stroke(
+                body,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let lens = vec![
+                pos2(c.x + s * 0.28, c.y - s * 0.22),
+                pos2(c.x + s * 0.85, c.y - s * 0.50),
+                pos2(c.x + s * 0.85, c.y + s * 0.50),
+                pos2(c.x + s * 0.28, c.y + s * 0.22),
+            ];
+            painter.add(egui::Shape::closed_line(lens, stroke));
+        }
+        IconKind::Light => {
+            painter.circle_stroke(c, s * 0.36, stroke);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = a.sin_cos();
+                painter.line_segment(
+                    [
+                        pos2(c.x + cos * s * 0.56, c.y + sin * s * 0.56),
+                        pos2(c.x + cos * s * 0.86, c.y + sin * s * 0.86),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        IconKind::Folder | IconKind::FolderOpen => {
+            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36);
+            let body = Rect::from_min_max(
+                pos2(c.x - s * 0.84, c.y - s * 0.42),
+                pos2(c.x + s * 0.84, c.y + s * 0.65),
+            );
+            let tab = Rect::from_min_max(
+                pos2(c.x - s * 0.84, c.y - s * 0.68),
+                pos2(c.x - s * 0.08, c.y - s * 0.36),
+            );
+            painter.rect(
+                tab,
+                CornerRadius::same(2),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect(
+                body,
+                CornerRadius::same(2),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            if icon == IconKind::FolderOpen {
+                painter.line_segment(
+                    [
+                        pos2(c.x - s * 0.62, c.y + s * 0.05),
+                        pos2(c.x + s * 0.62, c.y + s * 0.05),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        IconKind::Script => {
+            let doc = Rect::from_min_max(
+                pos2(c.x - s * 0.72, c.y - s * 0.82),
+                pos2(c.x + s * 0.72, c.y + s * 0.82),
+            );
+            painter.rect_stroke(doc, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                "C#",
+                FontId::monospace((s * 0.95).clamp(8.0, 22.0)),
+                color,
+            );
+        }
+        IconKind::Material => {
+            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44);
+            painter.circle(c, s * 0.74, fill, stroke);
+            painter.circle_filled(pos2(c.x - s * 0.24, c.y - s * 0.24), s * 0.18, color);
+        }
+        IconKind::Texture => {
+            let box_r = Rect::from_center_size(c, vec2(s * 1.56, s * 1.40));
+            painter.rect_stroke(
+                box_r,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let pts = vec![
+                pos2(box_r.left() + s * 0.18, box_r.bottom() - s * 0.20),
+                pos2(c.x - s * 0.16, c.y - s * 0.04),
+                pos2(c.x + s * 0.14, c.y + s * 0.24),
+                pos2(c.x + s * 0.42, c.y - s * 0.16),
+                pos2(box_r.right() - s * 0.18, box_r.bottom() - s * 0.20),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+            painter.circle_filled(pos2(c.x - s * 0.34, c.y - s * 0.30), s * 0.14, color);
+        }
+        IconKind::Audio => {
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.56, c.y - s * 0.24),
+                    pos2(c.x - s * 0.56, c.y + s * 0.24),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.20, c.y - s * 0.62),
+                    pos2(c.x - s * 0.20, c.y + s * 0.62),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.18, c.y - s * 0.42),
+                    pos2(c.x + s * 0.18, c.y + s * 0.42),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.56, c.y - s * 0.68),
+                    pos2(c.x + s * 0.56, c.y + s * 0.68),
+                ],
+                stroke,
+            );
+        }
+        IconKind::Scene => {
+            let pts = vec![
+                pos2(c.x, c.y - s * 0.80),
+                pos2(c.x + s * 0.78, c.y),
+                pos2(c.x, c.y + s * 0.80),
+                pos2(c.x - s * 0.78, c.y),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.circle_filled(c, s * 0.16, color);
+        }
+        IconKind::Shader => {
+            let doc = Rect::from_min_max(
+                pos2(c.x - s * 0.76, c.y - s * 0.80),
+                pos2(c.x + s * 0.76, c.y + s * 0.80),
+            );
+            painter.rect_stroke(doc, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                "FX",
+                FontId::monospace((s * 0.90).clamp(8.0, 20.0)),
+                color,
+            );
+        }
+        IconKind::Mesh => {
+            let pts = vec![
+                pos2(c.x, c.y - s * 0.80),
+                pos2(c.x + s * 0.80, c.y + s * 0.65),
+                pos2(c.x - s * 0.80, c.y + s * 0.65),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.80), pos2(c.x, c.y + s * 0.65)],
+                stroke,
+            );
+        }
+        IconKind::Animation => {
+            let pts = vec![
+                pos2(c.x - s * 0.78, c.y + s * 0.45),
+                pos2(c.x - s * 0.25, c.y - s * 0.55),
+                pos2(c.x + s * 0.25, c.y + s * 0.35),
+                pos2(c.x + s * 0.78, c.y - s * 0.45),
+            ];
+            painter.add(egui::Shape::line(pts.clone(), stroke));
+            for p in pts {
+                painter.circle_filled(p, s * 0.14, color);
+            }
+        }
+        IconKind::Animator => {
+            let n1 = Rect::from_center_size(
+                pos2(c.x - s * 0.45, c.y - s * 0.35),
+                vec2(s * 0.65, s * 0.42),
+            );
+            let n2 = Rect::from_center_size(
+                pos2(c.x + s * 0.45, c.y + s * 0.35),
+                vec2(s * 0.65, s * 0.42),
+            );
+            painter.rect_stroke(n1, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(n2, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([n1.right_center(), n2.left_center()], stroke);
+        }
+        IconKind::Asset => {
+            let doc = Rect::from_min_max(
+                pos2(c.x - s * 0.65, c.y - s * 0.80),
+                pos2(c.x + s * 0.65, c.y + s * 0.80),
+            );
+            painter.rect_stroke(doc, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.35, c.y - s * 0.20),
+                    pos2(c.x + s * 0.35, c.y - s * 0.20),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.35, c.y + s * 0.20),
+                    pos2(c.x + s * 0.20, c.y + s * 0.20),
+                ],
+                stroke,
+            );
+        }
+        IconKind::Play => {
+            let tri = vec![
+                pos2(c.x - s * 0.45, c.y - s * 0.68),
+                pos2(c.x + s * 0.68, c.y),
+                pos2(c.x - s * 0.45, c.y + s * 0.68),
+            ];
+            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        IconKind::Pause => {
+            let w = s * 0.36;
+            let h = s * 1.28;
+            painter.rect_filled(
+                Rect::from_center_size(pos2(c.x - s * 0.36, c.y), vec2(w, h)),
+                CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(pos2(c.x + s * 0.36, c.y), vec2(w, h)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        IconKind::Step => {
+            let tri = vec![
+                pos2(c.x - s * 0.65, c.y - s * 0.62),
+                pos2(c.x + s * 0.25, c.y),
+                pos2(c.x - s * 0.65, c.y + s * 0.62),
+            ];
+            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+            painter.rect_filled(
+                Rect::from_center_size(pos2(c.x + s * 0.54, c.y), vec2(s * 0.26, s * 1.24)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        IconKind::ViewTool => {
+            painter.circle_stroke(c, s * 0.62, stroke);
+            painter.circle_filled(c, s * 0.18, color);
+        }
+        IconKind::MoveTool => {
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.85), pos2(c.x, c.y + s * 0.85)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.85, c.y), pos2(c.x + s * 0.85, c.y)],
+                stroke,
+            );
+            let a = s * 0.26;
+            for (tip, d1, d2) in [
+                (pos2(c.x, c.y - s * 0.85), vec2(-a, a), vec2(a, a)),
+                (pos2(c.x, c.y + s * 0.85), vec2(-a, -a), vec2(a, -a)),
+                (pos2(c.x - s * 0.85, c.y), vec2(a, -a), vec2(a, a)),
+                (pos2(c.x + s * 0.85, c.y), vec2(-a, -a), vec2(-a, a)),
+            ] {
+                painter.line_segment([tip, tip + d1], stroke);
+                painter.line_segment([tip, tip + d2], stroke);
+            }
+        }
+        IconKind::RotateTool => {
+            let mut pts = Vec::with_capacity(14);
+            for i in 0..13 {
+                let t = -0.35 + (i as f32 / 12.0) * std::f32::consts::PI * 1.55;
+                pts.push(pos2(c.x + t.cos() * s * 0.68, c.y + t.sin() * s * 0.68));
+            }
+            painter.add(egui::Shape::line(pts, stroke));
+            let tip = pos2(c.x + s * 0.68, c.y - s * 0.24);
+            painter.line_segment([tip, tip + vec2(-s * 0.34, -s * 0.08)], stroke);
+            painter.line_segment([tip, tip + vec2(-s * 0.06, -s * 0.36)], stroke);
+        }
+        IconKind::ScaleTool => {
+            let small = Rect::from_min_max(
+                pos2(c.x - s * 0.78, c.y + s * 0.02),
+                pos2(c.x - s * 0.02, c.y + s * 0.78),
+            );
+            painter.rect_stroke(
+                small,
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.02, c.y + s * 0.02),
+                    pos2(c.x + s * 0.76, c.y - s * 0.76),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.76, c.y - s * 0.76),
+                    pos2(c.x + s * 0.28, c.y - s * 0.76),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.76, c.y - s * 0.76),
+                    pos2(c.x + s * 0.76, c.y - s * 0.28),
+                ],
+                stroke,
+            );
+        }
+        IconKind::RectTool => {
+            let r = Rect::from_center_size(c, vec2(s * 1.38, s * 1.38));
+            painter.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            for p in [
+                r.left_top(),
+                r.right_top(),
+                r.left_bottom(),
+                r.right_bottom(),
+            ] {
+                painter.circle_filled(p, s * 0.16, color);
+            }
+        }
+        IconKind::TransformTool => {
+            painter.circle_stroke(c, s * 0.68, stroke);
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.85), pos2(c.x, c.y + s * 0.85)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.85, c.y), pos2(c.x + s * 0.85, c.y)],
+                stroke,
+            );
+        }
+        IconKind::Search => {
+            let cc = pos2(c.x - s * 0.16, c.y - s * 0.16);
+            painter.circle_stroke(cc, s * 0.52, stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.22, c.y + s * 0.22),
+                    pos2(c.x + s * 0.76, c.y + s * 0.76),
+                ],
+                stroke,
+            );
+        }
+        IconKind::Info => {
+            painter.circle_stroke(c, s * 0.76, stroke);
+            painter.circle_filled(pos2(c.x, c.y - s * 0.30), s * 0.12, color);
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.04), pos2(c.x, c.y + s * 0.42)],
+                stroke,
+            );
+        }
+        IconKind::Warning => {
+            let tri = vec![
+                pos2(c.x, c.y - s * 0.78),
+                pos2(c.x + s * 0.82, c.y + s * 0.68),
+                pos2(c.x - s * 0.82, c.y + s * 0.68),
+            ];
+            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
+            painter.add(egui::Shape::convex_polygon(tri, fill, stroke));
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.28), pos2(c.x, c.y + s * 0.18)],
+                stroke,
+            );
+            painter.circle_filled(pos2(c.x, c.y + s * 0.42), s * 0.10, color);
+        }
+        IconKind::Error => {
+            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
+            painter.circle(c, s * 0.76, fill, stroke);
+            let d = s * 0.34;
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y - d), pos2(c.x - d, c.y + d)], stroke);
+        }
+        IconKind::Plus => {
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.62), pos2(c.x, c.y + s * 0.62)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.62, c.y), pos2(c.x + s * 0.62, c.y)],
+                stroke,
+            );
+        }
+        IconKind::ChevronRight => {
+            let pts = vec![
+                pos2(c.x - s * 0.25, c.y - s * 0.48),
+                pos2(c.x + s * 0.32, c.y),
+                pos2(c.x - s * 0.25, c.y + s * 0.48),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        IconKind::ChevronDown => {
+            let pts = vec![
+                pos2(c.x - s * 0.48, c.y - s * 0.22),
+                pos2(c.x, c.y + s * 0.32),
+                pos2(c.x + s * 0.48, c.y - s * 0.22),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        IconKind::DotsVertical => {
+            let r = (s * 0.16).max(1.2);
+            painter.circle_filled(pos2(c.x, c.y - s * 0.52), r, color);
+            painter.circle_filled(c, r, color);
+            painter.circle_filled(pos2(c.x, c.y + s * 0.52), r, color);
+        }
+        IconKind::Grid => {
+            let r = Rect::from_center_size(c, vec2(s * 1.44, s * 1.44));
+            painter.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([pos2(c.x, r.top()), pos2(c.x, r.bottom())], stroke);
+            painter.line_segment([pos2(r.left(), c.y), pos2(r.right(), c.y)], stroke);
+        }
+        IconKind::Gizmo => {
+            painter.circle_stroke(c, s * 0.65, stroke);
+            painter.line_segment(
+                [pos2(c.x - s * 0.65, c.y), pos2(c.x + s * 0.65, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.65), pos2(c.x, c.y + s * 0.65)],
+                stroke,
+            );
+        }
+        IconKind::Settings => {
+            painter.circle_stroke(c, s * 0.34, stroke);
+            painter.circle_stroke(c, s * 0.68, stroke);
+        }
+    }
+}
+
+/// Allocates a small icon widget and paints `icon`.
+pub fn icon_widget(ui: &mut Ui, size: f32, icon: IconKind, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_icon(ui.painter(), rect, icon, color);
+    }
+    resp
+}
+
+/// Toolbar icon toggle button matching the approved `Noir` segmented bar look.
+pub fn toolbar_icon_btn(
+    ui: &mut Ui,
+    theme: &Theme,
+    active: bool,
+    play_tint: bool,
+    icon: IconKind,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if active && play_tint {
+            theme.sem_play
+        } else if active {
+            theme.selected_strong
+        } else if resp.hovered() {
+            theme.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if active && play_tint {
+            Color32::WHITE
+        } else if active || resp.hovered() {
+            theme.text
+        } else {
+            theme.text_2
+        };
+        ui.painter().rect_filled(rect, theme.small_radius(), fill);
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
+        paint_icon(ui.painter(), icon_rect, icon, fg);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Toolbar text toggle button (e.g. `Pivot` / `Center`, `Local` / `Global`).
+pub fn toolbar_text_btn(
+    ui: &mut Ui,
+    theme: &Theme,
+    active: bool,
+    label: &str,
+    tooltip: &str,
+) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.5),
+        if active { theme.text } else { theme.text_2 },
+    );
+    let desired = vec2(galley.size().x + 16.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if active {
+            theme.selected_strong
+        } else if resp.hovered() {
+            theme.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, theme.small_radius(), fill);
+        let text_color = if active || resp.hovered() {
+            theme.text
+        } else {
+            theme.text_2
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            text_color,
+        );
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Compact search input with leading magnifying glass icon and trailing clear `x`.
+pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -> bool {
+    let mut changed = false;
+    egui::Frame::NONE
+        .fill(theme.input)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(theme.small_radius())
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                icon_widget(ui, 12.0, IconKind::Search, theme.text_3);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text(egui::RichText::new(hint).color(theme.text_3).size(11.0))
+                        .frame(egui::Frame::NONE)
+                        .font(FontId::proportional(11.5))
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.changed() {
+                    changed = true;
+                }
+                if !text.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("x").size(10.5).color(theme.text_3),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                {
+                    text.clear();
+                    changed = true;
+                }
+            });
+        });
+    changed
+}
+
+/// Unity-style RGB axis-tagged numeric drag-scrub field (`X`, `Y`, `Z`, `W`).
+pub fn axis_drag_f32(
+    ui: &mut Ui,
+    theme: &Theme,
+    axis: &str,
+    axis_color: Color32,
+    value: &mut f32,
+    speed: f64,
+    width: f32,
+) -> Response {
+    let tag_w = 15.0;
+    let total_h = 22.0;
+    let (outer, _) = ui.allocate_exact_size(vec2(width.max(46.0), total_h), Sense::hover());
+    let tag_rect = Rect::from_min_size(outer.min, vec2(tag_w, total_h));
+    let field_rect = Rect::from_min_max(pos2(outer.min.x + tag_w, outer.min.y), outer.max);
+
+    ui.painter().rect(
+        outer,
+        CornerRadius::same(4),
+        theme.input,
+        Stroke::new(1.0, theme.border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().rect_filled(
+        tag_rect,
+        CornerRadius {
+            nw: 4,
+            sw: 4,
+            ne: 0,
+            se: 0,
+        },
+        axis_color,
+    );
+    ui.painter().text(
+        tag_rect.center(),
+        Align2::CENTER_CENTER,
+        axis,
+        FontId::proportional(9.5),
+        Color32::WHITE,
+    );
+
+    // Allow scrubbing on the colored axis tag as well as the drag value itself.
+    let tag_resp = ui.interact(
+        tag_rect,
+        ui.scope_id()
+            .with(("axis_tag", axis, outer.min.x as i32, outer.min.y as i32)),
+        Sense::drag(),
+    );
+    let mut tag_changed = false;
+    if tag_resp.hovered() || tag_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if tag_resp.dragged() {
+        *value += tag_resp.drag_delta().x * (speed as f32);
+        tag_changed = true;
+    }
+
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(field_rect.shrink2(vec2(3.0, 1.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let mut dv_resp = child.add(egui::DragValue::new(value).speed(speed).max_decimals(3));
+    if tag_changed {
+        dv_resp.mark_changed();
+    }
+    dv_resp
+}
+
+/// Unity-style 3-component `Vector3` field with X red, Y green, Z blue tags.
+pub fn vec3_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> bool {
+    let avail = ui.available_width().max(150.0);
+    let gap = 4.0;
+    let w = ((avail - gap * 2.0) / 3.0).max(46.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
+        changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
+        changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
+    });
+    changed
+}
+
+/// Unity-style 2-component `Vector2` field with X red, Y green tags.
+pub fn vec2_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 2], speed: f64) -> bool {
+    let avail = ui.available_width().max(100.0);
+    let gap = 4.0;
+    let w = ((avail - gap) / 2.0).max(46.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
+        changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
+    });
+    changed
+}
+
+/// Unity-style 4-component `Vector4` field with X/Y/Z/W tags.
+pub fn vec4_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 4], speed: f64) -> bool {
+    let avail = ui.available_width().max(188.0);
+    let gap = 3.0;
+    let w = ((avail - gap * 3.0) / 4.0).max(44.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
+        changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
+        changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
+        changed |= axis_drag_f32(ui, theme, "W", theme.text_3, &mut v[3], speed, w).changed();
+    });
+    changed
+}
+
+/// Unity-style 2-column Inspector property row with optional Prefab Override blue bar & bold label.
+pub fn property_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    is_overridden: bool,
+    add_value: impl FnOnce(&mut Ui),
+) {
+    let row_start = ui.cursor().min;
+    let label_w = (ui.available_width() * 0.36).clamp(84.0, 148.0);
+    let resp = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let lbl_text = if is_overridden {
+            egui::RichText::new(label)
+                .size(11.0)
+                .strong()
+                .color(theme.text)
+        } else {
+            egui::RichText::new(label).size(11.0).color(theme.text_2)
+        };
+        ui.add_sized(vec2(label_w, 20.0), egui::Label::new(lbl_text).truncate());
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), add_value);
+    });
+    if is_overridden {
+        let bar = Rect::from_min_max(
+            pos2(row_start.x - 6.0, resp.response.rect.top() + 1.0),
+            pos2(row_start.x - 3.5, resp.response.rect.bottom() - 1.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), theme.sem_override);
+    }
+}
+
+/// Unity-style Color swatch with bottom alpha bar and optional HDR badge.
+pub fn color_swatch_button(ui: &mut Ui, theme: &Theme, rgba: [f32; 4], hdr: bool) -> Response {
+    let w = ui.available_width().max(64.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let top = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - 4.0));
+        let alpha_bar = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 4.0), rect.max);
+        let rgb = Color32::from_rgb(
+            (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+        ui.painter().rect_filled(
+            top,
+            CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            },
+            rgb,
+        );
+        ui.painter().rect_filled(
+            alpha_bar,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 4,
+                se: 4,
+            },
+            Color32::from_gray(32),
+        );
+        let alpha_w = alpha_bar.width() * rgba[3].clamp(0.0, 1.0);
+        ui.painter().rect_filled(
+            Rect::from_min_size(alpha_bar.min, vec2(alpha_w, alpha_bar.height())),
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 4,
+                se: 0,
+            },
+            Color32::WHITE,
+        );
+        if hdr {
+            let luma = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2];
+            let fg = if luma > 0.55 {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
+            ui.painter().text(
+                pos2(top.right() - 5.0, top.center().y),
+                Align2::RIGHT_CENTER,
+                "HDR",
+                FontId::monospace(9.0),
+                fg,
+            );
+        }
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(
+                1.0,
+                if resp.hovered() {
+                    theme.text_2
+                } else {
+                    theme.border_strong
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp
+}
+
+/// Renders an AnimationCurve preview box with keyframes.
+pub fn curve_preview(ui: &mut Ui, theme: &Theme, keys: &[(f32, f32)], height: f32) -> Response {
+    let w = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(4),
+            theme.input,
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
+        let inner = rect.shrink2(vec2(5.0, 4.0));
+        ui.painter().line_segment(
+            [
+                pos2(inner.left(), inner.center().y),
+                pos2(inner.right(), inner.center().y),
+            ],
+            Stroke::new(0.8, theme.border_subtle),
+        );
+        if keys.len() >= 2 {
+            let mut min_t = f32::INFINITY;
+            let mut max_t = f32::NEG_INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for &(t, v) in keys {
+                min_t = min_t.min(t);
+                max_t = max_t.max(t);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let dt = (max_t - min_t).max(1e-4);
+            let dv = (max_v - min_v).max(1e-4);
+            let pts: Vec<Pos2> = keys
+                .iter()
+                .map(|&(t, v)| {
+                    let nx = (t - min_t) / dt;
+                    let ny = 1.0 - (v - min_v) / dv;
+                    pos2(
+                        inner.left() + nx * inner.width(),
+                        inner.top() + ny * inner.height(),
+                    )
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(1.8, theme.sem_y),
+            ));
+            for p in pts {
+                ui.painter().circle_filled(p, 2.5, theme.text);
+            }
+        }
+    }
+    resp
+}
+
+/// Renders a horizontal color Gradient preview bar.
+pub fn gradient_preview(
+    ui: &mut Ui,
+    theme: &Theme,
+    stops: &[(f32, [f32; 4])],
+    height: f32,
+) -> Response {
+    let w = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let steps = 24usize;
+        let sw = rect.width() / steps as f32;
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) / steps as f32;
+            let col = sample_gradient(stops, t);
+            let seg = Rect::from_min_size(
+                pos2(rect.left() + i as f32 * sw, rect.top()),
+                vec2(sw + 0.5, rect.height()),
+            );
+            ui.painter().rect_filled(seg, CornerRadius::ZERO, col);
+        }
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, theme.border_strong),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp
+}
+
+fn sample_gradient(stops: &[(f32, [f32; 4])], t: f32) -> Color32 {
+    if stops.is_empty() {
+        return Color32::GRAY;
+    }
+    if stops.len() == 1 || t <= stops[0].0 {
+        return rgba_to_c32(stops[0].1);
+    }
+    for w in stops.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let f = if (t1 - t0).abs() < 1e-5 {
+                0.0
+            } else {
+                ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+            };
+            return rgba_to_c32([
+                c0[0] + (c1[0] - c0[0]) * f,
+                c0[1] + (c1[1] - c0[1]) * f,
+                c0[2] + (c1[2] - c0[2]) * f,
+                1.0,
+            ]);
+        }
+    }
+    rgba_to_c32(stops.last().unwrap().1)
+}
+
+fn rgba_to_c32(c: [f32; 4]) -> Color32 {
+    Color32::from_rgb(
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+/// Compact pill badge (used for Console counts, status tags, and prefab overrides).
+pub fn pill_badge(
+    ui: &mut Ui,
+    bg: Color32,
+    fg: Color32,
+    border: Color32,
+    text: &str,
+    active: bool,
+) -> Response {
+    let eff_bg = if active { bg } else { Color32::TRANSPARENT };
+    let eff_fg = if active {
+        fg
+    } else {
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 120)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::monospace(10.5), eff_fg);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 20.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            eff_bg,
+            Stroke::new(
+                1.0,
+                if active {
+                    border
+                } else {
+                    Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), 70)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::monospace(10.5),
+            eff_fg,
+        );
+    }
+    resp
+}
+
+/// Picks the best vector icon & semantic tint for a Unity asset type / extension.
+pub fn asset_icon_and_color(
+    asset_type: &str,
+    path: &str,
+    is_folder: bool,
+    theme: &Theme,
+) -> (IconKind, Color32) {
+    if is_folder {
+        return (IconKind::Folder, theme.text_2);
+    }
+    let lower_path = path.to_ascii_lowercase();
+    let lower_type = asset_type.to_ascii_lowercase();
+    if lower_path.ends_with(".prefab") || lower_type.contains("prefab") {
+        (IconKind::Prefab, theme.sem_prefab)
+    } else if lower_path.ends_with(".unity") || lower_type.contains("sceneasset") {
+        (IconKind::Scene, theme.text)
+    } else if lower_path.ends_with(".cs") || lower_type.contains("monoscript") {
+        (IconKind::Script, theme.text_2)
+    } else if lower_path.ends_with(".mat") || lower_type.contains("material") {
+        (IconKind::Material, theme.text)
+    } else if lower_path.ends_with(".png")
+        || lower_path.ends_with(".jpg")
+        || lower_path.ends_with(".jpeg")
+        || lower_path.ends_with(".tga")
+        || lower_path.ends_with(".psd")
+        || lower_path.ends_with(".exr")
+        || lower_type.contains("texture")
+        || lower_type.contains("sprite")
+    {
+        (IconKind::Texture, Color32::from_rgb(0x38, 0xBD, 0xF8))
+    } else if lower_path.ends_with(".wav")
+        || lower_path.ends_with(".ogg")
+        || lower_path.ends_with(".mp3")
+        || lower_type.contains("audioclip")
+    {
+        (IconKind::Audio, theme.sem_warn)
+    } else if lower_path.ends_with(".shader")
+        || lower_path.ends_with(".hlsl")
+        || lower_path.ends_with(".compute")
+        || lower_type.contains("shader")
+    {
+        (IconKind::Shader, theme.text_3)
+    } else if lower_path.ends_with(".fbx")
+        || lower_path.ends_with(".obj")
+        || lower_path.ends_with(".glb")
+        || lower_path.ends_with(".gltf")
+        || lower_type.contains("mesh")
+    {
+        (IconKind::Mesh, theme.sem_y)
+    } else if lower_path.ends_with(".anim") || lower_type.contains("animationclip") {
+        (IconKind::Animation, theme.sem_prefab)
+    } else if lower_path.ends_with(".controller") || lower_type.contains("animatorcontroller") {
+        (IconKind::Animator, theme.sem_warn)
+    } else {
+        (IconKind::Asset, theme.text_2)
+    }
+}

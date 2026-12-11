@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod input;
 pub mod materials;
+pub mod overlay;
 pub mod remote;
 pub mod render;
 pub mod shaderlab;
@@ -477,6 +478,26 @@ pub fn run(
     backend: Arc<GpuBackend>,
     options: AppOptions,
 ) -> Result<()> {
+    run_internal(driver, backend, options, None)
+}
+
+/// Runs the windowed app with a native GPU [`overlay::EditorOverlay`] wrapping and embedding
+/// the live engine viewport (used by interactive `unbound edit`).
+pub fn run_with_overlay(
+    driver: Box<dyn FrameDriver>,
+    backend: Arc<GpuBackend>,
+    options: AppOptions,
+    overlay: Box<dyn overlay::EditorOverlay>,
+) -> Result<()> {
+    run_internal(driver, backend, options, Some(overlay))
+}
+
+fn run_internal(
+    driver: Box<dyn FrameDriver>,
+    backend: Arc<GpuBackend>,
+    options: AppOptions,
+    overlay: Option<Box<dyn overlay::EditorOverlay>>,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     let _activity = macos_activity::AppNapGuard::begin();
     let resources = render::device::take_started(unbound_runtime::graphics_device::get());
@@ -494,6 +515,9 @@ pub fn run(
         window: None,
         window_state: WindowState::new(options.width.max(1), options.height.max(1), 1.0),
         presenter: None,
+        overlay,
+        overlay_screenshot_saved: false,
+        empty_keys: input::KeySet::default(),
         driver: Driver {
             inner: driver,
             backend,
@@ -583,6 +607,9 @@ struct App {
     window: Option<Arc<Window>>,
     window_state: WindowState,
     presenter: Option<render::Presenter>,
+    overlay: Option<Box<dyn overlay::EditorOverlay>>,
+    overlay_screenshot_saved: bool,
+    empty_keys: input::KeySet,
     driver: Driver,
     settings: RunSettings,
     pressed_keys: HashMap<KeyCode, Key>,
@@ -657,6 +684,14 @@ impl ApplicationHandler for App {
             initial_present_mode,
         ) {
             Ok(presenter) => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.init(
+                        &window,
+                        presenter.device(),
+                        presenter.queue(),
+                        presenter.view_format(),
+                    );
+                }
                 self.presenter = Some(presenter);
                 self.window = Some(window);
             }
@@ -673,11 +708,14 @@ impl ApplicationHandler for App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        let Some(window) = &self.window else {
+        let Some(window) = self.window.clone() else {
             return;
         };
         if window.id() != window_id {
             return;
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            let _ = overlay.on_window_event(&window, &event);
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -692,6 +730,9 @@ impl ApplicationHandler for App {
                 self.display_dirty = true;
                 if let Some(presenter) = self.presenter.as_mut() {
                     presenter.resize(size.width, size.height);
+                }
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.on_resize(size.width, size.height);
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -833,6 +874,9 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.driver.stop();
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.shutdown();
+        }
         // Drop the wgpu Surface before the winit Window, both on the main thread (macOS hangs if
         // a window is dropped on another thread or after the event loop tears down).
         self.presenter = None;
@@ -844,6 +888,9 @@ impl App {
     fn exit_app(&mut self, event_loop: &ActiveEventLoop) {
         self.exiting = true;
         self.driver.stop();
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.shutdown();
+        }
         self.presenter = None;
         self.window = None;
         event_loop.exit();
@@ -932,7 +979,22 @@ impl App {
             .frames
             .is_some_and(|limit| self.driver.frames >= limit);
         if let (Some(presenter), Some(window)) = (self.presenter.as_mut(), self.window.as_ref()) {
-            if frozen
+            if let Some(overlay) = self.overlay.as_mut() {
+                let capture_path = if frozen
+                    && self.settings.screenshot.is_some()
+                    && !self.overlay_screenshot_saved
+                {
+                    self.driver.backend.flush();
+                    self.settings.screenshot.as_deref()
+                } else {
+                    None
+                };
+                presenter.present_with_overlay(window, minimized, overlay.as_mut(), capture_path);
+                if capture_path.is_some() {
+                    self.overlay_screenshot_saved = true;
+                    self.settings.saved.store(true, Ordering::SeqCst);
+                }
+            } else if frozen
                 && (self.settings.screenshot_requested
                     || self.settings.pending.load(Ordering::SeqCst) > 0)
             {
@@ -976,7 +1038,10 @@ impl App {
             self.pending_mouse_motion.clear();
             self.pending_events.clear();
             // Frozen on the last frame: request the screenshot once and wait for completion.
-            if self.settings.screenshot.is_some() && !self.settings.screenshot_requested {
+            if self.overlay.is_none()
+                && self.settings.screenshot.is_some()
+                && !self.settings.screenshot_requested
+            {
                 self.settings.screenshot_requested = true;
                 let path = self.settings.screenshot.clone().unwrap();
                 let saved = self.settings.saved.clone();
@@ -1369,23 +1434,83 @@ impl App {
         }
 
         let applied_warp = self.driver.applied_warp.take();
+        let mut screen_width = self.window_state.physical_width() as i32;
+        let mut screen_height = self.window_state.physical_height() as i32;
+        let mut eff_mouse_x = self.driver.mouse.x;
+        let mut eff_mouse_y = self.driver.mouse.y;
+        let mut eff_scroll_x = scroll.x;
+        let mut eff_scroll_y = scroll.y;
+        let mut eff_mouse_buttons = mouse_buttons;
+        let mut eff_keys_ptr = self.driver.keys.0.as_ptr();
+        let mut eff_text_ptr = self.driver.text.as_ptr();
+        let mut eff_text_len = self.driver.text.len() as i32;
+        let mut eff_key_events_ptr = self.driver.key_events.as_ptr();
+        let mut eff_key_event_count = self.driver.key_events.len() as i32;
+
+        if let Some(overlay) = self.overlay.as_mut() {
+            let routing = overlay.viewport_routing(&window);
+            if routing.quit_requested {
+                self.driver.quit_requested = true;
+            }
+            if routing.viewport_size_px.0 >= 64 && routing.viewport_size_px.1 >= 64 {
+                screen_width = routing.viewport_size_px.0 as i32;
+                screen_height = routing.viewport_size_px.1 as i32;
+            }
+            if routing.pass_pointer_to_engine {
+                if let Some([vx, vy, vw, vh]) = routing.viewport_rect_px {
+                    eff_mouse_x = (self.driver.mouse.x - vx).clamp(0.0, vw.max(1.0));
+                    eff_mouse_y = (self.driver.mouse.y - vy).clamp(0.0, vh.max(1.0));
+                }
+            } else {
+                eff_mouse_buttons = 0;
+                for bit in 0..MOUSE_BUTTONS.len() {
+                    let code = input::MOUSE0 + bit as u16;
+                    self.driver.keys.0[(code >> 3) as usize] &= !(1u8 << (code & 7));
+                }
+                self.driver.key_events.retain(|ev| {
+                    ev.key < i32::from(input::MOUSE0) || ev.key >= i32::from(input::MOUSE0) + 5
+                });
+                eff_key_events_ptr = self.driver.key_events.as_ptr();
+                eff_key_event_count = self.driver.key_events.len() as i32;
+            }
+            if !routing.pass_scroll_to_engine {
+                eff_scroll_x = 0.0;
+                eff_scroll_y = 0.0;
+            }
+            if !routing.pass_keyboard_to_engine {
+                eff_keys_ptr = self.empty_keys.0.as_ptr();
+                eff_text_ptr = std::ptr::null();
+                eff_text_len = 0;
+                if !routing.pass_pointer_to_engine {
+                    eff_key_events_ptr = std::ptr::null();
+                    eff_key_event_count = 0;
+                } else {
+                    self.driver.key_events.retain(|ev| {
+                        ev.key >= i32::from(input::MOUSE0) && ev.key < i32::from(input::MOUSE0) + 5
+                    });
+                    eff_key_events_ptr = self.driver.key_events.as_ptr();
+                    eff_key_event_count = self.driver.key_events.len() as i32;
+                }
+            }
+        }
+
         let input = FrameInput {
             real_delta_time: dt,
-            screen_width: self.window_state.physical_width() as i32,
-            screen_height: self.window_state.physical_height() as i32,
-            mouse_x: self.driver.mouse.x,
-            mouse_y: self.driver.mouse.y,
-            scroll_x: scroll.x,
-            scroll_y: scroll.y,
-            mouse_buttons,
+            screen_width,
+            screen_height,
+            mouse_x: eff_mouse_x,
+            mouse_y: eff_mouse_y,
+            scroll_x: eff_scroll_x,
+            scroll_y: eff_scroll_y,
+            mouse_buttons: eff_mouse_buttons,
             // A game played from a browser has the focus there.
             focused: i32::from(self.window_state.focused || watched),
-            keys: self.driver.keys.0.as_ptr(),
-            text: self.driver.text.as_ptr(),
-            text_length: self.driver.text.len() as i32,
+            keys: eff_keys_ptr,
+            text: eff_text_ptr,
+            text_length: eff_text_len,
             quit_requested: i32::from(self.driver.quit_requested),
-            key_events: self.driver.key_events.as_ptr(),
-            key_event_count: self.driver.key_events.len() as i32,
+            key_events: eff_key_events_ptr,
+            key_event_count: eff_key_event_count,
             paced: 1,
             raw_motion_x: raw_motion.x,
             raw_motion_y: raw_motion.y,

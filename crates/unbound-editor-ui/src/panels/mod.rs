@@ -1,0 +1,14 @@
+//! Dockable Editor panels and standard Unity windows.
+
+pub mod build_packages_validator;
+pub mod chrome;
+pub mod console;
+pub mod gizmo_overlay;
+pub mod hierarchy;
+pub mod inspector;
+pub mod project;
+pub mod project_settings;
+pub mod property_drawers;
+pub mod search;
+pub mod unity_windows;
+pub mod viewport;
