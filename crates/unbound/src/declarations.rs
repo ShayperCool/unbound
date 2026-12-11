@@ -2031,10 +2031,10 @@ impl State {
                 }
                 if let Some(program) = pass.program.as_ref().filter(|p| p.surface) {
                     let options = surface_options(&program.code);
-                    if let Some(option) = options
-                        .iter()
-                        .find(|o| !unbound_shaders::keywords::is_measured_surface_option(o))
-                    {
+                    if let Some(option) = options.iter().find(|o| {
+                        o.as_str() != "noinstancing"
+                            && !unbound_shaders::keywords::is_measured_surface_option(o)
+                    }) {
                         return Err(Unknown::fixed(format!(
                             "surface shader option `{option}` is not measured"
                         )));

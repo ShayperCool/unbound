@@ -12,8 +12,9 @@ Unity 6000.0.71f1 reference probe for `#pragma surface` options (`nofog`, `fullf
 - Direct `#pragma multi_compile_fwdbase nodirlightmap` and
   `#pragma multi_compile_prepassfinal nodirlightmap`.
 - Rendered GPU controls comparing `SurfPlain` vs `SurfNoFog` under linear fog, `SurfPlain` vs
-  `SurfAlphaFade` / `SurfStandardAlphaFade` at 50% alpha over a blue background, and `SurfCombined`
-  under fog with alpha blending (numeric channel tolerance `0.05`).
+  `SurfAlphaFade` / `SurfStandardAlphaFade` at 50% alpha over a blue background, `SurfCombined`
+  under fog with alpha blending (numeric channel tolerance `0.02`), and unshadowed compile/render
+  sanity checks for `SurfNoDirLightmap` / `SurfFullFwdShadows` (`SurfNoFwdAdd` is metadata-only).
 
 ## Running
 

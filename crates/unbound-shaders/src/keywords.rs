@@ -428,17 +428,12 @@ impl Space {
     }
 }
 
-/// Whether `#pragma surface` option `option` is measured against Unity 6000.0.71f1
-/// (`tests/projects/surfaceshaderoptions` and `tests/projects/materialeditorfields`).
+/// Whether `#pragma surface` option `option` has its `keywordSpace` measured against Unity
+/// 6000.0.71f1 (`tests/projects/surfaceshaderoptions`).
 pub fn is_measured_surface_option(option: &str) -> bool {
     matches!(
         option,
-        "noinstancing"
-            | "nofog"
-            | "fullforwardshadows"
-            | "nodirlightmap"
-            | "alpha:fade"
-            | "noforwardadd"
+        "nofog" | "fullforwardshadows" | "nodirlightmap" | "alpha:fade" | "noforwardadd"
     )
 }
 
@@ -887,7 +882,13 @@ mod tests {
                 .add_program(&pragmas("#pragma multi_compile_lightpass"))
                 .is_err()
         );
-        for option in ["nolightmap", "noshadow", "keepalpha", "alpha:premul"] {
+        for option in [
+            "noinstancing",
+            "nolightmap",
+            "noshadow",
+            "keepalpha",
+            "alpha:premul",
+        ] {
             assert!(space.add_surface(&[], &[option.to_string()]).is_err());
         }
         assert_eq!(space.keywords.len(), STEREO.len());

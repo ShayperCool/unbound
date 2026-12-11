@@ -26,7 +26,7 @@ if __name__ == '__main__':
         PROBE,
         'ProbeRunner.Record',
         'SURFACE_SHADER_OPTIONS_OUT',
-        tolerance=0.05,
+        tolerance=0.02,
         engine_args=['--frames', '60', '--size', '128x128'],
         batch=True,
         base=BASE,
