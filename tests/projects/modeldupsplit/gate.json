@@ -1,0 +1,10 @@
+{
+  "commands": ["python3 tests/projects/modeldupsplit/run.py gate"],
+  "summary": "modeldupsplit: .*",
+  "engine_paths": [
+    "crates/unbound-assets/src/model.rs",
+    "crates/unbound-assets/src/model/normals.rs",
+    "crates/unbound-assets/src/model/tangent_space.rs",
+    "crates/unbound-assets/src/meta.rs"
+  ]
+}

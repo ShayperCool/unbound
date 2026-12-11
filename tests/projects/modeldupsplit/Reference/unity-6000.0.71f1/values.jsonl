@@ -1,0 +1,269 @@
+{"k":"node/CrossLocalSorted/./goFid","v":"919132149155446097"}
+{"k":"node/CrossLocalSorted/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/AParent/goFid","v":"-8447830192111215796"}
+{"k":"node/CrossLocalSorted/AParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/AParent/Part/goFid","v":"-475630777660898163"}
+{"k":"node/CrossLocalSorted/AParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/AParent/Part/mesh","v":"Part fid=2049068491764446102 verts=4 tris=2"}
+{"k":"node/CrossLocalSorted/Chained/goFid","v":"-2135600340960082019"}
+{"k":"node/CrossLocalSorted/Chained/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Chained/Box/goFid","v":"-6873011022554733932"}
+{"k":"node/CrossLocalSorted/Chained/Box/pos","v":"10.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Chained/Box 1/goFid","v":"-137450897135550409"}
+{"k":"node/CrossLocalSorted/Chained/Box 1/pos","v":"20.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Chained/Box 2/goFid","v":"-7021014904038240740"}
+{"k":"node/CrossLocalSorted/Chained/Box 2/pos","v":"30.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Triples/goFid","v":"-3700453613840054567"}
+{"k":"node/CrossLocalSorted/Triples/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Triples/Dup/goFid","v":"-3800538328907035832"}
+{"k":"node/CrossLocalSorted/Triples/Dup/pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Triples/Dup/mesh","v":"Dup fid=3914098724361035153 verts=3 tris=1"}
+{"k":"node/CrossLocalSorted/Triples/Dup 1/goFid","v":"-8150381706774498981"}
+{"k":"node/CrossLocalSorted/Triples/Dup 1/pos","v":"3.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Triples/Dup 1/mesh","v":"Dup fid=8118721322757445957 verts=3 tris=1"}
+{"k":"node/CrossLocalSorted/Triples/Dup 2/goFid","v":"1603424733304567957"}
+{"k":"node/CrossLocalSorted/Triples/Dup 2/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/Triples/Dup 2/mesh","v":"Dup fid=-1466965851094120940 verts=3 tris=1"}
+{"k":"node/CrossLocalSorted/ZParent/goFid","v":"-7702542655206708279"}
+{"k":"node/CrossLocalSorted/ZParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/ZParent/Part/goFid","v":"-4020178892081986333"}
+{"k":"node/CrossLocalSorted/ZParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalSorted/ZParent/Part/mesh","v":"Part fid=540583434928414227 verts=3 tris=1"}
+{"k":"order/CrossLocalSorted","v":".,AParent,AParent/Part,Chained,Chained/Box,Chained/Box 1,Chained/Box 2,Triples,Triples/Dup,Triples/Dup 1,Triples/Dup 2,ZParent,ZParent/Part"}
+{"k":"node/CrossLocalUnsorted/./goFid","v":"919132149155446097"}
+{"k":"node/CrossLocalUnsorted/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/ZParent/goFid","v":"-7702542655206708279"}
+{"k":"node/CrossLocalUnsorted/ZParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/ZParent/Part/goFid","v":"-4020178892081986333"}
+{"k":"node/CrossLocalUnsorted/ZParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/ZParent/Part/mesh","v":"Part fid=540583434928414227 verts=3 tris=1"}
+{"k":"node/CrossLocalUnsorted/AParent/goFid","v":"-8447830192111215796"}
+{"k":"node/CrossLocalUnsorted/AParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/AParent/Part/goFid","v":"-475630777660898163"}
+{"k":"node/CrossLocalUnsorted/AParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/AParent/Part/mesh","v":"Part fid=2049068491764446102 verts=4 tris=2"}
+{"k":"node/CrossLocalUnsorted/Triples/goFid","v":"-3700453613840054567"}
+{"k":"node/CrossLocalUnsorted/Triples/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup/goFid","v":"-3800538328907035832"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup/pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup/mesh","v":"Dup fid=3914098724361035153 verts=3 tris=1"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup 2/goFid","v":"1603424733304567957"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup 2/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup 2/mesh","v":"Dup fid=-1466965851094120940 verts=3 tris=1"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup 1/goFid","v":"-8150381706774498981"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup 1/pos","v":"3.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/Triples/Dup 1/mesh","v":"Dup fid=8118721322757445957 verts=3 tris=1"}
+{"k":"node/CrossLocalUnsorted/Chained/goFid","v":"-2135600340960082019"}
+{"k":"node/CrossLocalUnsorted/Chained/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/Chained/Box/goFid","v":"-6873011022554733932"}
+{"k":"node/CrossLocalUnsorted/Chained/Box/pos","v":"10.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/Chained/Box 1/goFid","v":"-137450897135550409"}
+{"k":"node/CrossLocalUnsorted/Chained/Box 1/pos","v":"20.0000,0.0000,0.0000"}
+{"k":"node/CrossLocalUnsorted/Chained/Box 2/goFid","v":"-7021014904038240740"}
+{"k":"node/CrossLocalUnsorted/Chained/Box 2/pos","v":"30.0000,0.0000,0.0000"}
+{"k":"order/CrossLocalUnsorted","v":".,ZParent,ZParent/Part,AParent,AParent/Part,Triples,Triples/Dup,Triples/Dup 2,Triples/Dup 1,Chained,Chained/Box,Chained/Box 1,Chained/Box 2"}
+{"k":"node/CrossGlobalSorted/./goFid","v":"919132149155446097"}
+{"k":"node/CrossGlobalSorted/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/AParent/goFid","v":"-8447830192111215796"}
+{"k":"node/CrossGlobalSorted/AParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/AParent/Part/goFid","v":"-475630777660898163"}
+{"k":"node/CrossGlobalSorted/AParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/AParent/Part/mesh","v":"Part fid=2049068491764446102 verts=4 tris=2"}
+{"k":"node/CrossGlobalSorted/Chained/goFid","v":"-2135600340960082019"}
+{"k":"node/CrossGlobalSorted/Chained/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Chained/Box/goFid","v":"-6873011022554733932"}
+{"k":"node/CrossGlobalSorted/Chained/Box/pos","v":"10.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Chained/Box 1/goFid","v":"-137450897135550409"}
+{"k":"node/CrossGlobalSorted/Chained/Box 1/pos","v":"20.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Chained/Box 1 1/goFid","v":"-8860835315505668752"}
+{"k":"node/CrossGlobalSorted/Chained/Box 1 1/pos","v":"30.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Triples/goFid","v":"-3700453613840054567"}
+{"k":"node/CrossGlobalSorted/Triples/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Triples/Dup/goFid","v":"-3800538328907035832"}
+{"k":"node/CrossGlobalSorted/Triples/Dup/pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Triples/Dup/mesh","v":"Dup fid=3914098724361035153 verts=3 tris=1"}
+{"k":"node/CrossGlobalSorted/Triples/Dup 1/goFid","v":"-8150381706774498981"}
+{"k":"node/CrossGlobalSorted/Triples/Dup 1/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Triples/Dup 1/mesh","v":"Dup fid=-1466965851094120940 verts=3 tris=1"}
+{"k":"node/CrossGlobalSorted/Triples/Dup 2/goFid","v":"1603424733304567957"}
+{"k":"node/CrossGlobalSorted/Triples/Dup 2/pos","v":"3.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/Triples/Dup 2/mesh","v":"Dup fid=8118721322757445957 verts=3 tris=1"}
+{"k":"node/CrossGlobalSorted/ZParent/goFid","v":"-7702542655206708279"}
+{"k":"node/CrossGlobalSorted/ZParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/ZParent/Part 1/goFid","v":"1180617346277709063"}
+{"k":"node/CrossGlobalSorted/ZParent/Part 1/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossGlobalSorted/ZParent/Part 1/mesh","v":"Part fid=540583434928414227 verts=3 tris=1"}
+{"k":"order/CrossGlobalSorted","v":".,AParent,AParent/Part,Chained,Chained/Box,Chained/Box 1,Chained/Box 1 1,Triples,Triples/Dup,Triples/Dup 1,Triples/Dup 2,ZParent,ZParent/Part 1"}
+{"k":"node/CrossLegacyMeta/./goFid","v":"-927199367670048503"}
+{"k":"node/CrossLegacyMeta/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/AParent/goFid","v":"-1518335055149733839"}
+{"k":"node/CrossLegacyMeta/AParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/AParent/Part/goFid","v":"-105420761213805258"}
+{"k":"node/CrossLegacyMeta/AParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/AParent/Part/mesh","v":"Part fid=2049068491764446102 verts=4 tris=2"}
+{"k":"node/CrossLegacyMeta/Chained/goFid","v":"6471599412881274806"}
+{"k":"node/CrossLegacyMeta/Chained/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Chained/Box/goFid","v":"-6399157241168359602"}
+{"k":"node/CrossLegacyMeta/Chained/Box/pos","v":"10.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Chained/Box 1/goFid","v":"8478975370466402861"}
+{"k":"node/CrossLegacyMeta/Chained/Box 1/pos","v":"20.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Chained/Box 1 1/goFid","v":"7501917749410599558"}
+{"k":"node/CrossLegacyMeta/Chained/Box 1 1/pos","v":"30.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Triples/goFid","v":"6724397761897442338"}
+{"k":"node/CrossLegacyMeta/Triples/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Triples/Dup/goFid","v":"-7198098507691778553"}
+{"k":"node/CrossLegacyMeta/Triples/Dup/pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Triples/Dup/mesh","v":"Dup fid=3914098724361035153 verts=3 tris=1"}
+{"k":"node/CrossLegacyMeta/Triples/Dup 1/goFid","v":"-6951064150901289813"}
+{"k":"node/CrossLegacyMeta/Triples/Dup 1/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Triples/Dup 1/mesh","v":"Dup fid=-1466965851094120940 verts=3 tris=1"}
+{"k":"node/CrossLegacyMeta/Triples/Dup 2/goFid","v":"-5777951978600805279"}
+{"k":"node/CrossLegacyMeta/Triples/Dup 2/pos","v":"3.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/Triples/Dup 2/mesh","v":"Dup fid=8118721322757445957 verts=3 tris=1"}
+{"k":"node/CrossLegacyMeta/ZParent/goFid","v":"-4745129788744051074"}
+{"k":"node/CrossLegacyMeta/ZParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/ZParent/Part 1/goFid","v":"7037148698944767826"}
+{"k":"node/CrossLegacyMeta/ZParent/Part 1/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossLegacyMeta/ZParent/Part 1/mesh","v":"Part fid=540583434928414227 verts=3 tris=1"}
+{"k":"order/CrossLegacyMeta","v":".,AParent,AParent/Part,Chained,Chained/Box,Chained/Box 1,Chained/Box 1 1,Triples,Triples/Dup,Triples/Dup 1,Triples/Dup 2,ZParent,ZParent/Part 1"}
+{"k":"node/CrossVer21201Override/./goFid","v":"919132149155446097"}
+{"k":"node/CrossVer21201Override/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/AParent/goFid","v":"-8447830192111215796"}
+{"k":"node/CrossVer21201Override/AParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/AParent/Part/goFid","v":"-475630777660898163"}
+{"k":"node/CrossVer21201Override/AParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/AParent/Part/mesh","v":"Part fid=2049068491764446102 verts=4 tris=2"}
+{"k":"node/CrossVer21201Override/Chained/goFid","v":"-2135600340960082019"}
+{"k":"node/CrossVer21201Override/Chained/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Chained/Box/goFid","v":"-6873011022554733932"}
+{"k":"node/CrossVer21201Override/Chained/Box/pos","v":"10.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Chained/Box 1/goFid","v":"-137450897135550409"}
+{"k":"node/CrossVer21201Override/Chained/Box 1/pos","v":"20.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Chained/Box 2/goFid","v":"-7021014904038240740"}
+{"k":"node/CrossVer21201Override/Chained/Box 2/pos","v":"30.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Triples/goFid","v":"-3700453613840054567"}
+{"k":"node/CrossVer21201Override/Triples/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Triples/Dup/goFid","v":"-3800538328907035832"}
+{"k":"node/CrossVer21201Override/Triples/Dup/pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Triples/Dup/mesh","v":"Dup fid=3914098724361035153 verts=3 tris=1"}
+{"k":"node/CrossVer21201Override/Triples/Dup 1/goFid","v":"-8150381706774498981"}
+{"k":"node/CrossVer21201Override/Triples/Dup 1/pos","v":"3.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Triples/Dup 1/mesh","v":"Dup fid=8118721322757445957 verts=3 tris=1"}
+{"k":"node/CrossVer21201Override/Triples/Dup 2/goFid","v":"1603424733304567957"}
+{"k":"node/CrossVer21201Override/Triples/Dup 2/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/Triples/Dup 2/mesh","v":"Dup fid=-1466965851094120940 verts=3 tris=1"}
+{"k":"node/CrossVer21201Override/ZParent/goFid","v":"-7702542655206708279"}
+{"k":"node/CrossVer21201Override/ZParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/ZParent/Part/goFid","v":"-4020178892081986333"}
+{"k":"node/CrossVer21201Override/ZParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21201Override/ZParent/Part/mesh","v":"Part fid=540583434928414227 verts=3 tris=1"}
+{"k":"order/CrossVer21201Override","v":".,AParent,AParent/Part,Chained,Chained/Box,Chained/Box 1,Chained/Box 2,Triples,Triples/Dup,Triples/Dup 1,Triples/Dup 2,ZParent,ZParent/Part"}
+{"k":"node/CrossVer21202Default/./goFid","v":"919132149155446097"}
+{"k":"node/CrossVer21202Default/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/AParent/goFid","v":"-8447830192111215796"}
+{"k":"node/CrossVer21202Default/AParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/AParent/Part/goFid","v":"-475630777660898163"}
+{"k":"node/CrossVer21202Default/AParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/AParent/Part/mesh","v":"Part fid=2049068491764446102 verts=4 tris=2"}
+{"k":"node/CrossVer21202Default/Chained/goFid","v":"-2135600340960082019"}
+{"k":"node/CrossVer21202Default/Chained/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Chained/Box/goFid","v":"-6873011022554733932"}
+{"k":"node/CrossVer21202Default/Chained/Box/pos","v":"10.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Chained/Box 1/goFid","v":"-137450897135550409"}
+{"k":"node/CrossVer21202Default/Chained/Box 1/pos","v":"20.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Chained/Box 2/goFid","v":"-7021014904038240740"}
+{"k":"node/CrossVer21202Default/Chained/Box 2/pos","v":"30.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Triples/goFid","v":"-3700453613840054567"}
+{"k":"node/CrossVer21202Default/Triples/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Triples/Dup/goFid","v":"-3800538328907035832"}
+{"k":"node/CrossVer21202Default/Triples/Dup/pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Triples/Dup/mesh","v":"Dup fid=3914098724361035153 verts=3 tris=1"}
+{"k":"node/CrossVer21202Default/Triples/Dup 1/goFid","v":"-8150381706774498981"}
+{"k":"node/CrossVer21202Default/Triples/Dup 1/pos","v":"3.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Triples/Dup 1/mesh","v":"Dup fid=8118721322757445957 verts=3 tris=1"}
+{"k":"node/CrossVer21202Default/Triples/Dup 2/goFid","v":"1603424733304567957"}
+{"k":"node/CrossVer21202Default/Triples/Dup 2/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/Triples/Dup 2/mesh","v":"Dup fid=-1466965851094120940 verts=3 tris=1"}
+{"k":"node/CrossVer21202Default/ZParent/goFid","v":"-7702542655206708279"}
+{"k":"node/CrossVer21202Default/ZParent/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/ZParent/Part/goFid","v":"-4020178892081986333"}
+{"k":"node/CrossVer21202Default/ZParent/Part/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/CrossVer21202Default/ZParent/Part/mesh","v":"Part fid=540583434928414227 verts=3 tris=1"}
+{"k":"order/CrossVer21202Default","v":".,AParent,AParent/Part,Chained,Chained/Box,Chained/Box 1,Chained/Box 2,Triples,Triples/Dup,Triples/Dup 1,Triples/Dup 2,ZParent,ZParent/Part"}
+{"k":"node/SingleCollideGlobal/./goFid","v":"919132149155446097"}
+{"k":"node/SingleCollideGlobal/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SingleCollideGlobal/Same 1/goFid","v":"-4096200707452482731"}
+{"k":"node/SingleCollideGlobal/Same 1/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SingleCollideGlobal/Same 1/mesh","v":"Same fid=7280554390443390931 verts=3 tris=1"}
+{"k":"order/SingleCollideGlobal","v":".,Same 1"}
+{"k":"node/SingleCollideLocal/./goFid","v":"919132149155446097"}
+{"k":"node/SingleCollideLocal/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SingleCollideLocal/Same/goFid","v":"3753865345717427791"}
+{"k":"node/SingleCollideLocal/Same/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SingleCollideLocal/Same/mesh","v":"Same fid=7280554390443390931 verts=3 tris=1"}
+{"k":"order/SingleCollideLocal","v":".,Same"}
+{"k":"node/EmptyNameGlobal/./goFid","v":"919132149155446097"}
+{"k":"node/EmptyNameGlobal/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/EmptyNameGlobal/ 1/goFid","v":"-1792663807438781241"}
+{"k":"node/EmptyNameGlobal/ 1/pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/EmptyNameGlobal/ 2/goFid","v":"1371425804088685229"}
+{"k":"node/EmptyNameGlobal/ 2/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"order/EmptyNameGlobal","v":"., 1, 2"}
+{"k":"node/EmptyNameLocal/./goFid","v":"919132149155446097"}
+{"k":"node/EmptyNameLocal/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/EmptyNameLocal/ /goFid","v":"-9035186351768465975"}
+{"k":"node/EmptyNameLocal/ /pos","v":"1.0000,0.0000,0.0000"}
+{"k":"node/EmptyNameLocal/  1/goFid","v":"5737114211128383583"}
+{"k":"node/EmptyNameLocal/  1/pos","v":"2.0000,0.0000,0.0000"}
+{"k":"order/EmptyNameLocal","v":"., ,  1"}
+{"k":"node/SplitCalc/./goFid","v":"919132149155446097"}
+{"k":"node/SplitCalc/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/goFid","v":"372765015545019118"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/mesh","v":"CollinearUvAndDegenTri fid=-5214221755432273806 verts=14 tris=7"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/counts","v":"v=14 n=14 t=14 c=0"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v0","v":"p=(0.0000,0.0000,0.0000) n=(0.0000,-1.0000,0.0000) t=(-1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v1","v":"p=(-1.0000,0.0000,0.0000) n=(0.0000,-1.0000,0.0000) t=(-1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v2","v":"p=(-1.0000,0.0000,1.0000) n=(0.0000,-1.0000,0.0000) t=(-1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v3","v":"p=(0.0000,0.0000,1.0000) n=(0.0000,-1.0000,0.0000) t=(-1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v4","v":"p=(-1.0000,-1.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v5","v":"p=(0.0000,-1.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v6","v":"p=(-2.0000,0.0000,0.0000) n=(0.0000,1.0000,0.0000) t=(0.0000,1.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v7","v":"p=(-2.5000,0.0000,0.0000) n=(0.0000,1.0000,0.0000) t=(-1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v8","v":"p=(-3.0000,0.0000,0.0000) n=(0.0000,1.0000,0.0000) t=(0.0000,1.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v9","v":"p=(-3.5000,0.0000,0.0000) n=(0.0000,1.0000,0.0000) t=(0.0000,1.0000,0.0000,1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v10","v":"p=(0.0000,0.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v11","v":"p=(-1.0000,0.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v12","v":"p=(-2.0000,0.0000,0.0000) n=(0.0000,1.0000,0.0000) t=(0.0000,1.0000,0.0000,1.0000) c=(-)"}
+{"k":"node/SplitCalc/CollinearUvAndDegenTri/v13","v":"p=(-3.0000,0.0000,0.0000) n=(0.0000,1.0000,0.0000) t=(-1.0000,0.0000,0.0000,1.0000) c=(-)"}
+{"k":"node/SplitCalc/VertexColors/goFid","v":"508478732458542806"}
+{"k":"node/SplitCalc/VertexColors/pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SplitCalc/VertexColors/mesh","v":"VertexColors fid=-4329773107340103830 verts=5 tris=2"}
+{"k":"node/SplitCalc/VertexColors/counts","v":"v=5 n=5 t=5 c=5"}
+{"k":"node/SplitCalc/VertexColors/v0","v":"p=(0.0000,0.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(128,64,191,255)"}
+{"k":"node/SplitCalc/VertexColors/v1","v":"p=(-1.0000,0.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(128,64,191,255)"}
+{"k":"node/SplitCalc/VertexColors/v2","v":"p=(-1.0000,1.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(128,64,191,255)"}
+{"k":"node/SplitCalc/VertexColors/v3","v":"p=(0.0000,1.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(128,64,191,255)"}
+{"k":"node/SplitCalc/VertexColors/v4","v":"p=(-1.0000,1.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(129,64,191,255)"}
+{"k":"order/SplitCalc","v":".,CollinearUvAndDegenTri,VertexColors"}
+{"k":"node/SplitBentHard/./goFid","v":"919132149155446097"}
+{"k":"node/SplitBentHard/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SplitBentHard/./mesh","v":"Bent fid=1237069109936192849 verts=6 tris=2"}
+{"k":"node/SplitBentHard/./counts","v":"v=6 n=6 t=6 c=0"}
+{"k":"node/SplitBentHard/./v0","v":"p=(0.0000,0.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentHard/./v1","v":"p=(-1.0000,0.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentHard/./v2","v":"p=(-1.0000,1.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentHard/./v3","v":"p=(0.0000,1.0000,1.0000) n=(-0.5774,-0.5774,0.5774) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentHard/./v4","v":"p=(0.0000,0.0000,0.0000) n=(-0.5774,-0.5774,0.5774) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentHard/./v5","v":"p=(-1.0000,1.0000,0.0000) n=(-0.5774,-0.5774,0.5774) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"order/SplitBentHard","v":"."}
+{"k":"node/SplitBentSmooth/./goFid","v":"919132149155446097"}
+{"k":"node/SplitBentSmooth/./pos","v":"0.0000,0.0000,0.0000"}
+{"k":"node/SplitBentSmooth/./mesh","v":"Bent fid=1237069109936192849 verts=4 tris=2"}
+{"k":"node/SplitBentSmooth/./counts","v":"v=4 n=4 t=4 c=0"}
+{"k":"node/SplitBentSmooth/./v0","v":"p=(0.0000,0.0000,0.0000) n=(-0.4444,-0.4444,0.7778) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentSmooth/./v1","v":"p=(-1.0000,0.0000,0.0000) n=(0.0000,0.0000,1.0000) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentSmooth/./v2","v":"p=(-1.0000,1.0000,0.0000) n=(-0.4444,-0.4444,0.7778) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"node/SplitBentSmooth/./v3","v":"p=(0.0000,1.0000,1.0000) n=(-0.5774,-0.5774,0.5774) t=(1.0000,0.0000,0.0000,-1.0000) c=(-)"}
+{"k":"order/SplitBentSmooth","v":"."}
+{"k":"complete","v":true}
