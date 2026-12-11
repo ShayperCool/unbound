@@ -363,6 +363,16 @@ Drop `--headless` to watch edits and Play mode in a live window while the agent 
   (`physics_settings_get`/`set`) persisted to `DynamicsManager.asset` and `Physics2DSettings.asset`;
   and inspect UPM packages (`packages_list`) and create/list Unity `.asmdef` assemblies
   (`asmdef_list`, `asmdef_create`).
+- **Project settings, audio authoring, prefab overrides & scene validation**: manage custom Tags,
+  User Layers (`8..31`), Sorting Layers (`tags_layers_get`/`set`), Build Settings scenes
+  (`build_settings_get`/`set`), Quality levels (`quality_settings_get`/`set`), and Player Settings
+  (`player_settings_get`/`set`) in standard Unity `ProjectSettings/*.asset` YAML; configure
+  `AudioSource` components (`audio_source_get`/`set`) with Undo/Redo and scene YAML persistence and
+  edit `AudioImporter` `.meta` settings (`audio_import_get`/`set`); inspect, apply, revert, and
+  unpack prefab overrides (`prefab_overrides_get`, `prefab_override_apply`, `prefab_override_revert`,
+  `prefab_unpack`); and validate scenes/prefabs for missing scripts, broken asset references,
+  duplicate `AudioListener`/`EventSystem`, missing build-settings scenes, and invalid colliders
+  (`scene_validate`, `asset_dependencies`).
 - **Viewport, screenshots, input & automation**: Edit-mode camera with world-space grid and gizmos,
   PNG screenshots (`editor_camera`, `game_view`, or specific scene cameras), Play-mode mouse/key/text
   input injection, frame/condition waiting, persistent console logs, live `scripts_compile` with
