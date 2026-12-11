@@ -221,6 +221,7 @@ namespace Unbound.Runtime
             Undo.RecordObject(t, "Transform Set");
             ApplyOptionalTransform(t, args, localByDefault: space == "local");
             EndToolUndo(undoGroup);
+            PrefabUtility.RecordPrefabInstancePropertyModifications(t);
             MarkObjectSceneDirty(go);
             return HandleTransformGet(args);
         }

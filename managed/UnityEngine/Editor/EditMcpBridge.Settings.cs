@@ -1057,7 +1057,7 @@ namespace Unbound.Runtime
 
         static string ResolveAssetGuidOrDiskMeta(string assetPath)
         {
-            string guid = AssetDatabase.AssetPathToGUID(assetPath);
+            string guid = Native.IsReady ? AssetDatabase.AssetPathToGUID(assetPath) : null;
             if (!string.IsNullOrEmpty(guid)) return guid;
             if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
             {
@@ -1080,7 +1080,7 @@ namespace Unbound.Runtime
         static bool SceneAssetExists(string assetPath)
         {
             if (string.IsNullOrEmpty(assetPath)) return false;
-            if (AssetDatabase.AssetPathExists(assetPath)) return true;
+            if (Native.IsReady && AssetDatabase.AssetPathExists(assetPath)) return true;
             if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
             {
                 string full = Path.Combine(ProjectInfo.ProjectPath, assetPath.Replace('/', Path.DirectorySeparatorChar));
@@ -1682,7 +1682,28 @@ namespace Unbound.Runtime
             if (hasDefines)
             {
                 var target = ResolveNamedBuildTarget(GetString(args, "buildTarget", "Standalone"));
-                PlayerSettings.SetScriptingDefineSymbols(target, definesStr ?? "");
+                if (Native.IsReady)
+                {
+                    PlayerSettings.SetScriptingDefineSymbols(target, definesStr ?? "");
+                }
+                else
+                {
+                    string targetName = target.TargetName ?? "Standalone";
+                    SettingsAssets.Edit("ProjectSettings", body =>
+                    {
+                        var map = body.Get("scriptingDefineSymbols");
+                        if (map == null || map.Kind != YKind.Map)
+                        {
+                            map = YText.Map();
+                            body.Set("scriptingDefineSymbols", map);
+                        }
+                        map.Flow = false;
+                        map.Raw = null;
+                        SettingsAssets.SetInOrdinalOrder(map, targetName, YText.Scalar(UnityYamlWriter.Scalar(definesStr ?? "")));
+                    });
+                    var bodyNode = SettingsAssets.ReadBody("ProjectSettings")?.ToNode();
+                    if (bodyNode != null) PlayerSettings.SyncFromProjectSettings(bodyNode);
+                }
             }
 
             SettingsAssets.Save();
