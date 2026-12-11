@@ -298,6 +298,20 @@ namespace Unbound.Runtime
             "tilemap_set_tiles" => HandleTilemapSetTiles(args),
             "tilemap_get_tiles" => HandleTilemapGetTiles(args),
 
+            // Section 15 — ParticleSystem Authoring & Edit-Mode Preview
+            "particle_system_get" => HandleParticleSystemGet(args),
+            "particle_system_set" => HandleParticleSystemSet(args),
+            "particle_system_preview" => HandleParticleSystemPreview(args),
+
+            // Section 16 — Physics & Physics2D Settings + Layer Collision Matrices
+            "physics_settings_get" => HandlePhysicsSettingsGet(args),
+            "physics_settings_set" => HandlePhysicsSettingsSet(args),
+
+            // Section 17 — Package & Assembly Definition Inspection / Authoring
+            "packages_list" => HandlePackagesList(args),
+            "asmdef_list" => HandleAsmdefList(args),
+            "asmdef_create" => HandleAsmdefCreate(args),
+
             _ => throw new McpError("unknown_tool", $"Unknown managed MCP tool '{tool}'."),
         };
 

@@ -421,6 +421,9 @@ impl EditSession {
                         | "render_settings_set"
                         | "tilemap_create"
                         | "tilemap_set_tiles"
+                        | "particle_system_set"
+                        | "physics_settings_set"
+                        | "asmdef_create"
                 ) {
                     self.sync_status_from_managed();
                 }
