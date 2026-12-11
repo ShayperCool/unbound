@@ -29,9 +29,14 @@ namespace Unbound.Tests
                 Debug.Log("Unbound: internal diagnostic control");
 
                 Assert.Equal(4, LogEntries.StartGettingEntries());
+                var snapshotEntry = new LogEntry();
+                Assert.True(LogEntries.GetEntryInternal(0, snapshotEntry));
+                int snapshotGlobal0 = snapshotEntry.globalLineIndex;
                 // Logging inside a StartGettingEntries/EndGettingEntries bracket must not disturb the snapshot.
                 Debug.Log("during-snapshot");
                 Assert.Equal(4, LogEntries.GetCount());
+                Assert.Equal(0, LogEntries.GetEntryRowIndex(snapshotGlobal0, 0));
+                Assert.Equal(-1, LogEntries.GetEntryRowIndex(snapshotGlobal0 + 4, 0));
                 LogEntries.EndGettingEntries();
                 Assert.Equal(5, LogEntries.GetCount());
                 LogEntries.Clear();
@@ -77,7 +82,27 @@ namespace Unbound.Tests
                 Assert.Equal((int)LogMessageFlags.DebugError, LogEntries.GetStatusMask());
                 Assert.Equal(3, LogEntries.GetStatusViewErrorIndex());
 
-                // Collapse mode merges identical entries and tracks count.
+                // Collapse mode merges identical entries, tracks count, and maps GetStatusViewErrorIndex to the collapsed row.
+                LogEntries.Clear();
+                for (int i = 0; i < 2; i++)
+                {
+                    if (i == 1) Debug.LogWarning("middle-warn");
+                    Debug.Log("dup-status");
+                }
+                LogEntries.SetConsoleFlag(1, true); // Collapse
+                Assert.Equal(2, LogEntries.GetCount());
+                Assert.Equal(2, LogEntries.GetEntryCount(0));
+                Assert.Equal(0, LogEntries.GetStatusViewErrorIndex());
+                // When latest entry's log level is hidden, status row index is -1.
+                LogEntries.SetConsoleFlag(128, false); // LogLevelLog off
+                Assert.Equal(-1, LogEntries.GetStatusViewErrorIndex());
+                LogEntries.SetConsoleFlag(128, true);
+                LogEntries.SetConsoleFlag(1, false);
+                LogEntries.Clear();
+
+                for (int i = 0; i < 2; i++) Debug.Log("alpha-msg");
+                Debug.LogWarning("beta-warn");
+                Debug.LogError("gamma-err");
                 LogEntries.SetConsoleFlag(1, true); // Collapse
                 Assert.Equal(3, LogEntries.GetCount());
                 Assert.Equal(2, LogEntries.GetEntryCount(0));
@@ -167,6 +192,28 @@ namespace Unbound.Tests
                 LogEntries.ClickStatusBar(1);
                 Assert.Contains("RecordsUtf8AndUtf16CallstackOffsetsAndWorksViaReflection",
                     LogEntries.GetCallstackFormattedSignatureInternal(MethodBase.GetCurrentMethod()));
+
+                // CRLF first-line extraction trims trailing '\r'.
+                LogEntries.Record(LogType.Log, "line1\r\nline2", "", null);
+                Assert.Equal("line1", LogEntries.GetStatusText());
+
+                // Worker-thread Debug.Log with a UnityEngine.Object context must not trigger MainThreadCheck.
+                var contextObj = new GameObject("WorkerLogContext");
+                int expectedInstanceId = contextObj.GetInstanceID();
+                Exception workerException = null;
+                var worker = new System.Threading.Thread(() =>
+                {
+                    try { Debug.Log("from-worker", contextObj); }
+                    catch (Exception ex) { workerException = ex; }
+                });
+                worker.Start();
+                worker.Join();
+                UnityEngine.Object.DestroyImmediate(contextObj);
+                Assert.Null(workerException);
+                var workerEntry = new LogEntry();
+                Assert.True(LogEntries.GetEntryInternal(LogEntries.GetCount() - 1, workerEntry));
+                Assert.StartsWith("from-worker", workerEntry.message);
+                Assert.Equal(expectedInstanceId, workerEntry.instanceID);
             }
             finally
             {

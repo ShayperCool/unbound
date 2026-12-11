@@ -174,7 +174,7 @@ namespace Unbound.Tests
             const string source = """
                 public static class Entry
                 {
-                    public static int Compute() => HiddenHelper.Inner.Value + Colliding.Marker;
+                    public static int Compute() => HiddenHelper.Inner.Value + Colliding.Marker + CollidingToNest.Bonus;
                 }
 
                 internal static class HiddenHelper
@@ -192,7 +192,7 @@ namespace Unbound.Tests
 
                 internal static class CollidingToNest
                 {
-                    public static int Unused => 1;
+                    public static int Bonus => 3;
                 }
                 """;
 
@@ -245,7 +245,7 @@ namespace Unbound.Tests
                     var loaded = context.LoadFromStream(new MemoryStream(repaired));
                     computed = (int)loaded.GetType("Entry").GetMethod("Compute").Invoke(null, null);
                 });
-                Assert.Equal(42, computed);
+                Assert.Equal(45, computed);
 
                 // Repaired image is idempotent (second pass leaves it untouched).
                 Assert.Same(repaired, Unbound.Host.ModuleNestedTypes.Repair(repaired));

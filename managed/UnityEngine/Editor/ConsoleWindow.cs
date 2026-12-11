@@ -178,11 +178,12 @@ namespace UnityEditor
         }
 
         static readonly object s_Lock = new object();
-        static readonly List<StoredEntry> s_Entries = new List<StoredEntry>();
-        static readonly List<VisibleRow> s_Visible = new List<VisibleRow>();
+        static List<StoredEntry> s_Entries = new List<StoredEntry>();
+        static List<VisibleRow> s_Visible = new List<VisibleRow>();
         static readonly Dictionary<CollapseKey, int> s_CollapseLookup = new Dictionary<CollapseKey, int>();
         static List<StoredEntry> s_SnapshotEntries;
         static List<VisibleRow> s_SnapshotVisible;
+        static int s_SnapshotStatusRowIndex = -1;
         static int s_GettingDepth;
         static int s_ConsoleFlags = DefaultConsoleFlags;
         static string s_FilteringText = "";
@@ -191,6 +192,7 @@ namespace UnityEditor
         static int s_ErrorCount;
         static int s_WarningCount;
         static int s_LogCount;
+        static int s_StatusRowIndex = -1;
 
         public static int consoleFlags
         {
@@ -240,8 +242,9 @@ namespace UnityEditor
                 EnsureViewLocked();
                 if (s_GettingDepth == 0)
                 {
-                    s_SnapshotEntries = new List<StoredEntry>(s_Entries);
-                    s_SnapshotVisible = new List<VisibleRow>(s_Visible);
+                    s_SnapshotEntries = s_Entries;
+                    s_SnapshotVisible = s_Visible;
+                    s_SnapshotStatusRowIndex = s_StatusRowIndex;
                 }
                 s_GettingDepth++;
                 return s_SnapshotVisible.Count;
@@ -258,6 +261,7 @@ namespace UnityEditor
                 {
                     s_SnapshotEntries = null;
                     s_SnapshotVisible = null;
+                    s_SnapshotStatusRowIndex = -1;
                 }
             }
         }
@@ -365,6 +369,17 @@ namespace UnityEditor
         {
             lock (s_Lock)
             {
+                bool anyToRemove = false;
+                for (int i = 0; i < s_Entries.Count; i++)
+                {
+                    if ((s_Entries[i].Mode & (int)LogMessageFlags.kStickyLog) == 0)
+                    {
+                        anyToRemove = true;
+                        break;
+                    }
+                }
+                if (!anyToRemove) return;
+                DetachEntriesForMutationLocked();
                 int write = 0;
                 for (int i = 0; i < s_Entries.Count; i++)
                 {
@@ -397,8 +412,10 @@ namespace UnityEditor
         {
             lock (s_Lock)
             {
+                if (s_GettingDepth > 0 && s_SnapshotVisible != null)
+                    return s_SnapshotStatusRowIndex;
                 EnsureViewLocked();
-                return s_Visible.Count - 1;
+                return s_StatusRowIndex;
             }
         }
 
@@ -428,13 +445,25 @@ namespace UnityEditor
         {
             lock (s_Lock)
             {
-                EnsureViewLocked();
-                if ((uint)indexHint < (uint)s_Visible.Count
-                    && s_Entries[s_Visible[indexHint].EntryIndex].GlobalLineIndex == globalIndex)
-                    return indexHint;
-                for (int i = 0; i < s_Visible.Count; i++)
+                List<StoredEntry> entries;
+                List<VisibleRow> visible;
+                if (s_GettingDepth > 0 && s_SnapshotVisible != null && s_SnapshotEntries != null)
                 {
-                    if (s_Entries[s_Visible[i].EntryIndex].GlobalLineIndex == globalIndex)
+                    entries = s_SnapshotEntries;
+                    visible = s_SnapshotVisible;
+                }
+                else
+                {
+                    EnsureViewLocked();
+                    entries = s_Entries;
+                    visible = s_Visible;
+                }
+                if ((uint)indexHint < (uint)visible.Count
+                    && entries[visible[indexHint].EntryIndex].GlobalLineIndex == globalIndex)
+                    return indexHint;
+                for (int i = 0; i < visible.Count; i++)
+                {
+                    if (entries[visible[i].EntryIndex].GlobalLineIndex == globalIndex)
                         return i;
                 }
                 return -1;
@@ -464,6 +493,7 @@ namespace UnityEditor
         /// </summary>
         public static unsafe void AddMessagesImpl(void* messagesBuffer, int messagesBufferLength)
         {
+            if (messagesBuffer == null || messagesBufferLength <= 0) return;
             var entries = (LogEntryStruct*)messagesBuffer;
             for (int i = 0; i < messagesBufferLength; i++)
             {
@@ -506,7 +536,7 @@ namespace UnityEditor
                 UnityEngine.LogType.Exception => (int)LogMessageFlags.DebugException,
                 _ => (int)LogMessageFlags.DebugLog,
             };
-            int instanceId = context != null ? context.GetInstanceID() : 0;
+            int instanceId = context != null ? context.m_InstanceID : 0;
             RecordEntry(full, "", 0, 0, mode, instanceId, 0, utf8Start, utf16Start);
         }
 
@@ -514,6 +544,17 @@ namespace UnityEditor
         {
             lock (s_Lock)
             {
+                bool anyToRemove = false;
+                for (int i = 0; i < s_Entries.Count; i++)
+                {
+                    if ((s_Entries[i].Mode & mode) != 0)
+                    {
+                        anyToRemove = true;
+                        break;
+                    }
+                }
+                if (!anyToRemove) return;
+                DetachEntriesForMutationLocked();
                 int write = 0;
                 for (int i = 0; i < s_Entries.Count; i++)
                 {
@@ -532,11 +573,12 @@ namespace UnityEditor
         {
             lock (s_Lock)
             {
-                s_Entries.Clear();
-                s_Visible.Clear();
+                s_Entries = new List<StoredEntry>();
+                s_Visible = new List<VisibleRow>();
                 s_CollapseLookup.Clear();
                 s_SnapshotEntries = null;
                 s_SnapshotVisible = null;
+                s_SnapshotStatusRowIndex = -1;
                 s_GettingDepth = 0;
                 s_ConsoleFlags = DefaultConsoleFlags;
                 s_FilteringText = "";
@@ -544,14 +586,22 @@ namespace UnityEditor
                 s_ErrorCount = 0;
                 s_WarningCount = 0;
                 s_LogCount = 0;
+                s_StatusRowIndex = -1;
                 s_ViewDirty = false;
             }
+        }
+
+        static void DetachEntriesForMutationLocked()
+        {
+            if (s_GettingDepth > 0 && ReferenceEquals(s_Entries, s_SnapshotEntries))
+                s_Entries = new List<StoredEntry>(s_Entries);
         }
 
         static void RecordEntry(string message, string file, int line, int column, int mode, int instanceId, int identifier, int utf8Start, int utf16Start)
         {
             lock (s_Lock)
             {
+                DetachEntriesForMutationLocked();
                 if (s_Entries.Count >= MaxEntries)
                     s_Entries.RemoveRange(0, TrimBatch);
                 s_Entries.Add(new StoredEntry
@@ -574,17 +624,22 @@ namespace UnityEditor
         static void EnsureViewLocked()
         {
             if (!s_ViewDirty) return;
-            s_Visible.Clear();
+            if (s_GettingDepth > 0 && ReferenceEquals(s_Visible, s_SnapshotVisible))
+                s_Visible = new List<VisibleRow>(s_Entries.Count);
+            else
+                s_Visible.Clear();
             s_CollapseLookup.Clear();
             s_ErrorCount = 0;
             s_WarningCount = 0;
             s_LogCount = 0;
+            s_StatusRowIndex = -1;
 
             bool collapse = (s_ConsoleFlags & FlagCollapse) != 0;
             bool showLog = (s_ConsoleFlags & FlagLogLevelLog) != 0;
             bool showWarn = (s_ConsoleFlags & FlagLogLevelWarning) != 0;
             bool showErr = (s_ConsoleFlags & FlagLogLevelError) != 0;
             bool hasFilter = s_FilteringText.Length > 0;
+            int lastIndex = s_Entries.Count - 1;
 
             for (int i = 0; i < s_Entries.Count; i++)
             {
@@ -611,6 +666,7 @@ namespace UnityEditor
                             var row = s_Visible[existingRow];
                             row.Count++;
                             s_Visible[existingRow] = row;
+                            if (i == lastIndex) s_StatusRowIndex = existingRow;
                         }
                         continue;
                     }
@@ -619,8 +675,10 @@ namespace UnityEditor
                     else s_LogCount++;
                     if (isVisible)
                     {
-                        s_CollapseLookup[key] = s_Visible.Count;
+                        int newRow = s_Visible.Count;
+                        s_CollapseLookup[key] = newRow;
                         s_Visible.Add(new VisibleRow { EntryIndex = i, Count = 1 });
+                        if (i == lastIndex) s_StatusRowIndex = newRow;
                     }
                     else
                     {
@@ -633,7 +691,11 @@ namespace UnityEditor
                     else if (isWarn) s_WarningCount++;
                     else s_LogCount++;
                     if (isVisible)
+                    {
+                        int newRow = s_Visible.Count;
                         s_Visible.Add(new VisibleRow { EntryIndex = i, Count = 1 });
+                        if (i == lastIndex) s_StatusRowIndex = newRow;
+                    }
                 }
             }
             s_ViewDirty = false;
@@ -648,11 +710,15 @@ namespace UnityEditor
             {
                 if (text[i] == '\n')
                 {
-                    if (lines >= maxLines) return text.Substring(0, i);
+                    if (lines >= maxLines)
+                    {
+                        int end = i > 0 && text[i - 1] == '\r' ? i - 1 : i;
+                        return text.Substring(0, end);
+                    }
                     lines++;
                 }
             }
-            return text;
+            return text.EndsWith('\r') ? text.Substring(0, text.Length - 1) : text;
         }
 
         static string Text(UnityEngine.UTF8StringView view) => view.utf8Ptr == IntPtr.Zero || view.utf8Length <= 0 ? "" : view.ToString();

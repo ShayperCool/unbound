@@ -764,7 +764,7 @@ namespace Unbound
                         return baked.Module.ResolveMethod(
                             mb.MetadataToken,
                             baked.IsGenericType ? baked.GetGenericArguments() : null,
-                            mb.IsGenericMethod ? mb.GetGenericArguments() : null) as MethodInfo ?? meth;
+                            null) as MethodInfo ?? meth;
                     }
                 }
                 return meth;
@@ -813,7 +813,10 @@ namespace Unbound
                             foreach (var cand in rDecl.GetMethods(DeclaredMembers))
                                 if (cand.MetadataToken == token) return cand;
                         }
-                        else if (rDecl.Module.ResolveMethod(token, null, meth.IsGenericMethod ? meth.GetGenericArguments() : null) is MethodInfo resolved)
+                        else if (rDecl.Module.ResolveMethod(
+                            token,
+                            rDecl.IsGenericType ? rDecl.GetGenericArguments() : null,
+                            null) is MethodInfo resolved)
                         {
                             return resolved;
                         }
@@ -824,12 +827,61 @@ namespace Unbound
             return meth;
         }
 
+        static Type SubstituteTypeParameters(Type type, Type[] genericTypeArgs)
+        {
+            if (type == null) return null;
+            if (type.IsGenericTypeParameter)
+                return genericTypeArgs != null && type.GenericParameterPosition < genericTypeArgs.Length
+                    ? genericTypeArgs[type.GenericParameterPosition]
+                    : type;
+            if (type.HasElementType)
+            {
+                var elem = type.GetElementType();
+                var sub = SubstituteTypeParameters(elem, genericTypeArgs);
+                if (ReferenceEquals(sub, elem)) return ResolveType(type);
+                if (type.IsByRef) return sub.MakeByRefType();
+                if (type.IsPointer) return sub.MakePointerType();
+                return type.IsSZArray ? sub.MakeArrayType() : sub.MakeArrayType(type.GetArrayRank());
+            }
+            if (type.IsGenericType && !type.IsGenericTypeDefinition)
+            {
+                var def = ResolveType(type.GetGenericTypeDefinition());
+                var args = type.GetGenericArguments();
+                bool changed = !ReferenceEquals(def, type.GetGenericTypeDefinition());
+                Type[] subArgs = null;
+                for (int i = 0; i < args.Length; i++)
+                {
+                    var s = SubstituteTypeParameters(args[i], genericTypeArgs);
+                    if (!ReferenceEquals(s, args[i]))
+                    {
+                        if (subArgs == null)
+                        {
+                            subArgs = new Type[args.Length];
+                            Array.Copy(args, subArgs, i);
+                        }
+                        changed = true;
+                    }
+                    if (subArgs != null) subArgs[i] = s;
+                }
+                if (changed && ReferenceEquals(def.GetType(), s_RuntimeType))
+                {
+                    var finalArgs = subArgs ?? args;
+                    bool allRuntime = true;
+                    for (int i = 0; i < finalArgs.Length; i++)
+                        if (!ReferenceEquals(finalArgs[i].GetType(), s_RuntimeType)) { allRuntime = false; break; }
+                    if (allRuntime) return def.MakeGenericType(finalArgs);
+                }
+            }
+            return ResolveType(type);
+        }
+
         static MethodInfo MatchMethodOnDeclaringType(MethodInfo meth, Type rDecl)
         {
             ParameterInfo[] wantedParams = null;
             try { wantedParams = meth.GetParameters(); }
             catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is InvalidOperationException) { }
             int wantedArity = meth.IsGenericMethod ? meth.GetGenericArguments().Length : 0;
+            Type[] declGenArgs = rDecl.IsGenericType && !rDecl.IsGenericTypeDefinition ? rDecl.GetGenericArguments() : null;
             MethodInfo singleByNameAndArity = null;
             int byNameCount = 0;
             foreach (var cand in rDecl.GetMethods(DeclaredMembers))
@@ -845,7 +897,7 @@ namespace Unbound
                 bool match = true;
                 for (int i = 0; i < candParams.Length; i++)
                 {
-                    var wt = ResolveType(wantedParams[i].ParameterType);
+                    var wt = SubstituteTypeParameters(wantedParams[i].ParameterType, declGenArgs);
                     var ct = candParams[i].ParameterType;
                     if (wt.IsGenericMethodParameter && ct.IsGenericMethodParameter)
                     {
@@ -886,7 +938,7 @@ namespace Unbound
                             foreach (var cand in rDecl.GetConstructors(DeclaredMembers))
                                 if (cand.MetadataToken == token) return cand;
                         }
-                        else if (rDecl.Module.ResolveMethod(token) is ConstructorInfo resolved)
+                        else if (rDecl.Module.ResolveMethod(token, rDecl.IsGenericType ? rDecl.GetGenericArguments() : null, null) is ConstructorInfo resolved)
                         {
                             return resolved;
                         }
@@ -894,6 +946,7 @@ namespace Unbound
                     ParameterInfo[] wantedParams = null;
                     try { wantedParams = con.GetParameters(); }
                     catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is InvalidOperationException) { }
+                    Type[] declGenArgs = rDecl.IsGenericType && !rDecl.IsGenericTypeDefinition ? rDecl.GetGenericArguments() : null;
                     ConstructorInfo single = null;
                     int count = 0;
                     foreach (var cand in rDecl.GetConstructors(DeclaredMembers))
@@ -906,7 +959,7 @@ namespace Unbound
                         if (candParams.Length != wantedParams.Length) continue;
                         bool match = true;
                         for (int i = 0; i < candParams.Length; i++)
-                            if (ResolveType(wantedParams[i].ParameterType) != candParams[i].ParameterType) { match = false; break; }
+                            if (SubstituteTypeParameters(wantedParams[i].ParameterType, declGenArgs) != candParams[i].ParameterType) { match = false; break; }
                         if (match) return cand;
                     }
                     if (wantedParams == null && count == 1) return single;

@@ -193,9 +193,9 @@ static class FrameworkShims
                         changed = true;
                         continue;
                     }
-                    if (ReplacedWithArguments(module, target) is MethodReference withArguments
-                        && !(instruction.OpCode == OpCodes.Call && s_VirtualOnly.Contains((target.DeclaringType.FullName, target.Name)))
-                        && instruction.Previous?.OpCode != OpCodes.Constrained)
+                    if (!(instruction.OpCode == OpCodes.Call && s_VirtualOnly.Contains((target.DeclaringType.FullName, target.Name)))
+                        && instruction.Previous?.OpCode != OpCodes.Constrained
+                        && ReplacedWithArguments(module, target) is MethodReference withArguments)
                     {
                         instruction.OpCode = OpCodes.Call;
                         instruction.Operand = withArguments;

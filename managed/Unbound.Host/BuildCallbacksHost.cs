@@ -344,10 +344,11 @@ public static class BuildCallbacksHost
         return new BakeScriptedAssetsResponse { BakedGuids = baked };
     }
 
-    /// <summary>Applies standalone player IL compatibility shims (<see cref="AccessChecks.Relax"/>,
-    /// <see cref="NativeCallbacks.KeepAlive"/>, <see cref="FrameworkShims.RedirectForPlayer"/>) to
-    /// staged Android game/plugin assemblies at build time so generic delegate marshaling, P/Invoke
-    /// callback rooting, and Mono compatibility work without shipping Cecil on device.</summary>
+    /// <summary>Applies standalone player IL compatibility shims (<see cref="ModuleNestedTypes.Repair"/>,
+    /// <see cref="AccessChecks.Relax"/>, <see cref="NativeCallbacks.KeepAlive"/>,
+    /// <see cref="FrameworkShims.RedirectForPlayer"/>) to staged Android game/plugin assemblies at
+    /// build time so obfuscated plugins, generic delegate marshaling, P/Invoke callback rooting,
+    /// and Mono compatibility work without shipping Cecil on device.</summary>
     internal static RewriteAndroidAssembliesResponse RewriteAndroidAssemblies(RewriteAndroidAssembliesRequest request)
     {
         int rewritten = 0;

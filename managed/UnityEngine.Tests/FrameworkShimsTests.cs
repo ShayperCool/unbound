@@ -575,6 +575,15 @@ namespace UnityEngine.Tests
                             mil.Emit(OpCodes.Add);
                             mil.Emit(OpCodes.Ret);
                         }
+                        var identity = tb.DefineMethod("Identity", MethodAttributes.Public | MethodAttributes.Static);
+                        var idGp = identity.DefineGenericParameters("T")[0];
+                        identity.SetReturnType(idGp);
+                        identity.SetParameters(idGp);
+                        {
+                            var gil = identity.GetILGenerator();
+                            gil.Emit(OpCodes.Ldarg_0);
+                            gil.Emit(OpCodes.Ret);
+                        }
                         var baked = tb.CreateType();
                         baked.GetField("Value").SetValue(null, 10);
 
@@ -585,6 +594,12 @@ namespace UnityEngine.Tests
                         var gBaked = gtb.CreateType();
                         gBaked.MakeGenericType(typeof(int)).GetField("Bonus").SetValue(null, 5);
                         var closedFieldBuilder = TypeBuilder.GetField(gtb.MakeGenericType(typeof(int)), gfb);
+
+                        // MethodOnTypeBuilderInstantiation with type-level generic parameter (List<tb>.Add / get_Count).
+                        var listOfTb = typeof(System.Collections.Generic.List<>).MakeGenericType(tb);
+                        var listCtor = TypeBuilder.GetConstructor(listOfTb, typeof(System.Collections.Generic.List<>).GetConstructor(Type.EmptyTypes));
+                        var listAdd = TypeBuilder.GetMethod(listOfTb, typeof(System.Collections.Generic.List<>).GetMethod("Add"));
+                        var listCount = TypeBuilder.GetMethod(listOfTb, typeof(System.Collections.Generic.List<>).GetProperty("Count").GetGetMethod());
 
                         // DynamicMethod calling another DynamicMethod must keep working.
                         var innerDm = new DynamicMethod("Inner", typeof(int), new[] { typeof(int) }, true);
@@ -598,17 +613,28 @@ namespace UnityEngine.Tests
 
                         var dm = new DynamicMethod("Run", typeof(int), Type.EmptyTypes, true);
                         var il = dm.GetILGenerator();
-                        // Emit using FieldBuilder, ConstructorBuilder, TypeBuilder, MethodBuilder,
+                        // Emit using FieldBuilder, ConstructorBuilder, TypeBuilder, compound TypeBuilder[],
+                        // MethodBuilder, generic MethodBuilder, EmitCall, MethodOnTypeBuilderInstantiation,
                         // FieldOnTypeBuilderInstantiation, and DynamicMethod.
+                        var listLocal = il.DeclareLocal(typeof(System.Collections.Generic.List<>).MakeGenericType(baked));
+                        il.Emit(OpCodes.Newobj, listCtor);
+                        il.Emit(OpCodes.Stloc, listLocal);
+                        il.Emit(OpCodes.Ldloc, listLocal);
                         il.Emit(OpCodes.Newobj, ctor);
-                        il.Emit(OpCodes.Pop);
+                        il.Emit(OpCodes.Callvirt, listAdd);
                         il.Emit(OpCodes.Ldtoken, tb);
                         il.Emit(OpCodes.Pop);
+                        il.Emit(OpCodes.Ldtoken, tb.MakeArrayType());
+                        il.Emit(OpCodes.Pop);
                         il.Emit(OpCodes.Ldsfld, fb);
-                        il.Emit(OpCodes.Call, addOne); // 10 + 10 + 1 = 21
+                        il.EmitCall(OpCodes.Call, addOne, null); // 10 + 10 + 1 = 21
+                        il.Emit(OpCodes.Call, identity.MakeGenericMethod(typeof(int))); // 21
                         il.Emit(OpCodes.Ldsfld, closedFieldBuilder); // + 5 = 26
                         il.Emit(OpCodes.Add);
-                        il.Emit(OpCodes.Call, innerDm); // * 2 = 52
+                        il.Emit(OpCodes.Ldloc, listLocal);
+                        il.Emit(OpCodes.Callvirt, listCount); // + 1 = 27
+                        il.Emit(OpCodes.Add);
+                        il.Emit(OpCodes.Call, innerDm); // * 2 = 54
                         il.Emit(OpCodes.Ret);
 
                         var fn = (Func<int>)dm.CreateDelegate(typeof(Func<int>));
@@ -673,7 +699,7 @@ namespace UnityEngine.Tests
                 CollectibleContexts.Use(nameof(DynamicMethodEmitAcceptsBakedTypeAndMemberBuilders) + "_fixed", context =>
                 {
                     var plugin = context.LoadFromStream(new MemoryStream(image));
-                    Assert.Equal(52, (int)plugin.GetType("EmitProbe").GetMethod("RunBakedBuilders").Invoke(null, null));
+                    Assert.Equal(54, (int)plugin.GetType("EmitProbe").GetMethod("RunBakedBuilders").Invoke(null, null));
                     Assert.True((bool)plugin.GetType("EmitProbe").GetMethod("RunUncreatedThrowsAndControlsWork").Invoke(null, null));
                 });
             }
