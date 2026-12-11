@@ -204,6 +204,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(reference.graphicsFormat, captured.graphicsFormat);
                 Assert.Equal(reference.mipmapCount, captured.mipmapCount);
                 Assert.Equal(reference.isReadable, captured.isReadable);
+                Assert.Equal(reference.ignoreMipmapLimit, captured.ignoreMipmapLimit);
                 Assert.Equal(reference.updateCount, captured.updateCount);
                 Assert.Equal(reference.GetPixels32(), captured.GetPixels32());
                 Assert.Equal(snapshot, captured.GetRawTextureData());
@@ -216,14 +217,24 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void PixelFormatsDecodeRgba32HandlesShortBufferWithoutOverread()
+        public void PixelFormatsDecodeRgba32HandlesExactOversizedAndShortBuffers()
         {
-            var dst = new Color32[3];
-            dst[2] = new Color32(9, 8, 7, 6);
-            Unbound.Runtime.PixelFormats.Decode(TextureFormat.RGBA32, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 99 }, dst);
-            Assert.Equal(new Color32(1, 2, 3, 4), dst[0]);
-            Assert.Equal(new Color32(5, 6, 7, 8), dst[1]);
-            Assert.Equal(new Color32(9, 8, 7, 6), dst[2]);
+            var exact = new Color32[2];
+            Unbound.Runtime.PixelFormats.Decode(TextureFormat.RGBA32, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, exact);
+            Assert.Equal(new Color32(1, 2, 3, 4), exact[0]);
+            Assert.Equal(new Color32(5, 6, 7, 8), exact[1]);
+
+            var oversized = new Color32[2];
+            Unbound.Runtime.PixelFormats.Decode(TextureFormat.RGBA32, new byte[] { 11, 22, 33, 44, 55, 66, 77, 88, 99, 100 }, oversized);
+            Assert.Equal(new Color32(11, 22, 33, 44), oversized[0]);
+            Assert.Equal(new Color32(55, 66, 77, 88), oversized[1]);
+
+            var shortDst = new Color32[3];
+            shortDst[2] = new Color32(9, 8, 7, 6);
+            Unbound.Runtime.PixelFormats.Decode(TextureFormat.RGBA32, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 99 }, shortDst);
+            Assert.Equal(new Color32(1, 2, 3, 4), shortDst[0]);
+            Assert.Equal(new Color32(5, 6, 7, 8), shortDst[1]);
+            Assert.Equal(new Color32(9, 8, 7, 6), shortDst[2]);
         }
     }
 }

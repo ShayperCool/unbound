@@ -879,6 +879,19 @@ mod tests {
         }
 
         // Control: float output still decodes normalized f32 channels for both RGBA8 and BGRA8.
+        let rgba_f32 =
+            decode_texture_readback(&src, &params(wgpu::TextureFormat::Rgba8Unorm, false, true))
+                .unwrap();
+        assert_eq!(rgba_f32.len(), 3 * 2 * 16);
+        let first_rgba_px: Vec<f32> = rgba_f32[..16]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            first_rgba_px,
+            vec![10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0]
+        );
+
         let bgra_f32 =
             decode_texture_readback(&src, &params(wgpu::TextureFormat::Bgra8Unorm, false, true))
                 .unwrap();
@@ -890,6 +903,22 @@ mod tests {
         assert_eq!(
             first_px,
             vec![30.0 / 255.0, 20.0 / 255.0, 10.0 / 255.0, 40.0 / 255.0]
+        );
+
+        // Edge case: truncated source buffer returns None for both bulk byte paths.
+        assert!(
+            decode_texture_readback(
+                &src[..100],
+                &params(wgpu::TextureFormat::Rgba8Unorm, false, false),
+            )
+            .is_none()
+        );
+        assert!(
+            decode_texture_readback(
+                &src[..100],
+                &params(wgpu::TextureFormat::Bgra8Unorm, false, false),
+            )
+            .is_none()
         );
     }
 }
