@@ -83,9 +83,15 @@ pub fn paint_scene_overlays(
         180,
     );
 
-    if !state.scene_2d_mode && vp_rect.width() >= 140.0 && vp_rect.height() >= 130.0 {
+    if orientation_bounds(vp_rect, state.scene_2d_mode).is_some() {
         paint_orientation_gizmo(ui, &painter, vp_rect, state, bridge, pill_bg, pill_border);
     }
+}
+
+pub(super) fn orientation_bounds(rect: Rect, is_2d: bool) -> Option<Rect> {
+    (!is_2d && rect.width() >= 140. && rect.height() >= 130.).then(|| {
+        Rect::from_center_size(pos2(rect.right() - 48., rect.top() + 55.), vec2(86., 106.))
+    })
 }
 
 struct AxisHandle {
@@ -108,13 +114,6 @@ fn paint_orientation_gizmo(
     let theme = &state.theme;
     let center = pos2(vp_rect.right() - 48.0, vp_rect.top() + 46.0);
     let arm_len = 29.0;
-    let gizmo_bounds = Rect::from_center_size(pos2(center.x, center.y + 10.0), vec2(84.0, 102.0));
-
-    // Prevent viewport mouse forwarding when interacting with the orientation gizmo.
-    if ui.rect_contains_pointer(gizmo_bounds) {
-        state.scene_viewport_hovered = false;
-    }
-
     let (cam_right, cam_up, cam_forward) = camera_basis_from_euler(state.scene_cam_euler);
 
     let handles = [
@@ -179,13 +178,19 @@ fn paint_orientation_gizmo(
             if axis.length() < 10. {
                 return false;
             }
+            if handles[i].positive
+                && axis.length() >= 17.
+                && (center + axis.normalized() * 36.).distance(p) <= 7.
+            {
+                return true;
+            }
             let t = ((p - center).dot(axis) / axis.length_sq()).clamp(0.4, 1.);
             (center + axis * t).distance(p) <= 7.
         })
     });
     let mut mesh = egui::Mesh::default();
-    mesh.reserve_vertices(48);
-    mesh.reserve_triangles(24);
+    mesh.reserve_vertices(54);
+    mesh.reserve_triangles(18);
     let mut triangle = |points: [Pos2; 3], color| {
         let start = mesh.vertices.len() as u32;
         for point in points {
@@ -249,7 +254,7 @@ fn paint_orientation_gizmo(
     }
 
     // Handle click on any axis handle
-    let gizmo_hit_rect = Rect::from_center_size(center, vec2(80.0, 80.0));
+    let gizmo_hit_rect = Rect::from_center_size(center, vec2(86.0, 82.0));
     let gizmo_resp = ui.interact(
         gizmo_hit_rect,
         ui.scope_id().with("scene_orientation_gizmo"),

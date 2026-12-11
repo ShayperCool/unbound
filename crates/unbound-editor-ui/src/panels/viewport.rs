@@ -413,18 +413,23 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     }
 
     // Record viewport geometry & input routing state
-    let pointer_in_vp = ui.rect_contains_pointer(vp_rect);
+    let compass = gizmo_overlay::orientation_bounds(vp_rect, state.scene_2d_mode);
+    let on_compass = |p| compass.is_some_and(|r| r.contains(p));
+    // Pointer capture belongs to the control where the press started.
+    let compass_drag = ui.input(|i| i.pointer.press_origin().is_some_and(on_compass));
+    let pointer_in_vp = ui.rect_contains_pointer(vp_rect)
+        && !compass_drag
+        && !ui.input(|i| i.pointer.hover_pos().is_some_and(on_compass));
     let any_mouse_down = ui.input(|i| i.pointer.any_down());
     state.scene_viewport_rect = Some(vp_rect);
     state.scene_viewport_hovered = pointer_in_vp;
-    if resp.clicked()
-        || resp.drag_started()
-        || (pointer_in_vp && ui.input(|i| i.pointer.any_pressed()))
+    if pointer_in_vp
+        && (resp.clicked() || resp.drag_started() || ui.input(|i| i.pointer.any_pressed()))
     {
         state.scene_viewport_focused = true;
         state.game_viewport_focused = false;
     }
-    if resp.dragged() || (pointer_in_vp && any_mouse_down) {
+    if !compass_drag && (resp.dragged() || (pointer_in_vp && any_mouse_down)) {
         state.viewport_pointer_dragging = true;
     } else if !any_mouse_down {
         state.viewport_pointer_dragging = false;

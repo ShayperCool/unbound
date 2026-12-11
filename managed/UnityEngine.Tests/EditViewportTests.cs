@@ -424,6 +424,32 @@ namespace UnityEngine.Tests
                 Undo.PerformUndo();
                 Assert.True(Quaternion.Angle(Quaternion.identity, front.transform.rotation) < 0.5f);
 
+                // Shift exposes the view-plane handle without stealing normal selection clicks.
+                Tools.current = Tool.Move;
+                var centerHit = EditModeView.HitTestGizmo(cam, centerPx, shift: true);
+                Assert.Equal(EditModeView.GizmoHandle.Center, centerHit);
+                Assert.True(EditModeView.BeginGizmoDrag(cam, centerPx, centerHit));
+                EditModeView.UpdateGizmoDrag(cam, centerPx + new Vector2(30f, 20f));
+                EditModeView.EndGizmoDrag();
+                Assert.True(front.transform.position.x > 0f && front.transform.position.y > 0f);
+                Assert.Equal(0f, front.transform.position.z, 4);
+                Undo.PerformUndo();
+                Assert.True(front.transform.position.magnitude < 0.001f);
+
+                // A diagonal ring hit on the combined tool must rotate, never translate.
+                Tools.current = Tool.Transform;
+                Vector3 sp = cam.WorldToScreenPoint(new Vector3(-1f, 1f, 0f).normalized * (radius * 0.72f));
+                var ringPx = new Vector2(sp.x, sp.y);
+                var ring = EditModeView.HitTestGizmo(cam, ringPx);
+                Assert.Equal(EditModeView.GizmoHandle.RingZ, ring);
+                Assert.True(EditModeView.BeginGizmoDrag(cam, ringPx, ring));
+                EditModeView.UpdateGizmoDrag(cam, new Vector2(sp.x, 2f * centerPx.y - sp.y));
+                EditModeView.EndGizmoDrag();
+                Assert.True(Quaternion.Angle(Quaternion.identity, front.transform.rotation) > 45f);
+                Assert.True(front.transform.position.magnitude < 0.001f);
+                Undo.PerformUndo();
+                Assert.True(Quaternion.Angle(Quaternion.identity, front.transform.rotation) < 0.5f);
+
                 // 4. Scale gizmo drag on zero-scaled child under zero-scaled parent:
                 // Center handle scales away from (0,0,0) and EndGizmoDrag injects no NaN into position/rotation.
                 var zeroParent = new GameObject("ZeroParent");

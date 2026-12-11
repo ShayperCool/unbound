@@ -28,6 +28,7 @@ namespace Unbound.Runtime
             RectEdgeR = 15,
             RectEdgeB = 16,
             RectEdgeT = 17,
+            RingX, RingY, RingZ,
         }
 
         struct DragTargetState
@@ -49,6 +50,7 @@ namespace Unbound.Runtime
             internal Vector2 FinalAnchoredPos;
         }
 
+        const float CombinedRingRadius = 0.72f;
         const float GizmoScreenHeightFraction = 0.16f;
         const float GizmoPickThresholdPx = 14f;
         const float AxisDeadZoneFraction = 0.14f;
@@ -242,8 +244,8 @@ namespace Unbound.Runtime
                 if (!s_Is2DMode)
                     DrawAxisArrow(origin, basis, s_RotToZ, scaleVec, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
 
-                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(origin, basis, scaleVec * 0.62f),
-                    highlighted == GizmoHandle.Center ? s_GizmoYellow : s_GizmoCenter, lit: false);
+                if (highlighted == GizmoHandle.Center)
+                    Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(origin, camera.transform.rotation, scaleVec), s_GizmoYellow, lit: false);
                 DrawPlaneHandle(origin, basis, s_PlaneXYRot, scaleVec,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoPlaneHighlight : s_GizmoPlaneXY,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoYellow : s_GizmoBlue);
@@ -259,14 +261,15 @@ namespace Unbound.Runtime
             }
             if (tool == Tool.Rotate || tool == Tool.Transform)
             {
-                var ringScale = tool == Tool.Transform ? scaleVec * 0.72f : scaleVec;
+                var ringScale = tool == Tool.Transform ? scaleVec * CombinedRingRadius : scaleVec;
+                var ring = tool == Tool.Transform ? RingAxis(highlighted) : highlighted;
                 var eye = camera.orthographic ? -camera.transform.forward : (camera.transform.position - origin).normalized;
                 if (!s_Is2DMode)
                 {
-                    DrawRing(origin, basis * s_RingXRot, eye, ringScale, highlighted == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed);
-                    DrawRing(origin, basis * s_RingYRot, eye, ringScale, highlighted == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen);
+                    DrawRing(origin, basis * s_RingXRot, eye, ringScale, ring == GizmoHandle.AxisX ? s_GizmoYellow : s_GizmoRed);
+                    DrawRing(origin, basis * s_RingYRot, eye, ringScale, ring == GizmoHandle.AxisY ? s_GizmoYellow : s_GizmoGreen);
                 }
-                DrawRing(origin, basis * s_RingZRot, eye, ringScale, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
+                DrawRing(origin, basis * s_RingZRot, eye, ringScale, ring == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
                 if (tool == Tool.Rotate)
                     DrawRing(origin, camera.transform.rotation, Vector3.zero, scaleVec * 1.18f,
                         highlighted == GizmoHandle.ViewRing ? s_GizmoYellow : s_GizmoViewRing);
@@ -416,7 +419,15 @@ namespace Unbound.Runtime
 
         // ── Gizmo Hit Testing ────────────────────────────────────────────────────────────────
 
-        internal static GizmoHandle HitTestGizmo(Camera cam, Vector2 mousePos)
+        static GizmoHandle RingAxis(GizmoHandle handle) => handle switch
+        {
+            GizmoHandle.RingX => GizmoHandle.AxisX,
+            GizmoHandle.RingY => GizmoHandle.AxisY,
+            GizmoHandle.RingZ => GizmoHandle.AxisZ,
+            _ => GizmoHandle.None,
+        };
+
+        internal static GizmoHandle HitTestGizmo(Camera cam, Vector2 mousePos, bool shift = false)
         {
             if (cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return GizmoHandle.None;
             if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
@@ -431,13 +442,25 @@ namespace Unbound.Runtime
 
             if (tool == Tool.Move || tool == Tool.Transform)
             {
+                if (shift)
+                {
+                    Vector3 center = cam.WorldToScreenPoint(origin);
+                    if (center.z > 0f && (mousePos - new Vector2(center.x, center.y)).magnitude <= GizmoPickThresholdPx)
+                        return GizmoHandle.Center;
+                }
                 var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
                 GizmoHandle planeHit = HitTestMovePlanes(ray, origin, axisX, axisY, axisZ, size);
                 if (planeHit != GizmoHandle.None) return planeHit;
                 GizmoHandle axisHit = HitTestAxesScreen(cam, mousePos, origin, axisX, axisY, axisZ, size * 1.05f);
                 if (axisHit != GizmoHandle.None) return axisHit;
                 if (tool == Tool.Transform)
-                    return HitTestRotateRingsScreen(cam, mousePos, origin, axisX, axisY, axisZ, size * 0.72f, includeViewRing: false);
+                    return HitTestRotateRingsScreen(cam, mousePos, origin, axisX, axisY, axisZ, size * CombinedRingRadius, includeViewRing: false) switch
+                    {
+                        GizmoHandle.AxisX => GizmoHandle.RingX,
+                        GizmoHandle.AxisY => GizmoHandle.RingY,
+                        GizmoHandle.AxisZ => GizmoHandle.RingZ,
+                        _ => GizmoHandle.None,
+                    };
                 return GizmoHandle.None;
             }
 
@@ -635,6 +658,11 @@ namespace Unbound.Runtime
             Vector3 az = basis * Vector3.forward;
 
             s_ActiveHandle = handle;
+            if (tool == Tool.Transform && RingAxis(handle) != GizmoHandle.None)
+            {
+                tool = Tool.Rotate;
+                handle = RingAxis(handle);
+            }
             s_DragTool = tool;
             s_DragOrigin = origin;
             s_DragBasis = basis;
@@ -656,7 +684,7 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    s_DragPlaneNormal = handle == GizmoHandle.PlaneXY ? az : handle == GizmoHandle.PlaneXZ ? ay : ax;
+                    s_DragPlaneNormal = handle == GizmoHandle.Center ? cam.transform.forward : handle == GizmoHandle.PlaneXY ? az : handle == GizmoHandle.PlaneXZ ? ay : ax;
                     if (!IntersectRayPlane(ray, origin, s_DragPlaneNormal, out s_DragStartPlaneHit))
                     {
                         CancelGizmoDrag();

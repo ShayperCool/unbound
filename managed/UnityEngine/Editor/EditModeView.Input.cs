@@ -334,7 +334,7 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    var gizmoHit = HitTestGizmo(cam, mousePos);
+                    var gizmoHit = HitTestGizmo(cam, mousePos, shift);
                     if (gizmoHit != GizmoHandle.None && BeginGizmoDrag(cam, mousePos, gizmoHit))
                     {
                         s_DragMode = ViewportDragMode.Gizmo;
@@ -412,7 +412,7 @@ namespace Unbound.Runtime
 
                 case ViewportDragMode.None:
                     // Live hover highlight for transform gizmo handles.
-                    s_HoverHandle = HitTestGizmo(cam, mousePos);
+                    s_HoverHandle = HitTestGizmo(cam, mousePos, shift);
                     break;
             }
         }
