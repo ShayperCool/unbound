@@ -71,6 +71,21 @@ namespace UnityEngine.Tests
                 }");
             Assert.True(lightingOff.LightingOff);
             Assert.False(ShaderLab.IsLit3DShader("Custom/UnlitQuad", lightingOff, isCanvas: false));
+
+            var commentedOutLit = ShaderLab.ParsePassState(@"
+                Shader ""Custom/CommentedUnlit"" {
+                    SubShader {
+                        // Tags { ""LightMode"" = ""ForwardBase"" }
+                        /* #pragma surface surf Standard */
+                        Pass {
+                            CGPROGRAM
+                            // Tags { ""LightMode"" = ""UniversalForward"" }
+                            ENDCG
+                        }
+                    }
+                }");
+            Assert.False(commentedOutLit.HasSurfaceOrLit);
+            Assert.False(ShaderLab.IsLit3DShader("Custom/CommentedUnlit", commentedOutLit, isCanvas: false));
         }
 
         [Fact]

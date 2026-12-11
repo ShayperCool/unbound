@@ -52,16 +52,15 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(source)) return st;
             st.Parsed = true;
             st.UsesPackedUv = source.IndexOf("UnpackToVec2", StringComparison.Ordinal) >= 0;
-            st.HasSurfaceOrLit = source.IndexOf("#pragma surface", StringComparison.OrdinalIgnoreCase) >= 0
-                || ContainsLightModeTag(source, "ForwardBase")
-                || ContainsLightModeTag(source, "UniversalForward")
-                || ContainsLightModeTag(source, "UniversalForwardOnly");
-
             // Strip comments BEFORE program blocks so a commented-out `// CGPROGRAM` cannot swallow
             // subsequent ShaderLab commands, then inspect only the first SubShader up to the end of
             // its first Pass (so secondary passes like ShadowCaster cannot overwrite Pass 0 state).
             string noComments = s_Comments.Replace(source, " ");
             string stripped = s_ProgramBlock.Replace(noComments, " ");
+            st.HasSurfaceOrLit = noComments.IndexOf("#pragma surface", StringComparison.OrdinalIgnoreCase) >= 0
+                || ContainsLightModeTag(stripped, "ForwardBase")
+                || ContainsLightModeTag(stripped, "UniversalForward")
+                || ContainsLightModeTag(stripped, "UniversalForwardOnly");
             int subIdx = stripped.IndexOf("SubShader", StringComparison.OrdinalIgnoreCase);
             if (subIdx < 0) return st;
             stripped = stripped.Substring(subIdx);

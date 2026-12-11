@@ -249,7 +249,8 @@ fn vs_shadow(v: VsIn) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let d = clamp(pos.z, 0.0, 1.0);
+    // Clamp strictly below 1.0 so fract(1.0 * d) never wraps to 0.0 (nearest depth).
+    let d = clamp(pos.z, 0.0, 1.0 - 1.0 / 65536.0);
     let enc = fract(vec3<f32>(1.0, 255.0, 65025.0) * d);
     let packed = enc - vec3<f32>(enc.y, enc.z, 0.0) * (1.0 / 255.0);
     return vec4<f32>(packed, 1.0);
@@ -376,7 +377,16 @@ fn vs_lit3d(v: VsIn) -> VsOut {
     let n2 = cross(c0, c1);
     let det = dot(c0, n0);
     let adj_n = n0 * v.normal.x + n1 * v.normal.y + n2 * v.normal.z;
-    out.world_normal = select(adj_n, -adj_n, det < 0.0);
+    let oriented_n = select(adj_n, -adj_n, det < 0.0);
+    let adj_len2 = dot(oriented_n, oriented_n);
+    if (adj_len2 > 1e-20) {
+        // Normalize in vertex stage so small-scale meshes (e.g. 0.01 FBX cm->m) never underflow in fs_lit3d.
+        out.world_normal = oriented_n * inverseSqrt(adj_len2);
+    } else {
+        let lin_n = (u.model * vec4<f32>(v.normal, 0.0)).xyz;
+        let lin_len2 = dot(lin_n, lin_n);
+        out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), lin_n * inverseSqrt(lin_len2), lin_len2 > 1e-20);
+    }
     out.uv = v.uv;
     // Always work in linear lighting space; tint color arrives in gamma/sRGB from Unity Color.
     let tint_lin = srgb_to_linear(v.vcolor.rgb * u.color.rgb);
@@ -725,9 +735,14 @@ impl AndroidRenderer {
                 match Self::try_init_backend(window.clone(), manifest, backend, allow_cpu) {
                     Ok(renderer) => return Ok(renderer),
                     Err(err) => {
-                        if allow_cpu {
+                        let msg = format!("{err:#}");
+                        if !allow_cpu && msg.contains("skipping CPU software adapter") {
+                            crate::android_log_info(&format!(
+                                "Unbound: Android backend {backend:?}: {msg}"
+                            ));
+                        } else {
                             crate::android_log_warn(&format!(
-                                "Unbound: Android backend {backend:?} unavailable: {err:#}"
+                                "Unbound: Android backend {backend:?} unavailable: {msg}"
                             ));
                         }
                         last_err = Some(err);
@@ -1520,7 +1535,7 @@ impl AndroidRenderer {
                 }
             }
             for pass in &self.frame_passes {
-                if pass.is_overlay || pass.lighting.shadow_params[3] <= 0.5 {
+                if pass.is_overlay || !(pass.lighting.shadow_params[3] > 0.5) {
                     continue;
                 }
                 for draw in &pass.draws {

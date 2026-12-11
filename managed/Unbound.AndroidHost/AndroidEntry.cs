@@ -1438,13 +1438,14 @@ public static unsafe class AndroidEntry
                 if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
                 if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
                 bool castShadows = mr.m_CastShadows != ShadowCastingMode.Off;
-                if (castShadows)
-                    AccumulateShadowCasterBounds(mr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
-                EnqueueMeshRendererDraws(
+                if (EnqueueMeshRendererDraws(
                     mr, mesh, mr.transform.localToWorldMatrix, isDynamic: false,
                     castShadows, mr.m_ReceiveShadows,
                     mr.m_Materials, mr.GetSharedMaterial(),
-                    cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
+                {
+                    AccumulateShadowCasterBounds(mr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
+                }
             }
             else if (r is SkinnedMeshRenderer smr)
             {
@@ -1455,13 +1456,14 @@ public static unsafe class AndroidEntry
                 if (drawMesh == null || drawMesh.m_Vertices == null || drawMesh.m_Vertices.Length == 0) continue;
                 bool isDeformed = !ReferenceEquals(drawMesh, srcMesh);
                 bool castShadows = smr.m_CastShadows != ShadowCastingMode.Off;
-                if (castShadows)
-                    AccumulateShadowCasterBounds(smr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
-                EnqueueMeshRendererDraws(
+                if (EnqueueMeshRendererDraws(
                     smr, drawMesh, drawModel, isDynamic: isDeformed,
                     castShadows, smr.m_ReceiveShadows,
                     smr.m_Materials, smr.GetSharedMaterial(),
-                    cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
+                {
+                    AccumulateShadowCasterBounds(smr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
+                }
             }
             else if (r is ParticleSystemRenderer psr)
             {
@@ -1920,7 +1922,15 @@ public static unsafe class AndroidEntry
         return proj * view;
     }
 
-    static void EnqueueMeshRendererDraws(
+    static bool CanMaterialCastShadows(Material? mat, int queue)
+    {
+        if (queue > 2500) return false;
+        var shader = mat?.shader;
+        if (shader == null) return false;
+        return ShaderLab.IsLit3DShader(shader.name ?? "", shader.m_PassState, isCanvas: false);
+    }
+
+    static bool EnqueueMeshRendererDraws(
         Renderer renderer,
         Mesh mesh,
         Matrix4x4 model,
@@ -1940,19 +1950,22 @@ public static unsafe class AndroidEntry
     {
         float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
         int subCount = mesh.m_SubMeshes.Count;
+        bool anyShadowCaster = false;
         for (int sub = 0; sub < subCount; sub++)
         {
             var indices = mesh.m_SubMeshes[sub].Indices;
             if (indices == null || indices.Length < 3) continue;
             var mat = (mats != null && sub < mats.Length && mats[sub] != null) ? mats[sub] : fallbackMat;
             int queue = mat != null ? mat.renderQueue : 2000;
+            bool subCastShadows = castShadows && CanMaterialCastShadows(mat, queue);
+            if (subCastShadows) anyShadowCaster = true;
             var entry = new AndroidDrawEntry
             {
                 Kind = DrawEntryKind.MeshSubmesh,
                 Mesh = mesh,
                 Submesh = sub,
                 IsDynamic = isDynamic,
-                CastShadows = castShadows,
+                CastShadows = subCastShadows,
                 ReceiveShadows = receiveShadows,
                 Material = mat,
                 Model = model,
@@ -1966,6 +1979,7 @@ public static unsafe class AndroidEntry
             PopulateSortingGroups(renderer, cam, camPos, camForward, sortMode, sortAxis, ref entry);
             AddSortedEntry(in entry);
         }
+        return anyShadowCaster;
     }
 
     static void AddSortedEntry(in AndroidDrawEntry entry)
@@ -2205,9 +2219,9 @@ public static unsafe class AndroidEntry
                 }
 
                 bool hasEmission = mat.IsKeywordEnabled("_EMISSION");
-                if (TryGetMaterialColor(mat, s_PropEmissionColor, out Color em))
+                if (hasEmission && TryGetMaterialColor(mat, s_PropEmissionColor, out Color em))
                 {
-                    if (hasEmission || em.r > 0.001f || em.g > 0.001f || em.b > 0.001f)
+                    if (em.r > 0.001f || em.g > 0.001f || em.b > 0.001f)
                     {
                         // EmissionColor in Unity Standard/URP is already HDR linear or gamma; pass linear RGB.
                         Color emLin = em.maxColorComponent > 1f ? em : em.linear;
@@ -2240,10 +2254,6 @@ public static unsafe class AndroidEntry
                 stateFlags |= StateCastShadows;
             if (entry.ReceiveShadows)
                 stateFlags |= StateReceiveShadows;
-        }
-        else if (entry.CastShadows && entry.Queue <= 2500)
-        {
-            stateFlags |= StateCastShadows;
         }
 
         bool canCacheStatic = entry.Kind == DrawEntryKind.MeshSubmesh

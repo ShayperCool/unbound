@@ -2859,8 +2859,13 @@ pub use android_coreclr::AndroidManagedHost;
 mod tests {
     use super::*;
 
+    static SCENE_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn scene_submission_records_passes_and_draws() {
+        let _guard = SCENE_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let vp = [2.0f32; 16];
         let model = [3.0f32; 16];
         let color = [0.2, 0.4, 0.6, 1.0];
@@ -3153,6 +3158,9 @@ mod tests {
 
     #[test]
     fn pass_lighting_and_pbr_draw_submission_preserve_lights_shadows_and_bump() {
+        let _guard = SCENE_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(std::mem::size_of::<LocalLightUniform>(), 48);
         assert_eq!(std::mem::size_of::<SceneLightingUniform>(), 416);
 
