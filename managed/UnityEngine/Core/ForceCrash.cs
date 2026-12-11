@@ -64,6 +64,8 @@ namespace UnityEngine.Diagnostics
         {
             Console.Out.Flush();
             Console.Error.Flush();
+            if (OperatingSystem.IsWindows())
+                Environment.FailFast($"ForceCrash: terminating process (signal {signal})");
             SetSignalHandler(signal, IntPtr.Zero);
             Raise(signal);
             // Not reached: the default action of both signals ends the process.

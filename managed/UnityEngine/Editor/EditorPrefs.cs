@@ -54,13 +54,27 @@ namespace UnityEditor
             get
             {
                 if (Override is { } dir) return Path.Combine(dir, "EditorPrefs");
-                var cache = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
-                if (string.IsNullOrEmpty(cache)) cache = Path.Combine(Home(), ".cache");
-                return Path.Combine(cache, "unbound", "EditorPrefs");
+                var explicitCache = Environment.GetEnvironmentVariable("UNBOUND_CACHE");
+                if (!string.IsNullOrEmpty(explicitCache)) return Path.Combine(explicitCache, "EditorPrefs");
+                var cacheDir = Environment.GetEnvironmentVariable("UNBOUND_CACHE_DIR");
+                if (!string.IsNullOrEmpty(cacheDir)) return Path.Combine(cacheDir, "EditorPrefs");
+                var xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+                if (!string.IsNullOrEmpty(xdg)) return Path.Combine(xdg, "unbound", "EditorPrefs");
+                if (OperatingSystem.IsWindows())
+                {
+                    var local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+                    if (!string.IsNullOrEmpty(local)) return Path.Combine(local, "unbound", "EditorPrefs");
+                }
+                return Path.Combine(Home(), ".cache", "unbound", "EditorPrefs");
             }
         }
 
-        static string Home() => Environment.GetEnvironmentVariable("HOME") ?? "";
+        static string Home() =>
+            Environment.GetEnvironmentVariable("HOME") is { Length: > 0 } h
+                ? h
+                : Environment.GetEnvironmentVariable("USERPROFILE") is { Length: > 0 } u
+                    ? u
+                    : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
         static Dictionary<string, object> Values
         {

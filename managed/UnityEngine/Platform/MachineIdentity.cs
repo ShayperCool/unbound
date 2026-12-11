@@ -89,7 +89,9 @@ namespace Unbound.Runtime
                 if (s_AndroidGpu != null) return s_AndroidGpu;
                 if (Compat.MacSystemInfoMeasured && s_MacHostCallForTests != null)
                     return MacHost?.Metal;
-                if (OperatingSystem.IsLinux() || (OperatingSystem.IsMacOS() && GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Metal))
+                if (OperatingSystem.IsLinux()
+                    || (OperatingSystem.IsMacOS() && GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Metal)
+                    || (OperatingSystem.IsWindows() && GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Vulkan))
                     return GraphicsDeviceProfile.Current.Identity;
                 Stubs.Ignored("SystemInfo graphics device", "is not read on this OS yet: the device name, vendor, version, ids and memory answer placeholders");
                 return null;

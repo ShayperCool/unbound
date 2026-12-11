@@ -221,7 +221,17 @@ namespace UnityEngine
                     ? (Unbound.Runtime.MachineIdentity.MacHost?.OperatingSystem ?? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}")
                     : OperatingSystem.IsMacOS()
                         ? $"Mac OS X {Environment.OSVersion.Version.ToString(3)}"
-                        : Unbound.Runtime.MachineIdentity.LinuxOperatingSystem();
+                        : OperatingSystem.IsWindows()
+                            ? WindowsOperatingSystem()
+                            : Unbound.Runtime.MachineIdentity.LinuxOperatingSystem();
+
+        static string WindowsOperatingSystem()
+        {
+            var v = Environment.OSVersion.Version;
+            string product = v.Major >= 10 && v.Build >= 22000 ? "Windows 11" : $"Windows {v.Major}";
+            string bits = Environment.Is64BitOperatingSystem ? "64bit" : "32bit";
+            return $"{product}  ({v.Major}.{v.Minor}.{v.Build}) {bits}";
+        }
         public static OperatingSystemFamily operatingSystemFamily =>
             OperatingSystem.IsMacOS() ? OperatingSystemFamily.MacOSX :
             OperatingSystem.IsWindows() ? OperatingSystemFamily.Windows : OperatingSystemFamily.Linux;

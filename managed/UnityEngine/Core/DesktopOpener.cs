@@ -12,17 +12,26 @@ namespace UnityEngine
         internal static bool Open(string target, string caller)
         {
             string opener = Environment.GetEnvironmentVariable("UNBOUND_OPEN_URL");
-            if (string.IsNullOrEmpty(opener)) opener = OperatingSystem.IsMacOS() ? "open" : "xdg-open";
             try
             {
-                var start = new System.Diagnostics.ProcessStartInfo(opener) { UseShellExecute = false };
-                start.ArgumentList.Add(target);
+                System.Diagnostics.ProcessStartInfo start;
+                if (string.IsNullOrEmpty(opener) && OperatingSystem.IsWindows())
+                {
+                    start = new System.Diagnostics.ProcessStartInfo(target) { UseShellExecute = true };
+                }
+                else
+                {
+                    if (string.IsNullOrEmpty(opener)) opener = OperatingSystem.IsMacOS() ? "open" : "xdg-open";
+                    start = new System.Diagnostics.ProcessStartInfo(opener) { UseShellExecute = false };
+                    start.ArgumentList.Add(target);
+                }
                 System.Diagnostics.Process.Start(start)?.Dispose();
                 return true;
             }
             catch (Exception e)
             {
-                Native.Log((int)LogType.Warning, $"{Log.DiagnosticPrefix}{caller} could not run {opener}: {e.Message}");
+                string label = string.IsNullOrEmpty(opener) ? "shell execute" : opener;
+                Native.Log((int)LogType.Warning, $"{Log.DiagnosticPrefix}{caller} could not run {label}: {e.Message}");
                 return false;
             }
         }
