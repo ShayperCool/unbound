@@ -826,9 +826,17 @@ namespace Unbound.Runtime
             float fps = float.IsFinite(unscaledDt) && unscaledDt > 1e-6f ? 1f / unscaledDt : 0f;
             double managedHeapMb = Math.Round(GC.GetTotalMemory(forceFullCollection: false) / (1024.0 * 1024.0), 3);
 
+            string phaseLower = CurrentPhaseName() switch
+            {
+                "EnteringPlay" => "entering_play",
+                "Paused" => "paused",
+                "Play" => "play",
+                _ => "edit",
+            };
+
             return new JsonObject
             {
-                ["phase"] = CurrentPhaseName(),
+                ["phase"] = phaseLower,
                 ["isPlaying"] = EditorSession.IsPlaying,
                 ["isPaused"] = EditorApplication.isPaused,
                 ["fps"] = Math.Round(fps, 2),

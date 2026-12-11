@@ -76,6 +76,74 @@ fn layer_schema() -> Value {
     })
 }
 
+fn animator_condition_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "parameter": { "type": "string" },
+                "mode": { "type": "string", "enum": ["If", "IfNot", "Greater", "Less", "Equals", "NotEqual"] },
+                "threshold": { "type": "number" }
+            },
+            "required": ["parameter", "mode"]
+        }
+    })
+}
+
+fn animator_edit_operation_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "op": {
+                "type": "string",
+                "enum": [
+                    "add_parameter",
+                    "remove_parameter",
+                    "add_layer",
+                    "remove_layer",
+                    "add_state",
+                    "edit_state",
+                    "remove_state",
+                    "set_default_state",
+                    "add_transition",
+                    "remove_transition"
+                ]
+            },
+            "layer": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }] },
+            "name": { "type": "string" },
+            "newName": { "type": "string" },
+            "type": { "type": "string", "enum": ["Float", "Int", "Bool", "Trigger"] },
+            "defaultFloat": { "type": "number" },
+            "defaultInt": { "type": "integer" },
+            "defaultBool": { "type": "boolean" },
+            "defaultWeight": { "type": "number", "minimum": 0, "maximum": 1 },
+            "blendingMode": { "type": "string", "enum": ["Override", "Additive"] },
+            "ikPass": { "type": "boolean" },
+            "motionPath": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+            "speed": { "type": "number" },
+            "cycleOffset": { "type": "number" },
+            "writeDefaultValues": { "type": "boolean" },
+            "mirror": { "type": "boolean" },
+            "tag": { "type": "string" },
+            "setDefault": { "type": "boolean" },
+            "from": { "type": "string" },
+            "to": { "type": "string" },
+            "index": { "type": "integer", "minimum": 0 },
+            "hasExitTime": { "type": "boolean" },
+            "exitTime": { "type": "number" },
+            "duration": { "type": "number" },
+            "hasFixedDuration": { "type": "boolean" },
+            "offset": { "type": "number" },
+            "canTransitionToSelf": { "type": "boolean" },
+            "solo": { "type": "boolean" },
+            "mute": { "type": "boolean" },
+            "conditions": animator_condition_schema()
+        },
+        "required": ["op"]
+    })
+}
+
 fn build_schema(properties: Value, required: &[&str], include_wait_options: bool) -> Value {
     let mut props_map = match properties {
         Value::Object(map) => map,
@@ -1095,7 +1163,38 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "curves": {
                     "type": "array",
                     "description": "Optional batch list of curve edits [{relativePath?, componentType, propertyName, keys, tangentMode?, remove?}].",
-                    "items": { "type": "object" }
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "relativePath": { "type": "string", "default": "" },
+                            "componentType": { "type": "string" },
+                            "propertyName": { "type": "string" },
+                            "keys": {
+                                "oneOf": [
+                                    { "type": "null" },
+                                    {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "time": { "type": "number" },
+                                                "value": { "type": "number" },
+                                                "inTangent": { "type": "number" },
+                                                "outTangent": { "type": "number" },
+                                                "inWeight": { "type": "number" },
+                                                "outWeight": { "type": "number" },
+                                                "tangentMode": { "type": "string", "enum": ["clampedAuto", "auto", "linear", "constant", "free"] }
+                                            },
+                                            "required": ["time", "value"]
+                                        }
+                                    }
+                                ]
+                            },
+                            "tangentMode": { "type": "string", "enum": ["clampedAuto", "auto", "linear", "constant", "free"] },
+                            "remove": { "type": "boolean", "default": false }
+                        },
+                        "required": ["componentType", "propertyName"]
+                    }
                 },
                 "sampleRate": { "type": "number", "exclusiveMinimum": 0, "description": "Clip sample rate / frameRate (e.g. 60)." },
                 "frameRate": { "type": "number", "exclusiveMinimum": 0, "description": "Alias for sampleRate." },
@@ -1116,23 +1215,74 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "parameters": {
                     "type": "array",
                     "description": "Initial parameters [{name, type: 'Float'|'Int'|'Bool'|'Trigger', defaultFloat?, defaultInt?, defaultBool?}].",
-                    "items": { "type": "object" }
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "type": { "type": "string", "enum": ["Float", "Int", "Bool", "Trigger"] },
+                            "defaultFloat": { "type": "number" },
+                            "defaultInt": { "type": "integer" },
+                            "defaultBool": { "type": "boolean" }
+                        },
+                        "required": ["name", "type"]
+                    }
                 },
                 "layers": {
                     "type": "array",
                     "description": "Optional layer definitions [{name, defaultWeight?, blendingMode?, ikPass?, states?, defaultState?, transitions?}].",
-                    "items": { "type": "object" }
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "defaultWeight": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "blendingMode": { "type": "string", "enum": ["Override", "Additive"] },
+                            "ikPass": { "type": "boolean" },
+                            "states": { "type": "array", "items": { "type": "object" } },
+                            "defaultState": { "type": "string" },
+                            "transitions": { "type": "array", "items": { "type": "object" } }
+                        }
+                    }
                 },
                 "states": {
                     "type": "array",
                     "description": "Shorthand Base Layer states [{name, motionPath?, speed?, cycleOffset?, writeDefaultValues?, mirror?, tag?, position?, setDefault?}].",
-                    "items": { "type": "object" }
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "motionPath": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+                            "speed": { "type": "number" },
+                            "cycleOffset": { "type": "number" },
+                            "writeDefaultValues": { "type": "boolean" },
+                            "mirror": { "type": "boolean" },
+                            "tag": { "type": "string" },
+                            "position": { "oneOf": [vec3_schema(), { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }] },
+                            "setDefault": { "type": "boolean" }
+                        },
+                        "required": ["name"]
+                    }
                 },
                 "defaultState": { "type": "string", "description": "Default state name for Base Layer." },
                 "transitions": {
                     "type": "array",
                     "description": "Shorthand Base Layer transitions [{from, to, hasExitTime?, exitTime?, duration?, hasFixedDuration?, offset?, canTransitionToSelf?, conditions?}].",
-                    "items": { "type": "object" }
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "from": { "type": "string", "description": "Source state name, 'AnyState', or 'Entry'." },
+                            "to": { "type": "string", "description": "Destination state name or 'Exit'." },
+                            "hasExitTime": { "type": "boolean" },
+                            "exitTime": { "type": "number" },
+                            "duration": { "type": "number" },
+                            "hasFixedDuration": { "type": "boolean" },
+                            "offset": { "type": "number" },
+                            "canTransitionToSelf": { "type": "boolean" },
+                            "solo": { "type": "boolean" },
+                            "mute": { "type": "boolean" },
+                            "conditions": animator_condition_schema()
+                        },
+                        "required": ["from", "to"]
+                    }
                 }
             }),
             &["path"],
@@ -1153,8 +1303,8 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "save": { "type": "boolean", "default": true },
                 "operations": {
                     "type": "array",
-                    "description": "Ordered list of edit operations, each with an 'op' field.",
-                    "items": { "type": "object" }
+                    "description": "Ordered list of edit operations, each with an 'op' field and operation-specific fields (parameter/layer/state/transition).",
+                    "items": animator_edit_operation_schema()
                 },
                 "op": {
                     "type": "string",
@@ -1210,7 +1360,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "canTransitionToSelf": { "type": "boolean" },
                 "solo": { "type": "boolean" },
                 "mute": { "type": "boolean" },
-                "conditions": { "type": "array", "items": { "type": "object" } }
+                "conditions": animator_condition_schema()
             }),
             &["path"],
         ),

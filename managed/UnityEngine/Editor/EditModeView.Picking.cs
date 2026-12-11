@@ -560,7 +560,13 @@ namespace Unbound.Runtime
             var hit = new PickHit(go, dist, worldPoint, worldNormal, exact, source);
             if (s_PickIndexById.TryGetValue(id, out int existingIdx))
             {
-                if (dist < results[existingIdx].Distance)
+                var existing = results[existingIdx];
+                // Preserve an exact mesh hit over a coarse AABB collider/bounds approximation on the same object.
+                bool incomingIsCoarseFallback = !exact && (source == PickHitSource.Collider || source == PickHitSource.Bounds);
+                if (existing.ExactMeshHit && incomingIsCoarseFallback)
+                    return;
+                bool existingIsCoarseFallback = !existing.ExactMeshHit && (existing.Source == PickHitSource.Collider || existing.Source == PickHitSource.Bounds);
+                if ((exact && existingIsCoarseFallback) || dist < existing.Distance)
                     results[existingIdx] = hit;
             }
             else

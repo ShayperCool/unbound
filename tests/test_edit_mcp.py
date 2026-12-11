@@ -966,9 +966,9 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             },
         )
         assert clip_res["saved"] is True and clip_res["curveCount"] == 2
-        assert clip_res["settings"]["loopTime"] is True
+        assert clip_res["loopTime"] is True and clip_res["settings"]["loopTime"] is True
         clip_read = client.call_tool("animation_clip_get", {"path": "Assets/Animations/CrystalBob.anim"})
-        assert clip_read["curveCount"] == 2 and abs(clip_read["frameRate"] - 60.0) < 1e-3
+        assert clip_read["curveCount"] == 2 and clip_read["loopTime"] is True and abs(clip_read["frameRate"] - 60.0) < 1e-3
         assert (project_dir / "Assets/Animations/CrystalBob.anim").exists()
 
         # AnimatorController create, inspect, and edit (standard Unity .controller YAML)
@@ -1028,7 +1028,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
 
         edit_stats = client.call_tool("runtime_stats")
-        assert edit_stats["phase"] == "Edit" and edit_stats["isPlaying"] is False
+        assert edit_stats["phase"] == "edit" and edit_stats["isPlaying"] is False
         assert edit_stats["managedHeapMb"] > 0
 
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
@@ -1066,7 +1066,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
 
         # Test Pause, Step, Resume, WaitFrames, runtime_stats in Play mode, and runtime-only mutation
         play_stats = client.call_tool("runtime_stats")
-        assert play_stats["isPlaying"] is True and play_stats["phase"] == "Play"
+        assert play_stats["isPlaying"] is True and play_stats["phase"] == "play"
         assert play_stats["frameCount"] >= 1 and play_stats["activeCameraCount"] >= 1
         assert play_stats["timeScale"] > 0
 
