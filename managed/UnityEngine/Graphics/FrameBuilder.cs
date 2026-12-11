@@ -1162,6 +1162,8 @@ namespace Unbound.Runtime
                 }
                 try
                 {
+                    if (drawOverlayCanvases)
+                        Canvas.ForceUpdateCanvases();
                     if (cameras.Count == 0)
                     {
                         RenderTexture.active = target;
@@ -1179,7 +1181,7 @@ namespace Unbound.Runtime
                     if (drawOverlayCanvases)
                     {
                         RenderTexture.active = target;
-                        DrawOverlayCanvases(null);
+                        DrawOverlayCanvases(null, UISubset.All, target);
                     }
                 }
                 finally
@@ -1374,68 +1376,85 @@ namespace Unbound.Runtime
         /// (<c>GL</c>, <c>Graphics.DrawTexture</c>, <c>Graphics.DrawMeshNow</c>) paint over overlay
         /// UI and interleave with <c>GUI.*</c> (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/onguiimmediate).</summary>
-        internal static void DrawOverlayCanvases(Camera camera, UISubset subset = UISubset.All)
+        internal static void DrawOverlayCanvases(Camera camera, UISubset subset = UISubset.All, RenderTexture target = null)
         {
             bool ui = (subset & UISubset.UIToolkit_UGUI) != 0, lowLevel = (subset & UISubset.LowLevel) != 0;
-            var fullScreen = new Rect(0, 0, Screen.width, Screen.height);
-            var ortho = Matrix4x4.Ortho(0, Screen.width, 0, Screen.height, -100000f, 100000f);
-
-            if (ui)
+            int prevW = Screen.width, prevH = Screen.height;
+            bool resizedScreen = target != null && (target.width != prevW || target.height != prevH);
+            if (resizedScreen) Screen.Update(target.width, target.height);
+            try
             {
-                s_Items.Clear();
-                foreach (var source in Sources)
+                if (target != null && ui)
+                    Canvas.ForceUpdateCanvases();
+
+                int rtW = target != null ? target.width : Screen.width;
+                int rtH = target != null ? target.height : Screen.height;
+                ulong rtHandle = target != null ? TextureHandles.Of(target) : 0;
+                bool intoTarget = camera != null || target != null;
+                var fullScreen = new Rect(0, 0, rtW, rtH);
+                var ortho = Matrix4x4.Ortho(0, rtW, 0, rtH, -100000f, 100000f);
+
+                if (ui)
                 {
-                    if (source is not CanvasSystem) continue;
-                    try { source.CollectOverlayDraws(s_Items); }
-                    catch (Exception e) { Debug.LogException(e); }
+                    s_Items.Clear();
+                    foreach (var source in Sources)
+                    {
+                        if (source is not CanvasSystem) continue;
+                        try { source.CollectOverlayDraws(s_Items); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                    var panels = OverlayPanels;
+                    if (Unbound.Runtime.Trace.RenderOn && Time.frameCount % 60 == 1)
+                        Unbound.Runtime.Trace.Render($"overlay canvases for {(camera != null ? camera.name : "the screen")} ({subset}): {s_Items.Count} draws");
+                    if (s_Items.Count > 0 || (panels != null && panels.Any))
+                    {
+                        if (camera != null)
+                        {
+                            var saved = GfxStream.Current;
+                            GfxStream.Viewport(fullScreen);
+                            GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
+                            EmitOverlayItems(panels, true);
+                            GfxStream.Restore(saved);
+                        }
+                        else
+                        {
+                            SetupCamera(rtHandle, fullScreen, CameraClearFlags.Nothing, Color.clear,
+                                Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
+                            EmitOverlayItems(panels, intoTarget);
+                        }
+                    }
                 }
-                var panels = OverlayPanels;
-                if (Unbound.Runtime.Trace.RenderOn && Time.frameCount % 60 == 1)
-                    Unbound.Runtime.Trace.Render($"overlay canvases for {(camera != null ? camera.name : "the screen")} ({subset}): {s_Items.Count} draws");
-                if (s_Items.Count > 0 || (panels != null && panels.Any))
+
+                if (lowLevel && GuiDispatch.HasBehaviours)
                 {
                     if (camera != null)
                     {
                         var saved = GfxStream.Current;
                         GfxStream.Viewport(fullScreen);
                         GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                        EmitOverlayItems(panels, true);
+                        try { GuiDispatch.RunAndEmit(); }
+                        catch (Exception e) { Debug.LogException(e); }
                         GfxStream.Restore(saved);
                     }
                     else
                     {
-                        SetupCamera(0, fullScreen, CameraClearFlags.Nothing, Color.clear,
+                        SetupCamera(rtHandle, fullScreen, CameraClearFlags.Nothing, Color.clear,
                             Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                        EmitOverlayItems(panels, false);
+                        try { GuiDispatch.RunAndEmit(); }
+                        catch (Exception e) { Debug.LogException(e); }
                     }
                 }
-            }
-
-            if (lowLevel && GuiDispatch.HasBehaviours)
-            {
-                if (camera != null)
+                else if (lowLevel)
                 {
-                    var saved = GfxStream.Current;
-                    GfxStream.Viewport(fullScreen);
-                    GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                    try { GuiDispatch.RunAndEmit(); }
-                    catch (Exception e) { Debug.LogException(e); }
-                    GfxStream.Restore(saved);
-                }
-                else
-                {
-                    SetupCamera(0, fullScreen, CameraClearFlags.Nothing, Color.clear,
-                        Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                    try { GuiDispatch.RunAndEmit(); }
-                    catch (Exception e) { Debug.LogException(e); }
+                    // When the last OnGUI behaviour is disabled or destroyed without changing
+                    // GUIUtility.keyboardControl, clear GUIUtility.textFieldInput on Linux 6000.0.
+                    Input.BeginImguiRepaint();
+                    Input.EndImguiRepaint();
                 }
             }
-            else if (lowLevel)
+            finally
             {
-                // When the last OnGUI behaviour is disabled or destroyed without changing
-                // GUIUtility.keyboardControl, clear GUIUtility.textFieldInput on Linux 6000.0.
-                Input.BeginImguiRepaint();
-                Input.EndImguiRepaint();
+                if (resizedScreen) Screen.Update(prevW, prevH);
             }
         }
 

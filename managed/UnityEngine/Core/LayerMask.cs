@@ -91,7 +91,15 @@ namespace Unbound.Runtime
                 UnityEngine.PrimitiveType.Quad => 10210L,
                 _ => 10202L,
             };
-            return BuiltinShaders.Resolve(BuiltinShaders.DefaultGuid, fileId) as UnityEngine.Mesh ?? UnityEngine.BuiltinMeshes.Create(NameOf(type));
+            if (BuiltinShaders.Resolve(BuiltinShaders.DefaultGuid, fileId) is UnityEngine.Mesh resolved)
+                return resolved;
+            var fallback = UnityEngine.BuiltinMeshes.Create(NameOf(type));
+            if (fallback != null)
+            {
+                fallback.IsPersistentAsset = true;
+                AssetDatabaseRuntime.Builtin(fallback, BuiltinShaders.DefaultGuid, fileId);
+            }
+            return fallback;
         }
 
         /// <summary>The active pipeline's default material, else Default-Material.</summary>

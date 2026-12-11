@@ -82,12 +82,23 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>The most recent write/save failure reason (cleared at the start of each Write/Save).</summary>
+        internal static string LastWriteError;
+
         /// <summary>The scene's file text; null (with an error logged) when a part of it cannot be written.</summary>
-        internal static string Write(SceneData scene) => new SceneWriter(WriteTarget.Of(scene)).Write();
+        internal static string Write(SceneData scene)
+        {
+            LastWriteError = null;
+            return new SceneWriter(WriteTarget.Of(scene)).Write();
+        }
 
         /// <summary>A prefab asset's file text (its hierarchy from <paramref name="target"/>'s root);
         /// null (with an error logged) when a part of it cannot be written.</summary>
-        internal static string Write(WriteTarget target) => new SceneWriter(target).Write();
+        internal static string Write(WriteTarget target)
+        {
+            LastWriteError = null;
+            return new SceneWriter(target).Write();
+        }
 
         /// <summary>What a hierarchy is written as: a scene's file, or a prefab asset's (one root).</summary>
         internal sealed class WriteTarget
@@ -123,19 +134,23 @@ namespace Unbound.Runtime
         /// scene asset); the reason is logged when not.</summary>
         internal static bool CanSave(SceneData scene, string path)
         {
+            LastWriteError = null;
             if (ProjectInfo.ReadOnly)
             {
-                Debug.LogError($"Unbound: {path} is not saved: the project is read-only.");
+                LastWriteError = $"Unbound: {path} is not saved: the project is read-only.";
+                Debug.LogError(LastWriteError);
                 return false;
             }
             if (!scene.IsLoaded)
             {
-                Debug.LogError($"Unbound: {path} is not saved: the scene is not loaded.");
+                LastWriteError = $"Unbound: {path} is not saved: the scene is not loaded.";
+                Debug.LogError(LastWriteError);
                 return false;
             }
             if (!IsAssetPath(path, ".unity"))
             {
-                Debug.LogError($"Unbound: {path} is not saved: a scene is saved under Assets/ (or an embedded package) with the .unity extension.");
+                LastWriteError = $"Unbound: {path} is not saved: a scene is saved under Assets/ (or an embedded package) with the .unity extension.";
+                Debug.LogError(LastWriteError);
                 return false;
             }
             return true;
@@ -151,7 +166,8 @@ namespace Unbound.Runtime
             try { text = Write(scene); }
             catch (NotSupportedException e)
             {
-                Debug.LogError($"Unbound: {path} is not saved: {e.Message}");
+                LastWriteError = $"Unbound: {path} is not saved: {e.Message}";
+                Debug.LogError(LastWriteError);
                 return false;
             }
             if (text == null) return false;
@@ -164,7 +180,8 @@ namespace Unbound.Runtime
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
-                Debug.LogError($"Unbound: {path} is not saved: {e.Message}");
+                LastWriteError = $"Unbound: {path} is not saved: {e.Message}";
+                Debug.LogError(LastWriteError);
                 return false;
             }
             // A save takes the instances' Transform changes (scenesave modification-timing save.after).
@@ -442,7 +459,8 @@ namespace Unbound.Runtime
                 Pass(roots);
                 if (m_Unwritten.Count > 0)
                 {
-                    Debug.LogError($"Unbound: {DisplayPath} is not saved: Unbound cannot write {string.Join(", ", m_Unwritten)} yet.");
+                    LastWriteError = $"Unbound: {DisplayPath} is not saved: Unbound cannot write {string.Join(", ", m_Unwritten)} yet.";
+                    Debug.LogError(LastWriteError);
                     return null;
                 }
                 if (m_UnlocatedCount > 0)

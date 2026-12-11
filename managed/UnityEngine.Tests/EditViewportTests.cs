@@ -21,6 +21,17 @@ namespace UnityEngine.Tests
             return JsonDocument.Parse(raw);
         }
 
+        static void CleanupOpenScenes()
+        {
+            foreach (var scene in SceneRegistry.Loaded.ToArray())
+            {
+                if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                foreach (var root in scene.Roots.ToArray())
+                    if (root != null && !root.m_Destroyed) Object.DestroyImmediate(root);
+            }
+            Selection.objects = Array.Empty<Object>();
+        }
+
         [Fact]
         public void RaycastTriangleAndExactReadableMeshPickingHandleHollowAndDegenerateGeometry()
         {
@@ -71,13 +82,14 @@ namespace UnityEngine.Tests
             try
             {
                 using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
-                Screen.Update(800, 600);
                 var cam = EditModeView.EnsureCamera();
                 cam.orthographic = false;
                 cam.fieldOfView = 60f;
                 cam.transform.position = new Vector3(0f, 0f, -10f);
                 cam.transform.rotation = Quaternion.identity;
                 EditModeView.SyncFromCameraTransform();
+                float cx = cam.pixelRect.width * 0.5f;
+                float cy = cam.pixelRect.height * 0.5f;
 
                 var front = GameObject.CreatePrimitive(PrimitiveType.Cube);
                 front.name = "FrontCube";
@@ -93,7 +105,7 @@ namespace UnityEngine.Tests
 
                 // PickAll returns front before back.
                 var centerHits = new List<EditModeView.PickHit>();
-                var centerRay = cam.ScreenPointToRay(new Vector3(400f, 300f, 0f));
+                var centerRay = cam.ScreenPointToRay(new Vector3(cx, cy, 0f));
                 int count = EditModeView.PickAll(centerRay, centerHits);
                 Assert.True(count == 2,
                     $"Expected 2 hits for ray {centerRay.origin}->{centerRay.direction}, got {count}: " +
@@ -103,15 +115,15 @@ namespace UnityEngine.Tests
                 Assert.True(centerHits[0].ExactMeshHit);
 
                 // First click selects front; second click at same pixel cycles to back; third wraps to front.
-                var first = EditModeView.PickAndSelect(cam, new Vector2(400f, 300f), toggleMultiSelect: false);
+                var first = EditModeView.PickAndSelect(cam, new Vector2(cx, cy), toggleMultiSelect: false);
                 Assert.Same(front, first);
                 Assert.Same(front, Selection.activeGameObject);
 
-                var second = EditModeView.PickAndSelect(cam, new Vector2(400f, 300f), toggleMultiSelect: false);
+                var second = EditModeView.PickAndSelect(cam, new Vector2(cx, cy), toggleMultiSelect: false);
                 Assert.Same(back, second);
                 Assert.Same(back, Selection.activeGameObject);
 
-                var third = EditModeView.PickAndSelect(cam, new Vector2(400f, 300f), toggleMultiSelect: false);
+                var third = EditModeView.PickAndSelect(cam, new Vector2(cx, cy), toggleMultiSelect: false);
                 Assert.Same(front, third);
 
                 // Collider-only object can be picked and Shift-added to multi-selection.
@@ -127,13 +139,13 @@ namespace UnityEngine.Tests
                 Assert.Same(front, Selection.activeGameObject);
 
                 // Clicking empty sky clears selection.
-                var empty = EditModeView.PickAndSelect(cam, new Vector2(20f, 580f), toggleMultiSelect: false);
+                var empty = EditModeView.PickAndSelect(cam, new Vector2(5f, cam.pixelRect.height - 5f), toggleMultiSelect: false);
                 Assert.Null(empty);
                 Assert.Empty(Selection.gameObjects);
             }
             finally
             {
-                Selection.objects = Array.Empty<Object>();
+                CleanupOpenScenes();
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
                 Undo.ClearAll();
@@ -243,7 +255,6 @@ namespace UnityEngine.Tests
             try
             {
                 using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
-                Screen.Update(800, 600);
                 var cam = EditModeView.EnsureCamera();
                 cam.orthographic = false;
                 cam.fieldOfView = 60f;
@@ -291,7 +302,7 @@ namespace UnityEngine.Tests
             finally
             {
                 EditModeView.CancelInteraction();
-                Selection.objects = Array.Empty<Object>();
+                CleanupOpenScenes();
                 Tools.current = prevTool;
                 Tools.pivotRotation = prevPivotRot;
                 EditorSession.IsPlaying = prevPlaying;
@@ -343,7 +354,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                Selection.objects = Array.Empty<Object>();
+                CleanupOpenScenes();
                 Tools.current = prevTool;
                 Tools.pivotRotation = prevPivotRot;
                 EditorSession.IsPlaying = prevPlaying;

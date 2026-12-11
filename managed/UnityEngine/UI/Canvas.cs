@@ -308,6 +308,24 @@ namespace UnityEngine
             m_TargetDisplay = body.Int("m_TargetDisplay");
         }
 
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_Enabled", m_Enabled);
+            w.Int("m_RenderMode", (int)m_RenderMode);
+            w.Ref("m_Camera", m_Camera);
+            w.Float("m_PlaneDistance", m_PlaneDistance);
+            w.Bool("m_PixelPerfect", m_PixelPerfect);
+            w.Bool("m_ReceivesEvents", m_ReceivesEvents);
+            w.Bool("m_OverrideSorting", m_OverrideSorting);
+            w.Bool("m_OverridePixelPerfect", m_OverridePixelPerfect);
+            w.Float("m_SortingBucketNormalizedSize", m_SortingBucketNormalizedSize);
+            w.Bool("m_VertexColorAlwaysGammaSpace", m_VertexColorAlwaysGammaSpace);
+            w.Int("m_AdditionalShaderChannelsFlag", (int)m_AdditionalShaderChannels);
+            w.Int("m_SortingLayerID", m_SortingLayerID);
+            w.Int("m_SortingOrder", m_SortingOrder);
+            w.Int("m_TargetDisplay", m_TargetDisplay);
+        }
+
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (Canvas)source;
@@ -403,6 +421,15 @@ namespace UnityEngine
             m_Interactable = body.Bool("m_Interactable", true);
             m_BlocksRaycasts = body.Bool("m_BlocksRaycasts", true);
             m_IgnoreParentGroups = body.Bool("m_IgnoreParentGroups");
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_Enabled", m_Enabled);
+            w.Float("m_Alpha", m_Alpha);
+            w.Bool("m_Interactable", m_Interactable);
+            w.Bool("m_BlocksRaycasts", m_BlocksRaycasts);
+            w.Bool("m_IgnoreParentGroups", m_IgnoreParentGroups);
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
@@ -741,6 +768,11 @@ namespace UnityEngine
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             m_CullTransparentMesh = body.Bool("m_CullTransparentMesh", true);
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_CullTransparentMesh", m_CullTransparentMesh);
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)

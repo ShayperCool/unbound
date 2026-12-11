@@ -900,6 +900,34 @@ namespace Unbound.Runtime
                     Name = "m_LocalEulerAnglesHint", Type = typeof(Vector3), Shape = Shape.Vector3, TypeName = "Vector3",
                     Get = o => ((Transform)o).m_LocalEulerAnglesHint, Set = (o, v) => ((Transform)o).SetLocalEulerHint((Vector3)v),
                 };
+                if (target is RectTransform)
+                {
+                    yield return new NativeField
+                    {
+                        Name = "m_AnchorMin", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                        Get = o => ((RectTransform)o).anchorMin, Set = (o, v) => ((RectTransform)o).anchorMin = (Vector2)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_AnchorMax", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                        Get = o => ((RectTransform)o).anchorMax, Set = (o, v) => ((RectTransform)o).anchorMax = (Vector2)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_AnchoredPosition", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                        Get = o => ((RectTransform)o).anchoredPosition, Set = (o, v) => ((RectTransform)o).anchoredPosition = (Vector2)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_SizeDelta", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                        Get = o => ((RectTransform)o).sizeDelta, Set = (o, v) => ((RectTransform)o).sizeDelta = (Vector2)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Pivot", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                        Get = o => ((RectTransform)o).pivot, Set = (o, v) => ((RectTransform)o).pivot = (Vector2)v,
+                    };
+                }
             }
             else if (target is Collider)
             {
@@ -951,16 +979,314 @@ namespace Unbound.Runtime
                         Get = o => ((BoxCollider)o).center, Set = (o, v) => ((BoxCollider)o).center = (Vector3)v,
                     };
                 }
+                else if (target is SphereCollider)
+                {
+                    yield return new NativeField
+                    {
+                        Name = "m_Radius", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                        Get = o => ((SphereCollider)o).radius, Set = (o, v) => ((SphereCollider)o).radius = (float)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Center", Type = typeof(Vector3), Shape = Shape.Vector3, TypeName = "Vector3",
+                        Get = o => ((SphereCollider)o).center, Set = (o, v) => ((SphereCollider)o).center = (Vector3)v,
+                    };
+                }
+                else if (target is CapsuleCollider)
+                {
+                    yield return new NativeField
+                    {
+                        Name = "m_Radius", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                        Get = o => ((CapsuleCollider)o).radius, Set = (o, v) => ((CapsuleCollider)o).radius = (float)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Height", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                        Get = o => ((CapsuleCollider)o).height, Set = (o, v) => ((CapsuleCollider)o).height = (float)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Direction", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                        Get = o => ((CapsuleCollider)o).direction, Set = (o, v) => ((CapsuleCollider)o).direction = (int)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Center", Type = typeof(Vector3), Shape = Shape.Vector3, TypeName = "Vector3",
+                        Get = o => ((CapsuleCollider)o).center, Set = (o, v) => ((CapsuleCollider)o).center = (Vector3)v,
+                    };
+                }
+                else if (target is MeshCollider)
+                {
+                    yield return new NativeField
+                    {
+                        Name = "m_Convex", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                        Get = o => ((MeshCollider)o).convex, Set = (o, v) => ((MeshCollider)o).convex = (bool)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Mesh", Type = typeof(Mesh), Shape = Shape.UnityObject, TypeName = "PPtr<Mesh>",
+                        Get = o => ((MeshCollider)o).sharedMesh, Set = (o, v) => ((MeshCollider)o).sharedMesh = (Mesh)v,
+                    };
+                }
             }
-            else if (target is Renderer && Compat.SerializedPropertyArrayMeasured)
+            else if (target is Rigidbody)
             {
                 yield return new NativeField
                 {
-                    Name = "m_Materials", Type = typeof(Material[]), Shape = Shape.Array, TypeName = "vector",
-                    ElementType = typeof(Material), ElementShape = Shape.UnityObject, ElementTypeName = "PPtr<Material>",
-                    Get = o => ((Renderer)o).sharedMaterials,
-                    Set = (o, v) => ((Renderer)o).sharedMaterials = (Material[])v,
+                    Name = "m_Mass", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Rigidbody)o).mass, Set = (o, v) => ((Rigidbody)o).mass = (float)v,
                 };
+                yield return new NativeField
+                {
+                    Name = "m_LinearDamping", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Rigidbody)o).linearDamping, Set = (o, v) => ((Rigidbody)o).linearDamping = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_AngularDamping", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Rigidbody)o).angularDamping, Set = (o, v) => ((Rigidbody)o).angularDamping = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_UseGravity", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Rigidbody)o).useGravity, Set = (o, v) => ((Rigidbody)o).useGravity = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_IsKinematic", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Rigidbody)o).isKinematic, Set = (o, v) => ((Rigidbody)o).isKinematic = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Interpolate", Type = typeof(RigidbodyInterpolation), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => (int)((Rigidbody)o).interpolation, Set = (o, v) => ((Rigidbody)o).interpolation = (RigidbodyInterpolation)(int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Constraints", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => (int)((Rigidbody)o).constraints, Set = (o, v) => ((Rigidbody)o).constraints = (RigidbodyConstraints)(int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_CollisionDetection", Type = typeof(CollisionDetectionMode), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => (int)((Rigidbody)o).collisionDetectionMode, Set = (o, v) => ((Rigidbody)o).collisionDetectionMode = (CollisionDetectionMode)(int)v,
+                };
+            }
+            else if (target is Camera)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_ClearFlags", Type = typeof(CameraClearFlags), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => (int)((Camera)o).clearFlags, Set = (o, v) => ((Camera)o).clearFlags = (CameraClearFlags)(int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_BackGroundColor", Type = typeof(Color), Shape = Shape.Color, TypeName = "ColorRGBA",
+                    Get = o => ((Camera)o).backgroundColor, Set = (o, v) => ((Camera)o).backgroundColor = (Color)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_NormalizedViewPortRect", Type = typeof(Rect), Shape = Shape.Rect, TypeName = "Rectf",
+                    Get = o => ((Camera)o).rect, Set = (o, v) => ((Camera)o).rect = (Rect)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "near clip plane", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Camera)o).nearClipPlane, Set = (o, v) => ((Camera)o).nearClipPlane = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "far clip plane", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Camera)o).farClipPlane, Set = (o, v) => ((Camera)o).farClipPlane = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "field of view", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Camera)o).fieldOfView, Set = (o, v) => ((Camera)o).fieldOfView = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "orthographic", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Camera)o).orthographic, Set = (o, v) => ((Camera)o).orthographic = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "orthographic size", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Camera)o).orthographicSize, Set = (o, v) => ((Camera)o).orthographicSize = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Depth", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Camera)o).depth, Set = (o, v) => ((Camera)o).depth = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_CullingMask", Type = typeof(LayerMask), Shape = Shape.LayerMask, TypeName = "BitField",
+                    Get = o => (LayerMask)((Camera)o).cullingMask, Set = (o, v) => ((Camera)o).cullingMask = (LayerMask)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_TargetTexture", Type = typeof(RenderTexture), Shape = Shape.UnityObject, TypeName = "PPtr<RenderTexture>",
+                    Get = o => ((Camera)o).targetTexture, Set = (o, v) => ((Camera)o).targetTexture = (RenderTexture)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_TargetDisplay", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => ((Camera)o).targetDisplay, Set = (o, v) => ((Camera)o).targetDisplay = (int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_HDR", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Camera)o).allowHDR, Set = (o, v) => ((Camera)o).allowHDR = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_AllowMSAA", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Camera)o).allowMSAA, Set = (o, v) => ((Camera)o).allowMSAA = (bool)v,
+                };
+            }
+            else if (target is Light)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_Type", Type = typeof(LightType), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => (int)((Light)o).type, Set = (o, v) => ((Light)o).type = (LightType)(int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Color", Type = typeof(Color), Shape = Shape.Color, TypeName = "ColorRGBA",
+                    Get = o => ((Light)o).color, Set = (o, v) => ((Light)o).color = (Color)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Intensity", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Light)o).intensity, Set = (o, v) => ((Light)o).intensity = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Range", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Light)o).range, Set = (o, v) => ((Light)o).range = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_SpotAngle", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Light)o).spotAngle, Set = (o, v) => ((Light)o).spotAngle = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_InnerSpotAngle", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Light)o).innerSpotAngle, Set = (o, v) => ((Light)o).innerSpotAngle = (float)v,
+                };
+            }
+            else if (target is Canvas)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_RenderMode", Type = typeof(RenderMode), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => (int)((Canvas)o).renderMode, Set = (o, v) => ((Canvas)o).renderMode = (RenderMode)(int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Camera", Type = typeof(Camera), Shape = Shape.UnityObject, TypeName = "PPtr<Camera>",
+                    Get = o => ((Canvas)o).worldCamera, Set = (o, v) => ((Canvas)o).worldCamera = (Camera)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_PlaneDistance", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Canvas)o).planeDistance, Set = (o, v) => ((Canvas)o).planeDistance = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_PixelPerfect", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Canvas)o).pixelPerfect, Set = (o, v) => ((Canvas)o).pixelPerfect = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_OverrideSorting", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Canvas)o).overrideSorting, Set = (o, v) => ((Canvas)o).overrideSorting = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_SortingLayerID", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => ((Canvas)o).sortingLayerID, Set = (o, v) => ((Canvas)o).sortingLayerID = (int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_SortingOrder", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => ((Canvas)o).sortingOrder, Set = (o, v) => ((Canvas)o).sortingOrder = (int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_TargetDisplay", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => ((Canvas)o).targetDisplay, Set = (o, v) => ((Canvas)o).targetDisplay = (int)v,
+                };
+            }
+            else if (target is CanvasGroup)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_Alpha", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((CanvasGroup)o).alpha, Set = (o, v) => ((CanvasGroup)o).alpha = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Interactable", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((CanvasGroup)o).interactable, Set = (o, v) => ((CanvasGroup)o).interactable = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_BlocksRaycasts", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((CanvasGroup)o).blocksRaycasts, Set = (o, v) => ((CanvasGroup)o).blocksRaycasts = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_IgnoreParentGroups", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((CanvasGroup)o).ignoreParentGroups, Set = (o, v) => ((CanvasGroup)o).ignoreParentGroups = (bool)v,
+                };
+            }
+            else if (target is CanvasRenderer)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_CullTransparentMesh", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((CanvasRenderer)o).cullTransparentMesh, Set = (o, v) => ((CanvasRenderer)o).cullTransparentMesh = (bool)v,
+                };
+            }
+            else if (target is MeshFilter)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_Mesh", Type = typeof(Mesh), Shape = Shape.UnityObject, TypeName = "PPtr<Mesh>",
+                    Get = o => ((MeshFilter)o).sharedMesh, Set = (o, v) => ((MeshFilter)o).sharedMesh = (Mesh)v,
+                };
+            }
+            else if (target is Renderer)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_Enabled", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Renderer)o).enabled, Set = (o, v) => ((Renderer)o).enabled = (bool)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_CastShadows", Type = typeof(UnityEngine.Rendering.ShadowCastingMode), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => (int)((Renderer)o).shadowCastingMode, Set = (o, v) => ((Renderer)o).shadowCastingMode = (UnityEngine.Rendering.ShadowCastingMode)(int)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_ReceiveShadows", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                    Get = o => ((Renderer)o).receiveShadows, Set = (o, v) => ((Renderer)o).receiveShadows = (bool)v,
+                };
+                if (Compat.SerializedPropertyArrayMeasured)
+                {
+                    yield return new NativeField
+                    {
+                        Name = "m_Materials", Type = typeof(Material[]), Shape = Shape.Array, TypeName = "vector",
+                        ElementType = typeof(Material), ElementShape = Shape.UnityObject, ElementTypeName = "PPtr<Material>",
+                        Get = o => ((Renderer)o).sharedMaterials,
+                        Set = (o, v) => ((Renderer)o).sharedMaterials = (Material[])v,
+                    };
+                }
             }
             else if (target is PlayerSettings)
             {

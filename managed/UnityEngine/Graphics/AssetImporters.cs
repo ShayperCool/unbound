@@ -588,6 +588,7 @@ namespace Unbound.Runtime
             {
                 obj.IsPersistentAsset = true;
                 s_Objects[(guid, fileId)] = obj;
+                AssetDatabaseRuntime.Builtin(obj, guid, fileId);
             }
             return obj;
         }
