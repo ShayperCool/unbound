@@ -253,6 +253,10 @@ namespace UnityEngine
             internal ProfilerStorage m_ProfilerStorage;
             internal Material m_ProfilerBlockSource;
             internal int m_VariantKeyVersion = -1;
+            internal int m_MobileAlbedoVersion = -1;
+            internal int m_MobileAlbedoDestroyedEpoch = -1;
+            internal int m_MobileAlbedoSlotId;
+            internal bool m_MobileAlbedoFound;
             internal int m_VariantShaderId;
             internal ulong m_VariantKey;
             internal int m_PassKeyVersion = -1;
@@ -2490,29 +2494,73 @@ namespace UnityEngine
         static readonly int s_MobileDiffuseId = Shader.PropertyToID("_Diffuse");
 
         /// <summary>Resolves the albedo/diffuse texture for mobile rendering without logging missing
-        /// <c>_MainTex</c> errors on URP or ShaderGraph materials (checks <c>_BaseMap</c>,
-        /// <c>_MainTex</c>, common ShaderGraph albedo slots, then the first non-auxiliary 2D
-        /// texture slot such as <c>Texture2D_*</c> on custom ShaderGraph materials).</summary>
+        /// <c>_MainTex</c> errors on URP or ShaderGraph materials. Checks standard albedo slots first,
+        /// then for custom/ShaderGraph shaders falls back to the first non-auxiliary 2D texture slot
+        /// (cached per material version to avoid per-draw dictionary scans).</summary>
         internal Texture ResolveMobileAlbedoTexture()
         {
             Inherit();
-            var tex = SlotTexture(s_MobileBaseMapId)
-                ?? SlotTexture(s_MobileMainTexId)
-                ?? SlotTexture(s_MobileMainTextureId)
-                ?? SlotTexture(s_MobileAlbedoId)
-                ?? SlotTexture(s_MobileAlbedoMapId)
-                ?? SlotTexture(s_MobileBaseColorMapId)
-                ?? SlotTexture(s_MobileDiffuseId);
-            if (tex != null) return tex;
-            foreach (var kv in m_Textures)
+            var s = m_State;
+            if (s.m_MobileAlbedoVersion == s.m_Version
+                && s.m_MobileAlbedoDestroyedEpoch == Texture.s_DestroyedEpoch)
             {
-                var candidate = kv.Value.Texture;
-                if (candidate == null || !candidate || candidate is Cubemap) continue;
-                string name = Shader.IdToName(kv.Key);
-                if (string.IsNullOrEmpty(name) || IsNonAlbedoTextureProperty(name)) continue;
-                return candidate;
+                return s.m_MobileAlbedoFound ? SlotTexture(s.m_MobileAlbedoSlotId) : null;
             }
-            return null;
+
+            int foundId = 0;
+            Texture found = TrySlot(s_MobileBaseMapId, out foundId)
+                ?? TrySlot(s_MobileMainTexId, out foundId)
+                ?? TrySlot(s_MobileMainTextureId, out foundId)
+                ?? TrySlot(s_MobileAlbedoId, out foundId)
+                ?? TrySlot(s_MobileAlbedoMapId, out foundId)
+                ?? TrySlot(s_MobileBaseColorMapId, out foundId)
+                ?? TrySlot(s_MobileDiffuseId, out foundId);
+
+            if (found == null && !IsStandardBuiltinShaderName(s.m_Shader?.name))
+            {
+                foreach (var kv in m_Textures)
+                {
+                    var candidate = kv.Value.Texture;
+                    if (candidate == null || !candidate || candidate is Cubemap) continue;
+                    string name = Shader.IdToName(kv.Key);
+                    if (string.IsNullOrEmpty(name) || IsNonAlbedoTextureProperty(name)) continue;
+                    found = candidate;
+                    foundId = kv.Key;
+                    break;
+                }
+            }
+
+            s.m_MobileAlbedoFound = found != null;
+            s.m_MobileAlbedoSlotId = foundId;
+            s.m_MobileAlbedoVersion = s.m_Version;
+            s.m_MobileAlbedoDestroyedEpoch = Texture.s_DestroyedEpoch;
+            return found;
+        }
+
+        Texture TrySlot(int slotId, out int matchedId)
+        {
+            var tex = SlotTexture(slotId);
+            matchedId = tex != null ? slotId : 0;
+            return tex;
+        }
+
+        static bool IsStandardBuiltinShaderName(string shaderName)
+        {
+            if (string.IsNullOrEmpty(shaderName)) return false;
+            return shaderName.Equals("Standard", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Standard (Specular setup)", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Lightweight Render Pipeline/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("HDRP/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("UI/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Sprites/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Mobile/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Skybox/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("TextMeshPro/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Hidden/", StringComparison.OrdinalIgnoreCase);
         }
 
         static bool IsNonAlbedoTextureProperty(string name)
@@ -2523,10 +2571,14 @@ namespace UnityEngine
                 || name.Contains("Normal", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Bump", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Metallic", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("Matallic", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Occlusion", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Smooth", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Roughness", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("SpecGloss", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Specular", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Gloss", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("ClearCoat", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Detail", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Emission", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Emissive", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Height", StringComparison.OrdinalIgnoreCase)

@@ -334,12 +334,15 @@ namespace UnityEngine
             firstVertex = 0;
             sliceVertCount = totalVerts;
             indexOffset = 0;
-            if (mesh == null || mesh.m_SubMeshes.Count <= 1 || (uint)subMeshIndex >= (uint)mesh.m_SubMeshes.Count)
+            if (mesh == null || (uint)subMeshIndex >= (uint)mesh.m_SubMeshes.Count)
                 return;
             var sub = mesh.m_SubMeshes[subMeshIndex];
-            if (sub == null || sub.Indices == null || indexCount <= 0)
+            if (sub == null)
                 return;
             int baseV = sub.BaseVertex;
+            indexOffset = baseV;
+            if (mesh.m_SubMeshes.Count <= 1 || sub.Indices == null || indexCount <= 0)
+                return;
             int minV = int.MaxValue;
             int maxV = -1;
             var tris = sub.Indices;
@@ -358,10 +361,6 @@ namespace UnityEngine
                 firstVertex = minV;
                 sliceVertCount = span;
                 indexOffset = baseV - minV;
-            }
-            else
-            {
-                indexOffset = baseV;
             }
         }
         int m_LightmapIndex = -1;

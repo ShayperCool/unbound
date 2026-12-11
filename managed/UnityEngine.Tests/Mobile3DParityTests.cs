@@ -93,6 +93,18 @@ namespace UnityEngine.Tests
                 // Control: disabling the per-camera Skybox component falls back to RenderSettings.skybox.
                 sb.enabled = false;
                 Assert.Same(globalMat, Skybox.Of(cam));
+
+                // Orthographic camera skybox cube scales to cover the orthographic viewport diagonal
+                // instead of collapsing to the small perspective nearClipPlane * 2 cube.
+                cam.orthographic = false;
+                cam.nearClipPlane = 0.3f;
+                Assert.True(ShaderLab.TryResolveMobileSkybox(cam, out var perspSky));
+                cam.orthographic = true;
+                cam.orthographicSize = 12f;
+                cam.aspect = 16f / 9f;
+                Assert.True(ShaderLab.TryResolveMobileSkybox(cam, out var orthoSky));
+                Assert.True(orthoSky.CubeScale > perspSky.CubeScale);
+                Assert.True(orthoSky.CubeScale >= 12f * (16f / 9f));
             }
             finally
             {
@@ -144,6 +156,14 @@ namespace UnityEngine.Tests
                     additiveShader.name, ps, urpBlendMat, 3000, isCanvas: false, isParticleOrTrail: true);
                 Assert.Equal((byte)3, urpAddBlend);
 
+                // Parsed URP ShaderPassState with Blend [_SrcBlend] [_DstBlend] must still honor
+                // _Blend=2 when _Surface=1 and serialized _SrcBlend/_DstBlend are default (1,0).
+                var parsedPropBlendPs = ShaderLab.ParsePassState(
+                    "Shader \"Universal Render Pipeline/Particles/Unlit\" { SubShader { Tags { \"Queue\"=\"Transparent\" } Pass { Blend [_SrcBlend] [_DstBlend] } } }");
+                byte parsedUrpAddBlend = ShaderLab.ResolveMobileBlendMode(
+                    additiveShader.name, parsedPropBlendPs, urpBlendMat, 3000, isCanvas: false, isParticleOrTrail: true);
+                Assert.Equal((byte)3, parsedUrpAddBlend);
+
                 byte alphaBlend = ShaderLab.ResolveMobileBlendMode(
                     additiveShader.name, ps, alphaMat, 3000, isCanvas: false, isParticleOrTrail: true);
                 Assert.Equal((byte)0, alphaBlend); // Alpha
@@ -151,6 +171,14 @@ namespace UnityEngine.Tests
                     ps, alphaMat, 3000, alphaBlend, isOverlay: false, isCanvas: false, isParticleOrTrail: true);
                 Assert.False(alphaDepth.DepthWrite);
                 Assert.Equal((byte)4, alphaDepth.DepthComp);
+
+                // Opaque 3D mesh particle (queue=2000, _Surface=0) keeps Opaque blend + DepthWrite=true.
+                byte opaqueParticleBlend = ShaderLab.ResolveMobileBlendMode(
+                    litShader.name, ps, opaqueMat, 2000, isCanvas: false, isParticleOrTrail: true);
+                Assert.Equal((byte)1, opaqueParticleBlend);
+                var opaqueParticleDepth = ShaderLab.ResolveMobileDepthState(
+                    ps, opaqueMat, 2000, opaqueParticleBlend, isOverlay: false, isCanvas: false, isParticleOrTrail: true);
+                Assert.True(opaqueParticleDepth.DepthWrite);
 
                 byte opaqueBlend = ShaderLab.ResolveMobileBlendMode(
                     litShader.name, ps, opaqueMat, 2000, isCanvas: false, isParticleOrTrail: false);
@@ -195,6 +223,13 @@ namespace UnityEngine.Tests
             var addPs = ShaderLab.ParsePassState(addSrc);
             Assert.Equal(3000, ShaderLab.Queue(addSrc));
             Assert.Equal((byte)3, addPs.BlendMode); // Additive
+
+            const string unlitMultJson = "{\n  \"m_Type\" : \"UniversalUnlitSubTarget\",\n  \"m_SurfaceType\" : 1,\n  \"m_BlendMode\" : 3\n}";
+            string multSrc = ShaderLab.SynthesizeFromShaderGraph("Shader Graphs/ShadowTint", unlitMultJson);
+            var multPs = ShaderLab.ParsePassState(multSrc);
+            Assert.Equal(3000, ShaderLab.Queue(multSrc));
+            Assert.Equal((byte)5, multPs.BlendMode); // Multiply
+            Assert.True(multPs.HasZWrite && !multPs.ZWrite);
         }
 
         [Fact]
@@ -202,24 +237,35 @@ namespace UnityEngine.Tests
         {
             var shader = Shader.Create("Shader Graphs/ToonCustom", 2000);
             var mat = new Material(shader);
+            var urpLitShader = Shader.Create("Universal Render Pipeline/Lit", 2000);
+            var solidUrpMat = new Material(urpLitShader);
             var albedoTex = new Texture2D(4, 4);
             var normalTex = new Texture2D(4, 4);
             var baseTex = new Texture2D(4, 4);
             try
             {
-                // Aux-only slots (normal/lightmap/AO/metallic/smoothness) must not be chosen as albedo.
+                // Aux-only slots (normal/lightmap/AO/metallic/smoothness/specgloss/clearcoat) must not be chosen as albedo.
                 mat.SetTexture("_BumpMap", normalTex);
                 mat.SetTexture("unity_Lightmaps", normalTex);
                 mat.SetTexture("_AO", normalTex);
                 mat.SetTexture("_Texture2D_AO", normalTex);
-                mat.SetTexture("_Matallic_Smooth", normalTex);
+                mat.SetTexture("_MetallicGlossMap", normalTex);
+                mat.SetTexture("_SpecGlossMap", normalTex);
+                mat.SetTexture("_ClearCoatMap", normalTex);
                 Assert.Null(mat.ResolveMobileAlbedoTexture());
 
-                // Custom ShaderGraph texture property (e.g. Texture2D_D7D2919C) resolves cleanly.
+                // Solid-color URP Lit material with only auxiliary/custom slots never misbinds non-albedo textures.
+                solidUrpMat.SetTexture("_SpecGlossMap", normalTex);
+                solidUrpMat.SetTexture("_ClearCoatMap", normalTex);
+                solidUrpMat.SetTexture("_CustomAuxTex", albedoTex);
+                Assert.Null(solidUrpMat.ResolveMobileAlbedoTexture());
+
+                // Custom ShaderGraph texture property (e.g. Texture2D_D7D2919C) resolves cleanly and caches.
                 mat.SetTexture("Texture2D_D7D2919C", albedoTex);
                 Assert.Same(albedoTex, mat.ResolveMobileAlbedoTexture());
+                Assert.Same(albedoTex, mat.ResolveMobileAlbedoTexture());
 
-                // Named ShaderGraph albedo slot (`_MainTexture`) beats generic Texture2D_* fallback.
+                // Named ShaderGraph albedo slot (`_MainTexture`) beats generic Texture2D_* fallback (invalidates cache).
                 var mainTexture = new Texture2D(4, 4);
                 try
                 {
@@ -238,7 +284,9 @@ namespace UnityEngine.Tests
             finally
             {
                 UnityEngine.Object.DestroyImmediate(mat);
+                UnityEngine.Object.DestroyImmediate(solidUrpMat);
                 UnityEngine.Object.DestroyImmediate(shader);
+                UnityEngine.Object.DestroyImmediate(urpLitShader);
                 UnityEngine.Object.DestroyImmediate(albedoTex);
                 UnityEngine.Object.DestroyImmediate(normalTex);
                 UnityEngine.Object.DestroyImmediate(baseTex);
@@ -346,6 +394,61 @@ namespace UnityEngine.Tests
                 Assert.False(combD);
                 Assert.Equal(1, countD);
                 Assert.Equal(goDyn.transform.localToWorldMatrix, modelD);
+
+                // Control: single-submesh mesh with non-zero BaseVertex must preserve sub.BaseVertex.
+                var baseVertMesh = new Mesh();
+                baseVertMesh.vertices = new[]
+                {
+                    Vector3.zero, Vector3.right, Vector3.up,
+                    new Vector3(1, 0, 0), new Vector3(2, 0, 0), new Vector3(1, 1, 0)
+                };
+                baseVertMesh.triangles = new[] { 0, 1, 2 };
+                baseVertMesh.m_SubMeshes[0].BaseVertex = 3;
+                Renderer.ComputeSubmeshVertexSlice(baseVertMesh, 0, baseVertMesh.vertexCount, 3, out int bvFirst, out int bvSlice, out int bvOffset);
+                Assert.Equal(0, bvFirst);
+                Assert.Equal(6, bvSlice);
+                Assert.Equal(3, bvOffset);
+                UnityEngine.Object.DestroyImmediate(baseVertMesh);
+
+                // Control: moved non-null staticBatchRoot + multi-submesh batched renderer uses root's localToWorldMatrix.
+                var rootGo = new GameObject("BatchRoot");
+                var multiGo = new GameObject("MultiSubBatched");
+                var siblingGo = new GameObject("BatchSibling");
+                try
+                {
+                    rootGo.transform.position = new Vector3(4f, 0f, 0f);
+                    multiGo.transform.SetParent(rootGo.transform, false);
+                    siblingGo.transform.SetParent(rootGo.transform, false);
+                    siblingGo.transform.localPosition = new Vector3(2f, 0f, 0f);
+                    var multiMesh = new Mesh();
+                    multiMesh.vertices = new[]
+                    {
+                        Vector3.zero, Vector3.right, Vector3.up,
+                        Vector3.forward, Vector3.forward + Vector3.right, Vector3.forward + Vector3.up
+                    };
+                    multiMesh.subMeshCount = 2;
+                    multiMesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+                    multiMesh.SetTriangles(new[] { 3, 4, 5 }, 1);
+                    var mfM = multiGo.AddComponent<MeshFilter>(); mfM.sharedMesh = multiMesh;
+                    var mrM = multiGo.AddComponent<MeshRenderer>(); mrM.sharedMaterials = new[] { mat, mat };
+                    var mfS = siblingGo.AddComponent<MeshFilter>(); mfS.sharedMesh = MakeTri(0f);
+                    var mrS = siblingGo.AddComponent<MeshRenderer>(); mrS.sharedMaterial = mat;
+                    StaticBatchingUtility.Combine(new[] { multiGo, siblingGo }, staticBatchRoot: rootGo);
+                    rootGo.transform.position = new Vector3(14f, 2f, -1f);
+                    mrM.ResolveStaticBatchDraw(mfM.sharedMesh, out var modelM, out int countM, out bool combM);
+                    Assert.True(combM);
+                    Assert.Equal(2, countM);
+                    Assert.Equal(rootGo.transform.localToWorldMatrix, modelM);
+                    int mSub0 = mrM.ResolveSubmeshIndex(mfM.sharedMesh, 0, combM);
+                    int mSub1 = mrM.ResolveSubmeshIndex(mfM.sharedMesh, 1, combM);
+                    Assert.NotEqual(mSub0, mSub1);
+                }
+                finally
+                {
+                    UnityEngine.Object.DestroyImmediate(siblingGo);
+                    UnityEngine.Object.DestroyImmediate(multiGo);
+                    UnityEngine.Object.DestroyImmediate(rootGo);
+                }
             }
             finally
             {
