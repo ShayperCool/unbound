@@ -28,6 +28,9 @@ use unbound_yaml::Value;
 /// The TextureImporter's serialized version in the 6000.0 Editor's .meta files
 /// (`crate::new_meta`).
 pub(crate) const CURRENT_SERIALIZED_VERSION: i64 = 13;
+/// `TextureImporter.serializedVersion` from which per-platform `platformSettings` replaced the
+/// top-level legacy format, max-size, and compression fields.
+const PLATFORM_SETTINGS_SERIALIZED_VERSION: i64 = 4;
 
 /// File extensions Unity's TextureImporter handles that this importer decodes.
 pub const EXTENSIONS: &[&str] = &[
@@ -345,6 +348,8 @@ impl TextureSettings {
             8 => TextureShape::Texture3D,
             _ => TextureShape::Texture2D,
         };
+        let alpha_source = alpha_source_of(imp);
+        let platform = resolve_platform_settings(imp, build_target, alpha_source, oldest_measured);
         let srgb_flag = match boolean(imp, "mipmaps.sRGBTexture") {
             Some(srgb) => srgb,
             None => !boolean(imp, "mipmaps.linearTexture").unwrap_or(false),
@@ -356,14 +361,7 @@ impl TextureSettings {
             // explicit formats are unmeasured and keep the setting).
             && texture_type != TextureType::Cookie
             && !(texture_type == TextureType::SingleChannel
-                && platform_format(imp, build_target).is_none());
-        let alpha_source = match int(imp, "alphaUsage") {
-            Some(0) => AlphaSource::None,
-            Some(2) => AlphaSource::FromGrayScale,
-            Some(_) => AlphaSource::FromInput,
-            None if boolean(imp, "grayScaleToAlpha") == Some(true) => AlphaSource::FromGrayScale,
-            None => AlphaSource::FromInput,
-        };
+                && platform.explicit_format.is_none());
         let npot_scale = if texture_type.is_ui() {
             NpotScale::None
         } else {
@@ -374,23 +372,14 @@ impl TextureSettings {
                 _ => NpotScale::ToNearest,
             }
         };
-        let (max_size, resize_algorithm) = platform_max_size(imp, build_target);
-        let uncompressed = platform_uncompressed(imp, build_target, oldest_measured);
-        let entry = platform_entry(imp, build_target);
-        let compression = platform_compression(imp, build_target, oldest_measured) as i32;
-        let crunched = entry
-            .and_then(|e| boolean(e, "crunchedCompression"))
-            .or_else(|| boolean(imp, "crunchedCompression"))
-            .unwrap_or(false);
-        let compression_quality = entry
-            .and_then(|e| int(e, "compressionQuality"))
-            .or_else(|| int(imp, "compressionQuality"))
-            .unwrap_or(50)
-            .clamp(0, 100) as i32;
-        let split_alpha = entry
-            .and_then(|e| boolean(e, "allowsAlphaSplitting"))
-            .unwrap_or(false);
-        let format_alpha = platform_format(imp, build_target).map(format_has_alpha);
+        let max_size = platform.max_size;
+        let resize_algorithm = platform.resize_algorithm;
+        let uncompressed = platform.uncompressed;
+        let compression = platform.compression;
+        let crunched = platform.crunched;
+        let compression_quality = platform.compression_quality;
+        let split_alpha = platform.split_alpha;
+        let format_alpha = platform.explicit_format.map(format_has_alpha);
         let normal_map = texture_type == TextureType::NormalMap;
 
         // Sampler state. `-1` (and `-100` for the mip bias) mean "the type's default". Settings of
@@ -500,7 +489,7 @@ impl TextureSettings {
                 int(imp, "flipbookRows").unwrap_or(1).max(1) as u32,
             ),
             uncompressed,
-            explicit_format: platform_format(imp, build_target),
+            explicit_format: platform.explicit_format,
             compression,
             compression_quality,
             crunched,
@@ -526,15 +515,34 @@ impl TextureSettings {
     }
 }
 
-/// The max size and resize filter for `build_target`: the target's entry when overridden, else the
-/// `DefaultTexturePlatform` entry, else the top-level `maxTextureSize` (pre-5.5 metas).
-///
-/// Modern Unity keeps the top-level `maxTextureSize` only as a legacy mirror that is not updated
-/// when the default platform entry changes (most metas of the test project have 2048 there and
-/// 4096 in the default entry), so it is not combined with the platform value.
-/// The platform settings that apply to a build target: its own when overridden, else the
-/// default platform's.
-fn platform_entry<'a>(imp: &'a Value, build_target: &str) -> Option<&'a Value> {
+fn alpha_source_of(imp: &Value) -> AlphaSource {
+    match int(imp, "alphaUsage") {
+        Some(0) => AlphaSource::None,
+        Some(2) => AlphaSource::FromGrayScale,
+        Some(_) => AlphaSource::FromInput,
+        None if boolean(imp, "grayScaleToAlpha") == Some(true) => AlphaSource::FromGrayScale,
+        None => AlphaSource::FromInput,
+    }
+}
+
+/// Resolved per-target platform import parameters.
+struct ResolvedPlatformSettings {
+    max_size: u32,
+    resize_algorithm: ResizeAlgorithm,
+    explicit_format: Option<i64>,
+    compression: i32,
+    compression_quality: i32,
+    crunched: bool,
+    split_alpha: bool,
+    uncompressed: bool,
+}
+
+/// Looks up the overridden `build_target` entry and the `DefaultTexturePlatform` entry in
+/// `platformSettings` (or legacy `buildTargetSettings`).
+fn find_platform_entries<'a>(
+    imp: &'a Value,
+    build_target: &str,
+) -> (Option<&'a Value>, Option<&'a Value>) {
     let entries = imp
         .get("platformSettings")
         .or_else(|| imp.get("buildTargetSettings"))
@@ -547,29 +555,197 @@ fn platform_entry<'a>(imp: &'a Value, build_target: &str) -> Option<&'a Value> {
                 && (!require_override || boolean(e, "overridden").unwrap_or(true))
         })
     };
-    entry(build_target, true).or_else(|| entry("DefaultTexturePlatform", false))
+    (
+        entry(build_target, true),
+        entry("DefaultTexturePlatform", false),
+    )
 }
 
-fn platform_max_size(imp: &Value, build_target: &str) -> (u32, ResizeAlgorithm) {
-    let global = int(imp, "maxTextureSize").unwrap_or(2048);
-    let chosen = platform_entry(imp, build_target);
-    let max = chosen
-        .and_then(|e| int(e, "maxTextureSize"))
-        .unwrap_or(global)
-        .clamp(1, 16384) as u32;
-    let algorithm = match chosen.and_then(|e| int(e, "resizeAlgorithm")) {
-        Some(1) => ResizeAlgorithm::Bilinear,
-        _ => ResizeAlgorithm::Mitchell,
+/// Whether the importer section uses `platformSettings` (`serializedVersion >= 4`) rather than the
+/// pre-5.5 top-level format/size/compression fields.
+fn uses_platform_settings(imp: &Value) -> bool {
+    int(imp, "serializedVersion").is_some_and(|v| v >= PLATFORM_SETTINGS_SERIALIZED_VERSION)
+}
+
+/// Whether a legacy `TextureImporterFormat` value represents a compressed format when mapped onto
+/// default platform compression settings.
+fn is_compressed_legacy_format(format: i64) -> bool {
+    matches!(format, 10..=12 | 24..=34 | 41..=53 | 64..=71)
+}
+
+/// Whether a legacy `TextureImporterFormat` value enables crunch compression.
+fn is_crunched_legacy_format(format: i64) -> bool {
+    matches!(format, -5 | 28 | 29 | 64 | 65)
+}
+
+/// Resolves the platform settings for `build_target`.
+///
+/// For `serializedVersion >= 4`, an overridden entry for `build_target` takes precedence; otherwise
+/// `DefaultTexturePlatform` is used (synthesized at Unity's defaults: `maxTextureSize = 2048`,
+/// `resizeAlgorithm = Mitchell`, `textureFormat = Automatic`, `textureCompression = Compressed`,
+/// `compressionQuality = 50`, `crunchedCompression = false` when absent from `platformSettings`).
+/// Top-level legacy fields (`maxTextureSize`, `compressionQuality`, `textureFormat`) are only
+/// applied to the default platform when their corresponding `*Set` flag is nonzero (matching the
+/// Unity 6000.0.71f1 Editor, `tests/projects/textureemptyplatform`).
+///
+/// For older or unversioned sections, missing platform entries fall back to the top-level keys; a
+/// section of no serialized version without a matching platform entry reads uncompressed in
+/// measured families (`oldest_measured`, `tests/projects/spritemeta`).
+fn resolve_platform_settings(
+    imp: &Value,
+    build_target: &str,
+    alpha_source: AlphaSource,
+    oldest_measured: bool,
+) -> ResolvedPlatformSettings {
+    let (overridden, default_entry) = find_platform_entries(imp, build_target);
+    let modern = uses_platform_settings(imp);
+
+    let (
+        mut max_size,
+        resize_algorithm,
+        mut explicit_format,
+        mut compression,
+        mut compression_quality,
+        mut crunched,
+        split_alpha,
+    ) = if modern {
+        let chosen = overridden.or(default_entry);
+        let mut max_size = chosen
+            .and_then(|e| int(e, "maxTextureSize"))
+            .unwrap_or(2048);
+        let resize_algorithm = match chosen.and_then(|e| int(e, "resizeAlgorithm")) {
+            Some(1) => ResizeAlgorithm::Bilinear,
+            _ => ResizeAlgorithm::Mitchell,
+        };
+        let mut explicit_format = chosen
+            .and_then(|e| int(e, "textureFormat"))
+            .filter(|&f| f >= 0);
+        let mut compression = chosen
+            .and_then(|e| int(e, "textureCompression"))
+            .unwrap_or(1);
+        let mut compression_quality = chosen
+            .and_then(|e| int(e, "compressionQuality"))
+            .unwrap_or(50);
+        let mut crunched = chosen
+            .and_then(|e| boolean(e, "crunchedCompression"))
+            .unwrap_or(false);
+        let split_alpha = chosen
+            .and_then(|e| boolean(e, "allowsAlphaSplitting"))
+            .unwrap_or(false);
+
+        // Legacy top-level setters apply to the default platform only when flagged.
+        if overridden.is_none() {
+            if boolean(imp, "maxTextureSizeSet") == Some(true)
+                && let Some(size) = int(imp, "maxTextureSize")
+            {
+                max_size = size;
+            }
+            if boolean(imp, "compressionQualitySet") == Some(true)
+                && let Some(quality) = int(imp, "compressionQuality")
+            {
+                compression_quality = quality;
+            }
+            if boolean(imp, "textureFormatSet") == Some(true)
+                && let Some(old_fmt) = int(imp, "textureFormat")
+            {
+                match old_fmt {
+                    -2 => {
+                        explicit_format = Some(if alpha_source == AlphaSource::None {
+                            7
+                        } else {
+                            2
+                        });
+                    }
+                    -1 | -7 => compression = 1,
+                    -5 => {
+                        compression = 1;
+                        crunched = true;
+                    }
+                    f if is_compressed_legacy_format(f) => {
+                        compression = if f == 25 { 2 } else { 1 };
+                        if is_crunched_legacy_format(f) {
+                            crunched = true;
+                        }
+                    }
+                    _ => compression = 0,
+                }
+            }
+        }
+        (
+            max_size,
+            resize_algorithm,
+            explicit_format,
+            compression,
+            compression_quality,
+            crunched,
+            split_alpha,
+        )
+    } else {
+        let chosen = overridden.or(default_entry);
+        let global_max = int(imp, "maxTextureSize").unwrap_or(2048);
+        let max_size = chosen
+            .and_then(|e| int(e, "maxTextureSize"))
+            .unwrap_or(global_max);
+        let resize_algorithm = match chosen.and_then(|e| int(e, "resizeAlgorithm")) {
+            Some(1) => ResizeAlgorithm::Bilinear,
+            _ => ResizeAlgorithm::Mitchell,
+        };
+        let explicit_format = chosen
+            .and_then(|e| int(e, "textureFormat"))
+            .or_else(|| int(imp, "textureFormat"))
+            .filter(|&f| f >= 0);
+        let compression = match chosen {
+            Some(entry) => int(entry, "textureCompression")
+                .or_else(|| int(imp, "textureCompression"))
+                .unwrap_or(1),
+            None if oldest_measured && is_oldest_section(imp) => 0,
+            None => int(imp, "textureCompression").unwrap_or(1),
+        };
+        let compression_quality = chosen
+            .and_then(|e| int(e, "compressionQuality"))
+            .or_else(|| int(imp, "compressionQuality"))
+            .unwrap_or(50);
+        let crunched = chosen
+            .and_then(|e| boolean(e, "crunchedCompression"))
+            .or_else(|| boolean(imp, "crunchedCompression"))
+            .unwrap_or(false);
+        let split_alpha = chosen
+            .and_then(|e| boolean(e, "allowsAlphaSplitting"))
+            .unwrap_or(false);
+        (
+            max_size,
+            resize_algorithm,
+            explicit_format,
+            compression,
+            compression_quality,
+            crunched,
+            split_alpha,
+        )
     };
-    (max, algorithm)
+
+    max_size = max_size.clamp(1, 16384);
+    compression_quality = compression_quality.clamp(0, 100);
+    let uncompressed = match explicit_format {
+        // DXT, BC4-7, PVRTC, ETC/EAC, ASTC (and their crunched forms).
+        Some(format) => !matches!(format, 10 | 12 | 24..=61 | 64..=71),
+        None => compression == 0,
+    };
+
+    ResolvedPlatformSettings {
+        max_size: max_size as u32,
+        resize_algorithm,
+        explicit_format,
+        compression: compression as i32,
+        compression_quality: compression_quality as i32,
+        crunched,
+        split_alpha,
+        uncompressed,
+    }
 }
 
 /// The build target's explicit TextureImporterFormat; `None` for `Automatic`.
 pub fn platform_format(imp: &Value, build_target: &str) -> Option<i64> {
-    platform_entry(imp, build_target)
-        .and_then(|e| int(e, "textureFormat"))
-        .or_else(|| int(imp, "textureFormat"))
-        .filter(|&f| f >= 0)
+    resolve_platform_settings(imp, build_target, alpha_source_of(imp), false).explicit_format
 }
 
 /// Whether a TextureImporterFormat has an alpha channel.
@@ -580,33 +756,6 @@ fn format_has_alpha(format: i64) -> bool {
         format,
         1 | 2 | 4 | 5 | 12 | 13 | 17 | 20 | 25 | 29 | 31 | 33 | 46 | 47 | 48..=53 | 65..=71 | 74
     )
-}
-
-/// Whether the build target stores the texture without loss: a TextureImporterFormat that is no
-/// block compression (Alpha8, RGB24, RGBA32, RGBAHalf, R8, ...), or `Automatic` with compression
-/// None.
-fn platform_uncompressed(imp: &Value, build_target: &str, oldest_measured: bool) -> bool {
-    if let Some(format) = platform_format(imp, build_target) {
-        // DXT, BC4-7, PVRTC, ETC/EAC, ASTC (and their crunched forms).
-        return !matches!(format, 10 | 12 | 24..=61 | 64..=71);
-    }
-    platform_compression(imp, build_target, oldest_measured) == 0
-}
-
-/// The build target's TextureImporterCompression: its entry's, else the default entry's, else the
-/// section's, else Compressed. A section of no serialized version (the oldest layout) whose
-/// platform list holds neither entry reads the default entry its importer adds: uncompressed
-/// (matches the Unity 6000.0.71f1 Editor, tests/projects/spritemeta platform/ and texture/ of
-/// SaveKeep, KeepWrap*, RGB24, and of BareDefault, KeepDefaultWrap, whose SingleChannel reading
-/// is not implemented), in the measured families (`oldest_measured`); elsewhere not measured.
-fn platform_compression(imp: &Value, build_target: &str, oldest_measured: bool) -> i64 {
-    match platform_entry(imp, build_target) {
-        Some(entry) => int(entry, "textureCompression")
-            .or_else(|| int(imp, "textureCompression"))
-            .unwrap_or(1),
-        None if oldest_measured && is_oldest_section(imp) => 0,
-        None => int(imp, "textureCompression").unwrap_or(1),
-    }
 }
 
 /// Whether a texture section is of the oldest layout: one of no serialized version.
@@ -1911,7 +2060,11 @@ impl Importer for TextureImporter {
     //     mips into a lazy auxiliary blob.
     // 65: block-compressed texture entries reconstruct CPU mips on demand from stored GPU blocks
     //     instead of writing redundant `texture-mips` blobs; `blocks_top_down` records cube orientation.
-    const VERSION: u32 = 65;
+    // 66: serializedVersion >= 4 TextureImporter metas without a DefaultTexturePlatform entry use
+    //     Unity's default platform settings (Automatic, Compressed, 2048) rather than falling back
+    //     to legacy top-level textureFormat/maxTextureSize/compressionQuality unless their *Set
+    //     flag is nonzero.
+    const VERSION: u32 = 66;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

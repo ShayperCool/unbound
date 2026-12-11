@@ -3296,3 +3296,145 @@ fn cubemap_lazy_block_mips_match_direct_import() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// In `TextureImporter` `serializedVersion >= 4`, `platformSettings` is authoritative: when
+/// `platformSettings` is empty or lacks `DefaultTexturePlatform` (and the active build target is
+/// not overridden), Unity synthesizes default platform settings (`Automatic`, `Compressed`,
+/// `maxTextureSize = 2048`, `compressionQuality = 50`) and ignores the legacy top-level
+/// `textureFormat` / `maxTextureSize` / `compressionQuality` unless their `*Set` flag is nonzero.
+#[test]
+fn modern_meta_without_default_platform_ignores_legacy_top_level_fields() {
+    let opaque = png(16, 16, |x, y| [(x * 16) as u8, (y * 16) as u8, 80, 255]);
+    let import = |meta: &str| {
+        let parsed = unbound_yaml::parse_value(meta).unwrap();
+        TextureImporter {
+            compress: true,
+            ..TextureImporter::default()
+        }
+        .import(Path::new("Assets/tile.png"), &opaque, &parsed)
+        .unwrap()
+    };
+
+    // serializedVersion: 13 with empty platformSettings and legacy textureFormat: 1 (Alpha8),
+    // maxTextureSize: 8, compressionQuality: 90, all *Set flags 0.
+    let empty_v13 = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 mipmaps:\n\
+         \x20   sRGBTexture: 1\n\
+         \x20 textureFormat: 1\n\
+         \x20 maxTextureSize: 8\n\
+         \x20 compressionQuality: 90\n\
+         \x20 maxTextureSizeSet: 0\n\
+         \x20 compressionQualitySet: 0\n\
+         \x20 textureFormatSet: 0\n\
+         \x20 platformSettings: []\n",
+    );
+    assert_eq!(empty_v13.settings.explicit_format, None);
+    assert_eq!(empty_v13.settings.max_size, 2048);
+    assert_eq!(empty_v13.settings.compression, 1);
+    assert_eq!(empty_v13.settings.compression_quality, 50);
+    assert_eq!(empty_v13.width, 16);
+    assert_eq!(empty_v13.height, 16);
+    assert_eq!(empty_v13.reported_format(), Some(10)); // DXT1, not Alpha8!
+    assert_eq!(empty_v13.gpu_channel(), None);
+
+    // serializedVersion: 7 with empty platformSettings and legacy textureFormat: 1.
+    let empty_v7 = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 7\n\
+         \x20 textureFormat: 1\n\
+         \x20 textureFormatSet: 0\n\
+         \x20 platformSettings: []\n",
+    );
+    assert_eq!(empty_v7.settings.explicit_format, None);
+    assert_eq!(empty_v7.reported_format(), Some(10));
+
+    // Missing DefaultTexturePlatform with a non-overridden Standalone entry ignores both the
+    // non-overridden entry and the legacy top-level textureFormat: 1.
+    let no_default = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureFormat: 1\n\
+         \x20 textureFormatSet: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - serializedVersion: 4\n\
+         \x20   buildTarget: Standalone\n\
+         \x20   maxTextureSize: 8\n\
+         \x20   textureFormat: 1\n\
+         \x20   overridden: 0\n",
+    );
+    assert_eq!(no_default.settings.explicit_format, None);
+    assert_eq!(no_default.settings.max_size, 2048);
+    assert_eq!(no_default.reported_format(), Some(10));
+
+    // Control: when Standalone IS overridden to textureFormat: 1 (Alpha8), it imports as Alpha8.
+    let overridden_alpha8 = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureFormat: 1\n\
+         \x20 textureFormatSet: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - serializedVersion: 4\n\
+         \x20   buildTarget: Standalone\n\
+         \x20   maxTextureSize: 8\n\
+         \x20   textureFormat: 1\n\
+         \x20   overridden: 1\n",
+    );
+    assert_eq!(overridden_alpha8.settings.explicit_format, Some(1));
+    assert_eq!(overridden_alpha8.settings.max_size, 8);
+    assert_eq!(overridden_alpha8.width, 8);
+    assert_eq!(
+        overridden_alpha8.reported_format(),
+        Some(unity_format::ALPHA8)
+    );
+    assert_eq!(overridden_alpha8.gpu_channel(), Some(GpuChannel::Alpha));
+
+    // Control: legacy *Set flags apply to the default platform when nonzero; textureFormatSet: 1
+    // with an uncompressed legacy format (1 = Alpha8) sets compression to Uncompressed (0) while
+    // keeping format Automatic (not Alpha8).
+    let legacy_set_flags = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureFormat: 1\n\
+         \x20 maxTextureSize: 8\n\
+         \x20 compressionQuality: 85\n\
+         \x20 maxTextureSizeSet: 1\n\
+         \x20 compressionQualitySet: 1\n\
+         \x20 textureFormatSet: 1\n\
+         \x20 platformSettings: []\n",
+    );
+    assert_eq!(legacy_set_flags.settings.explicit_format, None);
+    assert_eq!(legacy_set_flags.settings.max_size, 8);
+    assert_eq!(legacy_set_flags.settings.compression, 0);
+    assert_eq!(legacy_set_flags.settings.compression_quality, 85);
+    assert_eq!(legacy_set_flags.width, 8);
+    assert_eq!(
+        legacy_set_flags.reported_format(),
+        Some(unity_format::RGB24)
+    );
+
+    // Control: textureFormatSet: 1 with BC7 (25) selects CompressedHQ (2), and with AutomaticCrunched (-5)
+    // enables crunchedCompression.
+    let bc7_set = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureFormat: 25\n\
+         \x20 textureFormatSet: 1\n\
+         \x20 platformSettings: []\n",
+    );
+    assert_eq!(bc7_set.settings.explicit_format, None);
+    assert_eq!(bc7_set.settings.compression, 2);
+    assert_eq!(bc7_set.reported_format(), Some(25));
+
+    let crunched_set = import(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureFormat: -5\n\
+         \x20 textureFormatSet: 1\n\
+         \x20 platformSettings: []\n",
+    );
+    assert_eq!(crunched_set.settings.explicit_format, None);
+    assert_eq!(crunched_set.settings.compression, 1);
+    assert!(crunched_set.settings.crunched);
+}

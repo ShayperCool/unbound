@@ -83,19 +83,55 @@ fn unprefixed(key: &str) -> String {
 /// within the maximum size, so no resizing applies.
 fn texture_meta(texture: &Value, platforms: &[Value]) -> Value {
     let get = |key: &str, default: i64| int(texture, key).unwrap_or(default);
-    let platforms = platforms
+    let max_size = get("maxTextureSize", 2048);
+    let compression = get("textureCompression", 1);
+    let compression_quality = get("compressionQuality", 50);
+    let crunched = get("crunchedCompression", 0);
+    let mut has_default = false;
+    let mut platforms: Vec<Value> = platforms
         .iter()
         .map(|p| match p.as_map() {
-            Some(entries) => Value::Map(Map::from(
-                entries
+            Some(entries) => {
+                let mut pairs: Vec<(String, Value)> = entries
                     .0
                     .iter()
                     .map(|(k, v)| (unprefixed(k), v.clone()))
-                    .collect::<Vec<_>>(),
-            )),
+                    .collect();
+                let is_default = pairs.iter().any(|(k, v)| {
+                    k == "buildTarget" && v.as_str() == Some("DefaultTexturePlatform")
+                });
+                if is_default {
+                    has_default = true;
+                    for (k, v) in [
+                        ("maxTextureSize", max_size),
+                        ("textureCompression", compression),
+                        ("compressionQuality", compression_quality),
+                        ("crunchedCompression", crunched),
+                    ] {
+                        if !pairs.iter().any(|(key, _)| key == k) {
+                            pairs.push((k.into(), scalar(v)));
+                        }
+                    }
+                }
+                Value::Map(Map::from(pairs))
+            }
             None => p.clone(),
         })
         .collect();
+    if !has_default {
+        platforms.push(map(vec![
+            (
+                "buildTarget",
+                Value::Scalar("DefaultTexturePlatform".into()),
+            ),
+            ("maxTextureSize", scalar(max_size)),
+            ("textureFormat", scalar(-1)),
+            ("textureCompression", scalar(compression)),
+            ("compressionQuality", scalar(compression_quality)),
+            ("crunchedCompression", scalar(crunched)),
+            ("overridden", scalar(0)),
+        ]));
+    }
     map(vec![(
         "TextureImporter",
         map(vec![
@@ -128,10 +164,10 @@ fn texture_meta(texture: &Value, platforms: &[Value]) -> Value {
                     ("wrapW", scalar(1)),
                 ]),
             ),
-            ("maxTextureSize", scalar(get("maxTextureSize", 2048))),
-            ("textureCompression", scalar(get("textureCompression", 1))),
-            ("compressionQuality", scalar(get("compressionQuality", 50))),
-            ("crunchedCompression", scalar(get("crunchedCompression", 0))),
+            ("maxTextureSize", scalar(max_size)),
+            ("textureCompression", scalar(compression)),
+            ("compressionQuality", scalar(compression_quality)),
+            ("crunchedCompression", scalar(crunched)),
             ("platformSettings", Value::Seq(platforms)),
         ]),
     )])
