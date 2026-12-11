@@ -719,33 +719,44 @@ namespace UnityEngine
         {
             if (scene == null) return;
             if (s_SettingsScene == scene && s_SceneSettings.ContainsKey(scene)) return;
-            if (s_SettingsScene != null && s_SettingsScene != scene && s_SceneSettings.TryGetValue(s_SettingsScene, out var prev))
+            if (s_SceneSettings.ContainsKey(scene))
+            {
+                Use(scene);
+                return;
+            }
+            bool switchingFromOther = s_SettingsScene != null && s_SettingsScene != scene;
+            if (switchingFromOther && s_SceneSettings.TryGetValue(s_SettingsScene, out var prev))
             {
                 if (s_SettingsScene.IsLoaded)
                     prev.Saved = Array.ConvertAll(s_StateFields, f => f.GetValue(null));
                 else
                     s_SceneSettings.Remove(s_SettingsScene);
             }
-            if (!s_SceneSettings.TryGetValue(scene, out var entry))
+            if (switchingFromOther)
             {
-                entry = new SceneSettings();
-                if (s_UnownedBaselines.TryGetValue(scene, out var baseline))
-                {
-                    entry.BaselineSerialized = baseline.Serialized;
-                    entry.BaselineExtra = baseline.Extra;
-                }
-                else
-                {
-                    (entry.BaselineSerialized, entry.BaselineExtra) = SnapshotDigests();
-                }
-                s_SceneSettings[scene] = entry;
+                // Avoid leaking scene-specific Light/baked environment references from a prior scene
+                // into a newly created unowned scene.
+                s_Sun = null;
+                s_PendingSun = null;
+                s_BakedProbe = null;
+                s_BakedReflection = null;
+                s_EnvironmentProbe = null;
+                s_CustomProbe = null;
+                s_SerializedProbe = null;
+                s_SerializedReflection = null;
             }
-            else if (entry.Saved != null)
+            var entry = new SceneSettings();
+            if (!switchingFromOther && s_UnownedBaselines.TryGetValue(scene, out var baseline))
             {
-                for (int i = 0; i < s_StateFields.Length; i++) s_StateFields[i].SetValue(null, entry.Saved[i]);
-                entry.Saved = null;
-                Halos.UseHaloTexture(s_HaloTexture);
+                entry.BaselineSerialized = baseline.Serialized;
+                entry.BaselineExtra = baseline.Extra;
             }
+            else
+            {
+                (entry.BaselineSerialized, entry.BaselineExtra) = SnapshotDigests();
+            }
+            s_UnownedBaselines.Remove(scene);
+            s_SceneSettings[scene] = entry;
             s_SettingsScene = scene;
             s_SettingsOwner = entry;
         }

@@ -176,6 +176,8 @@ namespace Unbound.Runtime
             // Ensure newly created scenes (not yet loaded from disk) bind their RenderSettings so scene_save persists them.
             RenderSettings.BindToScene(activeScene);
 
+            var beforeState = CaptureRenderSettingsState();
+
             if (ambientMode.HasValue) RenderSettings.ambientMode = ambientMode.Value;
             if (ambientSkyColor.HasValue) RenderSettings.ambientSkyColor = ambientSkyColor.Value;
             else if (ambientLight.HasValue) RenderSettings.ambientLight = ambientLight.Value;
@@ -194,10 +196,104 @@ namespace Unbound.Runtime
             if (setSkybox) RenderSettings.skybox = skyboxMat;
             if (setSun) RenderSettings.sun = sunLight;
 
+            var afterState = CaptureRenderSettingsState();
+            if (!EditorSession.IsPlaying && !beforeState.Equals(afterState))
+            {
+                int undoGroup = BeginToolUndo(args, "RenderSettings Set");
+                string undoLabel = EffectiveUndoName(args, "RenderSettings Set");
+                var targetScene = activeScene;
+                Undo.RegisterOperation(
+                    undoLabel,
+                    () =>
+                    {
+                        if (targetScene != null && targetScene.IsLoaded) RenderSettings.BindToScene(targetScene);
+                        ApplyRenderSettingsState(beforeState);
+                        if (targetScene != null && !targetScene.IsPreview) EditorSceneManager.Dirty(targetScene);
+                    },
+                    () =>
+                    {
+                        if (targetScene != null && targetScene.IsLoaded) RenderSettings.BindToScene(targetScene);
+                        ApplyRenderSettingsState(afterState);
+                        if (targetScene != null && !targetScene.IsPreview) EditorSceneManager.Dirty(targetScene);
+                    });
+                EndToolUndo(undoGroup);
+            }
+
             if (activeScene != null && !activeScene.IsPreview && !EditorSession.IsPlaying)
                 EditorSceneManager.Dirty(activeScene);
 
             return HandleRenderSettingsGet(default);
+        }
+
+        readonly struct RenderSettingsUndoState : IEquatable<RenderSettingsUndoState>
+        {
+            internal readonly AmbientMode AmbientMode;
+            internal readonly Color AmbientSky, AmbientEquator, AmbientGround, FogColor, SubtractiveShadowColor;
+            internal readonly float AmbientIntensity, FogDensity, FogStart, FogEnd, ReflectionIntensity;
+            internal readonly bool Fog;
+            internal readonly FogMode FogMode;
+            internal readonly int ReflectionBounces;
+            internal readonly Material Skybox;
+            internal readonly Light Sun;
+
+            internal RenderSettingsUndoState(
+                AmbientMode ambientMode, Color ambientSky, Color ambientEquator, Color ambientGround,
+                float ambientIntensity, bool fog, FogMode fogMode, Color fogColor,
+                float fogDensity, float fogStart, float fogEnd, Color subtractiveShadowColor,
+                float reflectionIntensity, int reflectionBounces, Material skybox, Light sun)
+            {
+                AmbientMode = ambientMode;
+                AmbientSky = ambientSky;
+                AmbientEquator = ambientEquator;
+                AmbientGround = ambientGround;
+                AmbientIntensity = ambientIntensity;
+                Fog = fog;
+                FogMode = fogMode;
+                FogColor = fogColor;
+                FogDensity = fogDensity;
+                FogStart = fogStart;
+                FogEnd = fogEnd;
+                SubtractiveShadowColor = subtractiveShadowColor;
+                ReflectionIntensity = reflectionIntensity;
+                ReflectionBounces = reflectionBounces;
+                Skybox = skybox;
+                Sun = sun;
+            }
+
+            public bool Equals(RenderSettingsUndoState o) =>
+                AmbientMode == o.AmbientMode && AmbientSky == o.AmbientSky && AmbientEquator == o.AmbientEquator
+                && AmbientGround == o.AmbientGround && AmbientIntensity == o.AmbientIntensity
+                && Fog == o.Fog && FogMode == o.FogMode && FogColor == o.FogColor
+                && FogDensity == o.FogDensity && FogStart == o.FogStart && FogEnd == o.FogEnd
+                && SubtractiveShadowColor == o.SubtractiveShadowColor
+                && ReflectionIntensity == o.ReflectionIntensity && ReflectionBounces == o.ReflectionBounces
+                && ReferenceEquals(Skybox, o.Skybox) && ReferenceEquals(Sun, o.Sun);
+        }
+
+        static RenderSettingsUndoState CaptureRenderSettingsState() => new RenderSettingsUndoState(
+            RenderSettings.ambientMode, RenderSettings.ambientSkyColor, RenderSettings.ambientEquatorColor, RenderSettings.ambientGroundColor,
+            RenderSettings.ambientIntensity, RenderSettings.fog, RenderSettings.fogMode, RenderSettings.fogColor,
+            RenderSettings.fogDensity, RenderSettings.fogStartDistance, RenderSettings.fogEndDistance, RenderSettings.subtractiveShadowColor,
+            RenderSettings.reflectionIntensity, RenderSettings.reflectionBounces, RenderSettings.skybox, RenderSettings.NamedSun);
+
+        static void ApplyRenderSettingsState(RenderSettingsUndoState s)
+        {
+            RenderSettings.ambientMode = s.AmbientMode;
+            RenderSettings.ambientSkyColor = s.AmbientSky;
+            RenderSettings.ambientEquatorColor = s.AmbientEquator;
+            RenderSettings.ambientGroundColor = s.AmbientGround;
+            RenderSettings.ambientIntensity = s.AmbientIntensity;
+            RenderSettings.fog = s.Fog;
+            RenderSettings.fogMode = s.FogMode;
+            RenderSettings.fogColor = s.FogColor;
+            RenderSettings.fogDensity = s.FogDensity;
+            RenderSettings.fogStartDistance = s.FogStart;
+            RenderSettings.fogEndDistance = s.FogEnd;
+            RenderSettings.subtractiveShadowColor = s.SubtractiveShadowColor;
+            RenderSettings.reflectionIntensity = s.ReflectionIntensity;
+            RenderSettings.reflectionBounces = s.ReflectionBounces;
+            RenderSettings.skybox = s.Skybox;
+            RenderSettings.sun = s.Sun;
         }
 
         static TEnum ParseEnumArg<TEnum>(JsonElement el, string paramName) where TEnum : struct, Enum

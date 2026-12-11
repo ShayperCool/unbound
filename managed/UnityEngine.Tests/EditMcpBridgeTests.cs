@@ -1066,5 +1066,232 @@ namespace UnityEngine.Tests
                 Undo.ClearAll();
             }
         }
+
+        [Fact]
+        public void ReviewRegressionsBatchRefsUndoAndGuardsWork()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevFog = RenderSettings.fog;
+            UnityEngine.Rendering.AmbientMode prevAmbientMode = RenderSettings.ambientMode;
+            Color prevAmbientSky = RenderSettings.ambientSkyColor;
+            Light prevSun = RenderSettings.sun;
+            try
+            {
+                EditorSession.IsPlaying = false;
+                EditorSession.InteractiveEditMode = true;
+                Undo.ClearAll();
+                CleanupOpenScenes();
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+
+                // 1. P1-8: currency strings like "$9.99" and "$0.50" stay literal in batch_execute,
+                // while real step references ($0.id, $prev.id) and explicit null fields (P2-2) interpolate cleanly.
+                RenderSettings.sun = null;
+                using var currencyAndNullBatch = Exec("batch_execute", new
+                {
+                    operations = new object[]
+                    {
+                        new { tool = "render_settings_get", arguments = new { } },
+                        new { tool = "gameobject_create", arguments = new { name = "$9.99" } },
+                        new { tool = "gameobject_create", arguments = new { name = "$0.50" } },
+                        new { tool = "render_settings_set", arguments = new { sun = "$0.sun", fog = true } },
+                    },
+                });
+                Assert.True(currencyAndNullBatch.RootElement.GetProperty("ok").GetBoolean());
+                var batchRes = currencyAndNullBatch.RootElement.GetProperty("result");
+                Assert.Equal(4, batchRes.GetProperty("succeeded").GetInt32());
+                Assert.NotNull(GameObject.Find("$9.99"));
+                Assert.NotNull(GameObject.Find("$0.50"));
+                Assert.True(RenderSettings.fog);
+                Assert.Null(RenderSettings.sun);
+
+                // 2. P2-2: batch_execute rejects undoGroupName while an explicit undo_begin_group is open.
+                using var beginGrp = Exec("undo_begin_group", new { name = "OuterGroup" });
+                Assert.True(beginGrp.RootElement.GetProperty("ok").GetBoolean());
+                try
+                {
+                    using var nestedBatchErr = Exec("batch_execute", new
+                    {
+                        undoGroupName = "InnerGroup",
+                        operations = new object[]
+                        {
+                            new { tool = "gameobject_create", arguments = new { name = "ShouldNotExist" } },
+                        },
+                    });
+                    Assert.False(nestedBatchErr.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.Equal("invalid_operation", nestedBatchErr.RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Null(GameObject.Find("ShouldNotExist"));
+                }
+                finally
+                {
+                    using var endGrp = Exec("undo_end_group", new { });
+                    Assert.True(endGrp.RootElement.GetProperty("ok").GetBoolean());
+                }
+
+                // 3. P2-1: render_settings_set supports full Undo and Redo.
+                var sunGo = new GameObject("UndoSun", typeof(Light));
+                sunGo.GetComponent<Light>().type = LightType.Directional;
+                RenderSettings.fog = false;
+                RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Skybox;
+                RenderSettings.sun = null;
+
+                using var rsUndoSet = Exec("render_settings_set", new
+                {
+                    fog = true,
+                    ambientMode = "Flat",
+                    ambientSkyColor = new[] { 0.4f, 0.5f, 0.6f, 1f },
+                    sun = EditMcpBridge.MakeHandle(sunGo),
+                });
+                Assert.True(rsUndoSet.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(RenderSettings.fog);
+                Assert.Equal(UnityEngine.Rendering.AmbientMode.Flat, RenderSettings.ambientMode);
+                Assert.Same(sunGo.GetComponent<Light>(), RenderSettings.NamedSun);
+
+                using var undoRs = Exec("undo", new { });
+                Assert.True(undoRs.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(RenderSettings.fog);
+                Assert.Equal(UnityEngine.Rendering.AmbientMode.Skybox, RenderSettings.ambientMode);
+                Assert.Null(RenderSettings.NamedSun);
+
+                using var redoRs = Exec("redo", new { });
+                Assert.True(redoRs.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(RenderSettings.fog);
+                Assert.Equal(UnityEngine.Rendering.AmbientMode.Flat, RenderSettings.ambientMode);
+                Assert.Same(sunGo.GetComponent<Light>(), RenderSettings.NamedSun);
+
+                // 4. P1-6: RenderSettings.BindToScene on a newly created additive scene does not leak s_Sun.
+                var sceneA = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+                var sceneB = UnityEngine.SceneManagement.SceneManager.CreateScene("RenderSettingsSceneB");
+                UnityEngine.SceneManagement.SceneManager.SetActiveScene(sceneB);
+                using var rsOnB = Exec("render_settings_set", new { fog = false });
+                Assert.True(rsOnB.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Null(RenderSettings.NamedSun);
+                UnityEngine.SceneManagement.SceneManager.SetActiveScene(sceneA);
+                EditorSceneManager.CloseScene(sceneB, true);
+
+                // 5. P1-2: Tilemap cell edits and existing Grid cellSize edits undo and redo cleanly.
+                using var tmCreate = Exec("tilemap_create", new
+                {
+                    name = "UndoMap",
+                    gridName = "UndoGrid",
+                    cellSize = new[] { 1f, 1f, 0f },
+                });
+                Assert.True(tmCreate.RootElement.GetProperty("ok").GetBoolean());
+                string gridId = tmCreate.RootElement.GetProperty("result").GetProperty("gridId").GetString();
+                string tmId = tmCreate.RootElement.GetProperty("result").GetProperty("tilemapId").GetString();
+                var gridComp = GameObject.Find("UndoGrid").GetComponent<Grid>();
+                var tmComp = GameObject.Find("UndoMap").GetComponent<UnityEngine.Tilemaps.Tilemap>();
+
+                using var tmResize = Exec("tilemap_create", new
+                {
+                    name = "UndoMap2",
+                    gridId = gridId,
+                    cellSize = new[] { 3f, 3f, 0f },
+                });
+                Assert.True(tmResize.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(new Vector3(3f, 3f, 0f), gridComp.cellSize);
+
+                using var undoGrid = Exec("undo", new { });
+                Assert.Equal(new Vector3(1f, 1f, 0f), gridComp.cellSize);
+
+                var tile = ScriptableObject.CreateInstance<UnityEngine.Tilemaps.Tile>();
+                tile.name = "UndoTile";
+                tmComp.SetTile(new Vector3Int(1, 2, 0), tile);
+                Assert.Same(tile, tmComp.GetTile(new Vector3Int(1, 2, 0)));
+
+                using var clearTile = Exec("tilemap_set_tiles", new
+                {
+                    id = tmId,
+                    tiles = new object[]
+                    {
+                        new { position = new[] { 1, 2, 0 }, clear = true },
+                    },
+                });
+                Assert.True(clearTile.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Null(tmComp.GetTile(new Vector3Int(1, 2, 0)));
+
+                using var undoClear = Exec("undo", new { });
+                Assert.Same(tile, tmComp.GetTile(new Vector3Int(1, 2, 0)));
+
+                using var redoClear = Exec("redo", new { });
+                Assert.Null(tmComp.GetTile(new Vector3Int(1, 2, 0)));
+                Object.DestroyImmediate(tile);
+
+                // 6. P1-3 & P1-7: ui_create validates options upfront (zero orphan objects)
+                // and records EventSystem creation for Undo even when reusing an existing Canvas.
+                CleanupOpenScenes();
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                Undo.ClearAll();
+
+                using var badCanvas = Exec("ui_create", new { kind = "canvas", name = "BadCanvas", scaleMode = "InvalidScaleMode" });
+                Assert.False(badCanvas.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Null(GameObject.Find("BadCanvas"));
+                Assert.Null(GameObject.Find("EventSystem"));
+
+                using var badGrid = Exec("ui_create", new { kind = "grid_layout", name = "BadGrid", constraint = "BogusConstraint" });
+                Assert.False(badGrid.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Null(GameObject.Find("BadGrid"));
+                Assert.Null(Object.FindAnyObjectByType<Canvas>());
+
+                // Creating a Canvas and undoing removes both the Canvas and any auto-created EventSystem.
+                using var undoCanvasCreate = Exec("ui_create", new
+                {
+                    kind = "canvas",
+                    name = "UndoCanvas",
+                });
+                Assert.True(undoCanvasCreate.RootElement.GetProperty("ok").GetBoolean());
+                Assert.NotNull(GameObject.Find("UndoCanvas"));
+                bool createdEs = GameObject.Find("EventSystem") != null;
+
+                using var undoCanvas = Exec("undo", new { });
+                Assert.Null(GameObject.Find("UndoCanvas"));
+                if (createdEs)
+                    Assert.Null(GameObject.Find("EventSystem"));
+
+                // 7. P1-5: sprite_slice_set rejects Multiple mode on unmeasured release and validates mode upfront.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    using var unmeasuredMultiple = Exec("sprite_slice_set", new
+                    {
+                        path = "Assets/NonExistent.png",
+                        mode = "Multiple",
+                        grid = new { cellWidth = 16, cellHeight = 16 },
+                    });
+                    Assert.False(unmeasuredMultiple.RootElement.GetProperty("ok").GetBoolean());
+                    Assert.Equal("unsupported_release", unmeasuredMultiple.RootElement.GetProperty("error").GetProperty("code").GetString());
+                }
+
+                using var badMode = Exec("sprite_slice_set", new
+                {
+                    path = "Assets/NonExistent.png",
+                    mode = "Polygon",
+                });
+                Assert.False(badMode.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badMode.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // 8. P1-1: Physics2D ReadSerialized syncs BoxCollider2D shape in-place without tearing down IgnoreCollision.
+                var colA = new GameObject("ColA", typeof(BoxCollider2D)).GetComponent<BoxCollider2D>();
+                var colB = new GameObject("ColB", typeof(BoxCollider2D)).GetComponent<BoxCollider2D>();
+                colA.size = new Vector2(1f, 1f);
+                colB.size = new Vector2(1f, 1f);
+                Physics2D.IgnoreCollision(colA, colB, true);
+                Assert.True(Physics2D.GetIgnoreCollision(colA, colB));
+
+                colA.ReadSerialized(TestYaml.DocumentBody("BoxCollider2D:\n  m_Size: {x: 4, y: 2}\n"), null);
+                Assert.Equal(new Vector2(4f, 2f), colA.size);
+                Assert.True(Physics2D.GetIgnoreCollision(colA, colB));
+            }
+            finally
+            {
+                RenderSettings.fog = prevFog;
+                RenderSettings.ambientMode = prevAmbientMode;
+                RenderSettings.ambientSkyColor = prevAmbientSky;
+                RenderSettings.sun = prevSun;
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
     }
 }

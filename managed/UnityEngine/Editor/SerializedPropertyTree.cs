@@ -1182,6 +1182,31 @@ namespace Unbound.Runtime
                     Get = o => ((Light)o).innerSpotAngle, Set = (o, v) => ((Light)o).innerSpotAngle = (float)v,
                 };
             }
+            else if (target is Grid)
+            {
+                yield return new NativeField
+                {
+                    Name = "m_CellSize", Type = typeof(Vector3), Shape = Shape.Vector3, TypeName = "Vector3f",
+                    Get = o => ((Grid)o).cellSize, Set = (o, v) => ((Grid)o).cellSize = (Vector3)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_CellGap", Type = typeof(Vector3), Shape = Shape.Vector3, TypeName = "Vector3f",
+                    Get = o => ((Grid)o).cellGap, Set = (o, v) => ((Grid)o).cellGap = (Vector3)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_CellLayout", Type = typeof(GridLayout.CellLayout), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => ((Grid)o).cellLayout,
+                    Set = (o, v) => ((Grid)o).cellLayout = v is GridLayout.CellLayout e ? e : (GridLayout.CellLayout)Convert.ToInt32(v),
+                };
+                yield return new NativeField
+                {
+                    Name = "m_CellSwizzle", Type = typeof(GridLayout.CellSwizzle), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => ((Grid)o).cellSwizzle,
+                    Set = (o, v) => ((Grid)o).cellSwizzle = v is GridLayout.CellSwizzle e ? e : (GridLayout.CellSwizzle)Convert.ToInt32(v),
+                };
+            }
             else if (target is Canvas)
             {
                 yield return new NativeField

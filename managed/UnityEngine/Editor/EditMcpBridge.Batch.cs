@@ -58,6 +58,12 @@ namespace Unbound.Runtime
             bool stopOnError = GetBool(args, "stopOnError") ?? true;
             string undoGroupName = GetString(args, "undoGroupName");
             bool manageUndoGroup = !string.IsNullOrEmpty(undoGroupName);
+            if (manageUndoGroup && s_ExplicitUndoGroup.HasValue)
+            {
+                throw new McpError(
+                    "invalid_operation",
+                    "Cannot pass 'undoGroupName' to 'batch_execute' while an explicit Undo group from 'undo_begin_group' is already open. Call 'undo_end_group' first or omit 'undoGroupName'.");
+            }
 
             // Validate every operation up front before executing anything so invalid batches leave zero partial mutations.
             var parsedOps = new List<(string Tool, JsonElement RawArgs, bool HasArgs)>(total);
@@ -148,9 +154,9 @@ namespace Unbound.Runtime
                         JsonElement execArgs = default;
                         if (hasArgs)
                         {
-                            if (ContainsBatchReference(rawOpArgs))
+                            var resolvedNode = ResolveBatchNode(rawOpArgs, stepResults, i, out bool changed);
+                            if (changed)
                             {
-                                var resolvedNode = ResolveBatchNode(rawOpArgs, stepResults, i);
                                 resolvedDoc = JsonDocument.Parse(resolvedNode.ToJsonString(s_JsonOptions));
                                 execArgs = resolvedDoc.RootElement;
                             }
@@ -274,27 +280,9 @@ namespace Unbound.Runtime
             return response;
         }
 
-        static bool ContainsBatchReference(JsonElement el)
+        static JsonNode ResolveBatchNode(JsonElement el, List<JsonNode> previousResults, int currentIndex, out bool changed)
         {
-            switch (el.ValueKind)
-            {
-                case JsonValueKind.String:
-                    return TryParseBatchReference(el.GetString(), out _, out _);
-                case JsonValueKind.Object:
-                    foreach (var p in el.EnumerateObject())
-                        if (ContainsBatchReference(p.Value)) return true;
-                    return false;
-                case JsonValueKind.Array:
-                    foreach (var item in el.EnumerateArray())
-                        if (ContainsBatchReference(item)) return true;
-                    return false;
-                default:
-                    return false;
-            }
-        }
-
-        static JsonNode ResolveBatchNode(JsonElement el, List<JsonNode> previousResults, int currentIndex)
-        {
+            changed = false;
             switch (el.ValueKind)
             {
                 case JsonValueKind.String:
@@ -316,14 +304,14 @@ namespace Unbound.Runtime
                                 "invalid_argument",
                                 $"Batch reference '{s}' at step {currentIndex} refers to step {actualIndex}, which failed and produced no result.");
                         }
-                        var resolved = NavigateJsonPath(targetRoot, path);
-                        if (resolved == null)
+                        if (!TryNavigateJsonPath(targetRoot, path, out var resolved))
                         {
                             throw new McpError(
                                 "invalid_argument",
                                 $"Batch reference '{s}' at step {currentIndex} could not find field '{path}' in step {actualIndex} result.");
                         }
-                        return resolved.DeepClone();
+                        changed = true;
+                        return resolved?.DeepClone();
                     }
                     return JsonValue.Create(s);
                 }
@@ -331,14 +319,20 @@ namespace Unbound.Runtime
                 {
                     var obj = new JsonObject();
                     foreach (var p in el.EnumerateObject())
-                        obj[p.Name] = ResolveBatchNode(p.Value, previousResults, currentIndex);
+                    {
+                        obj[p.Name] = ResolveBatchNode(p.Value, previousResults, currentIndex, out bool childChanged);
+                        if (childChanged) changed = true;
+                    }
                     return obj;
                 }
                 case JsonValueKind.Array:
                 {
                     var arr = new JsonArray();
                     foreach (var item in el.EnumerateArray())
-                        arr.Add(ResolveBatchNode(item, previousResults, currentIndex));
+                    {
+                        arr.Add(ResolveBatchNode(item, previousResults, currentIndex, out bool childChanged));
+                        if (childChanged) changed = true;
+                    }
                     return arr;
                 }
                 case JsonValueKind.True:
@@ -364,7 +358,11 @@ namespace Unbound.Runtime
                 return false;
             string head = text.Substring(1, dot - 1);
             string tail = text.Substring(dot + 1);
-            for (int i = 0; i < tail.Length; i++)
+            // First segment of a tool result object must start with a letter or underscore so currency strings like "$9.99" or "$0.50" stay literal.
+            char first = tail[0];
+            if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'))
+                return false;
+            for (int i = 1; i < tail.Length; i++)
             {
                 char c = tail[i];
                 bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
@@ -385,30 +383,38 @@ namespace Unbound.Runtime
             return false;
         }
 
-        static JsonNode NavigateJsonPath(JsonNode root, string path)
+        static bool TryNavigateJsonPath(JsonNode root, string path, out JsonNode result)
         {
-            var cur = root;
+            result = root;
             var segments = path.Split('.');
             for (int i = 0; i < segments.Length; i++)
             {
                 string seg = segments[i];
-                if (cur is JsonObject obj)
+                if (result is JsonObject obj)
                 {
-                    if (!obj.TryGetPropertyValue(seg, out cur)) return null;
+                    if (!obj.TryGetPropertyValue(seg, out result))
+                    {
+                        result = null;
+                        return false;
+                    }
                 }
-                else if (cur is JsonArray arr)
+                else if (result is JsonArray arr)
                 {
                     if (!int.TryParse(seg, NumberStyles.None, CultureInfo.InvariantCulture, out int idx)
                         || idx < 0 || idx >= arr.Count)
-                        return null;
-                    cur = arr[idx];
+                    {
+                        result = null;
+                        return false;
+                    }
+                    result = arr[idx];
                 }
                 else
                 {
-                    return null;
+                    result = null;
+                    return false;
                 }
             }
-            return cur;
+            return true;
         }
     }
 }

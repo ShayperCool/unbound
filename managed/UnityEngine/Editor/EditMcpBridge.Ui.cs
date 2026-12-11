@@ -260,7 +260,7 @@ namespace Unbound.Runtime
             var parsed = ParseOptionalRectTransform(args);
 
             int undoGroup = BeginToolUndo(args, "RectTransform Set");
-            Undo.RecordObject(rt, "RectTransform Set");
+            Undo.RecordObject(rt, EffectiveUndoName(args, "RectTransform Set"));
             ApplyParsedRectTransform(rt, in parsed);
             EndToolUndo(undoGroup);
             MarkObjectSceneDirty(rt);
@@ -632,8 +632,52 @@ namespace Unbound.Runtime
             if (kind != "canvas")
                 RequireUguiType("UnityEngine.UI.Image");
 
+            // Validate enum parameters and required uGUI types BEFORE creating any GameObject so failures leave zero orphans.
+            if (!string.IsNullOrEmpty(scaleModeStr))
+            {
+                var scalerTypeCheck = TryResolveOptionalType("UnityEngine.UI.CanvasScaler");
+                if (scalerTypeCheck != null)
+                {
+                    var smProp = scalerTypeCheck.GetProperty("uiScaleMode", BindingFlags.Public | BindingFlags.Instance);
+                    if (smProp != null && smProp.PropertyType.IsEnum && !Enum.TryParse(smProp.PropertyType, scaleModeStr, ignoreCase: true, out _))
+                    {
+                        throw new McpError(
+                            "invalid_argument",
+                            $"Invalid value '{scaleModeStr}' for 'scaleMode'. Expected one of: {string.Join(", ", Enum.GetNames(smProp.PropertyType))}.");
+                    }
+                }
+                else if (!string.Equals(scaleModeStr, "ConstantPixelSize", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(scaleModeStr, "ScaleWithScreenSize", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(scaleModeStr, "ConstantPhysicalSize", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new McpError(
+                        "invalid_argument",
+                        $"Invalid value '{scaleModeStr}' for 'scaleMode'. Expected one of: ConstantPixelSize, ScaleWithScreenSize, ConstantPhysicalSize.");
+                }
+            }
+            if (kind is "horizontal_layout" or "vertical_layout" or "grid_layout")
+            {
+                string reqLayoutName = kind == "horizontal_layout"
+                    ? "UnityEngine.UI.HorizontalLayoutGroup"
+                    : kind == "vertical_layout"
+                        ? "UnityEngine.UI.VerticalLayoutGroup"
+                        : "UnityEngine.UI.GridLayoutGroup";
+                var reqLayoutType = RequireUguiType(reqLayoutName);
+                if (kind == "grid_layout" && !string.IsNullOrEmpty(constraintStr))
+                {
+                    var cProp = reqLayoutType.GetProperty("constraint", BindingFlags.Public | BindingFlags.Instance);
+                    if (cProp != null && cProp.PropertyType.IsEnum && !Enum.TryParse(cProp.PropertyType, constraintStr, ignoreCase: true, out _))
+                    {
+                        throw new McpError(
+                            "invalid_argument",
+                            $"Invalid value '{constraintStr}' for 'constraint'. Expected one of: {string.Join(", ", Enum.GetNames(cProp.PropertyType))}.");
+                    }
+                }
+            }
+
             int undoGroup = BeginToolUndo(args, $"Create UI {kind}");
             var createdRoots = new List<GameObject>();
+            bool canvasAutoCreated = false;
             GameObject canvasGo = null;
             GameObject eventSystemGo = null;
             GameObject createdGo = null;
@@ -700,7 +744,10 @@ namespace Unbound.Runtime
                 {
                     canvasGo = FindExistingCanvasInScene(targetScene);
                     if (canvasGo == null)
+                    {
                         canvasGo = CreateCanvasObject("Canvas", null);
+                        canvasAutoCreated = true;
+                    }
                     else if (ensureEventSystem)
                     {
                         eventSystemGo = EnsureEventSystem(targetScene, out bool esCreated);
@@ -879,8 +926,8 @@ namespace Unbound.Runtime
                 if (parsedRect.HasAny && createdGo.GetComponent<RectTransform>() is RectTransform createdRt)
                     ApplyParsedRectTransform(createdRt, in parsedRect);
 
-                // Register only if not already a child of an auto-created Canvas registered above.
-                if (createdRoots.Count == 0)
+                // Register createdGo unless it is a child of an auto-created Canvas already in createdRoots.
+                if (!canvasAutoCreated)
                     createdRoots.Add(createdGo);
             }
 
