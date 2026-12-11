@@ -76,6 +76,23 @@ fn layer_schema() -> Value {
     })
 }
 
+fn position_2d_or_3d_schema() -> Value {
+    json!({
+        "description": "2D or 3D position as [x, y], [x, y, z], or {x, y, z?}.",
+        "anyOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 3 },
+            {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" }
+                }
+            }
+        ]
+    })
+}
+
 fn animator_condition_schema() -> Value {
     json!({
         "type": "array",
@@ -126,6 +143,7 @@ fn animator_edit_operation_schema() -> Value {
             "writeDefaultValues": { "type": "boolean" },
             "mirror": { "type": "boolean" },
             "tag": { "type": "string" },
+            "position": position_2d_or_3d_schema(),
             "setDefault": { "type": "boolean" },
             "from": { "type": "string" },
             "to": { "type": "string" },
@@ -1256,7 +1274,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                             "writeDefaultValues": { "type": "boolean" },
                             "mirror": { "type": "boolean" },
                             "tag": { "type": "string" },
-                            "position": { "oneOf": [vec3_schema(), { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }] },
+                            "position": position_2d_or_3d_schema(),
                             "setDefault": { "type": "boolean" }
                         },
                         "required": ["name"]
@@ -1341,13 +1359,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "writeDefaultValues": { "type": "boolean" },
                 "mirror": { "type": "boolean" },
                 "tag": { "type": "string" },
-                "position": {
-                    "oneOf": [
-                        vec3_schema(),
-                        { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
-                        { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } }
-                    ]
-                },
+                "position": position_2d_or_3d_schema(),
                 "setDefault": { "type": "boolean" },
                 "from": { "type": "string" },
                 "to": { "type": "string" },

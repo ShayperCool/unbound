@@ -433,7 +433,7 @@ namespace Unbound.Runtime
         {
             if (EditorSession.IsPlaying) return false;
             bool hasUntitledDirty = false;
-            bool hasSavedPathScene = false;
+            var titledScenes = new List<UnityEngine.SceneManagement.Scene>();
             var loaded = SceneRegistry.Loaded;
             for (int i = 0; i < loaded.Count; i++)
             {
@@ -445,14 +445,14 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    hasSavedPathScene = true;
+                    titledScenes.Add(new UnityEngine.SceneManagement.Scene(s.Handle));
                 }
             }
 
             bool ok = true;
-            if (hasSavedPathScene)
+            if (titledScenes.Count > 0)
             {
-                ok = EditorSceneManager.SaveOpenScenes();
+                ok = EditorSceneManager.SaveScenes(titledScenes.ToArray());
                 if (!ok && !string.IsNullOrEmpty(SceneFiles.LastWriteError))
                     Debug.LogError($"Save Open Scenes failed: {SceneFiles.LastWriteError}");
             }

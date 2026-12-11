@@ -483,6 +483,8 @@ namespace Unbound.Runtime
             {
                 foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
                 {
+                    if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(asm) != System.Runtime.Loader.AssemblyLoadContext.Default)
+                        continue;
                     var asmName = asm.GetName().Name ?? "";
                     if (asmName.StartsWith("System", StringComparison.Ordinal)
                         || asmName.StartsWith("Microsoft", StringComparison.Ordinal)
@@ -514,6 +516,8 @@ namespace Unbound.Runtime
                 {
                     foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
                     {
+                        if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(asm) != System.Runtime.Loader.AssemblyLoadContext.Default)
+                            continue;
                         var asmName = asm.GetName().Name ?? "";
                         if (asmName.StartsWith("System", StringComparison.Ordinal)
                             || asmName.StartsWith("Microsoft", StringComparison.Ordinal)
@@ -582,9 +586,36 @@ namespace Unbound.Runtime
         internal static float? GetFloat(JsonElement obj, string name)
         {
             if (!TryProp(obj, name, out var v) || v.ValueKind == JsonValueKind.Null) return null;
-            if (v.ValueKind != JsonValueKind.Number || !v.TryGetSingle(out float f))
-                throw new McpError("invalid_argument", $"Parameter '{name}' must be a number.");
+            if (v.ValueKind != JsonValueKind.Number || !v.TryGetSingle(out float f) || !float.IsFinite(f))
+                throw new McpError("invalid_argument", $"Parameter '{name}' must be a finite number.");
             return f;
+        }
+
+        internal static bool TryGetVector2Or3(JsonElement obj, string name, out Vector3 value)
+        {
+            value = Vector3.zero;
+            if (!TryProp(obj, name, out var v) || v.ValueKind == JsonValueKind.Null) return false;
+            if (v.ValueKind == JsonValueKind.Array)
+            {
+                int len = v.GetArrayLength();
+                if (len == 2)
+                {
+                    value = new Vector3(ReadFloat(v[0], name), ReadFloat(v[1], name), 0f);
+                    return true;
+                }
+                if (len == 3)
+                {
+                    value = new Vector3(ReadFloat(v[0], name), ReadFloat(v[1], name), ReadFloat(v[2], name));
+                    return true;
+                }
+                throw new McpError("type_mismatch", $"'{name}' array must have 2 or 3 numbers.");
+            }
+            if (v.ValueKind == JsonValueKind.Object)
+            {
+                value = new Vector3(GetFloat(v, "x") ?? 0f, GetFloat(v, "y") ?? 0f, GetFloat(v, "z") ?? 0f);
+                return true;
+            }
+            throw new McpError("type_mismatch", $"'{name}' must be [x, y], [x, y, z], or {{x, y, z?}}.");
         }
 
         internal static Vector2? GetVector2(JsonElement obj, string name)
@@ -666,10 +697,12 @@ namespace Unbound.Runtime
 
         internal static float ReadFloat(JsonElement el, string label)
         {
-            if (el.ValueKind != JsonValueKind.Number || !el.TryGetSingle(out float f))
-                throw new McpError("type_mismatch", $"Expected numeric value in '{label}'.");
+            if (el.ValueKind != JsonValueKind.Number || !el.TryGetSingle(out float f) || !float.IsFinite(f))
+                throw new McpError("type_mismatch", $"Expected finite numeric value in '{label}'.");
             return f;
         }
+
+        internal static float SafeFiniteFloat(float v) => float.IsFinite(v) ? v : 0f;
 
         internal static int ReadInt(JsonElement el, string label)
         {

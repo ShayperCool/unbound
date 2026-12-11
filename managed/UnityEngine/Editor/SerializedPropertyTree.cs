@@ -1349,6 +1349,11 @@ namespace Unbound.Runtime
                 };
                 yield return new NativeField
                 {
+                    Name = "m_Resource", Type = typeof(UnityEngine.Audio.AudioResource), Shape = Shape.UnityObject, TypeName = "PPtr<AudioResource>",
+                    Get = o => ((AudioSource)o).resource, Set = (o, v) => ((AudioSource)o).resource = (UnityEngine.Audio.AudioResource)v,
+                };
+                yield return new NativeField
+                {
                     Name = "m_PlayOnAwake", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
                     Get = o => ((AudioSource)o).playOnAwake, Set = (o, v) => ((AudioSource)o).playOnAwake = (bool)v,
                 };
@@ -1379,8 +1384,8 @@ namespace Unbound.Runtime
                 };
                 yield return new NativeField
                 {
-                    Name = "SpatialBlend", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
-                    Get = o => ((AudioSource)o).spatialBlend, Set = (o, v) => ((AudioSource)o).spatialBlend = (float)v,
+                    Name = "DopplerLevel", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((AudioSource)o).dopplerLevel, Set = (o, v) => ((AudioSource)o).dopplerLevel = (float)v,
                 };
                 yield return new NativeField
                 {
@@ -1391,6 +1396,11 @@ namespace Unbound.Runtime
                 {
                     Name = "MaxDistance", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
                     Get = o => ((AudioSource)o).maxDistance, Set = (o, v) => ((AudioSource)o).maxDistance = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "Pan2D", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((AudioSource)o).panStereo, Set = (o, v) => ((AudioSource)o).panStereo = (float)v,
                 };
             }
             else if (target is PlayerSettings)

@@ -34,19 +34,7 @@ namespace Unbound.Runtime
             bool clearExisting = GetBool(args, "clearExisting") ?? false;
             bool save = GetBool(args, "save") ?? true;
 
-            var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
-            bool createdNow = false;
-            if (clip == null)
-            {
-                if (!createIfMissing)
-                    throw new McpError("not_found", $"AnimationClip asset '{path}' does not exist (pass createIfMissing: true to create it).");
-                EnsureParentFolderExists(path);
-                clip = new AnimationClip { name = Path.GetFileNameWithoutExtension(path) };
-                AssetDatabase.CreateAsset(clip, path);
-                createdNow = true;
-            }
-
-            // Collect all curve edits up front and validate before mutating the clip.
+            // Validate every argument up front before touching disk or mutating any live asset.
             var curveEdits = ParseCurveEditRequests(args);
             float? sampleRate = GetFloat(args, "sampleRate") ?? GetFloat(args, "frameRate");
             if (sampleRate.HasValue && (!float.IsFinite(sampleRate.Value) || sampleRate.Value <= 0f))
@@ -63,11 +51,84 @@ namespace Unbound.Runtime
             bool? loopBlend = GetBool(args, "loopBlend");
             bool? legacy = GetBool(args, "legacy");
 
-            Undo.RecordObject(clip, "Edit AnimationClip");
+            var existingClip = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
+            if (existingClip == null && !createIfMissing)
+                throw new McpError("not_found", $"AnimationClip asset '{path}' does not exist (pass createIfMissing: true to create it).");
 
+            // Dry-run against a temporary clip so unwritable curve combinations fail atomically with zero side effects.
+            var scratch = new AnimationClip { hideFlags = HideFlags.HideAndDontSave };
+            try
+            {
+                if (existingClip != null)
+                {
+                    scratch.frameRate = existingClip.frameRate;
+                    scratch.wrapMode = existingClip.wrapMode;
+                    scratch.legacy = existingClip.legacy;
+                    if (!clearExisting)
+                    {
+                        var existingBindings = AnimationUtility.GetCurveBindings(existingClip);
+                        for (int i = 0; i < existingBindings.Length; i++)
+                        {
+                            var b = existingBindings[i];
+                            var c = AnimationUtility.GetEditorCurve(existingClip, b);
+                            if (c != null) AnimationUtility.SetEditorCurve(scratch, b, c);
+                        }
+                    }
+                    var existingSettings = AnimationUtility.GetAnimationClipSettings(existingClip);
+                    AnimationUtility.SetAnimationClipSettings(scratch, existingSettings);
+                }
+
+                ApplyAnimationClipMutations(scratch, clearExisting, sampleRate, wrapMode, legacy, loopTime, loopBlend, curveEdits);
+                if (AnimationClipFiles.Unwritable(scratch) is string unwritableReason)
+                    throw new McpError("unsupported_clip_curve", $"Cannot serialize AnimationClip '{path}': {unwritableReason}.");
+            }
+            finally
+            {
+                scratch.MarkDestroyed();
+            }
+
+            AnimationClip clip;
+            bool createdNow = false;
+            if (existingClip == null)
+            {
+                EnsureParentFolderExists(path);
+                clip = new AnimationClip { name = Path.GetFileNameWithoutExtension(path) };
+                ApplyAnimationClipMutations(clip, clearExisting: false, sampleRate, wrapMode, legacy, loopTime, loopBlend, curveEdits);
+                AssetDatabase.CreateAsset(clip, path);
+                createdNow = true;
+            }
+            else
+            {
+                clip = existingClip;
+                Undo.RecordObject(clip, "Edit AnimationClip");
+                ApplyAnimationClipMutations(clip, clearExisting, sampleRate, wrapMode, legacy, loopTime, loopBlend, curveEdits);
+            }
+
+            EditorUtility.SetDirty(clip);
+            if (save)
+            {
+                if (createdNow) AssetDatabase.SaveAssets();
+                else AssetDatabase.SaveAssetIfDirty(clip);
+            }
+
+            var summary = BuildAnimationClipSummary(clip, path);
+            summary["created"] = createdNow;
+            summary["saved"] = save;
+            return summary;
+        }
+
+        static void ApplyAnimationClipMutations(
+            AnimationClip clip,
+            bool clearExisting,
+            float? sampleRate,
+            WrapMode? wrapMode,
+            bool? legacy,
+            bool? loopTime,
+            bool? loopBlend,
+            List<CurveEditRequest> curveEdits)
+        {
             if (clearExisting)
                 clip.ClearCurves();
-
             if (sampleRate.HasValue)
                 clip.frameRate = sampleRate.Value;
             if (wrapMode.HasValue)
@@ -89,21 +150,6 @@ namespace Unbound.Runtime
                 if (loopBlend.HasValue) settings.loopBlend = loopBlend.Value;
                 AnimationUtility.SetAnimationClipSettings(clip, settings);
             }
-
-            if (AnimationClipFiles.Unwritable(clip) is string unwritableReason)
-                throw new McpError("unsupported_clip_curve", $"Cannot serialize AnimationClip '{path}': {unwritableReason}.");
-
-            EditorUtility.SetDirty(clip);
-            if (save)
-            {
-                if (createdNow) AssetDatabase.SaveAssets();
-                else AssetDatabase.SaveAssetIfDirty(clip);
-            }
-
-            var summary = BuildAnimationClipSummary(clip, path);
-            summary["created"] = createdNow;
-            summary["saved"] = save;
-            return summary;
         }
 
         readonly struct CurveEditRequest
@@ -206,21 +252,25 @@ namespace Unbound.Runtime
                     ?? throw new McpError("invalid_argument", $"Keyframe [{i}] for '{label}' is missing required 'time'.");
                 float value = GetFloat(kEl, "value")
                     ?? throw new McpError("invalid_argument", $"Keyframe [{i}] for '{label}' is missing required 'value'.");
-                if (!float.IsFinite(time) || !float.IsFinite(value))
-                    throw new McpError("invalid_argument", $"Keyframe [{i}] for '{label}' must have finite 'time' and 'value'.");
 
                 float? inTan = GetFloat(kEl, "inTangent");
                 float? outTan = GetFloat(kEl, "outTangent");
                 float? inWeight = GetFloat(kEl, "inWeight");
                 float? outWeight = GetFloat(kEl, "outWeight");
                 string mode = GetString(kEl, "tangentMode") ?? defaultTangentMode;
+                if (!string.IsNullOrEmpty(mode))
+                    ParseTangentMode(mode);
 
                 bool explicitTangents = inTan.HasValue || outTan.HasValue;
                 var kf = new Keyframe(time, value, inTan ?? 0f, outTan ?? 0f);
                 if (inWeight.HasValue) kf.inWeight = inWeight.Value;
                 if (outWeight.HasValue) kf.outWeight = outWeight.Value;
-                if (inWeight.HasValue || outWeight.HasValue)
+                if (inWeight.HasValue && outWeight.HasValue)
                     kf.weightedMode = WeightedMode.Both;
+                else if (inWeight.HasValue)
+                    kf.weightedMode = WeightedMode.In;
+                else if (outWeight.HasValue)
+                    kf.weightedMode = WeightedMode.Out;
 
                 rawKeys.Add((kf, mode, explicitTangents));
             }
@@ -277,12 +327,12 @@ namespace Unbound.Runtime
                         var kf = keys[k];
                         keysArr.Add(new JsonObject
                         {
-                            ["time"] = kf.time,
-                            ["value"] = kf.value,
-                            ["inTangent"] = float.IsFinite(kf.inTangent) ? kf.inTangent : 0f,
-                            ["outTangent"] = float.IsFinite(kf.outTangent) ? kf.outTangent : 0f,
-                            ["inWeight"] = kf.inWeight,
-                            ["outWeight"] = kf.outWeight,
+                            ["time"] = SafeFiniteFloat(kf.time),
+                            ["value"] = SafeFiniteFloat(kf.value),
+                            ["inTangent"] = SafeFiniteFloat(kf.inTangent),
+                            ["outTangent"] = SafeFiniteFloat(kf.outTangent),
+                            ["inWeight"] = SafeFiniteFloat(kf.inWeight),
+                            ["outWeight"] = SafeFiniteFloat(kf.outWeight),
                             ["weightedMode"] = kf.weightedMode.ToString(),
                         });
                     }
@@ -305,10 +355,10 @@ namespace Unbound.Runtime
             {
                 eventsArr.Add(new JsonObject
                 {
-                    ["time"] = ev.time,
+                    ["time"] = SafeFiniteFloat(ev.time),
                     ["functionName"] = ev.functionName ?? "",
                     ["stringParameter"] = ev.stringParameter ?? "",
-                    ["floatParameter"] = ev.floatParameter,
+                    ["floatParameter"] = SafeFiniteFloat(ev.floatParameter),
                     ["intParameter"] = ev.intParameter,
                 });
             }
@@ -318,9 +368,9 @@ namespace Unbound.Runtime
                 ["path"] = path,
                 ["guid"] = AssetDatabase.AssetPathToGUID(path),
                 ["name"] = clip.name ?? "",
-                ["length"] = clip.length,
-                ["frameRate"] = clip.frameRate,
-                ["sampleRate"] = clip.frameRate,
+                ["length"] = SafeFiniteFloat(clip.length),
+                ["frameRate"] = SafeFiniteFloat(clip.frameRate),
+                ["sampleRate"] = SafeFiniteFloat(clip.frameRate),
                 ["loopTime"] = settings.loopTime,
                 ["loopBlend"] = settings.loopBlend,
                 ["legacy"] = clip.legacy,
@@ -329,15 +379,357 @@ namespace Unbound.Runtime
                 {
                     ["loopTime"] = settings.loopTime,
                     ["loopBlend"] = settings.loopBlend,
-                    ["startTime"] = settings.startTime,
-                    ["stopTime"] = settings.stopTime,
-                    ["cycleOffset"] = settings.cycleOffset,
+                    ["startTime"] = SafeFiniteFloat(settings.startTime),
+                    ["stopTime"] = SafeFiniteFloat(settings.stopTime),
+                    ["cycleOffset"] = SafeFiniteFloat(settings.cycleOffset),
                     ["mirror"] = settings.mirror,
                 },
                 ["curveCount"] = curvesArr.Count,
                 ["curves"] = curvesArr,
                 ["events"] = eventsArr,
             };
+        }
+
+        // ── AnimatorController Pre-Validation Plan (guarantees atomic edits with zero partial state) ─
+
+        sealed class ControllerPlanLayer
+        {
+            internal string Name;
+            internal readonly List<string> States = new List<string>();
+            internal readonly Dictionary<string, List<string>> Transitions = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            internal readonly List<string> AnyStateTransitions = new List<string>();
+            internal readonly List<string> EntryTransitions = new List<string>();
+
+            internal ControllerPlanLayer(string name) { Name = name ?? ""; }
+        }
+
+        sealed class ControllerPlan
+        {
+            internal readonly HashSet<string> Parameters = new HashSet<string>(StringComparer.Ordinal);
+            internal readonly List<ControllerPlanLayer> Layers = new List<ControllerPlanLayer>();
+
+            internal static ControllerPlan FromExisting(AnimatorController controller)
+            {
+                var plan = new ControllerPlan();
+                foreach (var p in controller.parameters)
+                    if (!string.IsNullOrEmpty(p.name)) plan.Parameters.Add(p.name);
+                foreach (var l in controller.layers)
+                {
+                    var pl = new ControllerPlanLayer(l.name);
+                    var sm = l.stateMachine;
+                    if (sm != null)
+                    {
+                        foreach (var cs in sm.states)
+                        {
+                            var st = cs.state;
+                            if (st == null) continue;
+                            pl.States.Add(st.name);
+                            var tlist = new List<string>();
+                            foreach (var tr in st.transitions)
+                                if (tr != null) tlist.Add(tr.isExit ? "Exit" : (tr.destinationState?.name ?? ""));
+                            pl.Transitions[st.name] = tlist;
+                        }
+                        foreach (var tr in sm.anyStateTransitions)
+                            if (tr != null) pl.AnyStateTransitions.Add(tr.destinationState?.name ?? "");
+                        foreach (var tr in sm.entryTransitions)
+                            if (tr != null) pl.EntryTransitions.Add(tr.destinationState?.name ?? "");
+                    }
+                    plan.Layers.Add(pl);
+                }
+                return plan;
+            }
+
+            internal int ResolveLayer(JsonElement spec, string controllerName)
+            {
+                if (!TryProp(spec, "layer", out var layerEl) || layerEl.ValueKind == JsonValueKind.Null)
+                {
+                    if (Layers.Count == 0)
+                        throw new McpError("not_found", $"AnimatorController '{controllerName}' has no layers.");
+                    return 0;
+                }
+                if (layerEl.ValueKind == JsonValueKind.Number && layerEl.TryGetInt32(out int idx))
+                {
+                    if (idx < 0 || idx >= Layers.Count)
+                        throw new McpError("not_found", $"Layer index {idx} out of range (0..{Layers.Count - 1}).");
+                    return idx;
+                }
+                if (layerEl.ValueKind == JsonValueKind.String)
+                {
+                    string name = layerEl.GetString() ?? "";
+                    for (int i = 0; i < Layers.Count; i++)
+                        if (string.Equals(Layers[i].Name, name, StringComparison.Ordinal))
+                            return i;
+                    throw new McpError("not_found", $"Layer '{name}' not found on AnimatorController '{controllerName}'.");
+                }
+                throw new McpError("type_mismatch", "'layer' must be a layer index integer or layer name string.");
+            }
+        }
+
+        static void ValidateParameterSpec(JsonElement spec, ControllerPlan plan)
+        {
+            if (spec.ValueKind != JsonValueKind.Object)
+                throw new McpError("type_mismatch", "Parameter specification must be an object.");
+            string name = RequireString(spec, "name");
+            string typeStr = RequireString(spec, "type");
+            if (!Enum.TryParse<AnimatorControllerParameterType>(typeStr, ignoreCase: true, out _))
+                throw new McpError("invalid_argument", $"Unknown parameter type '{typeStr}'. Expected Float, Int, Bool, or Trigger.");
+            _ = GetFloat(spec, "defaultFloat");
+            _ = GetInt(spec, "defaultInt");
+            _ = GetBool(spec, "defaultBool");
+            plan.Parameters.Add(name);
+        }
+
+        static void ValidateLayerSettingsSpec(JsonElement spec)
+        {
+            _ = GetFloat(spec, "defaultWeight");
+            _ = GetBool(spec, "ikPass");
+            if (GetString(spec, "blendingMode") is string bm && !string.IsNullOrEmpty(bm))
+            {
+                if (!Enum.TryParse<AnimatorLayerBlendingMode>(bm, ignoreCase: true, out _))
+                    throw new McpError("invalid_argument", $"Unknown blendingMode '{bm}'. Expected Override or Additive.");
+            }
+        }
+
+        static void ValidateStatePropertiesSpec(JsonElement spec)
+        {
+            if (TryProp(spec, "motionPath", out var motionEl))
+            {
+                if (motionEl.ValueKind == JsonValueKind.Null || (motionEl.ValueKind == JsonValueKind.String && string.IsNullOrEmpty(motionEl.GetString())))
+                {
+                    // Valid clear.
+                }
+                else if (motionEl.ValueKind == JsonValueKind.String)
+                {
+                    string motionPath = ValidateProjectAssetPath(motionEl.GetString(), "motionPath");
+                    if (AssetDatabase.LoadAssetAtPath<Motion>(motionPath) == null)
+                        throw new McpError("not_found", $"AnimationClip/Motion asset '{motionPath}' was not found.");
+                }
+                else
+                {
+                    throw new McpError("type_mismatch", "'motionPath' must be a project-relative asset path string or null.");
+                }
+            }
+            _ = GetFloat(spec, "speed");
+            _ = GetFloat(spec, "cycleOffset");
+            _ = GetBool(spec, "writeDefaultValues");
+            _ = GetBool(spec, "mirror");
+            _ = GetString(spec, "tag");
+            TryGetVector2Or3(spec, "position", out _);
+        }
+
+        static void ValidateTransitionSpec(ControllerPlan plan, ControllerPlanLayer layer, JsonElement spec)
+        {
+            string from = RequireString(spec, "from");
+            string to = RequireString(spec, "to");
+            bool fromAny = string.Equals(from, "AnyState", StringComparison.OrdinalIgnoreCase);
+            bool fromEntry = string.Equals(from, "Entry", StringComparison.OrdinalIgnoreCase);
+            bool toExit = string.Equals(to, "Exit", StringComparison.OrdinalIgnoreCase);
+
+            if (!toExit && !layer.States.Contains(to))
+                throw new McpError("not_found", $"Destination state '{to}' was not found in layer '{layer.Name}'.");
+            if (fromEntry && toExit)
+                throw new McpError("invalid_argument", "Cannot create a transition directly from 'Entry' to 'Exit'.");
+            if (fromAny && toExit)
+                throw new McpError("invalid_argument", "Cannot create an AnyState transition to 'Exit'.");
+            if (!fromAny && !fromEntry && !layer.States.Contains(from))
+                throw new McpError("not_found", $"Source state '{from}' was not found in layer '{layer.Name}'.");
+
+            if (TryProp(spec, "conditions", out var condsEl) && condsEl.ValueKind != JsonValueKind.Null)
+            {
+                if (condsEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "'conditions' must be an array.");
+                foreach (var cEl in condsEl.EnumerateArray())
+                {
+                    if (cEl.ValueKind != JsonValueKind.Object)
+                        throw new McpError("type_mismatch", "Each condition must be an object with 'parameter' and 'mode'.");
+                    string paramName = RequireString(cEl, "parameter");
+                    if (!plan.Parameters.Contains(paramName))
+                        throw new McpError("not_found", $"Transition condition references unknown parameter '{paramName}'. Add the parameter first.");
+                    ParseConditionMode(RequireString(cEl, "mode"));
+                    _ = GetFloat(cEl, "threshold");
+                }
+            }
+
+            _ = GetBool(spec, "solo");
+            _ = GetBool(spec, "mute");
+            _ = GetBool(spec, "hasExitTime");
+            _ = GetFloat(spec, "exitTime");
+            _ = GetFloat(spec, "duration");
+            _ = GetBool(spec, "hasFixedDuration");
+            _ = GetFloat(spec, "offset");
+            _ = GetBool(spec, "canTransitionToSelf");
+
+            string dstLabel = toExit ? "Exit" : to;
+            if (fromEntry) layer.EntryTransitions.Add(dstLabel);
+            else if (fromAny) layer.AnyStateTransitions.Add(dstLabel);
+            else
+            {
+                if (!layer.Transitions.TryGetValue(from, out var tlist))
+                    layer.Transitions[from] = tlist = new List<string>();
+                tlist.Add(dstLabel);
+            }
+        }
+
+        static void ValidateLayerContentSpec(ControllerPlan plan, ControllerPlanLayer layer, JsonElement spec)
+        {
+            if (TryProp(spec, "states", out var statesEl) && statesEl.ValueKind != JsonValueKind.Null)
+            {
+                if (statesEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "'states' must be an array.");
+                foreach (var sEl in statesEl.EnumerateArray())
+                {
+                    if (sEl.ValueKind != JsonValueKind.Object)
+                        throw new McpError("type_mismatch", "Each state specification must be an object.");
+                    string sName = RequireString(sEl, "name");
+                    ValidateStatePropertiesSpec(sEl);
+                    _ = GetBool(sEl, "setDefault");
+                    layer.States.Add(sName);
+                    if (!layer.Transitions.ContainsKey(sName))
+                        layer.Transitions[sName] = new List<string>();
+                }
+            }
+
+            if (GetString(spec, "defaultState") is string defState && !string.IsNullOrEmpty(defState))
+            {
+                if (!layer.States.Contains(defState))
+                    throw new McpError("not_found", $"defaultState '{defState}' was not found in layer '{layer.Name}'.");
+            }
+
+            if (TryProp(spec, "transitions", out var transEl) && transEl.ValueKind != JsonValueKind.Null)
+            {
+                if (transEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "'transitions' must be an array.");
+                foreach (var tEl in transEl.EnumerateArray())
+                {
+                    if (tEl.ValueKind != JsonValueKind.Object)
+                        throw new McpError("type_mismatch", "Each transition specification must be an object.");
+                    ValidateTransitionSpec(plan, layer, tEl);
+                }
+            }
+        }
+
+        static void ValidateControllerOperation(ControllerPlan plan, string controllerName, JsonElement spec)
+        {
+            string op = RequireString(spec, "op").Trim().ToLowerInvariant();
+            switch (op)
+            {
+                case "add_parameter":
+                    ValidateParameterSpec(spec, plan);
+                    break;
+                case "remove_parameter":
+                {
+                    string name = RequireString(spec, "name");
+                    if (!plan.Parameters.Remove(name))
+                        throw new McpError("not_found", $"Parameter '{name}' not found on AnimatorController '{controllerName}'.");
+                    break;
+                }
+                case "add_layer":
+                {
+                    string name = RequireString(spec, "name");
+                    ValidateLayerSettingsSpec(spec);
+                    plan.Layers.Add(new ControllerPlanLayer(name));
+                    break;
+                }
+                case "remove_layer":
+                {
+                    int layerIdx = plan.ResolveLayer(spec, controllerName);
+                    if (plan.Layers.Count <= 1)
+                        throw new McpError("invalid_operation", "Cannot remove the last remaining layer of an AnimatorController.");
+                    plan.Layers.RemoveAt(layerIdx);
+                    break;
+                }
+                case "add_state":
+                {
+                    var layer = plan.Layers[plan.ResolveLayer(spec, controllerName)];
+                    string stateName = RequireString(spec, "name");
+                    ValidateStatePropertiesSpec(spec);
+                    _ = GetBool(spec, "setDefault");
+                    layer.States.Add(stateName);
+                    if (!layer.Transitions.ContainsKey(stateName))
+                        layer.Transitions[stateName] = new List<string>();
+                    break;
+                }
+                case "edit_state":
+                {
+                    var layer = plan.Layers[plan.ResolveLayer(spec, controllerName)];
+                    string stateName = RequireString(spec, "name");
+                    int sIdx = layer.States.IndexOf(stateName);
+                    if (sIdx < 0)
+                        throw new McpError("not_found", $"State '{stateName}' not found in layer.");
+                    ValidateStatePropertiesSpec(spec);
+                    _ = GetBool(spec, "setDefault");
+                    if (GetString(spec, "newName") is string newName && !string.IsNullOrEmpty(newName) && newName != stateName)
+                    {
+                        layer.States[sIdx] = newName;
+                        if (layer.Transitions.TryGetValue(stateName, out var tlist))
+                        {
+                            layer.Transitions.Remove(stateName);
+                            layer.Transitions[newName] = tlist;
+                        }
+                    }
+                    break;
+                }
+                case "remove_state":
+                {
+                    var layer = plan.Layers[plan.ResolveLayer(spec, controllerName)];
+                    string stateName = RequireString(spec, "name");
+                    if (!layer.States.Remove(stateName))
+                        throw new McpError("not_found", $"State '{stateName}' not found in layer.");
+                    layer.Transitions.Remove(stateName);
+                    break;
+                }
+                case "set_default_state":
+                {
+                    var layer = plan.Layers[plan.ResolveLayer(spec, controllerName)];
+                    string stateName = RequireString(spec, "name");
+                    if (!layer.States.Contains(stateName))
+                        throw new McpError("not_found", $"State '{stateName}' not found in layer.");
+                    break;
+                }
+                case "add_transition":
+                {
+                    var layer = plan.Layers[plan.ResolveLayer(spec, controllerName)];
+                    ValidateTransitionSpec(plan, layer, spec);
+                    break;
+                }
+                case "remove_transition":
+                {
+                    var layer = plan.Layers[plan.ResolveLayer(spec, controllerName)];
+                    string from = RequireString(spec, "from");
+                    string to = GetString(spec, "to");
+                    int? index = GetInt(spec, "index");
+                    List<string> list;
+                    if (string.Equals(from, "AnyState", StringComparison.OrdinalIgnoreCase)) list = layer.AnyStateTransitions;
+                    else if (string.Equals(from, "Entry", StringComparison.OrdinalIgnoreCase)) list = layer.EntryTransitions;
+                    else
+                    {
+                        if (!layer.States.Contains(from))
+                            throw new McpError("not_found", $"Source state '{from}' was not found in layer '{layer.Name}'.");
+                        if (!layer.Transitions.TryGetValue(from, out list))
+                            list = new List<string>();
+                    }
+                    if (index.HasValue)
+                    {
+                        if (index.Value < 0 || index.Value >= list.Count)
+                            throw new McpError("not_found", $"Transition index {index.Value} out of range (count {list.Count}) on '{from}'.");
+                        list.RemoveAt(index.Value);
+                    }
+                    else if (!string.IsNullOrEmpty(to))
+                    {
+                        int found = list.FindIndex(d => string.Equals(d, to, StringComparison.OrdinalIgnoreCase));
+                        if (found < 0)
+                            throw new McpError("not_found", $"No transition from '{from}' to '{to}' was found.");
+                        list.RemoveAt(found);
+                    }
+                    else
+                    {
+                        throw new McpError("invalid_argument", "Provide 'to' or 'index' to remove a transition.");
+                    }
+                    break;
+                }
+                default:
+                    throw new McpError("invalid_argument", $"Unknown AnimatorController edit op '{op}'. Expected add_parameter, remove_parameter, add_layer, remove_layer, add_state, edit_state, remove_state, set_default_state, add_transition, or remove_transition.");
+            }
         }
 
         // ── AnimatorController Create / Inspect / Edit ────────────────────────────────────────
@@ -350,24 +742,19 @@ namespace Unbound.Runtime
                 throw new McpError("invalid_argument", "AnimatorController path must end with '.controller'.");
 
             bool overwrite = GetBool(args, "overwrite") ?? false;
-            if (AssetDatabase.AssetPathExists(path))
-            {
-                if (!overwrite)
-                    throw new McpError("already_exists", $"AnimatorController '{path}' already exists. Pass overwrite: true to replace it.");
-                AssetDatabase.DeleteAsset(path);
-            }
+            if (AssetDatabase.AssetPathExists(path) && !overwrite)
+                throw new McpError("already_exists", $"AnimatorController '{path}' already exists. Pass overwrite: true to replace it.");
 
-            EnsureParentFolderExists(path);
-            var controller = AnimatorController.CreateAnimatorControllerAtPath(path);
-            if (controller == null)
-                throw new McpError("save_failed", $"Failed to create AnimatorController at '{path}'.");
+            // Validate the entire controller definition before deleting any existing asset or writing to disk.
+            var plan = new ControllerPlan();
+            plan.Layers.Add(new ControllerPlanLayer("Base Layer"));
 
             if (TryProp(args, "parameters", out var paramsEl) && paramsEl.ValueKind != JsonValueKind.Null)
             {
                 if (paramsEl.ValueKind != JsonValueKind.Array)
                     throw new McpError("type_mismatch", "'parameters' must be an array.");
                 foreach (var pEl in paramsEl.EnumerateArray())
-                    ApplyAddParameter(controller, pEl);
+                    ValidateParameterSpec(pEl, plan);
             }
 
             if (TryProp(args, "layers", out var layersEl) && layersEl.ValueKind != JsonValueKind.Null)
@@ -379,6 +766,46 @@ namespace Unbound.Runtime
                 {
                     if (lEl.ValueKind != JsonValueKind.Object)
                         throw new McpError("type_mismatch", "Each layer specification must be an object.");
+                    string layerName = GetString(lEl, "name", idx == 0 ? "Base Layer" : $"Layer {idx}");
+                    ValidateLayerSettingsSpec(lEl);
+                    ControllerPlanLayer pl;
+                    if (idx == 0)
+                    {
+                        pl = plan.Layers[0];
+                        pl.Name = layerName;
+                    }
+                    else
+                    {
+                        pl = new ControllerPlanLayer(layerName);
+                        plan.Layers.Add(pl);
+                    }
+                    ValidateLayerContentSpec(plan, pl, lEl);
+                    idx++;
+                }
+            }
+
+            ValidateLayerContentSpec(plan, plan.Layers[0], args);
+
+            // All inputs validated cleanly; now create and persist the controller asset.
+            if (overwrite && AssetDatabase.AssetPathExists(path))
+                AssetDatabase.DeleteAsset(path);
+
+            EnsureParentFolderExists(path);
+            var controller = AnimatorController.CreateAnimatorControllerAtPath(path);
+            if (controller == null)
+                throw new McpError("save_failed", $"Failed to create AnimatorController at '{path}'.");
+
+            if (TryProp(args, "parameters", out paramsEl) && paramsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var pEl in paramsEl.EnumerateArray())
+                    ApplyAddParameter(controller, pEl);
+            }
+
+            if (TryProp(args, "layers", out layersEl) && layersEl.ValueKind == JsonValueKind.Array)
+            {
+                int idx = 0;
+                foreach (var lEl in layersEl.EnumerateArray())
+                {
                     string layerName = GetString(lEl, "name", idx == 0 ? "Base Layer" : $"Layer {idx}");
                     if (idx == 0)
                     {
@@ -403,7 +830,6 @@ namespace Unbound.Runtime
                 }
             }
 
-            // Base-layer shorthand fields (`states`, `defaultState`, `transitions`).
             if (controller.layers.Length > 0)
             {
                 var baseSm = controller.layers[0].stateMachine;
@@ -435,9 +861,6 @@ namespace Unbound.Runtime
             if (controller == null)
                 throw new McpError("not_found", $"AnimatorController asset '{path}' was not found.");
 
-            // Adopt controllers loaded from disk so subsequent edits and SaveAssets write cleanly.
-            AssetDatabase.AddsObjectsTo(controller);
-
             var ops = new List<JsonElement>();
             if (TryProp(args, "operations", out var opsEl) && opsEl.ValueKind != JsonValueKind.Null)
             {
@@ -455,6 +878,14 @@ namespace Unbound.Runtime
 
             if (ops.Count == 0)
                 throw new McpError("invalid_argument", "Provide 'operations' array or a single 'op' to edit the AnimatorController.");
+
+            // Pre-validate the entire batch before mutating the live controller so failures leave zero partial changes.
+            var plan = ControllerPlan.FromExisting(controller);
+            for (int i = 0; i < ops.Count; i++)
+                ValidateControllerOperation(plan, controller.name ?? path, ops[i]);
+
+            // Adopt controllers loaded from disk so subsequent edits and SaveAssets write cleanly.
+            AssetDatabase.AddsObjectsTo(controller);
 
             for (int i = 0; i < ops.Count; i++)
                 ApplyControllerOperation(controller, ops[i]);
@@ -520,6 +951,19 @@ namespace Unbound.Runtime
                     if (GetString(spec, "newName") is string newName && !string.IsNullOrEmpty(newName))
                         state.name = newName;
                     ApplyStateProperties(state, spec);
+                    if (TryGetVector2Or3(spec, "position", out var newPos))
+                    {
+                        var childStates = sm.states;
+                        for (int i = 0; i < childStates.Length; i++)
+                        {
+                            if (ReferenceEquals(childStates[i].state, state))
+                            {
+                                childStates[i].position = newPos;
+                                sm.states = childStates;
+                                break;
+                            }
+                        }
+                    }
                     if (GetBool(spec, "setDefault") == true)
                         sm.defaultState = state;
                     break;
@@ -561,8 +1005,6 @@ namespace Unbound.Runtime
 
         static void ApplyAddParameter(AnimatorController controller, JsonElement spec)
         {
-            if (spec.ValueKind != JsonValueKind.Object)
-                throw new McpError("type_mismatch", "Parameter specification must be an object.");
             string name = RequireString(spec, "name");
             string typeStr = RequireString(spec, "type");
             if (!Enum.TryParse<AnimatorControllerParameterType>(typeStr, ignoreCase: true, out var paramType))
@@ -607,16 +1049,10 @@ namespace Unbound.Runtime
 
         static void ApplyLayerContentSpec(AnimatorController controller, AnimatorStateMachine sm, JsonElement spec)
         {
-            if (TryProp(spec, "states", out var statesEl) && statesEl.ValueKind != JsonValueKind.Null)
+            if (TryProp(spec, "states", out var statesEl) && statesEl.ValueKind == JsonValueKind.Array)
             {
-                if (statesEl.ValueKind != JsonValueKind.Array)
-                    throw new McpError("type_mismatch", "'states' must be an array.");
                 foreach (var sEl in statesEl.EnumerateArray())
-                {
-                    if (sEl.ValueKind != JsonValueKind.Object)
-                        throw new McpError("type_mismatch", "Each state specification must be an object.");
                     ApplyAddState(sm, sEl);
-                }
             }
 
             if (GetString(spec, "defaultState") is string defState && !string.IsNullOrEmpty(defState))
@@ -626,29 +1062,19 @@ namespace Unbound.Runtime
                 sm.defaultState = found;
             }
 
-            if (TryProp(spec, "transitions", out var transEl) && transEl.ValueKind != JsonValueKind.Null)
+            if (TryProp(spec, "transitions", out var transEl) && transEl.ValueKind == JsonValueKind.Array)
             {
-                if (transEl.ValueKind != JsonValueKind.Array)
-                    throw new McpError("type_mismatch", "'transitions' must be an array.");
                 foreach (var tEl in transEl.EnumerateArray())
-                {
-                    if (tEl.ValueKind != JsonValueKind.Object)
-                        throw new McpError("type_mismatch", "Each transition specification must be an object.");
                     ApplyAddTransition(controller, sm, tEl);
-                }
             }
         }
 
         static AnimatorState ApplyAddState(AnimatorStateMachine sm, JsonElement spec)
         {
             string name = RequireString(spec, "name");
-            AnimatorState state;
-            if (GetVector3(spec, "position") is Vector3 pos3)
-                state = sm.AddState(name, pos3);
-            else if (GetVector2(spec, "position") is Vector2 pos2)
-                state = sm.AddState(name, new Vector3(pos2.x, pos2.y, 0f));
-            else
-                state = sm.AddState(name);
+            AnimatorState state = TryGetVector2Or3(spec, "position", out var pos)
+                ? sm.AddState(name, pos)
+                : sm.AddState(name);
 
             ApplyStateProperties(state, spec);
             if (GetBool(spec, "setDefault") == true)
@@ -719,14 +1145,10 @@ namespace Unbound.Runtime
             }
 
             int conditionCount = 0;
-            if (TryProp(spec, "conditions", out var condsEl) && condsEl.ValueKind != JsonValueKind.Null)
+            if (TryProp(spec, "conditions", out var condsEl) && condsEl.ValueKind == JsonValueKind.Array)
             {
-                if (condsEl.ValueKind != JsonValueKind.Array)
-                    throw new McpError("type_mismatch", "'conditions' must be an array.");
                 foreach (var cEl in condsEl.EnumerateArray())
                 {
-                    if (cEl.ValueKind != JsonValueKind.Object)
-                        throw new McpError("type_mismatch", "Each condition must be an object with 'parameter' and 'mode'.");
                     string paramName = RequireString(cEl, "parameter");
                     if (!controller.HasParameter(paramName))
                         throw new McpError("not_found", $"Transition condition references unknown parameter '{paramName}'. Add the parameter first.");
@@ -874,7 +1296,7 @@ namespace Unbound.Runtime
                 {
                     ["name"] = p.name ?? "",
                     ["type"] = p.type.ToString(),
-                    ["defaultFloat"] = p.defaultFloat,
+                    ["defaultFloat"] = SafeFiniteFloat(p.defaultFloat),
                     ["defaultInt"] = p.defaultInt,
                     ["defaultBool"] = p.defaultBool,
                 });
@@ -906,8 +1328,8 @@ namespace Unbound.Runtime
                             ["name"] = st.name ?? "",
                             ["motionPath"] = string.IsNullOrEmpty(motionPath) ? null : motionPath,
                             ["motionName"] = st.motion != null ? (st.motion.name ?? "") : null,
-                            ["speed"] = st.speed,
-                            ["cycleOffset"] = st.cycleOffset,
+                            ["speed"] = SafeFiniteFloat(st.speed),
+                            ["cycleOffset"] = SafeFiniteFloat(st.cycleOffset),
                             ["writeDefaultValues"] = st.writeDefaultValues,
                             ["mirror"] = st.mirror,
                             ["tag"] = st.tag ?? "",
@@ -925,7 +1347,7 @@ namespace Unbound.Runtime
                 {
                     ["index"] = li,
                     ["name"] = layer.name ?? "",
-                    ["defaultWeight"] = layer.defaultWeight,
+                    ["defaultWeight"] = SafeFiniteFloat(layer.defaultWeight),
                     ["blendingMode"] = layer.blendingMode.ToString(),
                     ["ikPass"] = layer.iKPass,
                     ["syncedLayerIndex"] = layer.syncedLayerIndex,
@@ -957,7 +1379,7 @@ namespace Unbound.Runtime
                 {
                     ["parameter"] = c.parameter ?? "",
                     ["mode"] = c.mode.ToString(),
-                    ["threshold"] = c.threshold,
+                    ["threshold"] = SafeFiniteFloat(c.threshold),
                 });
             }
 
@@ -973,10 +1395,10 @@ namespace Unbound.Runtime
             if (tr is AnimatorStateTransition st)
             {
                 obj["hasExitTime"] = st.hasExitTime;
-                obj["exitTime"] = st.exitTime;
-                obj["duration"] = st.duration;
+                obj["exitTime"] = SafeFiniteFloat(st.exitTime);
+                obj["duration"] = SafeFiniteFloat(st.duration);
                 obj["hasFixedDuration"] = st.hasFixedDuration;
-                obj["offset"] = st.offset;
+                obj["offset"] = SafeFiniteFloat(st.offset);
                 obj["canTransitionToSelf"] = st.canTransitionToSelf;
             }
             return obj;
