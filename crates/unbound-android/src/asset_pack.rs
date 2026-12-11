@@ -116,6 +116,8 @@ pub struct PackedTextureMeta {
     pub readable: bool,
     #[serde(default)]
     pub alpha_is_transparency: bool,
+    #[serde(default)]
+    pub is_cubemap: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sprites: Vec<PackedSpriteMeta>,
 }

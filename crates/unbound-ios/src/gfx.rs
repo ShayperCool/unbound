@@ -30,6 +30,9 @@ pub const DRAW_MODE_TMP_SDF: u32 = 2;
 pub const DRAW_MODE_ALPHA_FONT: u32 = 3;
 pub const DRAW_MODE_PREMUL_2D: u32 = 4;
 pub const DRAW_MODE_PACKED_UI: u32 = 5;
+pub const DRAW_MODE_SKYBOX_PROCEDURAL: u32 = 6;
+pub const DRAW_MODE_SKYBOX_6SIDED: u32 = 7;
+pub const DRAW_MODE_SKYBOX_PANORAMIC: u32 = 8;
 
 /// Packed 64-bit GPU render pipeline + stencil state bit layout shared with `Unbound.IosHost`.
 pub mod draw_state {

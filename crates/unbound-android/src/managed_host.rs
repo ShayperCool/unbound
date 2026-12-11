@@ -145,6 +145,9 @@ pub const DRAW_MODE_TMP_SDF: u32 = 2;
 pub const DRAW_MODE_ALPHA_FONT: u32 = 3;
 pub const DRAW_MODE_PREMUL_2D: u32 = 4;
 pub const DRAW_MODE_PACKED_UI: u32 = 5;
+pub const DRAW_MODE_SKYBOX_PROCEDURAL: u32 = 6;
+pub const DRAW_MODE_SKYBOX_6SIDED: u32 = 7;
+pub const DRAW_MODE_SKYBOX_PANORAMIC: u32 = 8;
 
 /// Packed GPU pipeline state bit layout for `DrawCmd::state_flags`.
 /// Shared with `managed/Unbound.AndroidHost/AndroidEntry.cs`.
@@ -1338,6 +1341,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
         });
     }
 
+    let is_cubemap = meta.map(|m| m.is_cubemap).unwrap_or(false);
     unsafe {
         *out_info = ImportedTextureInfo {
             width: width as i32,
@@ -1351,7 +1355,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             readable: i32::from(readable),
             sprite_count,
             format: if srgb { 0 } else { 1 },
-            dimension: 2,
+            dimension: if is_cubemap { 4 } else { 2 },
             wrap_w,
             texture_format,
             usage_mode: 0,

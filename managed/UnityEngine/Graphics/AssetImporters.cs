@@ -342,7 +342,8 @@ namespace Unbound.Runtime
                 made = cube;
                 var cubeFile = new LoadedFile { MainObject = cube };
                 cubeFile.Objects[CubemapFileId] = cube;
-                UnityEditor.AssetPostprocessing.PostprocessCubemap(info.Path, cube);
+                if (!ProjectInfo.IsAndroidPlayer)
+                    UnityEditor.AssetPostprocessing.PostprocessCubemap(info.Path, cube);
                 return cubeFile;
             }
             if (imported.Dimension == 5 || imported.Dimension == 3)
