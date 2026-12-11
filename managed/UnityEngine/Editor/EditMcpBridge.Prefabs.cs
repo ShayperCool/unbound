@@ -49,6 +49,7 @@ namespace Unbound.Runtime
             if (prefabAsset == null)
                 throw new McpError("not_found", $"Prefab asset not found at '{assetPath}'.");
 
+            string name = GetString(args, "name");
             string parentId = GetString(args, "parentId");
             string sceneArg = GetString(args, "scene");
             GameObject parentGo = !string.IsNullOrEmpty(parentId) ? RequireGameObject(parentId, "parentId") : null;
@@ -63,6 +64,11 @@ namespace Unbound.Runtime
             if (instObj is not GameObject instGo)
                 throw new McpError("invalid_operation", $"Failed to instantiate prefab '{assetPath}'.");
 
+            if (!string.IsNullOrEmpty(name))
+            {
+                instGo.name = name;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(instGo);
+            }
             ApplyOptionalTransform(instGo.transform, args, localByDefault: parentGo != null);
             Undo.RegisterCreatedObjectUndo(instGo, $"Instantiate {prefabAsset.name}");
             EndToolUndo(undoGroup);

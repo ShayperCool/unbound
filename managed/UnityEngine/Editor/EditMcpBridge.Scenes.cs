@@ -67,7 +67,7 @@ namespace Unbound.Runtime
                         "Cannot save untitled dirty scenes without a path. Call scene_save_as first or pass discard: true.");
                 }
                 if (!EditorSceneManager.SaveOpenScenes())
-                    throw new McpError("save_failed", "Failed to save one or more dirty scenes before closing.");
+                    throw new McpError("save_failed", SceneFiles.LastWriteError ?? "Failed to save one or more dirty scenes before closing.");
                 AssetDatabase.SaveAssets();
             }
 
@@ -113,8 +113,16 @@ namespace Unbound.Runtime
                 EditorSession.PlayModeOptionsOverride = opts;
             }
 
-            EditorApplication.EnterPlaymode();
-            EditorSession.ApplyRequest();
+            try
+            {
+                EditorApplication.EnterPlaymode();
+                EditorSession.ApplyRequest();
+            }
+            catch (InvalidOperationException ex)
+            {
+                EditorSession.PlayModeOptionsOverride = null;
+                throw new McpError("snapshot_failed", $"Could not enter Play mode because snapshotting open scenes failed (Edit scene was left untouched): {ex.Message}");
+            }
             return new JsonObject
             {
                 ["isPlaying"] = EditorSession.IsPlaying,
@@ -253,7 +261,7 @@ namespace Unbound.Runtime
             var scene = new Scene(data.Handle);
             bool ok = EditorSceneManager.SaveScene(scene, dstPath, saveAsCopy: false);
             if (!ok)
-                throw new McpError("save_failed", $"Failed to save scene '{data.Name}'.");
+                throw new McpError("save_failed", SceneFiles.LastWriteError ?? $"Failed to save scene '{data.Name}'.");
             return SceneInfoJson(scene);
         }
 
@@ -266,7 +274,7 @@ namespace Unbound.Runtime
             var scene = new Scene(data.Handle);
             bool ok = EditorSceneManager.SaveScene(scene, dstPath, saveAsCopy);
             if (!ok)
-                throw new McpError("save_failed", $"Failed to save scene as '{dstPath}'.");
+                throw new McpError("save_failed", SceneFiles.LastWriteError ?? $"Failed to save scene as '{dstPath}'.");
             return SceneInfoJson(scene);
         }
 
@@ -279,7 +287,7 @@ namespace Unbound.Runtime
                     throw new McpError("invalid_argument", "Cannot save_all while an untitled scene is dirty. Call scene_save_as first.");
             }
             bool ok = EditorSceneManager.SaveOpenScenes();
-            if (!ok) throw new McpError("save_failed", "Failed to save all open scenes.");
+            if (!ok) throw new McpError("save_failed", SceneFiles.LastWriteError ?? "Failed to save all open scenes.");
             return new JsonObject
             {
                 ["saved"] = true,

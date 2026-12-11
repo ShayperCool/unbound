@@ -85,6 +85,7 @@ namespace Unbound.Runtime
                             throw new McpError("type_mismatch", "Each build scene entry must be a path string or {path, enabled?}.");
                         }
                     }
+                    EnsureEditorBuildSettingsExists();
                     EditorBuildSettings.scenes = scenes.ToArray();
                     SettingsAssets.Save();
                     return new JsonObject { ["buildScenes"] = BuildScenesJson() };
@@ -271,6 +272,26 @@ namespace Unbound.Runtime
                 ["enterPlayModeOptions"] = EditorSettings.enterPlayModeOptions.ToString(),
                 ["enterPlayModeOptionsValue"] = (int)EditorSettings.enterPlayModeOptions,
             };
+        }
+
+        static void EnsureEditorBuildSettingsExists()
+        {
+            if (string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            var dir = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
+            var path = System.IO.Path.Combine(dir, "EditorBuildSettings.asset");
+            if (System.IO.File.Exists(path)) return;
+            System.IO.Directory.CreateDirectory(dir);
+            const string content =
+                "%YAML 1.1\n" +
+                "%TAG !u! tag:unity3d.com,2011:\n" +
+                "--- !u!1045 &1\n" +
+                "EditorBuildSettings:\n" +
+                "  m_ObjectHideFlags: 0\n" +
+                "  serializedVersion: 2\n" +
+                "  m_Scenes: []\n" +
+                "  m_configObjects: {}\n" +
+                "  m_UseUCBPForAssetBundles: 0\n";
+            System.IO.File.WriteAllText(path, content);
         }
 
         static void EnsureTagManagerExists()

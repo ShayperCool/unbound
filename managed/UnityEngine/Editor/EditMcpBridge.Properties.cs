@@ -200,8 +200,24 @@ namespace Unbound.Runtime
         static JsonNode SerializeObjectReference(Object obj)
         {
             if (obj == null || obj.m_Destroyed) return null;
-            string assetPath = AssetDatabase.GetAssetPath(obj);
-            string guid = !string.IsNullOrEmpty(assetPath) ? AssetDatabase.AssetPathToGUID(assetPath) : null;
+            string assetPath = null;
+            string guid = null;
+            if (AssetDatabaseRuntime.TryGetLocation(obj, out var locGuid, out _))
+            {
+                guid = locGuid;
+                try { assetPath = AssetDatabase.GetAssetPath(obj); }
+                catch { }
+            }
+            else if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            {
+                try
+                {
+                    assetPath = AssetDatabase.GetAssetPath(obj);
+                    if (!string.IsNullOrEmpty(assetPath))
+                        guid = AssetDatabase.AssetPathToGUID(assetPath);
+                }
+                catch { }
+            }
             return new JsonObject
             {
                 ["id"] = MakeHandle(obj),

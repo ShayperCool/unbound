@@ -405,6 +405,28 @@ def verify_png_not_all_black(png_path: Path) -> None:
     assert nonzero > 100, f"Screenshot {png_path} appears blank/black (nonzero bytes={nonzero})"
 
 
+def verify_png_not_uniform(png_path: Path) -> None:
+    """Checks that a PNG contains visual variation (not a single uniform clear color)."""
+    import zlib
+
+    raw = png_path.read_bytes()
+    pos = 8
+    idat = bytearray()
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        cdata = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            break
+    pixels = zlib.decompress(bytes(idat))
+    # Sample byte values across scanlines; a uniform solid clear has at most ~5 distinct byte values.
+    distinct = len(set(pixels[::17]))
+    assert distinct >= 8, f"Screenshot {png_path} appears to be a uniform solid color (distinct sampled bytes={distinct})"
+
+
 def check_no_project_pollution(project_dir: Path) -> None:
     for root_name in ("Assets", "Packages", "ProjectSettings"):
         root = project_dir / root_name
@@ -569,8 +591,21 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert trav_err["code"] == "invalid_argument", f"Expected invalid_argument on traversal, got {trav_err}"
         assert not (project_dir.parent / "escaped_file.txt").exists()
 
+        # Material shader property shortcut (`_Color`) + persisted EditorBuildSettings.asset
+        mat_set = client.call_tool(
+            "asset_property_set",
+            {"path": "Assets/Materials/TestMat.mat", "propertyPath": "_Color", "value": [0.9, 0.2, 0.1, 1.0], "save": True},
+        )
+        assert mat_set["applied"] is True and abs(mat_set["value"][0] - 0.9) < 1e-3
+        mat_get = client.call_tool("asset_property_get", {"path": "Assets/Materials/TestMat.mat", "propertyPath": "_Color"})
+        assert abs(mat_get["value"][0] - 0.9) < 1e-3
+
         # Project Settings
         client.call_tool("project_settings_set", {"section": "buildScenes", "values": [{"path": "Assets/Scenes/Main.unity", "enabled": True}]})
+        eb_path = project_dir / "ProjectSettings/EditorBuildSettings.asset"
+        assert eb_path.exists() and "Assets/Scenes/Main.unity" in eb_path.read_text(encoding="utf-8"), (
+            "project_settings_set(buildScenes) must persist ProjectSettings/EditorBuildSettings.asset on disk"
+        )
         client.call_tool("project_settings_set", {"section": "tags", "values": {"add": ["McpHero"]}})
         client.call_tool("project_settings_set", {"section": "layers", "values": {"8": "McpActors"}})
         client.call_tool(
@@ -730,8 +765,26 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         unpacked = client.call_tool("prefab_unpack", {"id": inst["id"], "mode": "OutermostRoot"})
         assert unpacked["prefab"]["isPrefabInstance"] is False
 
+        # Instantiate a second named prefab instance that stays linked across Play/Stop!
+        linked_inst = client.call_tool(
+            "prefab_instantiate",
+            {"assetPath": "Assets/Prefabs/Hero.prefab", "name": "LinkedHeroInst", "position": [3, 1, 0]},
+        )
+        assert linked_inst["name"] == "LinkedHeroInst" and linked_inst["prefab"]["isPrefabInstance"] is True
+
+        # Add a ScreenSpaceOverlay Canvas + CanvasRenderer to confirm UI scenes save cleanly!
+        ui_canvas = client.call_tool("gameobject_create", {"name": "HudCanvas"})
+        c_comp = client.call_tool("component_add", {"gameObjectId": ui_canvas["id"], "type": "Canvas"})
+        client.call_tool("component_add", {"gameObjectId": ui_canvas["id"], "type": "CanvasRenderer"})
+        client.call_tool("property_set", {"targetId": c_comp["id"], "propertyPath": "m_SortingOrder", "value": 5})
+
         # Save scene cleanly before screenshot & Play tests
         client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
+        # Confirm primitive mesh serialized with built-in Cube fileID 10202 (never {fileID: 0})!
+        saved_scene_yaml = (project_dir / "Assets/Scenes/Main.unity").read_text(encoding="utf-8")
+        assert "fileID: 10202, guid: 0000000000000000e000000000000000, type: 0" in saved_scene_yaml, (
+            "Expected built-in Cube mesh reference in saved scene YAML"
+        )
 
         # ── Section 7: Editor Camera, Selection, Tool Hotkeys, Picking & Gizmo Screenshot ──
         print("[6/10] Testing Section 7 (Editor Camera, Selection, Picking, 3D Gizmos, Headless Screenshots)...")
@@ -839,9 +892,11 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         stale_play_err = client.call_tool("transform_get", {"id": marker_edit_id}, expect_error=True)
         assert stale_play_err["code"] == "stale_object_handle"
 
-        # Verify UnsavedPrePlayMarker is alive inside Play mode!
+        # Verify UnsavedPrePlayMarker AND LinkedHeroInst (PrefabInstance) are alive inside Play mode!
         play_found = client.call_tool("scene_find", {"name": "UnsavedPrePlayMarker", "matchMode": "exact"})
         assert play_found["total"] == 1
+        play_prefab = client.call_tool("scene_find", {"name": "LinkedHeroInst", "matchMode": "exact"})
+        assert play_prefab["total"] == 1, f"PrefabInstance lost on play_enter: {play_prefab}"
 
         # Inject Space key press & wait for C# MonoBehaviour.Update() log!
         client.call_tool("input_key", {"action": "press", "key": "Space", "holdFrames": 2})
@@ -873,6 +928,20 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert restored_marker["total"] == 1
         restored_tr = client.call_tool("transform_get", {"id": restored_marker["results"][0]["id"]})
         assert abs(restored_tr["position"][0] - 7.5) < 1e-3, f"Pre-Play position not restored: {restored_tr}"
+        restored_prefab = client.call_tool("scene_find", {"name": "LinkedHeroInst", "matchMode": "exact"})
+        assert restored_prefab["total"] == 1, f"PrefabInstance lost on play_stop: {restored_prefab}"
+
+        # Regression: editor_camera screenshot followed by game_view screenshot AFTER play_stop must NOT be blank!
+        ec_after = client.call_tool("screenshot", {"source": "editor_camera", "width": 320, "height": 180})
+        verify_png(ec_after["image"]["data"], 320, 180)
+        gv_after_path = scratch_out / "game_view_after_play_stop.png"
+        gv_after = client.call_tool(
+            "screenshot",
+            {"source": "game_view", "width": 320, "height": 180, "savePath": str(gv_after_path)},
+        )
+        verify_png(gv_after["image"]["data"], 320, 180)
+        verify_png_not_all_black(gv_after_path)
+        verify_png_not_uniform(gv_after_path)
         check_no_project_pollution(project_dir)
 
         # ── Section 8: Console, In-Process Script Compile + Domain Reload, Menus, Invoke, Tests ──

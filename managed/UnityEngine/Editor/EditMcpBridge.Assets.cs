@@ -207,6 +207,9 @@ namespace Unbound.Runtime
                         ["kind"] = "folder",
                         ["path"] = path,
                         ["guid"] = guid,
+                        ["isFolder"] = true,
+                        ["shortType"] = "DefaultAsset",
+                        ["type"] = "UnityEditor.DefaultAsset",
                     };
                 }
                 case "material":
@@ -340,7 +343,16 @@ namespace Unbound.Runtime
             var asset = AssetDatabase.LoadMainAssetAtPath(path);
             if (asset == null)
                 throw new McpError("not_found", $"Could not load asset at '{path}'.");
-            return ReadSerializedProperties(asset, GetString(args, "propertyPath"));
+            string propPath = GetString(args, "propertyPath");
+            if (asset is Material mat && !string.IsNullOrEmpty(propPath) && TryReadMaterialShaderProperty(mat, propPath, out var shaderPropNode))
+            {
+                shaderPropNode["assetPath"] = path;
+                return shaderPropNode;
+            }
+            var res = ReadSerializedProperties(asset, propPath);
+            if (asset is Material matAll && string.IsNullOrEmpty(propPath))
+                res["shaderProperties"] = ReadMaterialShaderSummary(matAll);
+            return res;
         }
 
         static JsonNode HandleAssetPropertySet(JsonElement args)
@@ -354,13 +366,134 @@ namespace Unbound.Runtime
             if (!TryProp(args, "value", out var valEl))
                 throw new McpError("invalid_argument", "Missing required parameter 'value'.");
 
-            var result = WriteSerializedProperty(asset, propPath, valEl, withUndo: true);
+            JsonObject result;
+            if (asset is Material mat && TryWriteMaterialShaderProperty(mat, propPath, valEl, out var matRes))
+            {
+                result = matRes;
+            }
+            else
+            {
+                result = WriteSerializedProperty(asset, propPath, valEl, withUndo: true);
+            }
             EditorUtility.SetDirty(asset);
             bool save = GetBool(args, "save") ?? true;
             if (save) AssetDatabase.SaveAssetIfDirty(asset);
             result["assetPath"] = path;
             result["saved"] = save;
             return result;
+        }
+
+        static JsonObject ReadMaterialShaderSummary(Material mat)
+        {
+            var summary = new JsonObject();
+            var shader = mat.shader;
+            if (shader != null)
+            {
+                int count = shader.GetPropertyCount();
+                for (int i = 0; i < count; i++)
+                {
+                    string name = shader.GetPropertyName(i);
+                    var pt = shader.GetPropertyType(i);
+                    JsonNode val = pt switch
+                    {
+                        UnityEngine.Rendering.ShaderPropertyType.Color => ToJson(mat.GetColor(name)),
+                        UnityEngine.Rendering.ShaderPropertyType.Vector => ToJson(mat.GetVector(name)),
+                        UnityEngine.Rendering.ShaderPropertyType.Float or UnityEngine.Rendering.ShaderPropertyType.Range => JsonValue.Create(mat.GetFloat(name)),
+                        UnityEngine.Rendering.ShaderPropertyType.Int => JsonValue.Create(mat.GetInteger(name)),
+                        UnityEngine.Rendering.ShaderPropertyType.Texture => SerializeObjectReference(mat.GetTexture(name)),
+                        _ => null,
+                    };
+                    summary[name] = new JsonObject
+                    {
+                        ["type"] = pt.ToString(),
+                        ["value"] = val,
+                    };
+                }
+            }
+            return summary;
+        }
+
+        static bool TryFindMaterialShaderPropertyType(Material mat, string propName, out UnityEngine.Rendering.ShaderPropertyType propType)
+        {
+            propType = default;
+            if (mat == null || string.IsNullOrEmpty(propName) || propName.Contains('.')) return false;
+            var shader = mat.shader;
+            if (shader != null)
+            {
+                int idx = shader.FindPropertyIndex(propName);
+                if (idx >= 0)
+                {
+                    propType = shader.GetPropertyType(idx);
+                    return true;
+                }
+            }
+            if (mat.HasProperty(propName))
+            {
+                if (mat.HasColor(propName)) { propType = UnityEngine.Rendering.ShaderPropertyType.Color; return true; }
+                if (mat.HasFloat(propName)) { propType = UnityEngine.Rendering.ShaderPropertyType.Float; return true; }
+                if (mat.HasVector(propName)) { propType = UnityEngine.Rendering.ShaderPropertyType.Vector; return true; }
+                if (mat.HasTexture(propName)) { propType = UnityEngine.Rendering.ShaderPropertyType.Texture; return true; }
+                if (mat.HasInteger(propName)) { propType = UnityEngine.Rendering.ShaderPropertyType.Int; return true; }
+            }
+            return false;
+        }
+
+        static bool TryReadMaterialShaderProperty(Material mat, string propName, out JsonObject result)
+        {
+            result = null;
+            if (!TryFindMaterialShaderPropertyType(mat, propName, out var pt)) return false;
+            JsonNode val = pt switch
+            {
+                UnityEngine.Rendering.ShaderPropertyType.Color => ToJson(mat.GetColor(propName)),
+                UnityEngine.Rendering.ShaderPropertyType.Vector => ToJson(mat.GetVector(propName)),
+                UnityEngine.Rendering.ShaderPropertyType.Float or UnityEngine.Rendering.ShaderPropertyType.Range => JsonValue.Create(mat.GetFloat(propName)),
+                UnityEngine.Rendering.ShaderPropertyType.Int => JsonValue.Create(mat.GetInteger(propName)),
+                UnityEngine.Rendering.ShaderPropertyType.Texture => SerializeObjectReference(mat.GetTexture(propName)),
+                _ => null,
+            };
+            result = new JsonObject
+            {
+                ["targetId"] = MakeHandle(mat),
+                ["targetType"] = mat.GetType().FullName ?? nameof(Material),
+                ["propertyPath"] = propName,
+                ["propertyType"] = pt.ToString(),
+                ["value"] = val,
+            };
+            return true;
+        }
+
+        static bool TryWriteMaterialShaderProperty(Material mat, string propName, JsonElement valEl, out JsonObject result)
+        {
+            result = null;
+            if (!TryFindMaterialShaderPropertyType(mat, propName, out var pt)) return false;
+            Undo.RecordObject(mat, $"Set Material {propName}");
+            switch (pt)
+            {
+                case UnityEngine.Rendering.ShaderPropertyType.Color:
+                    mat.SetColor(propName, ParseColor(valEl, propName));
+                    break;
+                case UnityEngine.Rendering.ShaderPropertyType.Vector:
+                    mat.SetVector(propName, ParseVector4(valEl, propName));
+                    break;
+                case UnityEngine.Rendering.ShaderPropertyType.Float:
+                case UnityEngine.Rendering.ShaderPropertyType.Range:
+                    mat.SetFloat(propName, ReadFloat(valEl, propName));
+                    break;
+                case UnityEngine.Rendering.ShaderPropertyType.Int:
+                    mat.SetInteger(propName, ReadInt(valEl, propName));
+                    break;
+                case UnityEngine.Rendering.ShaderPropertyType.Texture:
+                    var obj = ResolveObjectReferenceValue(valEl, propName);
+                    if (obj != null && obj is not Texture)
+                        throw new McpError("type_mismatch", $"Material texture property '{propName}' requires a Texture asset, got {obj.GetType().Name}.");
+                    mat.SetTexture(propName, obj as Texture);
+                    break;
+                default:
+                    return false;
+            }
+            TryReadMaterialShaderProperty(mat, propName, out result);
+            result["applied"] = true;
+            return true;
         }
 
         static JsonNode HandleImporterGet(JsonElement args)

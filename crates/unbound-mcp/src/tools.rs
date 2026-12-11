@@ -486,6 +486,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             "Instantiates a prefab asset into a scene while preserving prefab linkage.",
             json!({
                 "assetPath": { "type": "string", "description": "Prefab asset path (e.g. 'Assets/Prefabs/Hero.prefab')." },
+                "name": { "type": "string", "description": "Optional name override for the instantiated prefab root." },
                 "parentId": { "type": "string", "description": "Optional parent GameObject handle." },
                 "scene": { "type": "string", "description": "Optional target scene when parentId is omitted." },
                 "position": vec3_schema(),
