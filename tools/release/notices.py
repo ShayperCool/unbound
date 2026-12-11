@@ -144,7 +144,7 @@ def fetched_native_dir(directory):
     if not source_script.is_file():
         return None
     out = subprocess.run([sys.executable, '-B', source_script], check=True,
-                         capture_output=True, text=True, cwd=ROOT).stdout.strip()
+                         capture_output=True, text=True, encoding='utf-8', cwd=ROOT).stdout.strip()
     if not out or not Path(out).is_dir():
         sys.exit(f'notices: {source_script} did not print a directory: {out!r}')
     return Path(out)
@@ -216,11 +216,11 @@ def ported_section():
                       '`UnityEngine.CoreModule.dll`), `crates/`, or `data/` '
                       '(linked into `bin/unbound`).')
     tracked = subprocess.run(['git', 'ls-files', 'managed', 'crates', 'data'], check=True,
-                             capture_output=True, text=True, cwd=ROOT).stdout.splitlines()
+                             capture_output=True, text=True, encoding='utf-8', cwd=ROOT).stdout.splitlines()
     by_directory = {}
     for path in tracked:
         if LICENSE_NAME.search(Path(path).name) and Path(path).suffix.lower() not in NOT_TEXT:
-            by_directory.setdefault(str(Path(path).parent), []).append(ROOT / path)
+            by_directory.setdefault(Path(path).parent.as_posix(), []).append(ROOT / path)
     for directory, files in sorted(by_directory.items()):
         section.add(directory, None, [read_text(f) for f in sorted(files)])
     for name, path, first, last, mit_holder in IN_FILE_NOTICES:
@@ -234,14 +234,14 @@ def ported_section():
 
 def host_triple():
     out = subprocess.run(['rustc', '-vV'], check=True, capture_output=True, text=True,
-                         cwd=ROOT).stdout
+                         encoding='utf-8', cwd=ROOT).stdout
     return next(line.split(': ', 1)[1] for line in out.splitlines() if line.startswith('host: '))
 
 
 def rust_section(triple):
     metadata = json.loads(subprocess.run(
         ['cargo', 'metadata', '--format-version', '1', '--locked', '--filter-platform', triple],
-        check=True, capture_output=True, text=True, cwd=ROOT).stdout)
+        check=True, capture_output=True, text=True, encoding='utf-8', cwd=ROOT).stdout)
     packages = {p['id']: p for p in metadata['packages']}
     nodes = {n['id']: n for n in metadata['resolve']['nodes']}
     root = next(p['id'] for p in metadata['packages']
@@ -278,7 +278,7 @@ def nuget_section():
     assets = ROOT / 'target/managed-build/obj/Unbound.Host/project.assets.json'
     if not assets.is_file():
         sys.exit(f'notices: {assets} is missing; build the managed engine first')
-    data = json.loads(assets.read_text())
+    data = json.loads(assets.read_text(encoding='utf-8'))
     folders = list(data['packageFolders'])
     section = Section('.NET packages', 'Copied into `managed/` from NuGet.')
     for key, library in sorted(data['libraries'].items()):
@@ -320,7 +320,7 @@ def main():
     header = ('# Third-party notices\n\nUnbound itself is licensed under the MIT License '
               '(`LICENSE`). This archive also contains the following third-party software, '
               'each under its own license.\n')
-    args.out.write_text(header + '\n' + '\n'.join(s.render() for s in sections))
+    args.out.write_text(header + '\n' + '\n'.join(s.render() for s in sections), encoding='utf-8')
     print(f'notices: {sum(len(s.components) for s in sections)} components -> {args.out}')
 
 
