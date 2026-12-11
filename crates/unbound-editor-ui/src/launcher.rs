@@ -58,14 +58,6 @@ impl ProjectTemplate {
         }
     }
 
-    pub const fn badge(self) -> &'static str {
-        match self {
-            Self::ThreeDBuiltIn | Self::TwoDBuiltIn => "Built-in",
-            Self::ThreeDUrp | Self::TwoDUrp => "URP",
-            Self::Empty => "Empty",
-        }
-    }
-
     pub const fn description(self) -> &'static str {
         match self {
             Self::ThreeDBuiltIn => {
@@ -1960,7 +1952,7 @@ impl LauncherState {
 
                 // Responsive template cards grid strictly inside avail_w (zero right-edge clipping)
                 ui.label(
-                    RichText::new("TEMPLATE")
+                    RichText::new("Template")
                         .size(11.0)
                         .strong()
                         .color(theme.text_3),
@@ -1978,7 +1970,7 @@ impl LauncherState {
                 let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
                     .floor()
                     .max(180.0);
-                let inner_w = (card_w - 24.0).max(120.0);
+                let inner_w = (card_w - 28.0).max(120.0);
 
                 for (row_idx, row) in ProjectTemplate::ALL.chunks(cols).enumerate() {
                     if row_idx > 0 {
@@ -2001,59 +1993,64 @@ impl LauncherState {
                                     theme.border
                                 },
                             );
-                            let resp = egui::Frame::NONE
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(theme.corner_radius())
-                                .inner_margin(Margin::same(12))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(inner_w);
-                                    ui.set_max_width(inner_w);
-                                    ui.set_min_height(84.0);
-                                    ui.horizontal(|ui| {
-                                        ui.set_max_width(inner_w);
-                                        ui.label(
-                                            RichText::new(tpl.title())
-                                                .size(13.0)
-                                                .strong()
-                                                .color(theme.text),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let (bg, fg, bd) = if selected {
-                                                    (
-                                                        theme.sem_prefab_bg,
-                                                        theme.sem_prefab,
-                                                        theme.sem_prefab,
-                                                    )
-                                                } else {
-                                                    (theme.elevated, theme.text_2, theme.border)
-                                                };
-                                                widgets::pill_badge(
-                                                    ui,
-                                                    bg,
-                                                    fg,
-                                                    bd,
-                                                    tpl.badge(),
-                                                    true,
-                                                );
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(tpl.description())
-                                                .size(11.5)
-                                                .color(theme.text_2),
-                                        )
-                                        .wrap(),
-                                    );
-                                })
-                                .response
-                                .interact(Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let description = ui.painter().layout(
+                                tpl.description().into(),
+                                egui::FontId::proportional(12.),
+                                theme.text_2,
+                                inner_w,
+                            );
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(card_w, 112f32.max(62. + description.size().y)),
+                                Sense::click(),
+                            );
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let painter = ui.painter_at(rect);
+                            painter.rect(
+                                rect,
+                                theme.corner_radius(),
+                                fill,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                            let icon = match tpl {
+                                ProjectTemplate::ThreeDBuiltIn => IconKind::Cube,
+                                ProjectTemplate::TwoDBuiltIn => IconKind::Texture,
+                                ProjectTemplate::ThreeDUrp => IconKind::Prefab,
+                                ProjectTemplate::TwoDUrp => IconKind::Layers,
+                                ProjectTemplate::Empty => IconKind::Asset,
+                            };
+                            widgets::paint_icon(
+                                &painter,
+                                egui::Rect::from_min_size(
+                                    rect.min + vec2(14., 13.),
+                                    vec2(22., 22.),
+                                ),
+                                icon,
+                                if selected {
+                                    theme.text
+                                } else {
+                                    theme.sem_prefab
+                                },
+                            );
+                            painter.text(
+                                rect.min + vec2(45., 24.),
+                                egui::Align2::LEFT_CENTER,
+                                tpl.title(),
+                                egui::FontId::proportional(14.),
+                                theme.text,
+                            );
+                            if selected {
+                                widgets::paint_icon(
+                                    &painter,
+                                    egui::Rect::from_min_size(
+                                        rect.right_top() + vec2(-30., 16.),
+                                        vec2(16., 16.),
+                                    ),
+                                    IconKind::Check,
+                                    theme.text,
+                                );
+                            }
+                            painter.galley(rect.min + vec2(14., 47.), description, theme.text_2);
                             if resp.hovered() && !selected {
                                 ui.painter().rect_stroke(
                                     resp.rect,
