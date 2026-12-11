@@ -7,7 +7,7 @@ use crate::{
     layout::{EditorDockLayout, EditorTab, LayoutPreset},
     shortcuts,
     state::{AssetEntry, DynamicMenuItem, EditorState, EditorTool},
-    theme::{Theme, ThemePreset},
+    theme::ThemePreset,
     widgets::{self, IconKind},
 };
 use egui::{Color32, CornerRadius, Id, Margin, RichText, Sense, Stroke, Ui, vec2};

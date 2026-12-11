@@ -1317,6 +1317,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_hint_and_query_share_the_magnifier_centerline() {
+        let theme = Theme::default();
+        for scale in [1., 2.] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            for query in ["", "Player"] {
+                let mut text = query.to_owned();
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_width(190.);
+                    search_field(ui, &theme, &mut text, "Search Hierarchy");
+                });
+                let mut icon_y = None;
+                let mut text_y = None;
+                for shape in &output.shapes {
+                    match &shape.shape {
+                        egui::Shape::Mesh(m) if icon_y.is_none() && m.vertices.len() == 4 => {
+                            icon_y = Some(m.calc_bounds().center().y);
+                        }
+                        egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                            text_y = Some(t.pos.y + t.galley.size().y * 0.5);
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(
+                    (icon_y.unwrap() - text_y.unwrap()).abs() <= 1. / scale,
+                    "scale {scale}, query {query}, {icon_y:?}, {text_y:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn object_picker_stays_inside_narrow_fields_and_accepts_clicks() {
         let theme = Theme::default();
         for (name, missing, assigned) in [
