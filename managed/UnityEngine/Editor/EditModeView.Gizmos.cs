@@ -26,6 +26,9 @@ namespace Unbound.Runtime
             internal Vector3 StartPos;
             internal Quaternion StartRot;
             internal Vector3 StartScale;
+            internal Vector3 StartLocalPos;
+            internal Quaternion StartLocalRot;
+            internal Vector3 StartLocalScale;
             internal Vector3 FinalPos;
             internal Quaternion FinalRot;
             internal Vector3 FinalScale;
@@ -33,6 +36,8 @@ namespace Unbound.Runtime
 
         const float GizmoScreenHeightFraction = 0.16f;
         const float GizmoPickThresholdPx = 14f;
+        const float AxisDeadZoneFraction = 0.14f;
+        const float MinAxisScreenLengthPxSq = 64f; // 8 px minimum projected length
         const float PlaneHandleMin = 0.22f;
         const float PlaneHandleMax = 0.48f;
         const int RingSegments = 48;
@@ -274,7 +279,7 @@ namespace Unbound.Runtime
 
         internal static GizmoHandle HitTestGizmo(Camera cam, Vector2 mousePos)
         {
-            if (cam == null || cam.m_Destroyed) return GizmoHandle.None;
+            if (cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return GizmoHandle.None;
             if (!TryGetGizmoFrame(out _, out var tool, out var origin, out var basis))
                 return GizmoHandle.None;
 
@@ -336,18 +341,20 @@ namespace Unbound.Runtime
 
         static GizmoHandle HitTestAxesScreen(Camera cam, Vector2 mousePos, Vector3 origin, Vector3 ax, Vector3 ay, Vector3 az, float length)
         {
-            Vector3 spO = cam.WorldToScreenPoint(origin);
-            if (spO.z <= 0f) return GizmoHandle.None;
-            var pO = new Vector2(spO.x, spO.y);
+            var view = cam.worldToCameraMatrix;
+            var vp = cam.projectionMatrix * view;
+            var rect = cam.pixelRect;
 
             float bestDist = GizmoPickThresholdPx;
             GizmoHandle best = GizmoHandle.None;
+            float startOffset = length * AxisDeadZoneFraction;
 
             void Test(Vector3 axis, GizmoHandle handle)
             {
-                Vector3 spEnd = cam.WorldToScreenPoint(origin + axis * length);
-                if (spEnd.z <= 0f) return;
-                float d = DistancePointToSegment2D(mousePos, pO, new Vector2(spEnd.x, spEnd.y));
+                if (!TryProjectToScreen(view, vp, rect, origin + axis * startOffset, out var pStart)) return;
+                if (!TryProjectToScreen(view, vp, rect, origin + axis * length, out var pEnd)) return;
+                if ((pEnd - pStart).sqrMagnitude < MinAxisScreenLengthPxSq) return;
+                float d = DistancePointToSegment2D(mousePos, pStart, pEnd);
                 if (d < bestDist)
                 {
                     bestDist = d;
@@ -363,20 +370,24 @@ namespace Unbound.Runtime
 
         static GizmoHandle HitTestRotateRingsScreen(Camera cam, Vector2 mousePos, Vector3 origin, Vector3 ax, Vector3 ay, Vector3 az, float radius)
         {
+            var view = cam.worldToCameraMatrix;
+            var vp = cam.projectionMatrix * view;
+            var rect = cam.pixelRect;
+
             float bestDist = GizmoPickThresholdPx;
             GizmoHandle best = GizmoHandle.None;
 
             void TestRing(Vector3 uAxis, Vector3 vAxis, GizmoHandle handle)
             {
                 Vector3 prevW = origin + uAxis * radius;
-                Vector3 prevSp = cam.WorldToScreenPoint(prevW);
+                bool prevValid = TryProjectToScreen(view, vp, rect, prevW, out var prevSp);
                 for (int i = 1; i <= RingSegments; i++)
                 {
                     Vector3 curW = origin + (uAxis * s_RingCos[i] + vAxis * s_RingSin[i]) * radius;
-                    Vector3 curSp = cam.WorldToScreenPoint(curW);
-                    if (prevSp.z > 0f && curSp.z > 0f)
+                    bool curValid = TryProjectToScreen(view, vp, rect, curW, out var curSp);
+                    if (prevValid && curValid)
                     {
-                        float d = DistancePointToSegment2D(mousePos, new Vector2(prevSp.x, prevSp.y), new Vector2(curSp.x, curSp.y));
+                        float d = DistancePointToSegment2D(mousePos, prevSp, curSp);
                         if (d < bestDist)
                         {
                             bestDist = d;
@@ -384,6 +395,7 @@ namespace Unbound.Runtime
                         }
                     }
                     prevSp = curSp;
+                    prevValid = curValid;
                 }
             }
 
@@ -393,11 +405,33 @@ namespace Unbound.Runtime
             return best;
         }
 
+        static bool TryProjectToScreen(in Matrix4x4 view, in Matrix4x4 vp, in Rect pixelRect, Vector3 worldPos, out Vector2 screenPos)
+        {
+            float depth = -(view.m20 * worldPos.x + view.m21 * worldPos.y + view.m22 * worldPos.z + view.m23);
+            if (depth <= 0f)
+            {
+                screenPos = default;
+                return false;
+            }
+            float cw = vp.m30 * worldPos.x + vp.m31 * worldPos.y + vp.m32 * worldPos.z + vp.m33;
+            if (Mathf.Approximately(cw, 0f))
+            {
+                screenPos = new Vector2(pixelRect.x + 0.5f * pixelRect.width, pixelRect.y + 0.5f * pixelRect.height);
+                return true;
+            }
+            float cx = vp.m00 * worldPos.x + vp.m01 * worldPos.y + vp.m02 * worldPos.z + vp.m03;
+            float cy = vp.m10 * worldPos.x + vp.m11 * worldPos.y + vp.m12 * worldPos.z + vp.m13;
+            float vx = (cx / cw) * 0.5f + 0.5f;
+            float vy = (cy / cw) * 0.5f + 0.5f;
+            screenPos = new Vector2(pixelRect.x + vx * pixelRect.width, pixelRect.y + vy * pixelRect.height);
+            return IsFinite(screenPos);
+        }
+
         // ── Gizmo Drag Lifecycle & Grouped Undo ──────────────────────────────────────────────
 
         internal static bool BeginGizmoDrag(Camera cam, Vector2 mousePos, GizmoHandle handle)
         {
-            if (handle == GizmoHandle.None || cam == null || cam.m_Destroyed) return false;
+            if (handle == GizmoHandle.None || cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return false;
             if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
                 return false;
 
@@ -486,6 +520,9 @@ namespace Unbound.Runtime
                         StartPos = t.position,
                         StartRot = t.rotation,
                         StartScale = t.localScale,
+                        StartLocalPos = t.localPosition,
+                        StartLocalRot = t.localRotation,
+                        StartLocalScale = t.localScale,
                         FinalPos = t.position,
                         FinalRot = t.rotation,
                         FinalScale = t.localScale,
@@ -501,6 +538,9 @@ namespace Unbound.Runtime
                     StartPos = t.position,
                     StartRot = t.rotation,
                     StartScale = t.localScale,
+                    StartLocalPos = t.localPosition,
+                    StartLocalRot = t.localRotation,
+                    StartLocalScale = t.localScale,
                     FinalPos = t.position,
                     FinalRot = t.rotation,
                     FinalScale = t.localScale,
@@ -520,7 +560,7 @@ namespace Unbound.Runtime
 
         internal static void UpdateGizmoDrag(Camera cam, Vector2 mousePos)
         {
-            if (s_ActiveHandle == GizmoHandle.None || cam == null || cam.m_Destroyed) return;
+            if (s_ActiveHandle == GizmoHandle.None || cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return;
             if (s_DragTargets.Count == 0) { CancelGizmoDrag(); return; }
 
             var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
@@ -538,6 +578,7 @@ namespace Unbound.Runtime
                     if (!IntersectRayPlane(ray, s_DragOrigin, s_DragPlaneNormal, out var curHit)) return;
                     delta = curHit - s_DragStartPlaneHit;
                 }
+                if (!IsFinite(delta)) return;
                 if (delta.sqrMagnitude > 1e-10f) s_DragModified = true;
                 for (int i = 0; i < s_DragTargets.Count; i++)
                 {
@@ -561,6 +602,7 @@ namespace Unbound.Runtime
                     angleDeg = (mousePos.x - s_DragStartMousePos.x) * 0.5f;
                 }
 
+                if (!float.IsFinite(angleDeg)) return;
                 if (Mathf.Abs(angleDeg) > 1e-4f) s_DragModified = true;
                 Quaternion deltaRot = Quaternion.AngleAxis(angleDeg, s_DragAxis);
                 for (int i = 0; i < s_DragTargets.Count; i++)
@@ -581,13 +623,19 @@ namespace Unbound.Runtime
             {
                 if (s_ActiveHandle == GizmoHandle.Center)
                 {
-                    float factor = 1f + (mousePos.x - s_DragStartMousePos.x) * 0.01f;
-                    if (Mathf.Abs(factor - 1f) > 1e-4f) s_DragModified = true;
+                    float normDelta = (mousePos.x - s_DragStartMousePos.x) * 0.01f;
+                    if (!float.IsFinite(normDelta)) return;
+                    if (Mathf.Abs(normDelta) > 1e-4f) s_DragModified = true;
                     for (int i = 0; i < s_DragTargets.Count; i++)
                     {
                         var st = s_DragTargets[i];
                         if (st.Transform == null || st.Transform.m_Destroyed) continue;
-                        st.FinalScale = st.StartScale * factor;
+                        Vector3 s = st.StartScale;
+                        s.x = ComputeScaleComponent(s.x, normDelta);
+                        s.y = ComputeScaleComponent(s.y, normDelta);
+                        s.z = ComputeScaleComponent(s.z, normDelta);
+                        if (!IsFinite(s)) continue;
+                        st.FinalScale = s;
                         st.Transform.localScale = st.FinalScale;
                         s_DragTargets[i] = st;
                     }
@@ -596,6 +644,7 @@ namespace Unbound.Runtime
                 {
                     if (!ComputeAxisRayParam(ray, s_DragOrigin, s_DragAxis, out float curParam)) return;
                     float normDelta = (curParam - s_DragStartParam) / Mathf.Max(0.05f, s_DragStartGizmoSize);
+                    if (!float.IsFinite(normDelta)) return;
                     if (Mathf.Abs(normDelta) > 1e-4f) s_DragModified = true;
                     for (int i = 0; i < s_DragTargets.Count; i++)
                     {
@@ -605,6 +654,7 @@ namespace Unbound.Runtime
                         if (s_ActiveHandle == GizmoHandle.AxisX) s.x = ComputeScaleComponent(s.x, normDelta);
                         else if (s_ActiveHandle == GizmoHandle.AxisY) s.y = ComputeScaleComponent(s.y, normDelta);
                         else if (s_ActiveHandle == GizmoHandle.AxisZ) s.z = ComputeScaleComponent(s.z, normDelta);
+                        if (!IsFinite(s)) continue;
                         st.FinalScale = s;
                         st.Transform.localScale = st.FinalScale;
                         s_DragTargets[i] = st;
@@ -627,15 +677,26 @@ namespace Unbound.Runtime
                     _ => "Transform",
                 };
 
-                // Temporarily restore start state so a single grouped Undo record captures the exact
-                // pre-drag state and Undo/Redo reverts or replays the whole drag in one step.
+                bool multiTarget = s_DragTargets.Count > 1;
+                // Temporarily restore start local state so a single grouped Undo record captures the
+                // exact pre-drag state without injecting world->local drift on zero/skewed parents.
                 for (int i = 0; i < s_DragTargets.Count; i++)
                 {
                     var st = s_DragTargets[i];
                     if (st.Transform == null || st.Transform.m_Destroyed) continue;
-                    st.Transform.position = st.StartPos;
-                    st.Transform.rotation = st.StartRot;
-                    st.Transform.localScale = st.StartScale;
+                    if (s_DragTool == Tool.Move)
+                    {
+                        st.Transform.localPosition = st.StartLocalPos;
+                    }
+                    else if (s_DragTool == Tool.Rotate)
+                    {
+                        st.Transform.localRotation = st.StartLocalRot;
+                        if (multiTarget) st.Transform.localPosition = st.StartLocalPos;
+                    }
+                    else if (s_DragTool == Tool.Scale)
+                    {
+                        st.Transform.localScale = st.StartLocalScale;
+                    }
                 }
 
                 Undo.IncrementCurrentGroup();
@@ -651,9 +712,19 @@ namespace Unbound.Runtime
                 {
                     var st = s_DragTargets[i];
                     if (st.Transform == null || st.Transform.m_Destroyed) continue;
-                    st.Transform.position = st.FinalPos;
-                    st.Transform.rotation = st.FinalRot;
-                    st.Transform.localScale = st.FinalScale;
+                    if (s_DragTool == Tool.Move)
+                    {
+                        st.Transform.position = st.FinalPos;
+                    }
+                    else if (s_DragTool == Tool.Rotate)
+                    {
+                        st.Transform.rotation = st.FinalRot;
+                        if (multiTarget) st.Transform.position = st.FinalPos;
+                    }
+                    else if (s_DragTool == Tool.Scale)
+                    {
+                        st.Transform.localScale = st.FinalScale;
+                    }
                     EditorUtility.SetDirty(st.Transform);
                     var go = st.Transform.m_GameObject;
                     if (go != null && !go.m_Destroyed)

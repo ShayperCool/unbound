@@ -1038,12 +1038,12 @@ namespace Unbound.Runtime
                 };
                 yield return new NativeField
                 {
-                    Name = "m_LinearDamping", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Name = "m_Drag", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
                     Get = o => ((Rigidbody)o).linearDamping, Set = (o, v) => ((Rigidbody)o).linearDamping = (float)v,
                 };
                 yield return new NativeField
                 {
-                    Name = "m_AngularDamping", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Name = "m_AngularDrag", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
                     Get = o => ((Rigidbody)o).angularDamping, Set = (o, v) => ((Rigidbody)o).angularDamping = (float)v,
                 };
                 yield return new NativeField
@@ -1059,7 +1059,8 @@ namespace Unbound.Runtime
                 yield return new NativeField
                 {
                     Name = "m_Interpolate", Type = typeof(RigidbodyInterpolation), Shape = Shape.Enum, TypeName = "int",
-                    Get = o => (int)((Rigidbody)o).interpolation, Set = (o, v) => ((Rigidbody)o).interpolation = (RigidbodyInterpolation)(int)v,
+                    Get = o => ((Rigidbody)o).interpolation,
+                    Set = (o, v) => ((Rigidbody)o).interpolation = v is RigidbodyInterpolation e ? e : (RigidbodyInterpolation)Convert.ToInt32(v),
                 };
                 yield return new NativeField
                 {
@@ -1069,7 +1070,8 @@ namespace Unbound.Runtime
                 yield return new NativeField
                 {
                     Name = "m_CollisionDetection", Type = typeof(CollisionDetectionMode), Shape = Shape.Enum, TypeName = "int",
-                    Get = o => (int)((Rigidbody)o).collisionDetectionMode, Set = (o, v) => ((Rigidbody)o).collisionDetectionMode = (CollisionDetectionMode)(int)v,
+                    Get = o => ((Rigidbody)o).collisionDetectionMode,
+                    Set = (o, v) => ((Rigidbody)o).collisionDetectionMode = v is CollisionDetectionMode e ? e : (CollisionDetectionMode)Convert.ToInt32(v),
                 };
             }
             else if (target is Camera)
@@ -1077,7 +1079,8 @@ namespace Unbound.Runtime
                 yield return new NativeField
                 {
                     Name = "m_ClearFlags", Type = typeof(CameraClearFlags), Shape = Shape.Enum, TypeName = "int",
-                    Get = o => (int)((Camera)o).clearFlags, Set = (o, v) => ((Camera)o).clearFlags = (CameraClearFlags)(int)v,
+                    Get = o => ((Camera)o).clearFlags,
+                    Set = (o, v) => ((Camera)o).clearFlags = v is CameraClearFlags e ? e : (CameraClearFlags)Convert.ToInt32(v),
                 };
                 yield return new NativeField
                 {
@@ -1150,7 +1153,8 @@ namespace Unbound.Runtime
                 yield return new NativeField
                 {
                     Name = "m_Type", Type = typeof(LightType), Shape = Shape.Enum, TypeName = "int",
-                    Get = o => (int)((Light)o).type, Set = (o, v) => ((Light)o).type = (LightType)(int)v,
+                    Get = o => ((Light)o).type,
+                    Set = (o, v) => ((Light)o).type = v is LightType e ? e : (LightType)Convert.ToInt32(v),
                 };
                 yield return new NativeField
                 {
@@ -1183,7 +1187,8 @@ namespace Unbound.Runtime
                 yield return new NativeField
                 {
                     Name = "m_RenderMode", Type = typeof(RenderMode), Shape = Shape.Enum, TypeName = "int",
-                    Get = o => (int)((Canvas)o).renderMode, Set = (o, v) => ((Canvas)o).renderMode = (RenderMode)(int)v,
+                    Get = o => ((Canvas)o).renderMode,
+                    Set = (o, v) => ((Canvas)o).renderMode = v is RenderMode e ? e : (RenderMode)Convert.ToInt32(v),
                 };
                 yield return new NativeField
                 {
@@ -1270,7 +1275,8 @@ namespace Unbound.Runtime
                 yield return new NativeField
                 {
                     Name = "m_CastShadows", Type = typeof(UnityEngine.Rendering.ShadowCastingMode), Shape = Shape.Enum, TypeName = "int",
-                    Get = o => (int)((Renderer)o).shadowCastingMode, Set = (o, v) => ((Renderer)o).shadowCastingMode = (UnityEngine.Rendering.ShadowCastingMode)(int)v,
+                    Get = o => ((Renderer)o).shadowCastingMode,
+                    Set = (o, v) => ((Renderer)o).shadowCastingMode = v is UnityEngine.Rendering.ShadowCastingMode e ? e : (UnityEngine.Rendering.ShadowCastingMode)Convert.ToInt32(v),
                 };
                 yield return new NativeField
                 {

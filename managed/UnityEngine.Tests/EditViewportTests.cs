@@ -81,7 +81,7 @@ namespace UnityEngine.Tests
             EditorSession.InteractiveEditMode = true;
             try
             {
-                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
                 var cam = EditModeView.EnsureCamera();
                 cam.orthographic = false;
                 cam.fieldOfView = 60f;
@@ -254,7 +254,7 @@ namespace UnityEngine.Tests
             EditorSession.InteractiveEditMode = true;
             try
             {
-                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
                 var cam = EditModeView.EnsureCamera();
                 cam.orthographic = false;
                 cam.fieldOfView = 60f;
@@ -322,7 +322,7 @@ namespace UnityEngine.Tests
             EditorSession.InteractiveEditMode = true;
             try
             {
-                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
                 using var g1 = Exec("gameobject_create", new { name = "Alpha", primitive = "Cube" });
                 using var g2 = Exec("gameobject_create", new { name = "Beta", primitive = "Sphere" });
                 string id1 = g1.RootElement.GetProperty("result").GetProperty("id").GetString();
@@ -354,6 +354,127 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                CleanupOpenScenes();
+                Tools.current = prevTool;
+                Tools.pivotRotation = prevPivotRot;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public unsafe void ViewportControlsHonorPlayModeIsolationDeadZoneMultiSelectAndRotateScaleUndo()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            Tool prevTool = Tools.current;
+            PivotRotation prevPivotRot = Tools.pivotRotation;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                var cam = EditModeView.EnsureCamera();
+                cam.orthographic = false;
+                cam.fieldOfView = 60f;
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                EditModeView.SyncFromCameraTransform();
+
+                // 1. Play-mode isolation: ProcessInput must be a no-op when EditorSession.IsPlaying == true.
+                var camPosBefore = cam.transform.position;
+                var camRotBefore = cam.transform.rotation;
+                EditorSession.IsPlaying = true;
+                var dummyInput = default(FrameInput);
+                dummyInput.FixedStep = 0.016;
+                EditModeView.ProcessInput(&dummyInput);
+                Assert.Equal(camPosBefore, cam.transform.position);
+                Assert.Equal(camRotBefore, cam.transform.rotation);
+                EditorSession.IsPlaying = false;
+
+                // 2. Move gizmo center dead-zone: clicking exact origin of selected cube does NOT hit AxisX,
+                // allowing overlap cycling with Tool.Move active.
+                var front = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                front.name = "FrontOverlap";
+                front.transform.position = new Vector3(0f, 0f, 0f);
+                var back = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                back.name = "BackOverlap";
+                back.transform.position = new Vector3(0f, 0f, 3f);
+
+                Tools.current = Tool.Move;
+                Tools.pivotRotation = PivotRotation.Global;
+                Vector3 centerSp = cam.WorldToScreenPoint(Vector3.zero);
+                var centerPx = new Vector2(centerSp.x, centerSp.y);
+                Assert.Same(front, EditModeView.PickAndSelect(cam, centerPx, false));
+                Assert.Equal(EditModeView.GizmoHandle.None, EditModeView.HitTestGizmo(cam, centerPx));
+                Assert.Same(back, EditModeView.PickAndSelect(cam, centerPx, false));
+
+                // 3. Rotate gizmo drag + single grouped Undo.
+                Selection.activeGameObject = front;
+                Tools.current = Tool.Rotate;
+                Undo.ClearAll();
+                float radius = EditModeView.ComputeGizmoWorldSize(cam, Vector3.zero);
+                Vector3 ringStartSp = cam.WorldToScreenPoint(new Vector3(radius, 0f, 0f));
+                Vector3 ringEndSp = cam.WorldToScreenPoint(new Vector3(0f, radius, 0f));
+                Assert.True(EditModeView.BeginGizmoDrag(cam, new Vector2(ringStartSp.x, ringStartSp.y), EditModeView.GizmoHandle.AxisZ));
+                EditModeView.UpdateGizmoDrag(cam, new Vector2(ringEndSp.x, ringEndSp.y));
+                EditModeView.EndGizmoDrag();
+                Assert.True(Quaternion.Angle(Quaternion.identity, front.transform.rotation) > 45f);
+                Undo.PerformUndo();
+                Assert.True(Quaternion.Angle(Quaternion.identity, front.transform.rotation) < 0.5f);
+
+                // 4. Scale gizmo drag on zero-scaled child under zero-scaled parent:
+                // Center handle scales away from (0,0,0) and EndGizmoDrag injects no NaN into position/rotation.
+                var zeroParent = new GameObject("ZeroParent");
+                zeroParent.transform.localScale = Vector3.zero;
+                var zeroChild = new GameObject("ZeroChild");
+                zeroChild.transform.SetParent(zeroParent.transform, worldPositionStays: false);
+                zeroChild.transform.localPosition = new Vector3(1f, 2f, 3f);
+                zeroChild.transform.localScale = Vector3.zero;
+                Selection.activeGameObject = zeroChild;
+                Tools.current = Tool.Scale;
+                Undo.ClearAll();
+                Assert.True(EditModeView.BeginGizmoDrag(cam, new Vector2(100f, 100f), EditModeView.GizmoHandle.Center));
+                EditModeView.UpdateGizmoDrag(cam, new Vector2(150f, 100f));
+                EditModeView.EndGizmoDrag();
+                Assert.Equal(0.5f, zeroChild.transform.localScale.x, 3);
+                Assert.Equal(0.5f, zeroChild.transform.localScale.y, 3);
+                Assert.Equal(0.5f, zeroChild.transform.localScale.z, 3);
+                Assert.Equal(1f, zeroChild.transform.localPosition.x, 3);
+                Assert.True(float.IsFinite(zeroChild.transform.localPosition.x));
+                Undo.PerformUndo();
+                Assert.Equal(Vector3.zero, zeroChild.transform.localScale);
+
+                // 5. Multi-select parent + child deduplication: moving both must NOT double-translate child.
+                var parent = new GameObject("MoveParent");
+                parent.transform.position = Vector3.zero;
+                var child = new GameObject("MoveChild");
+                child.transform.SetParent(parent.transform, worldPositionStays: false);
+                child.transform.localPosition = new Vector3(0f, 1f, 0f);
+                Selection.objects = new UnityEngine.Object[] { parent, child };
+                Tools.current = Tool.Move;
+                Undo.ClearAll();
+                Vector3 tipSp = cam.WorldToScreenPoint(new Vector3(0.5f, 0f, 0f));
+                Vector3 destSp = cam.WorldToScreenPoint(new Vector3(2.5f, 0f, 0f));
+                Assert.True(EditModeView.BeginGizmoDrag(cam, new Vector2(tipSp.x, tipSp.y), EditModeView.GizmoHandle.AxisX));
+                EditModeView.UpdateGizmoDrag(cam, new Vector2(destSp.x, destSp.y));
+                EditModeView.EndGizmoDrag();
+                Assert.Equal(2f, parent.transform.position.x, 2);
+                Assert.Equal(2f, child.transform.position.x, 2);
+                Assert.Equal(0f, child.transform.localPosition.x, 3);
+
+                // 6. NaN/Inf resilience in camera math helpers.
+                EditModeView.ComputeFlyStep(Vector3.zero, 0f, 0f, new Vector2(float.NaN, float.PositiveInfinity),
+                    new Vector3(float.NaN, 0f, 0f), false, float.NaN, float.NaN,
+                    out var nanFlyPos, out var nanYaw, out var nanPitch, out _);
+                Assert.True(float.IsFinite(nanFlyPos.x) && float.IsFinite(nanYaw) && float.IsFinite(nanPitch));
+                EditModeView.ComputeDollyZoom(cam, Vector3.zero, 10f, float.NaN, out var nanZoomPos, out var nanDist, out var nanOrtho);
+                Assert.True(float.IsFinite(nanZoomPos.z) && float.IsFinite(nanDist) && float.IsFinite(nanOrtho));
+            }
+            finally
+            {
+                EditModeView.CancelInteraction();
                 CleanupOpenScenes();
                 Tools.current = prevTool;
                 Tools.pivotRotation = prevPivotRot;

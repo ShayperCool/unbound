@@ -201,6 +201,7 @@ namespace Unbound.Runtime
                 ? NewSceneMode.Additive
                 : NewSceneMode.Single;
 
+            if (mode == NewSceneMode.Single) EditModeView.CancelInteraction();
             var scene = EditorSceneManager.NewScene(setup, mode);
             if (mode == NewSceneMode.Single) EditorSession.BumpSessionGeneration();
             return SceneInfoJson(scene);
@@ -217,6 +218,7 @@ namespace Unbound.Runtime
                 "additivewithoutloading" => OpenSceneMode.AdditiveWithoutLoading,
                 _ => OpenSceneMode.Single,
             };
+            if (mode == OpenSceneMode.Single) EditModeView.CancelInteraction();
             var scene = EditorSceneManager.OpenScene(path, mode);
             if (!scene.IsValid())
                 throw new McpError("not_found", $"Failed to open scene '{path}'.");
@@ -230,6 +232,7 @@ namespace Unbound.Runtime
             var data = ResolveScene(GetString(args, "scene"), requireLoaded: false);
             bool remove = GetBool(args, "remove") ?? true;
             var scene = new Scene(data.Handle);
+            EditModeView.CancelInteraction();
             bool closed = EditorSceneManager.CloseScene(scene, remove);
             if (!closed)
                 throw new McpError("invalid_operation", $"Could not close scene '{data.Name}' (cannot remove the last open scene).");

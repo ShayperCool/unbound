@@ -21,6 +21,7 @@ namespace Unbound.Runtime
         const float BaseFlySpeed = 6f;
         const float BoostFlyMultiplier = 3f;
         const float ClickTolerancePxSq = 25f; // 5 px drag threshold
+        const float DefaultPivotDistance = 11.18034f;
 
         static ViewportDragMode s_DragMode = ViewportDragMode.None;
         static int s_PanMouseButton = -1;
@@ -41,6 +42,9 @@ namespace Unbound.Runtime
             s_HoverHandle = GizmoHandle.None;
         }
 
+        static bool IsFinite(Vector2 v) => float.IsFinite(v.x) && float.IsFinite(v.y);
+        static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+
         // ── Pure Camera Math Helpers (unit-tested) ───────────────────────────────────────────
 
         internal static void ComputeFlyStep(
@@ -57,6 +61,13 @@ namespace Unbound.Runtime
             out float newPitch,
             out Quaternion newRot)
         {
+            if (!IsFinite(mouseDelta)) mouseDelta = Vector2.zero;
+            if (!IsFinite(moveAxes)) moveAxes = Vector3.zero;
+            if (!float.IsFinite(dt) || dt < 0f) dt = 0f;
+            if (!float.IsFinite(pivotDistance) || pivotDistance < 0f) pivotDistance = DefaultPivotDistance;
+            if (!float.IsFinite(yaw)) yaw = 0f;
+            if (!float.IsFinite(pitch)) pitch = 0f;
+
             newYaw = yaw + mouseDelta.x * LookSensitivityDegPerPx;
             newPitch = Mathf.Clamp(pitch - mouseDelta.y * LookSensitivityDegPerPx, -89f, 89f);
             newRot = Quaternion.Euler(newPitch, newYaw, 0f);
@@ -88,6 +99,11 @@ namespace Unbound.Runtime
             out float newPitch,
             out Quaternion newRot)
         {
+            if (!IsFinite(mouseDelta)) mouseDelta = Vector2.zero;
+            if (!float.IsFinite(distance)) distance = DefaultPivotDistance;
+            if (!float.IsFinite(yaw)) yaw = 0f;
+            if (!float.IsFinite(pitch)) pitch = 0f;
+
             newYaw = yaw + mouseDelta.x * OrbitSensitivityDegPerPx;
             newPitch = Mathf.Clamp(pitch - mouseDelta.y * OrbitSensitivityDegPerPx, -89f, 89f);
             newRot = Quaternion.Euler(newPitch, newYaw, 0f);
@@ -97,8 +113,10 @@ namespace Unbound.Runtime
 
         internal static Vector3 ComputePanDelta(Camera cam, Vector2 mouseDelta, float pivotDistance, float viewportHeight)
         {
-            if (cam == null || cam.m_Destroyed || mouseDelta.sqrMagnitude < 1e-10f)
+            if (cam == null || cam.m_Destroyed || !IsFinite(mouseDelta) || mouseDelta.sqrMagnitude < 1e-10f)
                 return Vector3.zero;
+            if (!float.IsFinite(pivotDistance)) pivotDistance = DefaultPivotDistance;
+            if (!float.IsFinite(viewportHeight)) viewportHeight = 1f;
 
             float worldHeight = cam.orthographic
                 ? 2f * Mathf.Max(0.05f, cam.orthographicSize)
@@ -117,10 +135,11 @@ namespace Unbound.Runtime
             out float newDistance,
             out float newOrthoSize)
         {
-            newDistance = Mathf.Clamp(pivotDistance, 0.25f, 5000f);
+            float safeDist = float.IsFinite(pivotDistance) ? pivotDistance : DefaultPivotDistance;
+            newDistance = Mathf.Clamp(safeDist, 0.25f, 5000f);
             newOrthoSize = cam.orthographicSize;
             newPos = cam.transform.position;
-            if (Mathf.Abs(scrollY) < 1e-6f) return;
+            if (!float.IsFinite(scrollY) || Mathf.Abs(scrollY) < 1e-6f) return;
 
             if (cam.orthographic)
             {
@@ -148,6 +167,7 @@ namespace Unbound.Runtime
             else if (dt > 0.1f) dt = 0.1f;
 
             var mousePos = new Vector2(Input.mousePosition.x, Input.mousePosition.y);
+            if (!IsFinite(mousePos)) mousePos = s_HasLastMousePos ? s_LastMousePos : Vector2.zero;
             Vector2 mouseDelta = s_HasLastMousePos ? (mousePos - s_LastMousePos) : Vector2.zero;
             s_LastMousePos = mousePos;
             s_HasLastMousePos = true;
@@ -209,7 +229,7 @@ namespace Unbound.Runtime
 
             // 2. Scroll wheel dolly / orthographic zoom (when not dragging a gizmo).
             float scrollY = Input.mouseScrollDelta.y;
-            if (Mathf.Abs(scrollY) > 1e-6f && s_DragMode != ViewportDragMode.Gizmo)
+            if (float.IsFinite(scrollY) && Mathf.Abs(scrollY) > 1e-6f && s_DragMode != ViewportDragMode.Gizmo)
             {
                 ComputeDollyZoom(cam, s_Pivot, s_PivotDistance, scrollY, out var zoomPos, out var zoomDist, out var zoomOrtho);
                 if (cam.orthographic) cam.orthographicSize = zoomOrtho;
@@ -243,7 +263,7 @@ namespace Unbound.Runtime
                     else if (Input.GetKeyDown(KeyCode.R)) Tools.current = Tool.Scale;
                     else if (Input.GetKeyDown(KeyCode.X))
                         Tools.pivotRotation = Tools.pivotRotation == PivotRotation.Local ? PivotRotation.Global : PivotRotation.Local;
-                    else if (Input.GetKeyDown(KeyCode.F))
+                    else if (Input.GetKeyDown(KeyCode.F) && Selection.activeGameObject != null)
                         Focus(Selection.activeGameObject, null, null, null);
                 }
             }

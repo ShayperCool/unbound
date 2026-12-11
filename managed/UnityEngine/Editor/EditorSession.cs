@@ -166,8 +166,6 @@ namespace Unbound.Runtime
                         }
                         scene.IsDirty = entry.IsDirty;
                         scene.DirtyID = entry.DirtyID;
-                        if (!playModeEntry && !entry.IsDirty)
-                            scene.EditModeSnapshot = CaptureEditModeSnapshot(scene);
                         if (firstLoaded == null) firstLoaded = scene;
                         loadedIndex++;
                     }
@@ -183,10 +181,20 @@ namespace Unbound.Runtime
                 SceneRegistry.Active = activeScene ?? firstLoaded ?? SceneRegistry.EnsureActive();
                 // In Edit mode, activate restored roots so Cameras, Lights, Renderers, Canvases,
                 // and [ExecuteAlways] scripts are registered and live (matching SceneLoader.LoadPrepared).
+                // Capture EditModeSnapshot AFTER activation so [ExecuteAlways] Awake/OnEnable
+                // initialization does not mark clean scenes as dirty.
                 if (!playModeEntry)
                 {
                     foreach (var roots in builtRoots.Values)
                         SceneLoader.ActivateRoots(roots);
+                    foreach (var scene in builtRoots.Keys)
+                    {
+                        if (!scene.IsDirty)
+                        {
+                            RenderSettings.RefreshBaseline(scene);
+                            scene.EditModeSnapshot = CaptureEditModeSnapshot(scene);
+                        }
+                    }
                 }
                 return builtRoots;
             }

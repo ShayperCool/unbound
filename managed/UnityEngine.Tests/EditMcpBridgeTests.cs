@@ -230,10 +230,12 @@ namespace UnityEngine.Tests
             {
                 using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
 
-                // RectTransform + Canvas
+                // RectTransform + Canvas + CanvasGroup + CanvasRenderer
                 var uiGo = new GameObject("UiNode");
                 var rt = uiGo.AddComponent<RectTransform>();
                 var canvas = uiGo.AddComponent<Canvas>();
+                var group = uiGo.AddComponent<CanvasGroup>();
+                var cr = uiGo.AddComponent<CanvasRenderer>();
                 string rtId = EditMcpBridge.MakeHandle(rt);
                 string canvasId = EditMcpBridge.MakeHandle(canvas);
 
@@ -246,10 +248,24 @@ namespace UnityEngine.Tests
                 Assert.True(setOrder.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(7, canvas.sortingOrder);
 
-                // Rigidbody + SphereCollider + MeshFilter + MeshRenderer
+                using var setRenderMode = Exec("property_set", new { targetId = canvasId, propertyPath = "m_RenderMode", value = (int)RenderMode.WorldSpace });
+                Assert.True(setRenderMode.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(RenderMode.WorldSpace, canvas.renderMode);
+
+                using var setAlpha = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(group), propertyPath = "m_Alpha", value = 0.4f });
+                Assert.True(setAlpha.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(0.4f, group.alpha, 3);
+
+                using var setCull = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(cr), propertyPath = "m_CullTransparentMesh", value = false });
+                Assert.True(setCull.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(cr.cullTransparentMesh);
+
+                // Rigidbody + SphereCollider + CapsuleCollider + MeshCollider + MeshFilter + MeshRenderer
                 var sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
                 var rb = sphere.AddComponent<Rigidbody>();
                 var sc = sphere.GetComponent<SphereCollider>();
+                var cc = sphere.AddComponent<CapsuleCollider>();
+                var mc = sphere.AddComponent<MeshCollider>();
                 var mf = sphere.GetComponent<MeshFilter>();
                 var mr = sphere.GetComponent<MeshRenderer>();
 
@@ -257,13 +273,37 @@ namespace UnityEngine.Tests
                 Assert.True(setMass.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(3.5f, rb.mass, 3);
 
+                using var setDrag = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(rb), propertyPath = "m_Drag", value = 1.75f });
+                Assert.True(setDrag.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1.75f, rb.linearDamping, 3);
+
+                using var setAngDrag = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(rb), propertyPath = "m_AngularDrag", value = 0.85f });
+                Assert.True(setAngDrag.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(0.85f, rb.angularDamping, 3);
+
                 using var setGrav = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(rb), propertyPath = "m_UseGravity", value = false });
                 Assert.True(setGrav.RootElement.GetProperty("ok").GetBoolean());
                 Assert.False(rb.useGravity);
 
+                using var setInterp = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(rb), propertyPath = "m_Interpolate", value = (int)RigidbodyInterpolation.Interpolate });
+                Assert.True(setInterp.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(RigidbodyInterpolation.Interpolate, rb.interpolation);
+
+                using var setCcd = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(rb), propertyPath = "m_CollisionDetection", value = (int)CollisionDetectionMode.Continuous });
+                Assert.True(setCcd.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(CollisionDetectionMode.Continuous, rb.collisionDetectionMode);
+
                 using var setRad = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(sc), propertyPath = "m_Radius", value = 1.25f });
                 Assert.True(setRad.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(1.25f, sc.radius, 3);
+
+                using var setHeight = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(cc), propertyPath = "m_Height", value = 3.2f });
+                Assert.True(setHeight.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(3.2f, cc.height, 3);
+
+                using var setConvex = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(mc), propertyPath = "m_Convex", value = true });
+                Assert.True(setConvex.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(mc.convex);
 
                 using var getMesh = Exec("property_get", new { targetId = EditMcpBridge.MakeHandle(mf), propertyPath = "m_Mesh" });
                 Assert.True(getMesh.RootElement.GetProperty("ok").GetBoolean());
@@ -272,18 +312,51 @@ namespace UnityEngine.Tests
                 Assert.True(setRecv.RootElement.GetProperty("ok").GetBoolean());
                 Assert.False(mr.receiveShadows);
 
-                // Camera + Light
+                using var setCast = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(mr), propertyPath = "m_CastShadows", value = (int)UnityEngine.Rendering.ShadowCastingMode.TwoSided });
+                Assert.True(setCast.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(UnityEngine.Rendering.ShadowCastingMode.TwoSided, mr.shadowCastingMode);
+
+                if (Compat.SerializedPropertyArrayMeasured)
+                {
+                    using var getMats = Exec("property_get", new { targetId = EditMcpBridge.MakeHandle(mr), propertyPath = "m_Materials" });
+                    Assert.True(getMats.RootElement.GetProperty("ok").GetBoolean());
+                }
+
+                // Camera + Light (including enum properties)
                 var camGo = new GameObject("Cam");
                 var cam = camGo.AddComponent<Camera>();
                 using var setFov = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(cam), propertyPath = "field of view", value = 48f });
                 Assert.True(setFov.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(48f, cam.fieldOfView, 3);
 
+                using var setFlags = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(cam), propertyPath = "m_ClearFlags", value = (int)CameraClearFlags.SolidColor });
+                Assert.True(setFlags.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(CameraClearFlags.SolidColor, cam.clearFlags);
+
                 var lightGo = new GameObject("Sun");
                 var light = lightGo.AddComponent<Light>();
                 using var setInt = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(light), propertyPath = "m_Intensity", value = 2.2f });
                 Assert.True(setInt.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(2.2f, light.intensity, 3);
+
+                using var setType = Exec("property_set", new { targetId = EditMcpBridge.MakeHandle(light), propertyPath = "m_Type", value = (int)LightType.Directional });
+                Assert.True(setType.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(LightType.Directional, light.type);
+
+                // Temporary screen size push/pop (used by offscreen overlay UI screenshots) preserves Screen state.
+                int beforeW = Screen.width, beforeH = Screen.height;
+                var prevScreen = Screen.PushTemporarySize(320, 180);
+                try
+                {
+                    Assert.Equal(320, Screen.width);
+                    Assert.Equal(180, Screen.height);
+                }
+                finally
+                {
+                    Screen.PopTemporarySize(prevScreen);
+                }
+                Assert.Equal(beforeW, Screen.width);
+                Assert.Equal(beforeH, Screen.height);
             }
             finally
             {

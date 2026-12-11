@@ -387,7 +387,7 @@ namespace Unbound.Runtime
         {
             var summary = new JsonObject();
             var shader = mat.shader;
-            if (shader != null)
+            if (shader != null && !shader.m_Destroyed)
             {
                 int count = shader.GetPropertyCount();
                 for (int i = 0; i < count; i++)
@@ -418,7 +418,7 @@ namespace Unbound.Runtime
             propType = default;
             if (mat == null || string.IsNullOrEmpty(propName) || propName.Contains('.')) return false;
             var shader = mat.shader;
-            if (shader != null)
+            if (shader != null && !shader.m_Destroyed)
             {
                 int idx = shader.FindPropertyIndex(propName);
                 if (idx >= 0)
@@ -466,32 +466,59 @@ namespace Unbound.Runtime
         {
             result = null;
             if (!TryFindMaterialShaderPropertyType(mat, propName, out var pt)) return false;
-            Undo.RecordObject(mat, $"Set Material {propName}");
             switch (pt)
             {
                 case UnityEngine.Rendering.ShaderPropertyType.Color:
-                    mat.SetColor(propName, ParseColor(valEl, propName));
+                {
+                    var c = ParseColor(valEl, propName);
+                    Undo.RecordObject(mat, $"Set Material {propName}");
+                    mat.SetColor(propName, c);
                     break;
+                }
                 case UnityEngine.Rendering.ShaderPropertyType.Vector:
-                    mat.SetVector(propName, ParseVector4(valEl, propName));
+                {
+                    var v = ParseVector4(valEl, propName);
+                    Undo.RecordObject(mat, $"Set Material {propName}");
+                    mat.SetVector(propName, v);
                     break;
+                }
                 case UnityEngine.Rendering.ShaderPropertyType.Float:
                 case UnityEngine.Rendering.ShaderPropertyType.Range:
-                    mat.SetFloat(propName, ReadFloat(valEl, propName));
+                {
+                    var f = ReadFloat(valEl, propName);
+                    Undo.RecordObject(mat, $"Set Material {propName}");
+                    mat.SetFloat(propName, f);
                     break;
+                }
                 case UnityEngine.Rendering.ShaderPropertyType.Int:
-                    mat.SetInteger(propName, ReadInt(valEl, propName));
+                {
+                    var i = ReadInt(valEl, propName);
+                    Undo.RecordObject(mat, $"Set Material {propName}");
+                    mat.SetInteger(propName, i);
                     break;
+                }
                 case UnityEngine.Rendering.ShaderPropertyType.Texture:
+                {
                     var obj = ResolveObjectReferenceValue(valEl, propName);
                     if (obj != null && obj is not Texture)
                         throw new McpError("type_mismatch", $"Material texture property '{propName}' requires a Texture asset, got {obj.GetType().Name}.");
+                    Undo.RecordObject(mat, $"Set Material {propName}");
                     mat.SetTexture(propName, obj as Texture);
                     break;
+                }
                 default:
                     return false;
             }
-            TryReadMaterialShaderProperty(mat, propName, out result);
+            if (!TryReadMaterialShaderProperty(mat, propName, out result) || result == null)
+            {
+                result = new JsonObject
+                {
+                    ["targetId"] = MakeHandle(mat),
+                    ["targetType"] = mat.GetType().FullName ?? nameof(Material),
+                    ["propertyPath"] = propName,
+                    ["propertyType"] = pt.ToString(),
+                };
+            }
             result["applied"] = true;
             return true;
         }

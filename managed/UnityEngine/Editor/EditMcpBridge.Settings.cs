@@ -276,7 +276,7 @@ namespace Unbound.Runtime
 
         static void EnsureEditorBuildSettingsExists()
         {
-            if (string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
             var dir = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
             var path = System.IO.Path.Combine(dir, "EditorBuildSettings.asset");
             if (System.IO.File.Exists(path)) return;
@@ -296,7 +296,7 @@ namespace Unbound.Runtime
 
         static void EnsureTagManagerExists()
         {
-            if (string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+            if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
             var dir = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
             var path = System.IO.Path.Combine(dir, "TagManager.asset");
             if (System.IO.File.Exists(path)) return;

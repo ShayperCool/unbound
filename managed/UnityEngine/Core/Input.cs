@@ -72,6 +72,26 @@ namespace UnityEngine
             s_Height = height;
         }
 
+        /// <summary>Temporarily overrides <see cref="width"/> and <see cref="height"/> for an
+        /// offscreen render (such as a Game view screenshot) without mutating display frame count,
+        /// window size, custom rendering resolution, or <see cref="s_SizeChanged"/>.</summary>
+        internal static (int width, int height) PushTemporarySize(int width, int height)
+        {
+            var prev = (s_Width, s_Height);
+            if (width > 0 && height > 0)
+            {
+                s_Width = width;
+                s_Height = height;
+            }
+            return prev;
+        }
+
+        internal static void PopTemporarySize((int width, int height) prev)
+        {
+            s_Width = prev.width;
+            s_Height = prev.height;
+        }
+
         /// <summary>Sets the Game view's rendering resolution. Scripts still see the old size for
         /// the rest of the frame's update; the frame's rendering already has the new one (matches
         /// the Unity 6000.0.71f1 Editor, tests/projects/screenread).</summary>
