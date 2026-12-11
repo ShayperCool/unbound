@@ -114,7 +114,13 @@ namespace Unbound.Runtime
         internal void Read(YNode body, IReferenceResolver resolver)
         {
             m_CaptureRest = true;
-            Weight = body.Float("m_Weight", 1f); Active = body.Bool("m_Active"); Locked = body.Bool("m_IsLocked", true);
+            Weight = body.Float("m_Weight", 1f);
+            Active = body.Bool("m_Active");
+            // Version 1 constraint YAML serialized constraintActive under the legacy field name
+            // m_IsContraintActive (matches the Unity 6000.0.71f1 Editor, tests/projects/constraintpush).
+            if (body.Int("serializedVersion", 1) <= 1 && body.Get("m_IsContraintActive") != null)
+                Active = body.Bool("m_IsContraintActive");
+            Locked = body.Bool("m_IsLocked", true);
             TranslationRest = body.Vector3("m_TranslationAtRest"); TranslationOffset = body.Vector3("m_TranslationOffset");
             RotationRest = body.Vector3("m_RotationAtRest"); RotationOffset = body.Vector3("m_RotationOffset");
             ScaleRest = body.Vector3("m_ScaleAtRest", Vector3.one); ScaleOffset = body.Vector3("m_ScaleOffset", Vector3.one);

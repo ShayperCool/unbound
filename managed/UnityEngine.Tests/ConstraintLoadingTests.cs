@@ -200,5 +200,141 @@ Transform:
                 Object.DestroyImmediate(go);
             }
         }
+
+        [Fact]
+        public void Version1ConstraintsReadLegacyActiveFieldAndVersion2IgnoresIt()
+        {
+            const string legacyYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &1
+GameObject:
+  m_Name: LegacyRoot
+  m_Component:
+  - component: {fileID: 2}
+  - component: {fileID: 10}
+  - component: {fileID: 11}
+  - component: {fileID: 12}
+  - component: {fileID: 13}
+  - component: {fileID: 14}
+  - component: {fileID: 15}
+  - component: {fileID: 16}
+  - component: {fileID: 17}
+  - component: {fileID: 18}
+  m_IsActive: 1
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!1773428102 &10
+ParentConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Weight: 1
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!1773428102 &11
+ParentConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Weight: 1
+  m_IsContraintActive: 0
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!1773428102 &12
+ParentConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  serializedVersion: 2
+  m_Weight: 1
+  m_Active: 0
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!1818360608 &13
+PositionConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Weight: 1
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!1818360609 &14
+RotationConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Weight: 1
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!1818360610 &15
+ScaleConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Weight: 1
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!895512359 &16
+AimConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Weight: 1
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!1183024399 &17
+LookAtConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Weight: 1
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+--- !u!1773428102 &18
+ParentConstraint:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  serializedVersion: 1
+  m_Weight: 1
+  m_Active: 0
+  m_IsContraintActive: 1
+  m_IsLocked: 1
+  m_Sources: []
+";
+            var file = ObjectGraphBuilder.Build(UnityYaml.Parse(legacyYaml), "legacy-constraints.prefab", null, ObjectGraphBuilder.Kind.Asset, null);
+            Assert.Empty(m_Logs);
+
+            Assert.True(Assert.IsType<ParentConstraint>(file.Objects[10]).constraintActive);
+            Assert.False(Assert.IsType<ParentConstraint>(file.Objects[11]).constraintActive);
+            // Discriminating control: serializedVersion 2 uses m_Active and ignores m_IsContraintActive.
+            Assert.False(Assert.IsType<ParentConstraint>(file.Objects[12]).constraintActive);
+            Assert.True(Assert.IsType<PositionConstraint>(file.Objects[13]).constraintActive);
+            Assert.True(Assert.IsType<RotationConstraint>(file.Objects[14]).constraintActive);
+            Assert.True(Assert.IsType<ScaleConstraint>(file.Objects[15]).constraintActive);
+            Assert.True(Assert.IsType<AimConstraint>(file.Objects[16]).constraintActive);
+            Assert.True(Assert.IsType<LookAtConstraint>(file.Objects[17]).constraintActive);
+            Assert.True(Assert.IsType<ParentConstraint>(file.Objects[18]).constraintActive);
+
+            // Cloning preserves the deserialized active state of both legacy-active and legacy-inactive constraints.
+            var clone = Object.Instantiate(Assert.IsType<GameObject>(file.Objects[1]));
+            try
+            {
+                var parents = clone.GetComponents<ParentConstraint>();
+                Assert.Equal(4, parents.Length);
+                Assert.True(parents[0].constraintActive);
+                Assert.False(parents[1].constraintActive);
+                Assert.False(parents[2].constraintActive);
+                Assert.True(parents[3].constraintActive);
+            }
+            finally
+            {
+                Object.DestroyImmediate(clone);
+            }
+        }
     }
 }
