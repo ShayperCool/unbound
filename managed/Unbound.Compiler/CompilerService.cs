@@ -31,7 +31,7 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-8";
+    const string FormatVersion = "unbound-compiler-9";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
@@ -625,7 +625,7 @@ public sealed partial class CompilerService
         foreach (var option in request.CompilerOptions) builder.Append(option).Append('\n');
         foreach (var argument in spec.ResponseArguments) builder.Append("rsp ").Append(argument).Append('\n');
         builder.Append(request.LanguageVersionMax).Append('\n');
-        if (request.PinPinvokeCallbacks) builder.Append("pin-pinvoke-callbacks=2\n");
+        if (request.PinPinvokeCallbacks) builder.Append("pin-pinvoke-callbacks=3\n");
         foreach (var define in spec.Defines) builder.Append(define).Append(';');
         builder.Append('\n');
         foreach (var (path, file) in sources) builder.Append(path).Append('=').Append(file.Hash).Append('\n');

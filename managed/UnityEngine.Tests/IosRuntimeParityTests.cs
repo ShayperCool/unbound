@@ -440,7 +440,6 @@ namespace UnityEngine.Tests
                     typeof(object).Assembly.Location,
                     typeof(System.Runtime.InteropServices.DllImportAttribute).Assembly.Location,
                     typeof(List<>).Assembly.Location,
-                    typeof(Unbound.MonoString).Assembly.Location,
                 };
                 string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
                 string sysRuntime = Path.Combine(runtimeDir, "System.Runtime.dll");
@@ -494,10 +493,12 @@ namespace UnityEngine.Tests
                 int sz = (int)sizeMethod.Invoke(null, null)!;
                 Assert.True(sz >= 8);
 
-                // 5. string.GetHashCode() redirected to deterministic Unbound.MonoString.GetHashCode.
+                // 5. string.GetHashCode() redirected to deterministic inline __UnboundIos.__Pin.StringHash
+                //    even without referencing UnityEngine/Unbound.MonoString (matching Addressables catalog.bin).
                 var hashMethod = sampleType.GetMethod("HashKey")!;
-                int h = (int)hashMethod.Invoke(null, new object[] { "AddressablesCatalogHeader" })!;
-                Assert.Equal(Unbound.MonoString.GetHashCode("AddressablesCatalogHeader"), h);
+                int h = (int)hashMethod.Invoke(null, new object[] { "ContentCatalogData" })!;
+                Assert.Equal(233015618, h);
+                Assert.Equal(Unbound.MonoString.GetHashCode("ContentCatalogData"), h);
             }
             finally
             {
