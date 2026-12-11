@@ -7844,18 +7844,35 @@ impl UnityRenderer {
                                 // Draw constants are packed from a CPU shadow. Read the completed
                                 // destination so preceding dispatches and copies are reflected too.
                                 self.flush_ops(&mut passes, &mut open);
-                                let bytes = self
-                                    .read_buffer(destination, destination_offset, size)
-                                    .expect("could not synchronize a copied constant buffer");
-                                let shadow = self
-                                    .buffers
-                                    .get_mut(&destination)
-                                    .unwrap()
-                                    .shadow
-                                    .as_mut()
-                                    .unwrap();
-                                let start = destination_offset as usize;
-                                shadow[start..start + bytes.len()].copy_from_slice(&bytes);
+                                if let Some(bytes) =
+                                    self.read_buffer(destination, destination_offset, size)
+                                {
+                                    if let Some(shadow) = self
+                                        .buffers
+                                        .get_mut(&destination)
+                                        .and_then(|b| b.shadow.as_mut())
+                                    {
+                                        if !copy_into_shadow_checked(
+                                            shadow,
+                                            destination_offset,
+                                            &bytes,
+                                        ) {
+                                            tracing::warn!(
+                                                "CopyBuffer shadow synchronization out of bounds for buffer {destination}: offset={destination_offset}, bytes={}, shadow_len={}; skipped",
+                                                bytes.len(),
+                                                shadow.len()
+                                            );
+                                        }
+                                    } else {
+                                        tracing::warn!(
+                                            "CopyBuffer destination buffer {destination} lost its CPU shadow during synchronization; skipped"
+                                        );
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        "CopyBuffer could not synchronize constant buffer {destination} (offset={destination_offset}, size={size}); skipped"
+                                    );
+                                }
                             }
                         }
                     }
@@ -12837,9 +12854,45 @@ fn effective_direct_instances(instances: u32, multiplier: u32) -> u32 {
     }
 }
 
+/// Copies `bytes` into `shadow` at `destination_offset`, returning `false` without panicking
+/// if the offset overflows or the target range exceeds `shadow.len()`.
+fn copy_into_shadow_checked(shadow: &mut [u8], destination_offset: u64, bytes: &[u8]) -> bool {
+    let Some(start) = usize::try_from(destination_offset).ok() else {
+        return false;
+    };
+    let Some(end) = start.checked_add(bytes.len()) else {
+        return false;
+    };
+    let Some(target) = shadow.get_mut(start..end) else {
+        return false;
+    };
+    target.copy_from_slice(bytes);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_into_shadow_checked_guards_bounds_and_overflow() {
+        let mut shadow = [0u8; 16];
+        assert!(copy_into_shadow_checked(&mut shadow, 4, &[1, 2, 3, 4]));
+        assert_eq!(&shadow[4..8], &[1, 2, 3, 4]);
+
+        // Out-of-bounds end leaves shadow untouched and does not panic.
+        assert!(!copy_into_shadow_checked(&mut shadow, 14, &[9, 9, 9, 9]));
+        assert_eq!(&shadow[14..16], &[0, 0]);
+
+        // Offset past end and arithmetic overflow do not panic.
+        assert!(!copy_into_shadow_checked(&mut shadow, 64, &[7, 7]));
+        assert!(!copy_into_shadow_checked(&mut shadow, u64::MAX, &[7, 7]));
+        assert!(!copy_into_shadow_checked(
+            &mut shadow,
+            usize::MAX as u64,
+            &[7, 7]
+        ));
+    }
 
     /// The engine's stencil bits (a deferred G-buffer pass's) are set with no test beside the
     /// kept bits of the pass's own reference, whatever its test, operation and write mask
