@@ -485,6 +485,55 @@ Packages resolve from the user's package directories (`--packages`, `UNBOUND_PAC
 then the project's `Library/PackageCache` (where the Editor also copies built-in packages), the
 Unbound package store, and finally the release's own built-in packages and bundled tarballs.
 
+## Editor, Shared Edit Command Core, and Compact MCP Facade
+
+Authoring features serve two distinct clients — the interactive **GUI Editor** (`unbound-editor-ui`)
+and external **AI/automation MCP clients** (`unbound-mcp`) — without duplicating mutation logic or
+paying JSON serialization overhead on interactive frame paths:
+
+```text
++-------------------------------+      +-----------------------------------+
+|     GUI Editor (Rust/egui)    |      |    MCP Server (AI / automation)   |
+| - 60 FPS viewports & gizmos   |      | - ~15 eager core tools +          |
+| - Direct Rust SceneGraph /    |      |   tool_search + tool_call         |
+|   AssetDb reads & thumbnails  |      | - Domain-consolidated action tools|
++---------------+---------------+      +-----------------+-----------------+
+                | Direct / binary path                   | JSON-RPC
+                v                                        v
++--------------------------------------------------------------------------+
+|               Shared Edit Command Core (EditSession / EditEngine)        |
+| - Single Undo / Redo stack and scene/asset dirty tracking                |
+| - Unified Scene, Prefab, Asset, and ProjectSettings mutations            |
+| - Round-trip-safe Unity YAML serialization                               |
++--------------------------------------------------------------------------+
+```
+
+1. **Shared Edit Command Core (`EditSession` / `EditEngine`):** All discrete project mutations
+   (GameObject/component CRUD, property edits, prefab creation/overrides/variants, asset and
+   importer changes, ProjectSettings/Tags/Layers/Build/Quality/Player/Physics/Render settings,
+   NavMesh/Terrain/Lighting/Audio authoring, script compilation, Play Mode transitions, and
+   Undo/Redo) execute through one shared core. GUI edits and MCP edits share the exact same Undo
+   stack, dirty state, and Unity YAML round-trip guarantees.
+2. **Direct native GUI path for 60 FPS and large datasets:** Scene/Game viewport blitting, live
+   gizmo dragging, selection outlines, native `RenderStats`, thumbnails, and large Hierarchy
+   (5k+ GameObjects) or Project Browser (20k+ assets) trees must read/update native Rust state
+   directly (or via incremental diffs) rather than dumping full scene/asset trees through
+   per-frame JSON-RPC. Interactive drags update live transforms directly and commit a single
+   grouped Undo entry to the shared core on mouse release.
+3. **Compact MCP Facade (Progressive Discovery + Domain Consolidation):**
+   - *Progressive Discovery (default `compact` mode):* `tools/list` exposes only ~15 high-frequency
+     core tools (`session_status`, `scene_hierarchy`, `scene_open`, `scene_save`,
+     `gameobject_create`/`modify`, `property_get`/`set`, `screenshot`, `play_enter`/`stop`,
+     `console_read`, `scripts_compile`, `undo_redo`, `batch_execute`) plus `tool_search(query,
+     category?)` and `tool_call(name, arguments)`. All specialized commands remain discoverable on
+     demand without bloating every LLM turn with 150+ tool schemas (~2.5k tokens instead of ~30k).
+     An opt-in `--mcp-tools=full` flag preserves full eager listing for legacy clients.
+   - *Domain Consolidation:* Group related sub-operations into action-based domain tools (for
+     example `settings(domain, action, ...)`, `prefab(action, ...)`, `navmesh(action, ...)`,
+     `terrain(action, ...)`) instead of registering 5–15 narrow single-action tools per subsystem.
+     Internal `EditSession` capabilities can grow freely to power the GUI Editor without inflating
+     the external MCP schema budget.
+
 ## Layout
 
 ```
