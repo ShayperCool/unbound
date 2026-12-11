@@ -288,10 +288,42 @@ pub fn api() -> &'static WorldApi {
     &API
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_ffi_panic(name: &'static str, payload: &(dyn std::any::Any + Send)) {
+    let message = panic_payload_message(payload);
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("unbound-world: FFI panic caught in `{name}`: {message}\n"),
+    );
+}
+
+macro_rules! ffi_guard {
+    ($name:expr, $fallback:expr, $body:block) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(value) => value,
+            Err(payload) => {
+                $crate::ffi::log_ffi_panic($name, payload.as_ref());
+                $fallback
+            }
+        }
+    };
+}
+
 /// Returns the static `WorldApi` table when loaded as a shared library (e.g. managed tests).
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_world_api() -> *const WorldApi {
-    &API
+    ffi_guard!("unbound_world_api", std::ptr::null(), { &API })
 }
 
 extern "C" fn create_root(
@@ -299,20 +331,26 @@ extern "C" fn create_root(
     instance_id: i32,
     capacity: u32,
 ) -> *mut TransformHierarchyHeader {
-    world::create_root(is_rect != 0, instance_id, capacity)
+    ffi_guard!("create_root", std::ptr::null_mut(), {
+        world::create_root(is_rect != 0, instance_id, capacity)
+    })
 }
 
 extern "C" fn destroy_hierarchy(header: *mut TransformHierarchyHeader) {
-    // SAFETY: caller ensures `header` came from `create_root` and is no longer referenced.
-    unsafe { world::destroy_hierarchy(header) };
+    ffi_guard!("destroy_hierarchy", (), {
+        // SAFETY: caller ensures `header` came from `create_root` and is no longer referenced.
+        unsafe { world::destroy_hierarchy(header) };
+    })
 }
 
 extern "C" fn reserve(header: *mut TransformHierarchyHeader, new_capacity: u32) {
-    if header.is_null() {
-        return;
-    }
-    // SAFETY: caller holds exclusive access to `header`.
-    unsafe { hierarchy::reserve(&mut *header, new_capacity) };
+    ffi_guard!("reserve", (), {
+        if header.is_null() {
+            return;
+        }
+        // SAFETY: caller holds exclusive access to `header`.
+        unsafe { hierarchy::reserve(&mut *header, new_capacity) };
+    })
 }
 
 extern "C" fn append_node(
@@ -326,39 +364,43 @@ extern "C" fn append_node(
     node_flags: u32,
     instance_id: i32,
 ) -> i32 {
-    if header.is_null() || local_pos.is_null() || local_rot.is_null() || local_scale.is_null() {
-        return -1;
-    }
-    // SAFETY: caller passes valid non-null pointers to 3, 4, 3 floats respectively.
-    unsafe {
-        let pos = [*local_pos, *local_pos.add(1), *local_pos.add(2)];
-        let rot = [
-            *local_rot,
-            *local_rot.add(1),
-            *local_rot.add(2),
-            *local_rot.add(3),
-        ];
-        let scale = [*local_scale, *local_scale.add(1), *local_scale.add(2)];
-        hierarchy::append_node(
-            &mut *header,
-            parent_slot,
-            pos,
-            rot,
-            scale,
-            version,
-            pose_version,
-            node_flags,
-            instance_id,
-        )
-    }
+    ffi_guard!("append_node", -1, {
+        if header.is_null() || local_pos.is_null() || local_rot.is_null() || local_scale.is_null() {
+            return -1;
+        }
+        // SAFETY: caller passes valid non-null pointers to 3, 4, 3 floats respectively.
+        unsafe {
+            let pos = [*local_pos, *local_pos.add(1), *local_pos.add(2)];
+            let rot = [
+                *local_rot,
+                *local_rot.add(1),
+                *local_rot.add(2),
+                *local_rot.add(3),
+            ];
+            let scale = [*local_scale, *local_scale.add(1), *local_scale.add(2)];
+            hierarchy::append_node(
+                &mut *header,
+                parent_slot,
+                pos,
+                rot,
+                scale,
+                version,
+                pose_version,
+                node_flags,
+                instance_id,
+            )
+        }
+    })
 }
 
 extern "C" fn tombstone_subtree(header: *mut TransformHierarchyHeader, slot: u32) -> u32 {
-    if header.is_null() {
-        return 0;
-    }
-    // SAFETY: caller holds exclusive access to `header`.
-    unsafe { hierarchy::tombstone_subtree(&mut *header, slot) }
+    ffi_guard!("tombstone_subtree", 0, {
+        if header.is_null() {
+            return 0;
+        }
+        // SAFETY: caller holds exclusive access to `header`.
+        unsafe { hierarchy::tombstone_subtree(&mut *header, slot) }
+    })
 }
 
 extern "C" fn compact_and_reserve(
@@ -366,29 +408,33 @@ extern "C" fn compact_and_reserve(
     new_capacity: u32,
     out_slot_map: *mut i32,
 ) {
-    if header.is_null() {
-        return;
-    }
-    // SAFETY: caller holds exclusive access to `header` and sized `out_slot_map`.
-    unsafe {
-        if ((*header).flags & crate::hierarchy::HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
-            render_world::scrub_draw_tables_for_transform_header(header);
+    ffi_guard!("compact_and_reserve", (), {
+        if header.is_null() {
+            return;
         }
-        hierarchy::compact_and_reserve(&mut *header, new_capacity, out_slot_map);
-    }
+        // SAFETY: caller holds exclusive access to `header` and sized `out_slot_map`.
+        unsafe {
+            if ((*header).flags & crate::hierarchy::HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+                render_world::scrub_draw_tables_for_transform_header(header);
+            }
+            hierarchy::compact_and_reserve(&mut *header, new_capacity, out_slot_map);
+        }
+    })
 }
 
 extern "C" fn reset_for_rebuild(header: *mut TransformHierarchyHeader, capacity: u32) {
-    if header.is_null() {
-        return;
-    }
-    // SAFETY: caller holds exclusive access to `header`.
-    unsafe {
-        if ((*header).flags & crate::hierarchy::HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
-            render_world::scrub_draw_tables_for_transform_header(header);
+    ffi_guard!("reset_for_rebuild", (), {
+        if header.is_null() {
+            return;
         }
-        hierarchy::reset_for_rebuild(&mut *header, capacity);
-    }
+        // SAFETY: caller holds exclusive access to `header`.
+        unsafe {
+            if ((*header).flags & crate::hierarchy::HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+                render_world::scrub_draw_tables_for_transform_header(header);
+            }
+            hierarchy::reset_for_rebuild(&mut *header, capacity);
+        }
+    })
 }
 
 extern "C" fn mark_subtree_dirty(
@@ -396,32 +442,40 @@ extern "C" fn mark_subtree_dirty(
     slot: u32,
     pose_changed: i32,
 ) {
-    if header.is_null() {
-        return;
-    }
-    // SAFETY: caller has exclusive write access to `header`.
-    unsafe { hierarchy::mark_subtree_dirty(&mut *header, slot, pose_changed != 0) };
+    ffi_guard!("mark_subtree_dirty", (), {
+        if header.is_null() {
+            return;
+        }
+        // SAFETY: caller has exclusive write access to `header`.
+        unsafe { hierarchy::mark_subtree_dirty(&mut *header, slot, pose_changed != 0) };
+    })
 }
 
 extern "C" fn ensure_world(header: *mut TransformHierarchyHeader, slot: u32, measured: i32) {
-    if header.is_null() {
-        return;
-    }
-    // SAFETY: caller has exclusive write access to `header`.
-    unsafe { hierarchy::ensure_world(&mut *header, slot, measured != 0) };
+    ffi_guard!("ensure_world", (), {
+        if header.is_null() {
+            return;
+        }
+        // SAFETY: caller has exclusive write access to `header`.
+        unsafe { hierarchy::ensure_world(&mut *header, slot, measured != 0) };
+    })
 }
 
 extern "C" fn propagate_hierarchy(header: *mut TransformHierarchyHeader, measured: i32) {
-    if header.is_null() {
-        return;
-    }
-    // SAFETY: `header` is live and structurally immutable; concurrent callers serialize via
-    // `HIERARCHY_FLAG_PROPAGATING` with acquire/release ordering.
-    unsafe { hierarchy::propagate_hierarchy_concurrent(header, measured != 0) };
+    ffi_guard!("propagate_hierarchy", (), {
+        if header.is_null() {
+            return;
+        }
+        // SAFETY: `header` is live and structurally immutable; concurrent callers serialize via
+        // `HIERARCHY_FLAG_PROPAGATING` with acquire/release ordering.
+        unsafe { hierarchy::propagate_hierarchy_concurrent(header, measured != 0) };
+    })
 }
 
 extern "C" fn propagate_all(measured: i32, include_rect: i32) -> u32 {
-    world::propagate_all(measured != 0, include_rect != 0)
+    ffi_guard!("propagate_all", 0, {
+        world::propagate_all(measured != 0, include_rect != 0)
+    })
 }
 
 extern "C" fn world_to_local_matrix(
@@ -429,14 +483,16 @@ extern "C" fn world_to_local_matrix(
     slot: u32,
     out_mat: *mut f32,
 ) {
-    if header.is_null() || out_mat.is_null() {
-        return;
-    }
-    // SAFETY: `header` is valid and `out_mat` points to 16 writable floats.
-    unsafe {
-        let mat = hierarchy::world_to_local_matrix(&*header, slot);
-        std::ptr::copy_nonoverlapping(mat.as_ptr(), out_mat, 16);
-    }
+    ffi_guard!("world_to_local_matrix", (), {
+        if header.is_null() || out_mat.is_null() {
+            return;
+        }
+        // SAFETY: `header` is valid and `out_mat` points to 16 writable floats.
+        unsafe {
+            let mat = hierarchy::world_to_local_matrix(&*header, slot);
+            std::ptr::copy_nonoverlapping(mat.as_ptr(), out_mat, 16);
+        }
+    })
 }
 
 extern "C" fn transform_point(
@@ -445,17 +501,19 @@ extern "C" fn transform_point(
     in_point: *const f32,
     out_point: *mut f32,
 ) {
-    if header.is_null() || in_point.is_null() || out_point.is_null() {
-        return;
-    }
-    // SAFETY: `in_point` and `out_point` point to 3 floats.
-    unsafe {
-        let p = [*in_point, *in_point.add(1), *in_point.add(2)];
-        let r = hierarchy::transform_point(&*header, slot, p);
-        *out_point = r[0];
-        *out_point.add(1) = r[1];
-        *out_point.add(2) = r[2];
-    }
+    ffi_guard!("transform_point", (), {
+        if header.is_null() || in_point.is_null() || out_point.is_null() {
+            return;
+        }
+        // SAFETY: `in_point` and `out_point` point to 3 floats.
+        unsafe {
+            let p = [*in_point, *in_point.add(1), *in_point.add(2)];
+            let r = hierarchy::transform_point(&*header, slot, p);
+            *out_point = r[0];
+            *out_point.add(1) = r[1];
+            *out_point.add(2) = r[2];
+        }
+    })
 }
 
 extern "C" fn inverse_transform_point(
@@ -464,17 +522,19 @@ extern "C" fn inverse_transform_point(
     in_point: *const f32,
     out_point: *mut f32,
 ) {
-    if header.is_null() || in_point.is_null() || out_point.is_null() {
-        return;
-    }
-    // SAFETY: `in_point` and `out_point` point to 3 floats.
-    unsafe {
-        let p = [*in_point, *in_point.add(1), *in_point.add(2)];
-        let r = hierarchy::inverse_transform_point(&*header, slot, p);
-        *out_point = r[0];
-        *out_point.add(1) = r[1];
-        *out_point.add(2) = r[2];
-    }
+    ffi_guard!("inverse_transform_point", (), {
+        if header.is_null() || in_point.is_null() || out_point.is_null() {
+            return;
+        }
+        // SAFETY: `in_point` and `out_point` point to 3 floats.
+        unsafe {
+            let p = [*in_point, *in_point.add(1), *in_point.add(2)];
+            let r = hierarchy::inverse_transform_point(&*header, slot, p);
+            *out_point = r[0];
+            *out_point.add(1) = r[1];
+            *out_point.add(2) = r[2];
+        }
+    })
 }
 
 extern "C" fn inverse_hierarchy_rotation(
@@ -483,39 +543,45 @@ extern "C" fn inverse_hierarchy_rotation(
     in_quat: *const f32,
     out_quat: *mut f32,
 ) {
-    if header.is_null() || in_quat.is_null() || out_quat.is_null() {
-        return;
-    }
-    // SAFETY: `in_quat` and `out_quat` point to 4 floats.
-    unsafe {
-        let q = [*in_quat, *in_quat.add(1), *in_quat.add(2), *in_quat.add(3)];
-        let r = hierarchy::inverse_hierarchy_rotation(&*header, slot, q);
-        *out_quat = r[0];
-        *out_quat.add(1) = r[1];
-        *out_quat.add(2) = r[2];
-        *out_quat.add(3) = r[3];
-    }
+    ffi_guard!("inverse_hierarchy_rotation", (), {
+        if header.is_null() || in_quat.is_null() || out_quat.is_null() {
+            return;
+        }
+        // SAFETY: `in_quat` and `out_quat` point to 4 floats.
+        unsafe {
+            let q = [*in_quat, *in_quat.add(1), *in_quat.add(2), *in_quat.add(3)];
+            let r = hierarchy::inverse_hierarchy_rotation(&*header, slot, q);
+            *out_quat = r[0];
+            *out_quat.add(1) = r[1];
+            *out_quat.add(2) = r[2];
+            *out_quat.add(3) = r[3];
+        }
+    })
 }
 
 extern "C" fn reset_all() {
-    // SAFETY: caller ensures no active references remain.
-    unsafe { world::reset_all() };
+    ffi_guard!("reset_all", (), {
+        // SAFETY: caller ensures no active references remain.
+        unsafe { world::reset_all() };
+    })
 }
 
 extern "C" fn particle_api() -> *const ParticleApi {
-    particles::api()
+    ffi_guard!("particle_api", std::ptr::null(), { particles::api() })
 }
 
 extern "C" fn render_world_api() -> *const RenderWorldApi {
-    &RENDER_API
+    ffi_guard!("render_world_api", std::ptr::null(), { &RENDER_API })
 }
 
 extern "C" fn skinning_api() -> *const SkinningApi {
-    skinning::api()
+    ffi_guard!("skinning_api", std::ptr::null(), { skinning::api() })
 }
 
 extern "C" fn rw_transform_epoch_ptr() -> *mut u64 {
-    render_world::transform_epoch_ptr()
+    ffi_guard!("rw_transform_epoch_ptr", std::ptr::null_mut(), {
+        render_world::transform_epoch_ptr()
+    })
 }
 
 #[inline]
@@ -563,47 +629,53 @@ extern "C" fn rw_renderer_add(
     world_center: *const f32,
     world_extents: *const f32,
 ) -> u32 {
-    let (lc, le, wc, we) = unsafe {
-        (
-            read_vec3(local_center),
-            read_vec3(local_extents),
-            read_vec3(world_center),
-            read_vec3(world_extents),
-        )
-    };
-    render_world::with_render_world(|rw| {
-        let slot = rw.renderers.add(
-            flags,
-            layer,
-            shadow_mode,
-            rendering_layer_mask,
-            sorting_layer_value,
-            lod_group_slot,
-            lod_level_mask,
-            rendered_frame,
-            transform_header,
-            transform_slot,
-            lc,
-            le,
-            wc,
-            we,
-        );
-        rw.invalidate_draw_slot_all(slot as usize);
-        slot
+    ffi_guard!("rw_renderer_add", u32::MAX, {
+        let (lc, le, wc, we) = unsafe {
+            (
+                read_vec3(local_center),
+                read_vec3(local_extents),
+                read_vec3(world_center),
+                read_vec3(world_extents),
+            )
+        };
+        render_world::with_render_world(|rw| {
+            let slot = rw.renderers.add(
+                flags,
+                layer,
+                shadow_mode,
+                rendering_layer_mask,
+                sorting_layer_value,
+                lod_group_slot,
+                lod_level_mask,
+                rendered_frame,
+                transform_header,
+                transform_slot,
+                lc,
+                le,
+                wc,
+                we,
+            );
+            rw.invalidate_draw_slot_all(slot as usize);
+            slot
+        })
     })
 }
 
 extern "C" fn rw_renderer_remove(slot: u32) {
-    render_world::with_render_world(|rw| {
-        rw.renderers.remove(slot);
-        rw.invalidate_draw_slot_all(slot as usize);
-    });
+    ffi_guard!("rw_renderer_remove", (), {
+        render_world::with_render_world(|rw| {
+            rw.renderers.remove(slot);
+            rw.invalidate_draw_slot_all(slot as usize);
+        });
+    })
 }
 
 extern "C" fn rw_renderer_compact() -> u32 {
-    render_world::with_render_world(|rw| {
-        rw.clear_all_draw_tables();
-        rw.renderers.compact()
+    ffi_guard!("rw_renderer_compact", 0, {
+        render_world::with_render_world(|rw| {
+            rw.clear_all_draw_tables();
+            rw.renderers.compact()
+        })
     })
 }
 
@@ -612,24 +684,32 @@ extern "C" fn rw_renderer_set_transform(
     header: *mut TransformHierarchyHeader,
     transform_slot: u32,
 ) {
-    render_world::with_render_world(|rw| {
-        rw.renderers.set_transform(slot, header, transform_slot);
-        rw.invalidate_draw_slot_all(slot as usize);
-    });
+    ffi_guard!("rw_renderer_set_transform", (), {
+        render_world::with_render_world(|rw| {
+            rw.renderers.set_transform(slot, header, transform_slot);
+            rw.invalidate_draw_slot_all(slot as usize);
+        });
+    })
 }
 
 extern "C" fn rw_renderer_mark_bounds_dirty(slot: u32) {
-    render_world::with_render_world(|rw| rw.renderers.mark_bounds_dirty(slot));
+    ffi_guard!("rw_renderer_mark_bounds_dirty", (), {
+        render_world::with_render_world(|rw| rw.renderers.mark_bounds_dirty(slot));
+    })
 }
 
 extern "C" fn rw_renderer_set_local_bounds(slot: u32, center: *const f32, extents: *const f32) {
-    let (c, e) = unsafe { (read_vec3(center), read_vec3(extents)) };
-    render_world::with_render_world(|rw| rw.renderers.set_local_bounds(slot, c, e));
+    ffi_guard!("rw_renderer_set_local_bounds", (), {
+        let (c, e) = unsafe { (read_vec3(center), read_vec3(extents)) };
+        render_world::with_render_world(|rw| rw.renderers.set_local_bounds(slot, c, e));
+    })
 }
 
 extern "C" fn rw_renderer_set_world_bounds(slot: u32, center: *const f32, extents: *const f32) {
-    let (c, e) = unsafe { (read_vec3(center), read_vec3(extents)) };
-    render_world::with_render_world(|rw| rw.renderers.set_world_bounds(slot, c, e));
+    ffi_guard!("rw_renderer_set_world_bounds", (), {
+        let (c, e) = unsafe { (read_vec3(center), read_vec3(extents)) };
+        render_world::with_render_world(|rw| rw.renderers.set_world_bounds(slot, c, e));
+    })
 }
 
 extern "C" fn rw_renderer_set_meta(
@@ -642,26 +722,30 @@ extern "C" fn rw_renderer_set_meta(
     lod_group_slot: i32,
     lod_level_mask: u32,
 ) {
-    render_world::with_render_world(|rw| {
-        rw.renderers.set_meta(
-            slot,
-            flags,
-            layer,
-            shadow_mode,
-            rendering_layer_mask,
-            sorting_layer_value,
-            lod_group_slot,
-            lod_level_mask,
-        );
-        rw.invalidate_draw_slot_all(slot as usize);
-    });
+    ffi_guard!("rw_renderer_set_meta", (), {
+        render_world::with_render_world(|rw| {
+            rw.renderers.set_meta(
+                slot,
+                flags,
+                layer,
+                shadow_mode,
+                rendering_layer_mask,
+                sorting_layer_value,
+                lod_group_slot,
+                lod_level_mask,
+            );
+            rw.invalidate_draw_slot_all(slot as usize);
+        });
+    })
 }
 
 extern "C" fn rw_renderer_set_visibility(slot: u32, visible: i32, rendered_frame: i32) {
-    render_world::with_render_world(|rw| {
-        rw.renderers
-            .set_visibility_state(slot, visible != 0, rendered_frame)
-    });
+    ffi_guard!("rw_renderer_set_visibility", (), {
+        render_world::with_render_world(|rw| {
+            rw.renderers
+                .set_visibility_state(slot, visible != 0, rendered_frame)
+        });
+    })
 }
 
 extern "C" fn rw_renderer_get_world_bounds(
@@ -671,17 +755,19 @@ extern "C" fn rw_renderer_get_world_bounds(
     out_center: *mut f32,
     out_extents: *mut f32,
 ) -> i32 {
-    let Some((c, e)) = render_world::with_render_world(|rw| {
-        rw.renderers
-            .get_world_bounds(slot, transform_measured != 0, bounds_measured != 0)
-    }) else {
-        return 0;
-    };
-    unsafe {
-        write_vec3(out_center, c);
-        write_vec3(out_extents, e);
-    }
-    1
+    ffi_guard!("rw_renderer_get_world_bounds", 0, {
+        let Some((c, e)) = render_world::with_render_world(|rw| {
+            rw.renderers
+                .get_world_bounds(slot, transform_measured != 0, bounds_measured != 0)
+        }) else {
+            return 0;
+        };
+        unsafe {
+            write_vec3(out_center, c);
+            write_vec3(out_extents, e);
+        }
+        1
+    })
 }
 
 extern "C" fn rw_lod_group_create(
@@ -694,27 +780,31 @@ extern "C" fn rw_lod_group_create(
     header: *mut TransformHierarchyHeader,
     transform_slot: u32,
 ) -> u32 {
-    let ref_pt = unsafe { read_vec3(local_ref_point) };
-    let h_slice = if heights.is_null() || height_count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(heights, height_count as usize) }
-    };
-    render_world::with_render_world(|rw| {
-        rw.lod_groups.create(
-            enabled_and_active != 0,
-            forced_level,
-            ref_pt,
-            local_size,
-            h_slice,
-            header,
-            transform_slot,
-        )
+    ffi_guard!("rw_lod_group_create", u32::MAX, {
+        let ref_pt = unsafe { read_vec3(local_ref_point) };
+        let h_slice = if heights.is_null() || height_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(heights, height_count as usize) }
+        };
+        render_world::with_render_world(|rw| {
+            rw.lod_groups.create(
+                enabled_and_active != 0,
+                forced_level,
+                ref_pt,
+                local_size,
+                h_slice,
+                header,
+                transform_slot,
+            )
+        })
     })
 }
 
 extern "C" fn rw_lod_group_destroy(slot: u32) {
-    render_world::with_render_world(|rw| rw.lod_groups.destroy(slot));
+    ffi_guard!("rw_lod_group_destroy", (), {
+        render_world::with_render_world(|rw| rw.lod_groups.destroy(slot));
+    })
 }
 
 extern "C" fn rw_lod_group_update(
@@ -728,24 +818,26 @@ extern "C" fn rw_lod_group_update(
     header: *mut TransformHierarchyHeader,
     transform_slot: u32,
 ) {
-    let ref_pt = unsafe { read_vec3(local_ref_point) };
-    let h_slice = if heights.is_null() || height_count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(heights, height_count as usize) }
-    };
-    render_world::with_render_world(|rw| {
-        rw.lod_groups.update(
-            slot,
-            enabled_and_active != 0,
-            forced_level,
-            ref_pt,
-            local_size,
-            h_slice,
-            header,
-            transform_slot,
-        )
-    });
+    ffi_guard!("rw_lod_group_update", (), {
+        let ref_pt = unsafe { read_vec3(local_ref_point) };
+        let h_slice = if heights.is_null() || height_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(heights, height_count as usize) }
+        };
+        render_world::with_render_world(|rw| {
+            rw.lod_groups.update(
+                slot,
+                enabled_and_active != 0,
+                forced_level,
+                ref_pt,
+                local_size,
+                h_slice,
+                header,
+                transform_slot,
+            )
+        });
+    })
 }
 
 extern "C" fn rw_cull_camera_srp(
@@ -760,25 +852,35 @@ extern "C" fn rw_cull_camera_srp(
     probe_anchor_cap: u32,
     out_counts: *mut CullCounts,
 ) {
-    if params.is_null() {
-        if !out_counts.is_null() {
-            unsafe { *out_counts = CullCounts::default() };
+    ffi_guard!(
+        "rw_cull_camera_srp",
+        {
+            if !out_counts.is_null() {
+                unsafe { *out_counts = CullCounts::default() };
+            }
+        },
+        {
+            if params.is_null() {
+                if !out_counts.is_null() {
+                    unsafe { *out_counts = CullCounts::default() };
+                }
+                return;
+            }
+            let counts = render_world::with_render_world(|rw| unsafe {
+                culling::cull_camera_srp(
+                    rw,
+                    &*params,
+                    slice_mut_or_empty(out_visible, visible_cap),
+                    slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+                    slice_mut_or_empty(out_gpu_driven_newly_visible, gpu_driven_cap),
+                    slice_mut_or_empty(out_probe_anchors, probe_anchor_cap),
+                )
+            });
+            if !out_counts.is_null() {
+                unsafe { *out_counts = counts };
+            }
         }
-        return;
-    }
-    let counts = render_world::with_render_world(|rw| unsafe {
-        culling::cull_camera_srp(
-            rw,
-            &*params,
-            slice_mut_or_empty(out_visible, visible_cap),
-            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
-            slice_mut_or_empty(out_gpu_driven_newly_visible, gpu_driven_cap),
-            slice_mut_or_empty(out_probe_anchors, probe_anchor_cap),
-        )
-    });
-    if !out_counts.is_null() {
-        unsafe { *out_counts = counts };
-    }
+    )
 }
 
 extern "C" fn rw_cull_camera_builtin(
@@ -789,23 +891,33 @@ extern "C" fn rw_cull_camera_builtin(
     newly_visible_cap: u32,
     out_counts: *mut CullCounts,
 ) {
-    if params.is_null() {
-        if !out_counts.is_null() {
-            unsafe { *out_counts = CullCounts::default() };
+    ffi_guard!(
+        "rw_cull_camera_builtin",
+        {
+            if !out_counts.is_null() {
+                unsafe { *out_counts = CullCounts::default() };
+            }
+        },
+        {
+            if params.is_null() {
+                if !out_counts.is_null() {
+                    unsafe { *out_counts = CullCounts::default() };
+                }
+                return;
+            }
+            let counts = render_world::with_render_world(|rw| unsafe {
+                culling::cull_camera_builtin(
+                    rw,
+                    &*params,
+                    slice_mut_or_empty(out_visible, visible_cap),
+                    slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+                )
+            });
+            if !out_counts.is_null() {
+                unsafe { *out_counts = counts };
+            }
         }
-        return;
-    }
-    let counts = render_world::with_render_world(|rw| unsafe {
-        culling::cull_camera_builtin(
-            rw,
-            &*params,
-            slice_mut_or_empty(out_visible, visible_cap),
-            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
-        )
-    });
-    if !out_counts.is_null() {
-        unsafe { *out_counts = counts };
-    }
+    )
 }
 
 extern "C" fn rw_cull_shadow_split(
@@ -816,23 +928,33 @@ extern "C" fn rw_cull_shadow_split(
     newly_visible_cap: u32,
     out_counts: *mut CullCounts,
 ) {
-    if params.is_null() {
-        if !out_counts.is_null() {
-            unsafe { *out_counts = CullCounts::default() };
+    ffi_guard!(
+        "rw_cull_shadow_split",
+        {
+            if !out_counts.is_null() {
+                unsafe { *out_counts = CullCounts::default() };
+            }
+        },
+        {
+            if params.is_null() {
+                if !out_counts.is_null() {
+                    unsafe { *out_counts = CullCounts::default() };
+                }
+                return;
+            }
+            let counts = render_world::with_render_world(|rw| unsafe {
+                culling::cull_shadow_split(
+                    rw,
+                    &*params,
+                    slice_mut_or_empty(out_visible, visible_cap),
+                    slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+                )
+            });
+            if !out_counts.is_null() {
+                unsafe { *out_counts = counts };
+            }
         }
-        return;
-    }
-    let counts = render_world::with_render_world(|rw| unsafe {
-        culling::cull_shadow_split(
-            rw,
-            &*params,
-            slice_mut_or_empty(out_visible, visible_cap),
-            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
-        )
-    });
-    if !out_counts.is_null() {
-        unsafe { *out_counts = counts };
-    }
+    )
 }
 
 extern "C" fn rw_compute_shadow_caster_bounds(
@@ -840,19 +962,21 @@ extern "C" fn rw_compute_shadow_caster_bounds(
     out_center: *mut f32,
     out_extents: *mut f32,
 ) -> i32 {
-    if params.is_null() {
-        return 0;
-    }
-    let Some((c, e)) = render_world::with_render_world(|rw| unsafe {
-        culling::compute_shadow_caster_bounds(rw, &*params)
-    }) else {
-        return 0;
-    };
-    unsafe {
-        write_vec3(out_center, c);
-        write_vec3(out_extents, e);
-    }
-    1
+    ffi_guard!("rw_compute_shadow_caster_bounds", 0, {
+        if params.is_null() {
+            return 0;
+        }
+        let Some((c, e)) = render_world::with_render_world(|rw| unsafe {
+            culling::compute_shadow_caster_bounds(rw, &*params)
+        }) else {
+            return 0;
+        };
+        unsafe {
+            write_vec3(out_center, c);
+            write_vec3(out_extents, e);
+        }
+        1
+    })
 }
 
 extern "C" fn rw_cull_builtin_shadow_casters(
@@ -863,29 +987,41 @@ extern "C" fn rw_cull_builtin_shadow_casters(
     newly_visible_cap: u32,
     out_counts: *mut CullCounts,
 ) {
-    if params.is_null() {
-        if !out_counts.is_null() {
-            unsafe { *out_counts = CullCounts::default() };
+    ffi_guard!(
+        "rw_cull_builtin_shadow_casters",
+        {
+            if !out_counts.is_null() {
+                unsafe { *out_counts = CullCounts::default() };
+            }
+        },
+        {
+            if params.is_null() {
+                if !out_counts.is_null() {
+                    unsafe { *out_counts = CullCounts::default() };
+                }
+                return;
+            }
+            let counts = render_world::with_render_world(|rw| unsafe {
+                culling::cull_builtin_shadow_casters(
+                    rw,
+                    &*params,
+                    slice_mut_or_empty(out_visible, visible_cap),
+                    slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+                )
+            });
+            if !out_counts.is_null() {
+                unsafe { *out_counts = counts };
+            }
         }
-        return;
-    }
-    let counts = render_world::with_render_world(|rw| unsafe {
-        culling::cull_builtin_shadow_casters(
-            rw,
-            &*params,
-            slice_mut_or_empty(out_visible, visible_cap),
-            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
-        )
-    });
-    if !out_counts.is_null() {
-        unsafe { *out_counts = counts };
-    }
+    )
 }
 
 extern "C" fn rw_collect_invisible(last_frame: i32, out_slots: *mut u32, cap: u32) -> u32 {
-    render_world::with_render_world(|rw| unsafe {
-        rw.renderers
-            .collect_invisible(last_frame, slice_mut_or_empty(out_slots, cap))
+    ffi_guard!("rw_collect_invisible", 0, {
+        render_world::with_render_world(|rw| unsafe {
+            rw.renderers
+                .collect_invisible(last_frame, slice_mut_or_empty(out_slots, cap))
+        })
     })
 }
 
@@ -902,37 +1038,39 @@ extern "C" fn rw_evaluate_culling_group(
     out_events: *mut NativeCullingGroupEvent,
     event_cap: u32,
 ) -> u32 {
-    if spheres.is_null()
-        || states.is_null()
-        || sent_states.is_null()
-        || planes.is_null()
-        || count == 0
-    {
-        return 0;
-    }
-    unsafe {
-        let s_slice = std::slice::from_raw_parts(spheres, count as usize);
-        let st_slice = std::slice::from_raw_parts_mut(states, count as usize);
-        let sent_slice = std::slice::from_raw_parts_mut(sent_states, count as usize);
-        let p_arr = &*(planes as *const [NativePlane; 6]);
-        let d_slice = if distances.is_null() || dist_count == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(distances, dist_count as usize)
-        };
-        let ref_pt = read_vec3(reference_point);
-        let ev_slice = slice_mut_or_empty(out_events, event_cap);
-        culling::evaluate_culling_group(
-            s_slice,
-            st_slice,
-            sent_slice,
-            p_arr,
-            d_slice,
-            ref_pt,
-            has_target_camera != 0,
-            ev_slice,
-        )
-    }
+    ffi_guard!("rw_evaluate_culling_group", 0, {
+        if spheres.is_null()
+            || states.is_null()
+            || sent_states.is_null()
+            || planes.is_null()
+            || count == 0
+        {
+            return 0;
+        }
+        unsafe {
+            let s_slice = std::slice::from_raw_parts(spheres, count as usize);
+            let st_slice = std::slice::from_raw_parts_mut(states, count as usize);
+            let sent_slice = std::slice::from_raw_parts_mut(sent_states, count as usize);
+            let p_arr = &*(planes as *const [NativePlane; 6]);
+            let d_slice = if distances.is_null() || dist_count == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(distances, dist_count as usize)
+            };
+            let ref_pt = read_vec3(reference_point);
+            let ev_slice = slice_mut_or_empty(out_events, event_cap);
+            culling::evaluate_culling_group(
+                s_slice,
+                st_slice,
+                sent_slice,
+                p_arr,
+                d_slice,
+                ref_pt,
+                has_target_camera != 0,
+                ev_slice,
+            )
+        }
+    })
 }
 
 extern "C" fn rw_gather_transform_dispatch(
@@ -947,20 +1085,22 @@ extern "C" fn rw_gather_transform_dispatch(
     out_scales: *mut f32,
     out_parent_ids: *mut i32,
 ) {
-    unsafe {
-        culling::gather_transform_dispatch(
-            headers,
-            slots,
-            count,
-            tracking_type,
-            transform_measured != 0,
-            out_matrices as *mut [f32; 16],
-            out_positions as *mut [f32; 3],
-            out_rotations as *mut [f32; 4],
-            out_scales as *mut [f32; 3],
-            out_parent_ids,
-        );
-    }
+    ffi_guard!("rw_gather_transform_dispatch", (), {
+        unsafe {
+            culling::gather_transform_dispatch(
+                headers,
+                slots,
+                count,
+                tracking_type,
+                transform_measured != 0,
+                out_matrices as *mut [f32; 16],
+                out_positions as *mut [f32; 3],
+                out_rotations as *mut [f32; 4],
+                out_scales as *mut [f32; 3],
+                out_parent_ids,
+            );
+        }
+    })
 }
 
 extern "C" fn rw_transform_bounds_to_world(
@@ -971,29 +1111,35 @@ extern "C" fn rw_transform_bounds_to_world(
     out_center: *mut f32,
     out_extents: *mut f32,
 ) {
-    if matrix16.is_null() {
-        return;
-    }
-    unsafe {
-        let lc = read_vec3(local_center);
-        let le = read_vec3(local_extents);
-        let mat = &*(matrix16 as *const [f32; 16]);
-        let (wc, we) = math::transform_bounds_to_world(lc, le, mat, bounds_measured != 0);
-        write_vec3(out_center, wc);
-        write_vec3(out_extents, we);
-    }
+    ffi_guard!("rw_transform_bounds_to_world", (), {
+        if matrix16.is_null() {
+            return;
+        }
+        unsafe {
+            let lc = read_vec3(local_center);
+            let le = read_vec3(local_extents);
+            let mat = &*(matrix16 as *const [f32; 16]);
+            let (wc, we) = math::transform_bounds_to_world(lc, le, mat, bounds_measured != 0);
+            write_vec3(out_center, wc);
+            write_vec3(out_extents, we);
+        }
+    })
 }
 
 extern "C" fn rw_reset_all() {
-    render_world::with_render_world(|rw| {
-        rw.renderers.clear();
-        rw.lod_groups.clear();
-        rw.clear_all_draw_tables();
-    });
+    ffi_guard!("rw_reset_all", (), {
+        render_world::with_render_world(|rw| {
+            rw.renderers.clear();
+            rw.lod_groups.clear();
+            rw.clear_all_draw_tables();
+        });
+    })
 }
 
 extern "C" fn rw_draw_table_reset(table_id: u32, stamp: u32) {
-    render_world::with_render_world(|rw| rw.draw_table_mut(table_id).reset(stamp));
+    ffi_guard!("rw_draw_table_reset", (), {
+        render_world::with_render_world(|rw| rw.draw_table_mut(table_id).reset(stamp));
+    })
 }
 
 extern "C" fn rw_draw_table_update_material_handle(
@@ -1001,10 +1147,12 @@ extern "C" fn rw_draw_table_update_material_handle(
     material_slot: u32,
     new_handle: u64,
 ) {
-    render_world::with_render_world(|rw| {
-        rw.draw_table_mut(table_id)
-            .update_material_handle(material_slot, new_handle);
-    });
+    ffi_guard!("rw_draw_table_update_material_handle", (), {
+        render_world::with_render_world(|rw| {
+            rw.draw_table_mut(table_id)
+                .update_material_handle(material_slot, new_handle);
+        });
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1025,38 +1173,40 @@ extern "C" fn rw_draw_table_set_slot(
     dist_bucket_key: u32,
     sequence: *mut i64,
 ) {
-    let slice = if entries.is_null() || entry_count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(entries, entry_count as usize) }
-    };
-    let mut seq = if sequence.is_null() {
-        0
-    } else {
-        unsafe { *sequence }
-    };
-    render_world::with_render_world(|rw| {
-        rw.draw_table_mut(table_id).set_slot(
-            slot,
-            stamp,
-            kind,
-            model_header,
-            model_slot,
-            model_version,
-            slice,
-            append_keys != 0,
-            range_low,
-            range_high,
-            use_queue != 0,
-            dist_bucket_key,
-            &mut seq,
-        );
-    });
-    if !sequence.is_null() {
-        unsafe {
-            *sequence = seq;
+    ffi_guard!("rw_draw_table_set_slot", (), {
+        let slice = if entries.is_null() || entry_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(entries, entry_count as usize) }
+        };
+        let mut seq = if sequence.is_null() {
+            0
+        } else {
+            unsafe { *sequence }
+        };
+        render_world::with_render_world(|rw| {
+            rw.draw_table_mut(table_id).set_slot(
+                slot,
+                stamp,
+                kind,
+                model_header,
+                model_slot,
+                model_version,
+                slice,
+                append_keys != 0,
+                range_low,
+                range_high,
+                use_queue != 0,
+                dist_bucket_key,
+                &mut seq,
+            );
+        });
+        if !sequence.is_null() {
+            unsafe {
+                *sequence = seq;
+            }
         }
-    }
+    })
 }
 
 extern "C" fn rw_draw_table_cull_and_emit_shadow_split(
@@ -1065,15 +1215,25 @@ extern "C" fn rw_draw_table_cull_and_emit_shadow_split(
     emit_params: *const NativeShadowEmitParams,
     out_result: *mut NativeShadowEmitResult,
 ) {
-    if cull_params.is_null() || emit_params.is_null() || out_result.is_null() {
-        return;
-    }
-    let res = render_world::with_render_world(|rw| unsafe {
-        draw_table::cull_and_emit_shadow_split(rw, table_id, &*cull_params, &*emit_params)
-    });
-    unsafe {
-        *out_result = res;
-    }
+    ffi_guard!(
+        "rw_draw_table_cull_and_emit_shadow_split",
+        {
+            if !out_result.is_null() {
+                unsafe { *out_result = std::mem::zeroed() };
+            }
+        },
+        {
+            if cull_params.is_null() || emit_params.is_null() || out_result.is_null() {
+                return;
+            }
+            let res = render_world::with_render_world(|rw| unsafe {
+                draw_table::cull_and_emit_shadow_split(rw, table_id, &*cull_params, &*emit_params)
+            });
+            unsafe {
+                *out_result = res;
+            }
+        }
+    )
 }
 
 extern "C" fn rw_draw_table_collect_and_emit_visible(
@@ -1083,20 +1243,30 @@ extern "C" fn rw_draw_table_collect_and_emit_visible(
     emit_params: *const NativeVisibleEmitParams,
     out_result: *mut NativeShadowEmitResult,
 ) {
-    if emit_params.is_null() || out_result.is_null() {
-        return;
-    }
-    let slots = if visible_slots.is_null() || visible_count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(visible_slots, visible_count as usize) }
-    };
-    let res = render_world::with_render_world(|rw| unsafe {
-        draw_table::collect_and_emit_visible(rw, table_id, slots, &*emit_params)
-    });
-    unsafe {
-        *out_result = res;
-    }
+    ffi_guard!(
+        "rw_draw_table_collect_and_emit_visible",
+        {
+            if !out_result.is_null() {
+                unsafe { *out_result = std::mem::zeroed() };
+            }
+        },
+        {
+            if emit_params.is_null() || out_result.is_null() {
+                return;
+            }
+            let slots = if visible_slots.is_null() || visible_count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(visible_slots, visible_count as usize) }
+            };
+            let res = render_world::with_render_world(|rw| unsafe {
+                draw_table::collect_and_emit_visible(rw, table_id, slots, &*emit_params)
+            });
+            unsafe {
+                *out_result = res;
+            }
+        }
+    )
 }
 
 extern "C" fn rw_draw_table_sort_and_emit_mixed(
@@ -1106,18 +1276,54 @@ extern "C" fn rw_draw_table_sort_and_emit_mixed(
     fallback_key_count: u32,
     out_result: *mut NativeShadowEmitResult,
 ) {
-    if emit_params.is_null() || out_result.is_null() {
-        return;
-    }
-    let fb = if fallback_keys.is_null() || fallback_key_count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(fallback_keys, fallback_key_count as usize) }
-    };
-    let res = render_world::with_render_world(|rw| unsafe {
-        draw_table::sort_and_emit_mixed(rw, table_id, &*emit_params, fb)
-    });
-    unsafe {
-        *out_result = res;
+    ffi_guard!(
+        "rw_draw_table_sort_and_emit_mixed",
+        {
+            if !out_result.is_null() {
+                unsafe { *out_result = std::mem::zeroed() };
+            }
+        },
+        {
+            if emit_params.is_null() || out_result.is_null() {
+                return;
+            }
+            let fb = if fallback_keys.is_null() || fallback_key_count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(fallback_keys, fallback_key_count as usize) }
+            };
+            let res = render_world::with_render_world(|rw| unsafe {
+                draw_table::sort_and_emit_mixed(rw, table_id, &*emit_params, fb)
+            });
+            unsafe {
+                *out_result = res;
+            }
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_guard_catches_panics_and_returns_sentinel() {
+        extern "C" fn panicking_slot() -> u32 {
+            ffi_guard!("test_panicking_slot", u32::MAX, {
+                panic!("simulated world ffi panic");
+            })
+        }
+        extern "C" fn panicking_void() {
+            ffi_guard!("test_panicking_void", (), {
+                panic!("{}", String::from("simulated void panic"));
+            })
+        }
+        extern "C" fn ok_slot() -> u32 {
+            ffi_guard!("test_ok_slot", u32::MAX, { 7 })
+        }
+
+        assert_eq!(panicking_slot(), u32::MAX);
+        panicking_void();
+        assert_eq!(ok_slot(), 7);
     }
 }

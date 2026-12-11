@@ -613,40 +613,87 @@ pub fn api() -> NativeApi {
     }
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_ffi_panic(name: &'static str, payload: &(dyn std::any::Any + Send)) {
+    let message = panic_payload_message(payload);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tracing::error!(
+            target: "unbound_ffi",
+            "FFI panic caught in `{name}`: {message}"
+        );
+    }))
+    .is_err()
+    {
+        eprintln!("FFI panic caught in `{name}`: {message}");
+    }
+}
+
+macro_rules! ffi_guard {
+    ($name:expr, $fallback:expr, $body:block) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(value) => value,
+            Err(payload) => {
+                $crate::native_api::log_ffi_panic($name, payload.as_ref());
+                $fallback
+            }
+        }
+    };
+}
+
 extern "C" fn decode_block_texel(
     format: i32,
     block: *const u8,
     index: u32,
     output: *mut f32,
 ) -> i32 {
-    if block.is_null() || output.is_null() {
-        return 0;
-    }
-    let Some(format) = unbound_assets::texture::BlockFormat::from_unity_format(format) else {
-        return 0;
-    };
-    std::panic::catch_unwind(|| {
+    ffi_guard!("decode_block_texel", 0, {
+        if block.is_null() || output.is_null() {
+            return 0;
+        }
+        let Some(format) = unbound_assets::texture::BlockFormat::from_unity_format(format) else {
+            return 0;
+        };
         // The caller supplies exactly one block and four exclusive output components.
         let block = unsafe { std::slice::from_raw_parts(block, format.block_bytes()) };
         if let Some(pixel) =
             unbound_assets::texture::decode_block_texel(format, block, index as usize)
         {
             unsafe { std::slice::from_raw_parts_mut(output, 4) }.copy_from_slice(&pixel);
-            true
+            1
         } else {
-            false
+            0
         }
     })
-    .unwrap_or(false) as i32
 }
 
 /// Runs a fallible call, writing its error (or panic) into `error`: 0 or the call's value on
 /// success, -1 on failure.
-fn reported(error: *mut NativeBuffer, f: impl FnOnce() -> anyhow::Result<i32>) -> i32 {
+fn reported(
+    name: &'static str,
+    error: *mut NativeBuffer,
+    f: impl FnOnce() -> anyhow::Result<i32>,
+) -> i32 {
     let message = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(Ok(value)) => return value,
         Ok(Err(e)) => format!("{e:#}"),
-        Err(_) => "the realtime GI update panicked".to_string(),
+        Err(payload) => {
+            log_ffi_panic(name, payload.as_ref());
+            format!(
+                "native `{name}` panicked: {}",
+                panic_payload_message(payload.as_ref())
+            )
+        }
     };
     if !error.is_null() {
         unsafe { *error = NativeBuffer::from_vec(message.into_bytes()) };
@@ -661,7 +708,7 @@ extern "C" fn gi_update(
     count: i32,
     error: *mut NativeBuffer,
 ) -> i32 {
-    reported(error, || {
+    reported("gi_update", error, || {
         anyhow::ensure!(!frame.is_null(), "no frame");
         let frame = unsafe { &*frame };
         let lights = if lights.is_null() || count <= 0 {
@@ -679,7 +726,7 @@ extern "C" fn gi_set_environment(
     count: i32,
     error: *mut NativeBuffer,
 ) -> i32 {
-    reported(error, || {
+    reported("gi_set_environment", error, || {
         anyhow::ensure!(!faces.is_null() && count >= 0, "no environment");
         let faces = unsafe { std::slice::from_raw_parts(faces, count as usize) };
         crate::realtime_gi::set_environment(scene, faces)?;
@@ -688,31 +735,31 @@ extern "C" fn gi_set_environment(
 }
 
 extern "C" fn gi_read_atlas(scene: u64, atlas: i32, out: *mut u16, capacity: i32) -> i32 {
-    if out.is_null() || capacity <= 0 || atlas < 0 {
-        return -1;
-    }
-    let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
-    reported(std::ptr::null_mut(), || {
+    reported("gi_read_atlas", std::ptr::null_mut(), || {
+        anyhow::ensure!(
+            !out.is_null() && capacity > 0 && atlas >= 0,
+            "bad atlas read arguments"
+        );
+        let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
         Ok(crate::realtime_gi::read_atlas(scene, atlas as usize, out)? as i32)
     })
 }
 
 extern "C" fn gi_read_directionality(scene: u64, atlas: i32, out: *mut u8, capacity: i32) -> i32 {
-    if out.is_null() || capacity <= 0 || atlas < 0 {
-        return -1;
-    }
-    let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
-    reported(std::ptr::null_mut(), || {
+    reported("gi_read_directionality", std::ptr::null_mut(), || {
+        anyhow::ensure!(
+            !out.is_null() && capacity > 0 && atlas >= 0,
+            "bad directionality read arguments"
+        );
+        let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
         Ok(crate::realtime_gi::read_directionality(scene, atlas as usize, out)? as i32)
     })
 }
 
 extern "C" fn gi_read_probes(scene: u64, out: *mut f32, capacity: i32) -> i32 {
-    if out.is_null() || capacity < 0 {
-        return -1;
-    }
-    let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
-    reported(std::ptr::null_mut(), || {
+    reported("gi_read_probes", std::ptr::null_mut(), || {
+        anyhow::ensure!(!out.is_null() && capacity >= 0, "bad probe read arguments");
+        let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
         Ok(crate::realtime_gi::read_probes(scene, out)? as i32)
     })
 }
@@ -725,7 +772,7 @@ extern "C" fn gi_set_material(
     length: i64,
     error: *mut NativeBuffer,
 ) -> i32 {
-    reported(error, || {
+    reported("gi_set_material", error, || {
         anyhow::ensure!(
             system >= 0 && !bytes.is_null() && length >= 0,
             "a bad material texture"
@@ -743,7 +790,7 @@ extern "C" fn gi_set_emissive(
     rgb: *const f32,
     error: *mut NativeBuffer,
 ) -> i32 {
-    reported(error, || {
+    reported("gi_set_emissive", error, || {
         anyhow::ensure!(
             system >= 0 && renderer >= 0 && !rgb.is_null(),
             "a bad renderer or color"
@@ -769,7 +816,7 @@ extern "C" fn gi_realtime_uvs(
     out: *mut f32,
     error: *mut NativeBuffer,
 ) -> i32 {
-    reported(error, || {
+    reported("gi_realtime_uvs", error, || {
         anyhow::ensure!(
             system >= 0
                 && renderer >= 0
@@ -825,7 +872,7 @@ extern "C" fn gi_automatic_uvs(
     out: *mut f32,
     error: *mut NativeBuffer,
 ) -> i32 {
-    reported(error, || {
+    reported("gi_automatic_uvs", error, || {
         anyhow::ensure!(
             system >= 0
                 && renderer >= 0
@@ -897,7 +944,7 @@ extern "C" fn unwrap_per_triangle_uv(
     out: *mut f32,
     error: *mut NativeBuffer,
 ) -> i32 {
-    reported(error, || {
+    reported("unwrap_per_triangle_uv", error, || {
         anyhow::ensure!(
             vertices >= 0
                 && index_count >= 0
@@ -970,16 +1017,23 @@ extern "C" fn unwrap_per_triangle_uv(
 }
 
 extern "C" fn gamepads_state(family: *const u8, length: i32, out: *mut u8, capacity: i32) -> i32 {
-    std::panic::catch_unwind(|| {
-        let family = unsafe { std::slice::from_raw_parts(family, length.max(0) as usize) };
-        let out = unsafe { std::slice::from_raw_parts_mut(out, capacity.max(0) as usize) };
+    ffi_guard!("gamepads_state", 0, {
+        let family = if family.is_null() || length <= 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(family, length as usize) }
+        };
+        let out = if out.is_null() || capacity <= 0 {
+            &mut [][..]
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) }
+        };
         crate::gamepads::state(std::str::from_utf8(family).unwrap_or(""), out) as i32
     })
-    .unwrap_or(0)
 }
 
 extern "C" fn gamepads_rumble(family: *const u8, length: i32, id: i32, low: f32, high: f32) -> i32 {
-    std::panic::catch_unwind(|| {
+    ffi_guard!("gamepads_rumble", 0, {
         let family = if family.is_null() || length <= 0 {
             ""
         } else {
@@ -988,7 +1042,6 @@ extern "C" fn gamepads_rumble(family: *const u8, length: i32, id: i32, low: f32,
         };
         i32::from(crate::gamepads::rumble(family, id, low, high))
     })
-    .unwrap_or(0)
 }
 
 extern "C" fn video_frame(
@@ -997,38 +1050,33 @@ extern "C" fn video_frame(
     handles: *const u64,
     error: *mut NativeBuffer,
 ) -> i32 {
-    let handles = unsafe { [*handles, *handles.add(1), *handles.add(2)] };
-    // The planes are uploads: plain handles only (render protocol 6).
-    for h in handles {
-        if let Err(e) = handle::plain(h, "video_frame") {
-            unsafe { *error = NativeBuffer::from_vec(e.into_bytes()) };
-            return -1;
+    reported("video_frame", error, || {
+        anyhow::ensure!(!handles.is_null(), "no video plane handles");
+        let handles = unsafe { [*handles, *handles.add(1), *handles.add(2)] };
+        // The planes are uploads: plain handles only (render protocol 6).
+        for h in handles {
+            if let Err(e) = handle::plain(h, "video_frame") {
+                anyhow::bail!("{e}");
+            }
         }
-    }
-    let result = std::panic::catch_unwind(|| crate::video::frame(decoder, frame, handles))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("the decoder panicked")));
-    match result {
-        Ok(decoded) => decoded as i32,
-        Err(e) => {
-            unsafe { *error = NativeBuffer::from_vec(format!("{e:#}").into_bytes()) };
-            -1
-        }
-    }
+        Ok(crate::video::frame(decoder, frame, handles)? as i32)
+    })
 }
 
 extern "C" fn video_audio_pull(id: u64, out: *mut f32, capacity: i32) -> i32 {
-    if out.is_null() || capacity <= 0 {
-        return 0;
-    }
-    std::panic::catch_unwind(|| {
+    ffi_guard!("video_audio_pull", 0, {
+        if out.is_null() || capacity <= 0 {
+            return 0;
+        }
         let slice = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
         crate::video::audio_pull(id, slice) as i32
     })
-    .unwrap_or(0)
 }
 
 extern "C" fn font_glyph_index(font: u64, codepoint: u32) -> u32 {
-    std::panic::catch_unwind(|| crate::fonts::glyph_index(font, codepoint)).unwrap_or(0)
+    ffi_guard!("font_glyph_index", 0, {
+        crate::fonts::glyph_index(font, codepoint)
+    })
 }
 
 extern "C" fn font_render_glyph(
@@ -1041,33 +1089,54 @@ extern "C" fn font_render_glyph(
     info: *mut TextCoreGlyphInfo,
     out: *mut NativeBuffer,
 ) -> i32 {
-    let rendered = std::panic::catch_unwind(|| {
-        crate::fonts::textcore_glyph(font, glyph, pixels, flags, render_mode, padding)
-    });
-    unsafe {
-        let Ok(Some(tile)) = rendered else {
-            *info = TextCoreGlyphInfo::default();
-            *out = NativeBuffer::empty();
-            return 0;
-        };
-        let g = tile.glyph;
-        *info = TextCoreGlyphInfo {
-            width: g.width,
-            height: g.height,
-            bearing_x: g.bearing_x,
-            bearing_y: g.bearing_y,
-            advance: g.advance,
-            rect_width: g.rect_width,
-            rect_height: g.rect_height,
-            padding: tile.padding,
-        };
-        *out = if tile.pixels.is_empty() {
-            NativeBuffer::empty()
-        } else {
-            NativeBuffer::from_vec(tile.pixels)
-        };
-    }
-    1
+    let reset = || {
+        if !info.is_null() {
+            unsafe { *info = TextCoreGlyphInfo::default() };
+        }
+        if !out.is_null() {
+            unsafe { *out = NativeBuffer::empty() };
+        }
+    };
+    ffi_guard!(
+        "font_render_glyph",
+        {
+            reset();
+            0
+        },
+        {
+            let Some(tile) =
+                crate::fonts::textcore_glyph(font, glyph, pixels, flags, render_mode, padding)
+            else {
+                reset();
+                return 0;
+            };
+            let g = tile.glyph;
+            if !info.is_null() {
+                unsafe {
+                    *info = TextCoreGlyphInfo {
+                        width: g.width,
+                        height: g.height,
+                        bearing_x: g.bearing_x,
+                        bearing_y: g.bearing_y,
+                        advance: g.advance,
+                        rect_width: g.rect_width,
+                        rect_height: g.rect_height,
+                        padding: tile.padding,
+                    };
+                }
+            }
+            if !out.is_null() {
+                unsafe {
+                    *out = if tile.pixels.is_empty() {
+                        NativeBuffer::empty()
+                    } else {
+                        NativeBuffer::from_vec(tile.pixels)
+                    };
+                }
+            }
+            1
+        }
+    )
 }
 
 extern "C" fn image_decode(
@@ -1078,30 +1147,57 @@ extern "C" fn image_decode(
     jpeg: *mut i32,
     pixels: *mut NativeBuffer,
 ) -> i32 {
-    let input = if bytes.is_null() || length <= 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(bytes, length as usize) }
+    let reset = || unsafe {
+        if !width.is_null() {
+            *width = 0;
+        }
+        if !height.is_null() {
+            *height = 0;
+        }
+        if !jpeg.is_null() {
+            *jpeg = 0;
+        }
+        if !pixels.is_null() {
+            *pixels = NativeBuffer::empty();
+        }
     };
-    let decoded = std::panic::catch_unwind(|| unbound_assets::image_io::decode(input));
-    unsafe {
-        match decoded {
-            Ok(Ok(image)) => {
-                *width = image.width as i32;
-                *height = image.height as i32;
-                *jpeg = image.jpeg as i32;
-                *pixels = NativeBuffer::from_vec(image.rgba);
-                1
-            }
-            _ => {
-                *width = 0;
-                *height = 0;
-                *jpeg = 0;
-                *pixels = NativeBuffer::empty();
-                0
+    ffi_guard!(
+        "image_decode",
+        {
+            reset();
+            0
+        },
+        {
+            let input = if bytes.is_null() || length <= 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(bytes, length as usize) }
+            };
+            match unbound_assets::image_io::decode(input) {
+                Ok(image) => {
+                    unsafe {
+                        if !width.is_null() {
+                            *width = image.width as i32;
+                        }
+                        if !height.is_null() {
+                            *height = image.height as i32;
+                        }
+                        if !jpeg.is_null() {
+                            *jpeg = image.jpeg as i32;
+                        }
+                        if !pixels.is_null() {
+                            *pixels = NativeBuffer::from_vec(image.rgba);
+                        }
+                    }
+                    1
+                }
+                Err(_) => {
+                    reset();
+                    0
+                }
             }
         }
-    }
+    )
 }
 
 extern "C" fn image_encode(
@@ -1114,26 +1210,6 @@ extern "C" fn image_encode(
     output: *mut NativeBuffer,
 ) -> i32 {
     use unbound_assets::image_io::{Encoding, encode_rgba_f32, encode_rgba8};
-    let (w, h) = (width.max(0) as u32, height.max(0) as u32);
-    let count = (w as usize) * (h as usize) * 4;
-    let encoded = std::panic::catch_unwind(|| {
-        if pixels.is_null() || count == 0 {
-            anyhow::bail!("no pixels");
-        }
-        if float != 0 {
-            let data = unsafe { std::slice::from_raw_parts(pixels as *const f32, count) };
-            if encoding == 3 {
-                return encode_rgba_f32(w, h, data, false);
-            }
-            let bytes: Vec<u8> = data
-                .iter()
-                .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
-                .collect();
-            return encode_rgba8(encoding_of(encoding, quality), w, h, &bytes);
-        }
-        let data = unsafe { std::slice::from_raw_parts(pixels, count) };
-        encode_rgba8(encoding_of(encoding, quality), w, h, data)
-    });
     fn encoding_of(encoding: i32, quality: i32) -> Encoding {
         match encoding {
             1 => Encoding::Jpg(quality.clamp(1, 100) as u8),
@@ -1142,18 +1218,59 @@ extern "C" fn image_encode(
             _ => Encoding::Png,
         }
     }
-    unsafe {
-        match encoded {
-            Ok(Ok(bytes)) => {
-                *output = NativeBuffer::from_vec(bytes);
-                1
+    let reset = || {
+        if !output.is_null() {
+            unsafe { *output = NativeBuffer::empty() };
+        }
+    };
+    ffi_guard!(
+        "image_encode",
+        {
+            reset();
+            0
+        },
+        {
+            let (w, h) = (width.max(0) as u32, height.max(0) as u32);
+            let Some(count) = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+            else {
+                reset();
+                return 0;
+            };
+            if pixels.is_null() || count == 0 {
+                reset();
+                return 0;
             }
-            _ => {
-                *output = NativeBuffer::empty();
-                0
+            let encoded = if float != 0 {
+                let data = unsafe { std::slice::from_raw_parts(pixels as *const f32, count) };
+                if encoding == 3 {
+                    encode_rgba_f32(w, h, data, false)
+                } else {
+                    let bytes: Vec<u8> = data
+                        .iter()
+                        .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+                        .collect();
+                    encode_rgba8(encoding_of(encoding, quality), w, h, &bytes)
+                }
+            } else {
+                let data = unsafe { std::slice::from_raw_parts(pixels, count) };
+                encode_rgba8(encoding_of(encoding, quality), w, h, data)
+            };
+            match encoded {
+                Ok(bytes) => {
+                    if !output.is_null() {
+                        unsafe { *output = NativeBuffer::from_vec(bytes) };
+                    }
+                    1
+                }
+                Err(_) => {
+                    reset();
+                    0
+                }
             }
         }
-    }
+    )
 }
 
 extern "C" fn font_glyph(
@@ -1164,29 +1281,46 @@ extern "C" fn font_glyph(
     info: *mut GlyphInfo,
     pixels: *mut NativeBuffer,
 ) -> i32 {
-    let rendered = std::panic::catch_unwind(|| crate::fonts::glyph(font, codepoint, size, style));
-    let Ok(Some(glyph)) = rendered else {
-        unsafe {
+    let reset = || unsafe {
+        if !info.is_null() {
             *info = GlyphInfo::default();
+        }
+        if !pixels.is_null() {
             *pixels = NativeBuffer::empty();
         }
-        return 0;
     };
-    unsafe {
-        *info = GlyphInfo {
-            advance: glyph.advance,
-            left: glyph.left,
-            top: glyph.top as f32 + glyph.top_offset,
-            width: glyph.width,
-            height: glyph.height,
-        };
-        *pixels = if glyph.coverage.is_empty() {
-            NativeBuffer::empty()
-        } else {
-            NativeBuffer::from_vec(glyph.coverage)
-        };
-    }
-    1
+    ffi_guard!(
+        "font_glyph",
+        {
+            reset();
+            0
+        },
+        {
+            let Some(glyph) = crate::fonts::glyph(font, codepoint, size, style) else {
+                reset();
+                return 0;
+            };
+            unsafe {
+                if !info.is_null() {
+                    *info = GlyphInfo {
+                        advance: glyph.advance,
+                        left: glyph.left,
+                        top: glyph.top as f32 + glyph.top_offset,
+                        width: glyph.width,
+                        height: glyph.height,
+                    };
+                }
+                if !pixels.is_null() {
+                    *pixels = if glyph.coverage.is_empty() {
+                        NativeBuffer::empty()
+                    } else {
+                        NativeBuffer::from_vec(glyph.coverage)
+                    };
+                }
+            }
+            1
+        }
+    )
 }
 
 unsafe fn text<'a>(data: *const u8, length: i32) -> &'a str {
@@ -1210,16 +1344,18 @@ pub fn set_log_sink(sink: Option<LogSink>) {
 
 /// Unity log types: 0 error, 1 assert, 2 warning, 3 log, 4 exception.
 extern "C" fn log(level: i32, data: *const u8, length: i32) {
-    let message = unsafe { text(data, length) };
-    match level {
-        0 | 1 | 4 => tracing::error!(target: "game", "{message}"),
-        2 => tracing::warn!(target: "game", "{message}"),
-        _ => tracing::info!(target: "game", "{message}"),
-    }
-    let sink = LOG_SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(sink) = sink {
-        sink(level, message);
-    }
+    ffi_guard!("log", (), {
+        let message = unsafe { text(data, length) };
+        match level {
+            0 | 1 | 4 => tracing::error!(target: "game", "{message}"),
+            2 => tracing::warn!(target: "game", "{message}"),
+            _ => tracing::info!(target: "game", "{message}"),
+        }
+        let sink = LOG_SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(sink) = sink {
+            sink(level, message);
+        }
+    })
 }
 
 extern "C" fn call(
@@ -1229,59 +1365,94 @@ extern "C" fn call(
     request_length: i32,
     out: *mut NativeBuffer,
 ) -> i32 {
-    let method = unsafe { text(method, method_length) };
-    let request = unsafe { text(request, request_length) };
-    let result = std::panic::catch_unwind(|| state::dispatch(method, request));
-    let (status, body) = match result {
-        Ok(Ok(body)) => (0, body),
-        Ok(Err(error)) => (1, format!("{error:#}")),
-        Err(_) => (1, format!("native `{method}` panicked")),
-    };
-    unsafe { *out = NativeBuffer::from_vec(body.into_bytes()) };
-    status
+    ffi_guard!("call", 1, {
+        let method = unsafe { text(method, method_length) };
+        let request = unsafe { text(request, request_length) };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state::dispatch(method, request)
+        }));
+        let (status, body) = match result {
+            Ok(Ok(body)) => (0, body),
+            Ok(Err(error)) => (1, format!("{error:#}")),
+            Err(payload) => {
+                log_ffi_panic("call", payload.as_ref());
+                (
+                    1,
+                    format!(
+                        "native `{method}` panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    ),
+                )
+            }
+        };
+        if !out.is_null() {
+            unsafe { *out = NativeBuffer::from_vec(body.into_bytes()) };
+        }
+        status
+    })
 }
 
 extern "C" fn free_buffer(buffer: NativeBuffer) {
-    if buffer.data.is_null() {
-        return;
-    }
-    unsafe {
-        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-            buffer.data,
-            buffer.length as usize,
-        )));
-    }
+    ffi_guard!("free_buffer", (), {
+        if buffer.data.is_null() || buffer.length < 0 {
+            return;
+        }
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                buffer.data,
+                buffer.length as usize,
+            )));
+        }
+    })
 }
 
 extern "C" fn load_documents(key: *const u8, length: i32, out: *mut NativeBuffer) -> i32 {
-    let key = unsafe { text(key, length) };
-    let result = std::panic::catch_unwind(|| state::load_documents(key));
-    let (status, bytes) = match result {
-        Ok(Ok(bytes)) => (0, bytes),
-        Ok(Err(error)) => (1, format!("{error:#}").into_bytes()),
-        Err(_) => (1, b"loading documents panicked".to_vec()),
-    };
-    unsafe { *out = NativeBuffer::from_vec(bytes) };
-    status
+    ffi_guard!("load_documents", 1, {
+        let key = unsafe { text(key, length) };
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state::load_documents(key)));
+        let (status, bytes) = match result {
+            Ok(Ok(bytes)) => (0, bytes),
+            Ok(Err(error)) => (1, format!("{error:#}").into_bytes()),
+            Err(payload) => {
+                log_ffi_panic("load_documents", payload.as_ref());
+                (
+                    1,
+                    format!(
+                        "loading documents panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    )
+                    .into_bytes(),
+                )
+            }
+        };
+        if !out.is_null() {
+            unsafe { *out = NativeBuffer::from_vec(bytes) };
+        }
+        status
+    })
 }
 
 const SUBMIT_FLAG_HAS_PIPELINE_TAG: u32 = 1 << 0;
 const SUBMIT_FLAG_HAS_PLUGIN: u32 = 1 << 1;
 
 extern "C" fn submit_commands_ex(bytes: *const u8, length: i64, end_frames: i32, flags: u32) {
-    if bytes.is_null() || length <= 0 {
-        return;
-    }
-    if (flags & (SUBMIT_FLAG_HAS_PIPELINE_TAG | SUBMIT_FLAG_HAS_PLUGIN)) == 0 && end_frames >= 0 {
-        let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-        if state::backend().submit_raw_commands(slice, end_frames as usize) {
+    ffi_guard!("submit_commands_ex", (), {
+        if bytes.is_null() || length <= 0 {
             return;
         }
-    }
-    submit_commands(bytes, length);
+        if (flags & (SUBMIT_FLAG_HAS_PIPELINE_TAG | SUBMIT_FLAG_HAS_PLUGIN)) == 0 && end_frames >= 0
+        {
+            let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+            if state::backend().submit_raw_commands(slice, end_frames as usize) {
+                return;
+            }
+        }
+        submit_commands_inner(bytes, length);
+    })
 }
 
-extern "C" fn submit_commands(bytes: *const u8, length: i64) {
+fn submit_commands_inner(bytes: *const u8, length: i64) {
     if bytes.is_null() || length <= 0 {
         return;
     }
@@ -1300,18 +1471,31 @@ extern "C" fn submit_commands(bytes: *const u8, length: i64) {
     }
 }
 
+extern "C" fn submit_commands(bytes: *const u8, length: i64) {
+    ffi_guard!("submit_commands", (), {
+        submit_commands_inner(bytes, length);
+    })
+}
+
 extern "C" fn read_buffer(buffer: u64, offset: i64, size: i64, out: *mut NativeBuffer) -> i32 {
-    match state::backend().read_buffer(buffer, offset.max(0) as u64, size.max(0) as u64) {
-        Some(bytes) => {
-            unsafe { *out = NativeBuffer::from_vec(bytes) };
-            1
+    ffi_guard!("read_buffer", 0, {
+        if out.is_null() {
+            return 0;
         }
-        None => 0,
-    }
+        match state::backend().read_buffer(buffer, offset.max(0) as u64, size.max(0) as u64) {
+            Some(bytes) => {
+                unsafe { *out = NativeBuffer::from_vec(bytes) };
+                1
+            }
+            None => 0,
+        }
+    })
 }
 
 extern "C" fn read_buffer_async(buffer: u64, offset: i64, size: i64) -> u64 {
-    state::backend().read_buffer_async(buffer, offset.max(0) as u64, size.max(0) as u64)
+    ffi_guard!("read_buffer_async", 0, {
+        state::backend().read_buffer_async(buffer, offset.max(0) as u64, size.max(0) as u64)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1325,61 +1509,71 @@ extern "C" fn read_texture_async(
     height: i32,
     flags: i32,
 ) -> u64 {
-    if let Err(error) = handle::plain(texture, "read_texture_async") {
-        tracing::error!("{error}");
-        return 0;
-    }
-    if mip < 0 || layer < 0 {
-        return 0;
-    }
-    state::backend().read_texture_async(
-        texture,
-        mip as u32,
-        layer as u32,
-        [x, y, width, height],
-        TextureReadOptions {
-            float: flags & 1 != 0,
-            current_attachment: flags & 2 != 0,
-            unorm16_reciprocal: flags & 4 != 0,
-        },
-    )
+    ffi_guard!("read_texture_async", 0, {
+        if let Err(error) = handle::plain(texture, "read_texture_async") {
+            tracing::error!("{error}");
+            return 0;
+        }
+        if mip < 0 || layer < 0 {
+            return 0;
+        }
+        state::backend().read_texture_async(
+            texture,
+            mip as u32,
+            layer as u32,
+            [x, y, width, height],
+            TextureReadOptions {
+                float: flags & 1 != 0,
+                current_attachment: flags & 2 != 0,
+                unorm16_reciprocal: flags & 4 != 0,
+            },
+        )
+    })
 }
 
 extern "C" fn poll_async_readbacks() {
-    state::backend().poll_async_readbacks();
+    ffi_guard!("poll_async_readbacks", (), {
+        state::backend().poll_async_readbacks();
+    })
 }
 
 extern "C" fn try_take_async_readback(id: u64, out: *mut NativeBuffer) -> i32 {
-    if id == 0 || out.is_null() {
-        return -1;
-    }
-    match state::backend().try_take_async_readback(id) {
-        crate::render_protocol::AsyncReadbackPoll::Pending => 0,
-        crate::render_protocol::AsyncReadbackPoll::Ready(bytes) => {
-            unsafe { *out = NativeBuffer::from_vec(bytes) };
-            1
+    ffi_guard!("try_take_async_readback", -1, {
+        if id == 0 || out.is_null() {
+            return -1;
         }
-        crate::render_protocol::AsyncReadbackPoll::Error => -1,
-    }
+        match state::backend().try_take_async_readback(id) {
+            crate::render_protocol::AsyncReadbackPoll::Pending => 0,
+            crate::render_protocol::AsyncReadbackPoll::Ready(bytes) => {
+                unsafe { *out = NativeBuffer::from_vec(bytes) };
+                1
+            }
+            crate::render_protocol::AsyncReadbackPoll::Error => -1,
+        }
+    })
 }
 
 extern "C" fn wait_async_readback(id: u64, out: *mut NativeBuffer) -> i32 {
-    if id == 0 || out.is_null() {
-        return 0;
-    }
-    match state::backend().wait_async_readback(id) {
-        Some(bytes) => {
-            unsafe { *out = NativeBuffer::from_vec(bytes) };
-            1
+    ffi_guard!("wait_async_readback", 0, {
+        if id == 0 || out.is_null() {
+            return 0;
         }
-        None => 0,
-    }
+        match state::backend().wait_async_readback(id) {
+            Some(bytes) => {
+                unsafe { *out = NativeBuffer::from_vec(bytes) };
+                1
+            }
+            None => 0,
+        }
+    })
 }
 
 extern "C" fn cancel_async_readback(id: u64) {
-    if id != 0 {
-        state::backend().cancel_async_readback(id);
-    }
+    ffi_guard!("cancel_async_readback", (), {
+        if id != 0 {
+            state::backend().cancel_async_readback(id);
+        }
+    })
 }
 
 extern "C" fn read_pixels(
@@ -1391,17 +1585,22 @@ extern "C" fn read_pixels(
     float: i32,
     out: *mut NativeBuffer,
 ) -> i32 {
-    if let Err(error) = handle::plain(texture, "read_pixels") {
-        tracing::error!("{error}");
-        return 0;
-    }
-    match state::backend().read_pixels(texture, [x, y, width, height], float != 0) {
-        Some(pixels) => {
-            unsafe { *out = NativeBuffer::from_vec(pixels) };
-            1
+    ffi_guard!("read_pixels", 0, {
+        if out.is_null() {
+            return 0;
         }
-        None => 0,
-    }
+        if let Err(error) = handle::plain(texture, "read_pixels") {
+            tracing::error!("{error}");
+            return 0;
+        }
+        match state::backend().read_pixels(texture, [x, y, width, height], float != 0) {
+            Some(pixels) => {
+                unsafe { *out = NativeBuffer::from_vec(pixels) };
+                1
+            }
+            None => 0,
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1418,59 +1617,66 @@ extern "C" fn read_texture(
     flags: i32,
     out: *mut NativeBuffer,
 ) -> i32 {
-    if let Err(error) = handle::plain(texture, "read_texture") {
-        tracing::error!("{error}");
-        return 0;
-    }
-    if mip < 0 || layer < 0 {
-        return 0;
-    }
-    match state::backend().read_texture(
-        texture,
-        mip as u32,
-        layer as u32,
-        [x, y, width, height],
-        TextureReadOptions {
-            float: flags & 1 != 0,
-            current_attachment: flags & 2 != 0,
-            unorm16_reciprocal: flags & 4 != 0,
-        },
-    ) {
-        Some(pixels) => {
-            unsafe { *out = NativeBuffer::from_vec(pixels) };
-            1
+    ffi_guard!("read_texture", 0, {
+        if out.is_null() {
+            return 0;
         }
-        None => 0,
-    }
+        if let Err(error) = handle::plain(texture, "read_texture") {
+            tracing::error!("{error}");
+            return 0;
+        }
+        if mip < 0 || layer < 0 {
+            return 0;
+        }
+        match state::backend().read_texture(
+            texture,
+            mip as u32,
+            layer as u32,
+            [x, y, width, height],
+            TextureReadOptions {
+                float: flags & 1 != 0,
+                current_attachment: flags & 2 != 0,
+                unorm16_reciprocal: flags & 4 != 0,
+            },
+        ) {
+            Some(pixels) => {
+                unsafe { *out = NativeBuffer::from_vec(pixels) };
+                1
+            }
+            None => 0,
+        }
+    })
 }
 
 extern "C" fn upload_mesh(handle: u64, mesh: *const MeshPacket) {
-    if mesh.is_null() {
-        return;
-    }
-    let packet = unsafe { &*mesh };
-    if packet.submesh_count == unbound_runtime_deformed_sentinel() {
-        let n = packet.vertex_count.max(0) as usize;
-        let positions = if packet.positions.is_null() || n == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(packet.positions, n) }.to_vec()
-        };
-        let normals = if packet.normals.is_null() || n == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(packet.normals, n) }.to_vec()
-        };
-        let tangents = if packet.tangents.is_null() || n == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(packet.tangents, n) }.to_vec()
-        };
-        state::backend().upload_mesh_deformed(handle, positions, normals, tangents);
-        return;
-    }
-    let mesh = unsafe { owned::Mesh::from_packet(packet) };
-    state::backend().upload_mesh(handle, mesh);
+    ffi_guard!("upload_mesh", (), {
+        if mesh.is_null() {
+            return;
+        }
+        let packet = unsafe { &*mesh };
+        if packet.submesh_count == unbound_runtime_deformed_sentinel() {
+            let n = packet.vertex_count.max(0) as usize;
+            let positions = if packet.positions.is_null() || n == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(packet.positions, n) }.to_vec()
+            };
+            let normals = if packet.normals.is_null() || n == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(packet.normals, n) }.to_vec()
+            };
+            let tangents = if packet.tangents.is_null() || n == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(packet.tangents, n) }.to_vec()
+            };
+            state::backend().upload_mesh_deformed(handle, positions, normals, tangents);
+            return;
+        }
+        let mesh = unsafe { owned::Mesh::from_packet(packet) };
+        state::backend().upload_mesh(handle, mesh);
+    })
 }
 
 #[inline]
@@ -1479,15 +1685,19 @@ const fn unbound_runtime_deformed_sentinel() -> i32 {
 }
 
 extern "C" fn release_mesh(handle: u64) {
-    state::backend().release_mesh(handle);
+    ffi_guard!("release_mesh", (), {
+        state::backend().release_mesh(handle);
+    })
 }
 
 extern "C" fn upload_texture(handle: u64, texture: *const TexturePacket) {
-    if texture.is_null() || plain_texture(handle, "upload_texture").is_none() {
-        return;
-    }
-    let texture = unsafe { owned::Texture::from_packet(&*texture) };
-    state::backend().upload_texture(handle, texture);
+    ffi_guard!("upload_texture", (), {
+        if texture.is_null() || plain_texture(handle, "upload_texture").is_none() {
+            return;
+        }
+        let texture = unsafe { owned::Texture::from_packet(&*texture) };
+        state::backend().upload_texture(handle, texture);
+    })
 }
 
 extern "C" fn import_texture(
@@ -1496,21 +1706,22 @@ extern "C" fn import_texture(
     length: i32,
     info: *mut ImportedTextureInfo,
 ) -> i32 {
-    if plain_texture(handle, "import_texture").is_none() {
-        return 1;
-    }
-    let guid = unsafe { text(guid, length) };
-    match std::panic::catch_unwind(|| state::import_texture(handle, guid)) {
-        Ok(Ok(imported)) => {
-            unsafe { *info = imported };
-            0
+    ffi_guard!("import_texture", 1, {
+        if info.is_null() || plain_texture(handle, "import_texture").is_none() {
+            return 1;
         }
-        Ok(Err(error)) => {
-            tracing::warn!("importing texture {guid}: {error:#}");
-            1
+        let guid = unsafe { text(guid, length) };
+        match state::import_texture(handle, guid) {
+            Ok(imported) => {
+                unsafe { *info = imported };
+                0
+            }
+            Err(error) => {
+                tracing::warn!("importing texture {guid}: {error:#}");
+                1
+            }
         }
-        Err(_) => 1,
-    }
+    })
 }
 
 extern "C" fn generate_texture(
@@ -1528,47 +1739,62 @@ extern "C" fn generate_texture(
         }
         1
     };
-    if plain_texture(handle, "generate_texture").is_none() {
-        return fail("no texture handle".into());
-    }
-    if texels.is_null() || texel_length < 0 || info.is_null() {
-        return fail("no texels".into());
-    }
-    let request = unsafe { text(request, length) };
-    let texels = unsafe { std::slice::from_raw_parts(texels, texel_length as usize) };
-    match std::panic::catch_unwind(|| state::generate_texture(handle, request, texels)) {
-        Ok(Ok(imported)) => {
-            unsafe { *info = imported };
-            0
+    ffi_guard!("generate_texture", 1, {
+        if plain_texture(handle, "generate_texture").is_none() {
+            return fail("no texture handle".into());
         }
-        Ok(Err(e)) => fail(format!("{e:#}")),
-        Err(_) => fail("the texture generation panicked".into()),
-    }
+        if texels.is_null() || texel_length < 0 || info.is_null() {
+            return fail("no texels".into());
+        }
+        let request = unsafe { text(request, length) };
+        let texels = unsafe { std::slice::from_raw_parts(texels, texel_length as usize) };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state::generate_texture(handle, request, texels)
+        })) {
+            Ok(Ok(imported)) => {
+                unsafe { *info = imported };
+                0
+            }
+            Ok(Err(e)) => fail(format!("{e:#}")),
+            Err(payload) => {
+                log_ffi_panic("generate_texture", payload.as_ref());
+                fail(format!(
+                    "the texture generation panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                ))
+            }
+        }
+    })
 }
 
 extern "C" fn release_texture(handle: u64) {
-    if plain_texture(handle, "release_texture").is_none() {
-        return;
-    }
-    state::release_texture_sampler(handle);
-    state::backend().release_texture(handle);
+    ffi_guard!("release_texture", (), {
+        if plain_texture(handle, "release_texture").is_none() {
+            return;
+        }
+        state::release_texture_sampler(handle);
+        state::backend().release_texture(handle);
+    })
 }
 
 extern "C" fn update_material(handle: u64, material: *const MaterialPacket) {
-    if material.is_null() {
-        return;
-    }
-    let material = unsafe { owned::Material::from_packet(&*material) };
-    // A material's texture properties are sampled bindings: they may name an element.
-    for (name, value) in &material.properties {
-        if let owned::PropertyValue::Texture { handle: h, .. } = value
-            && let Err(error) = handle::sampled(*h, &format!("material {handle} texture `{name}`"))
-        {
-            tracing::error!("{error}; the material update is rejected");
+    ffi_guard!("update_material", (), {
+        if material.is_null() {
             return;
         }
-    }
-    state::backend().update_material(handle, material);
+        let material = unsafe { owned::Material::from_packet(&*material) };
+        // A material's texture properties are sampled bindings: they may name an element.
+        for (name, value) in &material.properties {
+            if let owned::PropertyValue::Texture { handle: h, .. } = value
+                && let Err(error) =
+                    handle::sampled(*h, &format!("material {handle} texture `{name}`"))
+            {
+                tracing::error!("{error}; the material update is rejected");
+                return;
+            }
+        }
+        state::backend().update_material(handle, material);
+    })
 }
 
 /// A texture handle passed to an entry point that takes plain handles: logs and refuses others.
@@ -1579,7 +1805,9 @@ fn plain_texture(h: u64, what: &str) -> Option<u64> {
 }
 
 extern "C" fn release_material(handle: u64) {
-    state::backend().release_material(handle);
+    ffi_guard!("release_material", (), {
+        state::backend().release_material(handle);
+    })
 }
 
 // ---------------------------------------------------------------------- audio
@@ -1590,18 +1818,22 @@ extern "C" fn audio_import_clip(
     length: i32,
     info: *mut AudioClipInfo,
 ) -> i32 {
-    let guid = unsafe { text(guid, length) };
-    match std::panic::catch_unwind(|| state::import_audio(handle, guid)) {
-        Ok(Ok(imported)) => {
-            unsafe { *info = imported };
-            0
+    ffi_guard!("audio_import_clip", 1, {
+        if info.is_null() {
+            return 1;
         }
-        Ok(Err(error)) => {
-            tracing::error!("importing audio clip {guid}: {error:#}");
-            1
+        let guid = unsafe { text(guid, length) };
+        match state::import_audio(handle, guid) {
+            Ok(imported) => {
+                unsafe { *info = imported };
+                0
+            }
+            Err(error) => {
+                tracing::error!("importing audio clip {guid}: {error:#}");
+                1
+            }
         }
-        Err(_) => 1,
-    }
+    })
 }
 
 extern "C" fn audio_decode_clip(
@@ -1612,25 +1844,27 @@ extern "C" fn audio_decode_clip(
     header_only: i32,
     info: *mut AudioClipInfo,
 ) -> i32 {
-    let data = if data.is_null() || length <= 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, length as usize) }
-    };
-    match std::panic::catch_unwind(|| {
-        state::decode_download(handle, data, audio_type, header_only != 0)
-    }) {
-        Ok(Ok(Some(decoded))) => {
-            unsafe { *info = decoded };
-            0
+    ffi_guard!("audio_decode_clip", 1, {
+        if info.is_null() {
+            return 1;
         }
-        Ok(Ok(None)) => 1,
-        Ok(Err(error)) => {
-            tracing::debug!("a downloaded audio file does not decode: {error:#}");
-            1
+        let data = if data.is_null() || length <= 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, length as usize) }
+        };
+        match state::decode_download(handle, data, audio_type, header_only != 0) {
+            Ok(Some(decoded)) => {
+                unsafe { *info = decoded };
+                0
+            }
+            Ok(None) => 1,
+            Err(error) => {
+                tracing::debug!("a downloaded audio file does not decode: {error:#}");
+                1
+            }
         }
-        Err(_) => 1,
-    }
+    })
 }
 
 /// `AudioClip.Create`: a silent clip (or, `stream` 1, one whose data comes from its PCM reader).
@@ -1641,27 +1875,29 @@ extern "C" fn audio_create_clip(
     frequency: i32,
     stream: i32,
 ) {
-    let channels = channels.max(1) as usize;
-    let frames = frames.max(0) as usize;
-    let clip = if stream != 0 {
-        Clip {
-            channels,
-            rate: frequency.max(1) as u32,
-            frames,
-            samples: Vec::new(),
-            stream: true,
-            ambisonic: false,
-            disallows_negative_pitch: false,
-            provider: None,
-        }
-    } else {
-        Clip::new(
-            channels,
-            frequency.max(1) as u32,
-            vec![0.0; frames * channels],
-        )
-    };
-    state::state().audio.mixer().add_clip(handle, clip);
+    ffi_guard!("audio_create_clip", (), {
+        let channels = channels.max(1) as usize;
+        let frames = frames.max(0) as usize;
+        let clip = if stream != 0 {
+            Clip {
+                channels,
+                rate: frequency.max(1) as u32,
+                frames,
+                samples: Vec::new(),
+                stream: true,
+                ambisonic: false,
+                disallows_negative_pitch: false,
+                provider: None,
+            }
+        } else {
+            Clip::new(
+                channels,
+                frequency.max(1) as u32,
+                vec![0.0; frames * channels],
+            )
+        };
+        state::state().audio.mixer().add_clip(handle, clip);
+    })
 }
 
 /// `GetData` (write 0) / `SetData` (write 1) of `count` samples from frame `offset`.
@@ -1672,20 +1908,25 @@ extern "C" fn audio_clip_data(
     count: i32,
     write: i32,
 ) -> i32 {
-    if data.is_null() || count <= 0 {
-        return 0;
-    }
-    let data = unsafe { std::slice::from_raw_parts_mut(data, count as usize) };
-    let ok =
-        state::state()
-            .audio
-            .mixer()
-            .clip_data(handle, offset.max(0) as usize, data, write != 0);
-    ok as i32
+    ffi_guard!("audio_clip_data", 0, {
+        if data.is_null() || count <= 0 {
+            return 0;
+        }
+        let data = unsafe { std::slice::from_raw_parts_mut(data, count as usize) };
+        let ok = state::state().audio.mixer().clip_data(
+            handle,
+            offset.max(0) as usize,
+            data,
+            write != 0,
+        );
+        ok as i32
+    })
 }
 
 extern "C" fn audio_release_clip(handle: u64) {
-    state::state().audio.release_clip(handle);
+    ffi_guard!("audio_release_clip", (), {
+        state::state().audio.release_clip(handle);
+    })
 }
 
 fn mic_device_str<'a>(device: *const u8, length: i32) -> Option<&'a str> {
@@ -1697,73 +1938,91 @@ fn mic_device_str<'a>(device: *const u8, length: i32) -> Option<&'a str> {
 }
 
 extern "C" fn audio_mic_is_recording(device: *const u8, length: i32) -> i32 {
-    state::state()
-        .audio
-        .microphone_is_recording(mic_device_str(device, length)) as i32
+    ffi_guard!("audio_mic_is_recording", 0, {
+        state::state()
+            .audio
+            .microphone_is_recording(mic_device_str(device, length)) as i32
+    })
 }
 
 extern "C" fn audio_mic_is_any_recording() -> i32 {
-    state::state().audio.microphone_is_any_recording() as i32
+    ffi_guard!("audio_mic_is_any_recording", 0, {
+        state::state().audio.microphone_is_any_recording() as i32
+    })
 }
 
 extern "C" fn audio_mic_position(device: *const u8, length: i32) -> i32 {
-    state::state()
-        .audio
-        .microphone_position(mic_device_str(device, length))
+    ffi_guard!("audio_mic_position", 0, {
+        state::state()
+            .audio
+            .microphone_position(mic_device_str(device, length))
+    })
 }
 
 extern "C" fn audio_plugin_register(get_defs: *const c_void) -> i32 {
-    unsafe { state::state().audio.register_audio_plugin(get_defs) as i32 }
+    ffi_guard!("audio_plugin_register", 0, {
+        unsafe { state::state().audio.register_audio_plugin(get_defs) as i32 }
+    })
 }
 
 extern "C" fn audio_source_set_spatialize(handle: u64, spatialize: i32) {
-    state::state()
-        .audio
-        .source_set_spatialize(handle, spatialize != 0);
+    ffi_guard!("audio_source_set_spatialize", (), {
+        state::state()
+            .audio
+            .source_set_spatialize(handle, spatialize != 0);
+    })
 }
 
 extern "C" fn audio_set_spatializer_float(handle: u64, index: i32, value: f32) -> i32 {
-    state::state()
-        .audio
-        .set_spatializer_float(handle, index, value) as i32
+    ffi_guard!("audio_set_spatializer_float", 0, {
+        state::state()
+            .audio
+            .set_spatializer_float(handle, index, value) as i32
+    })
 }
 
 extern "C" fn audio_get_spatializer_float(handle: u64, index: i32, out: *mut f32) -> i32 {
-    if out.is_null() {
-        return 0;
-    }
-    match state::state().audio.get_spatializer_float(handle, index) {
-        Some(v) => {
-            unsafe { *out = v };
-            1
+    ffi_guard!("audio_get_spatializer_float", 0, {
+        if out.is_null() {
+            return 0;
         }
-        None => {
-            unsafe { *out = 0.0 };
-            0
+        match state::state().audio.get_spatializer_float(handle, index) {
+            Some(v) => {
+                unsafe { *out = v };
+                1
+            }
+            None => {
+                unsafe { *out = 0.0 };
+                0
+            }
         }
-    }
+    })
 }
 
 extern "C" fn audio_set_ambisonic_float(handle: u64, index: i32, value: f32) -> i32 {
-    state::state()
-        .audio
-        .set_ambisonic_float(handle, index, value) as i32
+    ffi_guard!("audio_set_ambisonic_float", 0, {
+        state::state()
+            .audio
+            .set_ambisonic_float(handle, index, value) as i32
+    })
 }
 
 extern "C" fn audio_get_ambisonic_float(handle: u64, index: i32, out: *mut f32) -> i32 {
-    if out.is_null() {
-        return 0;
-    }
-    match state::state().audio.get_ambisonic_float(handle, index) {
-        Some(v) => {
-            unsafe { *out = v };
-            1
+    ffi_guard!("audio_get_ambisonic_float", 0, {
+        if out.is_null() {
+            return 0;
         }
-        None => {
-            unsafe { *out = 0.0 };
-            0
+        match state::state().audio.get_ambisonic_float(handle, index) {
+            Some(v) => {
+                unsafe { *out = v };
+                1
+            }
+            None => {
+                unsafe { *out = 0.0 };
+                0
+            }
         }
-    }
+    })
 }
 
 extern "C" fn audio_mixer_effect_get_float_buffer(
@@ -1775,98 +2034,120 @@ extern "C" fn audio_mixer_effect_get_float_buffer(
     out: *mut f32,
     num_samples: i32,
 ) -> i32 {
-    if effect_id.is_null()
-        || name.is_null()
-        || out.is_null()
-        || effect_id_len <= 0
-        || name_len <= 0
-        || num_samples <= 0
-    {
-        return 0;
-    }
-    let effect_id = unsafe { text(effect_id, effect_id_len) };
-    let name = unsafe { text(name, name_len) };
-    let count = (num_samples as usize).min(1 << 20);
-    // SAFETY: managed pinned `data` of at least `num_samples` floats for the duration of this call.
-    let buf = unsafe { std::slice::from_raw_parts_mut(out, count) };
-    state::state()
-        .audio
-        .mixer_effect_get_float_buffer_into(group, effect_id, name, buf) as i32
+    ffi_guard!("audio_mixer_effect_get_float_buffer", 0, {
+        if effect_id.is_null()
+            || name.is_null()
+            || out.is_null()
+            || effect_id_len <= 0
+            || name_len <= 0
+            || num_samples <= 0
+        {
+            return 0;
+        }
+        let effect_id = unsafe { text(effect_id, effect_id_len) };
+        let name = unsafe { text(name, name_len) };
+        let count = (num_samples as usize).min(1 << 20);
+        // SAFETY: managed pinned `data` of at least `num_samples` floats for the duration of this call.
+        let buf = unsafe { std::slice::from_raw_parts_mut(out, count) };
+        state::state()
+            .audio
+            .mixer_effect_get_float_buffer_into(group, effect_id, name, buf) as i32
+    })
 }
 
 extern "C" fn audio_update_source(handle: u64, packet: *const AudioSourcePacket) -> i32 {
-    if packet.is_null() {
-        return 0;
-    }
-    let params = unsafe { SourceParams::from_packet(&*packet) };
-    state::state().audio.mixer().update_source(handle, params)
+    ffi_guard!("audio_update_source", 0, {
+        if packet.is_null() {
+            return 0;
+        }
+        let params = unsafe { SourceParams::from_packet(&*packet) };
+        state::state().audio.mixer().update_source(handle, params)
+    })
 }
 
 extern "C" fn audio_source_command(handle: u64, command: *const AudioSourceCommand) -> i32 {
-    if command.is_null() {
-        return 0;
-    }
-    let command = unsafe { *command };
-    let mut mixer = state::state().audio.mixer();
-    let error = mixer.command_error(handle, &command);
-    if error != 0 {
-        return error;
-    }
-    i32::from(mixer.command(handle, &command))
+    ffi_guard!("audio_source_command", 0, {
+        if command.is_null() {
+            return 0;
+        }
+        let command = unsafe { *command };
+        let mut mixer = state::state().audio.mixer();
+        let error = mixer.command_error(handle, &command);
+        if error != 0 {
+            return error;
+        }
+        i32::from(mixer.command(handle, &command))
+    })
 }
 
 extern "C" fn audio_source_state(handle: u64, out: *mut AudioSourceState) {
-    if out.is_null() {
-        return;
-    }
-    let source = state::state().audio.mixer().source_state(handle);
-    unsafe { *out = source };
+    ffi_guard!("audio_source_state", (), {
+        if out.is_null() {
+            return;
+        }
+        let source = state::state().audio.mixer().source_state(handle);
+        unsafe { *out = source };
+    })
 }
 
 extern "C" fn audio_release_source(handle: u64) {
-    state::state().audio.mixer().release_source(handle);
+    ffi_guard!("audio_release_source", (), {
+        state::state().audio.mixer().release_source(handle);
+    })
 }
 
 extern "C" fn audio_update_group(handle: u64, gain: f32, pitch: f32) {
-    state::state()
-        .audio
-        .mixer()
-        .update_group(handle, gain, pitch);
+    ffi_guard!("audio_update_group", (), {
+        state::state()
+            .audio
+            .mixer()
+            .update_group(handle, gain, pitch);
+    })
 }
 
 extern "C" fn audio_frame(packet: *const AudioFramePacket, status: *mut AudioStatus) {
-    if packet.is_null() {
-        return;
-    }
-    let result = state::state().audio.frame(unsafe { &*packet });
-    if !status.is_null() {
-        unsafe { *status = result };
-    }
+    ffi_guard!("audio_frame", (), {
+        if packet.is_null() {
+            return;
+        }
+        let result = state::state().audio.frame(unsafe { &*packet });
+        if !status.is_null() {
+            unsafe { *status = result };
+        }
+    })
 }
 
 /// `AudioSettings.dspTime`, without taking the mixer's lock.
 extern "C" fn audio_dsp_time() -> f64 {
-    state::state().audio.dsp_time()
+    ffi_guard!("audio_dsp_time", 0.0, { state::state().audio.dsp_time() })
 }
 
 extern "C" fn gpu_submitted_frame_id() -> u64 {
-    state::backend().gpu_submitted_frame_id()
+    ffi_guard!("gpu_submitted_frame_id", 0, {
+        state::backend().gpu_submitted_frame_id()
+    })
 }
 
 extern "C" fn gpu_frame_time_ns(gpu_frame_id: u64) -> u64 {
-    state::backend().gpu_frame_time_ns(gpu_frame_id)
+    ffi_guard!("gpu_frame_time_ns", 0, {
+        state::backend().gpu_frame_time_ns(gpu_frame_id)
+    })
 }
 
 extern "C" fn graphics_fence_completed() -> u64 {
-    state::backend().graphics_fence_completed()
+    ffi_guard!("graphics_fence_completed", 0, {
+        state::backend().graphics_fence_completed()
+    })
 }
 
 extern "C" fn gpu_shader_caps() -> u32 {
-    state::gpu_shader_caps()
+    ffi_guard!("gpu_shader_caps", 0, { state::gpu_shader_caps() })
 }
 
 extern "C" fn audio_advance(delta_time: f64) {
-    state::state().audio.advance(delta_time);
+    ffi_guard!("audio_advance", (), {
+        state::state().audio.advance(delta_time);
+    })
 }
 
 /// `GetOutputData` (`window` < 0) or `GetSpectrumData` (`window`: `FFTWindow`) of a source
@@ -1878,50 +2159,64 @@ extern "C" fn audio_output_data(
     count: i32,
     window: i32,
 ) -> i32 {
-    if out.is_null() || count <= 0 {
-        return 0;
-    }
-    let out = unsafe { std::slice::from_raw_parts_mut(out, count as usize) };
-    state::state()
-        .audio
-        .mixer()
-        .output_data(handle, channel.max(0) as usize, out, window) as i32
+    ffi_guard!("audio_output_data", 0, {
+        if out.is_null() || count <= 0 {
+            return 0;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(out, count as usize) };
+        state::state()
+            .audio
+            .mixer()
+            .output_data(handle, channel.max(0) as usize, out, window) as i32
+    })
 }
 
 extern "C" fn plugin_load(load: *const c_void) {
-    if load.is_null() {
-        return;
-    }
-    // SAFETY: the managed side passes a library's `UnityPluginLoad` export, whose signature the
-    // plugin headers fix: `void UnityPluginLoad(IUnityInterfaces*)`.
-    let load: extern "C" fn(*const plugin_api::IUnityInterfaces) =
-        unsafe { std::mem::transmute(load) };
-    // Its log messages reach scripts once the context is released.
-    plugin_api::while_rendering(|| {
-        state::backend().with_plugin_context(&mut || load(plugin_api::interfaces()))
-    });
+    ffi_guard!("plugin_load", (), {
+        if load.is_null() {
+            return;
+        }
+        // SAFETY: the managed side passes a library's `UnityPluginLoad` export, whose signature the
+        // plugin headers fix: `void UnityPluginLoad(IUnityInterfaces*)`.
+        let load: extern "C" fn(*const plugin_api::IUnityInterfaces) =
+            unsafe { std::mem::transmute(load) };
+        // Its log messages reach scripts once the context is released.
+        plugin_api::while_rendering(|| {
+            state::backend().with_plugin_context(&mut || load(plugin_api::interfaces()))
+        });
+    })
 }
 
 extern "C" fn set_document_source(
     source: Option<extern "C" fn(*const u8, i32, *mut c_void) -> i32>,
 ) {
-    crate::imported_prefabs::set_source(source);
+    ffi_guard!("set_document_source", (), {
+        crate::imported_prefabs::set_source(source);
+    })
 }
 
 extern "C" fn document_source_write(sink: *mut c_void, bytes: *const u8, length: i32) {
-    unsafe { crate::imported_prefabs::write(sink, bytes, length) };
+    ffi_guard!("document_source_write", (), {
+        unsafe { crate::imported_prefabs::write(sink, bytes, length) };
+    })
 }
 
 extern "C" fn plugin_set_log(sink: Option<extern "C" fn(i32, *const u8, i32)>) {
-    plugin_api::set_log_sink(sink);
+    ffi_guard!("plugin_set_log", (), {
+        plugin_api::set_log_sink(sink);
+    })
 }
 
 extern "C" fn plugin_frame() {
-    plugin_api::frame();
+    ffi_guard!("plugin_frame", (), {
+        plugin_api::frame();
+    })
 }
 
 extern "C" fn plugin_events() {
-    plugin_api::dispatch_events();
+    ffi_guard!("plugin_events", (), {
+        plugin_api::dispatch_events();
+    })
 }
 
 extern "C" fn plugin_script_marker(
@@ -1930,48 +2225,60 @@ extern "C" fn plugin_script_marker(
     category: u16,
     flags: u16,
 ) -> *const c_void {
-    if name.is_null() || length < 0 {
-        return std::ptr::null();
-    }
-    // SAFETY: the managed side passes a marker's UTF-8 name and its length.
-    let bytes = unsafe { std::slice::from_raw_parts(name, length as usize) };
-    match std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|n| std::ffi::CString::new(n).ok())
-    {
-        Some(name) => plugin_api::script_marker(&name, category, flags) as *const c_void,
-        None => std::ptr::null(),
-    }
+    ffi_guard!("plugin_script_marker", std::ptr::null(), {
+        if name.is_null() || length < 0 {
+            return std::ptr::null();
+        }
+        // SAFETY: the managed side passes a marker's UTF-8 name and its length.
+        let bytes = unsafe { std::slice::from_raw_parts(name, length as usize) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|n| std::ffi::CString::new(n).ok())
+        {
+            Some(name) => plugin_api::script_marker(&name, category, flags) as *const c_void,
+            None => std::ptr::null(),
+        }
+    })
 }
 
 extern "C" fn plugin_marker_event(marker: *const c_void, kind: u16) {
-    plugin_api::script_marker_event(marker as *const plugin_api::MarkerDesc, kind);
+    ffi_guard!("plugin_marker_event", (), {
+        plugin_api::script_marker_event(marker as *const plugin_api::MarkerDesc, kind);
+    })
 }
 
 extern "C" fn plugin_query(query: *const c_void, flags: i32) -> i32 {
-    if query.is_null() {
-        return 0;
-    }
-    // SAFETY: the managed side passes a library's `UnityRenderingExtQuery` export, whose
-    // signature the plugin headers fix: `bool UnityRenderingExtQuery(UnityRenderingExtQueryType)`.
-    let query: extern "C" fn(i32) -> bool = unsafe { std::mem::transmute(query) };
-    let mut answer = false;
-    plugin_api::while_rendering(|| {
-        state::backend().with_plugin_context(&mut || answer = query(flags))
-    });
-    answer as i32
+    ffi_guard!("plugin_query", 0, {
+        if query.is_null() {
+            return 0;
+        }
+        // SAFETY: the managed side passes a library's `UnityRenderingExtQuery` export, whose
+        // signature the plugin headers fix: `bool UnityRenderingExtQuery(UnityRenderingExtQueryType)`.
+        let query: extern "C" fn(i32) -> bool = unsafe { std::mem::transmute(query) };
+        let mut answer = false;
+        plugin_api::while_rendering(|| {
+            state::backend().with_plugin_context(&mut || answer = query(flags))
+        });
+        answer as i32
+    })
 }
 
 extern "C" fn plugin_shutdown() {
-    plugin_api::while_rendering(|| state::backend().with_plugin_context(&mut plugin_api::shutdown));
+    ffi_guard!("plugin_shutdown", (), {
+        plugin_api::while_rendering(|| {
+            state::backend().with_plugin_context(&mut plugin_api::shutdown)
+        });
+    })
 }
 
 extern "C" fn native_texture(texture: u64, depth: i32) -> u64 {
-    if let Err(error) = handle::plain(texture, "native_texture") {
-        tracing::error!("{error}");
-        return 0;
-    }
-    state::backend().native_texture(texture, depth != 0)
+    ffi_guard!("native_texture", 0, {
+        if let Err(error) = handle::plain(texture, "native_texture") {
+            tracing::error!("{error}");
+            return 0;
+        }
+        state::backend().native_texture(texture, depth != 0)
+    })
 }
 
 extern "C" fn external_texture(
@@ -1980,31 +2287,41 @@ extern "C" fn external_texture(
     info: *const ExternalTextureInfo,
     out: *mut NativeBuffer,
 ) -> i32 {
-    let result = handle::plain(texture, "external_texture").and_then(|texture| {
-        // SAFETY: managed passes one initialized packet for the duration of this call.
-        let info = unsafe { info.as_ref() }.ok_or("external texture metadata is null")?;
-        info.validate()?;
-        state::backend().external_texture(texture, native, info)
-    });
-    match result {
-        Ok(()) => 0,
-        Err(error) => {
-            unsafe { *out = NativeBuffer::from_vec(error.into_bytes()) };
-            1
+    ffi_guard!("external_texture", 1, {
+        let result = handle::plain(texture, "external_texture").and_then(|texture| {
+            // SAFETY: managed passes one initialized packet for the duration of this call.
+            let info = unsafe { info.as_ref() }.ok_or("external texture metadata is null")?;
+            info.validate()?;
+            state::backend().external_texture(texture, native, info)
+        });
+        match result {
+            Ok(()) => 0,
+            Err(error) => {
+                if !out.is_null() {
+                    unsafe { *out = NativeBuffer::from_vec(error.into_bytes()) };
+                }
+                1
+            }
         }
-    }
+    })
 }
 
 extern "C" fn jobs_api() -> *const c_void {
-    std::ptr::from_ref(unbound_jobs::ffi::api()).cast()
+    ffi_guard!("jobs_api", std::ptr::null(), {
+        std::ptr::from_ref(unbound_jobs::ffi::api()).cast()
+    })
 }
 
 extern "C" fn world_api() -> *const c_void {
-    std::ptr::from_ref(unbound_world::ffi::api()).cast()
+    ffi_guard!("world_api", std::ptr::null(), {
+        std::ptr::from_ref(unbound_world::ffi::api()).cast()
+    })
 }
 
 extern "C" fn audio_set_callback(callback: Option<Callback>) {
-    state::state().audio.set_callback(callback);
+    ffi_guard!("audio_set_callback", (), {
+        state::state().audio.set_callback(callback);
+    })
 }
 
 /// The managed side of [`NativeApi`] is generated from this file: `NativeApi.g.cs` must be what
@@ -2201,8 +2518,11 @@ mod generated {
         );
     }
 
+    static LOG_SINK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn log_sink_receives_messages_without_holding_lock() {
+        let _guard = LOG_SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::{Arc, Mutex};
         let captured: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
@@ -2227,5 +2547,36 @@ mod generated {
             *captured.lock().unwrap(),
             vec![(3, "hello".to_string()), (2, "clear-me".to_string())]
         );
+    }
+
+    #[test]
+    fn ffi_guard_catches_panic_and_returns_sentinel() {
+        extern "C" fn panicking_i32() -> i32 {
+            ffi_guard!("test_panicking_i32", -1, {
+                panic!("simulated native panic");
+            })
+        }
+        extern "C" fn panicking_ptr() -> *const std::ffi::c_void {
+            ffi_guard!("test_panicking_ptr", std::ptr::null(), {
+                panic!("{}", String::from("formatted panic payload"));
+            })
+        }
+        extern "C" fn ok_value() -> i32 {
+            ffi_guard!("test_ok_value", -1, { 42 })
+        }
+        assert_eq!(panicking_i32(), -1);
+        assert!(panicking_ptr().is_null());
+        assert_eq!(ok_value(), 42);
+    }
+
+    #[test]
+    fn log_ffi_catches_panicking_sink() {
+        let _guard = LOG_SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::set_log_sink(Some(std::sync::Arc::new(|_, _| {
+            panic!("simulated sink panic");
+        })));
+        let msg = b"trigger";
+        super::log(3, msg.as_ptr(), msg.len() as i32);
+        super::set_log_sink(None);
     }
 }

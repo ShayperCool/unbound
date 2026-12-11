@@ -22,6 +22,55 @@ use unbound_yaml::Guid;
 
 type Locator = Box<dyn Fn(Guid) -> Option<PathBuf> + Send + Sync>;
 
+#[cold]
+#[inline(never)]
+fn warn_poisoned_lock() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            target: "unbound_runtime",
+            "recovering from a poisoned RuntimeState lock after an earlier panic"
+        );
+    }
+}
+
+trait MutexRecover<T> {
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> MutexRecover<T> for Mutex<T> {
+    #[inline]
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| {
+            warn_poisoned_lock();
+            poisoned.into_inner()
+        })
+    }
+}
+
+trait RwLockRecover<T> {
+    fn read_or_recover(&self) -> std::sync::RwLockReadGuard<'_, T>;
+    fn write_or_recover(&self) -> std::sync::RwLockWriteGuard<'_, T>;
+}
+
+impl<T> RwLockRecover<T> for RwLock<T> {
+    #[inline]
+    fn read_or_recover(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|poisoned| {
+            warn_poisoned_lock();
+            poisoned.into_inner()
+        })
+    }
+
+    #[inline]
+    fn write_or_recover(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|poisoned| {
+            warn_poisoned_lock();
+            poisoned.into_inner()
+        })
+    }
+}
+
 pub struct RuntimeState {
     pub project_root: PathBuf,
     /// The Unity install's `Editor/Data`: built-in resources (fonts) come from there.
@@ -451,7 +500,7 @@ static STARTUP_NEW_METAS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new
 
 /// Records files whose `.meta` was written as the project opened, before [`initialize`] runs.
 pub fn record_startup_new_metas(files: Vec<PathBuf>) {
-    *STARTUP_NEW_METAS.lock().unwrap() = files;
+    *STARTUP_NEW_METAS.lock_or_recover() = files;
 }
 
 pub fn state() -> &'static RuntimeState {
@@ -472,7 +521,7 @@ pub fn save_import_cache() {
         if let Err(e) = s.imports.save() {
             tracing::warn!("cannot save the import cache index: {e:#}");
         }
-        if let Err(e) = s.audio_meta.lock().unwrap().save() {
+        if let Err(e) = s.audio_meta.lock_or_recover().save() {
             tracing::warn!("cannot save the audio metadata cache: {e:#}");
         }
     }
@@ -495,20 +544,20 @@ fn resources_of(db: &AssetDb) -> HashMap<String, Vec<Guid>> {
 impl RuntimeState {
     /// The asset database as it is now.
     pub fn db(&self) -> Arc<AssetDb> {
-        self.db.read().unwrap().clone()
+        self.db.read_or_recover().clone()
     }
 
     /// Changes the asset database and what follows from it (the `Resources` index).
     /// Changes the asset database; the `Resources` index follows when `resources` (a change of an
     /// asset below a `Resources` folder, or a new scan).
     fn update_db(&self, resources: bool, change: impl FnOnce(&mut AssetDb)) {
-        let mut db = self.db.write().unwrap();
+        let mut db = self.db.write_or_recover();
         change(Arc::make_mut(&mut db));
         if resources {
-            *self.resources.write().unwrap() = resources_of(&db);
+            *self.resources.write_or_recover() = resources_of(&db);
         }
-        self.meta_summaries.write().unwrap().clear();
-        self.yaml_main_ids.write().unwrap().clear();
+        self.meta_summaries.write_or_recover().clear();
+        self.yaml_main_ids.write_or_recover().clear();
     }
 
     /// The asset path (`Assets/...`, `Packages/<name>/...`) of a file or folder of the project's
@@ -585,8 +634,8 @@ impl RuntimeState {
             self.loader.invalidate(None);
         }
         if had_entries {
-            self.scene_prefetch.lock().unwrap().clear(0);
-            *self.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+            self.scene_prefetch.lock_or_recover().clear(0);
+            *self.atlas_index.write_or_recover() = None;
         }
         found
     }
@@ -948,14 +997,16 @@ struct ImportPath {
 pub fn set_texture_mip_bias(handle: u64, bias: f32) {
     state()
         .texture_mip_biases
-        .write()
-        .unwrap()
+        .write_or_recover()
         .insert(handle, bias);
     backend().texture_mip_bias(handle, bias);
 }
 
 pub fn release_texture_sampler(handle: u64) {
-    state().texture_mip_biases.write().unwrap().remove(&handle);
+    state()
+        .texture_mip_biases
+        .write_or_recover()
+        .remove(&handle);
 }
 
 /// Sets up the state for a project; once per process.
@@ -985,7 +1036,7 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         .into_iter()
         .map(|(dir, path)| (dir.to_path_buf(), path))
         .collect();
-    let startup_new_metas: Vec<String> = std::mem::take(&mut *STARTUP_NEW_METAS.lock().unwrap())
+    let startup_new_metas: Vec<String> = std::mem::take(&mut *STARTUP_NEW_METAS.lock_or_recover())
         .into_iter()
         .filter_map(|file| {
             asset_roots.iter().find_map(|(dir, root)| {
@@ -1278,7 +1329,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 generation: u64,
             }
             let r: Request = serde_json::from_str(request)?;
-            s.scene_prefetch.lock().unwrap().clear(r.generation);
+            s.scene_prefetch.lock_or_recover().clear(r.generation);
             Ok("true".to_owned())
         }
         "texture-sampling-properties" => {
@@ -1330,8 +1381,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
             Ok(json!(
                 s.texture_mip_biases
-                    .read()
-                    .unwrap()
+                    .read_or_recover()
                     .get(&r.handle)
                     .copied()
                     .unwrap_or(0.0)
@@ -1443,7 +1493,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 handle: u64,
             }
             let r: Request = serde_json::from_str(request)?;
-            let backend = s.backend.read().unwrap();
+            let backend = s.backend.read_or_recover();
             Ok(crate::lighting::load_texture_object(
                 &s.db(),
                 &s.unity_data,
@@ -1665,12 +1715,12 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 } else {
                     format!("{key}/")
                 };
-                for (k, guids) in s.resources.read().unwrap().iter() {
+                for (k, guids) in s.resources.read_or_recover().iter() {
                     if k.starts_with(&prefix) || *k == key {
                         found.extend(guids.iter().copied());
                     }
                 }
-            } else if let Some(guids) = s.resources.read().unwrap().get(&key) {
+            } else if let Some(guids) = s.resources.read_or_recover().get(&key) {
                 found.extend(guids.iter().copied());
             }
             let db = s.db();
@@ -1701,7 +1751,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         }
         "asset-refresh" => Ok(json!({ "assets": s.refresh_assets() }).to_string()),
         "startup-new-metas" => {
-            let paths = std::mem::take(&mut *s.startup_new_metas.lock().unwrap());
+            let paths = std::mem::take(&mut *s.startup_new_metas.lock_or_recover());
             Ok(json!(paths).to_string())
         }
         "texture-platforms" => {
@@ -1906,8 +1956,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let mesh = model.meshes.get(r.index).context("no such mesh")?;
             let owned = crate::models::model_mesh_owned(mesh);
             drop(model);
-            s.backend.read().unwrap().upload_mesh(r.handle, owned);
-            let mut cache = s.models.lock().unwrap();
+            s.backend.read_or_recover().upload_mesh(r.handle, owned);
+            let mut cache = s.models.lock_or_recover();
             cache.mark_mesh_uploaded(guid, r.index);
             if cache.is_empty() {
                 s.models_non_empty.store(false, Ordering::Release);
@@ -1982,9 +2032,9 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         }
         "memory-stats" => {
             let (clips, clip_bytes) = s.audio.mixer().clip_memory();
-            let sprites = s.textures.read().unwrap().len();
+            let sprites = s.textures.read_or_recover().len();
             let (prefabs, prefab_bytes) = s.loader.cached_prefabs();
-            let (models, model_bytes) = s.models.lock().unwrap().stats();
+            let (models, model_bytes) = s.models.lock_or_recover().stats();
             Ok(json!({
                 "audioClips": clips,
                 "audioBytes": clip_bytes,
@@ -2131,8 +2181,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 );
                 let measured = s
                     .texture_importer
-                    .read()
-                    .unwrap()
+                    .read_or_recover()
                     .project
                     .encoders
                     .measured_runtime_encoder;
@@ -2188,7 +2237,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 r.height
             );
             let (measured, bc7_compressor) = {
-                let imp = s.texture_importer.read().unwrap();
+                let imp = s.texture_importer.read_or_recover();
                 (
                     imp.project.encoders.measured_runtime_encoder,
                     imp.project.bc7_compressor,
@@ -2245,7 +2294,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let all_guids: Vec<Guid> =
                 with_atlas_index(s, |idx| idx.atlases.iter().map(|a| a.guid).collect());
             ensure_play_mode_atlases(s, &all_guids);
-            let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+            let guard = s.atlases.read_or_recover();
             let json = match guard.as_ref() {
                 Some(set) => crate::sprite_atlases::to_json(set),
                 None => crate::sprite_atlases::to_json(&crate::sprite_atlases::AtlasSet::default()),
@@ -2263,7 +2312,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let target_guids: Vec<Guid> = r.guids.iter().filter_map(|g| Guid::parse(g)).collect();
             let requested: HashSet<Guid> = target_guids.iter().copied().collect();
             ensure_play_mode_atlases(s, &target_guids);
-            let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+            let guard = s.atlases.read_or_recover();
             let json = match guard.as_ref() {
                 Some(set) => crate::sprite_atlases::to_json_subset(set, &requested),
                 None => crate::sprite_atlases::to_json(&crate::sprite_atlases::AtlasSet::default()),
@@ -2279,7 +2328,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             if r.paths.iter().any(|p| s.db().by_path(p).is_none()) {
                 let _ = s.refresh_assets();
             }
-            let _pack_guard = s.atlas_pack_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _pack_guard = s.atlas_pack_lock.lock_or_recover();
             let packed = crate::sprite_atlases::pack_all(
                 &r.paths,
                 &s.db(),
@@ -2287,15 +2336,15 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 &s.imports,
             );
             let json = crate::sprite_atlases::to_json(&packed).to_string();
-            let mut guard = s.atlases.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = s.atlases.write_or_recover();
             guard
                 .get_or_insert_with(crate::sprite_atlases::AtlasSet::default)
                 .merge(&packed);
             drop(guard);
-            *s.atlas_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *s.atlas_index.write_or_recover() = None;
             drop(_pack_guard);
             if packed.cancelled.is_none() {
-                let mut recent = s.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
+                let mut recent = s.traced_texels.lock_or_recover();
                 if let Some((key, _)) = recent.as_ref()
                     && let Some(page) = key.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX)
                     && let Some((guid, _)) = page.split_once(':')
@@ -2437,14 +2486,14 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             s.imports.set_settings(&meta_path, meta)?;
             // A model imported or expanded before keeps no stale import.
             {
-                let mut cache = s.models.lock().unwrap();
+                let mut cache = s.models.lock_or_recover();
                 cache.invalidate(guid);
                 if cache.is_empty() {
                     s.models_non_empty.store(false, Ordering::Release);
                 }
             }
             s.loader.invalidate(Some(guid));
-            s.scene_prefetch.lock().unwrap().clear(0);
+            s.scene_prefetch.lock_or_recover().clear(0);
             Ok("{}".to_string())
         }
         "clear-import-settings" => {
@@ -2460,14 +2509,14 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 s.imports.clear_settings(&meta_path);
             }
             {
-                let mut cache = s.models.lock().unwrap();
+                let mut cache = s.models.lock_or_recover();
                 cache.invalidate(guid);
                 if cache.is_empty() {
                     s.models_non_empty.store(false, Ordering::Release);
                 }
             }
             s.loader.invalidate(Some(guid));
-            s.scene_prefetch.lock().unwrap().clear(0);
+            s.scene_prefetch.lock_or_recover().clear(0);
             Ok("{}".to_string())
         }
         "prefab-written" => {
@@ -2479,7 +2528,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let r: Request = serde_json::from_str(request)?;
             s.loader
                 .invalidate(Some(Guid::parse(&r.guid).context("bad guid")?));
-            s.scene_prefetch.lock().unwrap().clear(0);
+            s.scene_prefetch.lock_or_recover().clear(0);
             Ok("{}".to_string())
         }
         "postprocessors" => {
@@ -2493,7 +2542,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let r: Request = serde_json::from_str(request)?;
             if crate::imported_prefabs::set_postprocessing(r.models, r.prefabs) {
                 s.loader.invalidate(None);
-                s.scene_prefetch.lock().unwrap().clear(0);
+                s.scene_prefetch.lock_or_recover().clear(0);
             }
             Ok("{}".to_string())
         }
@@ -2761,7 +2810,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
             let r: Request = serde_json::from_str(request)?;
             let guid = texture_guid(&r.guid)?;
-            let textures = s.textures.read().unwrap();
+            let textures = s.textures.read_or_recover();
             let texture = textures.get(&guid).context("the texture is not imported")?;
             let polygon = texture.polygon;
             let sprites: Vec<_> = texture
@@ -3509,7 +3558,7 @@ fn can_expand_prefab_off_main(s: &RuntimeState, guid: Guid, file: &Path) -> bool
 
 fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
     use crate::scene_prefetch::{PrefetchedDocDep, PrefetchedDocs};
-    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+    if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
         return;
     }
     if file
@@ -3549,7 +3598,7 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
                 CachedYamlDep::Missing { guid } => PrefetchedDocDep::Missing { guid: Guid(guid) },
             })
             .collect();
-        s.scene_prefetch.lock().unwrap().insert_documents(
+        s.scene_prefetch.lock_or_recover().insert_documents(
             generation,
             file.to_path_buf(),
             root_hash,
@@ -3568,7 +3617,7 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
     else {
         return;
     };
-    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+    if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
         return;
     }
     let encoded = unbound_scene::encode_documents(&docs);
@@ -3585,7 +3634,7 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
         }
     }
     if let Some(prefetched_deps) = build_prefetched_doc_deps(s, &deps) {
-        s.scene_prefetch.lock().unwrap().insert_documents(
+        s.scene_prefetch.lock_or_recover().insert_documents(
             generation,
             file.to_path_buf(),
             root_hash,
@@ -3605,15 +3654,14 @@ fn prefetch_audio_clip(
     meta: &Path,
 ) {
     use unbound_assets::audio::LoadType;
-    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+    if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
         return;
     }
     let Ok(entry_key) = s.imports.entry_key(importer, file, meta) else {
         return;
     };
     if s.scene_prefetch
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .contains_audio_pcm(&entry_key)
     {
         return;
@@ -3621,7 +3669,7 @@ fn prefetch_audio_clip(
     let Ok(imported) = s.imports.get_or_import(importer, file, meta) else {
         return;
     };
-    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+    if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
         return;
     }
     let settings = &imported.settings;
@@ -3640,15 +3688,16 @@ fn prefetch_audio_clip(
         compression_format: settings.sample.compression_format,
         is_tracker: imported.is_tracker as i32,
     };
-    s.audio_meta.lock().unwrap().insert(entry_key.clone(), info);
+    s.audio_meta
+        .lock_or_recover()
+        .insert(entry_key.clone(), info);
     let samples = match Arc::try_unwrap(imported) {
         Ok(owned) => owned.samples,
         Err(shared) => shared.samples.clone(),
     };
     let pcm = crate::audio::mixer::prepare_clip_pcm(samples);
     s.scene_prefetch
-        .lock()
-        .unwrap()
+        .lock_or_recover()
         .insert_audio_pcm(generation, entry_key, pcm);
 }
 
@@ -3680,13 +3729,13 @@ fn prefetch_scene_assets(
     if !scene_file.exists() {
         return Ok((0, Vec::new(), Vec::new()));
     }
-    let generation = s.scene_prefetch.lock().unwrap().begin_generation();
+    let generation = s.scene_prefetch.lock_or_recover().begin_generation();
     let discovered = crate::scene_prefetch::discover_referenced_guids(&scene_file, |g| {
         db.by_guid(g).map(|a| a.file.clone())
     });
 
-    let loaded_textures: HashSet<Guid> = s.textures.read().unwrap().keys().copied().collect();
-    let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock().unwrap().clone();
+    let loaded_textures: HashSet<Guid> = s.textures.read_or_recover().keys().copied().collect();
+    let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock_or_recover().clone();
     let mut texture_assets = Vec::new();
     let mut audio_assets = Vec::new();
     let mut large_yaml_files = Vec::new();
@@ -3769,12 +3818,7 @@ fn prefetch_scene_assets(
     let warm_prefabs: Vec<String> = warm_prefab_entries.into_iter().map(|(_, g)| g).collect();
 
     let discovered_set: HashSet<Guid> = discovered.all.iter().copied().collect();
-    let referenced_atlases: Vec<Guid> = if pack_atlases
-        || s.atlases
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-    {
+    let referenced_atlases: Vec<Guid> = if pack_atlases || s.atlases.read_or_recover().is_some() {
         with_atlas_index(s, |idx| idx.referenced_by(&discovered_set))
     } else {
         Vec::new()
@@ -3804,8 +3848,8 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
         return Ok(0);
     }
     let db = s.db();
-    let loaded_textures: HashSet<Guid> = s.textures.read().unwrap().keys().copied().collect();
-    let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock().unwrap().clone();
+    let loaded_textures: HashSet<Guid> = s.textures.read_or_recover().keys().copied().collect();
+    let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock_or_recover().clone();
     let mut texture_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut audio_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut seen_assets: HashSet<Guid> = HashSet::new();
@@ -3865,7 +3909,7 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
     let has_unpacked_atlas = if referenced_atlases.is_empty() {
         false
     } else {
-        let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+        let guard = s.atlases.read_or_recover();
         let cancelled = guard.as_ref().is_some_and(|set| set.cancelled.is_some());
         !cancelled
             && referenced_atlases
@@ -3877,7 +3921,7 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
         return Ok(0);
     }
 
-    let generation = s.scene_prefetch.lock().unwrap().begin_generation();
+    let generation = s.scene_prefetch.lock_or_recover().begin_generation();
     prefetch_discovered_batch(
         s,
         generation,
@@ -3914,8 +3958,7 @@ fn prefetch_discovered_batch(
         fn drop(&mut self) {
             self.state
                 .scene_prefetch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_or_recover()
                 .finish_generation(self.generation);
         }
     }
@@ -3925,7 +3968,7 @@ fn prefetch_discovered_batch(
     };
 
     let tex_importer = texture_importer(s);
-    let aud_importer = s.audio_importer.read().unwrap().clone();
+    let aud_importer = s.audio_importer.read_or_recover().clone();
     let gpu_bc = GPU_BC.load(std::sync::atomic::Ordering::Relaxed);
 
     crate::scene_prefetch::prefetch_pool().install(|| {
@@ -3951,18 +3994,18 @@ fn prefetch_discovered_batch(
             }
             if !referenced_atlases.is_empty() {
                 scope.spawn(|_| {
-                    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                    if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
                         return;
                     }
                     if pack_atlases {
                         ensure_play_mode_atlases(s, referenced_atlases);
-                        if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                        if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
                             return;
                         }
                     }
                     let mut atlas_page_blobs = Vec::new();
                     {
-                        let atlas_guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+                        let atlas_guard = s.atlases.read_or_recover();
                         if let Some(set) = atlas_guard.as_ref() {
                             let discovered_u128: HashSet<u128> =
                                 discovered_set.iter().map(|g| g.0).collect();
@@ -4011,17 +4054,17 @@ fn prefetch_discovered_batch(
                         }
                     }
                     atlas_page_blobs.par_iter().for_each(|blob| {
-                        if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                        if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
                             return;
                         }
-                        if s.scene_prefetch.lock().unwrap().contains_atlas_page(blob) {
+                        if s.scene_prefetch.lock_or_recover().contains_atlas_page(blob) {
                             return;
                         }
                         if let Ok(mut tex) = crate::sprite_atlases::load_page(&s.imports, blob) {
                             if texture_needs_cpu_mips(&tex, gpu_bc) {
                                 let _ = tex.ensure_mips(&s.imports);
                             }
-                            s.scene_prefetch.lock().unwrap().insert_atlas_page(
+                            s.scene_prefetch.lock_or_recover().insert_atlas_page(
                                 generation,
                                 blob.clone(),
                                 tex,
@@ -4033,15 +4076,14 @@ fn prefetch_discovered_batch(
             if !texture_assets.is_empty() {
                 scope.spawn(|_| {
                     texture_assets.par_iter().for_each(|(file, meta)| {
-                        if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                        if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
                             return;
                         }
                         let Ok(entry_key) = s.imports.entry_key(&tex_importer, file, meta) else {
                             return;
                         };
                         if s.scene_prefetch
-                            .lock()
-                            .unwrap()
+                            .lock_or_recover()
                             .contains_texture(&entry_key)
                         {
                             return;
@@ -4055,8 +4097,7 @@ fn prefetch_discovered_batch(
                                 let _ = owned.ensure_mips(&s.imports);
                             }
                             s.scene_prefetch
-                                .lock()
-                                .unwrap()
+                                .lock_or_recover()
                                 .insert_texture(generation, entry_key, owned);
                         }
                     });
@@ -4065,11 +4106,11 @@ fn prefetch_discovered_batch(
         });
     });
 
-    if !s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+    if !s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
         if let Err(e) = s.imports.save() {
             tracing::warn!("cannot save the import cache index after prefetch: {e:#}");
         }
-        if let Err(e) = s.audio_meta.lock().unwrap().save() {
+        if let Err(e) = s.audio_meta.lock_or_recover().save() {
             tracing::warn!("cannot save the audio metadata cache after prefetch: {e:#}");
         }
     }
@@ -4142,8 +4183,7 @@ fn load_yaml_documents_cached_inner(
     if let Some(root_hash) = root_hash
         && let Some(prefetched) = s
             .scene_prefetch
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .take_documents(file, &root_hash)
         && prefetched_doc_deps_valid(s, &prefetched.deps)
     {
@@ -4195,7 +4235,7 @@ fn load_yaml_documents_cached_inner(
 /// A model asset, imported through the import cache and held in a bounded in-memory LRU cache.
 fn imported_model(guid: Guid) -> Result<Arc<unbound_assets::ImportedModel>> {
     let s = state();
-    if let Some(model) = s.models.lock().unwrap().get(guid) {
+    if let Some(model) = s.models.lock_or_recover().get(guid) {
         return Ok(model);
     }
     let db = s.db();
@@ -4204,7 +4244,7 @@ fn imported_model(guid: Guid) -> Result<Arc<unbound_assets::ImportedModel>> {
     let model = s
         .imports
         .get_or_import(&s.model_importer, &asset.file, &meta)?;
-    let should_warn = s.models.lock().unwrap().mark_warned(guid);
+    let should_warn = s.models.lock_or_recover().mark_warned(guid);
     if should_warn {
         for warning in &model.warnings {
             tracing::warn!("{}: {warning}", asset.path);
@@ -4225,7 +4265,7 @@ fn imported_model(guid: Guid) -> Result<Arc<unbound_assets::ImportedModel>> {
         }
     }
     {
-        let mut cache = s.models.lock().unwrap();
+        let mut cache = s.models.lock_or_recover();
         cache.insert(guid, model.clone());
         s.models_non_empty.store(true, Ordering::Release);
     }
@@ -4280,7 +4320,7 @@ fn meta_summary(s: &RuntimeState, file: &Path) -> unbound_assets::meta::MetaSumm
     };
     if mtime_ns != 0
         && let Some((cached_mtime, cached_size, cached_ino, summary)) =
-            s.meta_summaries.read().unwrap().get(&meta_path)
+            s.meta_summaries.read_or_recover().get(&meta_path)
         && *cached_mtime == mtime_ns
         && *cached_size == size
         && *cached_ino == ino
@@ -4292,8 +4332,7 @@ fn meta_summary(s: &RuntimeState, file: &Path) -> unbound_assets::meta::MetaSumm
         .unwrap_or_default();
     if mtime_ns != 0 {
         s.meta_summaries
-            .write()
-            .unwrap()
+            .write_or_recover()
             .insert(meta_path, (mtime_ns, size, ino, summary.clone()));
     }
     summary
@@ -4305,7 +4344,7 @@ fn yaml_fallback_main_file_id(s: &RuntimeState, file: &Path) -> i64 {
     };
     if mtime_ns != 0
         && let Some((cached_mtime, cached_size, cached_ino, id)) =
-            s.yaml_main_ids.read().unwrap().get(file)
+            s.yaml_main_ids.read_or_recover().get(file)
         && *cached_mtime == mtime_ns
         && *cached_size == size
         && *cached_ino == ino
@@ -4323,8 +4362,7 @@ fn yaml_fallback_main_file_id(s: &RuntimeState, file: &Path) -> i64 {
     .unwrap_or(0);
     if mtime_ns != 0 {
         s.yaml_main_ids
-            .write()
-            .unwrap()
+            .write_or_recover()
             .insert(file.to_path_buf(), (mtime_ns, size, ino, id));
     }
     id
@@ -4403,7 +4441,7 @@ fn effective_scripted_importer_with_summary(
     file: &Path,
     summary: &unbound_assets::meta::MetaSummary,
 ) -> Option<(String, i64)> {
-    let registry = s.scripted_extensions.read().unwrap();
+    let registry = s.scripted_extensions.read_or_recover();
     let named = summary.scripted_importer.clone();
     let override_hash = registry
         .as_ref()
@@ -4605,7 +4643,7 @@ fn editor_scripted_extension(ext: &str) -> bool {
 /// two importers declare, or a file without an extension: none, not measured.
 fn project_new_importer(file: &Path) -> Option<unbound_assets::new_meta::NewImporter> {
     let ext = file.extension()?.to_str()?.to_ascii_lowercase();
-    let registry = state().scripted_extensions.read().unwrap();
+    let registry = state().scripted_extensions.read_or_recover();
     new_importer_of(&ext, registry.as_ref()?)
 }
 
@@ -4713,7 +4751,7 @@ fn is_rejected_uitk(s: &RuntimeState, file: &Path) -> bool {
     let Some(ext) = file.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    is_rejected_uitk_ext(s.scripted_extensions.read().unwrap().as_ref(), ext)
+    is_rejected_uitk_ext(s.scripted_extensions.read_or_recover().as_ref(), ext)
 }
 
 /// Built-in UI Toolkit ScriptedImporter script `(guid, file_id)` for `.uss`, `.tss`, `.uxml`
@@ -4861,9 +4899,9 @@ fn set_scripted_importers(request: &str) -> Result<String> {
             }
         }
     }
-    let first = s.scripted_extensions.read().unwrap().is_none();
-    *s.scripted_extensions.write().unwrap() = Some(registry);
-    s.scene_prefetch.lock().unwrap().clear(0);
+    let first = s.scripted_extensions.read_or_recover().is_none();
+    *s.scripted_extensions.write_or_recover() = Some(registry);
+    s.scene_prefetch.lock_or_recover().clear(0);
     // The files left without a .meta as the project opened, whose importer only the project's
     // scripts decide: imported now, as the Editor imports them when it opens the project.
     let found = if first { s.import_found() } else { Vec::new() };
@@ -4937,7 +4975,7 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
         }
     }
     if !asset.is_folder {
-        let registry = s.scripted_extensions.read().unwrap();
+        let registry = s.scripted_extensions.read_or_recover();
         let named = unbound_assets::meta::scripted_importer_of(&asset.file);
         let override_hash = registry
             .as_ref()
@@ -4963,7 +5001,7 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
     }
     // The maps of SpeedTree 9 trees: the settings the trees give them, which the Editor saves into
     // their .meta files (the texture import reads the same).
-    let tree_textures = s.texture_importer.read().unwrap().tree_textures.clone();
+    let tree_textures = s.texture_importer.read_or_recover().tree_textures.clone();
     if let Some(applied) = tree_textures.apply(&asset.file, &meta) {
         meta = applied;
     }
@@ -5187,7 +5225,7 @@ fn guid_only_body_of(
 /// holds its GUID alone, decided once a session, with a warning where it keeps the new-asset
 /// settings.
 fn guid_only_cube(s: &RuntimeState, asset: &unbound_project::assetdb::Asset) -> bool {
-    if let Some(&cube) = s.guid_only_cubes.lock().unwrap().get(&asset.guid) {
+    if let Some(&cube) = s.guid_only_cubes.lock_or_recover().get(&asset.guid) {
         return cube;
     }
     use std::io::Read;
@@ -5210,7 +5248,7 @@ fn guid_only_cube(s: &RuntimeState, asset: &unbound_project::assetdb::Asset) -> 
             )
         );
     }
-    s.guid_only_cubes.lock().unwrap().insert(asset.guid, cube);
+    s.guid_only_cubes.lock_or_recover().insert(asset.guid, cube);
     cube
 }
 
@@ -5218,7 +5256,11 @@ fn guid_only_cube(s: &RuntimeState, asset: &unbound_project::assetdb::Asset) -> 
 /// settings ([`guid_only_cube`]): every path that loads a texture's import calls it, so a
 /// texture that does not is reported even when its import is cached.
 fn note_guid_only_texture(s: &RuntimeState, asset: &unbound_project::assetdb::Asset, meta: &Path) {
-    if !s.new_meta_measured || s.guid_only_cubes.lock().unwrap().contains_key(&asset.guid) {
+    if !s.new_meta_measured
+        || s.guid_only_cubes
+            .lock_or_recover()
+            .contains_key(&asset.guid)
+    {
         return;
     }
     let guid_only = std::fs::read_to_string(meta)
@@ -5228,7 +5270,7 @@ fn note_guid_only_texture(s: &RuntimeState, asset: &unbound_project::assetdb::As
     if guid_only {
         guid_only_cube(s, asset);
     } else {
-        s.guid_only_cubes.lock().unwrap().insert(asset.guid, true);
+        s.guid_only_cubes.lock_or_recover().insert(asset.guid, true);
     }
 }
 
@@ -5250,7 +5292,7 @@ fn extension_importer(request: &str) -> Result<String> {
     // DefaultImporter's for an extension it imports (labels.Unclaimed.qux: one no importer has;
     // `.unity`, `.rsp`, `.pdb`, `.modulecompilationtrigger` and no extension taken alike,
     // unmeasured), the project's ScriptedImporters known.
-    let known = s.scripted_extensions.read().unwrap().is_some();
+    let known = s.scripted_extensions.read_or_recover().is_some();
     let kind = match unbound_assets::new_meta::importer_for(&asset.file, asset.is_folder) {
         Some(NewImporter::TextScript) => Some(NewImporter::TextScript),
         Some(NewImporter::Default) | None
@@ -5432,13 +5474,13 @@ fn dispatch_compute_kernel_threads(
 
 /// Installs the renderer that executes the managed side's render protocol.
 pub fn set_backend(backend: Arc<dyn RenderBackend>) {
-    *state().backend.write().unwrap() = backend;
+    *state().backend.write_or_recover() = backend;
     crate::shader_declarations::set_render_pipeline("");
 }
 
 pub fn backend() -> Arc<dyn RenderBackend> {
     match STATE.get() {
-        Some(s) => s.backend.read().unwrap().clone(),
+        Some(s) => s.backend.read_or_recover().clone(),
         None => Arc::new(NullBackend),
     }
 }
@@ -5447,7 +5489,7 @@ impl RuntimeState {
     /// The project shader declaring `Shader "name"`, found by scanning `.shader` files once.
     /// The source of the built-in shader with this declared name.
     fn builtin_shader_file(&self, name: &str) -> Option<PathBuf> {
-        let mut index = self.builtin_shaders.write().unwrap();
+        let mut index = self.builtin_shaders.write_or_recover();
         let map = index.get_or_insert_with(|| {
             let mut map = HashMap::new();
             for root in &self.builtin_shader_roots {
@@ -5475,7 +5517,7 @@ impl RuntimeState {
     /// `Assets/Shaders/A` of A, B, C and Z, whose GUIDs sort otherwise; Assets against Packages
     /// is not measured).
     fn shader_guid(&self, name: &str) -> Option<Guid> {
-        let mut index = self.shaders.write().unwrap();
+        let mut index = self.shaders.write_or_recover();
         if index.is_none() {
             let mut first: HashMap<String, (String, Guid)> = HashMap::new();
             for asset in self.db().iter() {
@@ -5575,7 +5617,7 @@ pub fn gpu_shader_caps() -> u32 {
 fn texture_importer(s: &RuntimeState) -> TextureImporter {
     TextureImporter {
         compress: GPU_BC.load(std::sync::atomic::Ordering::Relaxed),
-        ..s.texture_importer.read().unwrap().clone()
+        ..s.texture_importer.read_or_recover().clone()
     }
 }
 
@@ -5587,8 +5629,8 @@ pub fn set_build_target(
     normal_maps_xyz: bool,
     lighting: unbound_compat::LightingEncodings,
 ) {
-    state().audio_importer.write().unwrap().build_target = target.to_string();
-    let mut textures = state().texture_importer.write().unwrap();
+    state().audio_importer.write_or_recover().build_target = target.to_string();
+    let mut textures = state().texture_importer.write_or_recover();
     textures.build_target = target.to_string();
     textures.normal_maps_xyz = normal_maps_xyz;
     textures.lighting = lighting;
@@ -5683,9 +5725,9 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     let db = s.db();
     let asset = db.by_guid(parsed_guid).context("no such asset")?;
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-    let importer = s.audio_importer.read().unwrap().clone();
+    let importer = s.audio_importer.read_or_recover().clone();
     let entry_key = s.imports.entry_key(&importer, &asset.file, &meta)?;
-    let cached = s.audio_meta.lock().unwrap().get(&entry_key);
+    let cached = s.audio_meta.lock_or_recover().get(&entry_key);
     let info = match cached {
         Some(info) => info,
         None => {
@@ -5707,7 +5749,7 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
                 is_tracker: imported.is_tracker as i32,
             };
             drop(imported);
-            s.audio_meta.lock().unwrap().insert(entry_key, info);
+            s.audio_meta.lock_or_recover().insert(entry_key, info);
             info
         }
     };
@@ -5721,7 +5763,7 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     s.audio
         .mixer()
         .add_backed_clip(handle, clip, guid.to_string());
-    s.loaded_audio_guids.lock().unwrap().insert(parsed_guid);
+    s.loaded_audio_guids.lock_or_recover().insert(parsed_guid);
     Ok(info)
 }
 
@@ -5738,9 +5780,12 @@ pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
     let db = s.db();
     let asset = db.by_guid(parsed_guid).context("no such asset")?;
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-    let importer = s.audio_importer.read().unwrap().clone();
+    let importer = s.audio_importer.read_or_recover().clone();
     let pcm = if let Ok(entry_key) = s.imports.entry_key(&importer, &asset.file, &meta)
-        && let Some(prefetched) = s.scene_prefetch.lock().unwrap().take_audio_pcm(&entry_key)
+        && let Some(prefetched) = s
+            .scene_prefetch
+            .lock_or_recover()
+            .take_audio_pcm(&entry_key)
     {
         prefetched
     } else {
@@ -5904,26 +5949,25 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     let s = state();
     if let Some(page) = guid.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX) {
         let blob = resolve_atlas_page_blob(s, page)?;
-        let texture = match s.scene_prefetch.lock().unwrap().take_atlas_page(&blob) {
+        let texture = match s.scene_prefetch.lock_or_recover().take_atlas_page(&blob) {
             Some(prefetched) => prefetched,
             None => crate::sprite_atlases::load_page(&s.imports, &blob)?,
         };
         return upload_imported(s, handle, texture, None, 0);
     }
     if guid.starts_with(GENERATED_KEY_PREFIX) {
-        let texture = s.generated.read().unwrap().get(guid).cloned();
+        let texture = s.generated.read_or_recover().get(guid).cloned();
         let texture = texture.context("the generated texture was destroyed")?;
         let sprites = s
             .textures
-            .read()
-            .unwrap()
+            .read_or_recover()
             .get(&texture_guid(guid)?)
             .map_or(0, |t| t.sprites.len());
         return upload_imported(s, handle, (*texture).clone(), None, sprites);
     }
     // A (re)import replaces the texels a trace may have kept.
     {
-        let mut recent = s.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recent = s.traced_texels.lock_or_recover();
         if recent
             .as_ref()
             .is_some_and(|(key, _)| key.eq_ignore_ascii_case(guid))
@@ -5938,7 +5982,7 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     note_guid_only_texture(s, asset, &meta);
     let importer = texture_importer(s);
     let mut texture = if let Ok(entry_key) = s.imports.entry_key(&importer, &asset.file, &meta)
-        && let Some(prefetched) = s.scene_prefetch.lock().unwrap().take_texture(&entry_key)
+        && let Some(prefetched) = s.scene_prefetch.lock_or_recover().take_texture(&entry_key)
     {
         prefetched
     } else {
@@ -5948,7 +5992,7 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
         // The import is ours alone (the cache is on disk): take its data instead of copying it.
         Arc::try_unwrap(texture).unwrap_or_else(|shared| (*shared).clone())
     };
-    s.textures.write().unwrap().insert(
+    s.textures.write_or_recover().insert(
         guid,
         TextureSprites {
             name: texture.name.clone(),
@@ -5956,7 +6000,7 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
             polygon: texture.settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon,
         },
     );
-    let sprite_count = s.textures.read().unwrap()[&guid].sprites.len();
+    let sprite_count = s.textures.read_or_recover()[&guid].sprites.len();
     upload_imported(s, handle, texture, Some((&asset.file, &meta)), sprite_count)
 }
 
@@ -6014,7 +6058,7 @@ pub fn generate_texture(handle: u64, request: &str, texels: &[u8]) -> Result<Imp
     importer.store(&mut texture)?;
     let sprites = std::mem::take(&mut texture.sprites);
     let sprite_count = sprites.len();
-    s.textures.write().unwrap().insert(
+    s.textures.write_or_recover().insert(
         guid,
         TextureSprites {
             name: texture.name.clone(),
@@ -6023,8 +6067,7 @@ pub fn generate_texture(handle: u64, request: &str, texels: &[u8]) -> Result<Imp
         },
     );
     s.generated
-        .write()
-        .unwrap()
+        .write_or_recover()
         .insert(r.key, Arc::new(texture.clone()));
     upload_imported(s, handle, texture, None, sprite_count)
 }
@@ -6032,13 +6075,13 @@ pub fn generate_texture(handle: u64, request: &str, texels: &[u8]) -> Result<Imp
 /// Forgets a generated texture's texels and sprites (its texture was destroyed).
 pub fn release_generated_texture(key: &str) {
     let s = state();
-    if s.generated.write().unwrap().remove(key).is_some()
+    if s.generated.write_or_recover().remove(key).is_some()
         && let Ok(guid) = texture_guid(key)
     {
-        s.textures.write().unwrap().remove(&guid);
+        s.textures.write_or_recover().remove(&guid);
     }
     // Nor does the last traced texture keep them.
-    let mut recent = s.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
+    let mut recent = s.traced_texels.lock_or_recover();
     if recent.as_ref().is_some_and(|(traced, _)| traced == key) {
         *recent = None;
     }
@@ -6097,7 +6140,7 @@ impl Texels {
 fn texel_source(s: &RuntimeState, source: &TexelSource) -> Result<Arc<Texels>> {
     if let Some(guid) = &source.guid {
         let guid = guid.to_ascii_lowercase();
-        let mut recent = s.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recent = s.traced_texels.lock_or_recover();
         if let Some((key, texels)) = recent.as_ref()
             && *key == guid
         {
@@ -6159,7 +6202,7 @@ fn imported_texture_with_mips(
         )?));
     }
     if key.starts_with(GENERATED_KEY_PREFIX) {
-        let texture = s.generated.read().unwrap().get(key).cloned();
+        let texture = s.generated.read_or_recover().get(key).cloned();
         return texture.context("the generated texture was destroyed");
     }
     let guid = Guid::parse(key).context("bad guid")?;
@@ -6196,7 +6239,7 @@ fn texture_source_header(
     note_guid_only_texture(s, asset, &meta);
     let importer = texture_importer(s);
     let cache_key = s.imports.entry_key(&importer, &asset.file, &meta)?;
-    if let Some(header) = s.texture_sources.read().unwrap().get(&cache_key).copied() {
+    if let Some(header) = s.texture_sources.read_or_recover().get(&cache_key).copied() {
         return Ok(header);
     }
     let header = match s
@@ -6211,7 +6254,9 @@ fn texture_source_header(
             TextureSourceHeader::from_texture(&texture)
         }
     };
-    s.texture_sources.write().unwrap().insert(cache_key, header);
+    s.texture_sources
+        .write_or_recover()
+        .insert(cache_key, header);
     Ok(header)
 }
 
@@ -6222,7 +6267,7 @@ fn with_atlas_index<R>(
     f: impl FnOnce(&crate::sprite_atlases::AtlasIndex) -> R,
 ) -> R {
     {
-        let guard = s.atlas_index.read().unwrap_or_else(|e| e.into_inner());
+        let guard = s.atlas_index.read_or_recover();
         if let Some(index) = guard.as_ref() {
             return f(index);
         }
@@ -6234,7 +6279,7 @@ fn with_atlas_index<R>(
             .unwrap_or_default(),
         &s.db(),
     );
-    let mut guard = s.atlas_index.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = s.atlas_index.write_or_recover();
     let index = guard.get_or_insert(built);
     f(index)
 }
@@ -6247,7 +6292,7 @@ fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
     }
     // Fast read-only check before acquiring the pack lock.
     {
-        let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+        let guard = s.atlases.read_or_recover();
         if let Some(set) = guard.as_ref() {
             if set.cancelled.is_some() {
                 return;
@@ -6261,9 +6306,9 @@ fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
             }
         }
     }
-    let _pack_guard = s.atlas_pack_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _pack_guard = s.atlas_pack_lock.lock_or_recover();
     let missing_paths = {
-        let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+        let guard = s.atlases.read_or_recover();
         if let Some(set) = guard.as_ref()
             && set.cancelled.is_some()
         {
@@ -6280,7 +6325,7 @@ fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
     }
     let packed =
         crate::sprite_atlases::pack_all(&missing_paths, &s.db(), &texture_importer(s), &s.imports);
-    let mut guard = s.atlases.write().unwrap_or_else(|e| e.into_inner());
+    let mut guard = s.atlases.write_or_recover();
     guard
         .get_or_insert_with(crate::sprite_atlases::AtlasSet::default)
         .merge_play_mode(packed);
@@ -6294,7 +6339,7 @@ fn resolve_atlas_page_blob(s: &RuntimeState, page: &str) -> Result<String> {
     {
         ensure_play_mode_atlases(s, &[guid]);
     }
-    let guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+    let guard = s.atlases.read_or_recover();
     let set = guard.as_ref().context("no packed sprite atlases")?;
     crate::sprite_atlases::page_blob(set, page)
 }
@@ -6311,11 +6356,7 @@ fn upload_imported(
     if let Some(why) = &texture.approximation {
         static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
             std::sync::Mutex::new(std::collections::BTreeSet::new());
-        if WARNED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(why.clone())
-        {
+        if WARNED.lock_or_recover().insert(why.clone()) {
             let first =
                 source.map_or_else(|| texture.name.clone(), |(f, _)| f.display().to_string());
             tracing::warn!("Unbound: {why} (first: {first})");
@@ -6416,7 +6457,7 @@ fn upload_imported(
     };
     let wrap = |w: unbound_assets::texture::WrapMode| w as i32;
     let filter = texture.filter as i32;
-    s.backend.read().unwrap().upload_texture(
+    s.backend.read_or_recover().upload_texture(
         handle,
         owned::Texture {
             width: texture.width as i32,
@@ -8447,5 +8488,34 @@ mod tests {
 
         crate::imported_prefabs::set_postprocessing(false, false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutex_and_rwlock_recover_after_poison() {
+        let m = Arc::new(Mutex::new(10u32));
+        let m_clone = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let mut guard = m_clone.lock_or_recover();
+            *guard = 42;
+            panic!("poison mutex");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*m.lock_or_recover(), 42);
+        *m.lock_or_recover() = 99;
+        assert_eq!(*m.lock_or_recover(), 99);
+
+        let rw = Arc::new(RwLock::new(String::from("before")));
+        let rw_clone = Arc::clone(&rw);
+        let _ = std::thread::spawn(move || {
+            let mut guard = rw_clone.write_or_recover();
+            *guard = String::from("poisoned");
+            panic!("poison rwlock");
+        })
+        .join();
+        assert!(rw.is_poisoned());
+        assert_eq!(&*rw.read_or_recover(), "poisoned");
+        *rw.write_or_recover() = String::from("recovered");
+        assert_eq!(&*rw.read_or_recover(), "recovered");
     }
 }
