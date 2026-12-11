@@ -92,6 +92,144 @@ fn layer_schema() -> Value {
     })
 }
 
+fn animation_curve_key_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "time": { "type": "number" },
+            "value": { "type": "number" },
+            "inTangent": { "type": "number" },
+            "outTangent": { "type": "number" }
+        },
+        "required": ["time", "value"],
+        "additionalProperties": false
+    })
+}
+
+fn animation_curve_schema() -> Value {
+    json!({
+        "description": "AnimationCurve as keyframe array [{time, value, inTangent?, outTangent?}] or {keys: [...], preWrapMode?, postWrapMode?}.",
+        "anyOf": [
+            { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 },
+            {
+                "type": "object",
+                "properties": {
+                    "keys": { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 },
+                    "preWrapMode": { "type": "string" },
+                    "postWrapMode": { "type": "string" }
+                },
+                "required": ["keys"],
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn min_max_curve_schema() -> Value {
+    json!({
+        "description": "ParticleSystem.MinMaxCurve: constant number, [min, max] pair, keyframe array, or object with mode ('Constant' | 'TwoConstants' | 'Curve' | 'TwoCurves').",
+        "anyOf": [
+            { "type": "number" },
+            { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+            { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 },
+            {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["Constant", "Curve", "TwoCurves", "TwoConstants"] },
+                    "constant": { "type": "number" },
+                    "constantMin": { "type": "number" },
+                    "constantMax": { "type": "number" },
+                    "min": { "type": "number" },
+                    "max": { "type": "number" },
+                    "value": { "type": "number" },
+                    "curveMultiplier": { "type": "number" },
+                    "multiplier": { "type": "number" },
+                    "curve": animation_curve_schema(),
+                    "curveMin": animation_curve_schema(),
+                    "curveMax": animation_curve_schema(),
+                    "keys": { "type": "array", "items": animation_curve_key_schema(), "minItems": 1 }
+                },
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn gradient_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Unity Gradient with up to 8 colorKeys and 8 alphaKeys.",
+        "properties": {
+            "mode": { "type": "string", "enum": ["Blend", "Fixed", "PerceptualBlend"] },
+            "colorKeys": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "color": color_schema(),
+                        "time": { "type": "number", "minimum": 0, "maximum": 1 }
+                    },
+                    "required": ["color"],
+                    "additionalProperties": false
+                }
+            },
+            "alphaKeys": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "alpha": { "type": "number", "minimum": 0, "maximum": 1 },
+                        "time": { "type": "number", "minimum": 0, "maximum": 1 }
+                    },
+                    "required": ["alpha"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn min_max_gradient_schema() -> Value {
+    json!({
+        "description": "ParticleSystem.MinMaxGradient: Color, Gradient ({colorKeys, alphaKeys?}), or object with mode ('Color' | 'Gradient' | 'TwoColors' | 'TwoGradients' | 'RandomColor').",
+        "anyOf": [
+            color_schema(),
+            gradient_schema(),
+            {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["Color", "Gradient", "TwoColors", "TwoGradients", "RandomColor"] },
+                    "color": color_schema(),
+                    "colorMin": color_schema(),
+                    "colorMax": color_schema(),
+                    "gradient": gradient_schema(),
+                    "gradientMin": gradient_schema(),
+                    "gradientMax": gradient_schema()
+                },
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn layer_collision_entry_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "layerA": layer_schema(),
+            "layerB": layer_schema(),
+            "collide": { "type": "boolean", "description": "true to allow collisions between layerA and layerB; false to ignore collisions." }
+        },
+        "required": ["layerA", "layerB", "collide"],
+        "additionalProperties": false
+    })
+}
+
 fn vec4_schema() -> Value {
     json!({
         "description": "[x, y, z, w] array or {x, y, z, w} object.",
@@ -1813,6 +1951,270 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             }),
             &["id"],
         ),
+        // ── Section 15: ParticleSystem Authoring & Edit-Mode Preview ──────────────────────────
+        main_tool(
+            "particle_system_get",
+            "Inspects a ParticleSystem's state, main, emission (rate & bursts), shape, colorOverLifetime, sizeOverLifetime, and ParticleSystemRenderer settings.",
+            json!({
+                "id": { "type": "string", "description": "GameObject, ParticleSystem, or ParticleSystemRenderer handle." }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "particle_system_set",
+            "Configures ParticleSystem modules (main, emission, shape, colorOverLifetime, sizeOverLifetime, renderer) with Undo support and standard Unity scene YAML persistence.",
+            json!({
+                "id": { "type": "string", "description": "GameObject, ParticleSystem, or ParticleSystemRenderer handle." },
+                "main": {
+                    "type": "object",
+                    "description": "Main module settings.",
+                    "properties": {
+                        "duration": { "type": "number", "exclusiveMinimum": 0 },
+                        "loop": { "type": "boolean" },
+                        "prewarm": { "type": "boolean" },
+                        "startDelay": min_max_curve_schema(),
+                        "startLifetime": min_max_curve_schema(),
+                        "startSpeed": min_max_curve_schema(),
+                        "startSize3D": { "type": "boolean" },
+                        "startSize": min_max_curve_schema(),
+                        "startSizeX": min_max_curve_schema(),
+                        "startSizeY": min_max_curve_schema(),
+                        "startSizeZ": min_max_curve_schema(),
+                        "startColor": min_max_gradient_schema(),
+                        "gravityModifier": min_max_curve_schema(),
+                        "maxParticles": { "type": "integer", "minimum": 0 },
+                        "simulationSpace": { "type": "string", "enum": ["Local", "World", "Custom"] },
+                        "simulationSpeed": { "type": "number", "minimum": 0 },
+                        "scalingMode": { "type": "string", "enum": ["Hierarchy", "Local", "Shape"] },
+                        "playOnAwake": { "type": "boolean" },
+                        "stopAction": { "type": "string", "enum": ["None", "Disable", "Destroy", "Callback"] }
+                    },
+                    "additionalProperties": false
+                },
+                "emission": {
+                    "type": "object",
+                    "description": "Emission module settings.",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "rateOverTime": min_max_curve_schema(),
+                        "rateOverDistance": min_max_curve_schema(),
+                        "bursts": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "time": { "type": "number", "minimum": 0, "default": 0 },
+                                    "count": min_max_curve_schema(),
+                                    "minCount": { "type": "integer", "minimum": 0 },
+                                    "maxCount": { "type": "integer", "minimum": 0 },
+                                    "cycleCount": { "type": "integer", "minimum": 0, "default": 1, "description": "0 = infinite cycles." },
+                                    "repeatInterval": { "type": "number", "minimum": 0, "default": 0.01 },
+                                    "probability": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 }
+                                },
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "shape": {
+                    "type": "object",
+                    "description": "Shape module settings.",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "shapeType": { "type": "string", "description": "ParticleSystemShapeType enum name (e.g. Sphere, Hemisphere, Cone, ConeVolume, Box, BoxShell, BoxEdge, Circle, Donut, Rectangle, SingleSidedEdge, Mesh)." },
+                        "radius": { "type": "number", "minimum": 0 },
+                        "radiusThickness": { "type": "number", "minimum": 0, "maximum": 1 },
+                        "angle": { "type": "number", "minimum": 0, "maximum": 90 },
+                        "length": { "type": "number", "minimum": 0 },
+                        "arc": { "type": "number" },
+                        "donutRadius": { "type": "number" },
+                        "boxThickness": vec3_schema(),
+                        "position": vec3_schema(),
+                        "rotation": vec3_schema(),
+                        "scale": vec3_schema(),
+                        "alignToDirection": { "type": "boolean" },
+                        "randomDirectionAmount": { "type": "number" },
+                        "sphericalDirectionAmount": { "type": "number" },
+                        "randomPositionAmount": { "type": "number" }
+                    },
+                    "additionalProperties": false
+                },
+                "colorOverLifetime": {
+                    "type": "object",
+                    "description": "Color over Lifetime module settings.",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "gradient": min_max_gradient_schema(),
+                        "color": min_max_gradient_schema()
+                    },
+                    "additionalProperties": false
+                },
+                "sizeOverLifetime": {
+                    "type": "object",
+                    "description": "Size over Lifetime module settings.",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "separateAxes": { "type": "boolean" },
+                        "curve": min_max_curve_schema(),
+                        "size": min_max_curve_schema(),
+                        "x": min_max_curve_schema(),
+                        "y": min_max_curve_schema(),
+                        "z": min_max_curve_schema()
+                    },
+                    "additionalProperties": false
+                },
+                "renderer": {
+                    "type": "object",
+                    "description": "ParticleSystemRenderer settings.",
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "renderMode": { "type": "string", "enum": ["Billboard", "Stretch", "HorizontalBillboard", "VerticalBillboard", "Mesh", "None"] },
+                        "material": { "oneOf": [{ "type": "string" }, { "type": "null" }], "description": "Material asset path ('Assets/...mat'), built-in name ('Default-ParticleSystem.mat', 'Default-Particle.mat'), or null." },
+                        "trailMaterial": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+                        "sortingOrder": { "type": "integer" },
+                        "sortingLayerName": { "type": "string" },
+                        "sortMode": { "type": "string", "enum": ["None", "Distance", "OldestInFront", "YoungestInFront", "Depth"] },
+                        "alignment": { "type": "string", "enum": ["View", "World", "Local", "Facing", "Velocity"] },
+                        "minParticleSize": { "type": "number", "minimum": 0 },
+                        "maxParticleSize": { "type": "number", "minimum": 0 },
+                        "lengthScale": { "type": "number" },
+                        "velocityScale": { "type": "number" },
+                        "mesh": { "oneOf": [{ "type": "string" }, { "type": "null" }], "description": "Mesh asset path, primitive name ('Cube', 'Sphere', 'Quad', ...), or null." }
+                    },
+                    "additionalProperties": false
+                },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "particle_system_preview",
+            "Steps/simulates a ParticleSystem in Edit mode (Simulate(time, withChildren, restart)) so VFX appearance can be inspected via screenshot without entering Play mode, or clears preview particles when clear=true.",
+            json!({
+                "id": { "type": "string", "description": "GameObject, ParticleSystem, or ParticleSystemRenderer handle." },
+                "time": { "type": "number", "minimum": 0, "default": 0.5, "description": "Simulation time in seconds." },
+                "withChildren": { "type": "boolean", "default": true, "description": "Also simulate child ParticleSystems." },
+                "restart": { "type": "boolean", "default": true, "description": "Restart from t=0 before stepping to 'time'." },
+                "fixedTimeStep": { "type": "boolean", "default": true },
+                "clear": { "type": "boolean", "default": false, "description": "If true, stop and clear preview particles instead of simulating." }
+            }),
+            &["id"],
+        ),
+        // ── Section 16: Physics & Physics2D Settings + Layer Collision Matrices ───────────────
+        main_tool(
+            "physics_settings_get",
+            "Reads 3D Physics (DynamicsManager) and 2D Physics2D (Physics2DSettings) settings including gravity, solver iterations, defaultContactOffset, and Layer Collision Matrices.",
+            json!({
+                "mode": { "type": "string", "enum": ["both", "3d", "2d"], "default": "both" },
+                "includeMatrix": { "type": "boolean", "default": true },
+                "includeUnnamedLayers": { "type": "boolean", "default": false }
+            }),
+            &[],
+        ),
+        main_tool(
+            "physics_settings_set",
+            "Updates 3D Physics and/or 2D Physics2D settings (gravity, solver iterations, defaultContactOffset, queries, and 3D/2D Layer Collision Matrices by layer name or index), persisted in ProjectSettings/DynamicsManager.asset and ProjectSettings/Physics2DSettings.asset.",
+            json!({
+                "physics3d": {
+                    "type": "object",
+                    "description": "3D Physics (DynamicsManager) settings to update.",
+                    "properties": {
+                        "gravity": vec3_schema(),
+                        "defaultSolverIterations": { "type": "integer", "minimum": 1, "maximum": 255 },
+                        "solverIterations": { "type": "integer", "minimum": 1, "maximum": 255 },
+                        "defaultSolverVelocityIterations": { "type": "integer", "minimum": 1, "maximum": 255 },
+                        "solverVelocityIterations": { "type": "integer", "minimum": 1, "maximum": 255 },
+                        "defaultContactOffset": { "type": "number", "exclusiveMinimum": 0 },
+                        "bounceThreshold": { "type": "number", "minimum": 0 },
+                        "sleepThreshold": { "type": "number", "minimum": 0 },
+                        "defaultMaxAngularSpeed": { "type": "number", "minimum": 0 },
+                        "defaultMaxDepenetrationVelocity": { "type": "number", "exclusiveMinimum": 0 },
+                        "queriesHitTriggers": { "type": "boolean" },
+                        "queriesHitBackfaces": { "type": "boolean" },
+                        "autoSyncTransforms": { "type": "boolean" },
+                        "reuseCollisionCallbacks": { "type": "boolean" },
+                        "invokeCollisionCallbacks": { "type": "boolean" },
+                        "simulationMode": { "type": "string", "enum": ["FixedUpdate", "Update", "Script"] },
+                        "layerCollisions": { "type": "array", "items": layer_collision_entry_schema() }
+                    },
+                    "additionalProperties": false
+                },
+                "physics2d": {
+                    "type": "object",
+                    "description": "2D Physics (Physics2DSettings) settings to update.",
+                    "properties": {
+                        "gravity": vec2_schema(),
+                        "velocityIterations": { "type": "integer", "minimum": 1 },
+                        "positionIterations": { "type": "integer", "minimum": 1 },
+                        "defaultContactOffset": { "type": "number", "exclusiveMinimum": 0 },
+                        "bounceThreshold": { "type": "number", "minimum": 0 },
+                        "queriesHitTriggers": { "type": "boolean" },
+                        "queriesStartInColliders": { "type": "boolean" },
+                        "autoSyncTransforms": { "type": "boolean" },
+                        "reuseCollisionCallbacks": { "type": "boolean" },
+                        "callbacksOnDisable": { "type": "boolean" },
+                        "simulationMode": { "type": "string", "enum": ["FixedUpdate", "Update", "Script"] },
+                        "layerCollisions": { "type": "array", "items": layer_collision_entry_schema() }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            &[],
+        ),
+        // ── Section 17: Package & Assembly Definition Inspection / Authoring ──────────────────
+        main_tool(
+            "packages_list",
+            "Reads Packages/manifest.json (and resolved versions, sources, depths, and dependencies from Packages/packages-lock.json and embedded packages if present).",
+            json!({
+                "includeBuiltInModules": { "type": "boolean", "default": true },
+                "includeIndirect": { "type": "boolean", "default": true },
+                "search": { "type": "string", "description": "Optional case-insensitive substring filter on package name." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "asmdef_list",
+            "Lists Unity Assembly Definition (.asmdef) files in Assets/ (and optionally Packages/), including GUID, references, platforms, rootNamespace, autoReferenced, and owned C# script counts.",
+            json!({
+                "includePackages": { "type": "boolean", "default": false },
+                "search": { "type": "string", "description": "Optional case-insensitive substring filter on assembly name or path." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "asmdef_create",
+            "Creates a standard Unity Assembly Definition (.asmdef) file and its AssemblyDefinitionImporter .meta under Assets/.",
+            json!({
+                "path": { "type": "string", "description": "Destination asset path under Assets/ ending in '.asmdef' (e.g. 'Assets/Scripts/Gameplay/Gameplay.asmdef')." },
+                "name": { "type": "string", "description": "Assembly name (defaults to filename without '.asmdef')." },
+                "rootNamespace": { "type": "string", "default": "" },
+                "references": { "type": "array", "items": { "type": "string" } },
+                "includePlatforms": { "type": "array", "items": { "type": "string" }, "description": "Platform names (e.g. ['Editor']). Mutually exclusive with excludePlatforms." },
+                "excludePlatforms": { "type": "array", "items": { "type": "string" } },
+                "allowUnsafeCode": { "type": "boolean", "default": false },
+                "overrideReferences": { "type": "boolean", "default": false },
+                "precompiledReferences": { "type": "array", "items": { "type": "string" } },
+                "autoReferenced": { "type": "boolean", "default": true },
+                "defineConstraints": { "type": "array", "items": { "type": "string" } },
+                "versionDefines": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "expression": { "type": "string" },
+                            "define": { "type": "string" }
+                        },
+                        "required": ["name", "define"],
+                        "additionalProperties": false
+                    }
+                },
+                "noEngineReferences": { "type": "boolean", "default": false },
+                "overwrite": { "type": "boolean", "default": false }
+            }),
+            &["path"],
+        ),
     ]
 }
 
@@ -1836,9 +2238,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn tool_catalog_has_95_unique_valid_schemas() {
+    fn tool_catalog_has_103_unique_valid_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 95, "expected 95 MCP tools");
+        assert_eq!(tools.len(), 103, "expected 103 MCP tools");
 
         let mut seen = HashSet::new();
         for tool in tools {
@@ -1901,6 +2303,32 @@ mod tests {
             "tilemap_create",
             "tilemap_set_tiles",
             "tilemap_get_tiles",
+        ];
+        for name in expected {
+            let def = all_tools()
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool definition '{name}'"));
+            let schema = def.input_schema.as_object().expect("schema object");
+            assert_eq!(
+                schema.get("additionalProperties").and_then(Value::as_bool),
+                Some(false),
+                "tool '{name}' must set additionalProperties=false"
+            );
+        }
+    }
+
+    #[test]
+    fn particles_physics_packages_tools_have_strict_schemas() {
+        let expected = [
+            "particle_system_get",
+            "particle_system_set",
+            "particle_system_preview",
+            "physics_settings_get",
+            "physics_settings_set",
+            "packages_list",
+            "asmdef_list",
+            "asmdef_create",
         ];
         for name in expected {
             let def = all_tools()
