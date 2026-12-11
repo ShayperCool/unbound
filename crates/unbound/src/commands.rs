@@ -1953,6 +1953,7 @@ pub struct EditArgs {
     pub headless: bool,
     pub mcp_stdio: bool,
     pub mcp_http: Option<String>,
+    pub mcp_auth_token: Option<String>,
     pub watch: bool,
     pub fixed_fps: Option<f64>,
     pub player_prefs: Option<PathBuf>,
@@ -2005,15 +2006,31 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         ..Default::default()
     };
 
+    let mcp_auth_token = edit.mcp_auth_token.or_else(|| {
+        std::env::var("UNBOUND_MCP_AUTH_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
     let mcp_config = unbound_mcp::McpConfig {
         enable_stdio: edit.mcp_stdio,
         http_addr,
+        http_auth_token: mcp_auth_token,
+        http_session_file: http_addr.map(|_| {
+            project
+                .unbound_dir()
+                .join("EditSession")
+                .join("mcp-http.json")
+        }),
         initial_snapshot,
         shutdown_on_stdio_eof: Some(edit.mcp_stdio && http_addr.is_none() && edit.headless),
     };
     let mcp = unbound_mcp::McpServer::start_with_stdio_file(mcp_config, stdio_out)?;
-    if let Some(url) = mcp.http_url() {
+    if let (Some(url), Some(token)) = (mcp.http_url(), mcp.http_auth_token()) {
         eprintln!("MCP HTTP listening on {url}");
+        eprintln!("MCP HTTP auth token: {token}");
+        if let Some(session_file) = mcp.http_session_file() {
+            eprintln!("MCP HTTP session file: {}", session_file.display());
+        }
         tracing::info!("MCP HTTP listening on {url}");
     }
     crate::edit_session::install_console_sink(mcp.shared().clone());

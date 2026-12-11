@@ -16,6 +16,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -23,6 +25,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
@@ -41,6 +44,8 @@ class McpStdioClient:
         self.tool_schemas: dict[str, dict] = {}
         self.stderr_lines: list[str] = []
         self.http_url: str | None = None
+        self.http_auth_token: str | None = None
+        self.http_session_file: Path | None = None
         self._http_ready = threading.Event()
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
@@ -53,16 +58,24 @@ class McpStdioClient:
             m = re.search(r"MCP HTTP listening on (http://\S+)", line)
             if m:
                 self.http_url = m.group(1)
+            m_tok = re.search(r"MCP HTTP auth token: (\S+)", line)
+            if m_tok:
+                self.http_auth_token = m_tok.group(1)
+            m_sf = re.search(r"MCP HTTP session file: (.+)$", line)
+            if m_sf:
+                self.http_session_file = Path(m_sf.group(1).strip())
+            if self.http_url and self.http_auth_token:
                 self._http_ready.set()
 
-    def wait_for_http_url(self, timeout: float = 30.0) -> str:
+    def wait_for_http_url(self, timeout: float = 30.0) -> tuple[str, str]:
         if not self._http_ready.wait(timeout):
             raise RuntimeError(
-                "Timed out waiting for MCP HTTP URL on stderr.\n"
+                "Timed out waiting for MCP HTTP URL and auth token on stderr.\n"
                 + "\n".join(self.stderr_lines[-40:])
             )
         assert self.http_url is not None
-        return self.http_url
+        assert self.http_auth_token is not None
+        return self.http_url, self.http_auth_token
 
     def send_raw(self, obj: dict) -> None:
         assert self.proc.stdin is not None
@@ -168,19 +181,56 @@ class McpStdioClient:
         return parsed_text
 
 
-def http_jsonrpc(url: str, method: str, params: dict | None = None, req_id: int = 1, session_id: str | None = None):
-    payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+def http_jsonrpc(
+    url: str,
+    method: str,
+    params: dict | None = None,
+    req_id: int | None = 1,
+    session_id: str | None = None,
+    auth_token: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+):
+    payload: dict = {"jsonrpc": "2.0", "method": method}
+    if req_id is not None:
+        payload["id"] = req_id
     if params is not None:
         payload["params"] = params
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
     if session_id:
         headers["Mcp-Session-Id"] = session_id
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=20) as resp:
         sid = resp.headers.get("Mcp-Session-Id")
-        data = json.loads(resp.read().decode("utf-8"))
-        return data, sid
+        raw = resp.read().decode("utf-8")
+        if resp.status == 202:
+            assert raw == "", f"Expected empty body for 202 Accepted notification, got: {raw!r}"
+            return None, sid
+        return json.loads(raw), sid
+
+
+def raw_http_status(host: str, port: int, method: str, path: str, headers: dict[str, str], body: str = "") -> int:
+    """Sends a raw HTTP/1.1 request so tests can exercise arbitrary Host/Origin headers."""
+    lines = [f"{method} {path} HTTP/1.1"]
+    for k, v in headers.items():
+        lines.append(f"{k}: {v}")
+    lines.append("Connection: close")
+    lines.append(f"Content-Length: {len(body.encode('utf-8'))}")
+    payload = ("\r\n".join(lines) + "\r\n\r\n" + body).encode("utf-8")
+    with socket.create_connection((host, port), timeout=10) as sock:
+        sock.sendall(payload)
+        chunks = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+    head = b"".join(chunks).split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+    return int(head.split()[1])
 
 
 def write_test_png(path: Path, width: int, height: int, pixel_fn) -> None:
@@ -652,7 +702,17 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert any(r["uri"] == "unbound://session/status" for r in resources)
 
         # Wait until Edit phase is ready (session_status answers immediately even during Starting).
-        http_url = client.wait_for_http_url(timeout=60.0)
+        http_url, http_token = client.wait_for_http_url(timeout=60.0)
+        assert len(http_token) >= 32, f"Expected CSPRNG Bearer token, got {http_token!r}"
+        session_file = project_dir / "Library/Unbound/EditSession/mcp-http.json"
+        assert session_file.exists(), f"Missing MCP HTTP session file at {session_file}"
+        if os.name == "posix":
+            file_mode = stat.S_IMODE(session_file.stat().st_mode)
+            assert file_mode == 0o600, f"Expected 0600 permissions on {session_file}, got {oct(file_mode)}"
+        sf_data = json.loads(session_file.read_text(encoding="utf-8"))
+        assert sf_data["httpUrl"] == http_url
+        assert sf_data["authToken"] == http_token
+
         deadline = time.time() + 90.0
         status = None
         while time.time() < deadline:
@@ -663,9 +723,55 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert status and status.get("phase") == "edit", f"Did not reach Edit phase: {status}"
         assert status.get("isPlaying") is False
 
-        # Verify Streamable HTTP endpoint works simultaneously!
+        # Verify Streamable HTTP security (Host, Origin, Bearer auth) AND authenticated RPC!
+        parsed_http = urllib.parse.urlparse(http_url)
+        http_host = parsed_http.hostname or "127.0.0.1"
+        http_port = parsed_http.port or 80
+        valid_host_header = f"{http_host}:{http_port}"
+        ping_body = '{"jsonrpc":"2.0","id":99,"method":"ping"}'
+
+        # Missing Bearer token -> 401
+        assert raw_http_status(http_host, http_port, "GET", "/health", {"Host": valid_host_header}) == 401
+        assert raw_http_status(
+            http_host, http_port, "POST", "/mcp",
+            {"Host": valid_host_header, "Content-Type": "application/json"},
+            ping_body,
+        ) == 401
+        # Wrong Bearer token -> 401
+        assert raw_http_status(
+            http_host, http_port, "POST", "/mcp",
+            {"Host": valid_host_header, "Authorization": "Bearer wrong-token", "Content-Type": "application/json"},
+            ping_body,
+        ) == 401
+        # Evil Origin -> 403
+        assert raw_http_status(
+            http_host, http_port, "POST", "/mcp",
+            {
+                "Host": valid_host_header,
+                "Origin": "https://evil.example",
+                "Authorization": f"Bearer {http_token}",
+                "Content-Type": "application/json",
+            },
+            ping_body,
+        ) == 403
+        # DNS-rebinding Host -> 403
+        assert raw_http_status(
+            http_host, http_port, "POST", "/mcp",
+            {
+                "Host": "evil.example:8080",
+                "Authorization": f"Bearer {http_token}",
+                "Content-Type": "application/json",
+            },
+            ping_body,
+        ) == 403
+
         health_url = http_url.rsplit("/mcp", 1)[0] + "/health"
-        with urllib.request.urlopen(health_url, timeout=10) as resp:
+        health_req = urllib.request.Request(
+            health_url,
+            headers={"Authorization": f"Bearer {http_token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(health_req, timeout=10) as resp:
             health = json.loads(resp.read().decode("utf-8"))
             assert health["ok"] is True
         http_init, sid = http_jsonrpc(
@@ -673,17 +779,29 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             "initialize",
             {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "http-test", "version": "1"}},
             req_id=1,
+            auth_token=http_token,
         )
         assert http_init["result"]["serverInfo"]["name"] == "unbound-edit"
+        # JSON-RPC 2.0 notification without `id` -> 202 Accepted
+        notif_resp, _ = http_jsonrpc(
+            http_url,
+            "notifications/initialized",
+            req_id=None,
+            session_id=sid,
+            auth_token=http_token,
+            extra_headers={"Origin": f"http://127.0.0.1:{http_port}"},
+        )
+        assert notif_resp is None
         http_status, _ = http_jsonrpc(
             http_url,
             "tools/call",
             {"name": "session_status", "arguments": {}},
             req_id=2,
             session_id=sid,
+            auth_token=http_token,
         )
         assert json.loads(http_status["result"]["content"][0]["text"])["phase"] == "edit"
-        print(f"      Dual transport verified (stdio + {http_url}, {len(tool_names)} MCP tools).")
+        print(f"      Dual transport + HTTP auth/Host/Origin/notifications verified (stdio + {http_url}, {len(tool_names)} MCP tools).")
 
         # ── Section 3: Scenes ──
         print("[2/10] Testing Section 3 (Scenes CRUD, hierarchy, find)...")
@@ -2573,6 +2691,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         rc = proc.wait(timeout=15)
         assert rc == 0, f"Expected clean exit code 0 after session_close, got {rc}"
         proc = None
+        assert not session_file.exists(), f"Expected MCP HTTP session file {session_file} to be cleaned up on exit"
         check_no_project_pollution(project_dir)
 
         # ── Section 9: Real Unity 6000.0.71f1 Editor Round-Trip Verification ──

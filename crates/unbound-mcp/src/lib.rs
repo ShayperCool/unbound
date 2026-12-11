@@ -19,6 +19,7 @@ use anyhow::Result;
 use std::{
     fs::File,
     net::SocketAddr,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Receiver},
@@ -30,6 +31,11 @@ use std::{
 pub struct McpConfig {
     pub enable_stdio: bool,
     pub http_addr: Option<SocketAddr>,
+    /// Optional explicit Bearer token for `--mcp-http`. When `None`, a cryptographically
+    /// random 256-bit per-session token is generated automatically.
+    pub http_auth_token: Option<String>,
+    /// Optional path to write the private (`0600` on Unix) HTTP session discovery JSON file.
+    pub http_session_file: Option<PathBuf>,
     pub initial_snapshot: StatusSnapshot,
     /// When `None`, defaults to shutting down on stdio EOF if HTTP is not enabled.
     pub shutdown_on_stdio_eof: Option<bool>,
@@ -57,6 +63,8 @@ pub struct McpServer {
     cmd_rx: Receiver<McpCommand>,
     http_addr: Option<SocketAddr>,
     http_url: Option<String>,
+    http_auth_token: Option<String>,
+    http_session_file: Option<PathBuf>,
     http_server: Option<HttpServer>,
     stdio_transport: Option<StdioTransport>,
 }
@@ -76,11 +84,25 @@ impl McpServer {
         let mut http_server = None;
         let mut http_addr = None;
         let mut http_url = None;
+        let mut http_auth_token = None;
+        let mut http_session_file = None;
 
         if let Some(bind_addr) = config.http_addr {
-            let server = HttpServer::start(bind_addr, Arc::clone(&shared), Arc::clone(&router))?;
+            let server = HttpServer::start_with_auth(
+                bind_addr,
+                Arc::clone(&shared),
+                Arc::clone(&router),
+                config.http_auth_token,
+            )?;
+            let url = server.http_url().to_string();
+            let token = server.auth_token().to_string();
+            if let Some(path) = config.http_session_file {
+                http::write_session_file(&path, &url, &token)?;
+                http_session_file = Some(path);
+            }
             http_addr = Some(server.addr());
-            http_url = Some(server.http_url().to_string());
+            http_url = Some(url);
+            http_auth_token = Some(token);
             http_server = Some(server);
         }
 
@@ -119,6 +141,8 @@ impl McpServer {
             cmd_rx,
             http_addr,
             http_url,
+            http_auth_token,
+            http_session_file,
             http_server,
             stdio_transport,
         })
@@ -148,6 +172,14 @@ impl McpServer {
         self.http_url.clone()
     }
 
+    pub fn http_auth_token(&self) -> Option<&str> {
+        self.http_auth_token.as_deref()
+    }
+
+    pub fn http_session_file(&self) -> Option<&Path> {
+        self.http_session_file.as_deref()
+    }
+
     pub fn shutdown(&mut self) {
         self.shared.request_shutdown();
         if let Some(stdio) = self.stdio_transport.take() {
@@ -155,6 +187,12 @@ impl McpServer {
         }
         if let Some(mut http) = self.http_server.take() {
             http.shutdown();
+        }
+        if let (Some(path), Some(token)) = (
+            self.http_session_file.take(),
+            self.http_auth_token.as_deref(),
+        ) {
+            http::remove_session_file_if_owned(&path, token);
         }
     }
 }
@@ -183,13 +221,16 @@ mod tests {
 
         let mut server = McpServer::start(cfg).unwrap();
         let addr = server.http_addr().unwrap();
+        let token = server.http_auth_token().unwrap().to_string();
+        assert_eq!(token.len(), 64);
         assert!(server.http_url().unwrap().ends_with("/mcp"));
 
         let client = thread::spawn(move || {
             let mut stream = TcpStream::connect(addr).unwrap();
             let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"Cube"}}}"#;
             let req = format!(
-                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                addr.port(),
                 body.len(),
                 body
             );
