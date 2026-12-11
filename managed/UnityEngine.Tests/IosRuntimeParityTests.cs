@@ -432,6 +432,12 @@ namespace UnityEngine.Tests
                         {
                             return value.GetHashCode();
                         }
+
+                        public static Type LoadFacadeType(string asmName, string typeName)
+                        {
+                            var asm = System.Reflection.Assembly.Load(asmName);
+                            return asm?.GetType(typeName);
+                        }
                     }
                     """);
 
@@ -499,6 +505,11 @@ namespace UnityEngine.Tests
                 int h = (int)hashMethod.Invoke(null, new object[] { "ContentCatalogData" })!;
                 Assert.Equal(233015618, h);
                 Assert.Equal(Unbound.MonoString.GetHashCode("ContentCatalogData"), h);
+
+                // 6. Assembly.Load(string) resolves Mono/facade assembly names cleanly.
+                var loadFacade = sampleType.GetMethod("LoadFacadeType")!;
+                var strType = (Type)loadFacade.Invoke(null, new object[] { "mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089", "System.String" })!;
+                Assert.Equal(typeof(string), strType);
             }
             finally
             {

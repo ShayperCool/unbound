@@ -2732,8 +2732,29 @@ fn build_managed_ios_aot(
             available_assemblies.insert(stem.to_ascii_lowercase(), stem.to_string());
         }
     }
+    let mut extra_link_rules = compiled.link_rules.clone();
+    if available_assemblies.contains_key("unity.resourcemanager") {
+        let rule = extra_link_rules
+            .assemblies
+            .entry("unity.resourcemanager".to_string())
+            .or_default();
+        for ty in [
+            "UnityEngine.ResourceManagement.ResourceProviders.AssetBundleProvider",
+            "UnityEngine.ResourceManagement.ResourceProviders.AssetBundleRequestOptions",
+            "UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider",
+            "UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource",
+            "UnityEngine.ResourceManagement.ResourceProviders.InstanceProvider",
+            "UnityEngine.ResourceManagement.ResourceProviders.SceneProvider",
+            "UnityEngine.ResourceManagement.ResourceProviders.JsonAssetProvider",
+            "UnityEngine.ResourceManagement.ResourceProviders.TextDataProvider",
+        ] {
+            rule.types
+                .entry(ty.to_string())
+                .or_insert_with(|| "all".to_string());
+        }
+    }
     if let Some(link_xml) =
-        generate_nativeaot_trim_descriptor(&compiled.link_rules, &available_assemblies)
+        generate_nativeaot_trim_descriptor(&extra_link_rules, &available_assemblies)
     {
         let link_roots_path = aot_work_dir.join("LinkXmlTrimRoots.xml");
         fs::write(&link_roots_path, &link_xml)?;

@@ -222,6 +222,29 @@ internal static class PInvokeCallbackPinner
             sb.AppendLine("                return hash1 + (hash2 * 1566083941);");
             sb.AppendLine("            }");
             sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        internal static global::System.Reflection.Assembly LoadAssembly(string assemblyName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            try");
+            sb.AppendLine("            {");
+            sb.AppendLine("                return global::System.Reflection.Assembly.Load(assemblyName);");
+            sb.AppendLine("            }");
+            sb.AppendLine("            catch (global::System.IO.FileNotFoundException)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                if (assemblyName != null)");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    if (assemblyName.StartsWith(\"mscorlib\", global::System.StringComparison.OrdinalIgnoreCase)");
+            sb.AppendLine("                        || assemblyName.StartsWith(\"netstandard\", global::System.StringComparison.OrdinalIgnoreCase))");
+            sb.AppendLine("                        return typeof(string).Assembly;");
+            sb.AppendLine("                    if (assemblyName.StartsWith(\"UnityEngine\", global::System.StringComparison.OrdinalIgnoreCase))");
+            sb.AppendLine("                    {");
+            sb.AppendLine("                        try { return global::System.Reflection.Assembly.Load(\"UnityEngine.CoreModule\"); }");
+            sb.AppendLine("                        catch { }");
+            sb.AppendLine("                    }");
+            sb.AppendLine("                }");
+            sb.AppendLine("                throw;");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
             foreach (var entry in _wrappers.Values)
             {
                 sb.AppendLine();
@@ -477,6 +500,26 @@ internal static class PInvokeCallbackPinner
         public override SyntaxNode? VisitInvocationExpression(InvocationExpressionSyntax node)
         {
             var targetMethod = (_model.GetOperation(node) as IInvocationOperation)?.TargetMethod;
+
+            // Redirect `Assembly.Load(string)` through a NativeAOT-safe facade fallback so
+            // Unity packages deserializing Mono/facade assembly names (e.g. `mscorlib`,
+            // `UnityEngine.AudioModule`) still resolve types under TrimMode=full.
+            if (targetMethod != null
+                && targetMethod.Name == "Load"
+                && targetMethod.IsStatic
+                && targetMethod.Parameters.Length == 1
+                && targetMethod.Parameters[0].Type.SpecialType == SpecialType.System_String
+                && targetMethod.ContainingType?.Name == "Assembly"
+                && targetMethod.ContainingNamespace?.ToDisplayString() == "System.Reflection"
+                && node.ArgumentList.Arguments.Count == 1
+                && node.ArgumentList.Arguments[0].RefKindKeyword.RawKind == 0)
+            {
+                var visitedArg = (ExpressionSyntax)Visit(node.ArgumentList.Arguments[0].Expression)!;
+                Changed = true;
+                return SyntaxFactory.ParseExpression(
+                        $"global::__UnboundIos.__Pin.LoadAssembly({visitedArg.WithoutTrivia().ToFullString()})")
+                    .WithTriviaFrom(node);
+            }
 
             // Redirect `string.GetHashCode()` to deterministic 32-bit Mono/IL2CPP hash.
             if (targetMethod != null
