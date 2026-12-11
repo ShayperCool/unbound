@@ -35,26 +35,33 @@ namespace UnityEngine
 
         static int ManagedElementSize(Type type, object instance)
         {
-            // NativeAOT omits Marshal.SizeOf interop data for primitives and blittable structs
-            // unless P/Invoke marshalling was generated for them; compute exact sizes directly.
-            var stored = type.IsEnum ? Enum.GetUnderlyingType(type) : type;
-            switch (Type.GetTypeCode(stored))
+            try
             {
-                case TypeCode.Boolean: return 4;
-                case TypeCode.Char:
-                case TypeCode.Byte:
-                case TypeCode.SByte: return 1;
-                case TypeCode.Int16:
-                case TypeCode.UInt16: return 2;
-                case TypeCode.Int32:
-                case TypeCode.UInt32:
-                case TypeCode.Single: return 4;
-                case TypeCode.Int64:
-                case TypeCode.UInt64:
-                case TypeCode.Double: return 8;
+                return Marshal.SizeOf(instance);
             }
-            if (UnsafeUtility.IsBlittable(type)) return UnsafeUtility.SizeOf(type);
-            return Marshal.SizeOf(instance);
+            catch (NotSupportedException)
+            {
+                // NativeAOT omits Marshal.SizeOf interop data for primitives and blittable structs
+                // unless P/Invoke marshalling was generated for them; compute exact sizes directly.
+                var stored = type.IsEnum ? Enum.GetUnderlyingType(type) : type;
+                switch (Type.GetTypeCode(stored))
+                {
+                    case TypeCode.Boolean: return 4;
+                    case TypeCode.Char:
+                    case TypeCode.Byte:
+                    case TypeCode.SByte: return 1;
+                    case TypeCode.Int16:
+                    case TypeCode.UInt16: return 2;
+                    case TypeCode.Int32:
+                    case TypeCode.UInt32:
+                    case TypeCode.Single: return 4;
+                    case TypeCode.Int64:
+                    case TypeCode.UInt64:
+                    case TypeCode.Double: return 8;
+                }
+                if (type != typeof(DateTime) && UnsafeUtility.IsBlittable(type)) return UnsafeUtility.SizeOf(type);
+                throw;
+            }
         }
 
         static class Layouts<T>

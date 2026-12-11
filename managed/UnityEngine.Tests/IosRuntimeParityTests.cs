@@ -20,6 +20,9 @@ namespace UnityEngine.Tests
         {
             var prevLoop = LowLevel.PlayerLoop.GetCurrentPlayerLoop();
             var prevPlaying = EditorSession.IsPlaying;
+            var savedTime = new Dictionary<System.Reflection.FieldInfo, object>();
+            foreach (var field in typeof(Time).GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic))
+                if (!field.IsInitOnly && !field.IsLiteral && field.FieldType.IsPrimitive) savedTime[field] = field.GetValue(null);
             try
             {
                 EditorSession.IsPlaying = true;
@@ -71,6 +74,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                foreach (var kv in savedTime) kv.Key.SetValue(null, kv.Value);
                 LowLevel.PlayerLoop.SetPlayerLoop(prevLoop);
                 EditorSession.IsPlaying = prevPlaying;
             }
