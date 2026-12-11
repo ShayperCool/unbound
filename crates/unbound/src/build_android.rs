@@ -2408,8 +2408,12 @@ fn compile_android_scripts_and_facades(
             }
 
             fs::create_dir_all(game_out_dir)?;
+            let excluded_assemblies = collect_excluded_player_assemblies(&graph.assemblies);
             for asm in &response.assemblies {
-                if is_excluded_player_assembly(&asm.name) {
+                let simple = asm.name.trim_end_matches(".dll");
+                if is_excluded_player_assembly(simple)
+                    || excluded_assemblies.contains(&simple.to_ascii_lowercase())
+                {
                     continue;
                 }
                 if let Some(dll) = &asm.dll
@@ -2730,8 +2734,57 @@ fn is_excluded_player_assembly(name: &str) -> bool {
     lower == "nunit.framework"
         || lower == "unityengine.testrunner"
         || lower == "unityeditor.testrunner"
+        || lower == "unity.performancetesting"
         || lower.ends_with(".editor")
+        || lower.ends_with(".tests")
+        || lower.ends_with(".test")
+        || lower.ends_with(".testframework")
         || lower.starts_with("unityeditor")
+}
+
+fn collect_excluded_player_assemblies(
+    assemblies: &[unbound_project::ScriptAssembly],
+) -> BTreeSet<String> {
+    let mut excluded = BTreeSet::new();
+    for asm in assemblies {
+        let plugin_is_test = asm.plugins.iter().any(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_excluded_player_assembly)
+        });
+        let ref_is_test = asm
+            .references
+            .iter()
+            .any(|r| is_excluded_player_assembly(r));
+        if asm.editor_only
+            || is_excluded_player_assembly(&asm.name)
+            || plugin_is_test
+            || ref_is_test
+        {
+            excluded.insert(asm.name.to_ascii_lowercase());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for asm in assemblies {
+            let key = asm.name.to_ascii_lowercase();
+            if excluded.contains(&key) {
+                continue;
+            }
+            if asm
+                .references
+                .iter()
+                .any(|r| excluded.contains(&r.to_ascii_lowercase()))
+            {
+                excluded.insert(key);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    excluded
 }
 
 /// Imports reachable `.fbx`/`.obj` models on the host into compact `.umesh` binary blobs
