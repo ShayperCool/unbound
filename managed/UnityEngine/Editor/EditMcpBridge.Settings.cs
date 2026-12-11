@@ -1194,12 +1194,12 @@ namespace Unbound.Runtime
         {
             var body = SettingsAssets.ReadBody("QualitySettings");
             if (body == null)
-                return BuildLiveQualitySettingsFallback();
+                return BuildLiveQualitySettingsFallback(args);
 
             int currentLevel = Math.Max(0, body.ToNode().Int("m_CurrentQuality", 0));
             var levelsSeq = body.Get("m_QualitySettings");
             if (levelsSeq == null || levelsSeq.Kind != YKind.Seq || levelsSeq.Items.Count == 0)
-                return BuildLiveQualitySettingsFallback();
+                return BuildLiveQualitySettingsFallback(args);
 
             currentLevel = Math.Clamp(currentLevel, 0, levelsSeq.Items.Count - 1);
             int selectedLevel = ResolveQualityLevelArg(args, "level", levelsSeq, currentLevel);
@@ -1423,44 +1423,106 @@ namespace Unbound.Runtime
             };
         }
 
-        static JsonObject BuildLiveQualitySettingsFallback()
+        readonly record struct DefaultQualityPreset(
+            string Name, int PixelLights, int Shadows, int Res, int Cascades, float Dist, int Aniso, int Aa, int Vsync, float Lod, int Skin, int Soft);
+
+        static readonly DefaultQualityPreset[] s_DefaultQualityPresets =
         {
-            int cur = QualitySettings.GetQualityLevel();
-            var names = QualitySettings.names;
-            string curName = cur >= 0 && cur < names.Length ? names[cur] : "Default";
-            var namesArr = new JsonArray();
-            foreach (var n in names) namesArr.Add(n);
-            var settings = new JsonObject
+            new("Very Low",  0, 0, 0, 1, 15f,  0, 0, 0, 0.3f, 1, 0),
+            new("Low",       0, 0, 0, 1, 20f,  0, 0, 0, 0.4f, 2, 0),
+            new("Medium",    1, 1, 1, 2, 40f,  1, 0, 1, 0.7f, 2, 0),
+            new("High",      2, 2, 1, 2, 40f,  1, 0, 1, 1f,   4, 0),
+            new("Very High", 3, 2, 2, 4, 70f,  2, 2, 1, 1.5f, 4, 1),
+            new("Ultra",     4, 2, 3, 4, 150f, 2, 2, 1, 2f,   4, 1),
+        };
+
+        static JsonObject BuildLiveQualitySettingsFallback(JsonElement args)
+        {
+            // When QualitySettings.asset has not been materialized yet, expose the exact 6 standard Unity
+            // quality levels that quality_settings_set will create so get and set agree on level indices/names.
+            int currentLevel = s_DefaultQualityPresets.Length - 1;
+            int selectedLevel = currentLevel;
+            if (TryProp(args, "level", out var lvlEl) && lvlEl.ValueKind != JsonValueKind.Null)
             {
-                ["index"] = cur,
-                ["name"] = curName,
-                ["vSyncCount"] = QualitySettings.vSyncCount,
-                ["shadows"] = QualitySettings.shadows.ToString(),
-                ["shadowResolution"] = QualitySettings.shadowResolution.ToString(),
-                ["shadowProjection"] = QualitySettings.shadowProjection.ToString(),
-                ["shadowDistance"] = SafeFiniteFloat(QualitySettings.shadowDistance),
-                ["shadowCascades"] = QualitySettings.shadowCascades,
-                ["antiAliasing"] = QualitySettings.antiAliasing,
-                ["pixelLightCount"] = QualitySettings.pixelLightCount,
-                ["anisotropicFiltering"] = QualitySettings.anisotropicFiltering.ToString(),
-                ["lodBias"] = SafeFiniteFloat(QualitySettings.lodBias),
-                ["maximumLODLevel"] = QualitySettings.maximumLODLevel,
-                ["softParticles"] = QualitySettings.softParticles,
-                ["softVegetation"] = QualitySettings.softVegetation,
-                ["realtimeReflectionProbes"] = QualitySettings.realtimeReflectionProbes,
-                ["globalTextureMipmapLimit"] = QualitySettings.globalTextureMipmapLimit,
-                ["skinWeights"] = QualitySettings.skinWeights.ToString(),
-            };
+                if (lvlEl.ValueKind == JsonValueKind.Number && lvlEl.TryGetInt32(out int idx))
+                {
+                    if (idx < 0 || idx >= s_DefaultQualityPresets.Length)
+                        throw new McpError("invalid_argument", $"Quality level index {idx} is out of range (0..{s_DefaultQualityPresets.Length - 1}).");
+                    selectedLevel = idx;
+                }
+                else if (lvlEl.ValueKind == JsonValueKind.String)
+                {
+                    string targetName = lvlEl.GetString() ?? "";
+                    int found = -1;
+                    for (int i = 0; i < s_DefaultQualityPresets.Length; i++)
+                        if (string.Equals(s_DefaultQualityPresets[i].Name, targetName, StringComparison.OrdinalIgnoreCase)) { found = i; break; }
+                    if (found < 0)
+                        throw new McpError("not_found", $"Quality level '{targetName}' was not found.");
+                    selectedLevel = found;
+                }
+                else
+                {
+                    throw new McpError("type_mismatch", "'level' must be a quality level index or name string.");
+                }
+            }
+
+            var namesArr = new JsonArray();
+            var levelsArr = new JsonArray();
+            JsonObject selectedSettings = null;
+            for (int i = 0; i < s_DefaultQualityPresets.Length; i++)
+            {
+                var p = s_DefaultQualityPresets[i];
+                namesArr.Add(p.Name);
+                var summary = new JsonObject
+                {
+                    ["index"] = i,
+                    ["name"] = p.Name,
+                    ["vSyncCount"] = p.Vsync,
+                    ["shadows"] = ((ShadowQuality)p.Shadows).ToString(),
+                    ["shadowResolution"] = ((ShadowResolution)p.Res).ToString(),
+                    ["shadowDistance"] = SafeFiniteFloat(p.Dist),
+                    ["shadowCascades"] = p.Cascades,
+                    ["antiAliasing"] = p.Aa,
+                    ["pixelLightCount"] = p.PixelLights,
+                    ["anisotropicFiltering"] = ((AnisotropicFiltering)p.Aniso).ToString(),
+                };
+                levelsArr.Add(summary);
+                if (i == selectedLevel)
+                {
+                    selectedSettings = new JsonObject
+                    {
+                        ["index"] = i,
+                        ["name"] = p.Name,
+                        ["vSyncCount"] = p.Vsync,
+                        ["shadows"] = ((ShadowQuality)p.Shadows).ToString(),
+                        ["shadowResolution"] = ((ShadowResolution)p.Res).ToString(),
+                        ["shadowProjection"] = ShadowProjection.StableFit.ToString(),
+                        ["shadowDistance"] = SafeFiniteFloat(p.Dist),
+                        ["shadowCascades"] = p.Cascades,
+                        ["antiAliasing"] = p.Aa,
+                        ["pixelLightCount"] = p.PixelLights,
+                        ["anisotropicFiltering"] = ((AnisotropicFiltering)p.Aniso).ToString(),
+                        ["lodBias"] = SafeFiniteFloat(p.Lod),
+                        ["maximumLODLevel"] = 0,
+                        ["softParticles"] = p.Soft != 0,
+                        ["softVegetation"] = p.Soft != 0,
+                        ["realtimeReflectionProbes"] = p.Soft != 0,
+                        ["globalTextureMipmapLimit"] = 0,
+                        ["skinWeights"] = ((SkinWeights)p.Skin).ToString(),
+                    };
+                }
+            }
+
             return new JsonObject
             {
-                ["currentLevelIndex"] = cur,
-                ["currentLevelName"] = curName,
-                ["selectedLevelIndex"] = cur,
-                ["selectedLevelName"] = curName,
-                ["levelCount"] = names.Length,
+                ["currentLevelIndex"] = currentLevel,
+                ["currentLevelName"] = s_DefaultQualityPresets[currentLevel].Name,
+                ["selectedLevelIndex"] = selectedLevel,
+                ["selectedLevelName"] = s_DefaultQualityPresets[selectedLevel].Name,
+                ["levelCount"] = s_DefaultQualityPresets.Length,
                 ["levelNames"] = namesArr,
-                ["settings"] = settings,
-                ["levels"] = new JsonArray { settings.DeepClone() },
+                ["settings"] = selectedSettings ?? new JsonObject(),
+                ["levels"] = levelsArr,
             };
         }
 
@@ -1514,16 +1576,7 @@ namespace Unbound.Runtime
             Directory.CreateDirectory(dir);
             var sb = new StringBuilder();
             sb.Append("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 5\n  m_CurrentQuality: 5\n  m_QualitySettings:\n");
-            var presets = new (string Name, int PixelLights, int Shadows, int Res, int Cascades, float Dist, int Aniso, int Aa, int Vsync, float Lod, int Skin, int Soft)[]
-            {
-                ("Very Low", 0, 0, 0, 1, 15f, 0, 0, 0, 0.3f, 1, 0),
-                ("Low",      0, 0, 0, 1, 20f, 0, 0, 0, 0.4f, 2, 0),
-                ("Medium",   1, 1, 1, 2, 40f, 1, 0, 1, 0.7f, 2, 0),
-                ("High",     2, 2, 1, 2, 40f, 1, 0, 1, 1f,   4, 0),
-                ("Very High",3, 2, 2, 4, 70f, 2, 2, 1, 1.5f, 4, 1),
-                ("Ultra",    4, 2, 3, 4, 150f,2, 2, 1, 2f,   4, 1),
-            };
-            foreach (var p in presets)
+            foreach (var p in s_DefaultQualityPresets)
             {
                 sb.Append("  - serializedVersion: 4\n");
                 sb.Append("    name: ").Append(p.Name).Append('\n');

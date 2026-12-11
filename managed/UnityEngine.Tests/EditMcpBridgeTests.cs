@@ -1980,6 +1980,13 @@ namespace UnityEngine.Tests
                 Assert.Equal("not_found", bsMissing.RootElement.GetProperty("error").GetProperty("code").GetString());
 
                 // ── 3. quality_settings_get / quality_settings_set ────────────────────────────
+                // Regression (Battle-Test #5): quality_settings_get before QualitySettings.asset exists
+                // must expose the exact 6 standard Unity levels that quality_settings_set materializes.
+                using var qsInit = Exec("quality_settings_get", new { level = "High" });
+                Assert.True(qsInit.RootElement.GetProperty("ok").GetBoolean(), qsInit.RootElement.ToString());
+                Assert.Equal(6, qsInit.RootElement.GetProperty("result").GetProperty("levelCount").GetInt32());
+                Assert.Equal("High", qsInit.RootElement.GetProperty("result").GetProperty("selectedLevelName").GetString());
+
                 using var qsSet = Exec("quality_settings_set", new
                 {
                     currentLevel = "High",
@@ -2044,6 +2051,11 @@ namespace UnityEngine.Tests
                 var audioGo = new GameObject("SfxEmitter");
                 var audioSrc = audioGo.AddComponent<AudioSource>();
                 string audioGoHandle = EditMcpBridge.MakeHandle(audioGo);
+
+                // Regression (Battle-Test #5): AudioSource must not report isPlaying=true in Interactive Edit mode.
+                using var asInit = Exec("audio_source_get", new { id = audioGoHandle });
+                Assert.True(asInit.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(asInit.RootElement.GetProperty("result").GetProperty("isPlaying").GetBoolean());
 
                 using var asBad = Exec("audio_source_set", new { id = audioGoHandle, volume = 0.5f, priority = 999 });
                 Assert.False(asBad.RootElement.GetProperty("ok").GetBoolean());

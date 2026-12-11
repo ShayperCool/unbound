@@ -1728,6 +1728,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert sfx_set["clip"] is not None and sfx_set["clip"]["path"] == "Assets/Audio/Tone.wav"
         assert sfx_set["clip"]["frequency"] == 22050 and sfx_set["clip"]["channels"] == 1
         assert sfx_set["clip"]["length"] > 0.05
+        assert sfx_set["isPlaying"] is False, f"AudioSource should not report isPlaying=True in Edit mode: {sfx_set}"
         assert abs(sfx_set["volume"] - 0.75) < 1e-3 and sfx_set["rolloffMode"] == "Linear"
         client.call_tool("undo", {"steps": 1})
         sfx_undone = client.call_tool("audio_source_get", {"id": sfx_go["id"]})
@@ -1749,8 +1750,12 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert ov_reverted["reverted"] is True
         tr_reverted = client.call_tool("transform_get", {"id": linked_hero["id"]})
         assert abs(tr_reverted["localScale"][0] - 1.5) < 1e-3
-        # Undo revert -> override comes back -> apply to source prefab!
+        # Undo revert -> override MUST come back (Battle-Test #5 regression) -> apply to source prefab!
         client.call_tool("undo", {"steps": 1})
+        tr_after_undo_revert = client.call_tool("transform_get", {"id": linked_hero["id"]})
+        assert abs(tr_after_undo_revert["localScale"][0] - 2.25) < 1e-3, (
+            f"Undo after prefab_override_revert failed to restore localScale=2.25: {tr_after_undo_revert}"
+        )
         ov_applied = client.call_tool("prefab_override_apply", {"id": linked_hero["id"]})
         assert ov_applied["applied"] is True and ov_applied["saved"] is True
 
