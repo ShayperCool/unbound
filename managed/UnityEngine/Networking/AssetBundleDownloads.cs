@@ -104,7 +104,8 @@ namespace UnityEngine.Networking
             if (!m_Cached) return false;
             var (store, version) = BundleCaches.Find(m_Url, m_Name, m_Hash);
             if (version == null) return false;
-            var opened = OpenNative(new { path = version.DataPath, crc = m_Crc, reportCrc = true }, out var mismatch);
+            string escapedPath = JsonEncodedText.Encode(version.DataPath).ToString();
+            var opened = OpenNative($"{{\"path\":\"{escapedPath}\",\"crc\":{m_Crc},\"reportCrc\":true}}", out var mismatch);
             if (opened == null || mismatch)
             {
                 // The cached copy is not the bundle asked for: it goes, and the bundle downloads,
@@ -138,15 +139,15 @@ namespace UnityEngine.Networking
         void Receive()
         {
             string download = m_Cached ? WriteDownload() : null;
-            object request = download != null
-                ? new { path = download, crc = m_Crc, reportCrc = true }
-                : new { data = Convert.ToBase64String(m_Stream.GetBuffer(), 0, (int)m_Stream.Length), crc = m_Crc, reportCrc = true };
+            string requestJson = download != null
+                ? $"{{\"path\":\"{JsonEncodedText.Encode(download)}\",\"crc\":{m_Crc},\"reportCrc\":true}}"
+                : $"{{\"data\":\"{Convert.ToBase64String(m_Stream.GetBuffer(), 0, (int)m_Stream.Length)}\",\"crc\":{m_Crc},\"reportCrc\":true}}";
             // The archive opens (or is refused) from here on: the download is not needed any more.
             m_Stream.SetLength(0);
             m_Stream.Capacity = 0;
             try
             {
-                m_Opened = OpenNative(request, out _);
+                m_Opened = OpenNative(requestJson, out _);
                 if (m_Opened != null && download != null) m_Version = Keep(download);
             }
             finally
@@ -178,13 +179,13 @@ namespace UnityEngine.Networking
 
         /// <summary>Opens an archive natively; null, with the handler's error and failure set,
         /// when it does not.</summary>
-        JsonElement? OpenNative(object request, out bool crcMismatch)
+        JsonElement? OpenNative(string requestJson, out bool crcMismatch)
         {
             crcMismatch = false;
             JsonElement info;
             try
             {
-                info = JsonDocument.Parse(Native.Call("bundle-open", JsonSerializer.Serialize(request))).RootElement;
+                info = JsonDocument.Parse(Native.Call("bundle-open", requestJson)).RootElement;
             }
             catch (Exception e)
             {
@@ -209,12 +210,8 @@ namespace UnityEngine.Networking
             var form = download + BundleCaches.FormSuffix;
             try
             {
-                var answer = JsonDocument.Parse(Native.Call("bundle-cache-form", JsonSerializer.Serialize(new
-                {
-                    source = download,
-                    dest = form,
-                    compress = BundleCaches.CompressionEnabled,
-                }))).RootElement;
+                string cacheReq = $"{{\"source\":\"{JsonEncodedText.Encode(download)}\",\"dest\":\"{JsonEncodedText.Encode(form)}\",\"compress\":{(BundleCaches.CompressionEnabled ? "true" : "false")}}}";
+                var answer = JsonDocument.Parse(Native.Call("bundle-cache-form", cacheReq)).RootElement;
                 if (!store.Reserve(answer.GetProperty("required").GetInt64()))
                 {
                     ConsoleLog.Append($"Not enough space in cache to write file '{Path.Combine(store.Path, name, m_Hash.ToString())}'.");
@@ -263,7 +260,7 @@ namespace UnityEngine.Networking
             if (m_Opened is { } opened)
             {
                 m_Opened = null;
-                try { Native.Call("bundle-close", JsonSerializer.Serialize(new { id = opened.GetProperty("id").GetUInt64() })); }
+                try { Native.Call("bundle-close", $"{{\"id\":{opened.GetProperty("id").GetUInt64()}}}"); }
                 catch (Exception) { }
             }
         }
