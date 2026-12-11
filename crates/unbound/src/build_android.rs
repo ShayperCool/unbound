@@ -3813,7 +3813,7 @@ mod tests {
             "fileFormatVersion: 2\nguid: 00000000000000000000000000000001\nTextureImporter:\n  serializedVersion: 12\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 0\n",
         )
         .unwrap();
-        assert!(texture_meta_requests_uncompressed(&p_default_uncompressed));
+        assert!(texture_meta_compression_flags(&p_default_uncompressed).0);
 
         let p_android_rgba32 = dir.join("b.png");
         fs::write(
@@ -3821,7 +3821,7 @@ mod tests {
             "fileFormatVersion: 2\nguid: 00000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    textureFormat: 4\n    textureCompression: 1\n",
         )
         .unwrap();
-        assert!(texture_meta_requests_uncompressed(&p_android_rgba32));
+        assert!(texture_meta_compression_flags(&p_android_rgba32).0);
 
         let p_android_compressed = dir.join("c.png");
         fs::write(
@@ -3829,7 +3829,7 @@ mod tests {
             "fileFormatVersion: 2\nguid: 00000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    textureFormat: 47\n    textureCompression: 1\n",
         )
         .unwrap();
-        assert!(!texture_meta_requests_uncompressed(&p_android_compressed));
+        assert!(!texture_meta_compression_flags(&p_android_compressed).0);
 
         let _ = fs::remove_dir_all(&dir);
     }
