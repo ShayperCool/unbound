@@ -5,8 +5,8 @@
 use crate::asset_pack::AndroidPackManifest;
 use crate::managed_host::{
     AndroidGpuIdentity, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, CLEAR_NONE, MeshUpload,
-    RenderPassCmd, SceneLightingUniform, TextureUpload, TextureUploadData, VERTEX_FLOATS,
-    draw_state, scene_state,
+    RenderPassCmd, RenderTargetSpec, SceneLightingUniform, TextureUpload, TextureUploadData,
+    VERTEX_FLOATS, draw_state, scene_state,
 };
 use crate::plugins;
 use anyhow::{Context, Result};
@@ -118,9 +118,10 @@ fn vs_main(v: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // RectMask2D screen-space clip check (convert top-left frag coord to Unity bottom-left).
+    // RectMask2D screen-space clip check (convert top-left frag coord to Unity bottom-left;
+    // offscreen RenderTexture passes flip Y in projection so clip_pos.y is already bottom-up).
     let px = in.clip_pos.x;
-    let py = u.screen_info.y - in.clip_pos.y;
+    let py = select(u.screen_info.y - in.clip_pos.y, in.clip_pos.y, u.screen_info.w > 0.5);
     if (px < u.clip_rect.x || px > u.clip_rect.z || py < u.clip_rect.y || py > u.clip_rect.w) {
         discard;
     }
@@ -667,6 +668,21 @@ struct GpuTexture {
     bind_group: wgpu::BindGroup,
 }
 
+struct GpuRenderTarget {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    filter_mode: i32,
+    wrap_u: i32,
+    wrap_v: i32,
+    cleared_once: bool,
+    _color_texture: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    _depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+}
+
 pub struct AndroidRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -715,9 +731,11 @@ pub struct AndroidRenderer {
     sampler_point_repeat: wgpu::Sampler,
     gpu_meshes: HashMap<u64, GpuMesh>,
     gpu_textures: HashMap<u64, GpuTexture>,
+    gpu_render_targets: HashMap<u64, GpuRenderTarget>,
     // Per-frame reused scratch vectors (zero per-frame heap churn).
     frame_mesh_uploads: Vec<MeshUpload>,
     frame_tex_uploads: Vec<TextureUpload>,
+    frame_rt_ensures: Vec<RenderTargetSpec>,
     frame_tex_releases: Vec<u64>,
     frame_passes: Vec<RenderPassCmd>,
     frame_dyn_verts: Vec<f32>,
@@ -1165,8 +1183,10 @@ impl AndroidRenderer {
             sampler_point_repeat,
             gpu_meshes: HashMap::new(),
             gpu_textures: HashMap::new(),
+            gpu_render_targets: HashMap::new(),
             frame_mesh_uploads: Vec::new(),
             frame_tex_uploads: Vec::new(),
+            frame_rt_ensures: Vec::new(),
             frame_tex_releases: Vec::new(),
             frame_passes: Vec::new(),
             frame_dyn_verts: Vec::new(),
@@ -1201,6 +1221,7 @@ impl AndroidRenderer {
         }
         if self.config.format != prev_fmt {
             self.pipelines.clear();
+            self.gpu_render_targets.clear();
         }
         if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&self.config.alpha_mode) {
             self.config.alpha_mode = caps.alpha_modes[0];
@@ -1255,6 +1276,7 @@ impl AndroidRenderer {
 
         self.frame_mesh_uploads.clear();
         self.frame_tex_uploads.clear();
+        self.frame_rt_ensures.clear();
         self.frame_tex_releases.clear();
         self.frame_passes.clear();
         self.frame_dyn_verts.clear();
@@ -1267,6 +1289,8 @@ impl AndroidRenderer {
                 .append(&mut state.pending_mesh_uploads);
             self.frame_tex_uploads
                 .append(&mut state.pending_texture_uploads);
+            self.frame_rt_ensures
+                .append(&mut state.pending_render_targets);
             self.frame_tex_releases
                 .append(&mut state.pending_texture_releases);
             std::mem::swap(&mut self.frame_passes, &mut state.passes);
@@ -1277,9 +1301,91 @@ impl AndroidRenderer {
             state.dynamic_indices.clear();
         }
 
-        // Release deleted textures.
+        // Release deleted textures and offscreen render targets.
         for handle in self.frame_tex_releases.drain(..) {
             self.gpu_textures.remove(&handle);
+            self.gpu_render_targets.remove(&handle);
+        }
+
+        // Ensure offscreen GPU RenderTargets (allocated/resized only on descriptor change).
+        let max_tex_dim = self.device.limits().max_texture_dimension_2d.max(64);
+        for spec in self.frame_rt_ensures.drain(..) {
+            let w = spec.width.clamp(1, max_tex_dim);
+            let h = spec.height.clamp(1, max_tex_dim);
+            let needs_alloc = match self.gpu_render_targets.get(&spec.handle) {
+                Some(rt) => {
+                    rt.width != w
+                        || rt.height != h
+                        || rt.format != self.config.format
+                        || rt.filter_mode != spec.filter_mode
+                        || rt.wrap_u != spec.wrap_u
+                        || rt.wrap_v != spec.wrap_v
+                }
+                None => true,
+            };
+            if needs_alloc {
+                let is_point = spec.filter_mode == 0;
+                let is_repeat = spec.wrap_u == 0 || spec.wrap_v == 0;
+                let sampler = match (is_point, is_repeat) {
+                    (true, true) => &self.sampler_point_repeat,
+                    (true, false) => &self.sampler_point_clamp,
+                    (false, true) => &self.sampler_linear_repeat,
+                    (false, false) => &self.sampler_linear_clamp,
+                };
+                let rt = create_gpu_render_target(
+                    &self.device,
+                    &self.texture_layout,
+                    sampler,
+                    w,
+                    h,
+                    self.config.format,
+                    spec.filter_mode,
+                    spec.wrap_u,
+                    spec.wrap_v,
+                );
+                self.gpu_textures.remove(&spec.handle);
+                self.gpu_render_targets.insert(spec.handle, rt);
+            }
+        }
+        // Also ensure any offscreen target referenced directly by a pass exists.
+        for pass in &self.frame_passes {
+            if pass.target_texture_id == 0 {
+                continue;
+            }
+            let w = pass.target_width.clamp(1, max_tex_dim);
+            let h = pass.target_height.clamp(1, max_tex_dim);
+            let needs_alloc = match self.gpu_render_targets.get(&pass.target_texture_id) {
+                Some(rt) => rt.width != w || rt.height != h || rt.format != self.config.format,
+                None => true,
+            };
+            if needs_alloc {
+                let (filter_mode, wrap_u, wrap_v) = self
+                    .gpu_render_targets
+                    .get(&pass.target_texture_id)
+                    .map(|rt| (rt.filter_mode, rt.wrap_u, rt.wrap_v))
+                    .unwrap_or((1, 1, 1));
+                let is_point = filter_mode == 0;
+                let is_repeat = wrap_u == 0 || wrap_v == 0;
+                let sampler = match (is_point, is_repeat) {
+                    (true, true) => &self.sampler_point_repeat,
+                    (true, false) => &self.sampler_point_clamp,
+                    (false, true) => &self.sampler_linear_repeat,
+                    (false, false) => &self.sampler_linear_clamp,
+                };
+                let rt = create_gpu_render_target(
+                    &self.device,
+                    &self.texture_layout,
+                    sampler,
+                    w,
+                    h,
+                    self.config.format,
+                    filter_mode,
+                    wrap_u,
+                    wrap_v,
+                );
+                self.gpu_textures.remove(&pass.target_texture_id);
+                self.gpu_render_targets.insert(pass.target_texture_id, rt);
+            }
         }
 
         // Upload pending textures (native GPU ETC2/ASTC when supported, RGBA8 fallback otherwise).
@@ -1504,15 +1610,24 @@ impl AndroidRenderer {
             );
         }
 
-        let screen_info = [
-            self.config.width as f32,
-            self.config.height as f32,
-            if surface_is_srgb { 1.0 } else { 0.0 },
-            0.0,
-        ];
         if total_uniform_slots > 0 {
             let mut slot = 0usize;
             for pass in &self.frame_passes {
+                let is_offscreen = pass.target_texture_id != 0;
+                let (pass_w, pass_h) = if is_offscreen {
+                    self.gpu_render_targets
+                        .get(&pass.target_texture_id)
+                        .map(|rt| (rt.width, rt.height))
+                        .unwrap_or((pass.target_width.max(1), pass.target_height.max(1)))
+                } else {
+                    (self.config.width, self.config.height)
+                };
+                let screen_info = [
+                    pass_w as f32,
+                    pass_h as f32,
+                    if surface_is_srgb { 1.0 } else { 0.0 },
+                    if is_offscreen { 1.0 } else { 0.0 },
+                ];
                 for draw in &pass.draws {
                     let mvp = mul_mat4_col_major(&pass.view_proj, &draw.model);
                     let base = slot * UNIFORM_STRIDE;
@@ -1557,8 +1672,15 @@ impl AndroidRenderer {
 
         // Ensure all required render pipelines exist in the cache before borrowing self in passes.
         for pass_cmd in &self.frame_passes {
+            let flip_winding = pass_cmd.target_texture_id != 0;
             for draw in &pass_cmd.draws {
-                let key = draw_state::pipeline_key(draw.state_flags);
+                let mut flags = draw.state_flags;
+                if draw_state::cull_mode(flags) != draw_state::CULL_NONE
+                    && (flip_winding ^ model_has_negative_det(&draw.model))
+                {
+                    flags ^= draw_state::FRONT_FACE_CCW;
+                }
+                let key = draw_state::pipeline_key(flags);
                 self.pipelines.entry(key).or_insert_with(|| {
                     let is_lit = draw_state::is_lit_3d(key);
                     create_pipeline_for_state(
@@ -1619,6 +1741,7 @@ impl AndroidRenderer {
         } else {
             let mut slot = 0usize;
             let mut shadow_slot = total_main_draws;
+            let mut screen_pass_seen = false;
             for (pass_idx, pass_cmd) in self.frame_passes.iter().enumerate() {
                 // Optional directional shadow map pass before main camera color pass.
                 if !pass_cmd.is_overlay && pass_cmd.lighting.shadow_params[3] > 0.5 {
@@ -1683,18 +1806,35 @@ impl AndroidRenderer {
                     }
                 }
 
+                let is_offscreen = pass_cmd.target_texture_id != 0;
+                let force_first_clear = if is_offscreen {
+                    if let Some(rt) = self.gpu_render_targets.get_mut(&pass_cmd.target_texture_id) {
+                        let first = !rt.cleared_once;
+                        rt.cleared_once = true;
+                        first
+                    } else {
+                        slot += pass_cmd.draws.len();
+                        continue;
+                    }
+                } else {
+                    let first = !screen_pass_seen;
+                    screen_pass_seen = true;
+                    first
+                };
+
                 let clear_col = wgpu::Color {
                     r: maybe_srgb_to_linear(pass_cmd.clear_color[0], surface_is_srgb),
                     g: maybe_srgb_to_linear(pass_cmd.clear_color[1], surface_is_srgb),
                     b: maybe_srgb_to_linear(pass_cmd.clear_color[2], surface_is_srgb),
                     a: f64::from(pass_cmd.clear_color[3]),
                 };
-                let color_load = if pass_idx == 0 || pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH {
-                    wgpu::LoadOp::Clear(clear_col)
-                } else {
-                    wgpu::LoadOp::Load
-                };
-                let depth_load = if pass_idx == 0
+                let color_load =
+                    if force_first_clear || pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH {
+                        wgpu::LoadOp::Clear(clear_col)
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                let depth_load = if force_first_clear
                     || pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH
                     || pass_cmd.clear_flags == CLEAR_DEPTH_ONLY
                 {
@@ -1702,21 +1842,32 @@ impl AndroidRenderer {
                 } else {
                     wgpu::LoadOp::Load
                 };
-                let stencil_load =
-                    if pass_idx == 0 || pass_cmd.clear_flags != CLEAR_NONE || pass_cmd.is_overlay {
-                        wgpu::LoadOp::Clear(0)
-                    } else {
-                        wgpu::LoadOp::Load
-                    };
+                let stencil_load = if force_first_clear
+                    || pass_cmd.clear_flags != CLEAR_NONE
+                    || pass_cmd.is_overlay
+                {
+                    wgpu::LoadOp::Clear(0)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+
+                let (color_target_view, depth_target_view) = if is_offscreen {
+                    let rt = &self.gpu_render_targets[&pass_cmd.target_texture_id];
+                    (&rt.color_view, &rt.depth_view)
+                } else {
+                    (&view, &self.depth_view)
+                };
 
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(if pass_cmd.is_overlay {
+                    label: Some(if is_offscreen {
+                        "unbound-android-rt-pass"
+                    } else if pass_cmd.is_overlay {
                         "unbound-android-overlay-ui-pass"
                     } else {
                         "unbound-android-camera-pass"
                     }),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: color_target_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -1725,7 +1876,7 @@ impl AndroidRenderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.depth_view,
+                        view: depth_target_view,
                         depth_ops: Some(wgpu::Operations {
                             load: depth_load,
                             store: wgpu::StoreOp::Store,
@@ -1746,7 +1897,13 @@ impl AndroidRenderer {
                 let mut lighting_bound = false;
                 let mut dyn_bound = false;
                 for draw in &pass_cmd.draws {
-                    let key = draw_state::pipeline_key(draw.state_flags);
+                    let mut flags = draw.state_flags;
+                    if draw_state::cull_mode(flags) != draw_state::CULL_NONE
+                        && (is_offscreen ^ model_has_negative_det(&draw.model))
+                    {
+                        flags ^= draw_state::FRONT_FACE_CCW;
+                    }
+                    let key = draw_state::pipeline_key(flags);
                     let is_lit = draw_state::is_lit_3d(key);
                     if active_pipe_key != Some(key) {
                         if let Some(pipe) = self.pipelines.get(&key) {
@@ -1765,10 +1922,18 @@ impl AndroidRenderer {
                         }
                     }
 
-                    let tex_bg = if draw.texture_id != 0 {
+                    // Guard against simultaneous render-target write + sample feedback loops.
+                    let tex_bg = if draw.texture_id != 0
+                        && (!is_offscreen || draw.texture_id != pass_cmd.target_texture_id)
+                    {
                         self.gpu_textures
                             .get(&draw.texture_id)
                             .map(|t| &t.bind_group)
+                            .or_else(|| {
+                                self.gpu_render_targets
+                                    .get(&draw.texture_id)
+                                    .map(|rt| &rt.bind_group)
+                            })
                             .unwrap_or(&self.default_white_tex.bind_group)
                     } else {
                         &self.default_white_tex.bind_group
@@ -1782,7 +1947,9 @@ impl AndroidRenderer {
                             rpass.set_bind_group(2, &self.lighting_bind_group, &[lighting_offset]);
                             lighting_bound = true;
                         }
-                        let bump_bg = if draw.bump_texture_id != 0 {
+                        let bump_bg = if draw.bump_texture_id != 0
+                            && (!is_offscreen || draw.bump_texture_id != pass_cmd.target_texture_id)
+                        {
                             self.gpu_textures
                                 .get(&draw.bump_texture_id)
                                 .map(|t| &t.bind_group)
@@ -1818,6 +1985,34 @@ impl AndroidRenderer {
                     }
                     slot += 1;
                 }
+            }
+            if !screen_pass_seen {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("unbound-android-default-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(self.clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
             }
         }
 
@@ -1974,6 +2169,11 @@ fn create_pipeline_for_state(
         draw_state::CULL_FRONT => Some(wgpu::Face::Front),
         _ => None,
     };
+    let front_face = if (key & draw_state::FRONT_FACE_CCW) != 0 {
+        wgpu::FrontFace::Ccw
+    } else {
+        wgpu::FrontFace::Cw
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(if is_lit {
             "unbound-android-lit3d-pipeline"
@@ -1994,7 +2194,7 @@ fn create_pipeline_for_state(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face: wgpu::FrontFace::Cw,
+            front_face,
             cull_mode,
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
@@ -2332,6 +2532,83 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         view_formats: &[],
     });
     tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_gpu_render_target(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    filter_mode: i32,
+    wrap_u: i32,
+    wrap_v: i32,
+) -> GpuRenderTarget {
+    let extent = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let color_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound-android-rt-color"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound-android-rt-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound-android-rt-depth"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_STENCIL_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    GpuRenderTarget {
+        width: extent.width,
+        height: extent.height,
+        format,
+        filter_mode,
+        wrap_u,
+        wrap_v,
+        cleared_once: false,
+        _color_texture: color_texture,
+        color_view,
+        bind_group,
+        _depth_texture: depth_texture,
+        depth_view,
+    }
+}
+
+fn model_has_negative_det(m: &[f32; 16]) -> bool {
+    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9])
+        + m[8] * (m[1] * m[6] - m[2] * m[5]);
+    det < 0.0
 }
 
 fn create_uniform_ring(

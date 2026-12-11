@@ -257,6 +257,17 @@ namespace Unbound.IosHost
         static extern int unbound_ios_gfx_load_packed_texture(uint texId, byte* relPathUtf8);
 
         [DllImport("__Internal")]
+        static extern void unbound_ios_gfx_ensure_render_target(
+            uint texId,
+            uint width,
+            uint height,
+            uint wrapMode,
+            uint filterMode);
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_gfx_release_texture(uint texId);
+
+        [DllImport("__Internal")]
         static extern void unbound_ios_gfx_begin_frame(
             IosLightData* lights,
             uint lightCount,
@@ -274,6 +285,16 @@ namespace Unbound.IosHost
 
         [DllImport("__Internal")]
         static extern void unbound_ios_gfx_mark_pass_overlay();
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_gfx_begin_pass_target(
+            uint targetTextureId,
+            uint targetWidth,
+            uint targetHeight,
+            uint clearFlags,
+            float* clearRgba,
+            float* viewProj16,
+            float* cameraPos4);
 
         [DllImport("__Internal")]
         static extern void unbound_ios_gfx_submit_pass_draws(
@@ -303,9 +324,20 @@ namespace Unbound.IosHost
             public bool Packed;
         }
 
+        struct RtCacheEntry
+        {
+            public uint NativeId;
+            public int Width;
+            public int Height;
+            public uint Wrap;
+            public uint Filter;
+        }
+
         static readonly Dictionary<(int MeshId, int SubMesh), UploadedMeshEntry> s_UploadedMeshes = new();
         static readonly Dictionary<int, (uint NativeId, int Version)> s_UploadedCanvasMeshes = new();
         static readonly Dictionary<int, uint> s_UploadedTextures = new();
+        static readonly Dictionary<int, RtCacheEntry> s_RenderTargets = new();
+        static readonly List<RenderTexture> s_TrackedRenderTextures = new(8);
         static readonly Dictionary<int, string> s_PackedMeshPathsByInstanceId = new();
         static readonly Dictionary<int, string> s_PackedTexPathsByInstanceId = new();
         static readonly Dictionary<int, PackedMaterialInfo> s_MaterialMetaByInstanceId = new();
@@ -368,6 +400,7 @@ namespace Unbound.IosHost
         static uint[] s_IdxScratch = new uint[512];
         static byte[] s_PixelScratch = new byte[256];
         static Camera[] s_CameraScratch = new Camera[8];
+        static Camera[] s_OffscreenCameraScratch = new Camera[4];
         static readonly List<Renderer> s_ActiveRenderers = new(256);
         static readonly List<SkinnedMeshRenderer> s_SkinnedBatchScratch = new(32);
         static readonly Light[] s_LocalLightScratch = new Light[4];
@@ -394,6 +427,8 @@ namespace Unbound.IosHost
             s_UploadedMeshes.Clear();
             s_UploadedCanvasMeshes.Clear();
             s_UploadedTextures.Clear();
+            s_RenderTargets.Clear();
+            s_TrackedRenderTextures.Clear();
             s_PackedMeshPathsByInstanceId.Clear();
             s_PackedTexPathsByInstanceId.Clear();
             s_MaterialMetaByInstanceId.Clear();
@@ -1011,6 +1046,7 @@ namespace Unbound.IosHost
             float h = Math.Max(1f, Screen.height);
             float aspect = w / h;
             s_FrameDynamicMeshCursor = DynamicMeshIdBase;
+            PruneReleasedRenderTargets();
 
             // Collect active lights (up to 8).
             int lightCount = CollectLights();
@@ -1024,28 +1060,32 @@ namespace Unbound.IosHost
             fixed (IosLightData* lightsPtr = s_LightBuf)
                 unbound_ios_gfx_begin_frame(lightsPtr, (uint)lightCount, ambient);
 
-            // Collect and sort active display cameras by ascending depth.
+            // Collect and sort active offscreen RenderTexture cameras (rendered first so screen
+            // cameras & UI RawImages sample fresh pixels) and display cameras by ascending depth.
+            int offscreenCount = 0;
             int camCount = 0;
             var enabledCams = Camera.s_Enabled;
             for (int i = 0; i < enabledCams.Count; i++)
             {
                 var c = enabledCams[i];
-                if (c == null || !c.isActiveAndEnabled || c.targetTexture != null) continue;
-                if (camCount >= s_CameraScratch.Length)
-                    Array.Resize(ref s_CameraScratch, s_CameraScratch.Length * 2);
-                s_CameraScratch[camCount++] = c;
-            }
-            for (int i = 1; i < camCount; i++)
-            {
-                var key = s_CameraScratch[i];
-                int j = i - 1;
-                while (j >= 0 && s_CameraScratch[j].depth > key.depth)
+                if (c == null || !c.isActiveAndEnabled) continue;
+                var rt = c.targetTexture;
+                if (rt != null)
                 {
-                    s_CameraScratch[j + 1] = s_CameraScratch[j];
-                    j--;
+                    if (rt.m_Destroyed) continue;
+                    if (offscreenCount >= s_OffscreenCameraScratch.Length)
+                        Array.Resize(ref s_OffscreenCameraScratch, s_OffscreenCameraScratch.Length * 2);
+                    s_OffscreenCameraScratch[offscreenCount++] = c;
                 }
-                s_CameraScratch[j + 1] = key;
+                else
+                {
+                    if (camCount >= s_CameraScratch.Length)
+                        Array.Resize(ref s_CameraScratch, s_CameraScratch.Length * 2);
+                    s_CameraScratch[camCount++] = c;
+                }
             }
+            SortCamerasByDepth(s_OffscreenCameraScratch, offscreenCount);
+            SortCamerasByDepth(s_CameraScratch, camCount);
 
             // Gather active renderers once per frame (zero allocations).
             s_ActiveRenderers.Clear();
@@ -1068,6 +1108,37 @@ namespace Unbound.IosHost
             int worldDraws = 0;
             int overlayDraws = 0;
 
+            // 1. Offscreen RenderTexture camera passes (flipped-Y projection for Unity bottom-up UV parity).
+            for (int ci = 0; ci < offscreenCount; ci++)
+            {
+                var cam = s_OffscreenCameraScratch[ci];
+                var rt = cam.targetTexture;
+                if (rt == null || rt.m_Destroyed) continue;
+                uint rtId = EnsureRenderTarget(rt);
+                if (rtId == 0) continue;
+                int rtW = Math.Max(1, rt.width);
+                int rtH = Math.Max(1, rt.height);
+                float rtAspect = (float)rtW / rtH;
+                uint clearFlags = cam.clearFlags switch
+                {
+                    CameraClearFlags.Nothing => ClearNone,
+                    CameraClearFlags.Depth => ClearDepthOnly,
+                    _ => ClearColorAndDepth,
+                };
+                var bg = cam.backgroundColor;
+                clearBuf[0] = bg.r; clearBuf[1] = bg.g; clearBuf[2] = bg.b; clearBuf[3] = bg.a;
+                var vp = BuildViewProj(cam, rtAspect, flipY: true);
+                WriteMatrix(vp, vpBuf);
+                var pos = cam.transform.position;
+                camPosBuf[0] = pos.x; camPosBuf[1] = pos.y; camPosBuf[2] = pos.z; camPosBuf[3] = 1f;
+                unbound_ios_gfx_begin_pass_target(rtId, (uint)rtW, (uint)rtH, clearFlags, clearBuf, vpBuf, camPosBuf);
+
+                int passDraws = SubmitCameraPass(cam, in vp, rtW, rtH);
+                worldDraws += passDraws;
+                totalDraws += passDraws;
+            }
+
+            // 2. Display camera passes.
             if (camCount == 0)
             {
                 clearBuf[0] = 0.192f; clearBuf[1] = 0.302f; clearBuf[2] = 0.475f; clearBuf[3] = 1f;
@@ -1091,7 +1162,7 @@ namespace Unbound.IosHost
 
                     var bg = cam.backgroundColor;
                     clearBuf[0] = bg.r; clearBuf[1] = bg.g; clearBuf[2] = bg.b; clearBuf[3] = bg.a;
-                    var vp = BuildViewProj(cam, aspect);
+                    var vp = BuildViewProj(cam, aspect, flipY: false);
                     WriteMatrix(vp, vpBuf);
                     var pos = cam.transform.position;
                     camPosBuf[0] = pos.x; camPosBuf[1] = pos.y; camPosBuf[2] = pos.z; camPosBuf[3] = 1f;
@@ -2697,13 +2768,13 @@ namespace Unbound.IosHost
             int queue = mat != null ? mat.renderQueue : defaultQueue;
             bool isOpaqueQueue = queue <= 2500;
 
-            // 1. Resolve albedo texture.
-            Texture2D tex = overrideTex as Texture2D;
+            // 1. Resolve albedo texture (supports Texture2D, RenderTexture, and Cubemap).
+            Texture tex = overrideTex;
             if (tex == null && mat != null)
             {
-                if (mat.HasProperty("_MainTex")) tex = mat.GetTexture("_MainTex") as Texture2D;
-                if (tex == null && mat.HasProperty("_BaseMap")) tex = mat.GetTexture("_BaseMap") as Texture2D;
-                if (tex == null) tex = mat.mainTexture as Texture2D;
+                if (mat.HasProperty("_MainTex")) tex = mat.GetTexture("_MainTex");
+                if (tex == null && mat.HasProperty("_BaseMap")) tex = mat.GetTexture("_BaseMap");
+                if (tex == null) tex = mat.mainTexture;
             }
 
             // 2. Resolve blend mode from parsed ShaderLab pass state, material properties, or shader family.
@@ -2771,7 +2842,7 @@ namespace Unbound.IosHost
                     || (mat != null && mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
                     || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
 
-                if (tex != null && (tex.format == TextureFormat.Alpha8 || tex.format == TextureFormat.R8)
+                if (tex is Texture2D fontTex && (fontTex.format == TextureFormat.Alpha8 || fontTex.format == TextureFormat.R8)
                     && shaderName.IndexOf("Font", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     mode = DrawModeAlphaFont;
@@ -3002,7 +3073,22 @@ namespace Unbound.IosHost
             item.StateFlags = stateFlags;
         }
 
-        static Matrix4x4 BuildViewProj(Camera cam, float aspect)
+        static void SortCamerasByDepth(Camera[] cams, int count)
+        {
+            for (int i = 1; i < count; i++)
+            {
+                var key = cams[i];
+                int j = i - 1;
+                while (j >= 0 && cams[j].depth > key.depth)
+                {
+                    cams[j + 1] = cams[j];
+                    j--;
+                }
+                cams[j + 1] = key;
+            }
+        }
+
+        static Matrix4x4 BuildViewProj(Camera cam, float aspect, bool flipY = false)
         {
             float near = Math.Max(0.01f, cam.nearClipPlane);
             float far = Math.Max(near + 0.1f, cam.farClipPlane);
@@ -3026,6 +3112,11 @@ namespace Unbound.IosHost
                 proj.m22 = -far / (far - near);
                 proj.m23 = -(far * near) / (far - near);
                 proj.m32 = -1f;
+            }
+            if (flipY)
+            {
+                proj.m11 = -proj.m11;
+                proj.m13 = -proj.m13;
             }
             return proj * cam.worldToCameraMatrix;
         }
@@ -3206,10 +3297,89 @@ namespace Unbound.IosHost
             return nativeId;
         }
 
-        static uint EnsureTextureUploaded(Texture2D tex)
+        static void PruneReleasedRenderTargets()
         {
-            if (tex == null) return 0;
-            int iid = tex.GetInstanceID();
+            for (int i = s_TrackedRenderTextures.Count - 1; i >= 0; i--)
+            {
+                var rt = s_TrackedRenderTextures[i];
+                if (rt == null || rt.m_Destroyed || !rt.IsCreated())
+                {
+                    if (rt != null)
+                    {
+                        int iid = rt.GetInstanceID();
+                        if (s_RenderTargets.Remove(iid, out var entry))
+                            unbound_ios_gfx_release_texture(entry.NativeId);
+                    }
+                    int last = s_TrackedRenderTextures.Count - 1;
+                    s_TrackedRenderTextures[i] = s_TrackedRenderTextures[last];
+                    s_TrackedRenderTextures.RemoveAt(last);
+                }
+            }
+        }
+
+        static uint EnsureRenderTarget(RenderTexture rt)
+        {
+            if (rt == null || rt.m_Destroyed) return 0;
+            if (!rt.IsCreated()) rt.Create();
+            int iid = rt.GetInstanceID();
+            int w = Math.Max(1, rt.width);
+            int h = Math.Max(1, rt.height);
+            uint wrap = rt.wrapMode == TextureWrapMode.Clamp ? 1u : 0u;
+            uint filter = rt.filterMode == FilterMode.Point ? 0u : 1u;
+            if (s_RenderTargets.TryGetValue(iid, out var entry))
+            {
+                if (entry.Width == w && entry.Height == h && entry.Wrap == wrap && entry.Filter == filter)
+                    return entry.NativeId;
+                entry.Width = w;
+                entry.Height = h;
+                entry.Wrap = wrap;
+                entry.Filter = filter;
+                s_RenderTargets[iid] = entry;
+                unbound_ios_gfx_ensure_render_target(entry.NativeId, (uint)w, (uint)h, wrap, filter);
+                return entry.NativeId;
+            }
+
+            uint nativeId = s_NextNativeTexId++;
+            s_RenderTargets[iid] = new RtCacheEntry
+            {
+                NativeId = nativeId,
+                Width = w,
+                Height = h,
+                Wrap = wrap,
+                Filter = filter,
+            };
+            s_TrackedRenderTextures.Add(rt);
+            unbound_ios_gfx_ensure_render_target(nativeId, (uint)w, (uint)h, wrap, filter);
+            return nativeId;
+        }
+
+        static uint EnsureTextureUploaded(Texture genericTex)
+        {
+            if (genericTex == null) return 0;
+            if (genericTex is RenderTexture rt)
+                return EnsureRenderTarget(rt);
+
+            int iid = genericTex.GetInstanceID();
+            if (genericTex is not Texture2D tex)
+            {
+                if (s_UploadedTextures.TryGetValue(iid, out uint existingGeneric))
+                    return existingGeneric;
+                if (s_PackedTexPathsByInstanceId.TryGetValue(iid, out string relPathGeneric) && !string.IsNullOrEmpty(relPathGeneric))
+                {
+                    uint nativeIdGeneric = s_NextNativeTexId++;
+                    var pathBytes = Encoding.UTF8.GetBytes(relPathGeneric + "\0");
+                    fixed (byte* p = pathBytes)
+                    {
+                        if (unbound_ios_gfx_load_packed_texture(nativeIdGeneric, p) == 0)
+                        {
+                            s_UploadedTextures[iid] = nativeIdGeneric;
+                            return nativeIdGeneric;
+                        }
+                    }
+                }
+                return 0;
+            }
+
             if (s_UploadedTextures.TryGetValue(iid, out uint existing) && !tex.m_PixelsDirty)
                 return existing;
 

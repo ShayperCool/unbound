@@ -9,7 +9,8 @@
 
 use crate::gfx::{
     self, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, IosLightData, IosSceneLighting, IosVertex,
-    PendingMeshUpload, PendingTextureUpload, SubmittedFrame, UTEX_FMT_ASTC_4X4_SRGB,
+    PendingMeshUpload, PendingRenderTargetEnsure, PendingTextureUpload, SubmittedFrame,
+    UTEX_FMT_ASTC_4X4_SRGB,
     UTEX_FMT_ASTC_4X4_UNORM, UTEX_FMT_ASTC_6X6_SRGB, UTEX_FMT_ASTC_6X6_UNORM,
     UTEX_FMT_ASTC_8X8_SRGB, UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB, UTEX_FMT_RGBA8_UNORM,
     draw_state,
@@ -106,6 +107,20 @@ struct GpuTexture {
     bind_group: wgpu::BindGroup,
 }
 
+struct GpuRenderTarget {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    wrap_mode: u32,
+    filter_mode: u32,
+    cleared_once: bool,
+    _color_texture: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    _depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+}
+
 pub struct IosMetalRenderer {
     _instance: wgpu::Instance,
     _adapter: wgpu::Adapter,
@@ -155,8 +170,11 @@ pub struct IosMetalRenderer {
     flat_normal_texture: GpuTexture,
     meshes: HashMap<u32, GpuMesh>,
     textures: HashMap<u32, GpuTexture>,
+    render_targets: HashMap<u32, GpuRenderTarget>,
     pending_meshes: Vec<PendingMeshUpload>,
     pending_textures: Vec<PendingTextureUpload>,
+    pending_render_targets: Vec<PendingRenderTargetEnsure>,
+    pending_texture_releases: Vec<u32>,
     submitted_frame: SubmittedFrame,
     pass_has_casters: Vec<bool>,
     frame_index: u64,
@@ -590,8 +608,11 @@ impl IosMetalRenderer {
             flat_normal_texture,
             meshes: HashMap::new(),
             textures: HashMap::new(),
+            render_targets: HashMap::new(),
             pending_meshes: Vec::new(),
             pending_textures: Vec::new(),
+            pending_render_targets: Vec::new(),
+            pending_texture_releases: Vec::new(),
             submitted_frame: SubmittedFrame::default(),
             pass_has_casters: Vec::new(),
             frame_index: 0,
@@ -660,13 +681,67 @@ impl IosMetalRenderer {
             );
         }
 
+        for release_id in self.pending_texture_releases.drain(..) {
+            self.textures.remove(&release_id);
+            self.render_targets.remove(&release_id);
+        }
+
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(64);
+        let pending_rts = std::mem::take(&mut self.pending_render_targets);
+        for spec in pending_rts {
+            self.ensure_render_target(
+                spec.id,
+                spec.width.clamp(1, max_dim),
+                spec.height.clamp(1, max_dim),
+                spec.wrap_mode,
+                spec.filter_mode,
+            );
+        }
+
         let pending_textures = std::mem::take(&mut self.pending_textures);
         for tex in pending_textures {
             let Some(gpu_tex) = self.upload_texture(&tex) else {
                 continue;
             };
+            self.render_targets.remove(&tex.id);
             self.textures.insert(tex.id, gpu_tex);
         }
+    }
+
+    fn ensure_render_target(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        wrap_mode: u32,
+        filter_mode: u32,
+    ) {
+        let needs_alloc = match self.render_targets.get(&id) {
+            Some(rt) => {
+                rt.width != width
+                    || rt.height != height
+                    || rt.format != self.config.format
+                    || rt.wrap_mode != wrap_mode
+                    || rt.filter_mode != filter_mode
+            }
+            None => true,
+        };
+        if !needs_alloc {
+            return;
+        }
+        let sampler_idx = ((wrap_mode.min(1) * 2) + u32::from(filter_mode > 0)) as usize;
+        let rt = create_gpu_render_target(
+            &self.device,
+            &self.texture_bind_group_layout,
+            &self.samplers[sampler_idx],
+            width,
+            height,
+            self.config.format,
+            wrap_mode,
+            filter_mode,
+        );
+        self.textures.remove(&id);
+        self.render_targets.insert(id, rt);
     }
 
     fn upload_texture(&self, tex: &PendingTextureUpload) -> Option<GpuTexture> {
@@ -910,9 +985,33 @@ impl IosMetalRenderer {
         gfx::drain_for_render(
             &mut self.pending_meshes,
             &mut self.pending_textures,
+            &mut self.pending_render_targets,
+            &mut self.pending_texture_releases,
             &mut self.submitted_frame,
         );
         self.process_pending_uploads();
+
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(64);
+        for pi in 0..self.submitted_frame.passes.len() {
+            let (tid, tw, th) = {
+                let p = &self.submitted_frame.passes[pi];
+                (p.target_texture_id, p.target_width, p.target_height)
+            };
+            if tid != 0 {
+                let (wrap_mode, filter_mode) = self
+                    .render_targets
+                    .get(&tid)
+                    .map(|rt| (rt.wrap_mode, rt.filter_mode))
+                    .unwrap_or((1, 1));
+                self.ensure_render_target(
+                    tid,
+                    tw.clamp(1, max_dim),
+                    th.clamp(1, max_dim),
+                    wrap_mode,
+                    filter_mode,
+                );
+            }
+        }
 
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -948,15 +1047,24 @@ impl IosMetalRenderer {
             let inv_shadow_size = 1.0f32 / (self.shadow_map_size as f32);
             self.pass_has_casters.clear();
             for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
+                let is_offscreen = pass_cmd.target_texture_id != 0;
+                let (pass_w, pass_h) = if is_offscreen {
+                    self.render_targets
+                        .get(&pass_cmd.target_texture_id)
+                        .map(|rt| (rt.width, rt.height))
+                        .unwrap_or((pass_cmd.target_width.max(1), pass_cmd.target_height.max(1)))
+                } else {
+                    (self.config.width, self.config.height)
+                };
                 let frame_ubo = FrameUniforms {
                     view_proj: pass_cmd.view_proj,
                     camera_pos: pass_cmd.camera_pos,
                     ambient_color: self.submitted_frame.ambient_color,
                     screen_params: [
-                        self.config.width as f32,
-                        self.config.height as f32,
+                        pass_w as f32,
+                        pass_h as f32,
                         self.submitted_frame.light_count as f32,
-                        (self.frame_index as f32) / 60.0,
+                        if is_offscreen { 1.0 } else { 0.0 },
                     ],
                     lights: self.submitted_frame.lights,
                 };
@@ -1030,10 +1138,13 @@ impl IosMetalRenderer {
 
             // Populate any missing pipeline variants before starting render passes.
             for pass_cmd in &self.submitted_frame.passes {
+                let flip_winding = pass_cmd.target_texture_id != 0;
                 for d in &pass_cmd.draws {
                     let mut flags = d.state_flags;
-                    if (flags & draw_state::DOUBLE_SIDED) == 0 && model_has_negative_det(&d.model) {
-                        flags |= draw_state::FRONT_FACE_CCW;
+                    if (flags & draw_state::DOUBLE_SIDED) == 0
+                        && (flip_winding ^ model_has_negative_det(&d.model))
+                    {
+                        flags ^= draw_state::FRONT_FACE_CCW;
                     }
                     let key = draw_state::pipeline_key(flags);
                     self.pipelines.entry(key).or_insert_with(|| {
@@ -1098,7 +1209,24 @@ impl IosMetalRenderer {
             });
         } else {
             let mut slot = 0usize;
+            let mut screen_pass_seen = false;
             for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
+                let is_offscreen = pass_cmd.target_texture_id != 0;
+                let force_first_clear = if is_offscreen {
+                    if let Some(rt) = self.render_targets.get_mut(&pass_cmd.target_texture_id) {
+                        let first = !rt.cleared_once;
+                        rt.cleared_once = true;
+                        first
+                    } else {
+                        slot += pass_cmd.draws.len();
+                        continue;
+                    }
+                } else {
+                    let first = !screen_pass_seen;
+                    screen_pass_seen = true;
+                    first
+                };
+
                 let pass_slot_start = slot;
                 let pass_lit_offset = (pi * self.pass_lit_stride) as u32;
 
@@ -1168,12 +1296,14 @@ impl IosMetalRenderer {
                         a: f64::from(a),
                     }
                 };
-                let color_load = if pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH || pi == 0 {
-                    wgpu::LoadOp::Clear(clear_color)
-                } else {
-                    wgpu::LoadOp::Load
-                };
-                let clear_ds = pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH
+                let color_load =
+                    if pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH || force_first_clear {
+                        wgpu::LoadOp::Clear(clear_color)
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                let clear_ds = force_first_clear
+                    || pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH
                     || pass_cmd.clear_flags == CLEAR_DEPTH_ONLY;
                 let depth_load = if clear_ds {
                     wgpu::LoadOp::Clear(1.0)
@@ -1186,10 +1316,21 @@ impl IosMetalRenderer {
                     wgpu::LoadOp::Load
                 };
 
+                let (color_view, depth_view) = if is_offscreen {
+                    let rt = &self.render_targets[&pass_cmd.target_texture_id];
+                    (&rt.color_view, &rt.depth_view)
+                } else {
+                    (&view, &self.depth_view)
+                };
+
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("unbound-ios-pass"),
+                    label: Some(if is_offscreen {
+                        "unbound-ios-rt-pass"
+                    } else {
+                        "unbound-ios-pass"
+                    }),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: color_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -1198,7 +1339,7 @@ impl IosMetalRenderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.depth_view,
+                        view: depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: depth_load,
                             store: wgpu::StoreOp::Store,
@@ -1227,9 +1368,9 @@ impl IosMetalRenderer {
                         };
                         let mut flags = d.state_flags;
                         if (flags & draw_state::DOUBLE_SIDED) == 0
-                            && model_has_negative_det(&d.model)
+                            && (is_offscreen ^ model_has_negative_det(&d.model))
                         {
-                            flags |= draw_state::FRONT_FACE_CCW;
+                            flags ^= draw_state::FRONT_FACE_CCW;
                         }
                         let key = draw_state::pipeline_key(flags);
                         let is_lit = (key & draw_state::LIT_3D_PIPELINE) != 0;
@@ -1260,11 +1401,22 @@ impl IosMetalRenderer {
                                 last_stencil_ref = sref;
                             }
                         }
-                        let tex_bg = self
-                            .textures
-                            .get(&d.texture_id)
-                            .map(|t| &t.bind_group)
-                            .unwrap_or(&self.white_texture.bind_group);
+                        // Guard against render-target read+write feedback loops within the same pass.
+                        let tex_bg = if d.texture_id != 0
+                            && (!is_offscreen || d.texture_id != pass_cmd.target_texture_id)
+                        {
+                            self.textures
+                                .get(&d.texture_id)
+                                .map(|t| &t.bind_group)
+                                .or_else(|| {
+                                    self.render_targets
+                                        .get(&d.texture_id)
+                                        .map(|rt| &rt.bind_group)
+                                })
+                                .unwrap_or(&self.white_texture.bind_group)
+                        } else {
+                            &self.white_texture.bind_group
+                        };
                         let dyn_offset = (draw_slot * self.draw_stride) as u32;
 
                         pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
@@ -1285,6 +1437,34 @@ impl IosMetalRenderer {
                         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                     }
                 }
+            }
+            if !screen_pass_seen {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("unbound-ios-fallback-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(self.fallback_clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
             }
         }
 
@@ -1689,6 +1869,66 @@ fn create_depth_stencil_target(
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     (tex, view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_gpu_render_target(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    wrap_mode: u32,
+    filter_mode: u32,
+) -> GpuRenderTarget {
+    let extent = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let color_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound-ios-rt-color"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound-ios-rt-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    let (depth_texture, depth_view) =
+        create_depth_stencil_target(device, extent.width, extent.height);
+    GpuRenderTarget {
+        width: extent.width,
+        height: extent.height,
+        format,
+        wrap_mode,
+        filter_mode,
+        cleared_once: false,
+        _color_texture: color_texture,
+        color_view,
+        bind_group,
+        _depth_texture: depth_texture,
+        depth_view,
+    }
 }
 
 fn create_dynamic_uniform_buffer(

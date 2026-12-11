@@ -127,6 +127,17 @@ pub struct TextureUpload {
     pub data: TextureUploadData,
 }
 
+/// An offscreen `RenderTexture` allocation/update request queued for `AndroidRenderer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderTargetSpec {
+    pub handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub filter_mode: i32,
+    pub wrap_u: i32,
+    pub wrap_v: i32,
+}
+
 /// Draw shader mode.
 pub const DRAW_MODE_LIT_3D: u32 = 0;
 pub const DRAW_MODE_UNLIT_2D: u32 = 1;
@@ -179,6 +190,9 @@ pub mod draw_state {
     pub const CULL_NONE: u64 = 0;
     pub const CULL_BACK: u64 = 1;
     pub const CULL_FRONT: u64 = 2;
+    /// Bit 47: front-face winding is counter-clockwise (used for flipped-Y offscreen `RenderTexture`
+    /// passes and negative-determinant mirrored transforms).
+    pub const FRONT_FACE_CCW: u64 = 1 << 47;
 
     /// Returns the pipeline cache key (everything except dynamic `stencil_ref` and shadow pass bits).
     #[inline]
@@ -315,9 +329,13 @@ pub struct DrawCmd {
     pub dynamic_index_count: u32,
 }
 
-/// A render pass (camera pass or screen-space overlay UI pass).
+/// A render pass (offscreen `RenderTexture` camera pass, screen camera pass, or screen-space overlay UI pass).
 #[derive(Debug, Clone)]
 pub struct RenderPassCmd {
+    /// Non-zero handle of the offscreen `RenderTexture` color+depth target; `0` renders to swapchain.
+    pub target_texture_id: u64,
+    pub target_width: u32,
+    pub target_height: u32,
     pub is_overlay: bool,
     pub clear_flags: u32,
     pub clear_color: [f32; 4],
@@ -333,6 +351,7 @@ pub struct FrameSceneState {
     pub passes: Vec<RenderPassCmd>,
     pub pending_mesh_uploads: Vec<MeshUpload>,
     pub pending_texture_uploads: Vec<TextureUpload>,
+    pub pending_render_targets: Vec<RenderTargetSpec>,
     pub pending_texture_releases: Vec<u64>,
     pub dynamic_vertices: Vec<f32>,
     pub dynamic_indices: Vec<u32>,
@@ -1353,6 +1372,19 @@ pub unsafe extern "C" fn unbound_android_upload_texture(handle: u64, packet: *co
     if pkt.width <= 0 || pkt.height <= 0 {
         return;
     }
+    if pkt.render_target != 0 {
+        if let Ok(mut state) = scene_state().lock() {
+            state.pending_render_targets.push(RenderTargetSpec {
+                handle,
+                width: pkt.width as u32,
+                height: pkt.height as u32,
+                filter_mode: pkt.filter_mode,
+                wrap_u: pkt.wrap_u,
+                wrap_v: pkt.wrap_v,
+            });
+        }
+        return;
+    }
     let w = pkt.width as usize;
     let h = pkt.height as usize;
     let pixel_count = w.saturating_mul(h);
@@ -2189,9 +2221,41 @@ pub extern "C" fn unbound_android_begin_frame() {
     state.dynamic_indices.clear();
 }
 
-/// Starts a camera or overlay UI render pass inside the current frame.
+/// Starts a camera or overlay UI render pass inside the current frame targeting the swapchain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_begin_pass(
+    is_overlay: i32,
+    clear_flags: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    view_proj_16: *const f32,
+) {
+    unsafe {
+        unbound_android_begin_pass_target(
+            0,
+            0,
+            0,
+            is_overlay,
+            clear_flags,
+            r,
+            g,
+            b,
+            a,
+            view_proj_16,
+        );
+    }
+}
+
+/// Starts a render pass targeting either the swapchain (`target_texture_id == 0`) or an offscreen
+/// GPU `RenderTexture` (`target_texture_id != 0`) with explicit pixel dimensions.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn unbound_android_begin_pass_target(
+    target_texture_id: u64,
+    target_width: u32,
+    target_height: u32,
     is_overlay: i32,
     clear_flags: u32,
     r: f32,
@@ -2212,6 +2276,9 @@ pub unsafe extern "C" fn unbound_android_begin_pass(
         vp.copy_from_slice(slice);
     }
     state.passes.push(RenderPassCmd {
+        target_texture_id,
+        target_width,
+        target_height,
         is_overlay: is_overlay != 0,
         clear_flags,
         clear_color: [r, g, b, a],
