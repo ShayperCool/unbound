@@ -9,10 +9,8 @@
 
 use crate::gfx::{
     self, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, IosLightData, IosSceneLighting, IosVertex,
-    PendingMeshUpload, PendingRenderTargetEnsure, PendingTextureUpload, SubmittedFrame,
-    UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM, UTEX_FMT_ASTC_6X6_SRGB,
-    UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB, UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB,
-    UTEX_FMT_RGBA8_UNORM, draw_state,
+    PendingMeshUpload, PendingRenderTargetEnsure, PendingTextureUpload, SubmittedFrame, UtexFormat,
+    draw_state,
 };
 use crate::manifest::IosPackManifest;
 use crate::{metal_plugin, plugins};
@@ -284,15 +282,9 @@ impl IosMetalRenderer {
         let (depth_texture, depth_view) =
             create_depth_stencil_target(&device, config.width, config.height);
 
-        let data_dir = gfx::bundle_data_dir();
-        let (wgsl_src, from_pack) = gfx::load_mobile_uber_wgsl(&data_dir);
-        crate::ios_log_info(&format!(
-            "Loaded mobile Metal shader (from_shader_pack={from_pack}, bytes={})",
-            wgsl_src.len()
-        ));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("unbound-ios-mobile-uber"),
-            source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
+            source: wgpu::ShaderSource::Wgsl(gfx::FALLBACK_MOBILE_UBER_WGSL.into()),
         });
         let lit3d_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("unbound-ios-mobile-lit3d"),
@@ -759,58 +751,102 @@ impl IosMetalRenderer {
         if tex.mips.is_empty() {
             return None;
         }
-        let (wgpu_fmt, block_side) = match tex.format {
-            UTEX_FMT_RGBA8_SRGB => (wgpu::TextureFormat::Rgba8UnormSrgb, 1u32),
-            UTEX_FMT_RGBA8_UNORM => (wgpu::TextureFormat::Rgba8Unorm, 1u32),
-            UTEX_FMT_ASTC_4X4_SRGB if self.astc_supported => (
+        let native_fmt: Option<(wgpu::TextureFormat, u32, u32)> = match (tex.format, tex.srgb) {
+            (UtexFormat::Rgba8, true) => Some((wgpu::TextureFormat::Rgba8UnormSrgb, 1, 4)),
+            (UtexFormat::Rgba8, false) => Some((wgpu::TextureFormat::Rgba8Unorm, 1, 4)),
+            (UtexFormat::Astc4x4, true) if self.astc_supported => Some((
                 wgpu::TextureFormat::Astc {
                     block: wgpu::AstcBlock::B4x4,
                     channel: wgpu::AstcChannel::UnormSrgb,
                 },
-                4u32,
-            ),
-            UTEX_FMT_ASTC_4X4_UNORM if self.astc_supported => (
+                4,
+                16,
+            )),
+            (UtexFormat::Astc4x4, false) if self.astc_supported => Some((
                 wgpu::TextureFormat::Astc {
                     block: wgpu::AstcBlock::B4x4,
                     channel: wgpu::AstcChannel::Unorm,
                 },
-                4u32,
-            ),
-            UTEX_FMT_ASTC_6X6_SRGB if self.astc_supported => (
+                4,
+                16,
+            )),
+            (UtexFormat::Astc6x6, true) if self.astc_supported => Some((
                 wgpu::TextureFormat::Astc {
                     block: wgpu::AstcBlock::B6x6,
                     channel: wgpu::AstcChannel::UnormSrgb,
                 },
-                6u32,
-            ),
-            UTEX_FMT_ASTC_6X6_UNORM if self.astc_supported => (
+                6,
+                16,
+            )),
+            (UtexFormat::Astc6x6, false) if self.astc_supported => Some((
                 wgpu::TextureFormat::Astc {
                     block: wgpu::AstcBlock::B6x6,
                     channel: wgpu::AstcChannel::Unorm,
                 },
-                6u32,
-            ),
-            UTEX_FMT_ASTC_8X8_SRGB if self.astc_supported => (
+                6,
+                16,
+            )),
+            (UtexFormat::Astc8x8, true) if self.astc_supported => Some((
                 wgpu::TextureFormat::Astc {
                     block: wgpu::AstcBlock::B8x8,
                     channel: wgpu::AstcChannel::UnormSrgb,
                 },
-                8u32,
-            ),
-            UTEX_FMT_ASTC_8X8_UNORM if self.astc_supported => (
+                8,
+                16,
+            )),
+            (UtexFormat::Astc8x8, false) if self.astc_supported => Some((
                 wgpu::TextureFormat::Astc {
                     block: wgpu::AstcBlock::B8x8,
                     channel: wgpu::AstcChannel::Unorm,
                 },
-                8u32,
-            ),
-            other => {
-                crate::ios_log_error(&format!(
-                    "skipping texture id={} format={other} (astc_supported={})",
-                    tex.id, self.astc_supported
-                ));
-                return None;
+                8,
+                16,
+            )),
+            _ => None,
+        };
+
+        let decoded_fallback: Option<Vec<(u32, u32, Vec<u8>)>>;
+        let (wgpu_fmt, block_side, bytes_per_block, mip_rows): (
+            wgpu::TextureFormat,
+            u32,
+            u32,
+            Vec<(u32, u32, &[u8])>,
+        ) = if let Some((fmt, bs, bpb)) = native_fmt {
+            decoded_fallback = None;
+            let rows = tex
+                .mips
+                .iter()
+                .map(|m| (m.width, m.height, m.data.as_slice()))
+                .collect();
+            (fmt, bs, bpb, rows)
+        } else {
+            let mut decoded = Vec::with_capacity(tex.mips.len());
+            for m in &tex.mips {
+                match unbound_bundle::utex::decode_to_rgba8(tex.format, m.width, m.height, &m.data)
+                {
+                    Ok(rgba) => decoded.push((m.width, m.height, rgba)),
+                    Err(err) => {
+                        crate::ios_log_error(&format!(
+                            "skipping texture id={} format={:?} fallback decode failed: {err:#}",
+                            tex.id, tex.format
+                        ));
+                        return None;
+                    }
+                }
             }
+            decoded_fallback = Some(decoded);
+            let rows = decoded_fallback
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|(w, h, d)| (*w, *h, d.as_slice()))
+                .collect();
+            let fmt = if tex.srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            };
+            (fmt, 1, 4, rows)
         };
 
         let base_w = tex.width.max(1);
@@ -828,8 +864,8 @@ impl IosMetalRenderer {
 
         let max_mips = (32 - aligned_w.max(aligned_h).leading_zeros()) as usize;
         let mut valid_mips: usize = 0;
-        for (level, (mw, mh, data)) in tex.mips.iter().take(max_mips).enumerate() {
-            let (mw, mh) = ((*mw).max(1), (*mh).max(1));
+        for (level, &(mw, mh, data)) in mip_rows.iter().take(max_mips).enumerate() {
+            let (mw, mh) = (mw.max(1), mh.max(1));
             let expected_w = (aligned_w >> level).max(1);
             let expected_h = (aligned_h >> level).max(1);
             let (copy_w, copy_h, needed_bytes) = if block_side == 1 {
@@ -847,7 +883,7 @@ impl IosMetalRenderer {
                 if cw != max_w || ch != max_h {
                     break;
                 }
-                (cw, ch, (bx * 16 * by) as usize)
+                (cw, ch, (bx * bytes_per_block * by) as usize)
             };
             if copy_w == 0 || copy_h == 0 || data.len() < needed_bytes {
                 break;
@@ -856,7 +892,7 @@ impl IosMetalRenderer {
         }
         if valid_mips == 0 {
             crate::ios_log_error(&format!(
-                "skipping texture id={} ({}x{}, fmt={}): no valid mip payload",
+                "skipping texture id={} ({}x{}, fmt={:?}): no valid mip payload",
                 tex.id, tex.width, tex.height, tex.format
             ));
             return None;
@@ -877,14 +913,14 @@ impl IosMetalRenderer {
             view_formats: &[],
         });
 
-        for (level, (mw, mh, data)) in tex.mips.iter().take(valid_mips).enumerate() {
-            let (mw, mh) = ((*mw).max(1), (*mh).max(1));
+        for (level, &(mw, mh, data)) in mip_rows.iter().take(valid_mips).enumerate() {
+            let (mw, mh) = (mw.max(1), mh.max(1));
             let (bpr, rpi, copy_w, copy_h) = if block_side == 1 {
                 (mw * 4, mh, mw, mh)
             } else {
                 let bx = mw.div_ceil(block_side);
                 let by = mh.div_ceil(block_side);
-                (bx * 16, by, bx * block_side, by * block_side)
+                (bx * bytes_per_block, by, bx * block_side, by * block_side)
             };
             let byte_len = (bpr * rpi) as usize;
             self.queue.write_texture(

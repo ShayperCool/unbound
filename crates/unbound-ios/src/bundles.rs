@@ -1,4 +1,4 @@
-//! Thin iOS AssetBundle and `.umdl` dispatch adapter backed by `unbound_mobile_runtime::bundles`.
+//! Thin iOS AssetBundle and `.umesh` dispatch adapter backed by `unbound_mobile_runtime::bundles`.
 
 use anyhow::{Result, bail};
 
@@ -31,12 +31,12 @@ pub fn open_file(path: &str, offset: u64, crc: u32) -> Result<String> {
     unbound_mobile_runtime::bundles::open_file(path, offset, crc, Some(&data_dir))
 }
 
-/// Decodes a serialized file inside a loaded AssetBundle (or a packed `.umdl` model container
-/// when `key` begins with `"umdl:"`) into `YBinary` encoded documents.
+/// Decodes a serialized file inside a loaded AssetBundle (or a packed `.umesh` model container
+/// when `key` begins with `"umesh:"`) into `YBinary` encoded documents.
 pub fn load_documents(key: &str) -> Result<Vec<u8>> {
-    if key.starts_with("umdl:") {
+    if key.starts_with("umesh:") {
         let unbound_dir = crate::gfx::bundle_data_dir().join("unbound");
-        return unbound_mobile_runtime::bundles::load_umdl_documents(key, &unbound_dir);
+        return unbound_mobile_runtime::bundles::load_umesh_documents(key, &unbound_dir);
     }
     unbound_mobile_runtime::bundles::documents(key)
 }

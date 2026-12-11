@@ -252,8 +252,6 @@ namespace UnityEngine.Tests
                 }
             }
             public void SubmitPassLighting(in MobileSceneLightingInput input, MobileRawSceneLight* lights, int lightCount) { }
-            public void PrepareMeshForCpu(Mesh mesh) { }
-            public bool IsPackedMesh(Mesh mesh) => false;
             public MobilePackedMaterialMeta GetPackedMaterialMeta(Material mat) => null;
             public int EmitMeshSubmesh(Mesh mesh, int subMeshIndex, Material mat, Texture overrideTexture, Color color, in Matrix4x4 model, int queue, bool isDynamic, bool castShadows, bool receiveShadows, in MobileMaterialResolution resolved) => 1;
             public int EmitSprite(SpriteRenderer sr, Material mat, in MobileMaterialResolution resolved) => 1;

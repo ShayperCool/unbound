@@ -1,17 +1,12 @@
 //! iOS multi-pass render submission queue backed by shared `unbound_mobile_runtime` render state,
-//! lighting, culling, skybox geometry, and `.utex`/`.umesh` binary decoders.
+//! lighting, culling, skybox geometry, and canonical `unbound_bundle::utex` decoding.
 
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-pub use unbound_mobile_runtime::assets::{
-    DecodedUmesh, DecodedUtex, MobileBoneWeight as IosBoneWeight, UMESH_MAGIC, UMESH_VERSION,
-    UMESH_VERSION_V1, UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM, UTEX_FMT_ASTC_6X6_SRGB,
-    UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB, UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB,
-    UTEX_FMT_RGBA8_UNORM, UTEX_MAGIC, UTEX_VERSION, parse_umesh, parse_umesh_full, parse_utex,
-    resolve_unbound_path,
-};
+pub use unbound_bundle::utex::{self, UtexFormat, UtexImage, UtexMip};
+pub use unbound_mobile_runtime::assets::resolve_unbound_path;
 pub use unbound_mobile_runtime::culling::{
     aabb_intersects_frustum, compute_mesh_bounds, frustum_planes_from_view_proj,
 };
@@ -141,10 +136,11 @@ pub struct PendingTextureUpload {
     pub id: u32,
     pub width: u32,
     pub height: u32,
-    pub format: u32,
+    pub format: UtexFormat,
+    pub srgb: bool,
     pub wrap_mode: u32,
     pub filter_mode: u32,
-    pub mips: Vec<(u32, u32, Vec<u8>)>,
+    pub mips: Vec<UtexMip>,
 }
 
 #[derive(Debug, Clone)]
@@ -234,15 +230,6 @@ pub fn queue_skybox_meshes(full_cube_id: u32, face_mesh_base_id: u32) {
     }
 }
 
-pub fn queue_packed_mesh(id: u32, rel_path: &str) -> Result<()> {
-    let base = bundle_data_dir();
-    let full = resolve_unbound_path(&base, rel_path);
-    let bytes = std::fs::read(&full)?;
-    let (vertices, indices) = parse_umesh(&bytes)?;
-    queue_mesh_upload(id, &vertices, &indices);
-    Ok(())
-}
-
 pub fn queue_texture_rgba(
     id: u32,
     width: u32,
@@ -252,34 +239,36 @@ pub fn queue_texture_rgba(
     filter_mode: u32,
     pixels: &[u8],
 ) {
-    let expected = width.max(1) as usize * height.max(1) as usize * 4;
+    let w = width.max(1);
+    let h = height.max(1);
+    let expected = w as usize * h as usize * 4;
     if id == 0 || pixels.len() < expected {
         return;
     }
-    let fmt = if srgb {
-        UTEX_FMT_RGBA8_SRGB
-    } else {
-        UTEX_FMT_RGBA8_UNORM
-    };
     let mut g = gfx()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     g.pending_textures.push(PendingTextureUpload {
         id,
-        width: width.max(1),
-        height: height.max(1),
-        format: fmt,
+        width: w,
+        height: h,
+        format: UtexFormat::Rgba8,
+        srgb,
         wrap_mode,
         filter_mode,
-        mips: vec![(width.max(1), height.max(1), pixels[..expected].to_vec())],
+        mips: vec![UtexMip {
+            width: w,
+            height: h,
+            data: pixels[..expected].to_vec(),
+        }],
     });
 }
 
-pub fn queue_packed_texture(id: u32, rel_path: &str) -> Result<(u32, u32, u32)> {
+pub fn queue_packed_texture(id: u32, rel_path: &str) -> Result<(u32, u32, UtexFormat)> {
     let base = bundle_data_dir();
     let full = resolve_unbound_path(&base, rel_path);
     let bytes = std::fs::read(&full)?;
-    let decoded = parse_utex(&bytes)?;
+    let decoded = utex::decode(&bytes)?;
     let dims = (decoded.width, decoded.height, decoded.format);
     let mut g = gfx()
         .lock()
@@ -289,6 +278,7 @@ pub fn queue_packed_texture(id: u32, rel_path: &str) -> Result<(u32, u32, u32)> 
         width: decoded.width,
         height: decoded.height,
         format: decoded.format,
+        srgb: decoded.srgb,
         wrap_mode: decoded.wrap_mode,
         filter_mode: decoded.filter_mode,
         mips: decoded.mips,
@@ -528,88 +518,35 @@ mod tests {
 
     #[test]
     fn utex_and_umesh_decoders_roundtrip() {
-        let mut utex = Vec::new();
-        utex.extend_from_slice(UTEX_MAGIC);
-        utex.extend_from_slice(&UTEX_VERSION.to_le_bytes());
-        utex.extend_from_slice(&8u32.to_le_bytes());
-        utex.extend_from_slice(&8u32.to_le_bytes());
-        utex.extend_from_slice(&UTEX_FMT_ASTC_4X4_SRGB.to_le_bytes());
-        utex.extend_from_slice(&0u32.to_le_bytes());
-        utex.extend_from_slice(&1u32.to_le_bytes());
-        utex.extend_from_slice(&1u32.to_le_bytes());
-        utex.extend_from_slice(&8u32.to_le_bytes());
-        utex.extend_from_slice(&8u32.to_le_bytes());
-        utex.extend_from_slice(&64u32.to_le_bytes());
-        utex.extend_from_slice(&[0xAB; 64]);
+        let blocks = vec![0xABu8; UtexFormat::Astc4x4.expected_byte_len(8, 8)];
+        let encoded = utex::encode_mips(
+            UtexFormat::Astc4x4,
+            true,
+            8,
+            8,
+            0,
+            1,
+            &[(8, 8, &blocks[..])],
+        )
+        .unwrap();
 
-        let parsed = parse_utex(&utex).unwrap();
+        let parsed = utex::decode(&encoded).unwrap();
         assert_eq!(parsed.width, 8);
         assert_eq!(parsed.height, 8);
-        assert_eq!(parsed.format, UTEX_FMT_ASTC_4X4_SRGB);
+        assert_eq!(parsed.format, UtexFormat::Astc4x4);
+        assert!(parsed.srgb);
         assert_eq!(parsed.mips.len(), 1);
-        assert_eq!(parsed.mips[0].2.len(), 64);
+        assert_eq!(parsed.mips[0].data.len(), 64);
 
-        let mut umesh_v1 = Vec::new();
-        umesh_v1.extend_from_slice(UMESH_MAGIC);
-        umesh_v1.extend_from_slice(&UMESH_VERSION_V1.to_le_bytes());
-        umesh_v1.extend_from_slice(&1u32.to_le_bytes());
-        umesh_v1.extend_from_slice(&3u32.to_le_bytes());
-        for f in [
-            1.0f32, 2.0, 3.0, 0.0, 1.0, 0.0, 0.5, 0.25, 1.0, 0.5, 0.25, 1.0,
-        ] {
-            umesh_v1.extend_from_slice(&f.to_le_bytes());
-        }
-        for i in [0u32, 0, 0] {
-            umesh_v1.extend_from_slice(&i.to_le_bytes());
-        }
-        let (verts, idxs) = parse_umesh(&umesh_v1).unwrap();
-        assert_eq!(verts.len(), 1);
-        assert_eq!(verts[0].position, [1.0, 2.0, 3.0]);
-        assert_eq!(verts[0].normal, [0.0, 1.0, 0.0]);
-        assert_eq!(verts[0].uv, [0.5, 0.25]);
-        assert_eq!(idxs, vec![0, 0, 0]);
-
-        let mut umesh_v2 = Vec::new();
-        umesh_v2.extend_from_slice(UMESH_MAGIC);
-        umesh_v2.extend_from_slice(&UMESH_VERSION.to_le_bytes());
-        umesh_v2.extend_from_slice(&2u32.to_le_bytes());
-        umesh_v2.extend_from_slice(&2u32.to_le_bytes());
-        umesh_v2.extend_from_slice(&2u32.to_le_bytes());
-        umesh_v2.extend_from_slice(&1u32.to_le_bytes());
-        for f in [
-            0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, // v0
-            1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, // v1
-        ] {
-            umesh_v2.extend_from_slice(&f.to_le_bytes());
-        }
-        for u in [3u32, 0, 1, 0, 3, 1, 0, 1] {
-            umesh_v2.extend_from_slice(&u.to_le_bytes());
-        }
-        for (ws, bs) in [
-            ([0.75f32, 0.25, 0.0, 0.0], [0i32, 1, 0, 0]),
-            ([1.0f32, 0.0, 0.0, 0.0], [1i32, 0, 0, 0]),
-        ] {
-            for w in ws {
-                umesh_v2.extend_from_slice(&w.to_le_bytes());
-            }
-            for b in bs {
-                umesh_v2.extend_from_slice(&b.to_le_bytes());
-            }
-        }
-        let id_mat = [
-            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ];
-        for f in id_mat {
-            umesh_v2.extend_from_slice(&f.to_le_bytes());
-        }
-        let full = parse_umesh_full(&umesh_v2).unwrap();
-        assert_eq!(full.vertices.len(), 2);
-        assert_eq!(full.vertices[1].normal, [0.0, 1.0, 0.0]);
-        assert_eq!(full.submeshes, vec![vec![0, 1, 0], vec![1, 0, 1]]);
-        assert_eq!(full.bone_weights.len(), 2);
-        assert_eq!(full.bone_weights[0].weights, [0.75, 0.25, 0.0, 0.0]);
-        assert_eq!(full.bone_weights[0].bones, [0, 1, 0, 0]);
-        assert_eq!(full.bindposes, vec![id_mat]);
+        let docs = b"canonical-umesh-docs";
+        let mesh_json = br#"{"name":"Tri","vertexCount":3,"submeshes":[[0,1,2]]}"#.to_vec();
+        let umesh = unbound_bundle::umesh::encode(4300000, docs, &[mesh_json.clone()]).unwrap();
+        assert!(unbound_bundle::umesh::is_umesh(&umesh));
+        assert_eq!(unbound_bundle::umesh::read_docs_blob(&umesh).unwrap(), docs);
+        assert_eq!(
+            unbound_bundle::umesh::read_mesh_json(&umesh, 0).unwrap(),
+            mesh_json
+        );
     }
 
     #[test]

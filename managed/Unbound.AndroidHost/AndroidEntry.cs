@@ -1262,10 +1262,6 @@ public static unsafe class AndroidEntry
             NativeBuildAndSetPassLighting(&copy, lights, lightCount);
         }
 
-        public void PrepareMeshForCpu(Mesh mesh) { }
-
-        public bool IsPackedMesh(Mesh mesh) => false;
-
         public MobilePackedMaterialMeta? GetPackedMaterialMeta(Material? mat) => null;
 
         public int EmitMeshSubmesh(
