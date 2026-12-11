@@ -412,4 +412,37 @@ mod tests {
         layout.toggle_maximize_hovered();
         assert!(layout.maximized_tab.is_none());
     }
+
+    #[test]
+    fn dock_moves_preserve_tabs_and_use_live_paths_after_each_change() {
+        use EditorTab::*;
+        let mut layout = EditorDockLayout {
+            dock_state: build_preset(LayoutPreset::Default),
+            active_preset: LayoutPreset::Default,
+            maximized_tab: None,
+            saved_before_maximize: None,
+            hovered_tab: None,
+        };
+        let node =
+            |layout: &EditorDockLayout, tab| layout.dock_state.find_tab(&tab).unwrap().node_path();
+        let count = layout.dock_state.iter_all_tabs().count();
+        layout.rearrange(DockAction::Split(Scene, egui_dock::Split::Right));
+        assert_ne!(node(&layout, Scene), node(&layout, Game));
+        layout.rearrange(DockAction::Join(Game, Scene));
+        assert_eq!(node(&layout, Scene), node(&layout, Game));
+        layout.rearrange(DockAction::Float(
+            Inspector,
+            egui::Rect::from_min_size(egui::pos2(40., 60.), egui::vec2(400., 400.)),
+        ));
+        assert!(!node(&layout, Inspector).surface.is_main());
+        layout.rearrange(DockAction::Join(Inspector, Hierarchy));
+        assert_eq!(node(&layout, Inspector), node(&layout, Hierarchy));
+        layout.rearrange(DockAction::Join(Project, Lighting));
+        assert_eq!(node(&layout, Project), node(&layout, Console));
+        assert_eq!(layout.dock_state.iter_all_tabs().count(), count);
+        layout.toggle_maximize_tab(Game);
+        layout.rearrange(DockAction::Join(Game, Project));
+        layout.restore_from_maximize();
+        assert_eq!(node(&layout, Scene), node(&layout, Game));
+    }
 }

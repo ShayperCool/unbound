@@ -1727,7 +1727,6 @@ impl EditorOverlay for EditorApp {
                         DockArea::new(&mut self.layout.dock_state)
                             .style(dock_style)
                             .draggable_tabs(draggable)
-                            .show_window_close_buttons(draggable)
                             .show_close_buttons(false)
                             .show_leaf_close_all_buttons(false)
                             .show_leaf_collapse_buttons(false)
