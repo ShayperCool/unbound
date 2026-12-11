@@ -111,9 +111,79 @@ using SharedMutex = std::shared_timed_mutex;
 //   1. s_stateMutex (shared for concurrent queries/reads & per-scene ops; unique for global table / SDK / material mutations)
 //   2. PxScene RW lock (lockRead / lockWrite; multiple scenes ordered by pointer address)
 // s_cookingMutex is never held simultaneously with s_stateMutex or any PxScene lock.
+// Per-thread lock depth counters make shared locks safely re-entrant (e.g. when ContactModifyEvent
+// invoked during ua3_world_step calls ua3_shape_contact_face_index or a read query on the same thread)
+// without C++ shared_mutex recursive-lock UB or writer-starvation deadlocks, and prevent shared->unique
+// self-deadlocks if a callback attempts structural mutation.
 SharedMutex s_stateMutex;
 std::mutex s_cookingMutex;
 std::atomic<bool> s_sdkReady{ false };
+thread_local int s_stateSharedDepth = 0;
+thread_local int s_stateUniqueDepth = 0;
+
+struct StateSharedGuard
+{
+	bool acquired = false;
+	StateSharedGuard()
+	{
+		if ( s_stateSharedDepth == 0 && s_stateUniqueDepth == 0 )
+		{
+			s_stateMutex.lock_shared();
+			acquired = true;
+		}
+		++s_stateSharedDepth;
+	}
+	~StateSharedGuard()
+	{
+		--s_stateSharedDepth;
+		if ( acquired )
+		{
+			s_stateMutex.unlock_shared();
+		}
+	}
+	StateSharedGuard( const StateSharedGuard& ) = delete;
+	StateSharedGuard& operator=( const StateSharedGuard& ) = delete;
+};
+
+struct StateUniqueGuard
+{
+	bool locked = false;
+	bool acquired = false;
+	StateUniqueGuard()
+	{
+		if ( s_stateUniqueDepth > 0 )
+		{
+			++s_stateUniqueDepth;
+			locked = true;
+			return;
+		}
+		if ( s_stateSharedDepth > 0 )
+		{
+			return;
+		}
+		s_stateMutex.lock();
+		++s_stateUniqueDepth;
+		locked = true;
+		acquired = true;
+	}
+	~StateUniqueGuard()
+	{
+		if ( locked )
+		{
+			--s_stateUniqueDepth;
+			if ( acquired )
+			{
+				s_stateMutex.unlock();
+			}
+		}
+	}
+	explicit operator bool() const
+	{
+		return locked;
+	}
+	StateUniqueGuard( const StateUniqueGuard& ) = delete;
+	StateUniqueGuard& operator=( const StateUniqueGuard& ) = delete;
+};
 
 struct SceneReadGuard
 {
@@ -407,7 +477,11 @@ bool ensure_sdk()
 	{
 		return true;
 	}
-	std::unique_lock<SharedMutex> lock( s_stateMutex );
+	StateUniqueGuard lock;
+	if ( !lock )
+	{
+		return false;
+	}
 	return sdk_locked();
 }
 
@@ -1371,7 +1445,8 @@ UA3_API int ua3_version()
 UA3_API void ua3_settings( float contactOffset, float sleepThreshold, float maxDepenetration, float maxAngularVelocity,
 						   int positionIterations, int velocityIterations )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	s_contactOffset = contactOffset;
 	s_sleepThreshold = sleepThreshold;
 	s_maxDepenetration = maxDepenetration;
@@ -1384,7 +1459,8 @@ UA3_API void ua3_settings( float contactOffset, float sleepThreshold, float maxD
 
 UA3_API void ua3_set_improved_patch_friction( int enabled )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	improved_patch_friction_locked( enabled != 0 );
 }
 
@@ -1399,7 +1475,8 @@ UA3_API uint32_t ua3_world_create( ua3_vec3 gravityIn, float restitutionThreshol
 		std::fprintf( stderr, "Unbound: invalid DynamicsManager solver type, friction type or contact pairs mode\n" );
 		return 0;
 	}
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return 0;
 	if ( !sdk_locked() )
 	{
 		return 0;
@@ -1418,6 +1495,8 @@ UA3_API uint32_t ua3_world_create( ua3_vec3 gravityIn, float restitutionThreshol
 	desc.filterShaderDataSize = sizeof( settings->ccdDiscreteDynamicTargets );
 	desc.filterCallback = &world->filter;
 	desc.simulationEventCallback = &world->events;
+	desc.contactModifyCallback = &world->modify;
+	desc.ccdContactModifyCallback = &world->modify;
 	desc.bounceThresholdVelocity = restitutionThreshold;
 	desc.frictionType = static_cast<PxFrictionType::Enum>( settings->frictionType );
 	desc.solverType = static_cast<PxSolverType::Enum>( settings->solverType );
@@ -1434,8 +1513,6 @@ UA3_API uint32_t ua3_world_create( ua3_vec3 gravityIn, float restitutionThreshol
 		return 0;
 	}
 	world->scene->userData = world;
-	world->scene->setContactModifyCallback( &world->modify );
-	world->scene->setCCDContactModifyCallback( &world->modify );
 	for ( size_t i = 0; i < s_worlds.size(); ++i )
 	{
 		if ( s_worlds[i] == nullptr )
@@ -1489,7 +1566,8 @@ static void release_articulation( World* world, PxArticulationReducedCoordinate*
 
 UA3_API void ua3_world_destroy( uint32_t id )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -1567,7 +1645,7 @@ UA3_API void ua3_world_destroy( uint32_t id )
 UA3_API void ua3_world_step( uint32_t id, float timeStep, int subStepCount )
 {
 	(void)subStepCount;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -1600,7 +1678,7 @@ UA3_API void ua3_world_step( uint32_t id, float timeStep, int subStepCount )
 UA3_API void ua3_world_set_gravity( uint32_t id, ua3_vec3 gravityIn )
 {
 	PxVec3 gravity = gravityIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( World* world = world_of( id ) )
 	{
 		SceneWriteGuard sceneLock( world->scene );
@@ -1610,7 +1688,7 @@ UA3_API void ua3_world_set_gravity( uint32_t id, ua3_vec3 gravityIn )
 
 UA3_API void ua3_world_set_restitution_threshold( uint32_t id, float value )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( World* world = world_of( id ) )
 	{
 		SceneWriteGuard sceneLock( world->scene );
@@ -1620,7 +1698,7 @@ UA3_API void ua3_world_set_restitution_threshold( uint32_t id, float value )
 
 UA3_API void ua3_world_enable_sleeping( uint32_t id, int flag )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( World* world = world_of( id ) )
 	{
 		SceneWriteGuard sceneLock( world->scene );
@@ -1632,7 +1710,7 @@ UA3_API void ua3_world_enable_sleeping( uint32_t id, int flag )
 // (a = sensor), 3 sensor end. Returns the number of events; at most capacity are written.
 UA3_API int ua3_world_events( uint32_t id, int kind, ua3_pair* out, int capacity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	World* world = world_of( id );
 	if ( world == nullptr || kind < 0 || kind > 4 )
 	{
@@ -1652,7 +1730,7 @@ UA3_API int ua3_world_events( uint32_t id, int kind, ua3_pair* out, int capacity
 // public arrays a safety handle valid only through contact and legacy callbacks.
 UA3_API const ua3_contact_header* ua3_world_contact_headers( uint32_t id, int* count )
 {
-    std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+    StateSharedGuard stateLock;
     World* world = world_of( id );
     if ( world == nullptr )
     {
@@ -1666,7 +1744,7 @@ UA3_API const ua3_contact_header* ua3_world_contact_headers( uint32_t id, int* c
 }
 UA3_API const ua3_contact_pair* ua3_world_contact_pairs( uint32_t id )
 {
-    std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+    StateSharedGuard stateLock;
     World* world = world_of( id );
     if ( world == nullptr ) return nullptr;
     SceneReadGuard sceneLock( world->scene );
@@ -1674,7 +1752,7 @@ UA3_API const ua3_contact_pair* ua3_world_contact_pairs( uint32_t id )
 }
 UA3_API const ua3_contact_point* ua3_world_contact_points( uint32_t id )
 {
-    std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+    StateSharedGuard stateLock;
     World* world = world_of( id );
     if ( world == nullptr ) return nullptr;
     SceneReadGuard sceneLock( world->scene );
@@ -1694,7 +1772,7 @@ uint32_t mesh_triangle_index( const PxShape* shape, uint32_t index )
 
 UA3_API uint32_t ua3_shape_contact_face_index( uint64_t id, uint32_t index )
 {
-    std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+    StateSharedGuard stateLock;
     PxShape* shape = shape_of( id );
     if ( shape == nullptr ) return UINT32_MAX;
     SceneReadGuard sceneLock( scene_of_shape( shape ) );
@@ -1704,11 +1782,12 @@ UA3_API uint32_t ua3_shape_contact_face_index( uint64_t id, uint32_t index )
 // Physics.IgnoreCollision between two shapes.
 UA3_API void ua3_ignore_pair( uint32_t id, uint64_t a, uint64_t b, int ignore )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	World* world = world_of( id );
 	PxShape* sa = shape_of( a );
 	PxShape* sb = shape_of( b );
-	if ( world == nullptr || sa == nullptr || sb == nullptr )
+	if ( world == nullptr || sa == nullptr || sb == nullptr ||
+		 scene_of_shape( sa ) != world->scene || scene_of_shape( sb ) != world->scene )
 	{
 		return;
 	}
@@ -1941,7 +2020,8 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 {
 	// PhysX reduced-coordinate trees support up to 64 links, including the root.
 	constexpr uint32_t maxLinks = 64;
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return 0;
 	World* world = world_of( id );
 	if ( world == nullptr || count == 0 || count > maxLinks )
 	{
@@ -2020,7 +2100,8 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 
 UA3_API void ua3_articulation_destroy( uint32_t id, uint64_t handle )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -2074,7 +2155,7 @@ static bool articulation_link_has_mass_shape( PxArticulationLink* link )
 
 UA3_API void ua3_articulation_set_mass( uint64_t handle, float mass )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2084,7 +2165,7 @@ UA3_API void ua3_articulation_set_mass( uint64_t handle, float mass )
 UA3_API void ua3_articulation_recompute_mass( uint64_t handle, float mass, int explicitCom, int explicitTensor,
 	ua3_vec3 centerOfMass, ua3_vec3 inertiaTensor, ua3_quat inertiaRotation )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2128,7 +2209,7 @@ UA3_API void ua3_articulation_recompute_mass( uint64_t handle, float mass, int e
 
 UA3_API void ua3_articulation_set_center_of_mass( uint64_t handle, ua3_vec3 centerOfMass )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2139,7 +2220,7 @@ UA3_API void ua3_articulation_set_center_of_mass( uint64_t handle, ua3_vec3 cent
 
 UA3_API void ua3_articulation_set_inertia_tensor( uint64_t handle, ua3_vec3 inertiaTensor )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2148,7 +2229,7 @@ UA3_API void ua3_articulation_set_inertia_tensor( uint64_t handle, ua3_vec3 iner
 
 UA3_API void ua3_articulation_set_inertia_rotation( uint64_t handle, ua3_quat inertiaRotation )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2160,7 +2241,7 @@ UA3_API void ua3_articulation_set_inertia_rotation( uint64_t handle, ua3_quat in
 UA3_API int ua3_articulation_get_mass_properties( uint64_t handle, ua3_vec3* centerOfMass,
 	ua3_vec3* worldCenterOfMass, ua3_vec3* inertiaTensor, ua3_quat* inertiaRotation )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return 0;
 	SceneReadGuard sceneLock( link->getScene() );
@@ -2180,7 +2261,7 @@ UA3_API int ua3_articulation_get_mass_properties( uint64_t handle, ua3_vec3* cen
 
 UA3_API int ua3_articulation_get_world_inertia_matrix( uint64_t handle, float* outMat3x3 )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr || outMat3x3 == nullptr ) return 0;
 	SceneReadGuard sceneLock( link->getScene() );
@@ -2198,7 +2279,7 @@ UA3_API int ua3_articulation_get_world_inertia_matrix( uint64_t handle, float* o
 UA3_API void ua3_articulation_link_settings( uint64_t handle, float linearDamping, float angularDamping,
 	float jointFriction, int useGravity, int positionIterations, int velocityIterations, int fixedBase )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* actor = body_of( handle );
 	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
 	if ( link == nullptr ) return;
@@ -2221,7 +2302,7 @@ UA3_API void ua3_articulation_link_settings( uint64_t handle, float linearDampin
 UA3_API void ua3_articulation_joint_frames( uint64_t handle, ua3_vec3 parentPosition,
 	ua3_quat parentRotation, ua3_vec3 childPosition, ua3_quat childRotation )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* actor = body_of( handle );
 	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
 	if ( link == nullptr ) return;
@@ -2245,7 +2326,7 @@ static void invalidate_articulation_cache( PxArticulationReducedCoordinate& tree
 UA3_API void ua3_articulation_joint_configure( uint64_t handle, int32_t jointType, uint32_t motions,
 	const ua3_articulation_drive_def* drives, float maxJointVelocity, float jointFriction )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr || drives == nullptr ) return;
 	if ( jointType < PxArticulationJointType::eFIX || jointType > PxArticulationJointType::eSPHERICAL ) return;
@@ -2281,7 +2362,7 @@ UA3_API void ua3_articulation_joint_configure( uint64_t handle, int32_t jointTyp
 UA3_API void ua3_articulation_joint_drives( uint64_t handle, int32_t jointType, uint32_t motions,
 	const ua3_articulation_drive_def* drives, float maxJointVelocity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* actor = body_of( handle );
 	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
 	if ( link == nullptr || drives == nullptr ) return;
@@ -2296,7 +2377,7 @@ UA3_API void ua3_articulation_joint_drives( uint64_t handle, int32_t jointType, 
 
 UA3_API float ua3_articulation_get_max_joint_velocity( uint64_t handle )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* actor = body_of( handle );
 	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
 	if ( link == nullptr ) return 0.0f;
@@ -2322,7 +2403,7 @@ static PxArticulationCache* articulation_cache( PxArticulationReducedCoordinate&
 UA3_API int32_t ua3_articulation_get_joint_dofs( uint64_t handle, uint32_t cacheFlag, float* outValues )
 {
 	if ( outValues == nullptr ) return 0;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* actor = body_of( handle );
 	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
 	if ( link == nullptr ) return 0;
@@ -2350,7 +2431,7 @@ UA3_API int32_t ua3_articulation_get_joint_dofs( uint64_t handle, uint32_t cache
 UA3_API void ua3_articulation_set_joint_dofs( uint64_t handle, uint32_t cacheFlag, const float* values, int32_t count )
 {
 	if ( values == nullptr || count <= 0 ) return;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* actor = body_of( handle );
 	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
 	if ( link == nullptr ) return;
@@ -2377,7 +2458,7 @@ UA3_API void ua3_articulation_set_joint_dofs( uint64_t handle, uint32_t cacheFla
 
 UA3_API int32_t ua3_articulation_get_tree_cache( uint64_t handle, uint32_t cacheFlag, float* outValues, int32_t capacity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return -1;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2407,7 +2488,7 @@ UA3_API int32_t ua3_articulation_get_tree_cache( uint64_t handle, uint32_t cache
 
 UA3_API int32_t ua3_articulation_set_tree_cache( uint64_t handle, uint32_t cacheFlag, const float* values, int32_t count, int32_t* outExpectedSize )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return -1;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2438,7 +2519,7 @@ UA3_API int32_t ua3_articulation_set_tree_cache( uint64_t handle, uint32_t cache
 
 UA3_API ua3_vec3 ua3_articulation_get_linear_velocity( uint64_t handle )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
 	SceneReadGuard sceneLock( link->getScene() );
@@ -2447,7 +2528,7 @@ UA3_API ua3_vec3 ua3_articulation_get_linear_velocity( uint64_t handle )
 
 UA3_API void ua3_articulation_set_linear_velocity( uint64_t handle, ua3_vec3 velocity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	PxScene* scene = link->getScene();
@@ -2458,7 +2539,7 @@ UA3_API void ua3_articulation_set_linear_velocity( uint64_t handle, ua3_vec3 vel
 
 UA3_API ua3_vec3 ua3_articulation_get_angular_velocity( uint64_t handle )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
 	SceneReadGuard sceneLock( link->getScene() );
@@ -2467,7 +2548,7 @@ UA3_API ua3_vec3 ua3_articulation_get_angular_velocity( uint64_t handle )
 
 UA3_API void ua3_articulation_set_angular_velocity( uint64_t handle, ua3_vec3 velocity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	PxScene* scene = link->getScene();
@@ -2478,7 +2559,7 @@ UA3_API void ua3_articulation_set_angular_velocity( uint64_t handle, ua3_vec3 ve
 
 UA3_API ua3_vec3 ua3_articulation_get_point_velocity( uint64_t handle, ua3_vec3 point, int local )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
 	SceneReadGuard sceneLock( link->getScene() );
@@ -2501,7 +2582,7 @@ static PxForceMode::Enum articulation_force_mode( int mode )
 UA3_API void ua3_articulation_add_force( uint64_t handle, ua3_vec3 forceIn, int mode, int relative,
 	int hasPosition, ua3_vec3 positionIn )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	PxScene* scene = link->getScene();
@@ -2524,7 +2605,7 @@ UA3_API void ua3_articulation_add_force( uint64_t handle, ua3_vec3 forceIn, int 
 
 UA3_API void ua3_articulation_add_torque( uint64_t handle, ua3_vec3 torqueIn, int mode, int relative )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	PxScene* scene = link->getScene();
@@ -2553,7 +2634,7 @@ static void articulation_accumulated_force_torque( const PxArticulationLink& lin
 
 UA3_API ua3_vec3 ua3_articulation_get_accumulated_force( uint64_t handle, float step )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
 	PxScene* scene = link->getScene();
@@ -2566,7 +2647,7 @@ UA3_API ua3_vec3 ua3_articulation_get_accumulated_force( uint64_t handle, float 
 
 UA3_API ua3_vec3 ua3_articulation_get_accumulated_torque( uint64_t handle, float step )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
 	PxScene* scene = link->getScene();
@@ -2580,7 +2661,7 @@ UA3_API ua3_vec3 ua3_articulation_get_accumulated_torque( uint64_t handle, float
 UA3_API int32_t ua3_articulation_get_dense_jacobian( uint64_t handle, int32_t* outRows, int32_t* outCols,
 	float* outValues, int32_t capacity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return -1;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2617,7 +2698,7 @@ UA3_API int32_t ua3_articulation_get_dense_jacobian( uint64_t handle, int32_t* o
 UA3_API int32_t ua3_articulation_get_tree_inverse_dynamics( uint64_t handle, int32_t mode, float step,
 	float* outValues, int32_t capacity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return -1;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2681,7 +2762,7 @@ UA3_API int32_t ua3_articulation_get_tree_inverse_dynamics( uint64_t handle, int
 UA3_API ua3_vec3 ua3_articulation_get_closest_point( uint64_t handle, ua3_vec3 linkPos, ua3_quat linkRot,
 	ua3_vec3 targetIn )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	const PxVec3 target = targetIn;
 	if ( link == nullptr || !target.isFinite() ) return targetIn;
@@ -2731,7 +2812,7 @@ UA3_API ua3_vec3 ua3_articulation_get_closest_point( uint64_t handle, ua3_vec3 l
 
 UA3_API void ua3_articulation_teleport_root( uint64_t handle, ua3_vec3 position, ua3_quat rotation )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2748,7 +2829,7 @@ UA3_API void ua3_articulation_teleport_root( uint64_t handle, ua3_vec3 position,
 
 UA3_API void ua3_articulation_set_awake( uint64_t handle, int awake )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2760,7 +2841,7 @@ UA3_API void ua3_articulation_set_awake( uint64_t handle, int awake )
 
 UA3_API int ua3_articulation_is_sleeping( uint64_t handle )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return 0;
 	SceneReadGuard sceneLock( link->getScene() );
@@ -2772,7 +2853,7 @@ UA3_API int ua3_articulation_is_sleeping( uint64_t handle )
 UA3_API int ua3_articulation_get_limits( uint64_t handle, float* maxLinear, float* maxAngular,
 	float* maxDepenetration, float* sleepThreshold )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return 0;
 	SceneReadGuard sceneLock( link->getScene() );
@@ -2786,7 +2867,7 @@ UA3_API int ua3_articulation_get_limits( uint64_t handle, float* maxLinear, floa
 
 UA3_API void ua3_articulation_set_limit( uint64_t handle, int kind, float value )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr ) return;
 	SceneWriteGuard sceneLock( link->getScene() );
@@ -2804,7 +2885,8 @@ UA3_API void ua3_articulation_set_limit( uint64_t handle, int kind, float value 
 UA3_API uint64_t ua3_body_create( uint32_t id, const ua3_body_def* def )
 {
 	if ( def == nullptr ) return 0;
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return 0;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -2859,7 +2941,8 @@ UA3_API uint64_t ua3_body_create( uint32_t id, const ua3_body_def* def )
 
 UA3_API void ua3_body_destroy( uint64_t id )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	PxRigidActor* actor = body_of( id );
 	if ( actor == nullptr )
 	{
@@ -2890,13 +2973,13 @@ UA3_API void ua3_body_destroy( uint64_t id )
 
 UA3_API int ua3_body_is_valid( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	return body_of( id ) != nullptr;
 }
 
 UA3_API void ua3_body_set_type( uint64_t id, int type )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -2914,7 +2997,7 @@ UA3_API void ua3_body_set_type( uint64_t id, int type )
 
 UA3_API void ua3_body_get_transform( uint64_t id, PxVec3* position, PxQuat* rotation )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidActor* actor = body_of( id );
 	PxTransform pose( PxIdentity );
 	if ( actor != nullptr )
@@ -2930,7 +3013,7 @@ UA3_API void ua3_body_set_transform( uint64_t id, ua3_vec3 positionIn, ua3_quat 
 {
 	PxVec3 position = positionIn;
 	PxQuat rotation = rotationIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidActor* actor = body_of( id ) )
 	{
 		SceneWriteGuard sceneLock( actor->getScene() );
@@ -2953,7 +3036,7 @@ static_assert( sizeof( ua3_soa_body_sync ) == 32, "ua3_soa_body_sync is 32 bytes
 UA3_API void ua3_bodies_set_transforms_soa( const ua3_soa_body_sync* entries, int count )
 {
 	if ( entries == nullptr || count <= 0 ) return;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* lockedScene = nullptr;
 	for ( int i = 0; i < count; i++ )
 	{
@@ -3001,7 +3084,7 @@ static PxVec3 mask_axes( PxVec3 velocity, int axes )
 
 UA3_API void ua3_body_publish_constraints( uint64_t id, int locks )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr ) return;
 	SceneWriteGuard sceneLock( body->getScene() );
@@ -3031,7 +3114,7 @@ static_assert( sizeof( ua3_body_state ) == 40, "ua3_body_state is 40 bytes" );
 UA3_API void ua3_bodies_state( const uint64_t* ids, int count, ua3_body_state* output )
 {
 	if ( ids == nullptr || output == nullptr || count <= 0 ) return;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* lockedScene = nullptr;
 	for ( int i = 0; i < count; i++ )
 	{
@@ -3061,7 +3144,7 @@ UA3_API void ua3_body_set_target_transform( uint64_t id, ua3_vec3 positionIn, ua
 	PxVec3 position = positionIn;
 	PxQuat rotation = rotationIn;
 	(void)timeStep;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr )
 	{
@@ -3081,7 +3164,7 @@ UA3_API void ua3_body_set_target_transform( uint64_t id, ua3_vec3 positionIn, ua
 
 UA3_API ua3_vec3 ua3_body_get_linear_velocity( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidActor* actor = body_of( id );
 	PxRigidBody* body = actor != nullptr ? actor->is<PxRigidBody>() : nullptr;
 	if ( body == nullptr ) return PxVec3( 0.0f );
@@ -3092,7 +3175,7 @@ UA3_API ua3_vec3 ua3_body_get_linear_velocity( uint64_t id )
 UA3_API void ua3_body_set_linear_velocity( uint64_t id, ua3_vec3 vIn )
 {
 	PxVec3 v = vIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr ) return;
 	SceneWriteGuard sceneLock( body->getScene() );
@@ -3104,7 +3187,7 @@ UA3_API void ua3_body_set_linear_velocity( uint64_t id, ua3_vec3 vIn )
 
 UA3_API ua3_vec3 ua3_body_get_angular_velocity( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr ) return PxVec3( 0.0f );
 	SceneReadGuard sceneLock( body->getScene() );
@@ -3114,7 +3197,7 @@ UA3_API ua3_vec3 ua3_body_get_angular_velocity( uint64_t id )
 UA3_API void ua3_body_set_angular_velocity( uint64_t id, ua3_vec3 vIn )
 {
 	PxVec3 v = vIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr ) return;
 	SceneWriteGuard sceneLock( body->getScene() );
@@ -3127,7 +3210,7 @@ UA3_API void ua3_body_set_angular_velocity( uint64_t id, ua3_vec3 vIn )
 UA3_API ua3_vec3 ua3_body_get_point_velocity( uint64_t id, ua3_vec3 worldPointIn )
 {
 	PxVec3 worldPoint = worldPointIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr ) return PxVec3( 0.0f );
 	SceneReadGuard sceneLock( body->getScene() );
@@ -3136,7 +3219,7 @@ UA3_API ua3_vec3 ua3_body_get_point_velocity( uint64_t id, ua3_vec3 worldPointIn
 
 UA3_API ua3_vec3 ua3_body_get_world_center( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidActor* actor = body_of( id );
 	if ( actor == nullptr )
 	{
@@ -3156,7 +3239,7 @@ UA3_API void ua3_body_apply( uint64_t id, int kind, ua3_vec3 vectorIn, ua3_vec3 
 {
 	PxVec3 vector = vectorIn;
 	PxVec3 point = pointIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr )
 	{
@@ -3197,7 +3280,7 @@ UA3_API void ua3_body_shape_mass( uint64_t id, float* mass, PxVec3* center, PxMa
 	*mass = 0.0f;
 	*center = PxVec3( 0.0f );
 	*inertia = PxMat33( PxZero );
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr )
 	{
@@ -3238,7 +3321,7 @@ UA3_API void ua3_body_shape_mass( uint64_t id, float* mass, PxVec3* center, PxMa
 UA3_API void ua3_body_set_mass( uint64_t id, float mass, ua3_vec3 centerIn, const PxMat33* inertia )
 {
 	PxVec3 center = centerIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr )
 	{
@@ -3254,7 +3337,7 @@ UA3_API void ua3_body_set_mass( uint64_t id, float mass, ua3_vec3 centerIn, cons
 
 UA3_API void ua3_body_set_damping( uint64_t id, float linear, float angular )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3265,7 +3348,7 @@ UA3_API void ua3_body_set_damping( uint64_t id, float linear, float angular )
 
 UA3_API void ua3_body_set_gravity_scale( uint64_t id, float scale )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3275,7 +3358,7 @@ UA3_API void ua3_body_set_gravity_scale( uint64_t id, float scale )
 
 UA3_API int ua3_body_is_awake( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidActor* actor = body_of( id );
 	if ( actor == nullptr ) return 0;
 	PxScene* scene = actor->getScene();
@@ -3288,7 +3371,7 @@ UA3_API int ua3_body_is_awake( uint64_t id )
 
 UA3_API void ua3_body_set_awake( uint64_t id, int awake )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr )
 	{
@@ -3312,7 +3395,7 @@ UA3_API void ua3_body_set_awake( uint64_t id, int awake )
 
 UA3_API void ua3_body_enable_sleep( uint64_t id, int flag )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3322,7 +3405,7 @@ UA3_API void ua3_body_enable_sleep( uint64_t id, int flag )
 
 UA3_API void ua3_body_set_sleep_threshold( uint64_t id, float threshold )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3332,7 +3415,7 @@ UA3_API void ua3_body_set_sleep_threshold( uint64_t id, float threshold )
 
 UA3_API void ua3_body_set_locks( uint64_t id, int locks )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3345,7 +3428,7 @@ UA3_API void ua3_body_set_locks( uint64_t id, int locks )
 // Its shapes carry it into the filter shader, so a change refilters their pairs.
 UA3_API void ua3_body_set_bullet( uint64_t id, int mode )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidActor* actor = body_of( id );
 	PxRigidBody* body = actor != nullptr ? actor->is<PxRigidBody>() : nullptr;
 	if ( body == nullptr )
@@ -3374,7 +3457,7 @@ UA3_API void ua3_body_set_bullet( uint64_t id, int mode )
 
 UA3_API void ua3_body_set_enabled( uint64_t id, int enabled )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidActor* actor = body_of( id ) )
 	{
 		SceneWriteGuard sceneLock( actor->getScene() );
@@ -3384,7 +3467,7 @@ UA3_API void ua3_body_set_enabled( uint64_t id, int enabled )
 
 UA3_API void ua3_body_set_max_angular_velocity( uint64_t id, float value )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3394,7 +3477,7 @@ UA3_API void ua3_body_set_max_angular_velocity( uint64_t id, float value )
 
 UA3_API void ua3_body_set_max_depenetration( uint64_t id, float value )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3404,7 +3487,7 @@ UA3_API void ua3_body_set_max_depenetration( uint64_t id, float value )
 
 UA3_API void ua3_body_set_solver_iterations( uint64_t id, int position, int velocity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxRigidDynamic* body = dynamic_of( id ) )
 	{
 		SceneWriteGuard sceneLock( body->getScene() );
@@ -3446,7 +3529,8 @@ PxFilterData query_data( PxU32 category, const PxRigidActor* actor, bool trigger
 uint64_t attach( uint64_t bodyId, const ua3_shape_def* def, const PxGeometry& geometry, const PxTransform& local )
 {
 	if ( def == nullptr ) return 0;
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return 0;
 	PxRigidActor* actor = body_of( bodyId );
 	if ( actor == nullptr )
 	{
@@ -3750,7 +3834,8 @@ UA3_API uint64_t ua3_shape_height_field_scaled( uint64_t body, const ua3_shape_d
 UA3_API void ua3_shape_update_box( uint64_t id, const ua3_shape_def* def, ua3_vec3 centerIn, ua3_quat rotationIn, ua3_vec3 halfExtentsIn )
 {
 	if ( def == nullptr ) return;
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	PxShape* shape = shape_of( id );
 	if ( !shape ) return;
 	SceneWriteGuard sceneLock( scene_of_shape( shape ) );
@@ -3787,7 +3872,8 @@ UA3_API void ua3_shape_update_box( uint64_t id, const ua3_shape_def* def, ua3_ve
 UA3_API void ua3_shape_destroy( uint64_t id, int updateBodyMass )
 {
 	(void)updateBodyMass;
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr )
 	{
@@ -3804,13 +3890,13 @@ UA3_API void ua3_shape_destroy( uint64_t id, int updateBodyMass )
 
 UA3_API int ua3_shape_is_valid( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	return shape_of( id ) != nullptr;
 }
 
 UA3_API int ua3_shape_is_sensor( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr ) return 0;
 	SceneReadGuard sceneLock( scene_of_shape( shape ) );
@@ -3819,7 +3905,7 @@ UA3_API int ua3_shape_is_sensor( uint64_t id )
 
 UA3_API uint64_t ua3_shape_body( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr ) return 0;
 	SceneReadGuard sceneLock( scene_of_shape( shape ) );
@@ -3828,7 +3914,8 @@ UA3_API uint64_t ua3_shape_body( uint64_t id )
 
 UA3_API void ua3_shape_set_material( uint64_t id, float friction, float restitution, uint64_t modes, float staticFriction )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	if ( PxShape* shape = shape_of( id ) )
 	{
 		SceneWriteGuard sceneLock( scene_of_shape( shape ) );
@@ -3839,7 +3926,7 @@ UA3_API void ua3_shape_set_material( uint64_t id, float friction, float restitut
 
 UA3_API void ua3_shape_set_contact_offset( uint64_t id, float contactOffset )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxShape* shape = shape_of( id ) )
 	{
 		SceneWriteGuard sceneLock( scene_of_shape( shape ) );
@@ -3849,7 +3936,7 @@ UA3_API void ua3_shape_set_contact_offset( uint64_t id, float contactOffset )
 
 UA3_API void ua3_shape_set_filter( uint64_t id, uint64_t categoryBits, uint64_t maskBits, int layerFlags, int layerPriority )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr )
 	{
@@ -3871,7 +3958,7 @@ UA3_API void ua3_shape_set_filter( uint64_t id, uint64_t categoryBits, uint64_t 
 
 UA3_API void ua3_shape_set_density( uint64_t id, float density )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	if ( PxShape* shape = shape_of( id ) )
 	{
 		SceneWriteGuard sceneLock( scene_of_shape( shape ) );
@@ -3886,7 +3973,7 @@ struct ua3_bounds
 
 UA3_API void ua3_shape_aabb( uint64_t id, ua3_bounds* bounds )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr )
 	{
@@ -3907,7 +3994,7 @@ UA3_API void ua3_shape_aabb( uint64_t id, ua3_bounds* bounds )
 UA3_API ua3_vec3 ua3_shape_closest_point( uint64_t id, ua3_vec3 targetIn )
 {
 	PxVec3 target = targetIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr )
 	{
@@ -3969,7 +4056,7 @@ UA3_API int ua3_shape_raycast( uint64_t id, ua3_vec3 originIn, ua3_vec3 translat
 	{
 		return 0;
 	}
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr )
 	{
@@ -3997,7 +4084,7 @@ UA3_API int ua3_shape_raycast( uint64_t id, ua3_vec3 originIn, ua3_vec3 translat
 // capacity are written.
 UA3_API int ua3_shape_contacts( uint64_t id, ua3_contact* out, int capacity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* shape = shape_of( id );
 	if ( shape == nullptr )
 	{
@@ -4184,7 +4271,7 @@ UA3_API int ua3_raycast( uint32_t id, ua3_vec3 originIn, ua3_vec3 translationIn,
 	{
 		return 0;
 	}
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -4218,7 +4305,7 @@ UA3_API int ua3_shapecast( uint32_t id, int kind, ua3_vec3 aIn, ua3_vec3 bIn, ua
 	{
 		return 0;
 	}
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -4248,7 +4335,7 @@ UA3_API int ua3_overlap( uint32_t id, int kind, ua3_vec3 aIn, ua3_vec3 bIn, ua3_
 	PxVec3 a = aIn;
 	PxVec3 b = bIn;
 	PxQuat rotation = rotationIn;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -4280,7 +4367,7 @@ UA3_API int ua3_shapes_penetration( uint64_t a, ua3_vec3 positionAIn, ua3_quat r
 {
 	*direction = ua3_vec3( PxVec3( 0.0f ) );
 	*depth = 0.0f;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxShape* sa = shape_of( a );
 	PxShape* sb = shape_of( b );
 	if ( sa == nullptr || sb == nullptr )
@@ -4313,11 +4400,13 @@ UA3_API int ua3_shapes_penetration( uint64_t a, ua3_vec3 positionAIn, ua3_quat r
 UA3_API uint64_t ua3_joint_create( uint32_t id, int kind, uint64_t body0, ua3_vec3 position0In, ua3_quat rotation0In, uint64_t body1,
 								   ua3_vec3 position1In, ua3_quat rotation1In )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return 0;
 	World* world = world_of( id );
 	PxRigidActor* a0 = body_of( body0 );
 	PxRigidActor* a1 = body1 != 0 ? body_of( body1 ) : nullptr;
-	if ( world == nullptr || a0 == nullptr )
+	if ( world == nullptr || a0 == nullptr || a0->getScene() != world->scene ||
+		 ( a1 != nullptr && a1->getScene() != world->scene ) )
 	{
 		return 0;
 	}
@@ -4345,7 +4434,8 @@ UA3_API uint64_t ua3_joint_create( uint32_t id, int kind, uint64_t body0, ua3_ve
 
 UA3_API void ua3_joint_destroy( uint64_t id )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	PxScene* scene = nullptr;
 	if ( PxJoint* joint = joint_of( id, &scene ) )
 	{
@@ -4357,7 +4447,7 @@ UA3_API void ua3_joint_destroy( uint64_t id )
 
 UA3_API void ua3_joint_set_frames( uint64_t id, ua3_vec3 position0In, ua3_quat rotation0In, ua3_vec3 position1In, ua3_quat rotation1In )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	if ( PxJoint* joint = joint_of( id, &scene ) )
 	{
@@ -4374,7 +4464,7 @@ UA3_API void ua3_joint_set_frames( uint64_t id, ua3_vec3 position0In, ua3_quat r
 UA3_API void ua3_joint_set_common( uint64_t id, float breakForce, float breakTorque, int collision, int preprocessing, float massScale0,
 								   float massScale1 )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	PxJoint* joint = joint_of( id, &scene );
 	if ( joint == nullptr )
@@ -4400,7 +4490,7 @@ UA3_API void ua3_joint_force( uint64_t id, ua3_vec3* force, ua3_vec3* torque )
 {
 	PxVec3 f( 0.0f ), t( 0.0f );
 	{
-		std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+		StateSharedGuard stateLock;
 		PxScene* scene = nullptr;
 		PxJoint* joint = joint_of( id, &scene );
 		if ( joint != nullptr )
@@ -4415,7 +4505,7 @@ UA3_API void ua3_joint_force( uint64_t id, ua3_vec3* force, ua3_vec3* torque )
 
 UA3_API int ua3_joint_is_broken( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	PxJoint* joint = joint_of( id, &scene );
 	if ( joint == nullptr ) return 0;
@@ -4426,7 +4516,7 @@ UA3_API int ua3_joint_is_broken( uint64_t id )
 // The joints broken in the last step, with the force that broke them.
 UA3_API int ua3_world_broken_joints( uint32_t id, uint64_t* joints, float* forces, int capacity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -4451,7 +4541,7 @@ UA3_API int ua3_world_broken_joints( uint32_t id, uint64_t* joints, float* force
 // D6: motion per axis (0 x, 1 y, 2 z, 3 twist, 4 swing1, 5 swing2; 0 locked, 1 limited, 2 free).
 UA3_API void ua3_d6_set_motion( uint64_t id, int axis, int motion )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	if ( PxD6Joint* d6 = d6_of( id, &scene ) )
 	{
@@ -4465,7 +4555,7 @@ UA3_API void ua3_d6_set_motion( uint64_t id, int axis, int motion )
 UA3_API void ua3_d6_set_linear_limit( uint64_t id, float extent, float stiffness, float damping, float restitution, float bounceThreshold,
 									  float contactDistance )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	PxD6Joint* d6 = d6_of( id, &scene );
 	if ( d6 == nullptr )
@@ -4483,7 +4573,7 @@ UA3_API void ua3_d6_set_linear_limit( uint64_t id, float extent, float stiffness
 UA3_API void ua3_d6_set_twist_limit( uint64_t id, float lower, float upper, float stiffness, float damping, float restitution, float bounceThreshold,
 									 float contactDistance )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	PxD6Joint* d6 = d6_of( id, &scene );
 	if ( d6 == nullptr )
@@ -4501,7 +4591,7 @@ UA3_API void ua3_d6_set_twist_limit( uint64_t id, float lower, float upper, floa
 UA3_API void ua3_d6_set_swing_limit( uint64_t id, float yAngle, float zAngle, float stiffness, float damping, float restitution, float bounceThreshold,
 									 float contactDistance )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	PxD6Joint* d6 = d6_of( id, &scene );
 	if ( d6 == nullptr )
@@ -4520,7 +4610,7 @@ UA3_API void ua3_d6_set_swing_limit( uint64_t id, float yAngle, float zAngle, fl
 // the joint's projection flag with its distance and angle (radians) as PhysX's tolerances.
 UA3_API void ua3_d6_set_projection( uint64_t id, int enabled, float linearTolerance, float angularTolerance )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	if ( PxD6Joint* d6 = d6_of( id, &scene ) )
 	{
@@ -4535,7 +4625,7 @@ UA3_API void ua3_d6_set_projection( uint64_t id, int enabled, float linearTolera
 // the twist drive, bit 1 extends the solver limits beyond (-pi, pi], bit 2 enables free spin.
 UA3_API void ua3_d6_set_drive( uint64_t id, int index, float stiffness, float damping, float forceLimit, int acceleration )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	if ( PxD6Joint* d6 = d6_of( id, &scene ) )
 	{
@@ -4553,7 +4643,7 @@ UA3_API void ua3_d6_set_drive( uint64_t id, int index, float stiffness, float da
 
 UA3_API void ua3_d6_set_drive_target( uint64_t id, ua3_vec3 positionIn, ua3_quat rotationIn, ua3_vec3 linearIn, ua3_vec3 angularIn )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	if ( PxD6Joint* d6 = d6_of( id, &scene ) )
 	{
@@ -4569,7 +4659,7 @@ UA3_API void ua3_d6_twist( uint64_t id, float* angle, float* velocity )
 {
 	*angle = 0.0f;
 	*velocity = 0.0f;
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	PxD6Joint* d6 = d6_of( id, &scene );
 	if ( d6 == nullptr )
@@ -4597,7 +4687,7 @@ UA3_API void ua3_d6_twist( uint64_t id, float* angle, float* velocity )
 
 UA3_API void ua3_distance_set( uint64_t id, float minDistance, float maxDistance, float tolerance, float stiffness, float damping )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxScene* scene = nullptr;
 	PxJoint* joint = joint_of( id, &scene );
 	PxDistanceJoint* distance = joint != nullptr ? joint->is<PxDistanceJoint>() : nullptr;
@@ -4653,7 +4743,8 @@ UA3_API uint64_t ua3_vehicle_create( uint64_t body, int wheels )
 	{
 		return 0;
 	}
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return 0;
 	PxRigidDynamic* actor = dynamic_of( body );
 	World* world = actor != nullptr ? world_of_actor( actor ) : nullptr;
 	if ( world == nullptr )
@@ -4700,7 +4791,8 @@ UA3_API uint64_t ua3_vehicle_create( uint64_t body, int wheels )
 
 UA3_API void ua3_vehicle_destroy( uint64_t id )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	if ( Vehicle* v = vehicle_of( id ) )
 	{
 		SceneWriteGuard sceneLock( v->world != nullptr ? v->world->scene : nullptr );
@@ -4712,7 +4804,7 @@ UA3_API void ua3_vehicle_destroy( uint64_t id )
 // expansion speed.
 UA3_API void ua3_vehicle_configure( uint64_t id, const ua3_wheel_def* wheels, int count, float threshold, int below, int above, int expansionLimited )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Vehicle* v = vehicle_of( id );
 	if ( v == nullptr || static_cast<PxU32>( count ) != v->wheels )
 	{
@@ -4776,7 +4868,7 @@ UA3_API void ua3_vehicle_configure( uint64_t id, const ua3_wheel_def* wheels, in
 
 UA3_API void ua3_vehicle_inputs( uint64_t id, int index, float motorTorque, float brakeTorque, float steer )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Vehicle* v = vehicle_of( id );
 	if ( v == nullptr || index < 0 || static_cast<PxU32>( index ) >= v->wheels )
 	{
@@ -4794,7 +4886,7 @@ UA3_API void ua3_vehicle_inputs( uint64_t id, int index, float motorTorque, floa
 
 UA3_API void ua3_vehicle_set_wheel_speed( uint64_t id, int index, float omega )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Vehicle* v = vehicle_of( id );
 	if ( v != nullptr && index >= 0 && static_cast<PxU32>( index ) < v->wheels )
 	{
@@ -4807,7 +4899,7 @@ UA3_API void ua3_vehicle_set_wheel_speed( uint64_t id, int index, float omega )
 UA3_API int ua3_vehicle_state( uint64_t id, int index, ua3_wheel_state* state )
 {
 	std::memset( state, 0, sizeof( *state ) );
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Vehicle* v = vehicle_of( id );
 	if ( v == nullptr || index < 0 || static_cast<PxU32>( index ) >= v->wheels )
 	{
@@ -4862,7 +4954,7 @@ UA3_API void ua3_body_freeze_inertia( uint64_t id, int locks )
 	{
 		return;
 	}
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	PxRigidDynamic* body = dynamic_of( id );
 	if ( body == nullptr )
 	{
@@ -4916,7 +5008,8 @@ struct ua3_cct_def
 UA3_API uint64_t ua3_cct_create( uint32_t id, const ua3_cct_def* def )
 {
 	if ( def == nullptr ) return 0;
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return 0;
 	World* world = world_of( id );
 	if ( world == nullptr )
 	{
@@ -4977,7 +5070,8 @@ UA3_API uint64_t ua3_cct_create( uint32_t id, const ua3_cct_def* def )
 
 UA3_API void ua3_cct_destroy( uint64_t id )
 {
-	std::unique_lock<SharedMutex> stateLock( s_stateMutex );
+	StateUniqueGuard stateLock;
+	if ( !stateLock ) return;
 	Character* c = character_of( id );
 	if ( c != nullptr )
 	{
@@ -4988,14 +5082,14 @@ UA3_API void ua3_cct_destroy( uint64_t id )
 
 UA3_API uint64_t ua3_cct_shape( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Character* c = character_of( id );
 	return c != nullptr ? pack( c->shape ) : 0;
 }
 
 UA3_API void ua3_cct_set_filter( uint64_t id, uint64_t categoryBits, uint64_t maskBits, int detectCollisions, int layerFlags, int layerPriority )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Character* c = character_of( id );
 	if ( c == nullptr )
 	{
@@ -5018,7 +5112,7 @@ UA3_API void ua3_cct_set_filter( uint64_t id, uint64_t categoryBits, uint64_t ma
 // The capsule's dimensions and walking settings (PhysX keeps the centre where it is).
 UA3_API void ua3_cct_configure( uint64_t id, float radius, float height, float contactOffset, float stepOffset, float slopeLimit )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Character* c = character_of( id );
 	if ( c == nullptr )
 	{
@@ -5041,7 +5135,7 @@ UA3_API void ua3_cct_configure( uint64_t id, float radius, float height, float c
 
 UA3_API void ua3_cct_set_position( uint64_t id, ua3_vec3 positionIn )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Character* c = character_of( id );
 	if ( c != nullptr )
 	{
@@ -5053,7 +5147,7 @@ UA3_API void ua3_cct_set_position( uint64_t id, ua3_vec3 positionIn )
 
 UA3_API ua3_vec3 ua3_cct_position( uint64_t id )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Character* c = character_of( id );
 	if ( c == nullptr )
 	{
@@ -5068,7 +5162,7 @@ UA3_API ua3_vec3 ua3_cct_position( uint64_t id )
 // CollisionFlags) and keeps the touched shapes for ua3_cct_hits.
 UA3_API int ua3_cct_move( uint64_t id, ua3_vec3 displacementIn, float minDistance, float elapsedTime, int overlapRecovery )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Character* c = character_of( id );
 	if ( c == nullptr )
 	{
@@ -5093,7 +5187,7 @@ UA3_API int ua3_cct_move( uint64_t id, ua3_vec3 displacementIn, float minDistanc
 
 UA3_API int ua3_cct_hits( uint64_t id, ua3_cct_hit* out, int capacity )
 {
-	std::shared_lock<SharedMutex> stateLock( s_stateMutex );
+	StateSharedGuard stateLock;
 	Character* c = character_of( id );
 	if ( c == nullptr )
 	{

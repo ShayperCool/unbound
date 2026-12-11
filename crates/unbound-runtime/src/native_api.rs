@@ -635,7 +635,10 @@ fn log_ffi_panic(name: &'static str, payload: &(dyn std::any::Any + Send)) {
     }))
     .is_err()
     {
-        eprintln!("FFI panic caught in `{name}`: {message}");
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("FFI panic caught in `{name}`: {message}\n"),
+        );
     }
 }
 
@@ -684,21 +687,32 @@ fn reported(
     error: *mut NativeBuffer,
     f: impl FnOnce() -> anyhow::Result<i32>,
 ) -> i32 {
-    let message = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(Ok(value)) => return value,
-        Ok(Err(e)) => format!("{e:#}"),
-        Err(payload) => {
-            log_ffi_panic(name, payload.as_ref());
-            format!(
-                "native `{name}` panicked: {}",
-                panic_payload_message(payload.as_ref())
-            )
+    ffi_guard!(
+        name,
+        {
+            if !error.is_null() {
+                unsafe { *error = NativeBuffer::empty() };
+            }
+            -1
+        },
+        {
+            let message = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                Ok(Ok(value)) => return value,
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(payload) => {
+                    log_ffi_panic(name, payload.as_ref());
+                    format!(
+                        "native `{name}` panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    )
+                }
+            };
+            if !error.is_null() {
+                unsafe { *error = NativeBuffer::from_vec(message.into_bytes()) };
+            }
+            -1
         }
-    };
-    if !error.is_null() {
-        unsafe { *error = NativeBuffer::from_vec(message.into_bytes()) };
-    }
-    -1
+    )
 }
 
 extern "C" fn gi_update(
@@ -1365,31 +1379,40 @@ extern "C" fn call(
     request_length: i32,
     out: *mut NativeBuffer,
 ) -> i32 {
-    ffi_guard!("call", 1, {
-        let method = unsafe { text(method, method_length) };
-        let request = unsafe { text(request, request_length) };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state::dispatch(method, request)
-        }));
-        let (status, body) = match result {
-            Ok(Ok(body)) => (0, body),
-            Ok(Err(error)) => (1, format!("{error:#}")),
-            Err(payload) => {
-                log_ffi_panic("call", payload.as_ref());
-                (
-                    1,
-                    format!(
-                        "native `{method}` panicked: {}",
-                        panic_payload_message(payload.as_ref())
-                    ),
-                )
+    ffi_guard!(
+        "call",
+        {
+            if !out.is_null() {
+                unsafe { *out = NativeBuffer::empty() };
             }
-        };
-        if !out.is_null() {
-            unsafe { *out = NativeBuffer::from_vec(body.into_bytes()) };
+            1
+        },
+        {
+            let method = unsafe { text(method, method_length) };
+            let request = unsafe { text(request, request_length) };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state::dispatch(method, request)
+            }));
+            let (status, body) = match result {
+                Ok(Ok(body)) => (0, body),
+                Ok(Err(error)) => (1, format!("{error:#}")),
+                Err(payload) => {
+                    log_ffi_panic("call", payload.as_ref());
+                    (
+                        1,
+                        format!(
+                            "native `{method}` panicked: {}",
+                            panic_payload_message(payload.as_ref())
+                        ),
+                    )
+                }
+            };
+            if !out.is_null() {
+                unsafe { *out = NativeBuffer::from_vec(body.into_bytes()) };
+            }
+            status
         }
-        status
-    })
+    )
 }
 
 extern "C" fn free_buffer(buffer: NativeBuffer) {
@@ -1407,30 +1430,40 @@ extern "C" fn free_buffer(buffer: NativeBuffer) {
 }
 
 extern "C" fn load_documents(key: *const u8, length: i32, out: *mut NativeBuffer) -> i32 {
-    ffi_guard!("load_documents", 1, {
-        let key = unsafe { text(key, length) };
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state::load_documents(key)));
-        let (status, bytes) = match result {
-            Ok(Ok(bytes)) => (0, bytes),
-            Ok(Err(error)) => (1, format!("{error:#}").into_bytes()),
-            Err(payload) => {
-                log_ffi_panic("load_documents", payload.as_ref());
-                (
-                    1,
-                    format!(
-                        "loading documents panicked: {}",
-                        panic_payload_message(payload.as_ref())
-                    )
-                    .into_bytes(),
-                )
+    ffi_guard!(
+        "load_documents",
+        {
+            if !out.is_null() {
+                unsafe { *out = NativeBuffer::empty() };
             }
-        };
-        if !out.is_null() {
-            unsafe { *out = NativeBuffer::from_vec(bytes) };
+            1
+        },
+        {
+            let key = unsafe { text(key, length) };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state::load_documents(key)
+            }));
+            let (status, bytes) = match result {
+                Ok(Ok(bytes)) => (0, bytes),
+                Ok(Err(error)) => (1, format!("{error:#}").into_bytes()),
+                Err(payload) => {
+                    log_ffi_panic("load_documents", payload.as_ref());
+                    (
+                        1,
+                        format!(
+                            "loading documents panicked: {}",
+                            panic_payload_message(payload.as_ref())
+                        )
+                        .into_bytes(),
+                    )
+                }
+            };
+            if !out.is_null() {
+                unsafe { *out = NativeBuffer::from_vec(bytes) };
+            }
+            status
         }
-        status
-    })
+    )
 }
 
 const SUBMIT_FLAG_HAS_PIPELINE_TAG: u32 = 1 << 0;
@@ -1739,32 +1772,41 @@ extern "C" fn generate_texture(
         }
         1
     };
-    ffi_guard!("generate_texture", 1, {
-        if plain_texture(handle, "generate_texture").is_none() {
-            return fail("no texture handle".into());
-        }
-        if texels.is_null() || texel_length < 0 || info.is_null() {
-            return fail("no texels".into());
-        }
-        let request = unsafe { text(request, length) };
-        let texels = unsafe { std::slice::from_raw_parts(texels, texel_length as usize) };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state::generate_texture(handle, request, texels)
-        })) {
-            Ok(Ok(imported)) => {
-                unsafe { *info = imported };
-                0
+    ffi_guard!(
+        "generate_texture",
+        {
+            if !error.is_null() {
+                unsafe { *error = NativeBuffer::empty() };
             }
-            Ok(Err(e)) => fail(format!("{e:#}")),
-            Err(payload) => {
-                log_ffi_panic("generate_texture", payload.as_ref());
-                fail(format!(
-                    "the texture generation panicked: {}",
-                    panic_payload_message(payload.as_ref())
-                ))
+            1
+        },
+        {
+            if plain_texture(handle, "generate_texture").is_none() {
+                return fail("no texture handle".into());
+            }
+            if texels.is_null() || texel_length < 0 || info.is_null() {
+                return fail("no texels".into());
+            }
+            let request = unsafe { text(request, length) };
+            let texels = unsafe { std::slice::from_raw_parts(texels, texel_length as usize) };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state::generate_texture(handle, request, texels)
+            })) {
+                Ok(Ok(imported)) => {
+                    unsafe { *info = imported };
+                    0
+                }
+                Ok(Err(e)) => fail(format!("{e:#}")),
+                Err(payload) => {
+                    log_ffi_panic("generate_texture", payload.as_ref());
+                    fail(format!(
+                        "the texture generation panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    ))
+                }
             }
         }
-    })
+    )
 }
 
 extern "C" fn release_texture(handle: u64) {
@@ -2287,23 +2329,32 @@ extern "C" fn external_texture(
     info: *const ExternalTextureInfo,
     out: *mut NativeBuffer,
 ) -> i32 {
-    ffi_guard!("external_texture", 1, {
-        let result = handle::plain(texture, "external_texture").and_then(|texture| {
-            // SAFETY: managed passes one initialized packet for the duration of this call.
-            let info = unsafe { info.as_ref() }.ok_or("external texture metadata is null")?;
-            info.validate()?;
-            state::backend().external_texture(texture, native, info)
-        });
-        match result {
-            Ok(()) => 0,
-            Err(error) => {
-                if !out.is_null() {
-                    unsafe { *out = NativeBuffer::from_vec(error.into_bytes()) };
+    ffi_guard!(
+        "external_texture",
+        {
+            if !out.is_null() {
+                unsafe { *out = NativeBuffer::empty() };
+            }
+            1
+        },
+        {
+            let result = handle::plain(texture, "external_texture").and_then(|texture| {
+                // SAFETY: managed passes one initialized packet for the duration of this call.
+                let info = unsafe { info.as_ref() }.ok_or("external texture metadata is null")?;
+                info.validate()?;
+                state::backend().external_texture(texture, native, info)
+            });
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    if !out.is_null() {
+                        unsafe { *out = NativeBuffer::from_vec(error.into_bytes()) };
+                    }
+                    1
                 }
-                1
             }
         }
-    })
+    )
 }
 
 extern "C" fn jobs_api() -> *const c_void {

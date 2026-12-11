@@ -491,5 +491,114 @@ namespace UnityEngine.Tests
             Assert.NotEmpty(m_Pairs);
             foreach (var pair in m_Pairs) Assert.Equal(physics, pair.Scene);
         }
+
+        [Fact]
+        public void ContactModifyGetFaceIndexDoesNotDeadlockUnderConcurrentWriterContention()
+        {
+            var scene = SceneManager.CreateScene("ContactModifyReentrant" + s_Lane++, new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+            m_Scenes.Add(scene);
+            var previous = SceneManager.GetActiveScene();
+            SceneManager.SetActiveScene(scene);
+            GameObject box;
+            try
+            {
+                Box(Vector3.zero, new Vector3(10f, 1f, 10f), body: false);
+                box = Box(new Vector3(0f, 1f, 0f), Vector3.one, body: true);
+                box.GetComponent<BoxCollider>().hasModifiableContacts = true;
+            }
+            finally { SceneManager.SetActiveScene(previous); }
+
+            var physics = scene.GetPhysicsScene();
+            int faceIndexCalls = 0;
+            Action<PhysicsScene, NativeArray<ModifiableContactPair>> reentrantHandler = (s, pairs) =>
+            {
+                if (s != physics) return;
+                foreach (var pair in pairs)
+                {
+                    if (pair.contactCount > 0)
+                    {
+                        _ = pair.GetFaceIndex(0);
+                        _ = pair.bodyVelocity;
+                        System.Threading.Interlocked.Increment(ref faceIndexCalls);
+                    }
+                }
+            };
+
+            var sceneDef = new Unbound.Box3D.B3.SceneDef
+            {
+                SolverType = 0,
+                FrictionType = 0,
+                ContactPairsMode = 0,
+                EnableEnhancedDeterminism = 0,
+                EnablePcm = 1,
+                ImprovedPatchFriction = 0,
+                CcdDiscreteDynamicTargets = 0,
+                DeferIdleScene = 0,
+            };
+            uint contenderWorld = Unbound.Box3D.B3.ua3_world_create(new Vector3(0f, -9.81f, 0f), 2f, 0f, 1, in sceneDef);
+            Assert.NotEqual(0u, contenderWorld);
+
+            var stop = new System.Threading.CancellationTokenSource();
+            var exceptions = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            var writerThread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    var bodyDef = new Unbound.Box3D.B3.BodyDef
+                    {
+                        Type = (int)Unbound.Box3D.B3.BodyType.Static,
+                        Position = Vector3.zero,
+                        Rotation = Quaternion.identity,
+                        GravityScale = 1f,
+                        EnableSleep = 1,
+                        IsAwake = 1,
+                    };
+                    var shapeDef = new Unbound.Box3D.B3.ShapeDef
+                    {
+                        Density = 1f,
+                        Friction = 0.6f,
+                        StaticFriction = 0.6f,
+                        Restitution = 0f,
+                        CategoryBits = 1UL,
+                        MaskBits = 1UL,
+                    };
+                    while (!stop.IsCancellationRequested)
+                    {
+                        ulong b = Unbound.Box3D.B3.ua3_body_create(contenderWorld, in bodyDef);
+                        if (b != 0)
+                        {
+                            ulong sh = Unbound.Box3D.B3.ua3_shape_box(b, in shapeDef, Vector3.zero, Quaternion.identity, Vector3.one);
+                            if (sh != 0) Unbound.Box3D.B3.ua3_shape_destroy(sh, 0);
+                            Unbound.Box3D.B3.ua3_body_destroy(b);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    exceptions.Enqueue(ex);
+                }
+            });
+
+            Physics.ContactModifyEvent += reentrantHandler;
+            writerThread.Start();
+            try
+            {
+                for (int i = 0; i < 30; i++)
+                {
+                    physics.Simulate(Dt);
+                }
+            }
+            finally
+            {
+                stop.Cancel();
+                writerThread.Join();
+                Physics.ContactModifyEvent -= reentrantHandler;
+                Unbound.Box3D.B3.ua3_world_destroy(contenderWorld);
+                stop.Dispose();
+            }
+
+            Assert.Empty(exceptions);
+            Assert.True(faceIndexCalls > 0, "ContactModifyEvent should have invoked GetFaceIndex during simulation");
+        }
     }
 }

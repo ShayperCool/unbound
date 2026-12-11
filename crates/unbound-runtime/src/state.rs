@@ -26,7 +26,7 @@ type Locator = Box<dyn Fn(Guid) -> Option<PathBuf> + Send + Sync>;
 #[inline(never)]
 fn warn_poisoned_lock() {
     static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
+    if !WARNED.load(Ordering::Relaxed) && !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             target: "unbound_runtime",
             "recovering from a poisoned RuntimeState lock after an earlier panic"

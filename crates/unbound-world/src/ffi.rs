@@ -1219,7 +1219,7 @@ extern "C" fn rw_draw_table_cull_and_emit_shadow_split(
         "rw_draw_table_cull_and_emit_shadow_split",
         {
             if !out_result.is_null() {
-                unsafe { *out_result = std::mem::zeroed() };
+                unsafe { *out_result = NativeShadowEmitResult::default() };
             }
         },
         {
@@ -1247,7 +1247,7 @@ extern "C" fn rw_draw_table_collect_and_emit_visible(
         "rw_draw_table_collect_and_emit_visible",
         {
             if !out_result.is_null() {
-                unsafe { *out_result = std::mem::zeroed() };
+                unsafe { *out_result = NativeShadowEmitResult::default() };
             }
         },
         {
@@ -1280,7 +1280,7 @@ extern "C" fn rw_draw_table_sort_and_emit_mixed(
         "rw_draw_table_sort_and_emit_mixed",
         {
             if !out_result.is_null() {
-                unsafe { *out_result = std::mem::zeroed() };
+                unsafe { *out_result = NativeShadowEmitResult::default() };
             }
         },
         {
