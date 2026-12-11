@@ -55,13 +55,13 @@ pub fn show_menu_bar(
         .frame(
             egui::Frame::NONE
                 .fill(bar_fill)
-                .stroke(Stroke::new(1.0, theme.border))
                 .inner_margin(Margin::symmetric(8, 0)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 widgets::icon_widget(ui, 18., IconKind::Brand, theme.sem_prefab);
+                ui.add_space(6.);
                 ui.label(crate::theme::heading("Unbound"));
                 ui.add_space(6.);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -798,7 +798,6 @@ pub fn show_toolbar(
         .frame(
             egui::Frame::NONE
                 .fill(bar_fill)
-                .stroke(Stroke::new(1.0, theme.border))
                 .inner_margin(Margin::symmetric(10, 0)),
         )
         .show(ui, |ui| {
@@ -809,7 +808,7 @@ pub fn show_toolbar(
                 ui.spacing_mut().item_spacing.x = 8.0;
 
                 // Segmented Tool Group
-                segmented_pill(ui, &theme, |ui| {
+                toolbar_group(ui, |ui| {
                     let tools = [
                         (EditorTool::View, IconKind::ViewTool, "View Tool (Q)"),
                         (EditorTool::Move, IconKind::MoveTool, "Move Tool (W)"),
@@ -840,7 +839,7 @@ pub fn show_toolbar(
                 });
 
                 // Segmented Pivot Mode & Coordinate Space
-                segmented_pill(ui, &theme, |ui| {
+                toolbar_group(ui, |ui| {
                     if widgets::toolbar_label(
                         ui,
                         &theme,
@@ -893,30 +892,25 @@ pub fn show_toolbar(
                         .preset
                         .map(ThemePreset::display_name)
                         .unwrap_or("Custom");
-                    egui::ComboBox::from_id_salt("toolbar_theme_switcher")
-                        .selected_text(
-                            RichText::new(active_theme_name)
-                                .size(11.0)
-                                .color(theme.text),
-                        )
-                        .width(72.0)
-                        .show_ui(ui, |ui| {
-                            for preset in ThemePreset::ALL {
-                                let selected = state.theme.preset == Some(preset);
-                                if ui
-                                    .selectable_label(selected, preset.display_name())
-                                    .clicked()
-                                {
-                                    state.set_theme_preset(preset);
-                                }
+                    widgets::toolbar_menu(ui, &theme, None, active_theme_name, true, |ui| {
+                        for preset in ThemePreset::ALL {
+                            let selected = state.theme.preset == Some(preset);
+                            if ui
+                                .selectable_label(selected, preset.display_name())
+                                .clicked()
+                            {
+                                state.set_theme_preset(preset);
                             }
-                        });
+                        }
+                    });
 
                     // Layout preset dropdown
-                    ui.menu_button(
-                        RichText::new(layout.active_preset.display_name())
-                            .size(11.0)
-                            .color(theme.text),
+                    widgets::toolbar_menu(
+                        ui,
+                        &theme,
+                        (full_rect.width() > 900.).then_some(IconKind::Layout),
+                        layout.active_preset.display_name(),
+                        true,
                         |ui| {
                             ui.set_min_width(140.0);
                             for preset in LayoutPreset::ALL {
@@ -941,29 +935,14 @@ pub fn show_toolbar(
 
                     // Quick Search trigger button
                     let cmd = shortcuts::cmd_label();
-                    let search_btn = egui::Frame::NONE
-                        .fill(theme.input)
-                        .stroke(Stroke::new(1.0, theme.border))
-                        .corner_radius(theme.small_radius())
-                        .inner_margin(Margin::symmetric(8, 1))
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(100., 22.),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    widgets::icon_widget(ui, 12.0, IconKind::Search, theme.text_3);
-                                    ui.label(
-                                        RichText::new(format!("Search  {cmd}+K"))
-                                            .size(11.0)
-                                            .color(theme.text_3),
-                                    );
-                                },
-                            );
-                        })
-                        .response
-                        .interact(Sense::click())
-                        .on_hover_text("Open Quick Search");
+                    let search_btn = widgets::toolbar_label(
+                        ui,
+                        &theme,
+                        false,
+                        Some(IconKind::Search),
+                        &format!("Search   {cmd} K"),
+                        "Open Quick Search",
+                    );
                     if search_btn.clicked() {
                         state.quick_search_open = true;
                         state.quick_search_selected_idx = 0;
@@ -980,7 +959,7 @@ pub fn show_toolbar(
                     .max_rect(center_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            segmented_pill(&mut center_ui, &theme, |ui| {
+            toolbar_group(&mut center_ui, |ui| {
                 let cmd = shortcuts::cmd_label();
                 if widgets::toolbar_icon_btn(
                     ui,
@@ -1054,8 +1033,8 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
         .exact_size(24.0)
         .frame(
             egui::Frame::NONE
-                .fill(theme.chrome)
-                .stroke(Stroke::new(1.0, theme.border))
+                .fill(theme.panel)
+                .stroke(Stroke::new(1.0, theme.bg))
                 .inner_margin(Margin::symmetric(8, 0)),
         )
         .show(ui, |ui| {
@@ -1172,7 +1151,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────────────────────
 
-fn segmented_pill(ui: &mut Ui, _theme: &Theme, content: impl FnOnce(&mut Ui)) {
+fn toolbar_group(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .corner_radius(CornerRadius::same(4))
         .show(ui, |ui| {

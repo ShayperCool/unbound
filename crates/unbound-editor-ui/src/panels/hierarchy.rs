@@ -107,31 +107,19 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel_alt)
-                .stroke(Stroke::new(1.0, theme.border))
-                .inner_margin(Margin::symmetric(6, 3)),
+                .inner_margin(Margin::symmetric(8, 3)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let default_parent = state.active_selection_id.clone();
-                ui.menu_button(
-                    egui::RichText::new("+")
-                        .size(13.0)
-                        .strong()
-                        .color(theme.text),
-                    |ui| {
-                        show_create_menu(ui, default_parent.as_deref(), None, &mut actions);
-                    },
-                )
+                widgets::icon_menu(ui, &theme, widgets::IconKind::Plus, "Create", false, |ui| {
+                    show_create_menu(ui, default_parent.as_deref(), None, &mut actions);
+                })
                 .response
                 .on_hover_text("Create GameObject");
 
-                widgets::search_field(
-                    ui,
-                    &theme,
-                    &mut state.hierarchy_search,
-                    "Search Hierarchy...",
-                );
+                widgets::search_field(ui, &theme, &mut state.hierarchy_search, "Search Hierarchy");
             });
         });
 

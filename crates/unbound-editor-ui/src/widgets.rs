@@ -34,9 +34,9 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
         });
     let side = rect.width().min(rect.height());
     let pixels = side * ctx.pixels_per_point();
-    let level = if pixels <= 18. {
+    let level = if (pixels - 16.).abs() < 0.1 {
         0
-    } else if pixels <= 36. {
+    } else if pixels <= 32. {
         1
     } else {
         2
@@ -46,7 +46,16 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
     let atlas = vec2(ATLAS_SIZE[0] as f32, ATLAS_SIZE[1] as f32);
     let start = vec2(x as f32, y as f32);
     let uv = Rect::from_min_size((start / atlas).to_pos2(), vec2(size, size) / atlas);
-    let dest = Rect::from_center_size(rect.center(), vec2(side, side));
+    // Avoid a second blur from sampling half a texel off the device-pixel grid.
+    let ppp = ctx.pixels_per_point();
+    let origin = rect.center() - vec2(side, side) * 0.5;
+    let dest = Rect::from_min_size(
+        pos2(
+            (origin.x * ppp).round() / ppp,
+            (origin.y * ppp).round() / ppp,
+        ),
+        vec2(side, side),
+    );
     painter.image(texture, dest, uv, color);
 }
 
@@ -149,6 +158,11 @@ pub fn toolbar_icon_btn(
             theme.selected_strong
         } else if resp.hovered() {
             theme.hover
+        } else if matches!(
+            icon,
+            IconKind::Speaker | IconKind::Grid | IconKind::Light | IconKind::Refresh
+        ) {
+            Color32::TRANSPARENT
         } else {
             theme.elevated
         };
@@ -162,6 +176,61 @@ pub fn toolbar_icon_btn(
         paint_icon(ui.painter(), icon_rect, icon, fg);
     }
     resp.on_hover_text(tooltip)
+}
+
+pub fn combo_arrow(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _: bool) {
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(12., 12.)),
+        IconKind::ChevronDown,
+        visuals.fg_stroke.color,
+    );
+}
+
+/// Toolbar menus share the same height and trailing chevron as icon-only menus.
+pub fn toolbar_menu(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Option<IconKind>,
+    label: &str,
+    raised: bool,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let text =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), theme.text);
+    let leading = if icon.is_some() { 22. } else { 0. };
+    let (rect, r) =
+        ui.allocate_exact_size(vec2(leading + text.size().x + 34., 25.), Sense::click());
+    let pop = egui::Popup::menu(&r);
+    if raised || r.hovered() || pop.is_open() {
+        ui.painter().rect_filled(
+            rect,
+            theme.small_radius(),
+            if r.hovered() || pop.is_open() {
+                theme.hover
+            } else {
+                theme.elevated
+            },
+        );
+    }
+    if let Some(icon) = icon {
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(rect.left_center() + vec2(15., 0.), vec2(16., 16.)),
+            icon,
+            theme.text,
+        );
+    }
+    let pos = rect.left_center() + vec2(8. + leading, -text.size().y * 0.5);
+    ui.painter().galley(pos, text, theme.text);
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.right_center() - vec2(13., 0.), vec2(12., 12.)),
+        IconKind::ChevronDown,
+        theme.text_2,
+    );
+    pop.show(contents);
 }
 
 pub fn icon_menu(
@@ -325,7 +394,7 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
         egui::TextEdit::singleline(text)
             .font(FontId::proportional(12.))
             .margin(egui::Margin::ZERO)
-            .vertical_align(egui::Align::Center)
+            .align(Align2::LEFT_CENTER)
             .frame(egui::Frame::NONE)
             .desired_width(edit.width())
             .min_size(edit.size())
@@ -487,6 +556,7 @@ pub fn axis_drag_f32_styled(
         egui::DragValue::new(value)
             .speed(speed)
             .max_decimals(3)
+            .custom_formatter(|v, _| format!("{}", (v * 1000.).round() / 1000. + 0.))
             .min_size(vec2(
                 field_rect.width().max(1.0),
                 field_rect.height().max(1.0),

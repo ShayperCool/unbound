@@ -600,6 +600,7 @@ pub fn draw_serialized_prop(
             widgets::property_row(ui, theme, &label, overridden, |ui| {
                 let val_w = ui.available_width().max(60.0);
                 egui::ComboBox::from_id_salt(("prop_enum", target.id_key(), &prop.property_path))
+                    .icon(widgets::combo_arrow)
                     .selected_text(&cur_name)
                     .width(val_w)
                     .truncate()

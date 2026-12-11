@@ -20,23 +20,22 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     // 1. Official Unity 6000.0 Scene View Control Bar
     egui::Frame::NONE
         .fill(theme.panel_alt)
-        .stroke(Stroke::new(1.0, theme.border))
-        .inner_margin(Margin::symmetric(8, 3))
+        .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.y = 0.;
 
                 // Draw Mode dropdown
                 let prev_shading = state.scene_shading;
-                egui::ComboBox::from_id_salt("scene_shading_combo")
-                    .selected_text(
-                        RichText::new(state.scene_shading.display_name())
-                            .size(11.0)
-                            .color(theme.text),
-                    )
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
+                widgets::toolbar_menu(
+                    ui,
+                    &theme,
+                    Some(IconKind::Material),
+                    state.scene_shading.display_name(),
+                    false,
+                    |ui| {
                         for mode in [
                             SceneShadingMode::Shaded,
                             SceneShadingMode::Wireframe,
@@ -48,7 +47,8 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 mode.display_name(),
                             );
                         }
-                    });
+                    },
+                );
                 if state.scene_shading != prev_shading {
                     bridge.mutate(
                         "editor_camera_set",
@@ -521,8 +521,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     // 1. Official Unity 6000.0 Game View Control Bar
     egui::Frame::NONE
         .fill(theme.panel_alt)
-        .stroke(Stroke::new(1.0, theme.border))
-        .inner_margin(Margin::symmetric(8, 3))
+        .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {
@@ -531,6 +530,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 // Display 1..8 dropdown
                 let prev_display = state.game_display;
                 egui::ComboBox::from_id_salt("game_display_combo")
+                    .icon(widgets::combo_arrow)
                     .selected_text(
                         RichText::new(format!("Display {}", state.game_display + 1))
                             .size(11.0)
@@ -559,6 +559,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
                 // Aspect / Resolution dropdown
                 egui::ComboBox::from_id_salt("game_aspect_combo")
+                    .icon(widgets::combo_arrow)
                     .selected_text(
                         RichText::new(state.game_aspect.display_name())
                             .size(11.0)
@@ -640,6 +641,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     }
 
                     egui::ComboBox::from_id_salt("game_play_focus_combo")
+                        .icon(widgets::combo_arrow)
                         .selected_text(
                             RichText::new(state.game_play_mode.display_name())
                                 .size(11.0)

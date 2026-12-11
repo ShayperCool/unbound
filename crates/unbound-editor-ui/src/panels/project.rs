@@ -270,23 +270,16 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel_alt)
-                .stroke(Stroke::new(1.0, theme.border))
-                .inner_margin(Margin::symmetric(6, 3)),
+                .inner_margin(Margin::symmetric(8, 3)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
 
                 // Create `+` menu
-                ui.menu_button(
-                    egui::RichText::new("+")
-                        .size(13.0)
-                        .strong()
-                        .color(theme.text),
-                    |ui| {
-                        show_create_asset_menu(ui, &create_target_folder, &mut actions);
-                    },
-                )
+                widgets::icon_menu(ui, &theme, widgets::IconKind::Plus, "Create", true, |ui| {
+                    show_create_asset_menu(ui, &create_target_folder, &mut actions);
+                })
                 .response
                 .on_hover_text("Create Asset");
 
@@ -334,22 +327,16 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     } else {
                         state.project_type_filter.as_str()
                     };
-                    egui::ComboBox::from_id_salt(ui.scope_id().with("project_type_filter"))
-                        .width(82.0)
-                        .selected_text(
-                            egui::RichText::new(current_type_label)
-                                .size(11.0)
-                                .color(theme.text),
-                        )
-                        .show_ui(ui, |ui| {
-                            for &tf in TYPE_FILTERS {
-                                let stored = if tf == "All" { "" } else { tf };
-                                let selected = state.project_type_filter == stored;
-                                if ui.selectable_label(selected, tf).clicked() {
-                                    state.project_type_filter = stored.to_string();
-                                }
+                    let current_type_label = current_type_label.to_owned();
+                    widgets::toolbar_menu(ui, &theme, None, &current_type_label, false, |ui| {
+                        for &tf in TYPE_FILTERS {
+                            let stored = if tf == "All" { "" } else { tf };
+                            let selected = state.project_type_filter == stored;
+                            if ui.selectable_label(selected, tf).clicked() {
+                                state.project_type_filter = stored.to_string();
                             }
-                        });
+                        }
+                    });
 
                     // Remaining width on the left: clickable breadcrumbs
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -792,7 +779,7 @@ fn show_two_column_body(
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel)
-                .inner_margin(Margin::same(4)),
+                .inner_margin(Margin::symmetric(9, 8)),
         )
         .show(ui, |ui| {
             if state.project_create_modal.is_some() {
@@ -871,13 +858,13 @@ fn show_two_column_body(
                         let s = state.project_icon_size;
                         let gap = 4.0;
                         let avail_w = (ui.available_width() - 2.0).max(48.0);
-                        let base_tile_w = (s + TILE_PAD * 2.0 + 8.0).clamp(52.0, avail_w);
+                        let base_tile_w = (s + 36.).clamp(48.0, avail_w);
                         let cols =
                             (((avail_w + gap) / (base_tile_w + gap)).floor() as usize).max(1);
                         let max_col_w =
                             (avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
                         let tile_w = base_tile_w.min(max_col_w).max(40.0);
-                        let tile_h = (s * 0.90).max(24.0) + TILE_LABEL_H + TILE_PAD * 2.0;
+                        let tile_h = (s * 0.90).max(24.0) + TILE_LABEL_H + TILE_PAD * 2.0 + 8.;
                         let sel_path = state.selected_asset_path.as_deref();
 
                         ui.spacing_mut().item_spacing = vec2(gap, gap);
@@ -2196,7 +2183,9 @@ fn paint_dense_tile(
 
         // Tight icon box (~74% of tile height) with compact padding.
         let icon_area_h = (rect.height() - TILE_LABEL_H - TILE_PAD * 2.0).max(16.0);
-        let icon_side = icon_area_h.min(rect.width() - TILE_PAD * 2.0);
+        let icon_side = (icon_area_h - 8.)
+            .max(16.)
+            .min(rect.width() - TILE_PAD * 2.0);
         let icon_center = pos2(rect.center().x, rect.top() + TILE_PAD + icon_area_h * 0.5);
         let icon_rect = Rect::from_center_size(icon_center, vec2(icon_side, icon_side));
         paint_asset_icon(painter, icon_rect, icon_kind, theme);
@@ -2215,10 +2204,10 @@ fn paint_dense_tile(
         let truncated = truncate_single_line(
             painter,
             label_text,
-            FontId::proportional(10.5),
+            FontId::proportional(12.),
             label_rect.width().max(12.0),
         );
-        let galley = painter.layout_no_wrap(truncated, FontId::proportional(10.5), text_col);
+        let galley = painter.layout_no_wrap(truncated, FontId::proportional(12.), text_col);
         let tx = (label_rect.center().x - galley.size().x * 0.5).max(label_rect.left());
         let ty = label_rect.center().y - galley.size().y * 0.5;
         painter

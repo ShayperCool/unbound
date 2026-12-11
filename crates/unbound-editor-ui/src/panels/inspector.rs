@@ -282,6 +282,7 @@ fn show_gameobject_inspector(
                 let combo_w = ((inner_w - 86.0) * 0.5).floor().max(48.0);
                 ui.label(RichText::new("Tag").size(11.0).color(theme.text_2));
                 egui::ComboBox::from_id_salt(("insp_tag", &go_id))
+                    .icon(widgets::combo_arrow)
                     .selected_text(&node.tag)
                     .width(combo_w)
                     .truncate()
@@ -304,6 +305,7 @@ fn show_gameobject_inspector(
 
                 ui.label(RichText::new("Layer").size(11.0).color(theme.text_2));
                 egui::ComboBox::from_id_salt(("insp_layer", &go_id))
+                    .icon(widgets::combo_arrow)
                     .selected_text(&cur_layer_name)
                     .width(combo_w)
                     .truncate()

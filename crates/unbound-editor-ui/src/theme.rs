@@ -488,7 +488,7 @@ impl Theme {
 
     pub fn dock_style(&self, base: &Style) -> egui_dock::Style {
         let mut s = egui_dock::Style::from_egui(base);
-        s.main_surface_border_stroke = Stroke::new(1.0, self.border);
+        s.main_surface_border_stroke = Stroke::new(1.0, self.bg);
         s.dock_area_padding = Some(Margin::same(0));
 
         s.separator.width = 2.0;
