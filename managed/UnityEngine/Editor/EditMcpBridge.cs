@@ -481,6 +481,20 @@ namespace Unbound.Runtime
 
             if (candidates.Count == 0)
             {
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    var asmName = asm.GetName().Name ?? "";
+                    if (asmName.StartsWith("System", StringComparison.Ordinal)
+                        || asmName.StartsWith("Microsoft", StringComparison.Ordinal)
+                        || asmName == "mscorlib"
+                        || asmName == "netstandard")
+                        continue;
+                    Scan(asm);
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
                 // Case-insensitive fallback on short/full names.
                 void ScanCI(Assembly asm)
                 {
@@ -496,6 +510,19 @@ namespace Unbound.Runtime
                 }
                 ScanCI(typeof(GameObject).Assembly);
                 foreach (var asm in GameDomain.Assemblies()) ScanCI(asm);
+                if (candidates.Count == 0)
+                {
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        var asmName = asm.GetName().Name ?? "";
+                        if (asmName.StartsWith("System", StringComparison.Ordinal)
+                            || asmName.StartsWith("Microsoft", StringComparison.Ordinal)
+                            || asmName == "mscorlib"
+                            || asmName == "netstandard")
+                            continue;
+                        ScanCI(asm);
+                    }
+                }
             }
 
             var exactFull = candidates.FirstOrDefault(t => string.Equals(t.FullName, typeName, StringComparison.OrdinalIgnoreCase));
