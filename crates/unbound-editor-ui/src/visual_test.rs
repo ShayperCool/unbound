@@ -371,3 +371,82 @@ fn capture(
     )
     .unwrap();
 }
+
+#[test]
+fn custom_inspector_shares_native_field_geometry_and_event_target() {
+    for scale in [1, 2] {
+        let mut app = fixture();
+        let rects = |app: &mut EditorApp| {
+            frame(app, scale).textures_delta.clear();
+            let mut output = frame(app, scale);
+            output.textures_delta.clear();
+            ["Speed", "4.5", "Turn Speed", "12"].map(|text| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == text && t.pos.x > 1000. => {
+                            Some(Rect::from_min_size(t.pos, t.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {text}"))
+            })
+        };
+        let native = rects(&mut app);
+        app.state.inspected_custom_gui.insert(
+            "PlayerMovement".into(),
+            serde_json::from_value(json!({
+                "hasCustomEditor":true, "commands":[
+                    {"kind":"float","id":"run","label":"Speed","value":4.5},
+                    {"kind":"int","id":"turn","label":"Turn Speed","value":12}
+                ]
+            }))
+            .unwrap(),
+        );
+        let custom = rects(&mut app);
+        for (a, b) in native.iter().zip(custom) {
+            assert_eq!(a.left(), b.left());
+            assert_eq!(a.size(), b.size());
+            assert_eq!(a.top() - native[0].top(), b.top() - custom[0].top());
+        }
+        let cmds = &mut app
+            .state
+            .inspected_custom_gui
+            .get_mut("PlayerMovement")
+            .unwrap()
+            .commands;
+        cmds[0].kind = "toggle".into();
+        cmds[0].value = json!(false);
+        cmds[1].kind = "toggle".into();
+        cmds[1].enabled = false;
+        frame(&mut app, scale).textures_delta.clear();
+        for row in [3, 1] {
+            let pos = pos2(custom[1].left(), custom[row].center().y);
+            for pressed in [true, false] {
+                let mut raw = input(scale);
+                raw.events.extend([
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                app.ui_frame(raw).textures_delta.clear();
+            }
+            let req = std::iter::from_fn(|| app.bridge.pop_request()).find(|q| q.is_mutation);
+            if row == 3 {
+                assert!(req.is_none());
+            } else {
+                let req = req.unwrap();
+                assert_eq!(req.tool, "_editor_gui_inspector");
+                assert_eq!(
+                    req.arguments,
+                    json!({"targetId":"PlayerMovement","events":[{"controlId":"run","kind":"change","value":true}]})
+                );
+            }
+        }
+    }
+}

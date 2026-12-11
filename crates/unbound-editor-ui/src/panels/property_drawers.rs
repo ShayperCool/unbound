@@ -10,7 +10,7 @@ use crate::{
     theme::Theme,
     widgets::{self, IconKind},
 };
-use egui::{Color32, CornerRadius, FontId, Margin, RichText, Sense, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Margin, RichText, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -513,18 +513,19 @@ pub fn draw_serialized_prop(
                     && (0..=2).contains(&v)
                 {
                     const AXES: [&str; 3] = ["X-Axis", "Y-Axis", "Z-Axis"];
-                    egui::ComboBox::from_id_salt(("capsule_axis", target.id_key()))
-                        .icon(widgets::combo_arrow)
-                        .width(ui.available_width())
-                        .selected_text(crate::theme::field_text(AXES[v as usize], theme))
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            for (i, axis) in AXES.iter().enumerate() {
-                                if ui.selectable_value(&mut v, i as i64, *axis).changed() {
-                                    pending_commit = Some(json!(v));
-                                }
+                    widgets::field_combo(
+                        ui,
+                        theme,
+                        ("capsule_axis", target.id_key()),
+                        AXES[v as usize],
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, axis) in AXES.iter().enumerate() {
+                            if ui.selectable_value(&mut v, i as i64, *axis).changed() {
+                                pending_commit = Some(json!(v));
                             }
-                        });
+                        }
+                    });
                 } else if widgets::scalar_drag_i64(ui, theme, &mut v, 1.0).changed() {
                     pending_commit = Some(json!(v));
                 }
@@ -565,13 +566,7 @@ pub fn draw_serialized_prop(
             let mut committed = false;
 
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let val_w = ui.available_width().max(60.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut buf)
-                        .desired_width(val_w)
-                        .clip_text(true)
-                        .font(FontId::proportional(11.5)),
-                );
+                let resp = ui.add(widgets::field_edit(&mut buf));
                 has_focus = resp.has_focus();
                 if resp.lost_focus() || (has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
@@ -621,39 +616,39 @@ pub fn draw_serialized_prop(
 
             let options = enum_options_for_prop(prop);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let val_w = ui.available_width().max(60.0);
-                egui::ComboBox::from_id_salt(("prop_enum", target.id_key(), &prop.property_path))
-                    .icon(widgets::combo_arrow)
-                    .selected_text(crate::theme::field_text(&cur_name, theme))
-                    .width(val_w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        if !options.is_empty() {
-                            for (i, opt) in options.iter().enumerate() {
-                                let selected =
-                                    opt.eq_ignore_ascii_case(&cur_name) || i as i64 == cur_idx;
-                                if ui.selectable_label(selected, opt).clicked() {
-                                    pending_commit = Some(json!(opt));
-                                }
+                widgets::field_combo(
+                    ui,
+                    theme,
+                    ("prop_enum", target.id_key(), &prop.property_path),
+                    &cur_name,
+                )
+                .show_ui(ui, |ui| {
+                    if !options.is_empty() {
+                        for (i, opt) in options.iter().enumerate() {
+                            let selected =
+                                opt.eq_ignore_ascii_case(&cur_name) || i as i64 == cur_idx;
+                            if ui.selectable_label(selected, opt).clicked() {
+                                pending_commit = Some(json!(opt));
                             }
-                        } else {
-                            let mut idx_val = cur_int as i32;
-                            ui.label(
-                                RichText::new(format!("Current: {cur_name}"))
-                                    .size(10.5)
-                                    .color(theme.text_3),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Index").size(11.0).color(theme.text_2));
-                                if ui
-                                    .add(egui::DragValue::new(&mut idx_val).speed(1))
-                                    .changed()
-                                {
-                                    pending_commit = Some(json!(idx_val));
-                                }
-                            });
                         }
-                    });
+                    } else {
+                        let mut idx_val = cur_int as i32;
+                        ui.label(
+                            RichText::new(format!("Current: {cur_name}"))
+                                .size(10.5)
+                                .color(theme.text_3),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Index").size(11.0).color(theme.text_2));
+                            if ui
+                                .add(egui::DragValue::new(&mut idx_val).speed(1))
+                                .changed()
+                            {
+                                pending_commit = Some(json!(idx_val));
+                            }
+                        });
+                    }
+                });
             });
         }
         "Vector2" => {
@@ -913,16 +908,12 @@ pub fn draw_serialized_prop(
             let mut mask = prop.value.as_i64().unwrap_or(0) as i32;
             let summary = layer_mask_summary(mask, available_layers);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let val_w = ui.available_width().max(60.0);
-                egui::ComboBox::from_id_salt((
-                    "prop_layermask",
-                    target.id_key(),
-                    &prop.property_path,
-                ))
-                .icon(widgets::combo_arrow)
-                .selected_text(crate::theme::field_text(summary, theme))
-                .width(val_w)
-                .truncate()
+                widgets::field_combo(
+                    ui,
+                    theme,
+                    ("prop_layermask", target.id_key(), &prop.property_path),
+                    summary,
+                )
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(mask == 0, "Nothing").clicked() {
                         mask = 0;
@@ -1520,12 +1511,7 @@ fn draw_array_element_inline(
         }
         Value::String(s) => {
             let str_w = (ui.available_width() - 82.0).max(40.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(s)
-                    .desired_width(str_w)
-                    .clip_text(true)
-                    .font(FontId::proportional(11.0)),
-            );
+            let resp = ui.add(widgets::field_edit(s).desired_width(str_w));
             resp.lost_focus() || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         }
         Value::Null => {

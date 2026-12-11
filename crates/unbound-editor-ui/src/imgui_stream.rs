@@ -3,7 +3,7 @@
 //! with the active Unbound Editor theme.
 
 use crate::{
-    theme::Theme,
+    theme::{FIELD_FONT, FIELD_HEIGHT, LABEL_FONT, PROPERTY_PITCH, Theme},
     widgets::{self, IconKind},
 };
 use egui::{CornerRadius, FontId, RichText, Stroke, Ui};
@@ -84,16 +84,19 @@ pub fn render_gui_stream(
 ) -> Vec<GuiEvent> {
     let mut events = Vec::new();
     let mut idx = 0usize;
-    render_slice(
-        ui,
-        theme,
-        id_prefix,
-        cmds,
-        &mut idx,
-        None,
-        foldouts,
-        &mut events,
-    );
+    ui.push_id(id_prefix, |ui| {
+        ui.spacing_mut().item_spacing.y = PROPERTY_PITCH - FIELD_HEIGHT;
+        render_slice(
+            ui,
+            theme,
+            id_prefix,
+            cmds,
+            &mut idx,
+            None,
+            foldouts,
+            &mut events,
+        );
+    });
     events
 }
 
@@ -194,7 +197,7 @@ fn render_slice(
                     ui.add(
                         egui::Label::new(
                             RichText::new(&cmd.label)
-                                .size(11.5)
+                                .size(LABEL_FONT)
                                 .strong()
                                 .color(theme.text),
                         )
@@ -229,9 +232,15 @@ fn render_slice(
             }
             "horizontal_end" | "vertical_end" | "scroll_end" | "disabled_end" | "foldout_end" => {}
             _ => {
-                ui.add_enabled_ui(cmd.enabled, |ui| {
+                let row = ui.push_id((&cmd.id, *idx), |ui| {
+                    if !cmd.enabled {
+                        ui.disable();
+                    }
                     render_leaf(ui, theme, id_prefix, cmd, events);
                 });
+                if !cmd.tooltip.is_empty() {
+                    row.response.on_hover_text(&cmd.tooltip);
+                }
             }
         }
     }
@@ -262,7 +271,7 @@ fn render_leaf(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(&cmd.text)
-                    .size(12.0)
+                    .size(LABEL_FONT)
                     .strong()
                     .color(theme.text),
             );
@@ -270,7 +279,7 @@ fn render_leaf(
         "label" => {
             if !cmd.label.is_empty() && !cmd.text.is_empty() {
                 widgets::property_row(ui, theme, &cmd.label, false, |ui| {
-                    let mut rt = RichText::new(&cmd.text).size(11.5).color(theme.text);
+                    let mut rt = RichText::new(&cmd.text).size(LABEL_FONT).color(theme.text);
                     if cmd.bold {
                         rt = rt.strong();
                     }
@@ -282,7 +291,7 @@ fn render_leaf(
                 } else {
                     &cmd.text
                 };
-                let mut rt = RichText::new(text).size(11.5).color(if cmd.bold {
+                let mut rt = RichText::new(text).size(LABEL_FONT).color(if cmd.bold {
                     theme.text
                 } else {
                     theme.text_2
@@ -324,15 +333,7 @@ fn render_leaf(
             } else {
                 &cmd.text
             };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(title).size(11.5).color(theme.text))
-                        .fill(theme.elevated)
-                        .stroke(Stroke::new(1.0, theme.border_strong))
-                        .corner_radius(theme.small_radius()),
-                )
-                .clicked()
-            {
+            if ui.add(widgets::action_button(theme, title)).clicked() {
                 events.push(GuiEvent {
                     control_id: cmd.id.clone(),
                     kind: "click".into(),
@@ -355,7 +356,7 @@ fn render_leaf(
         "int" => {
             let mut val = cmd.value.as_i64().unwrap_or(0);
             widgets::property_row(ui, theme, &cmd.label, false, |ui| {
-                if ui.add(egui::DragValue::new(&mut val).speed(1)).changed() {
+                if widgets::scalar_drag_i64(ui, theme, &mut val, 1.).changed() {
                     events.push(GuiEvent {
                         control_id: cmd.id.clone(),
                         kind: "change".into(),
@@ -367,7 +368,7 @@ fn render_leaf(
         "float" => {
             let mut val = cmd.value.as_f64().unwrap_or(0.0) as f32;
             widgets::property_row(ui, theme, &cmd.label, false, |ui| {
-                if ui.add(egui::DragValue::new(&mut val).speed(0.05)).changed() {
+                if widgets::scalar_drag_f32(ui, theme, &mut val, 0.05, 4).changed() {
                     events.push(GuiEvent {
                         control_id: cmd.id.clone(),
                         kind: "change".into(),
@@ -393,7 +394,7 @@ fn render_leaf(
         "int_slider" => {
             let mut val = cmd.value.as_i64().unwrap_or(0);
             let min = cmd.min.unwrap_or(0.0) as i64;
-            let max = (cmd.max.unwrap_or(10.0) as i64).max(min + 1);
+            let max = (cmd.max.unwrap_or(10.0) as i64).max(min.saturating_add(1));
             widgets::property_row(ui, theme, &cmd.label, false, |ui| {
                 if ui.add(egui::Slider::new(&mut val, min..=max)).changed() {
                     events.push(GuiEvent {
@@ -412,11 +413,9 @@ fn render_leaf(
                     egui::TextEdit::multiline(&mut val)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .font(FontId::proportional(11.5))
+                        .font(FontId::proportional(FIELD_FONT))
                 } else {
-                    egui::TextEdit::singleline(&mut val)
-                        .desired_width(f32::INFINITY)
-                        .font(FontId::proportional(11.5))
+                    widgets::field_edit(&mut val)
                 };
                 if ui.add(edit).changed() {
                     events.push(GuiEvent {
@@ -483,9 +482,7 @@ fn render_leaf(
                 .map(|s| s.as_str())
                 .unwrap_or("<None>");
             widgets::property_row(ui, theme, &cmd.label, false, |ui| {
-                egui::ComboBox::from_id_salt(format!("{id_prefix}::popup::{}", cmd.id))
-                    .selected_text(current_text)
-                    .width(ui.available_width().max(80.0))
+                widgets::field_combo(ui, theme, (id_prefix, "popup", &cmd.id), current_text)
                     .show_ui(ui, |ui| {
                         for (i, opt) in cmd.options.iter().enumerate() {
                             if ui.selectable_value(&mut selected, i, opt).clicked() {
@@ -511,6 +508,7 @@ fn render_leaf(
                         .options
                         .iter()
                         .enumerate()
+                        .take(32)
                         .filter(|(i, _)| (mask & (1 << i)) != 0)
                         .map(|(_, s)| s.as_str())
                         .take(3)
@@ -521,10 +519,9 @@ fn render_leaf(
                         names.join(", ")
                     }
                 };
-                egui::ComboBox::from_id_salt(format!("{id_prefix}::mask::{}", cmd.id))
-                    .selected_text(summary)
-                    .width(ui.available_width().max(80.0))
-                    .show_ui(ui, |ui| {
+                widgets::field_combo(ui, theme, (id_prefix, "mask", &cmd.id), summary).show_ui(
+                    ui,
+                    |ui| {
                         for (i, opt) in cmd.options.iter().enumerate() {
                             if i >= 32 {
                                 break;
@@ -544,7 +541,8 @@ fn render_leaf(
                                 });
                             }
                         }
-                    });
+                    },
+                );
             });
         }
         "object_field" => {

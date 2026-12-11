@@ -420,14 +420,7 @@ fn show_gameobject_inspector(
         if ui
             .add_sized(
                 vec2(add_btn_w, 30.0),
-                egui::Button::new(
-                    RichText::new("Add Component")
-                        .size(crate::theme::LABEL_FONT)
-                        .color(theme.text),
-                )
-                .fill(theme.elevated.lerp_to_gamma(theme.text, 0.045))
-                .stroke(Stroke::NONE)
-                .corner_radius(theme.small_radius()),
+                widgets::action_button(theme, "Add Component"),
             )
             .clicked()
         {

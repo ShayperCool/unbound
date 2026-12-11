@@ -186,6 +186,40 @@ pub fn toolbar_icon_btn(
     resp.on_hover_text(tooltip)
 }
 
+pub fn field_combo(
+    ui: &Ui,
+    theme: &Theme,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    text: impl Into<String>,
+) -> egui::ComboBox<'static> {
+    egui::ComboBox::from_id_salt(id)
+        .icon(combo_arrow)
+        .width(ui.available_width())
+        .selected_text(crate::theme::field_text(text, theme))
+        .truncate()
+}
+
+pub fn field_edit(value: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(value)
+        .desired_width(f32::INFINITY)
+        .clip_text(true)
+        .font(FontId::proportional(FIELD_FONT))
+        .min_size(vec2(0., FIELD_HEIGHT))
+        .align(Align2::LEFT_CENTER)
+}
+
+pub fn action_button(theme: &Theme, title: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(title)
+            .size(LABEL_FONT)
+            .color(theme.text),
+    )
+    .fill(theme.elevated.lerp_to_gamma(theme.text, 0.045))
+    .stroke(Stroke::NONE)
+    .min_size(vec2(0., FIELD_HEIGHT))
+    .corner_radius(theme.small_radius())
+}
+
 pub fn combo_arrow(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _: bool) {
     paint_icon(
         ui.painter(),
