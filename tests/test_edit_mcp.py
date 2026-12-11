@@ -586,7 +586,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         tools_list = client.request("tools/list")
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 117, f"Expected 117 tools, got {len(tool_names)}"
+        assert len(tool_names) == 133, f"Expected 133 tools, got {len(tool_names)}"
         for required_superpower in (
             "type_inspect",
             "shader_properties_list",
@@ -630,6 +630,22 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             "audio_import_set",
             "scene_validate",
             "asset_dependencies",
+            "navmesh_bake",
+            "navmesh_clear",
+            "navmesh_settings_get",
+            "navmesh_settings_set",
+            "navmesh_query",
+            "scriptable_object_create",
+            "scriptable_object_get",
+            "scriptable_object_set",
+            "material_create",
+            "material_get",
+            "material_set",
+            "shader_list",
+            "light_configure",
+            "camera_configure",
+            "undo_redo",
+            "undo_history_get",
         ):
             assert required_superpower in tool_names, f"Missing tool {required_superpower} from tools/list"
         resources = client.request("resources/list")["resources"]
@@ -1806,6 +1822,327 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert "ParticleSystem:" in main_scene_yaml and "maxNumParticles: 300" in main_scene_yaml
         assert "ParticleSystemRenderer:" in main_scene_yaml and "m_SortingOrder: 4" in main_scene_yaml
         assert "AudioSource:" in main_scene_yaml and "m_Volume: 0.75" in main_scene_yaml
+
+        # ── Battle-Test #5: NavMesh, ScriptableObject CRUD, Material/Shader, Light/Camera & Undo/Redo ──
+        print("[6e/10] Battle-Test #5 (NavMesh bake/query/settings, ScriptableObject CRUD, Material/Shader, Light/Camera, Undo/Redo)...")
+        client.call_tool("console_clear")
+
+        # 1) Author and compile a user ScriptableObject type so scriptable_object_create exercises user-compiled scripts!
+        so_script_src = (
+            "using System;\n"
+            "using UnityEngine;\n\n"
+            "public enum Wave5Mode { Patrol = 0, Chase = 1, Boss = 2 }\n\n"
+            "[Serializable]\n"
+            "public struct Wave5Tuning\n"
+            "{\n"
+            "    public float speed;\n"
+            "    public int maxAgents;\n"
+            "}\n\n"
+            "public class Wave5GameConfig : ScriptableObject\n"
+            "{\n"
+            "    public string arenaName = \"Arena\";\n"
+            "    public int roundLimit = 3;\n"
+            "    public Wave5Mode mode = Wave5Mode.Patrol;\n"
+            "    public Vector3 origin = Vector3.zero;\n"
+            "    public Color accentColor = Color.white;\n"
+            "    public string[] tags = new[] { \"nav\" };\n"
+            "    public Wave5Tuning tuning = new Wave5Tuning { speed = 3.5f, maxAgents = 4 };\n"
+            "    public Material obstacleMaterial;\n"
+            "}\n"
+        )
+        client.call_tool(
+            "asset_create",
+            {
+                "kind": "script",
+                "path": "Assets/Scripts/Wave5GameConfig.cs",
+                "contents": so_script_src,
+                "overwrite": True,
+            },
+        )
+        bt5_compile = client.call_tool("scripts_compile", {"reload": True, "force": True})
+        assert bt5_compile["errorCount"] == 0, f"Wave5GameConfig compile failed: {bt5_compile}"
+
+        # 2) Create a dedicated 3D scene with walkable floor + obstacle wall.
+        client.call_tool("scene_new", {"setup": "DefaultGameObjects", "mode": "Single"})
+        client.call_tool("scene_save_as", {"path": "Assets/Scenes/BattleTest5.unity"})
+
+        nav_floor = client.call_tool(
+            "gameobject_create",
+            {
+                "name": "NavFloor",
+                "primitive": "Plane",
+                "position": [0, 0, 0],
+                "localScale": [2, 1, 2],
+            },
+        )
+        nav_obstacle = client.call_tool(
+            "gameobject_create",
+            {
+                "name": "NavObstacle",
+                "primitive": "Cube",
+                "position": [0, 1, 0],
+                "localScale": [1, 2, 10],
+            },
+        )
+
+        # 3) NavMesh Settings read/write + Bake + Query path around obstacle + Clear + Re-bake.
+        nm_settings_0 = client.call_tool("navmesh_settings_get", {})
+        assert len(nm_settings_0["agents"]) >= 1
+        nm_settings_1 = client.call_tool(
+            "navmesh_settings_set",
+            {
+                "areas": [{"index": 3, "name": "Swamp", "cost": 4.0}],
+                "agents": [
+                    {"agentTypeID": 0, "agentRadius": 0.5, "agentHeight": 2.0, "agentSlope": 45.0, "stepHeight": 0.4},
+                    {"name": "Scout", "create": True, "agentRadius": 0.35, "agentHeight": 1.6, "agentSlope": 50.0, "stepHeight": 0.5},
+                ],
+            },
+        )
+        assert nm_settings_1["exists"] is True
+        assert any(a["index"] == 3 and a["name"] == "Swamp" and abs(a["cost"] - 4.0) < 1e-4 for a in nm_settings_1["areas"])
+        assert any(ag["name"] == "Scout" for ag in nm_settings_1["agents"])
+        assert (project_dir / "ProjectSettings/NavMeshAreas.asset").exists()
+
+        bake_out = client.call_tool(
+            "navmesh_bake",
+            {
+                "agentRadius": 0.5,
+                "agentHeight": 2.0,
+                "agentSlope": 45.0,
+                "stepHeight": 0.4,
+                "saveAsset": True,
+            },
+        )
+        assert bake_out["baked"] is True and bake_out["tileCount"] >= 1
+        assert bake_out["polygonCount"] > 0 and bake_out["vertexCount"] > 0
+        assert bake_out["saved"] is True and bake_out["assetPath"] == "Assets/Scenes/BattleTest5/NavMesh.asset"
+        assert (project_dir / "Assets/Scenes/BattleTest5/NavMesh.asset").exists()
+
+        q_sample = client.call_tool(
+            "navmesh_query",
+            {"operation": "sample_position", "position": [-5, 0.2, 0], "maxDistance": 2.0},
+        )
+        assert q_sample["hit"] is True, f"Expected sample_position hit on floor: {q_sample}"
+        q_miss = client.call_tool(
+            "navmesh_query",
+            {"operation": "sample_position", "position": [40, 0, 40], "maxDistance": 1.0},
+        )
+        assert q_miss["hit"] is False and q_miss["position"] is None
+
+        q_path = client.call_tool(
+            "navmesh_query",
+            {
+                "operation": "calculate_path",
+                "sourcePosition": [-5, 0, 0],
+                "targetPosition": [5, 0, 0],
+            },
+        )
+        assert q_path["found"] is True and q_path["status"] == "PathComplete", f"Expected complete path around obstacle: {q_path}"
+        assert q_path["cornerCount"] >= 3 and q_path["totalLength"] > 10.5, f"Expected detour around obstacle (>10.5m): {q_path}"
+
+        clear_out = client.call_tool("navmesh_clear", {"all": True})
+        assert clear_out["cleared"] is True
+        q_after_clear = client.call_tool(
+            "navmesh_query",
+            {"operation": "sample_position", "position": [-5, 0.2, 0], "maxDistance": 2.0},
+        )
+        assert q_after_clear["hit"] is False
+        # Re-bake so the scene keeps a valid live NavMesh (without leaving non-binary YAML asset for Unity roundtrip if needed — wait: keep saved=False after re-bake? No, test asset persistence too!)
+        rebake_out = client.call_tool("navmesh_bake", {"agentRadius": 0.5, "agentHeight": 2.0, "agentSlope": 45.0, "stepHeight": 0.4, "saveAsset": True})
+        assert rebake_out["polygonCount"] > 0
+
+        # 4) Shader list + Material create/get/set + assign to NavObstacle MeshRenderer!
+        shaders_std = client.call_tool("shader_list", {"filter": "Standard"})
+        assert any(s["name"] == "Standard" for s in shaders_std["shaders"]), f"Missing Standard shader: {shaders_std}"
+
+        mat_created = client.call_tool(
+            "material_create",
+            {
+                "path": "Assets/Materials/Wave5Alloy.mat",
+                "shader": "Standard",
+                "properties": {
+                    "_Color": [0.2, 0.6, 0.9, 1.0],
+                    "_Metallic": 0.8,
+                    "_Glossiness": 0.7,
+                },
+                "keywords": ["_EMISSION"],
+                "renderQueue": 2450,
+                "enableInstancing": True,
+                "doubleSidedGI": False,
+                "overwrite": True,
+            },
+        )
+        assert mat_created["created"] is True and mat_created["shader"]["name"] == "Standard"
+        assert (project_dir / "Assets/Materials/Wave5Alloy.mat").exists()
+
+        mat_updated = client.call_tool(
+            "material_set",
+            {
+                "path": "Assets/Materials/Wave5Alloy.mat",
+                "properties": {
+                    "_Color": [0.9, 0.3, 0.1, 1.0],
+                    "_Metallic": 0.5,
+                    "_MainTex": {"scale": [2, 2], "offset": [0.25, 0.5]},
+                },
+                "enableKeywords": ["_NORMALMAP"],
+                "renderQueue": 2480,
+                "enableInstancing": True,
+                "undoGroupName": "Tune Wave5Alloy",
+            },
+        )
+        assert mat_updated["renderQueue"] == 2480
+        assert abs(mat_updated["properties"]["_Metallic"]["value"] - 0.5) < 1e-3
+        assert "_NORMALMAP" in mat_updated["enabledKeywords"] and "_EMISSION" in mat_updated["enabledKeywords"]
+
+        # Assign custom material to NavObstacle's MeshRenderer.
+        obs_mr = next(
+            c for c in client.call_tool("scene_hierarchy", {"includeComponents": True})["scenes"][0]["roots"]
+            if c["name"] == "NavObstacle"
+        )
+        obs_mr_comp = next(c for c in obs_mr["components"] if c["type"] == "UnityEngine.MeshRenderer")
+        client.call_tool(
+            "property_set",
+            {
+                "targetId": obs_mr_comp["id"],
+                "propertyPath": "m_Materials.Array.data[0]",
+                "value": "Assets/Materials/Wave5Alloy.mat",
+            },
+        )
+
+        # 5) ScriptableObject create/get/set with user-compiled Wave5GameConfig!
+        so_created = client.call_tool(
+            "scriptable_object_create",
+            {
+                "typeName": "Wave5GameConfig",
+                "path": "Assets/Configs/Wave5Config.asset",
+                "fields": {
+                    "arenaName": "Citadel",
+                    "roundLimit": 5,
+                    "mode": "Chase",
+                    "origin": [1.0, 0.0, -2.0],
+                    "accentColor": [0.1, 0.9, 0.4, 1.0],
+                    "tags": ["nav", "wave5"],
+                    "tuning": {"speed": 6.0, "maxAgents": 12},
+                    "obstacleMaterial": "Assets/Materials/Wave5Alloy.mat",
+                },
+                "overwrite": True,
+            },
+        )
+        assert so_created["created"] is True and so_created["fields"]["arenaName"] == "Citadel"
+        assert (project_dir / "Assets/Configs/Wave5Config.asset").exists()
+
+        so_patched = client.call_tool(
+            "scriptable_object_set",
+            {
+                "path": "Assets/Configs/Wave5Config.asset",
+                "fields": {
+                    "mode": "Boss",
+                    "roundLimit": 10,
+                    "tuning.maxAgents": 20,
+                },
+                "undoGroupName": "Patch Wave5GameConfig",
+            },
+        )
+        assert so_patched["fields"]["mode"]["name"] == "Boss"
+        assert so_patched["fields"]["roundLimit"] == 10
+        assert so_patched["fields"]["tuning"]["maxAgents"] == 20
+
+        # 6) Configure Light & Camera + verify undo_history_get + undo_redo rollback & redo!
+        light_found = client.call_tool("scene_find", {"componentType": "Light"})
+        assert light_found["total"] >= 1
+        bt5_light_id = light_found["results"][0]["id"]
+        cam_found = client.call_tool("scene_find", {"componentType": "Camera"})
+        assert cam_found["total"] >= 1
+        bt5_cam_id = cam_found["results"][0]["id"]
+
+        light_before = client.call_tool("light_configure", {"id": bt5_light_id})
+        assert light_before["modified"] is False
+        cam_before = client.call_tool("camera_configure", {"id": bt5_cam_id})
+        assert cam_before["modified"] is False
+
+        light_cfg = client.call_tool(
+            "light_configure",
+            {
+                "id": bt5_light_id,
+                "type": "Directional",
+                "color": [1.0, 0.92, 0.8, 1.0],
+                "intensity": 2.4,
+                "shadows": "Soft",
+                "shadowStrength": 0.9,
+                "shadowBias": 0.06,
+                "lightmapBakeType": "Mixed",
+                "undoGroupName": "BT5 Configure Light",
+            },
+        )
+        assert light_cfg["modified"] is True and abs(light_cfg["intensity"] - 2.4) < 1e-3
+
+        cam_cfg = client.call_tool(
+            "camera_configure",
+            {
+                "id": bt5_cam_id,
+                "clearFlags": "SolidColor",
+                "backgroundColor": [0.08, 0.12, 0.2, 1.0],
+                "fieldOfView": 68.0,
+                "orthographic": False,
+                "nearClipPlane": 0.2,
+                "farClipPlane": 400.0,
+                "depth": 1.0,
+                "rect": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0},
+                "allowHDR": True,
+                "allowMSAA": True,
+                "undoGroupName": "BT5 Configure Camera",
+            },
+        )
+        assert cam_cfg["modified"] is True and abs(cam_cfg["fieldOfView"] - 68.0) < 1e-3
+
+        undo_hist = client.call_tool("undo_history_get", {"limit": 20})
+        assert undo_hist["canUndo"] is True and undo_hist["undoCount"] >= 2
+        assert undo_hist["latestUndo"] == "BT5 Configure Camera", f"Unexpected latestUndo: {undo_hist}"
+
+        # Roll back Camera & Light in one 2-step undo_redo call!
+        undo_res = client.call_tool("undo_redo", {"action": "undo", "steps": 2})
+        assert undo_res["performed"] == 2 and undo_res["canRedo"] is True
+        cam_undone = client.call_tool("camera_configure", {"id": bt5_cam_id})
+        light_undone = client.call_tool("light_configure", {"id": bt5_light_id})
+        assert abs(cam_undone["fieldOfView"] - cam_before["fieldOfView"]) < 1e-3
+        assert abs(light_undone["intensity"] - light_before["intensity"]) < 1e-3
+
+        # Reapply Camera & Light in one 2-step redo call!
+        redo_res = client.call_tool("undo_redo", {"action": "redo", "steps": 2})
+        assert redo_res["performed"] == 2
+        assert abs(client.call_tool("camera_configure", {"id": bt5_cam_id})["fieldOfView"] - 68.0) < 1e-3
+        assert abs(client.call_tool("light_configure", {"id": bt5_light_id})["intensity"] - 2.4) < 1e-3
+
+        # 7) Save, reload BattleTest5.unity, verify persisted Light, Camera, Material, ScriptableObject, NavMeshSettings, and zero console errors!
+        client.call_tool("scene_save", {"scene": "Assets/Scenes/BattleTest5.unity"})
+        client.call_tool("scene_open", {"path": "Assets/Scenes/BattleTest5.unity", "mode": "Single"})
+
+        reloaded_light_id = client.call_tool("scene_find", {"componentType": "Light"})["results"][0]["id"]
+        reloaded_cam_id = client.call_tool("scene_find", {"componentType": "Camera"})["results"][0]["id"]
+        reloaded_light = client.call_tool("light_configure", {"id": reloaded_light_id})
+        reloaded_cam = client.call_tool("camera_configure", {"id": reloaded_cam_id})
+        assert abs(reloaded_light["intensity"] - 2.4) < 1e-3, f"Light intensity not persisted: {reloaded_light}"
+        assert abs(reloaded_cam["fieldOfView"] - 68.0) < 1e-3, f"Camera FOV not persisted: {reloaded_cam}"
+        assert reloaded_cam["clearFlags"] == "SolidColor", f"Camera clearFlags not persisted: {reloaded_cam}"
+
+        reloaded_mat = client.call_tool("material_get", {"path": "Assets/Materials/Wave5Alloy.mat"})
+        assert reloaded_mat["renderQueue"] == 2480
+        assert abs(reloaded_mat["properties"]["_Metallic"]["value"] - 0.5) < 1e-3
+
+        reloaded_so = client.call_tool("scriptable_object_get", {"path": "Assets/Configs/Wave5Config.asset"})
+        assert reloaded_so["fields"]["arenaName"] == "Citadel"
+        assert reloaded_so["fields"]["mode"]["name"] == "Boss"
+        assert reloaded_so["fields"]["roundLimit"] == 10
+        assert reloaded_so["fields"]["tuning"]["maxAgents"] == 20
+        assert reloaded_so["fields"]["obstacleMaterial"]["assetPath"] == "Assets/Materials/Wave5Alloy.mat"
+
+        bt5_errors = client.call_tool("console_read", {"levels": ["error", "exception", "assert"]})
+        assert bt5_errors["filtered"] == 0, f"Battle-Test #5 produced console errors: {bt5_errors}"
+
+        # Cleanly return to Main.unity for Section [7/10] (Play mode restore test).
+        client.call_tool("navmesh_clear", {"all": True})
+        client.call_tool("scene_open", {"path": "Assets/Scenes/Main.unity", "mode": "Single"})
+        print("      Battle-Test #5 verified (NavMesh, ScriptableObject, Material/Shader, Light/Camera, Undo/Redo, reload, 0 errors).")
 
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
         print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")

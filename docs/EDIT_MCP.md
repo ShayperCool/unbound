@@ -219,6 +219,30 @@ Include `"com.unity.modules.audio": "1.0.0"` in `Packages/manifest.json` when us
 - `scene_validate` (`scene?`, `assetPath?` `.unity` or `.prefab`, `checkBuildSettings?`, `maxIssues?` default `500`) — Scans open scene(s) or a specific scene/prefab asset and returns `{ ok, errorCount, warningCount, totalIssues, truncated, checked, issues: [{ severity, code, gameObjectPath, component, field, message }] }`. Reports missing scripts (`missing_script`), broken asset GUID references (`missing_asset_reference`, `missing_prefab_asset`, `missing_shader`, `missing_material`, `missing_mesh`), duplicate active `EventSystem` or `AudioListener` (`duplicate_event_system`, `duplicate_audio_listener`), active scene missing/disabled in `EditorBuildSettings.asset` (`scene_not_in_build_settings`, `scene_disabled_in_build_settings`, `scene_unsaved`), and colliders with zero/negative scale (`invalid_collider_scale`) or missing `MeshCollider.sharedMesh` (`missing_mesh_collider_mesh`).
 - `asset_dependencies` (`path`, `recursive?` default `true`, `includeReferencers?` default `false`, `maxResults?` default `500`, `maxScanAssets?` default `5000`) — Returns direct and optional recursive dependencies (`[{ guid, path, type, exists }]`, surfacing dangling GUIDs with `exists: false`) and optional bounded reverse `referencers` (assets/scenes under `Assets/` referencing this asset's GUID).
 
+### NavMesh & Navigation
+- `navmesh_bake` (`scene?`, `rootId?`, `collectGeometry?`: `RenderMeshes` | `PhysicsColliders` default `RenderMeshes`, `staticOnly?` default `false`, `layerMask?` default `-1`, `defaultArea?` default `0`, `agentTypeID?`, `agentTypeName?`, `agentRadius?`, `agentHeight?`, `agentSlope?`, `agentClimb?`/`stepHeight?`, `minRegionArea?`, `voxelSize?`, `tileSize?`, `buildHeightMesh?`, `bounds?`, `markups?`, `clearExisting?` default `true`, `saveAsset?`, `assetPath?`) — Bakes a scene NavMesh using Unbound's Recast/NavMesh builder, optionally persists `NavMesh.asset`, and returns tile, polygon, vertex, triangle, source, and bounds stats.
+- `navmesh_clear` (`scene?`, `all?` default `true`, `deleteAsset?` default `false`, `assetPath?`) — Clears baked NavMesh data from the live world and optionally deletes the persisted `NavMesh.asset`.
+- `navmesh_settings_get` (`includeUnnamedAreas?` default `false`) — Reads `ProjectSettings/NavMeshAreas.asset` (areas, costs, and agent types).
+- `navmesh_settings_set` (`areas?`, `agents?`, `removeAgentTypeIDs?`, `includeUnnamedAreas?`) — Edits `ProjectSettings/NavMeshAreas.asset` in Unity YAML format and synchronizes live `NavMeshAreas` state (Edit mode, writable project).
+- `navmesh_query` (`operation`: `sample_position` | `calculate_path` | `raycast` | `find_closest_edge`, `position?`, `sourcePosition?`, `targetPosition?`, `maxDistance?` default `2.0`, `areaMask?` default `-1`, `agentTypeID?`) — Queries the live NavMesh in Edit or Play Mode to verify walkability and paths (`status`, `corners`, `totalLength`).
+
+### ScriptableObject Asset CRUD
+- `scriptable_object_create` (`typeName`, `path`, `fields?`, `overwrite?` default `false`) — Instantiates any concrete `ScriptableObject` subclass (including user-compiled project scripts), optionally initializes serialized fields, writes `Assets/.../*.asset` in Unity YAML with `.meta`, and returns asset path, GUID, and fields.
+- `scriptable_object_get` (`path?`, `guid?`, `field?`, `includeHidden?` default `false`) — Inspects serialized fields (primitives, enums, vectors, colors, arrays/lists, nested `[Serializable]` structs/classes, object references) of a `ScriptableObject` `.asset`.
+- `scriptable_object_set` (`path?`, `guid?`, `fields`, `save?` default `true`, `undoGroupName?`) — Atomically patches serialized fields on a `ScriptableObject` asset with Undo, `EditorUtility.SetDirty`, and `AssetDatabase.SaveAssets`.
+
+### Material & Shader Authoring
+- `material_create` (`path`, `shader?` default `"Standard"`, `properties?`, `keywords?`, `renderQueue?`, `enableInstancing?`, `doubleSidedGI?`, `overwrite?` default `false`) — Creates a `.mat` asset under `Assets/` with Unity YAML + `.meta`.
+- `material_get` (`path?`, `guid?`, `id?`, `includeHidden?` default `false`) — Inspects a Material's shader, `renderQueue`, `enableInstancing`, `doubleSidedGI`, enabled keywords, and all active shader properties (including texture refs, scale, and offset).
+- `material_set` (`path?`, `guid?`, `id?`, `shader?`, `properties?`, `keywords?`, `enableKeywords?`, `disableKeywords?`, `renderQueue?`, `enableInstancing?`, `doubleSidedGI?`, `save?` default `true`, `undoGroupName?`) — Atomically updates Material shader, properties, keywords, and rendering flags with Undo + YAML persistence.
+- `shader_list` (`filter?`, `includeHidden?` default `false`, `includeBuiltIn?` default `true`, `includeProject?` default `true`, `limit?` default `500`) — Lists available built-in and project shaders.
+
+### Camera & Light Configuration + Undo / Redo Control
+- `light_configure` (`id`, `type?`, `color?`, `intensity?`, `range?`, `spotAngle?`, `shadows?`, `shadowStrength?`, `shadowBias?`, `cullingMask?`, `lightmapBakeType?`, `enabled?`, `undoGroupName?`) — One-call read/write for `Light` components with Undo.
+- `camera_configure` (`id`, `clearFlags?`, `backgroundColor?`, `fieldOfView?`, `orthographic?`, `orthographicSize?`, `nearClipPlane?`, `farClipPlane?`, `depth?`, `cullingMask?`, `rect?`, `allowHDR?`, `allowMSAA?`, `enabled?`, `undoGroupName?`) — One-call read/write for `Camera` components with Undo.
+- `undo_redo` (`action`: `undo` | `redo`, `steps?` default `1`) — Performs 1..100 undo or redo steps and returns the updated undo stack summary.
+- `undo_history_get` (`limit?` default `50`) — Inspects current Undo/Redo group names, stack depths, and active explicit group status.
+
 ## Interactive Viewport Controls (Edit Mode)
 
 When running `unbound edit` in a window (without `--headless`), the viewport provides Unity-style Scene View controls in Edit mode without ever interfering with Play-mode game input:

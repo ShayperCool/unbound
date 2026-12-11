@@ -455,6 +455,16 @@ impl EditSession {
                         | "prefab_override_apply"
                         | "prefab_override_revert"
                         | "prefab_unpack"
+                        | "navmesh_bake"
+                        | "navmesh_clear"
+                        | "navmesh_settings_set"
+                        | "scriptable_object_create"
+                        | "scriptable_object_set"
+                        | "material_create"
+                        | "material_set"
+                        | "light_configure"
+                        | "camera_configure"
+                        | "undo_redo"
                 ) || (matches!(
                     self.mcp.shared().phase(),
                     SessionPhase::Play | SessionPhase::Paused
