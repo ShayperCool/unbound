@@ -28,6 +28,35 @@ namespace Unbound.IosHost
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct IosLocalLight
+    {
+        public float PosX, PosY, PosZ, Range;
+        public float ColR, ColG, ColB, LightType;
+        public float DirX, DirY, DirZ, CosOuter;
+    }
+
+    /// <summary>Matches <c>IosSceneLighting</c> (416 bytes, std140) in <c>crates/unbound-ios/src/gfx.rs</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct IosSceneLighting
+    {
+        public float CamX, CamY, CamZ, CamW;
+        public float AmbSkyR, AmbSkyG, AmbSkyB, AmbMode;
+        public float AmbEqR, AmbEqG, AmbEqB, AmbEqW;
+        public float AmbGndR, AmbGndG, AmbGndB, AmbGndW;
+        public float DirX, DirY, DirZ, DirEnabled;
+        public float DirColR, DirColG, DirColB, ShadowStrength;
+        public float FogR, FogG, FogB, FogMode;
+        public float FogStart, FogEnd, FogDensity, LocalLightCount;
+        public fixed float ShadowVp[16];
+        public float ShadowBias, ShadowNormalBias, ShadowInvSize, ShadowsEnabled;
+        public IosLocalLight Local0;
+        public IosLocalLight Local1;
+        public IosLocalLight Local2;
+        public IosLocalLight Local3;
+        public float SpotInner0, SpotInner1, SpotInner2, SpotInner3;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct IosDrawItem
     {
         public fixed float Model[16];
@@ -36,8 +65,11 @@ namespace Unbound.IosHost
         public float StX, StY, StZ, StW;
         public float ParamX, ParamY, ParamZ, ParamW;
         public float ClipMinX, ClipMinY, ClipMaxX, ClipMaxY;
+        public float PbrExtraX, PbrExtraY, PbrExtraZ, PbrExtraW;
         public uint MeshId;
         public uint TextureId;
+        public uint BumpTextureId;
+        public uint Pad;
         public ulong StateFlags;
     }
 
@@ -55,6 +87,8 @@ namespace Unbound.IosHost
     {
         public string Name;
         public string PackPath;
+        public int SubmeshCount = 1;
+        public bool HasBones;
         public Mesh ManagedMesh;
     }
 
@@ -65,10 +99,14 @@ namespace Unbound.IosHost
         public string ShaderKind;
         public Color Color;
         public Color Emission;
+        public bool EmissionEnabled;
         public float Metallic;
         public float Smoothness;
         public string MainTexGuid;
         public Vector4 MainTexSt;
+        public string BumpTexGuid;
+        public float BumpScale = 1f;
+        public float Cutoff;
         public bool AlphaBlend;
         public Material ManagedMaterial;
     }
@@ -121,6 +159,59 @@ namespace Unbound.IosHost
         const int StateStencilWriteShift = 33;
         const ulong StateHasStencilMasks = 1UL << 41;
         const ulong StateDoubleSided = 1UL << 42;
+        const ulong StateLit3DPipeline = 1UL << 44;
+        const ulong StateCastShadows = 1UL << 45;
+        const ulong StateReceiveShadows = 1UL << 46;
+
+        static readonly int s_PropColor = Shader.PropertyToID("_Color");
+        static readonly int s_PropBaseColor = Shader.PropertyToID("_BaseColor");
+        static readonly int s_PropTintColor = Shader.PropertyToID("_TintColor");
+        static readonly int s_PropMainTex = Shader.PropertyToID("_MainTex");
+        static readonly int s_PropBaseMap = Shader.PropertyToID("_BaseMap");
+        static readonly int s_PropMetallic = Shader.PropertyToID("_Metallic");
+        static readonly int s_PropSmoothness = Shader.PropertyToID("_Smoothness");
+        static readonly int s_PropGlossiness = Shader.PropertyToID("_Glossiness");
+        static readonly int s_PropShininess = Shader.PropertyToID("_Shininess");
+        static readonly int s_PropBumpMap = Shader.PropertyToID("_BumpMap");
+        static readonly int s_PropBumpScale = Shader.PropertyToID("_BumpScale");
+        static readonly int s_PropEmissionColor = Shader.PropertyToID("_EmissionColor");
+        static readonly int s_PropCutoff = Shader.PropertyToID("_Cutoff");
+
+        static bool TryGetMaterialFloat(Material mat, int propId, out float value)
+        {
+            if (mat.m_Floats.TryGetValue(propId, out value))
+                return true;
+            if (mat.HasProperty(propId))
+            {
+                value = mat.GetFloat(propId);
+                return true;
+            }
+            value = 0f;
+            return false;
+        }
+
+        static bool TryGetMaterialColor(Material mat, int propId, out Color color)
+        {
+            if (mat.m_Vectors.TryGetValue(propId, out var v))
+            {
+                color = new Color(v.x, v.y, v.z, v.w);
+                return true;
+            }
+            if (mat.HasProperty(propId))
+            {
+                color = mat.GetColor(propId);
+                return true;
+            }
+            color = default;
+            return false;
+        }
+
+        static Texture TryGetMaterialTexture(Material mat, int propId)
+        {
+            if (mat.m_Textures.TryGetValue(propId, out var slot))
+                return slot.Texture ? slot.Texture : null;
+            return null;
+        }
 
         static readonly float[] s_SrgbByteToLinear = BuildSrgbLut();
 
@@ -174,12 +265,20 @@ namespace Unbound.IosHost
             float* cameraPos4);
 
         [DllImport("__Internal")]
+        static extern void unbound_ios_gfx_set_pass_lighting(IosSceneLighting* lighting);
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_gfx_mark_pass_overlay();
+
+        [DllImport("__Internal")]
         static extern void unbound_ios_gfx_submit_pass_draws(
             IosDrawItem* draws,
             uint drawCount);
 
         [DllImport("__Internal")]
         static extern void unbound_ios_gfx_finish_frame();
+
+        static string s_DataDir = "";
 
         static readonly Dictionary<string, PackedTextureInfo> s_TexturesByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedMeshInfo> s_MeshesByKey = new(StringComparer.OrdinalIgnoreCase);
@@ -239,6 +338,8 @@ namespace Unbound.IosHost
             public SpriteRenderer Sprite;
             public Mesh Mesh;
             public int Submesh;
+            public bool CastShadows;
+            public bool ReceiveShadows;
             public ParticleSystemRenderer.Geometry ParticleGeom;
             public LineStrip Strip;
             public Canvas Canvas;
@@ -263,6 +364,9 @@ namespace Unbound.IosHost
         static byte[] s_PixelScratch = new byte[256];
         static Camera[] s_CameraScratch = new Camera[8];
         static readonly List<Renderer> s_ActiveRenderers = new(256);
+        static readonly List<SkinnedMeshRenderer> s_SkinnedBatchScratch = new(32);
+        static readonly Light[] s_LocalLightScratch = new Light[4];
+        static readonly float[] s_LocalLightDistScratch = new float[4];
         static readonly List<Mesh> s_DirtyMeshesThisFrame = new(64);
         static readonly List<DrawEntry> s_OpaqueDraws = new(64);
         static readonly List<DrawEntry> s_TransparentDraws = new(256);
@@ -297,6 +401,7 @@ namespace Unbound.IosHost
         internal static void LoadAssetIndex(string dataDir)
         {
             Reset();
+            s_DataDir = dataDir ?? "";
             RegisterBuiltinIosShaders();
             EnsureSpriteQuadMesh();
 
@@ -335,6 +440,8 @@ namespace Unbound.IosHost
                         {
                             Name = v.TryGetProperty("name", out var n) ? n.GetString() ?? prop.Name : prop.Name,
                             PackPath = v.TryGetProperty("pack_path", out var p) ? p.GetString() ?? "" : "",
+                            SubmeshCount = v.TryGetProperty("submesh_count", out var sc) && sc.TryGetInt32(out var sci) ? Math.Max(1, sci) : 1,
+                            HasBones = v.TryGetProperty("has_bones", out var hb) && hb.ValueKind == JsonValueKind.True,
                         };
                         int colon = prop.Name.LastIndexOf(':');
                         if (colon > 0)
@@ -372,10 +479,14 @@ namespace Unbound.IosHost
                             ShaderKind = v.TryGetProperty("shader_kind", out var sk) ? sk.GetString() ?? "lit" : "lit",
                             Color = v.TryGetProperty("color", out var c) ? ReadColor(c, Color.white) : Color.white,
                             Emission = v.TryGetProperty("emission", out var em) ? ReadColor3(em, Color.black) : Color.black,
+                            EmissionEnabled = v.TryGetProperty("emission_enabled", out var ee) && ee.ValueKind == JsonValueKind.True,
                             Metallic = v.TryGetProperty("metallic", out var mt) && mt.TryGetSingle(out var mv) ? mv : 0f,
                             Smoothness = v.TryGetProperty("smoothness", out var sm) && sm.TryGetSingle(out var smv) ? smv : 0.5f,
                             MainTexGuid = v.TryGetProperty("main_tex_guid", out var tg) ? tg.GetString() ?? "" : "",
                             MainTexSt = v.TryGetProperty("main_tex_st", out var st) ? ReadVec4(st, new Vector4(1, 1, 0, 0)) : new Vector4(1, 1, 0, 0),
+                            BumpTexGuid = v.TryGetProperty("bump_tex_guid", out var bg) ? bg.GetString() ?? "" : "",
+                            BumpScale = v.TryGetProperty("bump_scale", out var bs) && bs.TryGetSingle(out var bsv) ? bsv : 1f,
+                            Cutoff = v.TryGetProperty("cutoff", out var co) && co.TryGetSingle(out var cov) ? cov : 0f,
                             AlphaBlend = v.TryGetProperty("alpha_blend", out var ab) && ab.ValueKind == JsonValueKind.True,
                         };
                     }
@@ -429,9 +540,11 @@ namespace Unbound.IosHost
                     Shader.Register(Shader.Create(name, queue));
             }
             Ensure("Standard", 2000);
+            Ensure("Standard (Specular setup)", 2000);
             Ensure("Unlit/Texture", 2000);
             Ensure("Unlit/Color", 2000);
             Ensure("Unlit/Transparent", 3000);
+            Ensure("Unlit/Transparent Cutout", 2450);
             Ensure("Sprites/Default", 3000);
             Ensure("Sprites/Diffuse", 3000);
             Ensure("Sprites/Mask", 3000);
@@ -458,7 +571,10 @@ namespace Unbound.IosHost
             Ensure("TextMeshPro/Sprite", 3000);
             Ensure("Hidden/Internal-Colored", 3000);
             Ensure("Mobile/Diffuse", 2000);
+            Ensure("Mobile/Bumped Diffuse", 2000);
             Ensure("Legacy Shaders/Diffuse", 2000);
+            Ensure("Legacy Shaders/Specular", 2000);
+            Ensure("Legacy Shaders/Bumped Diffuse", 2000);
             Ensure("Universal Render Pipeline/Lit", 2000);
             Ensure("Universal Render Pipeline/Simple Lit", 2000);
             Ensure("Universal Render Pipeline/Unlit", 2000);
@@ -502,8 +618,204 @@ namespace Unbound.IosHost
                 var mesh = new Mesh { name = info.Name };
                 info.ManagedMesh = mesh;
                 s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
+                if (info.HasBones || info.SubmeshCount > 1)
+                    EnsurePackedMeshLoadedOnCpu(mesh);
             }
             return info.ManagedMesh;
+        }
+
+        internal static bool EnsurePackedMeshLoadedOnCpu(Mesh mesh)
+        {
+            if (mesh == null) return false;
+            int iid = mesh.GetInstanceID();
+            if (!s_PackedMeshPathsByInstanceId.TryGetValue(iid, out string relPath) || string.IsNullOrEmpty(relPath))
+                return mesh.m_Vertices != null && mesh.m_Vertices.Length > 0;
+
+            string clean = relPath.TrimStart('/');
+            string fullPath = Path.Combine(s_DataDir, "unbound", clean);
+            if (!File.Exists(fullPath))
+                fullPath = Path.Combine(s_DataDir, clean);
+            if (!File.Exists(fullPath))
+                return false;
+
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(fullPath);
+                if (!PopulateMeshFromUmesh(mesh, bytes))
+                    return false;
+                s_PackedMeshPathsByInstanceId.Remove(iid);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound iOS: failed hydrating .umesh '{relPath}': {e.Message}");
+                return false;
+            }
+        }
+
+        internal static bool PopulateMeshFromUmesh(Mesh mesh, byte[] bytes)
+        {
+            if (mesh == null || bytes == null || bytes.Length < 16) return false;
+            if (bytes[0] != (byte)'U' || bytes[1] != (byte)'M' || bytes[2] != (byte)'S' || bytes[3] != (byte)'H')
+                return false;
+
+            uint version = BitConverter.ToUInt32(bytes, 4);
+            int off;
+            int vcount;
+            int subCount;
+            int bwCount = 0;
+            int bpCount = 0;
+            if (version == 1)
+            {
+                vcount = (int)BitConverter.ToUInt32(bytes, 8);
+                subCount = 1;
+                off = 16;
+            }
+            else if (version == 2)
+            {
+                if (bytes.Length < 24) return false;
+                vcount = (int)BitConverter.ToUInt32(bytes, 8);
+                subCount = (int)BitConverter.ToUInt32(bytes, 12);
+                bwCount = (int)BitConverter.ToUInt32(bytes, 16);
+                bpCount = (int)BitConverter.ToUInt32(bytes, 20);
+                off = 24;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (vcount < 0 || subCount < 0 || bwCount < 0 || bpCount < 0) return false;
+            if (off + (long)vcount * 48L > bytes.Length) return false;
+
+            var verts = new Vector3[vcount];
+            var norms = new Vector3[vcount];
+            var uvs = new Vector4[vcount];
+            var cols = new Color32[vcount];
+            for (int i = 0; i < vcount; i++)
+            {
+                verts[i] = new Vector3(
+                    BitConverter.ToSingle(bytes, off),
+                    BitConverter.ToSingle(bytes, off + 4),
+                    BitConverter.ToSingle(bytes, off + 8));
+                norms[i] = new Vector3(
+                    BitConverter.ToSingle(bytes, off + 12),
+                    BitConverter.ToSingle(bytes, off + 16),
+                    BitConverter.ToSingle(bytes, off + 20));
+                uvs[i] = new Vector4(
+                    BitConverter.ToSingle(bytes, off + 24),
+                    BitConverter.ToSingle(bytes, off + 28),
+                    0f, 0f);
+                float r = BitConverter.ToSingle(bytes, off + 32);
+                float g = BitConverter.ToSingle(bytes, off + 36);
+                float b = BitConverter.ToSingle(bytes, off + 40);
+                float a = BitConverter.ToSingle(bytes, off + 44);
+                cols[i] = new Color32(
+                    (byte)Math.Clamp((int)MathF.Round(r * 255f), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(g * 255f), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(b * 255f), 0, 255),
+                    (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255));
+                off += 48;
+            }
+
+            mesh.m_Vertices = verts;
+            mesh.m_Normals = norms;
+            mesh.m_UVs[0] = uvs;
+            mesh.m_UVDimensions[0] = 2;
+            mesh.m_Colors = cols;
+            mesh.m_SubMeshes.Clear();
+
+            if (version == 1)
+            {
+                int icount = (int)BitConverter.ToUInt32(bytes, 12);
+                if (icount < 0 || off + (long)icount * 4L > bytes.Length) return false;
+                var idxs = new int[icount];
+                for (int i = 0; i < icount; i++)
+                {
+                    idxs[i] = (int)BitConverter.ToUInt32(bytes, off);
+                    off += 4;
+                }
+                var sub = new Mesh.SubMesh { Indices = idxs };
+                sub.Measure(verts);
+                mesh.m_SubMeshes.Add(sub);
+            }
+            else
+            {
+                for (int s = 0; s < subCount; s++)
+                {
+                    if (off + 4 > bytes.Length) return false;
+                    int icount = (int)BitConverter.ToUInt32(bytes, off);
+                    off += 4;
+                    if (icount < 0 || off + (long)icount * 4L > bytes.Length) return false;
+                    var idxs = new int[icount];
+                    for (int i = 0; i < icount; i++)
+                    {
+                        idxs[i] = (int)BitConverter.ToUInt32(bytes, off);
+                        off += 4;
+                    }
+                    var sub = new Mesh.SubMesh { Indices = idxs };
+                    sub.Measure(verts);
+                    mesh.m_SubMeshes.Add(sub);
+                }
+
+                if (bwCount > 0)
+                {
+                    if (off + (long)bwCount * 32L > bytes.Length) return false;
+                    var bws = new BoneWeight[bwCount];
+                    for (int i = 0; i < bwCount; i++)
+                    {
+                        bws[i] = new BoneWeight
+                        {
+                            weight0 = BitConverter.ToSingle(bytes, off),
+                            weight1 = BitConverter.ToSingle(bytes, off + 4),
+                            weight2 = BitConverter.ToSingle(bytes, off + 8),
+                            weight3 = BitConverter.ToSingle(bytes, off + 12),
+                            boneIndex0 = BitConverter.ToInt32(bytes, off + 16),
+                            boneIndex1 = BitConverter.ToInt32(bytes, off + 20),
+                            boneIndex2 = BitConverter.ToInt32(bytes, off + 24),
+                            boneIndex3 = BitConverter.ToInt32(bytes, off + 28),
+                        };
+                        off += 32;
+                    }
+                    mesh.m_BoneWeights = bws;
+                }
+
+                if (bpCount > 0)
+                {
+                    if (off + (long)bpCount * 64L > bytes.Length) return false;
+                    var bps = new Matrix4x4[bpCount];
+                    for (int i = 0; i < bpCount; i++)
+                    {
+                        Matrix4x4 m = default;
+                        m.m00 = BitConverter.ToSingle(bytes, off);
+                        m.m10 = BitConverter.ToSingle(bytes, off + 4);
+                        m.m20 = BitConverter.ToSingle(bytes, off + 8);
+                        m.m30 = BitConverter.ToSingle(bytes, off + 12);
+                        m.m01 = BitConverter.ToSingle(bytes, off + 16);
+                        m.m11 = BitConverter.ToSingle(bytes, off + 20);
+                        m.m21 = BitConverter.ToSingle(bytes, off + 24);
+                        m.m31 = BitConverter.ToSingle(bytes, off + 28);
+                        m.m02 = BitConverter.ToSingle(bytes, off + 32);
+                        m.m12 = BitConverter.ToSingle(bytes, off + 36);
+                        m.m22 = BitConverter.ToSingle(bytes, off + 40);
+                        m.m32 = BitConverter.ToSingle(bytes, off + 44);
+                        m.m03 = BitConverter.ToSingle(bytes, off + 48);
+                        m.m13 = BitConverter.ToSingle(bytes, off + 52);
+                        m.m23 = BitConverter.ToSingle(bytes, off + 56);
+                        m.m33 = BitConverter.ToSingle(bytes, off + 60);
+                        bps[i] = m;
+                        off += 64;
+                    }
+                    mesh.bindposes = bps;
+                }
+            }
+
+            mesh.m_PositionsVersion++;
+            mesh.m_IndicesVersion++;
+            mesh.m_DeformVersion++;
+            mesh.m_Dirty = true;
+            mesh.RecalculateBounds();
+            return true;
         }
 
         internal static bool HasPackedMesh(string guid)
@@ -526,6 +838,8 @@ namespace Unbound.IosHost
                             var mesh = new Mesh { name = info.Name };
                             info.ManagedMesh = mesh;
                             s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
+                            if (info.HasBones || info.SubmeshCount > 1)
+                                EnsurePackedMeshLoadedOnCpu(mesh);
                         }
                         result.Add((fid, info.ManagedMesh));
                     }
@@ -573,6 +887,20 @@ namespace Unbound.IosHost
                 }
                 mat.mainTextureScale = new Vector2(info.MainTexSt.x, info.MainTexSt.y);
                 mat.mainTextureOffset = new Vector2(info.MainTexSt.z, info.MainTexSt.w);
+                mat.SetFloat(s_PropMetallic, info.Metallic);
+                mat.SetFloat(s_PropGlossiness, info.Smoothness);
+                if (!string.IsNullOrEmpty(info.BumpTexGuid))
+                {
+                    var bumpTex = ResolveTexture(info.BumpTexGuid);
+                    if (bumpTex != null) mat.SetTexture(s_PropBumpMap, bumpTex);
+                }
+                if (info.BumpScale != 1f) mat.SetFloat(s_PropBumpScale, info.BumpScale);
+                if (info.Cutoff > 0f) mat.SetFloat(s_PropCutoff, info.Cutoff);
+                if (info.EmissionEnabled)
+                {
+                    mat.EnableKeyword("_EMISSION");
+                    mat.SetColor(s_PropEmissionColor, info.Emission);
+                }
                 info.ManagedMaterial = mat;
                 s_MaterialMetaByInstanceId[mat.GetInstanceID()] = info;
             }
@@ -909,6 +1237,27 @@ namespace Unbound.IosHost
             s_TransparentDraws.Clear();
             int seq = 0;
 
+            // Pre-skin visible SkinnedMeshRenderers in one zero-alloc batch before geometry emission.
+            s_SkinnedBatchScratch.Clear();
+            for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
+            {
+                if (s_ActiveRenderers[ri] is not SkinnedMeshRenderer smr) continue;
+                if ((mask & (1 << smr.m_GameObject.m_Layer)) == 0) continue;
+                var smesh = smr.sharedMesh;
+                if (smesh == null) continue;
+                EnsurePackedMeshLoadedOnCpu(smesh);
+                if (smesh.m_DeferredModel) smesh.EnsureModelLoaded();
+                if (smr.NeedsSkinForCurrentPass)
+                    s_SkinnedBatchScratch.Add(smr);
+            }
+            if (s_SkinnedBatchScratch.Count > 0)
+                SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_SkinnedBatchScratch));
+
+            bool hasShadowBounds = false;
+            Vector3 shadowMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 shadowMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            float maxShadowDist = QualitySettings.shadowDistance > 1f ? QualitySettings.shadowDistance : 60f;
+
             for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
             {
                 var r = s_ActiveRenderers[ri];
@@ -943,13 +1292,33 @@ namespace Unbound.IosHost
                     var mf = mr.m_GameObject.GetComponent<MeshFilter>();
                     var mesh = mf != null ? mf.sharedMesh : null;
                     if (mesh == null) continue;
-                    EnqueueMeshRendererDraws(mr, mesh, mr.m_Materials, mr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+                    bool castShadows = mr.shadowCastingMode != ShadowCastingMode.Off;
+                    var model = mr.transform.localToWorldMatrix;
+                    if (EnqueueMeshRendererDraws(
+                        mr, mesh, in model, castShadows, mr.receiveShadows,
+                        mr.m_Materials, mr.sharedMaterial,
+                        cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
+                    {
+                        AccumulateShadowCasterBounds(mr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
+                    }
                 }
                 else if (r is SkinnedMeshRenderer smr)
                 {
-                    var mesh = smr.sharedMesh;
-                    if (mesh == null) continue;
-                    EnqueueMeshRendererDraws(smr, mesh, smr.m_Materials, smr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                    var srcMesh = smr.sharedMesh;
+                    if (srcMesh == null) continue;
+                    EnsurePackedMeshLoadedOnCpu(srcMesh);
+                    if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
+                    var drawMesh = smr.DrawGeometry(out var drawModel);
+                    if (drawMesh == null || drawMesh.m_Vertices == null || drawMesh.m_Vertices.Length == 0) continue;
+                    bool castShadows = smr.shadowCastingMode != ShadowCastingMode.Off;
+                    if (EnqueueMeshRendererDraws(
+                        smr, drawMesh, in drawModel, castShadows, smr.receiveShadows,
+                        smr.m_Materials, smr.sharedMaterial,
+                        cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
+                    {
+                        AccumulateShadowCasterBounds(smr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
+                    }
                 }
                 else if (r is ParticleSystemRenderer psr)
                 {
@@ -1076,6 +1445,9 @@ namespace Unbound.IosHost
             if (s_OpaqueDraws.Count > 1) s_OpaqueDraws.Sort(s_CompareOpaque);
             if (s_TransparentDraws.Count > 1) s_TransparentDraws.Sort(s_CompareTransparent);
 
+            // Submit per-pass 3D PBR scene lighting, ambient, fog, and directional shadow frustum.
+            BuildAndSubmitPassLighting(cam, mask, hasShadowBounds, shadowMin, shadowMax);
+
             int drawCount = 0;
             for (int i = 0; i < s_OpaqueDraws.Count; i++)
                 EmitDrawEntry(s_OpaqueDraws[i], in camViewProj, screenWidth, screenHeight, ref drawCount);
@@ -1127,6 +1499,7 @@ namespace Unbound.IosHost
             WriteMatrix(ortho, vpBuf);
             camPosBuf[0] = w * 0.5f; camPosBuf[1] = h * 0.5f; camPosBuf[2] = -10f; camPosBuf[3] = 1f;
             unbound_ios_gfx_begin_pass(ClearDepthOnly, clearBuf, vpBuf, camPosBuf);
+            unbound_ios_gfx_mark_pass_overlay();
 
             int drawCount = 0;
             for (int i = 0; i < s_OverlayScratch.Count; i++)
@@ -1146,9 +1519,336 @@ namespace Unbound.IosHost
             return c != 0 ? c : a.GetInstanceID().CompareTo(b.GetInstanceID());
         }
 
-        static void EnqueueMeshRendererDraws(
+        static void AccumulateShadowCasterBounds(
+            Bounds b,
+            Vector3 camPos,
+            float maxDist,
+            ref bool hasBounds,
+            ref Vector3 min,
+            ref Vector3 max)
+        {
+            Vector3 bMin = b.min;
+            Vector3 bMax = b.max;
+            if (!float.IsFinite(bMin.x) || !float.IsFinite(bMax.x)) return;
+            float halfSpan = Math.Clamp(maxDist, 10f, 80f);
+            bMin.x = Math.Clamp(bMin.x, camPos.x - halfSpan, camPos.x + halfSpan);
+            bMin.y = Math.Clamp(bMin.y, camPos.y - halfSpan, camPos.y + halfSpan);
+            bMin.z = Math.Clamp(bMin.z, camPos.z - halfSpan, camPos.z + halfSpan);
+            bMax.x = Math.Clamp(bMax.x, camPos.x - halfSpan, camPos.x + halfSpan);
+            bMax.y = Math.Clamp(bMax.y, camPos.y - halfSpan, camPos.y + halfSpan);
+            bMax.z = Math.Clamp(bMax.z, camPos.z - halfSpan, camPos.z + halfSpan);
+            if (!hasBounds)
+            {
+                min = bMin;
+                max = bMax;
+                hasBounds = true;
+            }
+            else
+            {
+                if (bMin.x < min.x) min.x = bMin.x;
+                if (bMin.y < min.y) min.y = bMin.y;
+                if (bMin.z < min.z) min.z = bMin.z;
+                if (bMax.x > max.x) max.x = bMax.x;
+                if (bMax.y > max.y) max.y = bMax.y;
+                if (bMax.z > max.z) max.z = bMax.z;
+            }
+        }
+
+        static bool CanMaterialCastShadows(Material mat, int queue)
+        {
+            if (queue > 2500) return false;
+            PackedMaterialInfo meta = null;
+            if (mat != null) s_MaterialMetaByInstanceId.TryGetValue(mat.GetInstanceID(), out meta);
+            var shader = mat?.shader;
+            string shaderName = shader != null ? (shader.name ?? "") : (meta?.ShaderName ?? "");
+            var ps = shader != null ? shader.m_PassState : default;
+            if (ShaderLab.IsLit3DShader(shaderName, ps, isCanvas: false))
+                return true;
+            return !ps.Parsed && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend;
+        }
+
+        static void BuildAndSubmitPassLighting(
+            Camera cam,
+            int camMask,
+            bool hasShadowBounds,
+            Vector3 shadowMin,
+            Vector3 shadowMax)
+        {
+            IosSceneLighting lighting = default;
+            Vector3 camPos = cam.transform.position;
+            lighting.CamX = camPos.x;
+            lighting.CamY = camPos.y;
+            lighting.CamZ = camPos.z;
+            lighting.CamW = 1f;
+
+            // 1. Ambient lighting from RenderSettings (converted to linear space).
+            float ambIntensity = Math.Max(RenderSettings.ambientIntensity, 0f);
+            AmbientMode ambMode = RenderSettings.ambientMode;
+            Color skyLin = RenderSettings.ambientSkyColor.linear;
+            Color eqLin = RenderSettings.ambientEquatorColor.linear;
+            Color gndLin = RenderSettings.ambientGroundColor.linear;
+            if (ambMode == AmbientMode.Flat)
+            {
+                lighting.AmbSkyR = skyLin.r;
+                lighting.AmbSkyG = skyLin.g;
+                lighting.AmbSkyB = skyLin.b;
+                lighting.AmbMode = 0f;
+                lighting.AmbEqR = skyLin.r;
+                lighting.AmbEqG = skyLin.g;
+                lighting.AmbEqB = skyLin.b;
+                lighting.AmbGndR = skyLin.r;
+                lighting.AmbGndG = skyLin.g;
+                lighting.AmbGndB = skyLin.b;
+            }
+            else if (ambMode == AmbientMode.Trilight)
+            {
+                lighting.AmbSkyR = skyLin.r;
+                lighting.AmbSkyG = skyLin.g;
+                lighting.AmbSkyB = skyLin.b;
+                lighting.AmbMode = 1f;
+                lighting.AmbEqR = eqLin.r;
+                lighting.AmbEqG = eqLin.g;
+                lighting.AmbEqB = eqLin.b;
+                lighting.AmbGndR = gndLin.r;
+                lighting.AmbGndG = gndLin.g;
+                lighting.AmbGndB = gndLin.b;
+            }
+            else
+            {
+                lighting.AmbSkyR = skyLin.r * ambIntensity;
+                lighting.AmbSkyG = skyLin.g * ambIntensity;
+                lighting.AmbSkyB = skyLin.b * ambIntensity;
+                lighting.AmbMode = 2f;
+                lighting.AmbEqR = eqLin.r * ambIntensity;
+                lighting.AmbEqG = eqLin.g * ambIntensity;
+                lighting.AmbEqB = eqLin.b * ambIntensity;
+                lighting.AmbGndR = gndLin.r * ambIntensity;
+                lighting.AmbGndG = gndLin.g * ambIntensity;
+                lighting.AmbGndB = gndLin.b * ambIntensity;
+            }
+
+            // 2. Primary directional light (RenderSettings.sun else brightest enabled directional light)
+            //    plus up to 4 closest enabled point/spot lights (zero allocations).
+            Light primaryDir = null;
+            float bestDirIntensity = -1f;
+            var sun = RenderSettings.sun;
+            if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional
+                && !sun.IsFullyBaked && (sun.cullingMask & camMask) != 0)
+            {
+                primaryDir = sun;
+            }
+
+            int localCount = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                s_LocalLightScratch[i] = null;
+                s_LocalLightDistScratch[i] = float.PositiveInfinity;
+            }
+
+            var enabledLights = Light.s_Enabled;
+            Vector3 focusPos = camPos + cam.transform.forward * 8f;
+            for (int i = 0; i < enabledLights.Count; i++)
+            {
+                var l = enabledLights[i];
+                if (l == null || !l.isActiveAndEnabled || l.IsFullyBaked || l.intensity <= 0.0001f) continue;
+                if ((l.cullingMask & camMask) == 0) continue;
+
+                if (l.type == LightType.Directional)
+                {
+                    if (primaryDir == null && l.intensity > bestDirIntensity)
+                    {
+                        bestDirIntensity = l.intensity;
+                        primaryDir = l;
+                    }
+                }
+                else if (l.type is LightType.Point or LightType.Spot)
+                {
+                    if (l.range <= 0.001f) continue;
+                    float sqrDist = (l.transform.position - focusPos).sqrMagnitude;
+                    int insertAt = -1;
+                    int limit = Math.Min(localCount + 1, 4);
+                    for (int slot = 0; slot < limit; slot++)
+                    {
+                        if (sqrDist < s_LocalLightDistScratch[slot])
+                        {
+                            insertAt = slot;
+                            break;
+                        }
+                    }
+                    if (insertAt >= 0)
+                    {
+                        for (int shift = Math.Min(localCount, 3); shift > insertAt; shift--)
+                        {
+                            s_LocalLightScratch[shift] = s_LocalLightScratch[shift - 1];
+                            s_LocalLightDistScratch[shift] = s_LocalLightDistScratch[shift - 1];
+                        }
+                        s_LocalLightScratch[insertAt] = l;
+                        s_LocalLightDistScratch[insertAt] = sqrDist;
+                        if (localCount < 4) localCount++;
+                    }
+                }
+            }
+
+            Matrix4x4 shadowVp = Matrix4x4.identity;
+            if (primaryDir != null)
+            {
+                Vector3 toLight = -primaryDir.transform.forward;
+                float len = toLight.magnitude;
+                toLight = len > 1e-5f ? (toLight / len) : new Vector3(0.45f, 0.80f, 0.40f).normalized;
+                Color dirCol = primaryDir.FinalColor(linear: true);
+                lighting.DirX = toLight.x;
+                lighting.DirY = toLight.y;
+                lighting.DirZ = toLight.z;
+                lighting.DirEnabled = 1f;
+                lighting.DirColR = dirCol.r;
+                lighting.DirColG = dirCol.g;
+                lighting.DirColB = dirCol.b;
+
+                bool wantShadows = primaryDir.shadows != LightShadows.None
+                    && primaryDir.shadowStrength > 0.001f
+                    && hasShadowBounds;
+                if (wantShadows)
+                {
+                    lighting.ShadowStrength = Math.Clamp(primaryDir.shadowStrength, 0f, 1f);
+                    lighting.ShadowBias = Math.Clamp(primaryDir.shadowBias * 0.04f, 0.0005f, 0.01f);
+                    lighting.ShadowNormalBias = Math.Clamp(primaryDir.shadowNormalBias * 0.08f, 0.0f, 0.25f);
+                    lighting.ShadowInvSize = 1f / 2048f;
+                    lighting.ShadowsEnabled = 1f;
+                    shadowVp = BuildDirectionalShadowMatrix(toLight, shadowMin, shadowMax);
+                }
+            }
+            WriteMatrix(in shadowVp, lighting.ShadowVp);
+
+            lighting.LocalLightCount = localCount;
+            for (int i = 0; i < localCount; i++)
+            {
+                var l = s_LocalLightScratch[i];
+                Vector3 pos = l.transform.position;
+                Color col = l.FinalColor(linear: true);
+                Vector3 fwd = l.transform.forward;
+                float fwdLen = fwd.magnitude;
+                fwd = fwdLen > 1e-5f ? (fwd / fwdLen) : Vector3.forward;
+                float outerHalfRad = Math.Clamp(l.spotAngle * 0.5f, 1f, 89f) * Mathf.Deg2Rad;
+                float innerDeg = l.innerSpotAngle > 0f && l.innerSpotAngle < l.spotAngle
+                    ? l.innerSpotAngle
+                    : l.spotAngle * 0.7f;
+                float innerHalfRad = Math.Clamp(innerDeg * 0.5f, 0.5f, outerHalfRad * Mathf.Rad2Deg - 0.1f) * Mathf.Deg2Rad;
+
+                var ll = new IosLocalLight
+                {
+                    PosX = pos.x,
+                    PosY = pos.y,
+                    PosZ = pos.z,
+                    Range = l.range,
+                    ColR = col.r,
+                    ColG = col.g,
+                    ColB = col.b,
+                    LightType = l.type == LightType.Spot ? 1f : 0f,
+                    DirX = fwd.x,
+                    DirY = fwd.y,
+                    DirZ = fwd.z,
+                    CosOuter = MathF.Cos(outerHalfRad),
+                };
+                float cosInner = MathF.Cos(innerHalfRad);
+                switch (i)
+                {
+                    case 0: lighting.Local0 = ll; lighting.SpotInner0 = cosInner; break;
+                    case 1: lighting.Local1 = ll; lighting.SpotInner1 = cosInner; break;
+                    case 2: lighting.Local2 = ll; lighting.SpotInner2 = cosInner; break;
+                    case 3: lighting.Local3 = ll; lighting.SpotInner3 = cosInner; break;
+                }
+            }
+
+            // 3. Distance fog (Unity RenderSettings.fog).
+            if (RenderSettings.fog)
+            {
+                Color fogLin = RenderSettings.fogColor.linear;
+                lighting.FogR = fogLin.r;
+                lighting.FogG = fogLin.g;
+                lighting.FogB = fogLin.b;
+                lighting.FogMode = RenderSettings.fogMode switch
+                {
+                    FogMode.Linear => 1f,
+                    FogMode.Exponential => 2f,
+                    _ => 3f,
+                };
+                lighting.FogStart = RenderSettings.fogStartDistance;
+                lighting.FogEnd = RenderSettings.fogEndDistance;
+                lighting.FogDensity = RenderSettings.fogDensity;
+            }
+
+            unbound_ios_gfx_set_pass_lighting(&lighting);
+        }
+
+        /// <summary>Builds a tightly-fitted column-major orthographic shadow view-projection matrix
+        /// (clip Z in [0, 1]) enclosing the shadow-casting world AABB along <paramref name="dirToLight"/>.</summary>
+        static Matrix4x4 BuildDirectionalShadowMatrix(Vector3 dirToLight, Vector3 boundsMin, Vector3 boundsMax)
+        {
+            Vector3 center = (boundsMin + boundsMax) * 0.5f;
+            Vector3 extents = (boundsMax - boundsMin) * 0.5f;
+            float radius = MathF.Max(extents.magnitude, 2f);
+
+            Vector3 up = MathF.Abs(dirToLight.y) > 0.95f ? Vector3.forward : Vector3.up;
+            Vector3 right = Vector3.Cross(up, dirToLight).normalized;
+            Vector3 orthoUp = Vector3.Cross(dirToLight, right).normalized;
+
+            Vector3 eye = center + dirToLight * (radius + 10f);
+            Matrix4x4 view = new Matrix4x4();
+            view.m00 = right.x; view.m01 = right.y; view.m02 = right.z; view.m03 = -Vector3.Dot(right, eye);
+            view.m10 = orthoUp.x; view.m11 = orthoUp.y; view.m12 = orthoUp.z; view.m13 = -Vector3.Dot(orthoUp, eye);
+            view.m20 = dirToLight.x; view.m21 = dirToLight.y; view.m22 = dirToLight.z; view.m23 = -Vector3.Dot(dirToLight, eye);
+            view.m33 = 1f;
+
+            float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
+            float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+            float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
+            for (int cx = 0; cx < 2; cx++)
+            {
+                float px = cx == 0 ? boundsMin.x : boundsMax.x;
+                for (int cy = 0; cy < 2; cy++)
+                {
+                    float py = cy == 0 ? boundsMin.y : boundsMax.y;
+                    for (int cz = 0; cz < 2; cz++)
+                    {
+                        float pz = cz == 0 ? boundsMin.z : boundsMax.z;
+                        Vector3 lp = view.MultiplyPoint3x4(new Vector3(px, py, pz));
+                        if (lp.x < minX) minX = lp.x;
+                        if (lp.x > maxX) maxX = lp.x;
+                        if (lp.y < minY) minY = lp.y;
+                        if (lp.y > maxY) maxY = lp.y;
+                        if (lp.z < minZ) minZ = lp.z;
+                        if (lp.z > maxZ) maxZ = lp.z;
+                    }
+                }
+            }
+
+            float pad = MathF.Max(1.0f, radius * 0.08f);
+            minX -= pad; maxX += pad;
+            minY -= pad; maxY += pad;
+            float near = MathF.Max(0.1f, -maxZ - pad * 4f);
+            float far = MathF.Max(near + 1f, -minZ + pad * 2f);
+
+            Matrix4x4 proj = new Matrix4x4();
+            float invW = 1f / MathF.Max(maxX - minX, 0.01f);
+            float invH = 1f / MathF.Max(maxY - minY, 0.01f);
+            float invD = 1f / (near - far);
+            proj.m00 = 2f * invW;
+            proj.m03 = -(maxX + minX) * invW;
+            proj.m11 = 2f * invH;
+            proj.m13 = -(maxY + minY) * invH;
+            proj.m22 = invD;
+            proj.m23 = near * invD;
+            proj.m33 = 1f;
+
+            return proj * view;
+        }
+
+        static bool EnqueueMeshRendererDraws(
             Renderer renderer,
             Mesh mesh,
+            in Matrix4x4 model,
+            bool castShadows,
+            bool receiveShadows,
             Material[] mats,
             Material fallbackMat,
             Camera cam,
@@ -1163,9 +1863,9 @@ namespace Unbound.IosHost
             int iid = mesh.GetInstanceID();
             bool isPacked = s_PackedMeshPathsByInstanceId.ContainsKey(iid);
             int subCount = isPacked ? 1 : Math.Max(1, mesh.m_SubMeshes.Count);
-            var model = renderer.transform.localToWorldMatrix;
             float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
             int matLen = mats != null ? mats.Length : 0;
+            bool anyShadowCaster = false;
 
             for (int sub = 0; sub < subCount; sub++)
             {
@@ -1177,11 +1877,15 @@ namespace Unbound.IosHost
                 }
                 var mat = (matLen > 0 && sub < matLen && mats[sub] != null) ? mats[sub] : (matLen > 0 ? mats[matLen - 1] : fallbackMat);
                 int queue = mat != null ? mat.renderQueue : 2000;
+                bool subCastShadows = castShadows && CanMaterialCastShadows(mat, queue);
+                if (subCastShadows) anyShadowCaster = true;
                 var entry = new DrawEntry
                 {
                     Kind = DrawEntryKind.MeshSubmesh,
                     Mesh = mesh,
                     Submesh = sub,
+                    CastShadows = subCastShadows,
+                    ReceiveShadows = receiveShadows,
                     Material = mat,
                     Model = model,
                     Color = Color.white,
@@ -1194,6 +1898,7 @@ namespace Unbound.IosHost
                 PopulateSortingGroups(renderer, cam, camPos, camForward, sortMode, sortAxis, ref entry);
                 AddSortedEntry(in entry);
             }
+            return anyShadowCaster;
         }
 
         static void AddSortedEntry(in DrawEntry entry)
@@ -1261,7 +1966,7 @@ namespace Unbound.IosHost
                     EmitSpriteDraw(entry.Sprite, entry.Material, ref drawCount);
                     break;
                 case DrawEntryKind.MeshSubmesh:
-                    EmitMeshSubmeshDraw(entry.Mesh, entry.Submesh, entry.Material, in entry.Model, ref drawCount);
+                    EmitMeshSubmeshDraw(entry, ref drawCount);
                     break;
                 case DrawEntryKind.Particle:
                     EmitParticleDraw(entry.ParticleGeom, entry.Material, ref drawCount);
@@ -1329,8 +2034,11 @@ namespace Unbound.IosHost
                 0f, 0f, 0f, 0f);
         }
 
-        static void EmitMeshSubmeshDraw(Mesh mesh, int subIdx, Material mat, in Matrix4x4 model, ref int drawCount)
+        static void EmitMeshSubmeshDraw(in DrawEntry entry, ref int drawCount)
         {
+            var mesh = entry.Mesh;
+            int subIdx = entry.Submesh;
+            var mat = entry.Material;
             uint meshId = EnsureMeshUploaded(mesh, subIdx);
             if (meshId == 0) return;
 
@@ -1348,6 +2056,72 @@ namespace Unbound.IosHost
                 out Color outOrEmis,
                 out Vector4 modeParams);
 
+            uint bumpTexId = 0;
+            Vector4 pbrExtra = Vector4.zero;
+            if (mode == DrawModeLit3D)
+            {
+                PackedMaterialInfo meta = null;
+                if (mat != null) s_MaterialMetaByInstanceId.TryGetValue(mat.GetInstanceID(), out meta);
+                string shaderName = mat?.shader != null ? (mat.shader.name ?? "") : (meta?.ShaderName ?? "");
+                bool isLegacyBlinn = ShaderLab.IsLegacyBlinnPhongShader(shaderName);
+
+                float metallic = meta?.Metallic ?? 0f;
+                float smoothness = meta?.Smoothness ?? 0.5f;
+                float normalScale = meta?.BumpScale ?? 1f;
+                float alphaCutoff = meta?.Cutoff ?? 0f;
+
+                if (mat != null)
+                {
+                    if (TryGetMaterialFloat(mat, s_PropMetallic, out float mVal))
+                        metallic = Math.Clamp(mVal, 0f, 1f);
+                    if (TryGetMaterialFloat(mat, s_PropSmoothness, out float sVal))
+                        smoothness = Math.Clamp(sVal, 0f, 1f);
+                    else if (TryGetMaterialFloat(mat, s_PropGlossiness, out float gVal))
+                        smoothness = Math.Clamp(gVal, 0f, 1f);
+                    else if (TryGetMaterialFloat(mat, s_PropShininess, out float shVal))
+                        smoothness = Math.Clamp(shVal, 0.05f, 1f);
+
+                    var bumpTex = TryGetMaterialTexture(mat, s_PropBumpMap) as Texture2D;
+                    if (bumpTex != null)
+                    {
+                        bumpTexId = EnsureTextureUploaded(bumpTex);
+                        if (TryGetMaterialFloat(mat, s_PropBumpScale, out float bs))
+                            normalScale = bs;
+                    }
+
+                    // Gate emission strictly on _EMISSION keyword so non-emissive Standard materials do not glow.
+                    outOrEmis = Color.clear;
+                    if (mat.IsKeywordEnabled("_EMISSION") && TryGetMaterialColor(mat, s_PropEmissionColor, out Color em))
+                    {
+                        if (em.r > 0.001f || em.g > 0.001f || em.b > 0.001f)
+                        {
+                            Color emLin = em.maxColorComponent > 1f ? em : em.linear;
+                            outOrEmis = new Color(emLin.r, emLin.g, emLin.b, 1f);
+                        }
+                    }
+
+                    if ((entry.Queue >= 2400 && entry.Queue < 2600) || mat.IsKeywordEnabled("_ALPHATEST_ON"))
+                    {
+                        alphaCutoff = TryGetMaterialFloat(mat, s_PropCutoff, out float cVal)
+                            ? Math.Clamp(cVal, 0.001f, 0.999f)
+                            : 0.5f;
+                    }
+                }
+
+                modeParams = new Vector4(0f, metallic, smoothness, normalScale);
+                pbrExtra = new Vector4(
+                    entry.ReceiveShadows ? 1f : 0f,
+                    bumpTexId != 0 ? 1f : 0f,
+                    alphaCutoff,
+                    isLegacyBlinn ? 1f : 0f);
+
+                stateFlags |= StateLit3DPipeline;
+                if (entry.CastShadows && entry.Queue <= 2500)
+                    stateFlags |= StateCastShadows;
+                if (entry.ReceiveShadows)
+                    stateFlags |= StateReceiveShadows;
+            }
+
             Vector4 st = new Vector4(1f, 1f, 0f, 0f);
             if (mat != null)
             {
@@ -1360,7 +2134,7 @@ namespace Unbound.IosHost
             ref var item = ref s_DrawBuf[drawCount++];
             WriteDrawItem(
                 ref item,
-                in model,
+                in entry.Model,
                 tint,
                 outOrEmis,
                 st,
@@ -1370,7 +2144,9 @@ namespace Unbound.IosHost
                 texId,
                 stateFlags,
                 hasClip: false,
-                0f, 0f, 0f, 0f);
+                0f, 0f, 0f, 0f,
+                bumpTexId,
+                pbrExtra);
 
             int iid = mesh.GetInstanceID();
             if (mesh.m_Dirty && !s_PackedMeshPathsByInstanceId.ContainsKey(iid))
@@ -1395,6 +2171,7 @@ namespace Unbound.IosHost
                 out Color tint,
                 out Color outOrEmis,
                 out Vector4 modeParams);
+            if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
 
             var identity = Matrix4x4.identity;
             EnsureDrawCapacity(drawCount + 1);
@@ -1432,6 +2209,7 @@ namespace Unbound.IosHost
                 out Color tint,
                 out Color outOrEmis,
                 out Vector4 modeParams);
+            if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
 
             var identity = Matrix4x4.identity;
             EnsureDrawCapacity(drawCount + 1);
@@ -1919,9 +2697,11 @@ namespace Unbound.IosHost
             {
                 if (mat != null)
                 {
-                    Color mc = mat.HasProperty("_Color") ? mat.GetColor("_Color")
-                        : (mat.HasProperty("_BaseColor") ? mat.GetColor("_BaseColor")
-                        : (mat.HasProperty("_TintColor") ? mat.GetColor("_TintColor") : (meta?.Color ?? Color.white)));
+                    Color mc;
+                    if (TryGetMaterialColor(mat, s_PropColor, out var c0)) mc = c0;
+                    else if (TryGetMaterialColor(mat, s_PropBaseColor, out var c1)) mc = c1;
+                    else if (TryGetMaterialColor(mat, s_PropTintColor, out var c2)) mc = c2;
+                    else mc = meta?.Color ?? Color.white;
                     tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
                 }
 
@@ -1944,45 +2724,17 @@ namespace Unbound.IosHost
                 }
                 else
                 {
-                    bool isLit3D = !isCanvas
-                        && isOpaqueQueue
-                        && blendMode == BlendOpaque
-                        && !ps.LightingOff
-                        && (ps.HasSurfaceOrLit
-                            || shaderName == "Standard"
-                            || shaderName.IndexOf("Lit", StringComparison.OrdinalIgnoreCase) >= 0
-                            || shaderName.IndexOf("Diffuse", StringComparison.OrdinalIgnoreCase) >= 0
-                            || (meta != null && meta.ShaderKind == "lit"))
-                        && shaderName.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) < 0
-                        && shaderName.IndexOf("Sprites", StringComparison.OrdinalIgnoreCase) < 0
-                        && shaderName.IndexOf("Particles", StringComparison.OrdinalIgnoreCase) < 0
-                        && shaderName.IndexOf("UI/", StringComparison.OrdinalIgnoreCase) < 0;
+                    bool isLit3D = ShaderLab.IsLit3DShader(shaderName, ps, isCanvas)
+                        || (!isCanvas && !ps.Parsed && !ps.LightingOff && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend && isOpaqueQueue);
                     if (isLit3D)
                     {
                         mode = DrawModeLit3D;
-                        float metallic = mat != null && mat.HasProperty("_Metallic") ? mat.GetFloat("_Metallic") : (meta?.Metallic ?? 0f);
-                        float smoothness = mat != null && mat.HasProperty("_Glossiness") ? mat.GetFloat("_Glossiness")
-                            : (mat != null && mat.HasProperty("_Smoothness") ? mat.GetFloat("_Smoothness") : (meta?.Smoothness ?? 0.5f));
-                        float cutoff = mat != null && mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : 0f;
-                        if (mat != null && mat.HasProperty("_EmissionColor"))
-                        {
-                            var em = mat.GetColor("_EmissionColor");
-                            outOrEmis = new Color(em.r, em.g, em.b, metallic);
-                        }
-                        else if (meta != null)
-                        {
-                            outOrEmis = new Color(meta.Emission.r, meta.Emission.g, meta.Emission.b, metallic);
-                        }
-                        else
-                        {
-                            outOrEmis = new Color(0f, 0f, 0f, metallic);
-                        }
-                        modeParams = new Vector4(0f, smoothness, cutoff, 0f);
+                        modeParams = new Vector4(0f, meta?.Metallic ?? 0f, meta?.Smoothness ?? 0.5f, meta?.BumpScale ?? 1f);
                     }
                     else
                     {
                         mode = DrawModeUnlit2D;
-                        float cutoff = mat != null && mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : 0f;
+                        float cutoff = (mat != null && TryGetMaterialFloat(mat, s_PropCutoff, out float cf)) ? cf : 0f;
                         float noAlphaDiscard = blendMode == BlendOpaque ? 1f : 0f;
                         modeParams = new Vector4(0f, 0f, cutoff, noAlphaDiscard);
                     }
@@ -2111,7 +2863,9 @@ namespace Unbound.IosHost
             float clipMinX,
             float clipMinY,
             float clipMaxX,
-            float clipMaxY)
+            float clipMaxY,
+            uint bumpTexId = 0,
+            Vector4 pbrExtra = default)
         {
             item = default;
             fixed (float* dst = item.Model)
@@ -2130,13 +2884,21 @@ namespace Unbound.IosHost
                 item.OutOrEmisB = linOut.b;
                 item.OutOrEmisA = outOrEmis.a;
             }
+            else if (mode == DrawModeLit3D)
+            {
+                // Emission RGB is already linear when supplied by EmitMeshSubmeshDraw; A = enabled flag (0/1).
+                item.OutOrEmisR = outOrEmis.r;
+                item.OutOrEmisG = outOrEmis.g;
+                item.OutOrEmisB = outOrEmis.b;
+                item.OutOrEmisA = outOrEmis.a;
+            }
             else
             {
                 var linEm = new Color(outOrEmis.r, outOrEmis.g, outOrEmis.b, 1f).linear;
                 item.OutOrEmisR = linEm.r;
                 item.OutOrEmisG = linEm.g;
                 item.OutOrEmisB = linEm.b;
-                item.OutOrEmisA = outOrEmis.a; // metallic
+                item.OutOrEmisA = outOrEmis.a;
             }
 
             item.StX = uvSt.x;
@@ -2164,8 +2926,15 @@ namespace Unbound.IosHost
                 item.ClipMaxY = 1e9f;
             }
 
+            item.PbrExtraX = pbrExtra.x;
+            item.PbrExtraY = pbrExtra.y;
+            item.PbrExtraZ = pbrExtra.z;
+            item.PbrExtraW = pbrExtra.w;
+
             item.MeshId = meshId;
             item.TextureId = texId;
+            item.BumpTextureId = bumpTexId;
+            item.Pad = 0;
             item.StateFlags = stateFlags;
         }
 

@@ -17,7 +17,8 @@ pub const UTEX_FMT_ASTC_8X8_SRGB: u32 = 6;
 pub const UTEX_FMT_ASTC_8X8_UNORM: u32 = 7;
 
 pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-pub const UMESH_VERSION: u32 = 1;
+pub const UMESH_VERSION_V1: u32 = 1;
+pub const UMESH_VERSION: u32 = 2;
 
 pub const CLEAR_NONE: u32 = 0;
 pub const CLEAR_DEPTH_ONLY: u32 = 1;
@@ -52,12 +53,16 @@ pub mod draw_state {
     pub const HAS_STENCIL_MASKS: u64 = 1 << 41;
     pub const DOUBLE_SIDED: u64 = 1 << 42;
     pub const FRONT_FACE_CCW: u64 = 1 << 43;
+    pub const LIT_3D_PIPELINE: u64 = 1 << 44;
+    pub const CAST_SHADOWS: u64 = 1 << 45;
+    pub const RECEIVE_SHADOWS: u64 = 1 << 46;
 
     const STENCIL_REF_MASK: u64 = 0xFF << STENCIL_REF_SHIFT;
+    const NON_PIPELINE_MASK: u64 = STENCIL_REF_MASK | CAST_SHADOWS | RECEIVE_SHADOWS;
 
     #[inline]
     pub const fn pipeline_key(flags: u64) -> u64 {
-        flags & !STENCIL_REF_MASK
+        flags & !NON_PIPELINE_MASK
     }
 
     #[inline]
@@ -95,6 +100,68 @@ pub struct IosLightData {
     pub color_intensity: [f32; 4],
 }
 
+/// Active local point or spot light matching WGSL `LocalLight` (48 bytes, std140).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IosLocalLight {
+    /// `xyz` = world position, `w` = range.
+    pub pos_range: [f32; 4],
+    /// `rgb` = linear color * intensity, `w` = 0 point / 1 spot.
+    pub color_type: [f32; 4],
+    /// `xyz` = spot forward direction, `w` = cos(outer half angle).
+    pub spot_dir_outer: [f32; 4],
+}
+
+/// Per-camera-pass 3D PBR lighting, ambient, fog, and directional shadow parameters matching
+/// WGSL `SceneLighting` (416 bytes, std140).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IosSceneLighting {
+    pub camera_pos: [f32; 4],
+    /// `rgb` = linear sky/flat ambient, `w` = mode (0 Flat, 1 Trilight, 2 Skybox/Hemisphere).
+    pub ambient_sky: [f32; 4],
+    pub ambient_equator: [f32; 4],
+    pub ambient_ground: [f32; 4],
+    /// `xyz` = direction toward directional light, `w` = enabled (0/1).
+    pub dir_light_dir: [f32; 4],
+    /// `rgb` = linear directional color * intensity, `w` = shadow strength (0..1).
+    pub dir_light_color: [f32; 4],
+    /// `rgb` = linear fog color, `w` = fog mode (0 Off, 1 Linear, 2 Exp, 3 Exp2).
+    pub fog_color: [f32; 4],
+    /// `x` = fog start, `y` = fog end, `z` = fog density, `w` = local light count (0..4).
+    pub fog_params: [f32; 4],
+    /// Directional shadow orthographic view-projection matrix (column-major, clip Z in `[0, 1]`).
+    pub shadow_vp: [f32; 16],
+    /// `x` = depth bias, `y` = normal bias, `z` = inv shadow map size, `w` = shadows enabled (0/1).
+    pub shadow_params: [f32; 4],
+    pub local_lights: [IosLocalLight; 4],
+    pub local_spot_inner: [f32; 4],
+}
+
+impl Default for IosSceneLighting {
+    fn default() -> Self {
+        Self {
+            camera_pos: [0.0, 0.0, -10.0, 1.0],
+            ambient_sky: [0.212, 0.227, 0.259, 0.0],
+            ambient_equator: [0.114, 0.125, 0.133, 0.0],
+            ambient_ground: [0.047, 0.043, 0.035, 0.0],
+            dir_light_dir: [0.0, 1.0, 0.0, 0.0],
+            dir_light_color: [0.0, 0.0, 0.0, 0.0],
+            fog_color: [0.5, 0.5, 0.5, 0.0],
+            fog_params: [0.0, 300.0, 0.01, 0.0],
+            shadow_vp: [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            shadow_params: [0.002, 0.02, 1.0 / 2048.0, 0.0],
+            local_lights: [IosLocalLight::default(); 4],
+            local_spot_inner: [0.0; 4],
+        }
+    }
+}
+
 /// Single renderable 3D mesh, 2D sprite, particle, trail, line, Spine, or uGUI draw item.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,18 +169,24 @@ pub struct IosDrawItem {
     pub model: [f32; 16],
     /// Linear RGBA tint (`a` = alpha).
     pub base_color: [f32; 4],
-    /// Mode 0 (Lit3D): linear emission RGB + metallic W.
+    /// Mode 0 (Lit3D): linear emission RGB + `w` = emission_enabled (0/1).
     /// Mode 2 (TmpSdf): linear outline RGBA.
     pub outline_or_emission: [f32; 4],
     /// `xy` = tiling, `zw` = offset.
     pub uv_st: [f32; 4],
     /// `x` = draw mode (0..5), `y/z/w` = mode-specific parameters.
+    /// Mode 0 (Lit3D): `y` = metallic, `z` = smoothness, `w` = normal_scale.
     pub params: [f32; 4],
     /// Screen-space clip rect `[x_min, y_min, x_max, y_max]` in Unity bottom-left pixels.
     pub clip_rect: [f32; 4],
+    /// Mode 0 (Lit3D): `x` = receive_shadows (0/1), `y` = has_bump_map (0/1),
+    /// `z` = alpha_cutoff, `w` = blinn_phong_hint (0/1).
+    pub pbr_extra: [f32; 4],
     pub mesh_id: u32,
     pub texture_id: u32,
-    /// Packed `draw_state` bits (blend mode, depth write/compare, color mask, stencil, culling).
+    pub bump_texture_id: u32,
+    pub _pad: u32,
+    /// Packed `draw_state` bits (blend mode, depth write/compare, color mask, stencil, culling, lit3d/shadows).
     pub state_flags: u64,
 }
 
@@ -129,13 +202,17 @@ impl Default for IosDrawItem {
             base_color: [1.0, 1.0, 1.0, 1.0],
             outline_or_emission: [0.0, 0.0, 0.0, 0.0],
             uv_st: [1.0, 1.0, 0.0, 0.0],
-            params: [DRAW_MODE_LIT_3D as f32, 0.5, 0.0, 0.0],
+            params: [DRAW_MODE_LIT_3D as f32, 0.0, 0.5, 1.0],
             clip_rect: [-1e9, -1e9, 1e9, 1e9],
+            pbr_extra: [1.0, 0.0, 0.0, 0.0],
             mesh_id: 0,
             texture_id: 0,
+            bump_texture_id: 0,
+            _pad: 0,
             state_flags: draw_state::BLEND_OPAQUE
                 | draw_state::DEPTH_WRITE
-                | (4 << draw_state::DEPTH_COMP_SHIFT),
+                | (4 << draw_state::DEPTH_COMP_SHIFT)
+                | draw_state::LIT_3D_PIPELINE,
         }
     }
 }
@@ -146,6 +223,8 @@ pub struct IosRenderPass {
     pub clear_color: [f32; 4],
     pub view_proj: [f32; 16],
     pub camera_pos: [f32; 4],
+    pub lighting: IosSceneLighting,
+    pub is_overlay: bool,
     pub draws: Vec<IosDrawItem>,
 }
 
@@ -161,6 +240,8 @@ impl Default for IosRenderPass {
                 0.0, 0.0, 0.0, 1.0,
             ],
             camera_pos: [0.0, 0.0, -10.0, 1.0],
+            lighting: IosSceneLighting::default(),
+            is_overlay: false,
             draws: Vec::new(),
         }
     }
@@ -346,8 +427,35 @@ pub fn begin_pass(
         clear_color,
         view_proj,
         camera_pos,
+        lighting: IosSceneLighting {
+            camera_pos,
+            ..IosSceneLighting::default()
+        },
+        is_overlay: false,
         draws: Vec::new(),
     });
+}
+
+/// Configures 3D PBR lighting, ambient, fog, and directional shadow parameters for the active pass.
+pub fn set_pass_lighting(lighting: IosSceneLighting) {
+    let mut g = gfx()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pass) = g.building.passes.last_mut() {
+        pass.lighting = lighting;
+        pass.is_overlay = false;
+    }
+}
+
+/// Marks the active pass as a ScreenSpaceOverlay UI pass (excluded from 3D shadow passes).
+pub fn mark_pass_overlay() {
+    let mut g = gfx()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pass) = g.building.passes.last_mut() {
+        pass.is_overlay = true;
+        pass.lighting.shadow_params[3] = 0.0;
+    }
 }
 
 /// Appends draw items to the most recently started pass in the building frame.
@@ -409,6 +517,8 @@ pub fn drain_for_render(
         dst.clear_color = src.clear_color;
         dst.view_proj = src.view_proj;
         dst.camera_pos = src.camera_pos;
+        dst.lighting = src.lighting;
+        dst.is_overlay = src.is_overlay;
         dst.draws.clear();
         dst.draws.extend_from_slice(&src.draws);
     }
@@ -467,25 +577,130 @@ pub fn parse_utex(bytes: &[u8]) -> Result<DecodedUtex> {
     })
 }
 
-/// Decodes a binary `.umesh` payload produced by `unbound build ios`.
-pub fn parse_umesh(bytes: &[u8]) -> Result<(Vec<IosVertex>, Vec<u32>)> {
+/// Per-vertex 4-bone skinning influence matching `UnityEngine.BoneWeight`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IosBoneWeight {
+    pub weights: [f32; 4],
+    pub bones: [i32; 4],
+}
+
+/// Full decoded `.umesh` payload (v1 or v2) including submeshes, bone weights, and bindposes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedUmesh {
+    pub vertices: Vec<IosVertex>,
+    pub submeshes: Vec<Vec<u32>>,
+    pub bone_weights: Vec<IosBoneWeight>,
+    pub bindposes: Vec<[f32; 16]>,
+}
+
+/// Decodes a binary `.umesh` (v1 or v2) payload produced by `unbound build ios`, preserving
+/// normals, submeshes, bone weights, and bindposes.
+pub fn parse_umesh_full(bytes: &[u8]) -> Result<DecodedUmesh> {
     if bytes.len() < 16 || &bytes[0..4] != UMESH_MAGIC {
         bail!("invalid .umesh magic header");
     }
     let version = read_u32(bytes, 4);
-    if version != UMESH_VERSION {
-        bail!("unsupported .umesh version {version}");
+    match version {
+        UMESH_VERSION_V1 => {
+            let vcount = read_u32(bytes, 8) as usize;
+            let icount = read_u32(bytes, 12) as usize;
+            let expected = 16usize
+                .saturating_add(vcount.saturating_mul(48))
+                .saturating_add(icount.saturating_mul(4));
+            if bytes.len() < expected {
+                bail!("truncated .umesh v1 payload");
+            }
+            let (vertices, mut off) = read_umesh_vertices(bytes, 16, vcount);
+            let mut indices = Vec::with_capacity(icount);
+            for _ in 0..icount {
+                indices.push(read_u32(bytes, off));
+                off += 4;
+            }
+            Ok(DecodedUmesh {
+                vertices,
+                submeshes: vec![indices],
+                bone_weights: Vec::new(),
+                bindposes: Vec::new(),
+            })
+        }
+        UMESH_VERSION => {
+            if bytes.len() < 24 {
+                bail!("truncated .umesh v2 header");
+            }
+            let vcount = read_u32(bytes, 8) as usize;
+            let submesh_count = read_u32(bytes, 12) as usize;
+            let bw_count = read_u32(bytes, 16) as usize;
+            let bp_count = read_u32(bytes, 20) as usize;
+            let verts_end = 24usize.saturating_add(vcount.saturating_mul(48));
+            if bytes.len() < verts_end {
+                bail!("truncated .umesh v2 vertex payload");
+            }
+            let (vertices, mut off) = read_umesh_vertices(bytes, 24, vcount);
+            let mut submeshes = Vec::with_capacity(submesh_count);
+            for _ in 0..submesh_count {
+                if off + 4 > bytes.len() {
+                    bail!("truncated .umesh v2 submesh header");
+                }
+                let icount = read_u32(bytes, off) as usize;
+                off += 4;
+                let sub_end = off.saturating_add(icount.saturating_mul(4));
+                if bytes.len() < sub_end {
+                    bail!("truncated .umesh v2 submesh indices");
+                }
+                let mut indices = Vec::with_capacity(icount);
+                for _ in 0..icount {
+                    indices.push(read_u32(bytes, off));
+                    off += 4;
+                }
+                submeshes.push(indices);
+            }
+            let skin_end = off
+                .saturating_add(bw_count.saturating_mul(32))
+                .saturating_add(bp_count.saturating_mul(64));
+            if bytes.len() < skin_end {
+                bail!("truncated .umesh v2 skinning payload");
+            }
+            let mut bone_weights = Vec::with_capacity(bw_count);
+            for _ in 0..bw_count {
+                bone_weights.push(IosBoneWeight {
+                    weights: [
+                        read_f32(bytes, off),
+                        read_f32(bytes, off + 4),
+                        read_f32(bytes, off + 8),
+                        read_f32(bytes, off + 12),
+                    ],
+                    bones: [
+                        read_i32(bytes, off + 16),
+                        read_i32(bytes, off + 20),
+                        read_i32(bytes, off + 24),
+                        read_i32(bytes, off + 28),
+                    ],
+                });
+                off += 32;
+            }
+            let mut bindposes = Vec::with_capacity(bp_count);
+            for _ in 0..bp_count {
+                let mut m = [0.0f32; 16];
+                for slot in &mut m {
+                    *slot = read_f32(bytes, off);
+                    off += 4;
+                }
+                bindposes.push(m);
+            }
+            Ok(DecodedUmesh {
+                vertices,
+                submeshes,
+                bone_weights,
+                bindposes,
+            })
+        }
+        other => bail!("unsupported .umesh version {other}"),
     }
-    let vcount = read_u32(bytes, 8) as usize;
-    let icount = read_u32(bytes, 12) as usize;
-    let expected = 16usize
-        .saturating_add(vcount.saturating_mul(48))
-        .saturating_add(icount.saturating_mul(4));
-    if bytes.len() < expected {
-        bail!("truncated .umesh payload");
-    }
+}
+
+fn read_umesh_vertices(bytes: &[u8], mut off: usize, vcount: usize) -> (Vec<IosVertex>, usize) {
     let mut vertices = Vec::with_capacity(vcount);
-    let mut off = 16usize;
     for _ in 0..vcount {
         vertices.push(IosVertex {
             position: [
@@ -508,17 +723,23 @@ pub fn parse_umesh(bytes: &[u8]) -> Result<(Vec<IosVertex>, Vec<u32>)> {
         });
         off += 48;
     }
-    let mut indices = Vec::with_capacity(icount);
-    for _ in 0..icount {
-        indices.push(read_u32(bytes, off));
-        off += 4;
+    (vertices, off)
+}
+
+/// Decodes a binary `.umesh` payload produced by `unbound build ios` into flat GPU buffers.
+pub fn parse_umesh(bytes: &[u8]) -> Result<(Vec<IosVertex>, Vec<u32>)> {
+    let full = parse_umesh_full(bytes)?;
+    let total_indices: usize = full.submeshes.iter().map(Vec::len).sum();
+    let mut indices = Vec::with_capacity(total_indices);
+    for sub in full.submeshes {
+        indices.extend_from_slice(&sub);
     }
-    Ok((vertices, indices))
+    Ok((full.vertices, indices))
 }
 
 /// Version header line embedded at the top of `mobile_uber.wgsl` so stale packed shaders fall back
 /// cleanly to the runtime's matching WGSL source.
-pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V2";
+pub const MOBILE_UBER_WGSL_HEADER: &str = "// UNBOUND_MOBILE_UBER_WGSL_V3";
 
 /// Loads the host-precompiled WGSL shader from `Data/unbound/shaders/` (falling back to the
 /// built-in shader string if a standalone bundle does not include a shader pack or uses an older
@@ -547,12 +768,22 @@ fn read_u32(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
+fn read_i32(bytes: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
 fn read_f32(bytes: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
 /// Unified multi-mode mobile WGSL shader shared with `crates/unbound/src/build_ios_assets.rs`.
 pub const FALLBACK_MOBILE_UBER_WGSL: &str = include_str!("mobile_uber.wgsl");
+
+/// Dedicated 3D PBR + Blinn-Phong + PCF shadow Metal WGSL shader.
+pub const FALLBACK_MOBILE_LIT3D_WGSL: &str = include_str!("mobile_lit3d.wgsl");
+
+/// Dedicated 2048² directional shadow-caster Metal WGSL shader.
+pub const FALLBACK_MOBILE_SHADOW_WGSL: &str = include_str!("mobile_shadow.wgsl");
 
 #[cfg(test)]
 mod tests {
@@ -561,16 +792,25 @@ mod tests {
 
     #[test]
     fn draw_item_abi_and_state_flags() {
+        assert_eq!(size_of::<IosLocalLight>(), 48);
+        assert_eq!(size_of::<IosSceneLighting>(), 416);
+        assert_eq!(offset_of!(IosSceneLighting, shadow_vp), 128);
+        assert_eq!(offset_of!(IosSceneLighting, shadow_params), 192);
+        assert_eq!(offset_of!(IosSceneLighting, local_lights), 208);
+        assert_eq!(offset_of!(IosSceneLighting, local_spot_inner), 400);
+
         assert_eq!(offset_of!(IosDrawItem, model), 0);
         assert_eq!(offset_of!(IosDrawItem, base_color), 64);
         assert_eq!(offset_of!(IosDrawItem, outline_or_emission), 80);
         assert_eq!(offset_of!(IosDrawItem, uv_st), 96);
         assert_eq!(offset_of!(IosDrawItem, params), 112);
         assert_eq!(offset_of!(IosDrawItem, clip_rect), 128);
-        assert_eq!(offset_of!(IosDrawItem, mesh_id), 144);
-        assert_eq!(offset_of!(IosDrawItem, texture_id), 148);
-        assert_eq!(offset_of!(IosDrawItem, state_flags), 152);
-        assert_eq!(size_of::<IosDrawItem>(), 160);
+        assert_eq!(offset_of!(IosDrawItem, pbr_extra), 144);
+        assert_eq!(offset_of!(IosDrawItem, mesh_id), 160);
+        assert_eq!(offset_of!(IosDrawItem, texture_id), 164);
+        assert_eq!(offset_of!(IosDrawItem, bump_texture_id), 168);
+        assert_eq!(offset_of!(IosDrawItem, state_flags), 176);
+        assert_eq!(size_of::<IosDrawItem>(), 184);
 
         let flags = draw_state::BLEND_PREMUL
             | (3u64 << draw_state::STENCIL_COMP_SHIFT)
@@ -583,6 +823,19 @@ mod tests {
         assert_eq!(
             draw_state::pipeline_key(flags),
             draw_state::pipeline_key(flags_diff_ref)
+        );
+
+        let lit_base =
+            draw_state::BLEND_OPAQUE | draw_state::DEPTH_WRITE | draw_state::LIT_3D_PIPELINE;
+        assert_eq!(
+            draw_state::pipeline_key(lit_base),
+            draw_state::pipeline_key(
+                lit_base | draw_state::CAST_SHADOWS | draw_state::RECEIVE_SHADOWS
+            )
+        );
+        assert_ne!(
+            draw_state::pipeline_key(lit_base),
+            draw_state::pipeline_key(draw_state::BLEND_OPAQUE | draw_state::DEPTH_WRITE)
         );
     }
 
@@ -609,23 +862,71 @@ mod tests {
         assert_eq!(parsed.mips.len(), 1);
         assert_eq!(parsed.mips[0].2.len(), 64);
 
-        let mut umesh = Vec::new();
-        umesh.extend_from_slice(UMESH_MAGIC);
-        umesh.extend_from_slice(&UMESH_VERSION.to_le_bytes());
-        umesh.extend_from_slice(&1u32.to_le_bytes());
-        umesh.extend_from_slice(&3u32.to_le_bytes());
+        // v1 backward compatibility
+        let mut umesh_v1 = Vec::new();
+        umesh_v1.extend_from_slice(UMESH_MAGIC);
+        umesh_v1.extend_from_slice(&UMESH_VERSION_V1.to_le_bytes());
+        umesh_v1.extend_from_slice(&1u32.to_le_bytes());
+        umesh_v1.extend_from_slice(&3u32.to_le_bytes());
         for f in [
             1.0f32, 2.0, 3.0, 0.0, 1.0, 0.0, 0.5, 0.25, 1.0, 0.5, 0.25, 1.0,
         ] {
-            umesh.extend_from_slice(&f.to_le_bytes());
+            umesh_v1.extend_from_slice(&f.to_le_bytes());
         }
         for i in [0u32, 0, 0] {
-            umesh.extend_from_slice(&i.to_le_bytes());
+            umesh_v1.extend_from_slice(&i.to_le_bytes());
         }
-        let (verts, idxs) = parse_umesh(&umesh).unwrap();
+        let (verts, idxs) = parse_umesh(&umesh_v1).unwrap();
         assert_eq!(verts.len(), 1);
         assert_eq!(verts[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(verts[0].normal, [0.0, 1.0, 0.0]);
         assert_eq!(verts[0].uv, [0.5, 0.25]);
         assert_eq!(idxs, vec![0, 0, 0]);
+
+        // v2 with multiple submeshes, bone weights, and bindposes
+        let mut umesh_v2 = Vec::new();
+        umesh_v2.extend_from_slice(UMESH_MAGIC);
+        umesh_v2.extend_from_slice(&UMESH_VERSION.to_le_bytes());
+        umesh_v2.extend_from_slice(&2u32.to_le_bytes()); // vcount
+        umesh_v2.extend_from_slice(&2u32.to_le_bytes()); // submesh_count
+        umesh_v2.extend_from_slice(&2u32.to_le_bytes()); // bone_weight_count
+        umesh_v2.extend_from_slice(&1u32.to_le_bytes()); // bindpose_count
+        for f in [
+            0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, // v0
+            1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, // v1
+        ] {
+            umesh_v2.extend_from_slice(&f.to_le_bytes());
+        }
+        // submesh 0: 3 indices; submesh 1: 3 indices
+        for u in [3u32, 0, 1, 0, 3, 1, 0, 1] {
+            umesh_v2.extend_from_slice(&u.to_le_bytes());
+        }
+        // 2 bone weights
+        for (ws, bs) in [
+            ([0.75f32, 0.25, 0.0, 0.0], [0i32, 1, 0, 0]),
+            ([1.0f32, 0.0, 0.0, 0.0], [1i32, 0, 0, 0]),
+        ] {
+            for w in ws {
+                umesh_v2.extend_from_slice(&w.to_le_bytes());
+            }
+            for b in bs {
+                umesh_v2.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        // 1 identity bindpose
+        let id_mat = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for f in id_mat {
+            umesh_v2.extend_from_slice(&f.to_le_bytes());
+        }
+        let full = parse_umesh_full(&umesh_v2).unwrap();
+        assert_eq!(full.vertices.len(), 2);
+        assert_eq!(full.vertices[1].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(full.submeshes, vec![vec![0, 1, 0], vec![1, 0, 1]]);
+        assert_eq!(full.bone_weights.len(), 2);
+        assert_eq!(full.bone_weights[0].weights, [0.75, 0.25, 0.0, 0.0]);
+        assert_eq!(full.bone_weights[0].bones, [0, 1, 0, 0]);
+        assert_eq!(full.bindposes, vec![id_mat]);
     }
 }

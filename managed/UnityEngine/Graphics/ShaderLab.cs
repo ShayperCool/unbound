@@ -52,13 +52,15 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(source)) return st;
             st.Parsed = true;
             st.UsesPackedUv = source.IndexOf("UnpackToVec2", StringComparison.Ordinal) >= 0;
-            st.HasSurfaceOrLit = source.IndexOf("#pragma surface", StringComparison.OrdinalIgnoreCase) >= 0;
-
             // Strip comments BEFORE program blocks so a commented-out `// CGPROGRAM` cannot swallow
             // subsequent ShaderLab commands, then inspect only the first SubShader up to the end of
             // its first Pass (so secondary passes like ShadowCaster cannot overwrite Pass 0 state).
             string noComments = s_Comments.Replace(source, " ");
             string stripped = s_ProgramBlock.Replace(noComments, " ");
+            st.HasSurfaceOrLit = noComments.IndexOf("#pragma surface", StringComparison.OrdinalIgnoreCase) >= 0
+                || ContainsLightModeTag(stripped, "ForwardBase")
+                || ContainsLightModeTag(stripped, "UniversalForward")
+                || ContainsLightModeTag(stripped, "UniversalForwardOnly");
             int subIdx = stripped.IndexOf("SubShader", StringComparison.OrdinalIgnoreCase);
             if (subIdx < 0) return st;
             stripped = stripped.Substring(subIdx);
@@ -214,6 +216,92 @@ namespace Unbound.Runtime
                 }
             }
             return st;
+        }
+
+        static bool ContainsLightModeTag(string source, string mode)
+        {
+            int idx = 0;
+            while ((idx = source.IndexOf("LightMode", idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                idx += "LightMode".Length;
+                int eq = source.IndexOf('=', idx);
+                if (eq < 0 || eq - idx > 8) continue;
+                int valStart = eq + 1;
+                while (valStart < source.Length && (source[valStart] == ' ' || source[valStart] == '\t' || source[valStart] == '"'))
+                    valStart++;
+                if (valStart + mode.Length <= source.Length
+                    && string.Compare(source, valStart, mode, 0, mode.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                {
+                    int end = valStart + mode.Length;
+                    if (end >= source.Length || source[end] == '"' || source[end] == ' ' || source[end] == '\t' || source[end] == '}')
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Classifies whether a shader should render through the mobile lit 3D PBR/Blinn-Phong
+        /// pipeline or the fast unlit 2D/UI/Sprite/Spine pipeline.</summary>
+        internal static bool IsLit3DShader(string shaderName, ShaderPassState ps, bool isCanvas)
+        {
+            if (isCanvas || ps.LightingOff) return false;
+            if (string.IsNullOrEmpty(shaderName)) return false;
+
+            // Explicit unlit / 2D / UI / VFX shader families always use the fast unlit path.
+            if (shaderName.StartsWith("UI/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Sprites/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Unlit/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("GUI/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Skybox/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Hidden/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("/Unlit", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Particles", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Spine", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("tk2d", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (ps.Parsed)
+                return ps.HasSurfaceOrLit;
+
+            // Built-in / URP / Mobile / Legacy lit 3D shaders (no project .shader source parsed).
+            if (shaderName.Equals("Standard", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Standard (", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Autodesk Interactive", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Diffuse", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Specular", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("VertexLit", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Bumped ", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Nature/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Mobile/Diffuse", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Mobile/Bumped", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Mobile/VertexLit", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("/Lit", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Simple Lit", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Complex Lit", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Baked Lit", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>Returns true for Legacy/Mobile diffuse/specular shaders that use a Blinn-Phong
+        /// shading response instead of PBR metallic-roughness.</summary>
+        internal static bool IsLegacyBlinnPhongShader(string shaderName)
+        {
+            if (string.IsNullOrEmpty(shaderName)) return false;
+            return shaderName.StartsWith("Mobile/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Diffuse", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Specular", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("VertexLit", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Bumped ", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Simple Lit", StringComparison.OrdinalIgnoreCase);
         }
 
         static byte ParseCompareFunction(string name)
