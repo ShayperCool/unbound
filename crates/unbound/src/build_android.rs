@@ -730,6 +730,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             managed_runtime_dlls = dlls;
         }
         stage_android_openssl(&toolchain, abi, min_sdk, &abi_dir)?;
+        stage_android_physx(&workspace_root, &toolchain, abi, min_sdk, &abi_dir)?;
     }
 
     // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR)
@@ -1840,6 +1841,465 @@ fn stage_android_openssl(
 
     fs::copy(&cached_crypto, abi_lib_dir.join("libcrypto.so"))?;
     fs::copy(&cached_ssl, abi_lib_dir.join("libssl.so"))?;
+    Ok(())
+}
+
+const ANDROID_PHYSX_CACHE_VERSION: u32 = 1;
+
+fn collect_dirs_recursive(dir: &Path, into: &mut Vec<PathBuf>) -> Result<()> {
+    into.push(dir.to_path_buf());
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        collect_dirs_recursive(&entry, into)?;
+    }
+    Ok(())
+}
+
+fn collect_ext_recursive(dir: &Path, ext: &str, into: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_ext_recursive(&entry, ext, into)?;
+        } else if entry.extension().is_some_and(|e| e == ext) {
+            into.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn prepare_mbedtls_source(native: &Path) -> Result<PathBuf> {
+    let script = native.join("mbedtls/source.py");
+    let py = std::env::var_os("PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let out = Command::new(&py)
+        .arg(&script)
+        .output()
+        .with_context(|| format!("running {}", script.display()))?;
+    if !out.status.success() {
+        bail!(
+            "preparing Mbed TLS sources failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+struct AndroidPhysxSources {
+    physx_includes: Vec<PathBuf>,
+    physx_sources: Vec<PathBuf>,
+    nvcloth_includes: Vec<PathBuf>,
+    nvcloth_sources: Vec<PathBuf>,
+    mbedtls_includes: Vec<PathBuf>,
+    mbedtls_sources: Vec<PathBuf>,
+    tess_includes: Vec<PathBuf>,
+    tess_sources: Vec<PathBuf>,
+    headers: Vec<PathBuf>,
+    physx_shim: PathBuf,
+    cloth_shim: PathBuf,
+    tls_shim: PathBuf,
+}
+
+fn gather_android_physx_sources(workspace_root: &Path) -> Result<AndroidPhysxSources> {
+    let native = workspace_root.join("native");
+    let physx = native.join("physx");
+    let nvcloth = native.join("nvcloth");
+    let tess = native.join("libtess2");
+    let mbedtls = prepare_mbedtls_source(&native)?;
+
+    let mut physx_includes = Vec::new();
+    collect_dirs_recursive(&physx.join("source"), &mut physx_includes)?;
+    physx_includes.push(physx.join("include"));
+    physx_includes.push(physx.join("pxshared/include"));
+
+    let mut physx_sources = Vec::new();
+    collect_ext_recursive(&physx.join("source"), "cpp", &mut physx_sources)?;
+    physx_sources.retain(|path| {
+        let rel = path.strip_prefix(&physx).unwrap_or(path);
+        !rel.components().any(|c| c.as_os_str() == "windows")
+    });
+
+    let nvcloth_includes = vec![
+        nvcloth.join("include"),
+        nvcloth.join("extensions/include"),
+        nvcloth.join("src"),
+        nvcloth.join("extensions/src"),
+        physx.join("pxshared/include"),
+    ];
+    let mut nvcloth_sources = Vec::new();
+    for dir in ["src", "extensions/src"] {
+        for entry in fs::read_dir(nvcloth.join(dir))
+            .with_context(|| format!("reading {}", nvcloth.join(dir).display()))?
+        {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "cpp") {
+                nvcloth_sources.push(path);
+            }
+        }
+    }
+    nvcloth_sources.push(nvcloth.join("include/NvCloth/ps/PsAllocator.cpp"));
+    nvcloth_sources.push(nvcloth.join("src/ps/unix/PsUnixAtomic.cpp"));
+    nvcloth_sources.sort();
+
+    let mbedtls_includes = vec![mbedtls.join("include"), mbedtls.join("library")];
+    let mut mbedtls_sources = Vec::new();
+    collect_ext_recursive(&mbedtls.join("library"), "c", &mut mbedtls_sources)?;
+
+    let tess_includes = vec![tess.join("Include"), tess.join("Source")];
+    let mut tess_sources = Vec::new();
+    collect_ext_recursive(&tess.join("Source"), "c", &mut tess_sources)?;
+    tess_sources.sort();
+    tess_sources.push(native.join("unbound_tess.c"));
+
+    let mut headers = Vec::new();
+    for dir in ["source", "include", "pxshared"] {
+        collect_ext_recursive(&physx.join(dir), "h", &mut headers)?;
+    }
+    collect_ext_recursive(&nvcloth, "h", &mut headers)?;
+    collect_ext_recursive(&mbedtls.join("include"), "h", &mut headers)?;
+    collect_ext_recursive(&mbedtls.join("library"), "h", &mut headers)?;
+    collect_ext_recursive(&tess.join("Include"), "h", &mut headers)?;
+    collect_ext_recursive(&tess.join("Source"), "h", &mut headers)?;
+
+    Ok(AndroidPhysxSources {
+        physx_includes,
+        physx_sources,
+        nvcloth_includes,
+        nvcloth_sources,
+        mbedtls_includes,
+        mbedtls_sources,
+        tess_includes,
+        tess_sources,
+        headers,
+        physx_shim: native.join("unbound_physx.cpp"),
+        cloth_shim: native.join("unbound_cloth.cpp"),
+        tls_shim: native.join("unbound_tls.c"),
+    })
+}
+
+fn compute_android_physx_fingerprint(
+    sources: &AndroidPhysxSources,
+    abi: AndroidAbi,
+    min_sdk: u32,
+    clang_id: &str,
+) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-android-physx-v");
+    hasher.update(&ANDROID_PHYSX_CACHE_VERSION.to_le_bytes());
+    hasher.update(abi.rust_triple().as_bytes());
+    hasher.update(&min_sdk.to_le_bytes());
+    hasher.update(clang_id.as_bytes());
+
+    let all_files = sources
+        .physx_sources
+        .iter()
+        .chain(sources.nvcloth_sources.iter())
+        .chain(sources.mbedtls_sources.iter())
+        .chain(sources.tess_sources.iter())
+        .chain(sources.headers.iter())
+        .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim]);
+    for path in all_files {
+        let rel = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        hasher.update(&(rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Cross-compiles PhysX 4.1, NvCloth 1.1, Mbed TLS 3.6, libtess2, and Unbound's native shims into
+/// `libunbound_physx.so` for Android (cached by content hash under `~/.cache/unbound/android-physx/`)
+/// and copies it into `abi_lib_dir` so 3D Physics (`Rigidbody`, `Collider`, `CharacterController`,
+/// `Physics.Raycast`), Cloth, UI Toolkit fills, and Unity TLS run natively on device.
+fn stage_android_physx(
+    workspace_root: &Path,
+    toolchain: &AndroidToolchain,
+    abi: AndroidAbi,
+    min_sdk: u32,
+    abi_lib_dir: &Path,
+) -> Result<()> {
+    use rayon::prelude::*;
+
+    if let Some(override_dir) = std::env::var_os("UNBOUND_ANDROID_PHYSX_DIR") {
+        let base = PathBuf::from(override_dir);
+        let dir = if base.join(abi.android_name()).is_dir() {
+            base.join(abi.android_name())
+        } else {
+            base
+        };
+        let so = dir.join("libunbound_physx.so");
+        if so.is_file() {
+            fs::copy(&so, abi_lib_dir.join("libunbound_physx.so"))?;
+            return Ok(());
+        }
+        bail!(
+            "UNBOUND_ANDROID_PHYSX_DIR={} does not contain libunbound_physx.so for {}",
+            dir.display(),
+            abi.android_name()
+        );
+    }
+
+    let api_level = min_sdk.max(24);
+    let clang = toolchain.clang_for(abi, api_level)?;
+    let clangxx = toolchain.clangxx_for(abi, api_level)?;
+    let ar = toolchain.ar();
+
+    let clang_ver = Command::new(&clangxx)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_else(|_| clangxx.to_string_lossy().into_owned());
+
+    let sources = gather_android_physx_sources(workspace_root)?;
+    let fingerprint = compute_android_physx_fingerprint(&sources, abi, api_level, &clang_ver)?;
+
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let cache_dir = cache_root
+        .join("unbound/android-physx")
+        .join(abi.android_name())
+        .join(&fingerprint);
+    let cached_so = cache_dir.join("libunbound_physx.so");
+
+    if !cached_so.is_file() {
+        let started = Instant::now();
+        println!(
+            "Cross-compiling libunbound_physx.so ({}, PhysX 4.1 + NvCloth + Mbed TLS + libtess2, cached once)...",
+            abi.android_name()
+        );
+        let work = cache_root.join("unbound/android-physx").join(format!(
+            "build-{}-{}",
+            abi.android_name(),
+            std::process::id()
+        ));
+        if work.exists() {
+            let _ = fs::remove_dir_all(&work);
+        }
+        fs::create_dir_all(&work)?;
+
+        let build_result: Result<()> = (|| {
+            let physx_flags: Vec<String> = {
+                let mut f = vec![
+                    "-O2".into(),
+                    "-fPIC".into(),
+                    "-std=c++14".into(),
+                    "-fno-rtti".into(),
+                    "-fno-exceptions".into(),
+                    "-fno-strict-aliasing".into(),
+                    "-ffp-contract=off".into(),
+                    "-fvisibility=hidden".into(),
+                    "-w".into(),
+                    "-DANDROID".into(),
+                    "-DNDEBUG".into(),
+                    "-DPX_SUPPORT_PVD=0".into(),
+                    "-DPX_PHYSX_STATIC_LIB".into(),
+                    "-DDISABLE_CUDA_PHYSX".into(),
+                    "-DPX_NVTX=0".into(),
+                    "-DPX_COOKING".into(),
+                ];
+                for inc in &sources.physx_includes {
+                    f.push("-I".into());
+                    f.push(inc.to_string_lossy().into_owned());
+                }
+                f
+            };
+
+            let nvcloth_flags: Vec<String> = {
+                let mut f = vec![
+                    "-O2".into(),
+                    "-fPIC".into(),
+                    "-std=c++14".into(),
+                    "-fno-rtti".into(),
+                    "-fno-exceptions".into(),
+                    "-fno-strict-aliasing".into(),
+                    "-ffp-contract=off".into(),
+                    "-fvisibility=hidden".into(),
+                    "-w".into(),
+                    "-DANDROID".into(),
+                    "-DNDEBUG".into(),
+                    "-DNV_CLOTH_ENABLE_CUDA=0".into(),
+                    "-DNV_CLOTH_ENABLE_DX11=0".into(),
+                ];
+                if matches!(abi, AndroidAbi::Arm64V8a | AndroidAbi::ArmeabiV7a) {
+                    f.push("-U__ARM_NEON".into());
+                    f.push("-U__ARM_NEON__".into());
+                }
+                for inc in &sources.nvcloth_includes {
+                    f.push("-I".into());
+                    f.push(inc.to_string_lossy().into_owned());
+                }
+                f
+            };
+
+            let mbedtls_flags: Vec<String> = {
+                let mut f = vec![
+                    "-O2".into(),
+                    "-fPIC".into(),
+                    "-std=c99".into(),
+                    "-fno-strict-aliasing".into(),
+                    "-fvisibility=hidden".into(),
+                    "-w".into(),
+                ];
+                for inc in &sources.mbedtls_includes {
+                    f.push("-I".into());
+                    f.push(inc.to_string_lossy().into_owned());
+                }
+                f
+            };
+
+            let tess_flags: Vec<String> = {
+                let mut f = vec![
+                    "-O2".into(),
+                    "-fPIC".into(),
+                    "-ffp-contract=off".into(),
+                    "-fvisibility=hidden".into(),
+                    "-w".into(),
+                    "-DNDEBUG".into(),
+                ];
+                for inc in &sources.tess_includes {
+                    f.push("-I".into());
+                    f.push(inc.to_string_lossy().into_owned());
+                }
+                f
+            };
+
+            let compile_group = |tag: &str,
+                                 compiler: &Path,
+                                 flags: &[String],
+                                 files: &[PathBuf]|
+             -> Result<Vec<PathBuf>> {
+                let obj_dir = work.join(tag);
+                fs::create_dir_all(&obj_dir)?;
+                let objs: Vec<Result<PathBuf>> = files
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, src)| {
+                        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("obj");
+                        let obj = obj_dir.join(format!("{i:04}_{stem}.o"));
+                        let out = Command::new(compiler)
+                            .args(flags)
+                            .arg("-c")
+                            .arg(src)
+                            .arg("-o")
+                            .arg(&obj)
+                            .output()
+                            .with_context(|| format!("compiling {}", src.display()))?;
+                        if !out.status.success() {
+                            bail!(
+                                "compiling {} failed:\n{}",
+                                src.display(),
+                                String::from_utf8_lossy(&out.stderr)
+                            );
+                        }
+                        Ok(obj)
+                    })
+                    .collect();
+                objs.into_iter().collect()
+            };
+
+            let archive_objs = |name: &str, objs: &[PathBuf]| -> Result<PathBuf> {
+                let archive_path = work.join(format!("lib{name}.a"));
+                let mut cmd = Command::new(&ar);
+                cmd.arg("rcs").arg(&archive_path).args(objs);
+                run_checked(&mut cmd, &format!("llvm-ar lib{name}.a"))?;
+                Ok(archive_path)
+            };
+
+            let physx_objs =
+                compile_group("physx", &clangxx, &physx_flags, &sources.physx_sources)?;
+            let physx_a = archive_objs("unbound_physx_sdk", &physx_objs)?;
+
+            let nvcloth_objs = compile_group(
+                "nvcloth",
+                &clangxx,
+                &nvcloth_flags,
+                &sources.nvcloth_sources,
+            )?;
+            let nvcloth_a = archive_objs("unbound_nvcloth_sdk", &nvcloth_objs)?;
+
+            let mbedtls_objs =
+                compile_group("mbedtls", &clang, &mbedtls_flags, &sources.mbedtls_sources)?;
+            let mbedtls_a = archive_objs("unbound_mbedtls_sdk", &mbedtls_objs)?;
+
+            let tess_objs = compile_group("tess", &clang, &tess_flags, &sources.tess_sources)?;
+            let physx_shim_objs = compile_group(
+                "shim_physx",
+                &clangxx,
+                &physx_flags,
+                std::slice::from_ref(&sources.physx_shim),
+            )?;
+            let cloth_shim_objs = compile_group(
+                "shim_cloth",
+                &clangxx,
+                &nvcloth_flags,
+                std::slice::from_ref(&sources.cloth_shim),
+            )?;
+            let tls_shim_objs = compile_group(
+                "shim_tls",
+                &clang,
+                &mbedtls_flags,
+                std::slice::from_ref(&sources.tls_shim),
+            )?;
+
+            let built_so = work.join("libunbound_physx.so");
+            let mut link = Command::new(&clangxx);
+            link.args([
+                "-shared",
+                "-static-libstdc++",
+                "-Wl,--exclude-libs,ALL",
+                "-Wl,-soname,libunbound_physx.so",
+                "-Wl,--gc-sections",
+                "-o",
+            ])
+            .arg(&built_so)
+            .args(&physx_shim_objs)
+            .args(&cloth_shim_objs)
+            .args(&tls_shim_objs)
+            .args(&tess_objs)
+            .arg(&physx_a)
+            .arg(&nvcloth_a)
+            .arg(&mbedtls_a)
+            .args(["-llog", "-lm", "-ldl"]);
+            run_checked(&mut link, "link libunbound_physx.so for Android")?;
+
+            let strip = toolchain.ndk_llvm_bin.join(exe("llvm-strip"));
+            if strip.is_file() {
+                let _ = Command::new(&strip)
+                    .args(["--strip-unneeded"])
+                    .arg(&built_so)
+                    .status();
+            }
+
+            fs::create_dir_all(&cache_dir)?;
+            let tmp_cache = cache_dir.join(format!("libunbound_physx.{}.tmp", std::process::id()));
+            fs::copy(&built_so, &tmp_cache)?;
+            fs::rename(&tmp_cache, &cached_so)?;
+            println!(
+                "Built libunbound_physx.so ({}, {:.2} MB) in {:.1}s",
+                abi.android_name(),
+                fs::metadata(&cached_so).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&work);
+        build_result?;
+    }
+
+    fs::copy(&cached_so, abi_lib_dir.join("libunbound_physx.so"))?;
     Ok(())
 }
 
@@ -3832,5 +4292,51 @@ mod tests {
         assert!(!texture_meta_compression_flags(&p_android_compressed).0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_physx_sources_and_fingerprint_are_deterministic_and_exclude_windows() {
+        let root = find_workspace_root().unwrap();
+        let sources = gather_android_physx_sources(&root).unwrap();
+        assert!(
+            !sources.physx_sources.is_empty(),
+            "expected PhysX C++ sources"
+        );
+        assert!(
+            !sources.nvcloth_sources.is_empty(),
+            "expected NvCloth C++ sources"
+        );
+        assert!(
+            !sources.mbedtls_sources.is_empty(),
+            "expected Mbed TLS C sources"
+        );
+        assert!(
+            !sources.tess_sources.is_empty(),
+            "expected libtess2 C sources"
+        );
+        assert!(
+            sources
+                .physx_sources
+                .iter()
+                .all(|p| !p.components().any(|c| c.as_os_str() == "windows")),
+            "Windows-only PhysX files must be excluded from Android builds"
+        );
+        assert!(sources.physx_shim.is_file());
+        assert!(sources.cloth_shim.is_file());
+        assert!(sources.tls_shim.is_file());
+
+        let fp1 = compute_android_physx_fingerprint(&sources, AndroidAbi::Arm64V8a, 24, "clang-28")
+            .unwrap();
+        let fp2 = compute_android_physx_fingerprint(&sources, AndroidAbi::Arm64V8a, 24, "clang-28")
+            .unwrap();
+        let fp_x64 =
+            compute_android_physx_fingerprint(&sources, AndroidAbi::X86_64, 24, "clang-28")
+                .unwrap();
+        let fp_api =
+            compute_android_physx_fingerprint(&sources, AndroidAbi::Arm64V8a, 28, "clang-28")
+                .unwrap();
+        assert_eq!(fp1, fp2);
+        assert_ne!(fp1, fp_x64);
+        assert_ne!(fp1, fp_api);
     }
 }

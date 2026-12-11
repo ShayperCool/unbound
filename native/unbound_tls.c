@@ -283,6 +283,10 @@ static void load_system_roots(void) {
         CFRelease(der);
     }
     CFRelease(anchors);
+#elif defined(__ANDROID__)
+    static const char *dirs[] = {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        if (mbedtls_x509_crt_parse_path(&s_system_roots, dirs[i]) >= 0 && s_system_roots.version != 0) break;
 #else
     static const char *bundles[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
                                     "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem", "/etc/ssl/cert.pem"};
