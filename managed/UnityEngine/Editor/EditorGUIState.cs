@@ -224,6 +224,11 @@ namespace UnityEditor
 
         public static bool ToggleLeft(Rect position, GUIContent label, bool value, GUIStyle labelStyle)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                return EditorGuiStream.RecordToggle(label, value);
+            }
             if (!Compat.InspectorGuiStylesMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.EditorGUI.ToggleLeft");
@@ -258,6 +263,13 @@ namespace UnityEditor
                         decorator.OnGUI(position);
                         EditorGUIUtility.labelWidth = labelWidth;
                         EditorGUIUtility.fieldWidth = fieldWidth;
+                    }
+                    else if (EditorGuiStream.IsRecording)
+                    {
+                        if (decorator.attribute is HeaderAttribute ha)
+                            EditorGuiStream.RecordHeader(ha.header);
+                        else if (decorator.attribute is SpaceAttribute sa)
+                            EditorGuiStream.RecordSpace(sa.height);
                     }
                     position.y += position.height;
                 }
@@ -434,7 +446,16 @@ namespace UnityEditor
         static readonly GUILayoutOption[] s_ExpandWidthTrue = { GUILayout.ExpandWidth(true) };
         static readonly GUILayoutOption[] s_ExpandWidthFalse = { GUILayout.ExpandWidth(false) };
 
-        public static void Separator() => Space();
+        public static void Separator()
+        {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGUI.RequireGUI();
+                EditorGuiStream.RecordSeparator();
+                return;
+            }
+            Space();
+        }
 
         public static void Space() => Space(6f, true);
 
@@ -443,6 +464,11 @@ namespace UnityEditor
         public static void Space(float width, bool expand)
         {
             EditorGUI.RequireGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordSpace(width);
+                return;
+            }
             GUILayoutUtility.GetRect(width, width, expand ? s_ExpandWidthTrue : s_ExpandWidthFalse);
         }
 
@@ -519,6 +545,14 @@ namespace UnityEditor
 
         public static bool BeginToggleGroup(GUIContent label, bool toggle)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGUI.RequireGUI();
+                toggle = EditorGuiStream.RecordToggle(label, toggle);
+                EditorGUI.BeginDisabledGroup(!toggle);
+                GUILayout.BeginVertical();
+                return toggle;
+            }
             if (!Compat.InspectorGuiStylesMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.EditorGUILayout.BeginToggleGroup");

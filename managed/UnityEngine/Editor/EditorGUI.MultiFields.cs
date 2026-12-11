@@ -149,6 +149,7 @@ namespace UnityEditor
 
         internal static Vector2 Vector2Field(Rect position, GUIContent label, Vector2 value, bool setWideMode)
         {
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordVector2(label, value);
             if (!FieldsMeasured(nameof(Vector2Field), out _)) return value;
             int id = GUIUtility.GetControlID(s_FoldoutHash, FocusType.Keyboard, position);
             position = MultiFieldPrefixLabel(position, id, label, 2, 0, setWideMode);
@@ -175,6 +176,7 @@ namespace UnityEditor
 
         public static Vector3 Vector3Field(Rect position, GUIContent label, Vector3 value)
         {
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordVector3(label, value);
             if (!FieldsMeasured(nameof(Vector3Field), out _)) return value;
             int id = GUIUtility.GetControlID(s_FoldoutHash, FocusType.Keyboard, position);
             position = MultiFieldPrefixLabel(position, id, label, 3);
@@ -203,6 +205,7 @@ namespace UnityEditor
 
         public static Vector4 Vector4Field(Rect position, GUIContent label, Vector4 value)
         {
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordVector4(label, value);
             if (!FieldsMeasured(nameof(Vector4Field), out _)) return value;
             int id = GUIUtility.GetControlID(s_FoldoutHash, FocusType.Keyboard, position);
             position = MultiFieldPrefixLabel(position, id, label, 4);
@@ -233,6 +236,11 @@ namespace UnityEditor
 
         public static Vector2Int Vector2IntField(Rect position, GUIContent label, Vector2Int value)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                var v = EditorGuiStream.RecordVector2(label, new Vector2(value.x, value.y));
+                return new Vector2Int(Mathf.RoundToInt(v.x), Mathf.RoundToInt(v.y));
+            }
             if (!FieldsMeasured(nameof(Vector2IntField), out _)) return value;
             int id = GUIUtility.GetControlID(s_FoldoutHash, FocusType.Keyboard, position);
             position = MultiFieldPrefixLabel(position, id, label, 2);
@@ -259,6 +267,11 @@ namespace UnityEditor
 
         public static Vector3Int Vector3IntField(Rect position, GUIContent label, Vector3Int value)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                var v = EditorGuiStream.RecordVector3(label, new Vector3(value.x, value.y, value.z));
+                return new Vector3Int(Mathf.RoundToInt(v.x), Mathf.RoundToInt(v.y), Mathf.RoundToInt(v.z));
+            }
             if (!FieldsMeasured(nameof(Vector3IntField), out _)) return value;
             int id = GUIUtility.GetControlID(s_FoldoutHash, FocusType.Keyboard, position);
             position = MultiFieldPrefixLabel(position, id, label, 3);

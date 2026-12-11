@@ -1039,12 +1039,12 @@ namespace UnityEngine
             // Unity's C# reads the current event: outside OnGUI this throws NullReferenceException
             // (measured: tests/projects/editorwindowgui reorderable.outsideGui, DoLayoutList).
             var eventType = Event.current.type;
-            if (eventType == EventType.Layout || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
+            if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
             {
                 g = CreateGroup(layoutType);
                 g.style = style;
                 if (options != null) g.ApplyOptions(options);
-                if (eventType == EventType.Layout) current.groups.Peek().Add(g);
+                if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive) current.groups.Peek().Add(g);
             }
             else
             {
@@ -1078,11 +1078,11 @@ namespace UnityEngine
         {
             GUILayoutGroup g;
             var eventType = Event.current.type;
-            if (eventType == EventType.Layout || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
+            if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
             {
                 g = CreateGroup(layoutType);
                 g.style = style;
-                if (eventType == EventType.Layout) current.windows.Add(g);
+                if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive) current.windows.Add(g);
             }
             else
             {
@@ -1111,6 +1111,13 @@ namespace UnityEngine
             // Outside OnGUI: ArgumentException, as Unity's check gives there.
             GUIUtility.CheckOnGUI(requireCurrentEvent: true);
             var eventType = Event.current.type;
+            if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
+            {
+                var r = new Rect(0f, 0f, 240f, 18f);
+                var entry = new GUILayoutEntry(r.width, r.width, r.height, r.height, style, options) { rect = r };
+                current.groups.Peek().Add(entry);
+                return r;
+            }
             if (eventType == EventType.Layout)
             {
                 if (style.isHeightDependantOnWidth)
@@ -1156,6 +1163,13 @@ namespace UnityEngine
             if (Event.current == null) throw new NullReferenceException("Object reference not set to an instance of an object");
             GUIUtility.CheckOnGUI();
             var eventType = Event.current.type;
+            if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
+            {
+                var r = new Rect(0f, 0f, Math.Max(maxWidth, 240f), Math.Max(maxHeight, 18f));
+                var entry = new GUILayoutEntry(minWidth, maxWidth, minHeight, maxHeight, style, options) { rect = r };
+                current.groups.Peek().Add(entry);
+                return r;
+            }
             if (eventType == EventType.Layout)
             {
                 current.groups.Peek().Add(new GUILayoutEntry(minWidth, maxWidth, minHeight, maxHeight, style, options));
@@ -1168,6 +1182,11 @@ namespace UnityEngine
         public static Rect GetLastRect()
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsLayoutStreamActive)
+            {
+                var entries = current.groups.Peek().entries;
+                return entries.Count > 0 ? entries[entries.Count - 1].rect : kDummyRect;
+            }
             var eventType = Event.current.type;
             if (eventType == EventType.Layout || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
                 return kDummyRect;
@@ -1183,6 +1202,8 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             var eventType = Event.current.type;
+            if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
+                return new Rect(0f, 0f, 240f, 240f / Math.Max(aspect, 0.01f));
             if (eventType == EventType.Layout)
             {
                 current.groups.Peek().Add(new GUIAspectSizer(aspect, options));
@@ -1355,6 +1376,11 @@ namespace UnityEngine
         public static void Space(float pixels)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordSpace(pixels);
+                return;
+            }
             if (GUILayoutUtility.current.groups.Peek().isVertical)
                 GUILayoutUtility.GetRect(0f, pixels, GUILayoutUtility.spaceStyle, Height(pixels));
             else
@@ -1388,7 +1414,11 @@ namespace UnityEngine
         public static void BeginHorizontal(GUIContent content, GUIStyle style, params GUILayoutOption[] options) =>
             BeginLayoutGroup(content, style, options, vertical: false, drawContent: true);
 
-        public static void EndHorizontal() => GUILayoutUtility.EndLayoutGroup();
+        public static void EndHorizontal()
+        {
+            if (EditorGuiStream.IsRecording) EditorGuiStream.RecordEndHorizontal();
+            GUILayoutUtility.EndLayoutGroup();
+        }
 
         public static void BeginVertical(params GUILayoutOption[] options) => BeginVertical(GUIContent.none, GUIStyle.none, options);
         public static void BeginVertical(GUIStyle style, params GUILayoutOption[] options) => BeginVertical(GUIContent.none, style, options);
@@ -1403,12 +1433,22 @@ namespace UnityEngine
         {
             var group = GUILayoutUtility.BeginLayoutGroup(style, options, typeof(GUILayoutGroup));
             group.isVertical = vertical;
+            if (EditorGuiStream.IsRecording)
+            {
+                if (vertical) EditorGuiStream.RecordBeginVertical();
+                else EditorGuiStream.RecordBeginHorizontal();
+                return group.rect;
+            }
             if (style != GUIStyle.none || content != GUIContent.none)
                 GUI.Box(group.rect, drawContent ? content : GUIContent.none, style);
             return group.rect;
         }
 
-        public static void EndVertical() => GUILayoutUtility.EndLayoutGroup();
+        public static void EndVertical()
+        {
+            if (EditorGuiStream.IsRecording) EditorGuiStream.RecordEndVertical();
+            GUILayoutUtility.EndLayoutGroup();
+        }
 
         public static void BeginArea(Rect screenRect) => BeginArea(screenRect, GUIContent.none, GUIStyle.none);
         public static void BeginArea(Rect screenRect, string text) => BeginArea(screenRect, GUIContent.Temp(text), GUIStyle.none);

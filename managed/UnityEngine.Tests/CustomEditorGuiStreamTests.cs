@@ -1,0 +1,563 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.UIElements;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public sealed class CustomEditorGuiStreamTests
+    {
+        // ── Sample Types for CustomEditor, PropertyDrawer, EditorWindow, MenuItem ─────────────
+
+        sealed class SampleComponent : MonoBehaviour
+        {
+            public float speed = 5.0f;
+            public bool turbo = false;
+            public int buttonClicks = 0;
+        }
+
+        [CustomEditor(typeof(SampleComponent))]
+        sealed class SampleComponentEditor : Editor
+        {
+            public override void OnInspectorGUI()
+            {
+                serializedObject.Update();
+                var speedProp = serializedObject.FindProperty("speed");
+                var turboProp = serializedObject.FindProperty("turbo");
+
+                EditorGUILayout.HelpBox("Custom Sample Inspector", MessageType.Warning);
+                EditorGUI.BeginChangeCheck();
+                float nextSpeed = EditorGUILayout.FloatField("Move Speed", speedProp.floatValue);
+                bool nextTurbo = EditorGUILayout.Toggle("Turbo Mode", turboProp.boolValue);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    speedProp.floatValue = nextSpeed;
+                    turboProp.boolValue = nextTurbo;
+                    serializedObject.ApplyModifiedProperties();
+                }
+
+                if (GUILayout.Button("Boost Speed"))
+                {
+                    var comp = (SampleComponent)target;
+                    Undo.RecordObject(comp, "Boost Speed");
+                    comp.buttonClicks++;
+                    comp.speed += 10f;
+                }
+            }
+        }
+
+        sealed class SampleUitkComponent : MonoBehaviour
+        {
+            public float power = 2.5f;
+            public bool armed = false;
+            public int firedCount = 0;
+        }
+
+        [CustomEditor(typeof(SampleUitkComponent))]
+        sealed class SampleUitkEditor : Editor
+        {
+            public override VisualElement CreateInspectorGUI()
+            {
+                var comp = (SampleUitkComponent)target;
+                var root = new VisualElement();
+                root.Add(new Label("UITK Panel"));
+
+                var fold = new Foldout { text = "Advanced", value = true };
+                var powerField = new FloatField("Power") { value = comp.power };
+                powerField.RegisterValueChangedCallback(evt => comp.power = evt.newValue);
+                fold.Add(powerField);
+
+                var armedToggle = new Toggle("Armed") { value = comp.armed };
+                armedToggle.RegisterValueChangedCallback(evt => comp.armed = evt.newValue);
+                fold.Add(armedToggle);
+                root.Add(fold);
+
+                var btn = new Button(() => comp.firedCount++) { text = "Fire" };
+                root.Add(btn);
+                return root;
+            }
+        }
+
+        sealed class SampleAttr : PropertyAttribute
+        {
+            public readonly string Tag;
+            public SampleAttr(string tag) => Tag = tag;
+        }
+
+        [CustomPropertyDrawer(typeof(SampleAttr))]
+        sealed class SampleAttrDrawer : PropertyDrawer
+        {
+            public override void OnGUI(Rect position, SerializedProperty property, GUIContent label)
+            {
+                var attr = (SampleAttr)attribute;
+                EditorGUI.HelpBox(position, $"Drawer:{attr.Tag}", MessageType.Info);
+                EditorGUI.BeginChangeCheck();
+                int updated = EditorGUI.IntField(position, $"{label.text} ({attr.Tag})", property.intValue);
+                if (EditorGUI.EndChangeCheck())
+                    property.intValue = updated;
+            }
+        }
+
+        sealed class SampleDrawerHost : MonoBehaviour
+        {
+            [SampleAttr("XP")]
+            public int level = 3;
+        }
+
+        sealed class SampleWindow : EditorWindow
+        {
+            public string note = "hello";
+            public int clicks = 0;
+            public static bool Destroyed;
+
+            void OnGUI()
+            {
+                EditorGUILayout.LabelField("Window Header", EditorStyles.boldLabel);
+                note = EditorGUILayout.TextField("Note", note);
+                if (GUILayout.Button("Run Action"))
+                    clicks++;
+            }
+
+            void OnDestroy()
+            {
+                Destroyed = true;
+            }
+        }
+
+        static class SampleMenuHooks
+        {
+            public static bool CanRun;
+            public static int ExecutedCount;
+
+            [MenuItem("Tools/Sample Test Action", true)]
+            static bool ValidateSampleAction() => CanRun;
+
+            [MenuItem("Tools/Sample Test Action")]
+            static void RunSampleAction() => ExecutedCount++;
+        }
+
+        // ── Helpers ──────────────────────────────────────────────────────────────────────────
+
+        static JsonDocument Exec(string tool, object arguments = null)
+        {
+            var payload = JsonSerializer.Serialize(new { tool, arguments = arguments ?? new { } });
+            var raw = EditMcpBridge.Execute(Encoding.UTF8.GetBytes(payload));
+            return JsonDocument.Parse(raw);
+        }
+
+        static IDisposable WithTestAssemblyRegistered()
+        {
+            var asmField = typeof(GameDomain).GetField("s_Assemblies", BindingFlags.Static | BindingFlags.NonPublic);
+            var genField = typeof(GameDomain).GetField("s_Generation", BindingFlags.Static | BindingFlags.NonPublic);
+            var assemblies = (List<Assembly>)asmField.GetValue(null);
+            var original = assemblies.ToArray();
+            int oldGen = (int)genField.GetValue(null);
+
+            if (!assemblies.Contains(typeof(CustomEditorGuiStreamTests).Assembly))
+                assemblies.Add(typeof(CustomEditorGuiStreamTests).Assembly);
+            genField.SetValue(null, oldGen + 1);
+            CustomEditorAttributes.Rebuild();
+            DrawerDispatch.ClearDomainCaches();
+            TypeCache.Clear();
+            EditMcpBridge.ClearCustomEditorCache();
+
+            return new RestoreScope(() =>
+            {
+                assemblies.Clear();
+                assemblies.AddRange(original);
+                genField.SetValue(null, oldGen);
+                CustomEditorAttributes.Rebuild();
+                DrawerDispatch.ClearDomainCaches();
+                TypeCache.Clear();
+                EditMcpBridge.ClearCustomEditorCache();
+            });
+        }
+
+        sealed class RestoreScope : IDisposable
+        {
+            readonly Action m_OnDispose;
+            public RestoreScope(Action onDispose) => m_OnDispose = onDispose;
+            public void Dispose() => m_OnDispose?.Invoke();
+        }
+
+        static void CleanupOpenScenes()
+        {
+            foreach (var scene in SceneRegistry.Loaded.ToArray())
+            {
+                if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                foreach (var root in scene.Roots.ToArray())
+                    if (root != null && !root.m_Destroyed) Object.DestroyImmediate(root);
+            }
+            Selection.objects = Array.Empty<Object>();
+            foreach (var win in EditorWindow.OpenWindows.ToArray())
+                if (win != null && !win.m_Destroyed) win.Close();
+            EditMcpBridge.ClearCustomEditorCache();
+            EditModeView.RenderGameViewInEditMode = false;
+            Undo.ClearAll();
+        }
+
+        static JsonElement FindCommand(JsonElement commands, string kind, string labelOrText = null)
+        {
+            foreach (var cmd in commands.EnumerateArray())
+            {
+                if (cmd.GetProperty("kind").GetString() != kind) continue;
+                if (labelOrText == null) return cmd;
+                if (cmd.GetProperty("label").GetString() == labelOrText
+                    || cmd.GetProperty("text").GetString() == labelOrText)
+                    return cmd;
+            }
+            throw new Xunit.Sdk.XunitException($"Command kind='{kind}' labelOrText='{labelOrText}' not found in {commands.GetRawText()}");
+        }
+
+        // ── Tests ────────────────────────────────────────────────────────────────────────────
+
+        [Fact]
+        public void CustomEditorStreamsCommandsReplaysEventsAndSupportsUndo()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            using var _asm = WithTestAssemblyRegistered();
+            try
+            {
+                using var _scene = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                var go = new GameObject("SampleTarget");
+                var comp = go.AddComponent<SampleComponent>();
+                var collider = go.AddComponent<BoxCollider>();
+
+                string compId = EditMcpBridge.MakeHandle(comp);
+                string colId = EditMcpBridge.MakeHandle(collider);
+
+                // Plain component without custom editor or drawer returns hasCustomEditor=false fast.
+                using var plainDoc = Exec("_editor_gui_inspector", new { targetId = colId });
+                Assert.True(plainDoc.RootElement.GetProperty("ok").GetBoolean());
+                var plainRes = plainDoc.RootElement.GetProperty("result");
+                Assert.False(plainRes.GetProperty("hasCustomEditor").GetBoolean());
+                Assert.Equal(0, plainRes.GetProperty("commands").GetArrayLength());
+
+                // First render pass on SampleComponent streams HelpBox, FloatField, Toggle, Button.
+                using var renderDoc = Exec("_editor_gui_inspector", new { targetId = compId });
+                Assert.True(renderDoc.RootElement.GetProperty("ok").GetBoolean());
+                var res = renderDoc.RootElement.GetProperty("result");
+                Assert.True(res.GetProperty("hasCustomEditor").GetBoolean());
+                Assert.Contains(nameof(SampleComponentEditor), res.GetProperty("editorType").GetString());
+
+                var cmds = res.GetProperty("commands");
+                var helpBox = FindCommand(cmds, "help_box", "Custom Sample Inspector");
+                Assert.Equal("warning", helpBox.GetProperty("messageType").GetString());
+                var floatCmd = FindCommand(cmds, "float", "Move Speed");
+                Assert.Equal(5.0, floatCmd.GetProperty("value").GetDouble(), 3);
+                var toggleCmd = FindCommand(cmds, "toggle", "Turbo Mode");
+                Assert.False(toggleCmd.GetProperty("value").GetBoolean());
+                var buttonCmd = FindCommand(cmds, "button", "Boost Speed");
+
+                string floatId = floatCmd.GetProperty("id").GetString();
+                string toggleId = toggleCmd.GetProperty("id").GetString();
+                string buttonId = buttonCmd.GetProperty("id").GetString();
+
+                // Replay float edit + toggle edit via SerializedObject.ApplyModifiedProperties() (with Undo).
+                Undo.IncrementCurrentGroup();
+                using var editDoc = Exec("_editor_gui_inspector", new
+                {
+                    targetId = compId,
+                    events = new object[]
+                    {
+                        new { controlId = floatId, kind = "change", value = 12.5 },
+                        new { controlId = toggleId, kind = "change", value = true },
+                    },
+                });
+                Assert.True(editDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(12.5f, comp.speed, 3);
+                Assert.True(comp.turbo);
+
+                // Replay button click -> Undo.RecordObject + mutation.
+                Undo.IncrementCurrentGroup();
+                using var clickDoc = Exec("_editor_gui_inspector", new
+                {
+                    targetId = compId,
+                    events = new object[]
+                    {
+                        new { controlId = buttonId, kind = "click", value = true },
+                    },
+                });
+                Assert.True(clickDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, comp.buttonClicks);
+                Assert.Equal(22.5f, comp.speed, 3);
+
+                // Undo restores pre-click state, then second Undo restores original speed/turbo.
+                Undo.PerformUndo();
+                Assert.Equal(0, comp.buttonClicks);
+                Assert.Equal(12.5f, comp.speed, 3);
+
+                Undo.PerformUndo();
+                Assert.Equal(5.0f, comp.speed, 3);
+                Assert.False(comp.turbo);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void CustomUiToolkitInspectorStreamsVisualElementsAndDispatchesCallbacks()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            using var _asm = WithTestAssemblyRegistered();
+            try
+            {
+                using var _scene = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                var go = new GameObject("UitkTarget");
+                var comp = go.AddComponent<SampleUitkComponent>();
+                string compId = EditMcpBridge.MakeHandle(comp);
+
+                using var renderDoc = Exec("_editor_gui_inspector", new { targetId = compId });
+                Assert.True(renderDoc.RootElement.GetProperty("ok").GetBoolean());
+                var res = renderDoc.RootElement.GetProperty("result");
+                Assert.True(res.GetProperty("hasCustomEditor").GetBoolean());
+                var cmds = res.GetProperty("commands");
+
+                FindCommand(cmds, "label", "UITK Panel");
+                FindCommand(cmds, "foldout_begin", "Advanced");
+                var powerCmd = FindCommand(cmds, "float", "Power");
+                var armedCmd = FindCommand(cmds, "toggle", "Armed");
+                var fireCmd = FindCommand(cmds, "button", "Fire");
+
+                using var eventDoc = Exec("_editor_gui_inspector", new
+                {
+                    targetId = compId,
+                    events = new object[]
+                    {
+                        new { controlId = powerCmd.GetProperty("id").GetString(), kind = "change", value = 9.75 },
+                        new { controlId = armedCmd.GetProperty("id").GetString(), kind = "change", value = true },
+                        new { controlId = fireCmd.GetProperty("id").GetString(), kind = "click", value = true },
+                    },
+                });
+                Assert.True(eventDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(9.75f, comp.power, 3);
+                Assert.True(comp.armed);
+                Assert.Equal(1, comp.firedCount);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void CustomPropertyDrawerRendersThroughPropertyFieldAndMutatesValue()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            using var _asm = WithTestAssemblyRegistered();
+            try
+            {
+                using var _scene = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                var go = new GameObject("DrawerTarget");
+                var host = go.AddComponent<SampleDrawerHost>();
+                string hostId = EditMcpBridge.MakeHandle(host);
+
+                using var renderDoc = Exec("_editor_gui_inspector", new { targetId = hostId });
+                Assert.True(renderDoc.RootElement.GetProperty("ok").GetBoolean());
+                var res = renderDoc.RootElement.GetProperty("result");
+                Assert.True(res.GetProperty("hasCustomEditor").GetBoolean());
+                var cmds = res.GetProperty("commands");
+
+                FindCommand(cmds, "help_box", "Drawer:XP");
+                var intCmd = FindCommand(cmds, "int", "Level (XP)");
+                Assert.Equal(3, intCmd.GetProperty("value").GetInt32());
+
+                using var editDoc = Exec("_editor_gui_inspector", new
+                {
+                    targetId = hostId,
+                    events = new object[]
+                    {
+                        new { controlId = intCmd.GetProperty("id").GetString(), kind = "change", value = 42 },
+                    },
+                });
+                Assert.True(editDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(42, host.level);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void CustomEditorWindowListsRendersHandlesClicksAndClosesCleanly()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            SampleWindow.Destroyed = false;
+            try
+            {
+                var win = EditorWindow.GetWindow<SampleWindow>("My Sample Window");
+                Assert.NotNull(win);
+
+                using var listDoc = Exec("_editor_gui_windows");
+                Assert.True(listDoc.RootElement.GetProperty("ok").GetBoolean());
+                var windows = listDoc.RootElement.GetProperty("result").GetProperty("windows");
+                JsonElement found = default;
+                bool matched = false;
+                foreach (var w in windows.EnumerateArray())
+                {
+                    if (w.GetProperty("title").GetString() == "My Sample Window")
+                    {
+                        found = w;
+                        matched = true;
+                        break;
+                    }
+                }
+                Assert.True(matched, $"Expected 'My Sample Window' in {windows.GetRawText()}");
+                string windowId = found.GetProperty("windowId").GetString();
+                Assert.StartsWith("win:", windowId);
+
+                using var renderDoc = Exec("_editor_gui_window_render", new { windowId });
+                Assert.True(renderDoc.RootElement.GetProperty("ok").GetBoolean());
+                var res = renderDoc.RootElement.GetProperty("result");
+                Assert.True(res.GetProperty("hasCustomEditor").GetBoolean());
+                Assert.Equal("My Sample Window", res.GetProperty("title").GetString());
+
+                var cmds = res.GetProperty("commands");
+                var lbl = FindCommand(cmds, "label", "Window Header");
+                Assert.True(lbl.GetProperty("bold").GetBoolean());
+                var txt = FindCommand(cmds, "text", "Note");
+                Assert.Equal("hello", txt.GetProperty("value").GetString());
+                var btn = FindCommand(cmds, "button", "Run Action");
+
+                using var clickDoc = Exec("_editor_gui_window_render", new
+                {
+                    windowId,
+                    events = new object[]
+                    {
+                        new { controlId = txt.GetProperty("id").GetString(), kind = "change", value = "updated" },
+                        new { controlId = btn.GetProperty("id").GetString(), kind = "click", value = true },
+                    },
+                });
+                Assert.True(clickDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("updated", win.note);
+                Assert.Equal(1, win.clicks);
+
+                using var closeDoc = Exec("_editor_gui_window_close", new { windowId });
+                Assert.True(closeDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(closeDoc.RootElement.GetProperty("result").GetProperty("closed").GetBoolean());
+                Assert.True(SampleWindow.Destroyed);
+
+                using var afterCloseDoc = Exec("_editor_gui_windows");
+                foreach (var w in afterCloseDoc.RootElement.GetProperty("result").GetProperty("windows").EnumerateArray())
+                    Assert.NotEqual(windowId, w.GetProperty("windowId").GetString());
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void MenuItemWithValidateFunctionReportsEnabledAndExecutes()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            SampleMenuHooks.CanRun = false;
+            SampleMenuHooks.ExecutedCount = 0;
+            using var _asm = WithTestAssemblyRegistered();
+            try
+            {
+                using var disabledDoc = Exec("menu_list", new { prefix = "Tools", includeDisabled = true });
+                Assert.True(disabledDoc.RootElement.GetProperty("ok").GetBoolean());
+                var disabledItem = disabledDoc.RootElement.GetProperty("result").GetProperty("items")
+                    .EnumerateArray()
+                    .First(i => i.GetProperty("path").GetString() == "Tools/Sample Test Action");
+                Assert.False(disabledItem.GetProperty("enabled").GetBoolean());
+
+                SampleMenuHooks.CanRun = true;
+                using var enabledDoc = Exec("menu_list", new { prefix = "Tools", includeDisabled = false });
+                Assert.True(enabledDoc.RootElement.GetProperty("ok").GetBoolean());
+                var enabledItem = enabledDoc.RootElement.GetProperty("result").GetProperty("items")
+                    .EnumerateArray()
+                    .First(i => i.GetProperty("path").GetString() == "Tools/Sample Test Action");
+                Assert.True(enabledItem.GetProperty("enabled").GetBoolean());
+
+                using var execDoc = Exec("menu_execute", new { path = "Tools/Sample Test Action" });
+                Assert.True(execDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(execDoc.RootElement.GetProperty("result").GetProperty("executed").GetBoolean());
+                Assert.Equal(1, SampleMenuHooks.ExecutedCount);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void EditorCameraSetSupportsViewportModeAndRectTransformTools()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                Assert.True(EditModeView.SetToolByName("rect"));
+                Assert.Equal(Tool.Rect, Tools.current);
+                Assert.Equal("rect", EditModeView.CurrentToolName());
+
+                Assert.True(EditModeView.SetToolByName("transform"));
+                Assert.Equal(Tool.Transform, Tools.current);
+                Assert.Equal("transform", EditModeView.CurrentToolName());
+
+                using var gameDoc = Exec("editor_camera_set", new { tool = "rect", viewportMode = "game" });
+                Assert.True(gameDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(EditModeView.RenderGameViewInEditMode);
+                Assert.Equal("game", gameDoc.RootElement.GetProperty("result").GetProperty("viewportMode").GetString());
+                Assert.Equal("rect", gameDoc.RootElement.GetProperty("result").GetProperty("tool").GetString());
+
+                using var sceneDoc = Exec("editor_camera_set", new { tool = "transform", viewportMode = "scene" });
+                Assert.True(sceneDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(EditModeView.RenderGameViewInEditMode);
+                Assert.Equal("scene", sceneDoc.RootElement.GetProperty("result").GetProperty("viewportMode").GetString());
+                Assert.Equal("transform", sceneDoc.RootElement.GetProperty("result").GetProperty("tool").GetString());
+
+                using var badDoc = Exec("editor_camera_set", new { viewportMode = "invalid" });
+                Assert.False(badDoc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badDoc.RootElement.GetProperty("error").GetProperty("code").GetString());
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+    }
+}

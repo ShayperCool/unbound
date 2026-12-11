@@ -120,9 +120,36 @@ namespace UnityEditor
                     DoGradientField(PrefixLabel(position, id, label), id, null, property, false, ColorSpace.Gamma);
                     break;
                 }
-                case SerializedPropertyType.Vector3: VectorPropertyField(position, property, label, s_XYZLabels); break;
-                case SerializedPropertyType.Vector4: VectorPropertyField(position, property, label, s_XYZWLabels); break;
-                case SerializedPropertyType.Vector2: VectorPropertyField(position, property, label, s_XYLabels); break;
+                case SerializedPropertyType.Vector3:
+                    if (EditorGuiStream.IsRecording)
+                    {
+                        BeginChangeCheck();
+                        var v = Vector3Field(position, label, property.vector3Value);
+                        if (EndChangeCheck()) property.vector3Value = v;
+                        break;
+                    }
+                    VectorPropertyField(position, property, label, s_XYZLabels);
+                    break;
+                case SerializedPropertyType.Vector4:
+                    if (EditorGuiStream.IsRecording)
+                    {
+                        BeginChangeCheck();
+                        var v = Vector4Field(position, label, property.vector4Value);
+                        if (EndChangeCheck()) property.vector4Value = v;
+                        break;
+                    }
+                    VectorPropertyField(position, property, label, s_XYZWLabels);
+                    break;
+                case SerializedPropertyType.Vector2:
+                    if (EditorGuiStream.IsRecording)
+                    {
+                        BeginChangeCheck();
+                        var v = Vector2Field(position, label, property.vector2Value);
+                        if (EndChangeCheck()) property.vector2Value = v;
+                        break;
+                    }
+                    VectorPropertyField(position, property, label, s_XYLabels);
+                    break;
                 case SerializedPropertyType.Vector2Int: VectorPropertyField(position, property, label, s_XYLabels); break;
                 case SerializedPropertyType.Vector3Int: VectorPropertyField(position, property, label, s_XYZLabels); break;
                 case SerializedPropertyType.Rect: RectPropertyField(position, property, label, alignLabels: true); break;

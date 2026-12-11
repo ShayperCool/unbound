@@ -1136,6 +1136,70 @@ namespace Unbound.Runtime
             InDrawingFrame = false;
         }
 
+        static readonly Comparison<Camera> s_CompareGameCameras = (a, b) =>
+        {
+            int rt = b.RendersOffscreen.CompareTo(a.RendersOffscreen);
+            return rt != 0 ? rt : a.depth.CompareTo(b.depth);
+        };
+
+        /// <summary>Renders the active scene Game camera(s) and Screen Space Overlay canvases
+        /// directly to the live viewport while in Edit mode (when the Game tab is active).</summary>
+        internal static void RenderEditGameView()
+        {
+            RenderWorldNative.InvalidateDynamicSync();
+            InDrawingFrame = true;
+            Camera.Internal_SetCurrent(null);
+            s_DrawDescriptions.Clear();
+            s_CameraCount = s_DrawCount = 0;
+            Screen.BeginRendering();
+            GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
+            GfxStream.SyncDefaultRenderingLayer();
+            EmitLightingGlobals();
+            EmitFrameGlobals();
+            ReflectionProbe.UpdateRealtime();
+
+            var cameras = Camera.CollectActive();
+            for (int i = cameras.Count - 1; i >= 0; i--)
+            {
+                var c = cameras[i];
+                if (c == null || (!c.RendersOffscreen && c.targetDisplay != 0))
+                    cameras.RemoveAt(i);
+            }
+            cameras.Sort(s_CompareGameCameras);
+
+            Canvas.ForceUpdateCanvases();
+            if (cameras.Count == 0)
+            {
+                GL.Clear(true, true, new Color(0.14f, 0.16f, 0.20f, 1f));
+            }
+            else
+            {
+                bool srp = RenderPipelineCameras(cameras);
+                if (srp) s_CameraCount += cameras.Count;
+                else
+                {
+                    PlanScreenStacks(cameras);
+                    for (int i = 0; i < cameras.Count; i++)
+                        RenderCamera(cameras[i], true);
+                    s_StackNeeds.Clear();
+                    s_SingleSampleStacks.Clear();
+                }
+                EndScreenStack();
+                if (!srp || !SupportedRenderingFeatures.active.rendersUIOverlay || s_CameraCount == 0)
+                    DrawOverlayCanvases(null);
+            }
+            if (cameras.Count == 0)
+                DrawOverlayCanvases(null);
+
+            EndFrameMotion();
+            GraphicsFences.MarkSubmitted(synchronous: false);
+            GfxStream.EndFrame();
+            Immediate.Queued.Clear();
+            Culling.EndFrame();
+            RenderTexture.CollectTemporaries();
+            InDrawingFrame = false;
+        }
+
         /// <summary>Renders a list of cameras into an explicit offscreen <see cref="RenderTexture"/>
         /// for on-demand MCP screenshot captures (works in both windowed and headless GPU modes).</summary>
         internal static void RenderCamerasToTarget(List<Camera> cameras, RenderTexture target, bool drawOverlayCanvases)

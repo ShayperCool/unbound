@@ -47,6 +47,7 @@ namespace Unbound.Runtime
 
         internal static bool ShowGrid { get => s_ShowGrid; set => s_ShowGrid = value; }
         internal static bool ShowGizmos { get => s_ShowGizmos; set => s_ShowGizmos = value; }
+        internal static bool RenderGameViewInEditMode { get; set; }
         internal static Vector3 Pivot { get => s_Pivot; set => s_Pivot = value; }
         internal static float PivotDistance { get => s_PivotDistance; set => s_PivotDistance = Mathf.Clamp(value, 0.25f, 5000f); }
 
@@ -85,6 +86,12 @@ namespace Unbound.Runtime
                     return true;
                 case "scale":
                     Tools.current = Tool.Scale;
+                    return true;
+                case "rect":
+                    Tools.current = Tool.Rect;
+                    return true;
+                case "transform":
+                    Tools.current = Tool.Transform;
                     return true;
                 default:
                     return false;
@@ -168,6 +175,12 @@ namespace Unbound.Runtime
         internal static void RenderFrame()
         {
             if (!Native.IsReady) return;
+            if (RenderGameViewInEditMode)
+            {
+                try { FrameBuilder.RenderEditGameView(); }
+                catch (Exception e) { Debug.LogException(e); }
+                return;
+            }
             var cam = EnsureCamera();
             bool prev = s_RenderingEditCamera;
             s_RenderingEditCamera = true;
