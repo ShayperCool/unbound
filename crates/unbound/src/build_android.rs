@@ -1634,7 +1634,7 @@ fn publish_android_managed_runtime(
         rid,
         "--self-contained",
         "true",
-        "-p:UnboundNoStubs=true",
+        &format!("-p:DOTNET_HOST_PATH={}", dotnet.display()),
         "-o",
         &publish_dir.to_string_lossy(),
         "--nologo",
