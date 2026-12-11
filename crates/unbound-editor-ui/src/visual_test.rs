@@ -450,3 +450,97 @@ fn custom_inspector_shares_native_field_geometry_and_event_target() {
         }
     }
 }
+
+fn profile_fixture(tab: EditorTab) -> EditorApp {
+    let mut app = fixture();
+    app.layout.toggle_maximize_tab(tab);
+    let s = &mut app.state;
+    s.settings_active_section = crate::state::ProjectSettingsSection::Player;
+    s.build_selected_platform = "Android".into();
+    s.build_settings_raw = json!({"scenes":[
+        {"path":"Assets/Scenes/Intro.unity","exists":true,"enabled":true,"buildIndex":0},
+        {"path":"Assets/Scenes/Main.unity","exists":true,"enabled":true,"buildIndex":1},
+        {"path":"Assets/Scenes/Test.unity","exists":true,"enabled":false}
+    ]});
+    s.player_settings_raw = json!({"companyName":"Unbound Studio","productName":"Night Watch","bundleVersion":"1.0","defaultScreenWidth":1920,"defaultScreenHeight":1080,"fullScreenMode":"FullScreenWindow","runInBackground":false,"colorSpace":"Linear","scriptingDefineSymbols":{"Standalone":"DESKTOP","Android":"MOBILE","iOS":"TOUCH","Server":"","WebGL":""}});
+    s.animator_controller_path = "Assets/Movement.controller".into();
+    s.animator_controller_raw = json!({"path":"Assets/Movement.controller","layers":[{"name":"Base Layer","defaultState":"Idle","states":[
+        {"name":"Idle","position":[230,120,0],"transitions":[{"to":"Run"}]},
+        {"name":"Run","position":[490,120,0],"transitions":[{"to":"Idle"},{"to":"Jump"}]},
+        {"name":"Jump","position":[490,260,0],"transitions":[{"to":"Fall"}]},
+        {"name":"Fall","position":[230,260,0],"transitions":[{"to":"Idle"}]}
+    ]},{"name":"Upper Body","states":[]}],"parameters":[{"name":"Speed","type":"Float"},{"name":"Grounded","type":"Bool"}]});
+    app
+}
+
+fn label_rect(output: &egui::FullOutput, name: &str) -> Rect {
+    output
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == name => {
+                let r = Rect::from_min_size(t.pos, t.galley.size());
+                assert!(
+                    s.clip_rect.contains(r.center()),
+                    "clipped {name} at {r:?} in {:?}",
+                    s.clip_rect
+                );
+                Some(r)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+#[test]
+fn editor_windows() {
+    for (name, tab, labels) in [
+        (
+            "android",
+            EditorTab::BuildSettings,
+            vec!["Android", "MOBILE", "Build APK", "Scenes/Intro.unity"],
+        ),
+        (
+            "ios",
+            EditorTab::BuildSettings,
+            vec!["iOS", "TOUCH", "Deployment Target"],
+        ),
+        (
+            "player",
+            EditorTab::ProjectSettings,
+            vec!["Player", "Night Watch", "MOBILE"],
+        ),
+        (
+            "animator",
+            EditorTab::Animator,
+            vec!["Idle", "Run", "Base Layer"],
+        ),
+        (
+            "progress",
+            EditorTab::Progress,
+            vec!["Script Compilation", "Player Build"],
+        ),
+    ] {
+        let mut app = profile_fixture(tab);
+        if name == "ios" {
+            app.state.build_selected_platform = "iOS".into();
+        }
+        let mut output = frame(&mut app, 2);
+        for _ in 0..2 {
+            output.append(frame(&mut app, 2));
+        }
+        for label in labels {
+            label_rect(&output, label);
+        }
+        if let Some(path) = std::env::var_os("UNBOUND_UI_CAPTURE").map(std::path::PathBuf::from) {
+            let file = path.with_file_name(format!(
+                "{}-{name}.png",
+                path.file_stem().unwrap().to_string_lossy()
+            ));
+            capture(&mut app, output, 2688, 1680, &file);
+        } else {
+            output.textures_delta.clear();
+        }
+    }
+}

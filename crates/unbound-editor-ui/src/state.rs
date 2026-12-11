@@ -600,6 +600,10 @@ pub struct EditorState {
     pub package_search: String,
     pub validator_severity_filter: String,
     pub build_selected_platform: String,
+    pub build_options: crate::build_job::Options,
+    pub build_job: Option<crate::build_job::Job>,
+    pub build_scene_search: String,
+    pub settings_search: String,
     pub time_fixed_delta: f32,
     pub time_scale: f32,
     pub time_max_delta: f32,
@@ -792,6 +796,10 @@ impl EditorState {
             new_tag_input: String::new(),
             package_search: String::new(),
             validator_severity_filter: "All".into(),
+            build_options: Default::default(),
+            build_job: None,
+            build_scene_search: String::new(),
+            settings_search: String::new(),
             build_selected_platform: if cfg!(target_os = "macos") {
                 "macOS".into()
             } else {

@@ -1,6 +1,7 @@
 //! Dockable Editor panels and standard Unity windows.
 
 pub mod build_packages_validator;
+pub mod build_profiles;
 pub mod chrome;
 pub mod console;
 pub mod gizmo_overlay;

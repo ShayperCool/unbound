@@ -1318,171 +1318,113 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
 
 // ── Player ───────────────────────────────────────────────────────────────────────────────────────
 
-fn show_player(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, theme: &Theme) {
-    section_heading(
-        ui,
-        theme,
-        "Player",
-        "Configure product identity, color space, default resolution, and scripting defines.",
-    );
-
-    let pl = state.player_settings_raw.clone();
-    let company = pl
-        .get("companyName")
-        .and_then(|v| v.as_str())
-        .unwrap_or("DefaultCompany")
-        .to_string();
-    let product = pl
-        .get("productName")
-        .and_then(|v| v.as_str())
-        .unwrap_or("UnboundProject")
-        .to_string();
-    let version = pl
-        .get("bundleVersion")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0.1")
-        .to_string();
-    let color_space = pl
-        .get("colorSpace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Linear")
-        .to_string();
-    let full_screen = pl
-        .get("fullScreenMode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("FullScreenWindow")
-        .to_string();
-    let mut width = pl
-        .get("defaultScreenWidth")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(1280) as i32;
-    let mut height = pl
-        .get("defaultScreenHeight")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(720) as i32;
-    let mut run_in_bg = pl
-        .get("runInBackground")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let standalone_defines = pl
-        .get("scriptingDefineSymbols")
-        .and_then(|v| v.get("Standalone"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    settings_card(ui, theme, "Product Information", |ui| {
-        if let Some(val) = commit_text_row(ui, theme, "ps_company", "Company Name", &company) {
-            bridge.mutate_tagged(
+pub(super) fn platform_defines(ui: &mut Ui, t: &Theme, s: &EditorState, b: &EditorBridge) {
+    let Some(group) = super::build_profiles::group(&s.build_selected_platform) else {
+        return;
+    };
+    let Some(defines) = s.player_settings_raw["scriptingDefineSymbols"][group].as_str() else {
+        ui.label("Player settings unavailable. Refresh to retry.");
+        return;
+    };
+    ui.push_id(group, |ui| {
+        widgets::property_row(ui, t, "Target Group", false, |ui| {
+            ui.label(group);
+        });
+        if let Some(val) = commit_text_row(ui, t, "defines", "Scripting Defines", defines) {
+            b.mutate_tagged(
                 "player_settings_set",
-                json!({ "companyName": val }),
-                RequestTag::PlayerSettings,
-            );
-        }
-        if let Some(val) = commit_text_row(ui, theme, "ps_product", "Product Name", &product) {
-            bridge.mutate_tagged(
-                "player_settings_set",
-                json!({ "productName": val }),
-                RequestTag::PlayerSettings,
-            );
-        }
-        if let Some(val) = commit_text_row(ui, theme, "ps_version", "Version", &version) {
-            bridge.mutate_tagged(
-                "player_settings_set",
-                json!({ "bundleVersion": val }),
+                json!({"scriptingDefineSymbols":val,"buildTarget":group}),
                 RequestTag::PlayerSettings,
             );
         }
     });
+}
 
-    settings_card(ui, theme, "Resolution & Rendering", |ui| {
-        widgets::property_row(ui, theme, "Color Space", false, |ui| {
-            egui::ComboBox::from_id_salt("ps_colorspace")
-                .selected_text(&color_space)
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for opt in ["Gamma", "Linear"] {
-                        if ui.selectable_label(color_space == opt, opt).clicked() {
-                            bridge.mutate_tagged(
-                                "player_settings_set",
-                                json!({ "colorSpace": opt }),
-                                RequestTag::PlayerSettings,
-                            );
-                        }
-                    }
-                });
-        });
-
-        widgets::property_row(ui, theme, "Fullscreen Mode", false, |ui| {
-            egui::ComboBox::from_id_salt("ps_fullscreen")
-                .selected_text(&full_screen)
-                .width(180.0)
-                .show_ui(ui, |ui| {
-                    for opt in [
-                        "ExclusiveFullScreen",
-                        "FullScreenWindow",
-                        "MaximizedWindow",
-                        "Windowed",
-                    ] {
-                        if ui.selectable_label(full_screen == opt, opt).clicked() {
-                            bridge.mutate_tagged(
-                                "player_settings_set",
-                                json!({ "fullScreenMode": opt }),
-                                RequestTag::PlayerSettings,
-                            );
-                        }
-                    }
-                });
-        });
-
-        widgets::property_row(ui, theme, "Default Screen Width", false, |ui| {
-            if ui
-                .add(egui::DragValue::new(&mut width).range(64..=8192))
-                .changed()
+fn show_player(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
+    let pl = &s.player_settings_raw;
+    if !pl.is_object() {
+        ui.label("Player settings unavailable. Refresh to retry.");
+        return;
+    }
+    let set = |key: &str, val: Value| {
+        b.mutate_tagged(
+            "player_settings_set",
+            json!({(key):val}),
+            RequestTag::PlayerSettings,
+        )
+    };
+    settings_card(ui, t, "Product Information", |ui| {
+        for (label, key) in [
+            ("Company Name", "companyName"),
+            ("Product Name", "productName"),
+            ("Version", "bundleVersion"),
+        ] {
+            if let Some(v) = pl[key].as_str()
+                && let Some(val) = commit_text_row(ui, t, key, label, v)
             {
-                bridge.mutate_tagged(
-                    "player_settings_set",
-                    json!({ "defaultScreenWidth": width }),
-                    RequestTag::PlayerSettings,
-                );
+                set(key, json!(val));
             }
-        });
-
-        widgets::property_row(ui, theme, "Default Screen Height", false, |ui| {
-            if ui
-                .add(egui::DragValue::new(&mut height).range(64..=8192))
-                .changed()
+        }
+    });
+    settings_card(ui, t, "Platform", |ui| {
+        super::build_profiles::platform_select(ui, t, &mut s.build_selected_platform);
+        platform_defines(ui, t, s, b);
+        if ui
+            .add(widgets::action_button(t, "Build Profiles"))
+            .clicked()
+        {
+            s.open_tab(crate::layout::EditorTab::BuildSettings);
+        }
+    });
+    let pl = &s.player_settings_raw;
+    settings_card(ui, t, "Shared Player Settings", |ui| {
+        for (label, key, options) in [
+            ("Color Space", "colorSpace", &["Gamma", "Linear"][..]),
+            (
+                "Fullscreen Mode",
+                "fullScreenMode",
+                &[
+                    "ExclusiveFullScreen",
+                    "FullScreenWindow",
+                    "MaximizedWindow",
+                    "Windowed",
+                ][..],
+            ),
+        ] {
+            if let Some(v) = pl[key].as_str() {
+                widgets::property_row(ui, t, label, false, |ui| {
+                    widgets::field_combo(ui, t, key, v).show_ui(ui, |ui| {
+                        for opt in options {
+                            if ui.selectable_label(*opt == v, *opt).clicked() && *opt != v {
+                                set(key, json!(opt));
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        for (label, key) in [
+            ("Screen Width", "defaultScreenWidth"),
+            ("Screen Height", "defaultScreenHeight"),
+        ] {
+            if let Some(value) = pl[key].as_i64()
+                && let Some(v) = commit_text_row(ui, t, key, label, &value.to_string())
             {
-                bridge.mutate_tagged(
-                    "player_settings_set",
-                    json!({ "defaultScreenHeight": height }),
-                    RequestTag::PlayerSettings,
-                );
+                if let Ok(n) = v.parse::<i32>()
+                    && n > 0
+                {
+                    set(key, json!(n));
+                } else {
+                    ui.colored_label(t.sem_warn, "Enter a positive screen size.");
+                }
             }
-        });
-
-        widgets::property_row(ui, theme, "Run In Background", false, |ui| {
-            if ui.checkbox(&mut run_in_bg, "").changed() {
-                bridge.mutate_tagged(
-                    "player_settings_set",
-                    json!({ "runInBackground": run_in_bg }),
-                    RequestTag::PlayerSettings,
-                );
-            }
-        });
-
-        if let Some(val) = commit_text_row(
-            ui,
-            theme,
-            "ps_defines",
-            "Scripting Defines",
-            &standalone_defines,
-        ) {
-            bridge.mutate_tagged(
-                "player_settings_set",
-                json!({ "scriptingDefineSymbols": val, "buildTarget": "Standalone" }),
-                RequestTag::PlayerSettings,
-            );
+        }
+        if let Some(mut bg) = pl["runInBackground"].as_bool() {
+            widgets::property_row(ui, t, "Run In Background", false, |ui| {
+                if ui.checkbox(&mut bg, "").changed() {
+                    set("runInBackground", json!(bg));
+                }
+            });
         }
     });
 }
@@ -2089,7 +2031,7 @@ fn section_heading(ui: &mut Ui, theme: &Theme, title: &str, subtitle: &str) {
     ui.add_space(4.0);
 }
 
-fn settings_card(ui: &mut Ui, theme: &Theme, title: &str, body: impl FnOnce(&mut Ui)) {
+pub(super) fn settings_card(ui: &mut Ui, theme: &Theme, title: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .fill(theme.panel_alt)
         .stroke(Stroke::new(1.0, theme.border))
@@ -2113,18 +2055,14 @@ fn commit_text_row(
     label: &str,
     server_val: &str,
 ) -> Option<String> {
-    let id = egui::Id::NULL.with(salt);
+    let id = ui.make_persistent_id(salt);
     let mut buf = ui
         .data_mut(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| server_val.to_string());
     let mut committed = None;
     let mut focused = false;
     widgets::property_row(ui, theme, label, false, |ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut buf)
-                .desired_width(f32::INFINITY)
-                .font(FontId::proportional(11.5)),
-        );
+        let resp = ui.add(widgets::field_edit(&mut buf).id(id));
         focused = resp.has_focus();
         let enter = focused && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (resp.lost_focus() || enter) && buf != server_val {

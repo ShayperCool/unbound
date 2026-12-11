@@ -164,6 +164,16 @@ impl EditorApp {
     }
 
     fn sync_from_shared_and_bridge(&mut self) {
+        if let Some(job) = &mut self.state.build_job
+            && job.update()
+        {
+            let msg = if matches!(job.result, Some(Ok(()))) {
+                "Build completed"
+            } else {
+                "Build failed — see Progress"
+            };
+            self.state.toast(msg);
+        }
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let now = Instant::now();
         let dt_ms = now
@@ -1238,6 +1248,7 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::ProjectSettings | EditorTab::ThemePreferences => I::Settings,
             EditorTab::SceneValidator => I::Check,
             EditorTab::BuildSettings => I::Build,
+            EditorTab::Progress => I::Progress,
             EditorTab::PackageManager => I::Package,
             EditorTab::CustomWindow { .. } => I::Layout,
         };
@@ -1367,9 +1378,8 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::ProjectSettings => {
                 panels::project_settings::show(ui, self.state, self.bridge)
             }
-            EditorTab::BuildSettings => {
-                panels::build_packages_validator::show_build_settings(ui, self.state, self.bridge)
-            }
+            EditorTab::Progress => panels::build_profiles::progress(ui, self.state),
+            EditorTab::BuildSettings => panels::build_profiles::show(ui, self.state, self.bridge),
             EditorTab::PackageManager => {
                 panels::build_packages_validator::show_package_manager(ui, self.state, self.bridge)
             }

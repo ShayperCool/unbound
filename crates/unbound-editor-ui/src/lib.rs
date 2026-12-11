@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod bridge;
+mod build_job;
 pub mod imgui_stream;
 pub mod launcher;
 pub mod layout;

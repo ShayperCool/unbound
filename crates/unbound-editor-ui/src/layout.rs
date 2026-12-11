@@ -32,6 +32,7 @@ pub enum EditorTab {
     // Project / Build / Packages / Validation / Preferences
     ProjectSettings,
     BuildSettings,
+    Progress,
     PackageManager,
     SceneValidator,
     ThemePreferences,
@@ -58,7 +59,8 @@ impl EditorTab {
             Self::Navigation => "Navigation".into(),
             Self::Profiler => "Profiler".into(),
             Self::ProjectSettings => "Project Settings".into(),
-            Self::BuildSettings => "Build Settings".into(),
+            Self::BuildSettings => "Build Profiles".into(),
+            Self::Progress => "Progress".into(),
             Self::PackageManager => "Package Manager".into(),
             Self::SceneValidator => "Scene Validator".into(),
             Self::ThemePreferences => "Theme Preferences".into(),

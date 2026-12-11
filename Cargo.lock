@@ -5554,6 +5554,7 @@ dependencies = [
  "tracing",
  "unbound-app",
  "unbound-mcp",
+ "unbound-project",
  "wgpu",
  "winit",
 ]

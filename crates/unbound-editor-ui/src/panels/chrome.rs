@@ -117,7 +117,7 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Build Settings...").clicked() {
+                    if ui.button("Build Profiles...").clicked() {
                         layout.focus_or_open(EditorTab::BuildSettings);
                         ui.close();
                     }
@@ -552,6 +552,7 @@ pub fn show_menu_bar(
                             EditorTab::Inspector,
                             EditorTab::Project,
                             EditorTab::Console,
+                            EditorTab::Progress,
                             EditorTab::Search,
                         ] {
                             if ui.button(tab.title()).clicked() {
