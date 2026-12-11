@@ -708,16 +708,20 @@ mod tests {
     }
 
     #[test]
-    fn noir_matches_approved_surface_tokens() {
+    fn noir_uses_distinct_dock_panel_field_and_selection_surfaces() {
         let noir = Theme::from_preset(ThemePreset::Noir);
-        assert_eq!(noir.bg, Color32::from_rgb(0x08, 0x08, 0x0A));
-        assert_eq!(noir.chrome, Color32::from_rgb(0x0C, 0x0C, 0x0F));
-        assert_eq!(noir.panel, Color32::from_rgb(0x11, 0x11, 0x14));
-        assert_eq!(noir.border, Color32::from_rgb(0x22, 0x22, 0x28));
-        assert_eq!(noir.text, Color32::from_rgb(0xF2, 0xF2, 0xF4));
+        assert_eq!(noir.bg, Color32::from_rgb(0x07, 0x07, 0x09));
+        assert_eq!(noir.chrome, Color32::from_rgb(0x10, 0x10, 0x13));
+        assert_eq!(noir.panel, Color32::from_rgb(0x18, 0x19, 0x1E));
+        assert_eq!(noir.panel_alt, Color32::from_rgb(0x20, 0x21, 0x27));
+        assert_eq!(noir.elevated, Color32::from_rgb(0x24, 0x25, 0x2C));
+        assert_eq!(noir.input, Color32::from_rgb(0x10, 0x11, 0x15));
+        assert_eq!(noir.selected_strong, Color32::from_rgb(0x25, 0x49, 0x72));
+        assert_eq!(noir.border, Color32::from_rgb(0x32, 0x33, 0x3A));
+        assert_eq!(noir.text, Color32::from_rgb(0xDD, 0xE1, 0xE9));
         assert_eq!(noir.sem_x, Color32::from_rgb(0xE5, 0x48, 0x4D));
         assert_eq!(noir.sem_y, Color32::from_rgb(0x30, 0xA4, 0x6C));
         assert_eq!(noir.sem_z, Color32::from_rgb(0x3B, 0x82, 0xF6));
-        assert_eq!(noir.sem_prefab, Color32::from_rgb(0x63, 0xA4, 0xFF));
+        assert_eq!(noir.sem_prefab, Color32::from_rgb(0x80, 0xB8, 0xFF));
     }
 }
