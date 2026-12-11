@@ -1309,10 +1309,22 @@
       "type": "UnityEditor.Build.Profile.BuildProfile"
     },
     {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Build.Reporting.BuildFile"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEditor.Build.Reporting.BuildReport"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Build.Reporting.BuildSummary"
     },
     {
       "category": "class",
@@ -1349,6 +1361,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.Callbacks.OnOpenAssetAttribute"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Callbacks.PostProcessBuildAttribute"
     },
     {
       "category": "class",

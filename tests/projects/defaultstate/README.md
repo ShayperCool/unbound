@@ -1,5 +1,12 @@
 # Default state of implemented API types
 
+The Android build callbacks slice adds 22 rows (5 for `UnityEditor.Build.Reporting.BuildFile`
+`struct`, 15 for `UnityEditor.Build.Reporting.BuildSummary` `struct`, and 2 for
+`UnityEditor.Callbacks.PostProcessBuildAttribute` `class`) and 3 inventory entries for those newly
+hand-written types, appended before the completion row from two independent Linux GPU Editor
+captures (`6000.0.71f1`) that agree byte for byte; every earlier row and inventory entry is
+unchanged.
+
 The `ColorPresetLibrary` slice adds 4 rows (`UnityEditor.PresetLibrary/@factory` `abstract`, and
 `UnityEditor.ColorPresetLibrary` `@factory` `scriptable`, `hideFlags` `0`, and `name` `""`) and 2
 inventory entries for newly hand-written `UnityEditor.PresetLibrary` and
