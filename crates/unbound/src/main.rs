@@ -26,7 +26,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
     /// A Unity installation (or its `Editor/Data`) to take the release's files from instead of
     /// the Hub's installation or the downloaded Editor archive. Same as `UNBOUND_UNITY`.
     #[arg(long, global = true, value_name = "DIR")]
@@ -241,6 +241,18 @@ enum Command {
         /// Run with multithreaded rendering.
         #[arg(long)]
         force_gfx_mt: bool,
+        /// Open Unbound Hub project launcher mode directly.
+        #[arg(long)]
+        hub: bool,
+        /// Initial editor theme (`noir`, `slate`, `classic`, `light`).
+        #[arg(long, value_name = "THEME")]
+        theme: Option<String>,
+        /// Write a PNG screenshot of the composed Editor window after `--frames` and exit.
+        #[arg(long, value_name = "FILE")]
+        screenshot: Option<PathBuf>,
+        /// Run this many Editor frames, then exit (used with `--screenshot`).
+        #[arg(long, value_name = "N")]
+        frames: Option<u32>,
     },
     /// Compile the project's script assemblies.
     Compile {
@@ -530,10 +542,13 @@ fn main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("UNBOUND_PACKAGES", joined) };
     }
     // A virtual player this process's launch guard started: its output into its own project data.
-    if let Command::Run { project, .. } = &cli.command {
+    if let Some(Command::Run { project, .. }) = &cli.command {
         editor_launch::player_output(&project.project);
     }
-    match cli.command {
+    let Some(command) = cli.command else {
+        return commands::launch_hub(None, None, None);
+    };
+    match command {
         Command::CrunchBlocks { input, output } => {
             let image = unbound_assets::texture::crunch::transcode(&std::fs::read(input)?)?;
             let data: Vec<u8> = image.blocks.mips.iter().flatten().copied().collect();
@@ -644,6 +659,10 @@ fn main() -> anyhow::Result<()> {
             force_vulkan,
             force_glcore,
             force_gfx_mt,
+            hub,
+            theme,
+            screenshot,
+            frames,
         } => exit_after(commands::edit(
             &project,
             commands::EditArgs {
@@ -665,6 +684,10 @@ fn main() -> anyhow::Result<()> {
                     None
                 },
                 force_gfx_mt,
+                hub,
+                theme,
+                screenshot,
+                frames,
             },
         )),
         Command::Facades { project } => commands::facades(&project),
@@ -771,5 +794,48 @@ fn main() -> anyhow::Result<()> {
                 no_build_callbacks,
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn bare_unbound_parses_to_default_hub_mode() {
+        let cli = Cli::try_parse_from(["unbound"]).unwrap();
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn edit_subcommand_parses_hub_and_headless_flags() {
+        let cli = Cli::try_parse_from(["unbound", "edit", "--hub", "--theme", "classic"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Edit {
+                hub: true,
+                theme: Some(_),
+                ..
+            })
+        ));
+
+        let headless = Cli::try_parse_from([
+            "unbound",
+            "edit",
+            "-p",
+            "/tmp/sample",
+            "--headless",
+            "--mcp-stdio",
+        ])
+        .unwrap();
+        assert!(matches!(
+            headless.command,
+            Some(Command::Edit {
+                headless: true,
+                mcp_stdio: true,
+                ..
+            })
+        ));
     }
 }
