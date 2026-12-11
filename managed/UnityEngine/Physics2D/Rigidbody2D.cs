@@ -1322,6 +1322,25 @@ namespace UnityEngine
             if (body.Get("m_BodyType") == null && body.Bool("m_IsKinematic")) m_BodyType = RigidbodyType2D.Kinematic;
         }
 
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Int("m_BodyType", (int)m_BodyType);
+            w.Bool("m_Simulated", m_Simulated);
+            w.Bool("m_UseFullKinematicContacts", m_UseFullKinematicContacts);
+            w.Bool("m_UseAutoMass", m_UseAutoMass);
+            w.Float("m_Mass", m_Mass);
+            w.Float("m_LinearDamping", m_LinearDamping);
+            w.Float("m_AngularDamping", m_AngularDamping);
+            w.Float("m_GravityScale", m_GravityScale);
+            w.Ref("m_Material", m_Material);
+            w.Mask("m_IncludeLayers", m_IncludeLayers);
+            w.Mask("m_ExcludeLayers", m_ExcludeLayers);
+            w.Int("m_Interpolate", (int)m_Interpolate);
+            w.Int("m_SleepingMode", (int)m_SleepingMode);
+            w.Int("m_CollisionDetection", (int)m_CollisionDetection);
+            w.Int("m_Constraints", (int)m_Constraints);
+        }
+
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (Rigidbody2D)source;

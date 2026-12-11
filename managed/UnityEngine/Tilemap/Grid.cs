@@ -201,6 +201,15 @@ namespace UnityEngine
             m_CellSwizzle = (CellSwizzle)body.Int("m_CellSwizzle");
         }
 
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_Enabled", m_Enabled);
+            w.Vector3("m_CellSize", m_CellSize);
+            w.Vector3("m_CellGap", m_CellGap);
+            w.Int("m_CellLayout", (int)m_CellLayout);
+            w.Int("m_CellSwizzle", (int)m_CellSwizzle);
+        }
+
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (Grid)source;

@@ -1293,6 +1293,50 @@ namespace Unbound.Runtime
                         Set = (o, v) => ((Renderer)o).sharedMaterials = (Material[])v,
                     };
                 }
+                if (target is SpriteRenderer)
+                {
+                    yield return new NativeField
+                    {
+                        Name = "m_Sprite", Type = typeof(Sprite), Shape = Shape.UnityObject, TypeName = "PPtr<Sprite>",
+                        Get = o => ((SpriteRenderer)o).sprite, Set = (o, v) => ((SpriteRenderer)o).sprite = (Sprite)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Color", Type = typeof(Color), Shape = Shape.Color, TypeName = "ColorRGBA",
+                        Get = o => ((SpriteRenderer)o).color, Set = (o, v) => ((SpriteRenderer)o).color = (Color)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_FlipX", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                        Get = o => ((SpriteRenderer)o).flipX, Set = (o, v) => ((SpriteRenderer)o).flipX = (bool)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_FlipY", Type = typeof(bool), Shape = Shape.Bool, TypeName = "bool",
+                        Get = o => ((SpriteRenderer)o).flipY, Set = (o, v) => ((SpriteRenderer)o).flipY = (bool)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_DrawMode", Type = typeof(SpriteDrawMode), Shape = Shape.Enum, TypeName = "int",
+                        Get = o => ((SpriteRenderer)o).drawMode,
+                        Set = (o, v) => ((SpriteRenderer)o).drawMode = v is SpriteDrawMode e ? e : (SpriteDrawMode)Convert.ToInt32(v),
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_Size", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                        Get = o => ((SpriteRenderer)o).size, Set = (o, v) => ((SpriteRenderer)o).size = (Vector2)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_SortingLayerID", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                        Get = o => ((SpriteRenderer)o).sortingLayerID, Set = (o, v) => ((SpriteRenderer)o).sortingLayerID = (int)v,
+                    };
+                    yield return new NativeField
+                    {
+                        Name = "m_SortingOrder", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                        Get = o => ((SpriteRenderer)o).sortingOrder, Set = (o, v) => ((SpriteRenderer)o).sortingOrder = (int)v,
+                    };
+                }
             }
             else if (target is Animator)
             {

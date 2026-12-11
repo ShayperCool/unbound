@@ -678,6 +678,25 @@ namespace UnityEngine
             m_CallbackLayers = s.m_CallbackLayers;
         }
 
+        internal void WriteColliderData(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_Enabled", m_Enabled);
+            w.Float("m_Density", m_Density);
+            w.Ref("m_Material", m_Material);
+            w.Mask("m_IncludeLayers", m_IncludeLayers);
+            w.Mask("m_ExcludeLayers", m_ExcludeLayers);
+            w.Int("m_LayerOverridePriority", m_LayerOverridePriority);
+            w.Mask("m_ForceSendLayers", m_ForceSendLayers);
+            w.Mask("m_ForceReceiveLayers", m_ForceReceiveLayers);
+            w.Mask("m_ContactCaptureLayers", m_ContactCaptureLayers);
+            w.Mask("m_CallbackLayers", m_CallbackLayers);
+            w.Bool("m_IsTrigger", m_IsTrigger);
+            w.Bool("m_UsedByEffector", m_UsedByEffector);
+            w.Int("m_CompositeOperation", (int)m_CompositeOperation);
+            w.Int("m_CompositeOrder", m_CompositeOrder);
+            w.Vector2("m_Offset", m_Offset);
+        }
+
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver) => ReadColliderData(body, resolver);
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap) => CopyColliderData((Collider2D)source);
@@ -747,6 +766,12 @@ namespace UnityEngine
         {
             ReadColliderData(body, resolver);
             m_Radius = body.Float("m_Radius", 0.5f);
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            WriteColliderData(w);
+            w.Float("m_Radius", m_Radius);
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
@@ -846,6 +871,14 @@ namespace UnityEngine
             m_Size = body.Get("m_Size") != null ? body.Vector2("m_Size") : Vector2.one;
             m_EdgeRadius = body.Float("m_EdgeRadius");
             m_AutoTiling = body.Bool("m_AutoTiling");
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            WriteColliderData(w);
+            w.Vector2("m_Size", m_Size);
+            w.Float("m_EdgeRadius", m_EdgeRadius);
+            w.Bool("m_AutoTiling", m_AutoTiling);
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
@@ -973,6 +1006,13 @@ namespace UnityEngine
             ReadColliderData(body, resolver);
             m_Size = body.Get("m_Size") != null ? body.Vector2("m_Size") : new Vector2(0.5f, 1f);
             m_Direction = (CapsuleDirection2D)body.Int("m_Direction");
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            WriteColliderData(w);
+            w.Vector2("m_Size", m_Size);
+            w.Int("m_Direction", (int)m_Direction);
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
