@@ -193,12 +193,11 @@ fn unpack_shadow_depth(rgba: vec4<f32>) -> f32 {
 }
 
 fn sample_directional_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, ndotl: f32) -> f32 {
-    let scene = u_pass.scene;
-    if (scene.shadow_params.w < 0.5 || u_draw.pbr_extra.x < 0.5 || scene.dir_light_color.w <= 0.001) {
+    if (u_pass.scene.shadow_params.w < 0.5 || u_draw.pbr_extra.x < 0.5 || u_pass.scene.dir_light_color.w <= 0.001) {
         return 1.0;
     }
-    let normal_offset = world_normal * scene.shadow_params.y * (1.0 - ndotl * 0.5);
-    let sc = scene.shadow_vp * vec4<f32>(world_pos + normal_offset, 1.0);
+    let normal_offset = world_normal * u_pass.scene.shadow_params.y * (1.0 - ndotl * 0.5);
+    let sc = u_pass.scene.shadow_vp * vec4<f32>(world_pos + normal_offset, 1.0);
     if (abs(sc.w) < 1e-6) {
         return 1.0;
     }
@@ -208,9 +207,9 @@ fn sample_directional_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, ndot
     if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || depth <= 0.0 || depth >= 1.0) {
         return 1.0;
     }
-    let bias = max(scene.shadow_params.x * (1.0 - ndotl), scene.shadow_params.x * 0.25);
+    let bias = max(u_pass.scene.shadow_params.x * (1.0 - ndotl), u_pass.scene.shadow_params.x * 0.25);
     let ref_z = clamp(depth - bias, 0.0, 1.0);
-    let texel = scene.shadow_params.z;
+    let texel = u_pass.scene.shadow_params.z;
     var vis = 0.0;
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
         for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
@@ -220,22 +219,21 @@ fn sample_directional_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, ndot
         }
     }
     let pcf = vis * (1.0 / 9.0);
-    return mix(1.0, pcf, clamp(scene.dir_light_color.w, 0.0, 1.0));
+    return mix(1.0, pcf, clamp(u_pass.scene.dir_light_color.w, 0.0, 1.0));
 }
 
 fn eval_ambient(n: vec3<f32>) -> vec3<f32> {
-    let scene = u_pass.scene;
-    let mode = i32(scene.ambient_sky.w + 0.5);
+    let mode = i32(u_pass.scene.ambient_sky.w + 0.5);
     if (mode == 0) {
-        return scene.ambient_sky.rgb;
+        return u_pass.scene.ambient_sky.rgb;
     }
     if (mode == 1) {
         let up = clamp(n.y, 0.0, 1.0);
         let dn = clamp(-n.y, 0.0, 1.0);
         let eq = max(1.0 - up - dn, 0.0);
-        return scene.ambient_sky.rgb * up + scene.ambient_equator.rgb * eq + scene.ambient_ground.rgb * dn;
+        return u_pass.scene.ambient_sky.rgb * up + u_pass.scene.ambient_equator.rgb * eq + u_pass.scene.ambient_ground.rgb * dn;
     }
-    return mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
+    return mix(u_pass.scene.ambient_ground.rgb, u_pass.scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
 }
 
 @fragment
@@ -269,8 +267,7 @@ fn fs_lit3d(in: VertexOut) -> @location(0) vec4<f32> {
         n = perturb_normal_with_derivs(n, dp1, dp2, duv1, duv2, bump_sample, u_draw.params.w);
     }
 
-    let scene = u_pass.scene;
-    let to_cam = scene.camera_pos.xyz - in.world_pos;
+    let to_cam = u_pass.scene.camera_pos.xyz - in.world_pos;
     let cam_dist = length(to_cam);
     let v = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / cam_dist, cam_dist > 0.0001);
 
@@ -285,26 +282,26 @@ fn fs_lit3d(in: VertexOut) -> @location(0) vec4<f32> {
     let refl = reflect(-v, n);
     let ndotv = max(dot(n, v), 0.0);
     let f_env = f0 + (max(vec3<f32>(smoothness), f0) - f0) * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-    let env_color = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb * 1.45 + vec3<f32>(0.08), refl.y * 0.5 + 0.5);
+    let env_color = mix(u_pass.scene.ambient_ground.rgb, u_pass.scene.ambient_sky.rgb * 1.45 + vec3<f32>(0.08), refl.y * 0.5 + 0.5);
     let amb_spec = f_env * env_color * (0.25 + 0.75 * smoothness);
     var lo = amb_diff + amb_spec;
 
     // 2. Primary directional light + 3x3 PCF shadows.
-    if (scene.dir_light_dir.w > 0.5) {
-        let l_dir = normalize(scene.dir_light_dir.xyz);
+    if (u_pass.scene.dir_light_dir.w > 0.5) {
+        let l_dir = normalize(u_pass.scene.dir_light_dir.xyz);
         let ndotl_geom = max(dot(geom_n, l_dir), 0.0);
         let shadow = sample_directional_shadow(in.world_pos, geom_n, ndotl_geom);
         let brdf = eval_brdf(n, v, l_dir, albedo, metallic, roughness, f0, blinn_hint);
-        lo = lo + brdf * scene.dir_light_color.rgb * shadow;
+        lo = lo + brdf * u_pass.scene.dir_light_color.rgb * shadow;
     }
 
     // 3. Up to 4 closest local point/spot lights.
-    let local_count = min(i32(scene.fog_params.w + 0.5), 4);
+    let local_count = min(i32(u_pass.scene.fog_params.w + 0.5), 4);
     for (var i: i32 = 0; i < 4; i = i + 1) {
         if (i >= local_count) {
             break;
         }
-        let ll = scene.local_lights[i];
+        let ll = u_pass.scene.local_lights[i];
         let range = ll.pos_range.w;
         if (range <= 0.001) {
             continue;
@@ -322,7 +319,7 @@ fn fs_lit3d(in: VertexOut) -> @location(0) vec4<f32> {
         if (ll.color_type.w > 0.5) {
             let cos_theta = dot(-l, normalize(ll.spot_dir_outer.xyz));
             let cos_outer = ll.spot_dir_outer.w;
-            let cos_inner = max(scene.local_spot_inner[i], cos_outer + 0.001);
+            let cos_inner = max(u_pass.scene.local_spot_inner[i], cos_outer + 0.001);
             att = att * smoothstep(cos_outer, cos_inner, cos_theta);
         }
         if (att > 0.0001) {
@@ -337,19 +334,19 @@ fn fs_lit3d(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     // 5. Distance fog (Unity RenderSettings.fog).
-    let fog_mode = i32(scene.fog_color.w + 0.5);
+    let fog_mode = i32(u_pass.scene.fog_color.w + 0.5);
     if (fog_mode > 0) {
         var fog_factor = 1.0;
         if (fog_mode == 1) {
-            let denom = max(scene.fog_params.y - scene.fog_params.x, 0.001);
-            fog_factor = clamp((scene.fog_params.y - cam_dist) / denom, 0.0, 1.0);
+            let denom = max(u_pass.scene.fog_params.y - u_pass.scene.fog_params.x, 0.001);
+            fog_factor = clamp((u_pass.scene.fog_params.y - cam_dist) / denom, 0.0, 1.0);
         } else if (fog_mode == 2) {
-            fog_factor = clamp(exp(-scene.fog_params.z * cam_dist), 0.0, 1.0);
+            fog_factor = clamp(exp(-u_pass.scene.fog_params.z * cam_dist), 0.0, 1.0);
         } else {
-            let fd = scene.fog_params.z * cam_dist;
+            let fd = u_pass.scene.fog_params.z * cam_dist;
             fog_factor = clamp(exp(-(fd * fd)), 0.0, 1.0);
         }
-        lo = mix(scene.fog_color.rgb, lo, fog_factor);
+        lo = mix(u_pass.scene.fog_color.rgb, lo, fog_factor);
     }
 
     let out_rgb = select(linear_to_srgb(lo), lo, u_pass.screen_info.z > 0.5);
