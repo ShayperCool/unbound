@@ -1260,6 +1260,9 @@ pub struct ManifestMergeOptions<'a> {
     pub target_sdk: u32,
     pub screen_orientation: &'a str,
     pub is_game: bool,
+    /// When `true`, emits `android:icon="@mipmap/ic_launcher"` on `<application>` (unless a
+    /// plugin manifest already specifies `android:icon`).
+    pub has_app_icon: bool,
     /// When `true` (Gradle / AGP 8 mode), omit `package="..."`, `versionCode`, `versionName`,
     /// `<uses-sdk>`, and keep `${applicationId}` placeholders for AGP expansion.
     pub for_gradle_agp8: bool,
@@ -1285,6 +1288,10 @@ pub fn merge_manifest_strings(
     plugin_manifest_texts: &[String],
 ) -> Result<String> {
     let mut permissions: BTreeMap<String, String> = BTreeMap::new();
+    permissions.insert(
+        "android.permission.VIBRATE".into(),
+        "<uses-permission android:name=\"android.permission.VIBRATE\" />".into(),
+    );
     let mut features: BTreeMap<String, String> = BTreeMap::new();
     let mut queries_blocks: Vec<String> = Vec::new();
     let mut meta_data: BTreeMap<String, String> = BTreeMap::new();
@@ -1294,6 +1301,7 @@ pub fn merge_manifest_strings(
     let mut receivers: Vec<String> = Vec::new();
     let mut activities: Vec<String> = Vec::new();
     let mut custom_launcher_activity: Option<String> = None;
+    let mut custom_app_icon: Option<String> = None;
     let mut uses_tools_ns = false;
 
     for raw in plugin_manifest_texts {
@@ -1333,6 +1341,12 @@ pub fn merge_manifest_strings(
         // Extract `<application>` children so nested `<meta-data>` inside `<activity>`/`<provider>`/`<service>`
         // stays attached to its parent element rather than being duplicated at `<application>` level.
         for app_block in extract_xml_elements(&prepared, "application") {
+            if custom_app_icon.is_none()
+                && let Some(icon) = extract_xml_attr(opening_tag_slice(&app_block), "android:icon")
+                && !icon.trim().is_empty()
+            {
+                custom_app_icon = Some(icon);
+            }
             let app_inner = strip_outer_tag(&app_block);
             for child in extract_direct_child_elements(&app_inner) {
                 match child.tag.as_str() {
@@ -1456,6 +1470,13 @@ pub fn merge_manifest_strings(
     } else {
         ""
     };
+    let app_icon = if let Some(ref icon) = custom_app_icon {
+        format!("\n        android:icon=\"{}\"", xml_escape(icon))
+    } else if opts.has_app_icon {
+        "\n        android:icon=\"@mipmap/ic_launcher\"".to_string()
+    } else {
+        String::new()
+    };
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -1464,7 +1485,7 @@ pub fn merge_manifest_strings(
 {uses_sdk_xml}    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 {top_extra}
     <application
-        android:label="@string/app_name"
+        android:label="@string/app_name"{app_icon}
         android:hasCode="true"
         android:extractNativeLibs="true"{app_category}>
 {app_children}    </application>
@@ -1844,12 +1865,23 @@ const UNITY_PLAYER_ACTIVITY_JAVA: &str = r#"package com.unity3d.player;
 
 import android.app.Activity;
 import android.app.NativeActivity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Insets;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.util.DisplayMetrics;
+import android.view.Display;
+import android.view.DisplayCutout;
+import android.view.KeyEvent;
+import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -1857,6 +1889,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1931,6 +1964,8 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         nativeSetActivity(this, getClassLoader());
         super.onCreate(savedInstanceState);
         applyImmersiveFullscreen();
+        installDisplayMetricsListener();
+        reportDisplayMetrics(null);
 
         mUnityPlayer = new UnityPlayer(this, this);
         addContentView(
@@ -2018,6 +2053,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         if (mUnityPlayer != null) {
             mUnityPlayer.resume();
         }
+        reportDisplayMetrics(null);
         nativeOnLifecycleEvent("onResume");
         for (ActivityLifecycleListener l : sListeners) {
             l.onResume(this);
@@ -2066,6 +2102,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         if (hasFocus) {
             applyImmersiveFullscreen();
         }
+        reportDisplayMetrics(null);
         if (mUnityPlayer != null) {
             mUnityPlayer.windowFocusChanged(hasFocus);
         }
@@ -2081,6 +2118,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         if (mUnityPlayer != null) {
             mUnityPlayer.configurationChanged(newConfig);
         }
+        reportDisplayMetrics(null);
         nativeOnLifecycleEvent("onConfigurationChanged");
         for (ActivityLifecycleListener l : sListeners) {
             l.onConfigurationChanged(this, newConfig);
@@ -2143,6 +2181,50 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
     }
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            int action = event.getAction();
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                nativeOnKeyEvent(27, true); // UnityEngine.KeyCode.Escape
+            } else if (action == KeyEvent.ACTION_UP) {
+                nativeOnKeyEvent(27, false);
+            }
+            if (!nativeBackButtonLeavesApp()) {
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @SuppressWarnings("deprecation")
+    public void vibrateDevice(long durationMs) {
+        long ms = durationMs > 0 ? durationMs : 400L;
+        try {
+            Vibrator vibrator = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibratorManager vm =
+                        (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) {
+                    vibrator = vm.getDefaultVibrator();
+                }
+            }
+            if (vibrator == null) {
+                vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(
+                            VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    vibrator.vibrate(ms);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Device may lack a vibrator motor or VIBRATE permission.
+        }
+    }
+
+    @Override
     public void onUnityPlayerUnloaded() {
         moveTaskToBack(true);
     }
@@ -2150,6 +2232,131 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
     @Override
     public void onUnityPlayerQuitted() {
         finish();
+    }
+
+    private void installDisplayMetricsListener() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        View decor = window.getDecorView();
+        if (decor == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            decor.setOnApplyWindowInsetsListener(
+                    new View.OnApplyWindowInsetsListener() {
+                        @Override
+                        public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                            reportDisplayMetrics(insets);
+                            return v.onApplyWindowInsets(insets);
+                        }
+                    });
+            decor.requestApplyInsets();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private int currentUnityOrientation(int widthPx, int heightPx) {
+        int rotation = Surface.ROTATION_0;
+        try {
+            Display display = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display = getDisplay();
+            }
+            if (display == null) {
+                WindowManager wm = getWindowManager();
+                if (wm != null) {
+                    display = wm.getDefaultDisplay();
+                }
+            }
+            if (display != null) {
+                rotation = display.getRotation();
+            }
+        } catch (Throwable ignored) {
+        }
+        boolean rot0Or180 = (rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180);
+        boolean naturalPortrait = (rot0Or180 && heightPx >= widthPx)
+                || (!rot0Or180 && widthPx > heightPx);
+        if (naturalPortrait) {
+            switch (rotation) {
+                case Surface.ROTATION_90: return 3; // LandscapeLeft
+                case Surface.ROTATION_180: return 2; // PortraitUpsideDown
+                case Surface.ROTATION_270: return 4; // LandscapeRight
+                default: return 1; // Portrait
+            }
+        } else {
+            switch (rotation) {
+                case Surface.ROTATION_90: return 2; // PortraitUpsideDown
+                case Surface.ROTATION_180: return 4; // LandscapeRight
+                case Surface.ROTATION_270: return 1; // Portrait
+                default: return 3; // LandscapeLeft
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void reportDisplayMetrics(WindowInsets explicitInsets) {
+        try {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            float dpi = (dm.xdpi >= 72f && dm.ydpi >= 72f)
+                    ? 0.5f * (dm.xdpi + dm.ydpi)
+                    : (float) dm.densityDpi;
+            int widthPx = dm.widthPixels;
+            int heightPx = dm.heightPixels;
+            Window window = getWindow();
+            View decor = window != null ? window.getDecorView() : null;
+            if (decor != null && decor.getWidth() > 0 && decor.getHeight() > 0) {
+                widthPx = decor.getWidth();
+                heightPx = decor.getHeight();
+            }
+            int orientation = currentUnityOrientation(widthPx, heightPx);
+
+            int insetLeft = 0;
+            int insetTop = 0;
+            int insetRight = 0;
+            int insetBottom = 0;
+            int[] cutoutRects = null;
+
+            WindowInsets insets = explicitInsets;
+            if (insets == null && decor != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                insets = decor.getRootWindowInsets();
+            }
+            if (insets != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+                    Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                    insetLeft = Math.max(cut.left, bars.left);
+                    insetTop = Math.max(cut.top, bars.top);
+                    insetRight = Math.max(cut.right, bars.right);
+                    insetBottom = Math.max(cut.bottom, bars.bottom);
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    DisplayCutout dc = insets.getDisplayCutout();
+                    if (dc != null) {
+                        insetLeft = Math.max(insetLeft, dc.getSafeInsetLeft());
+                        insetTop = Math.max(insetTop, dc.getSafeInsetTop());
+                        insetRight = Math.max(insetRight, dc.getSafeInsetRight());
+                        insetBottom = Math.max(insetBottom, dc.getSafeInsetBottom());
+                        List<Rect> rects = dc.getBoundingRects();
+                        if (rects != null && !rects.isEmpty()) {
+                            int n = Math.min(rects.size(), 8);
+                            cutoutRects = new int[n * 4];
+                            for (int i = 0; i < n; i++) {
+                                Rect r = rects.get(i);
+                                cutoutRects[i * 4] = r.left;
+                                cutoutRects[i * 4 + 1] = r.top;
+                                cutoutRects[i * 4 + 2] = r.right;
+                                cutoutRects[i * 4 + 3] = r.bottom;
+                            }
+                        }
+                    }
+                }
+            }
+            nativeOnDisplayMetricsChanged(
+                    dpi, insetLeft, insetTop, insetRight, insetBottom, orientation, cutoutRects);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void forwardIntentToNative(Intent intent) {
@@ -2167,6 +2374,16 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
             int requestCode, String[] permissions, int[] grantResults);
     private static native void nativeOnLowMemory();
     private static native void nativeOnTrimMemory(int level);
+    private static native void nativeOnDisplayMetricsChanged(
+            float dpi,
+            int insetLeft,
+            int insetTop,
+            int insetRight,
+            int insetBottom,
+            int orientation,
+            int[] cutoutLtrbFlat);
+    private static native void nativeOnKeyEvent(int unityKeyCode, boolean pressed);
+    private static native boolean nativeBackButtonLeavesApp();
 }
 "#;
 
@@ -2260,6 +2477,129 @@ public final class UnboundProxyHandler implements InvocationHandler {
 "#;
 
 // =============================================================================
+// Shared Mobile App Icon Resolution & PNG Resizing (Android Mipmaps + iOS Icons)
+// =============================================================================
+
+/// Android launcher icon mipmap density buckets `(folder_name, pixel_size)`.
+pub const ANDROID_MIPMAP_SIZES: &[(&str, u32)] = &[
+    ("mipmap-mdpi", 48),
+    ("mipmap-hdpi", 72),
+    ("mipmap-xhdpi", 96),
+    ("mipmap-xxhdpi", 144),
+    ("mipmap-xxxhdpi", 192),
+];
+
+/// Resolves a Unity asset GUID to its file path under `<project_root>/Assets/` via `.meta` files.
+pub(crate) fn resolve_icon_path_by_guid(project_root: &Path, guid: &str) -> Option<PathBuf> {
+    let target = guid.trim();
+    if target.len() != 32 || !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let assets_dir = project_root.join("Assets");
+    if !assets_dir.is_dir() {
+        return None;
+    }
+    for entry in WalkDir::new(&assets_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+        {
+            continue;
+        }
+        let Ok(meta_text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let has_guid = meta_text.lines().any(|l| {
+            l.trim()
+                .strip_prefix("guid:")
+                .is_some_and(|g| g.trim().eq_ignore_ascii_case(target))
+        });
+        if has_guid {
+            let asset_path = path.with_extension("");
+            if asset_path.is_file() {
+                return Some(asset_path);
+            }
+        }
+    }
+    None
+}
+
+/// Decodes a Unity icon texture (PNG/JPEG/TGA/BMP/GIF), resizes it to `size x size` with a
+/// Lanczos3 filter, and writes a PNG to `dst`. When `opaque_rgb` is `true` (iOS App Store icons),
+/// alpha is composited onto opaque black and encoded as 24-bit RGB without an alpha channel.
+pub(crate) fn resize_icon_to_png(
+    src: &Path,
+    dst: &Path,
+    size: u32,
+    opaque_rgb: bool,
+) -> Result<()> {
+    let img =
+        image::open(src).with_context(|| format!("decoding app icon image {}", src.display()))?;
+    let resized = img.resize_exact(
+        size.max(1),
+        size.max(1),
+        image::imageops::FilterType::Lanczos3,
+    );
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if opaque_rgb {
+        let rgba = resized.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let mut rgb = image::RgbImage::new(w, h);
+        for (x, y, px) in rgba.enumerate_pixels() {
+            let [r, g, b, a] = px.0;
+            let af = u16::from(a);
+            rgb.put_pixel(
+                x,
+                y,
+                image::Rgb([
+                    ((u16::from(r) * af + 127) / 255) as u8,
+                    ((u16::from(g) * af + 127) / 255) as u8,
+                    ((u16::from(b) * af + 127) / 255) as u8,
+                ]),
+            );
+        }
+        rgb.save_with_format(dst, image::ImageFormat::Png)
+            .with_context(|| format!("writing opaque PNG icon {}", dst.display()))?;
+    } else {
+        resized
+            .to_rgba8()
+            .save_with_format(dst, image::ImageFormat::Png)
+            .with_context(|| format!("writing PNG icon {}", dst.display()))?;
+    }
+    Ok(())
+}
+
+/// Generates Android `res/mipmap-{mdpi..xxxhdpi}/ic_launcher.png` from the project's configured
+/// `ProjectSettings.asset` icon texture. Returns `Ok(true)` if icons were written, `Ok(false)`
+/// when no icon is configured or resolvable.
+pub(crate) fn stage_android_app_icons(project: &Project, res_stage: &Path) -> Result<bool> {
+    let Some(guid) = project.settings.icon_guid_for("Android") else {
+        return Ok(false);
+    };
+    let Some(src) = resolve_icon_path_by_guid(&project.root, guid) else {
+        return Ok(false);
+    };
+    stage_android_app_icons_from_file(&src, res_stage)?;
+    Ok(true)
+}
+
+/// Resizes `src` into all five standard Android `mipmap-*/ic_launcher.png` densities under `res_stage`.
+pub(crate) fn stage_android_app_icons_from_file(src: &Path, res_stage: &Path) -> Result<()> {
+    for &(bucket, px) in ANDROID_MIPMAP_SIZES {
+        let dst = res_stage.join(bucket).join("ic_launcher.png");
+        resize_icon_to_png(src, &dst, px, false)?;
+    }
+    Ok(())
+}
+
+// =============================================================================
 // Full Gradle Project Generation & Invocation (`.apk` + `.aab`)
 // =============================================================================
 
@@ -2273,6 +2613,7 @@ pub struct GradleProjectConfig<'a> {
     pub target_sdk: u32,
     pub screen_orientation: &'a str,
     pub is_game: bool,
+    pub has_app_icon: bool,
     pub abis: &'a [AndroidAbi],
     pub toolchain: &'a AndroidToolchain,
     pub res_stage: &'a Path,
@@ -2365,6 +2706,7 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         target_sdk: cfg.target_sdk,
         screen_orientation: cfg.screen_orientation,
         is_game: cfg.is_game,
+        has_app_icon: cfg.has_app_icon,
         for_gradle_agp8: true,
         plugin_manifests: &cfg.plugins.project_manifests,
     })?;
@@ -3556,6 +3898,7 @@ mod tests {
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            has_app_icon: false,
             for_gradle_agp8: false,
             plugin_manifests: &[],
         };
@@ -3795,6 +4138,7 @@ PluginImporter:
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            has_app_icon: false,
             for_gradle_agp8: true,
             plugin_manifests: &[],
         };
@@ -3837,5 +4181,86 @@ PluginImporter:
             parse_legacy_plugin_platform_enabled(meta, "Android"),
             Some(true)
         );
+    }
+
+    #[test]
+    fn android_app_icon_mipmap_resizing_and_manifest_icon_wiring() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-android-icon-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets/Icons");
+        let res_stage = dir.join("stage/res");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&res_stage).unwrap();
+
+        // Create a 256x256 RGBA PNG with a transparent corner to verify RGBA preservation.
+        let src_png = assets.join("launcher.png");
+        let mut rgba = image::RgbaImage::from_pixel(256, 256, image::Rgba([40, 140, 240, 255]));
+        rgba.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        rgba.save_with_format(&src_png, image::ImageFormat::Png)
+            .unwrap();
+        let guid = "1234567890abcdef1234567890abcdef";
+        fs::write(
+            assets.join("launcher.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid}\n"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_icon_path_by_guid(&dir, guid).as_deref(),
+            Some(src_png.as_path())
+        );
+        stage_android_app_icons_from_file(&src_png, &res_stage).unwrap();
+        for &(bucket, expected_px) in ANDROID_MIPMAP_SIZES {
+            let icon_path = res_stage.join(bucket).join("ic_launcher.png");
+            assert!(icon_path.is_file(), "missing {bucket}/ic_launcher.png");
+            let decoded = image::open(&icon_path).unwrap();
+            assert_eq!(decoded.width(), expected_px);
+            assert_eq!(decoded.height(), expected_px);
+            assert!(decoded.color().has_alpha());
+        }
+
+        // Manifest emits android:icon="@mipmap/ic_launcher", VIBRATE permission, version, orientation.
+        let with_icon = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.ux",
+                version_name: "2.1.0",
+                version_code: 19,
+                min_sdk: 24,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                has_app_icon: true,
+                for_gradle_agp8: false,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(with_icon.contains("android:icon=\"@mipmap/ic_launcher\""));
+        assert!(with_icon.contains("android:screenOrientation=\"sensorLandscape\""));
+        assert!(with_icon.contains("android:versionCode=\"19\""));
+        assert!(with_icon.contains("android:versionName=\"2.1.0\""));
+        assert!(with_icon.contains("android.permission.VIBRATE"));
+
+        // Control: when no app icon is configured, manifest omits android:icon cleanly.
+        let without_icon = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.ux",
+                version_name: "2.1.0",
+                version_code: 19,
+                min_sdk: 24,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                has_app_icon: false,
+                for_gradle_agp8: false,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(!without_icon.contains("android:icon="));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

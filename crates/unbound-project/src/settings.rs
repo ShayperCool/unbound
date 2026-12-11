@@ -54,6 +54,12 @@ pub struct Settings {
     pub android_target_sdk_version: i32,
     /// `PlayerSettings.Android.androidIsGame` (`AndroidIsGame`).
     pub android_is_game: bool,
+    /// Default app icon texture GUID from `m_BuildTargetIcons` (`""`) or `defaultIcon`.
+    pub default_icon_guid: Option<String>,
+    /// Best Android app icon texture GUID from `m_BuildTargetPlatformIcons` / `m_BuildTargetIcons`.
+    pub android_icon_guid: Option<String>,
+    /// Best iOS app icon texture GUID from `m_BuildTargetPlatformIcons` / `m_BuildTargetIcons`.
+    pub ios_icon_guid: Option<String>,
     /// `PlayerSettings.applicationIdentifier` per build target group (`Android`, `iPhone`, ...).
     pub application_identifiers: BTreeMap<String, String>,
     /// `PlayerSettings.preloadedAssets`: (guid, file id) of project assets.
@@ -356,6 +362,136 @@ fn first_document(path: &Path) -> Result<Option<Document>> {
 }
 
 /// Read the same TagManager document for startup registries and settings diagnostics.
+fn valid_icon_guid(value: Option<&Value>) -> Option<String> {
+    let guid = value?.get("guid").and_then(Value::as_str)?.trim();
+    if guid.len() == 32 && guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(guid.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parse_app_icon_guids(body: &Value, settings: &mut Settings) {
+    let mut best_default: Option<(i64, String)> = None;
+    let mut best_android: Option<(i32, i64, String)> = None;
+    let mut best_ios: Option<(i32, i64, String)> = None;
+
+    // 1. Legacy/default `m_BuildTargetIcons`: `[{ m_BuildTarget, m_Icons: [{ m_Icon, m_Width }] }]`.
+    if let Some(targets) = body.get("m_BuildTargetIcons").and_then(Value::as_seq) {
+        for entry in targets {
+            let bt = entry
+                .get("m_BuildTarget")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let Some(icons) = entry.get("m_Icons").and_then(Value::as_seq) else {
+                continue;
+            };
+            for icon in icons {
+                let width = icon.get("m_Width").and_then(Value::as_i64).unwrap_or(0);
+                let Some(guid) = valid_icon_guid(icon.get("m_Icon")) else {
+                    continue;
+                };
+                if bt.is_empty() {
+                    if best_default.as_ref().is_none_or(|(w, _)| width > *w) {
+                        best_default = Some((width, guid));
+                    }
+                } else if bt.eq_ignore_ascii_case("Android") {
+                    let cand = (1, width, guid);
+                    if best_android
+                        .as_ref()
+                        .is_none_or(|cur| (cand.0, cand.1) > (cur.0, cur.1))
+                    {
+                        best_android = Some(cand);
+                    }
+                } else if bt.eq_ignore_ascii_case("iPhone") || bt.eq_ignore_ascii_case("iOS") {
+                    let cand = (1, width, guid);
+                    if best_ios
+                        .as_ref()
+                        .is_none_or(|cur| (cand.0, cand.1) > (cur.0, cur.1))
+                    {
+                        best_ios = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Modern `m_BuildTargetPlatformIcons`: `[{ m_BuildTarget, m_Icons: [{ m_Textures: [PPtr], m_Width, m_Kind }] }]`.
+    if let Some(targets) = body
+        .get("m_BuildTargetPlatformIcons")
+        .and_then(Value::as_seq)
+    {
+        for entry in targets {
+            let bt = entry
+                .get("m_BuildTarget")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let is_android = bt.eq_ignore_ascii_case("Android");
+            let is_ios = bt.eq_ignore_ascii_case("iPhone") || bt.eq_ignore_ascii_case("iOS");
+            if !is_android && !is_ios {
+                continue;
+            }
+            let Some(icons) = entry.get("m_Icons").and_then(Value::as_seq) else {
+                continue;
+            };
+            for icon in icons {
+                let width = icon.get("m_Width").and_then(Value::as_i64).unwrap_or(0);
+                let kind = icon.get("m_Kind").and_then(Value::as_i64).unwrap_or(0);
+                let Some(textures) = icon.get("m_Textures").and_then(Value::as_seq) else {
+                    continue;
+                };
+                // Pick the first non-null texture (for single-layer icons, index 0; for 2-layer
+                // adaptive icons where background may be null, prefer any non-null texture).
+                let Some(guid) = textures.iter().find_map(|t| valid_icon_guid(Some(t))) else {
+                    continue;
+                };
+                if is_android {
+                    // Prefer Legacy (kind 0), then Round (kind 1), then Adaptive/other.
+                    let priority = match kind {
+                        0 => 4,
+                        1 => 3,
+                        _ => 2,
+                    };
+                    let cand = (priority, width, guid);
+                    if best_android
+                        .as_ref()
+                        .is_none_or(|cur| (cand.0, cand.1) > (cur.0, cur.1))
+                    {
+                        best_android = Some(cand);
+                    }
+                } else if is_ios {
+                    // Prefer App Store 1024 (kind 4), then Application (kind 0), then other kinds.
+                    let priority = match kind {
+                        4 => 4,
+                        0 => 3,
+                        _ => 2,
+                    };
+                    let cand = (priority, width, guid);
+                    if best_ios
+                        .as_ref()
+                        .is_none_or(|cur| (cand.0, cand.1) > (cur.0, cur.1))
+                    {
+                        best_ios = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Top-level `defaultIcon` fallback (some minimal or hand-authored ProjectSettings files).
+    if best_default.is_none()
+        && let Some(guid) = valid_icon_guid(body.get("defaultIcon"))
+    {
+        best_default = Some((0, guid));
+    }
+
+    settings.default_icon_guid = best_default.map(|(_, g)| g);
+    settings.android_icon_guid = best_android.map(|(_, _, g)| g);
+    settings.ios_icon_guid = best_ios.map(|(_, _, g)| g);
+}
+
 pub fn read_tag_manager(project: &Path, version: Option<UnityVersion>) -> Result<Option<Document>> {
     let path = project.join("ProjectSettings/TagManager.asset");
     first_document_from(&path, read_tag_manager_documents(&path, version))
@@ -461,7 +597,11 @@ impl Settings {
             // .NET Standard 2.1 is the default of projects Unity 2021.2+ creates.
             settings.default_api_compatibility = int("apiCompatibilityLevel", 6);
             let flag = |key: &str| body.get(key).and_then(Value::as_i64).unwrap_or(1) != 0;
-            settings.default_orientation = int("defaultScreenOrientation", 4);
+            settings.default_orientation = body
+                .get("defaultScreenOrientation")
+                .or_else(|| body.get("defaultInterfaceOrientation"))
+                .and_then(Value::as_i64)
+                .unwrap_or(4);
             settings.input_handling = InputHandling::from_setting(int("activeInputHandler", 0));
             for entry in body
                 .get("m_BuildTargetGraphicsAPIs")
@@ -520,6 +660,7 @@ impl Settings {
             settings.android_min_sdk_version = int("AndroidMinSdkVersion", 24).max(0) as i32;
             settings.android_target_sdk_version = int("AndroidTargetSdkVersion", 0).max(0) as i32;
             settings.android_is_game = flag("AndroidIsGame");
+            parse_app_icon_guids(&body, &mut settings);
             for (key, map) in [
                 (
                     "m_BuildTargetGroupLightmapEncodingQuality",
@@ -619,6 +760,17 @@ impl Settings {
             settings.layers = string_list(tags.body.get("layers"));
         }
         Ok(settings)
+    }
+
+    /// Returns the best configured app icon texture GUID for `platform` (`"Android"`, `"iOS"`,
+    /// `"iPhone"`), falling back to the project's default icon GUID when no platform override exists.
+    pub fn icon_guid_for(&self, platform: &str) -> Option<&str> {
+        let specific = match platform.trim().to_ascii_lowercase().as_str() {
+            "android" => self.android_icon_guid.as_deref(),
+            "ios" | "iphone" => self.ios_icon_guid.as_deref(),
+            _ => None,
+        };
+        specific.or(self.default_icon_guid.as_deref())
     }
 
     /// Whether a handheld player starts in landscape: a fixed landscape orientation, or
@@ -1312,5 +1464,56 @@ mod tests {
             settings.shader_defines("Standalone", OpenGLCore).last(),
             Some(&"UNITY_LIGHTMAP_RGBM_ENCODING")
         );
+    }
+
+    #[test]
+    fn mobile_app_icon_guids_and_orientation_metadata_parse_with_fallbacks() {
+        let dir = std::env::temp_dir().join(format!("unbound-mobile-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: DemoRunner\n  bundleVersion: 2.4.1\n  AndroidBundleVersionCode: 47\n  \
+             defaultInterfaceOrientation: 3\n  allowedAutorotateToPortrait: 0\n  \
+             allowedAutorotateToPortraitUpsideDown: 0\n  allowedAutorotateToLandscapeRight: 1\n  \
+             allowedAutorotateToLandscapeLeft: 1\n  buildNumber:\n    iPhone: 470\n  \
+             m_BuildTargetIcons:\n  - m_BuildTarget:\n    m_Icons:\n    - m_Icon: {fileID: 2800000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      m_Width: 128\n  \
+             m_BuildTargetPlatformIcons:\n  - m_BuildTarget: Android\n    m_Icons:\n    - m_Textures:\n      - {fileID: 2800000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n      m_Width: 96\n      m_Kind: 0\n    - m_Textures:\n      - {fileID: 2800000, guid: cccccccccccccccccccccccccccccccc, type: 3}\n      m_Width: 192\n      m_Kind: 0\n    - m_Textures:\n      - {fileID: 2800000, guid: dddddddddddddddddddddddddddddddd, type: 3}\n      m_Width: 432\n      m_Kind: 2\n  \
+             - m_BuildTarget: iPhone\n    m_Icons:\n    - m_Textures:\n      - {fileID: 2800000, guid: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, type: 3}\n      m_Width: 180\n      m_Kind: 0\n    - m_Textures:\n      - {fileID: 2800000, guid: ffffffffffffffffffffffffffffffff, type: 3}\n      m_Width: 1024\n      m_Kind: 4\n",
+        )
+        .unwrap();
+        let settings = Settings::read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(settings.product_name, "DemoRunner");
+        assert_eq!(settings.bundle_version, "2.4.1");
+        assert_eq!(settings.android_bundle_version_code, 47);
+        assert_eq!(settings.ios_build_number, "470");
+        assert_eq!(settings.default_orientation, 3);
+        assert_eq!(settings.autorotate, [false, false, true, true]);
+        assert_eq!(
+            settings.default_icon_guid.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        // Android prefers Legacy (kind 0) highest width (192) over Adaptive (kind 2).
+        assert_eq!(
+            settings.icon_guid_for("Android"),
+            Some("cccccccccccccccccccccccccccccccc")
+        );
+        // iOS prefers App Store (kind 4, 1024) over Application (kind 0, 180).
+        assert_eq!(
+            settings.icon_guid_for("iOS"),
+            Some("ffffffffffffffffffffffffffffffff")
+        );
+        assert_eq!(
+            settings.icon_guid_for("Standalone"),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // Control: project without icons returns None cleanly.
+        let empty = Settings::default();
+        assert_eq!(empty.icon_guid_for("Android"), None);
+        assert_eq!(empty.icon_guid_for("iOS"), None);
     }
 }

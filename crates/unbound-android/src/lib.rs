@@ -83,8 +83,9 @@ mod app_loop {
     use std::sync::Arc;
     use std::time::Instant;
     use winit::application::ApplicationHandler;
-    use winit::event::{TouchPhase, WindowEvent};
+    use winit::event::{ElementState, TouchPhase, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    use winit::keyboard::{Key, KeyCode as WinitKeyCode, NamedKey, NativeKeyCode, PhysicalKey};
     use winit::platform::android::EventLoopBuilderExtAndroid;
     use winit::platform::android::activity::AndroidApp;
     use winit::window::{Window, WindowAttributes, WindowId};
@@ -113,6 +114,34 @@ mod app_loop {
                 plugins_initialized: false,
                 last_frame: Instant::now(),
                 frame_count: 0,
+            }
+        }
+        fn drain_and_dispatch_lifecycle(&self) {
+            for ev in jni_bridge::drain_lifecycle_events() {
+                crate::android_log_info(&format!("Unbound: lifecycle {ev:?}"));
+                match ev {
+                    jni_bridge::AndroidLifecycleEvent::Lifecycle(ref name) => {
+                        if name == "onPause" {
+                            crate::audio::pause_device();
+                            crate::managed_host::dispatch_lifecycle(1, 1, None);
+                        } else if name == "onResume" {
+                            crate::audio::resume_device();
+                            crate::managed_host::dispatch_lifecycle(1, 0, None);
+                        }
+                    }
+                    jni_bridge::AndroidLifecycleEvent::WindowFocusChanged(has_focus) => {
+                        crate::managed_host::dispatch_lifecycle(2, i32::from(has_focus), None);
+                    }
+                    jni_bridge::AndroidLifecycleEvent::LowMemory => {
+                        crate::managed_host::dispatch_lifecycle(3, 0, None);
+                    }
+                    jni_bridge::AndroidLifecycleEvent::NewIntent { ref data_uri, .. }
+                        if !data_uri.is_empty() =>
+                    {
+                        crate::managed_host::dispatch_lifecycle(4, 0, Some(data_uri));
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -201,6 +230,7 @@ mod app_loop {
 
         fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
             crate::android_log_info("Unbound: Android surface suspended");
+            self.drain_and_dispatch_lifecycle();
             crate::audio::pause_device();
             if let Some(renderer) = &mut self.renderer {
                 renderer.suspend_surface();
@@ -234,21 +264,28 @@ mod app_loop {
                         touch.location.y as f32,
                     );
                 }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let is_back_or_escape = matches!(
+                        event.physical_key,
+                        PhysicalKey::Code(WinitKeyCode::Escape | WinitKeyCode::BrowserBack)
+                            | PhysicalKey::Unidentified(NativeKeyCode::Android(4))
+                    ) || matches!(
+                        event.logical_key,
+                        Key::Named(NamedKey::Escape | NamedKey::GoBack | NamedKey::BrowserBack)
+                    );
+                    if is_back_or_escape {
+                        crate::managed_host::push_android_key_event(
+                            27, // UnityEngine.KeyCode.Escape
+                            event.state == ElementState::Pressed,
+                        );
+                    }
+                }
                 WindowEvent::CloseRequested => {
                     event_loop.exit();
                 }
                 WindowEvent::RedrawRequested => {
                     jni_bridge::dispatch_pending_unity_messages();
-                    for ev in jni_bridge::drain_lifecycle_events() {
-                        crate::android_log_info(&format!("Unbound: lifecycle {ev:?}"));
-                        if let jni_bridge::AndroidLifecycleEvent::Lifecycle(ref name) = ev {
-                            if name == "onPause" {
-                                crate::audio::pause_device();
-                            } else if name == "onResume" {
-                                crate::audio::resume_device();
-                            }
-                        }
-                    }
+                    self.drain_and_dispatch_lifecycle();
                     let frame_start = Instant::now();
                     let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
                     self.last_frame = frame_start;

@@ -19,6 +19,7 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 walkdir.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 unbound-compat.workspace = true
 unbound-project.workspace = true

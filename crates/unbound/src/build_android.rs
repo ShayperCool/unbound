@@ -902,6 +902,18 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             xml_escape(&product_name)
         ),
     )?;
+    let has_app_icon = match build_android_gradle::stage_android_app_icons(&project, &res_stage) {
+        Ok(staged) => {
+            if staged {
+                println!("Packaged Android app icons (mipmap-mdpi..mipmap-xxxhdpi)");
+            }
+            staged
+        }
+        Err(err) => {
+            tracing::warn!("Skipping Android app icon packaging: {err:#}");
+            false
+        }
+    };
 
     let java_stage = stage.join("java");
     build_android_gradle::write_full_java_compat_layer(&java_stage)?;
@@ -924,6 +936,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             target_sdk: toolchain.target_sdk,
             screen_orientation,
             is_game: settings.android_is_game,
+            has_app_icon,
             abis: &abis,
             toolchain: &toolchain,
             res_stage: &res_stage,
@@ -1016,6 +1029,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
                     target_sdk: toolchain.target_sdk,
                     screen_orientation,
                     is_game: settings.android_is_game,
+                    has_app_icon,
                     abis: &abis,
                     toolchain: &toolchain,
                     res_stage: &res_stage,
@@ -1118,6 +1132,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             target_sdk: toolchain.target_sdk,
             screen_orientation,
             is_game: settings.android_is_game,
+            has_app_icon,
             for_gradle_agp8: false,
             plugin_manifests: &plugins.manifests,
         })?;

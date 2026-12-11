@@ -8,7 +8,8 @@
 //! `libunbound_ios.a`, runs Unity Editor iOS build callbacks, and invokes `xcodebuild`.
 use crate::build_android_gradle::{
     compare_version_strings, extract_xml_attr, extract_xml_elements, inner_xml_text,
-    opening_tag_slice, strip_xml_comments, xml_escape,
+    opening_tag_slice, resize_icon_to_png, resolve_icon_path_by_guid, strip_xml_comments,
+    xml_escape,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -1081,7 +1082,7 @@ pub fn generate_merged_info_plist(
         );
         entries.insert(
             "CFBundleIcons~ipad".into(),
-            "<dict>\n\t\t<key>CFBundlePrimaryIcon</key>\n\t\t<dict>\n\t\t\t<key>CFBundleIconFiles</key>\n\t\t\t<array>\n\t\t\t\t<string>AppIcon76x76</string>\n\t\t\t</array>\n\t\t</dict>\n\t</dict>".into(),
+            "<dict>\n\t\t<key>CFBundlePrimaryIcon</key>\n\t\t<dict>\n\t\t\t<key>CFBundleIconFiles</key>\n\t\t\t<array>\n\t\t\t\t<string>AppIcon76x76</string>\n\t\t\t\t<string>AppIcon83.5x83.5</string>\n\t\t\t</array>\n\t\t</dict>\n\t</dict>".into(),
         );
     }
     entries.insert(
@@ -1090,15 +1091,23 @@ pub fn generate_merged_info_plist(
     );
     entries.insert("UIRequiresFullScreen".into(), "<true/>".into());
 
+    if let Some(initial_orientation) = orientations.first() {
+        entries.insert(
+            "UIInterfaceOrientation".into(),
+            format!("<string>{initial_orientation}</string>"),
+        );
+    }
     let orient_items = orientations
         .iter()
         .map(|o| format!("\t\t<string>{o}</string>"))
         .collect::<Vec<_>>()
         .join("\n");
+    let orient_array = format!("<array>\n{orient_items}\n\t</array>");
     entries.insert(
         "UISupportedInterfaceOrientations".into(),
-        format!("<array>\n{orient_items}\n\t</array>"),
+        orient_array.clone(),
     );
+    entries.insert("UISupportedInterfaceOrientations~ipad".into(), orient_array);
 
     // Merge user/SDK overrides from `Assets/Plugins/iOS/Info.plist` if present.
     let override_path = project_root.join("Assets/Plugins/iOS/Info.plist");
@@ -4697,30 +4706,25 @@ fn can_compile_asset_catalog(xcassets_path: &Path, deployment_target: &str) -> b
 }
 
 /// Produces pre-sized bundle-root PNG app icons (`AppIcon60x60@2x.png`, `AppIcon60x60@3x.png`,
-/// `AppIcon76x76@2x~ipad.png`) from `Images.xcassets/AppIcon.appiconset/Icon-1024.png` for hosts
-/// whose Xcode SDK lacks the matching iOS platform runtime for `actool`.
+/// `AppIcon76x76~ipad.png`, `AppIcon76x76@2x~ipad.png`, `AppIcon83.5x83.5@2x~ipad.png`) from
+/// `Images.xcassets/AppIcon.appiconset/Icon-1024.png` for hosts whose Xcode SDK lacks the
+/// matching iOS platform runtime for `actool`.
 fn generate_fallback_bundle_app_icons(xcode_dir: &Path) -> Result<Vec<String>> {
     let src = xcode_dir.join("Images.xcassets/AppIcon.appiconset/Icon-1024.png");
     if !src.is_file() {
         return Ok(Vec::new());
     }
     let targets = [
-        ("AppIcon60x60@2x.png", "120"),
-        ("AppIcon60x60@3x.png", "180"),
-        ("AppIcon76x76@2x~ipad.png", "152"),
+        ("AppIcon60x60@2x.png", 120u32),
+        ("AppIcon60x60@3x.png", 180u32),
+        ("AppIcon76x76~ipad.png", 76u32),
+        ("AppIcon76x76@2x~ipad.png", 152u32),
+        ("AppIcon83.5x83.5@2x~ipad.png", 167u32),
     ];
     let mut created = Vec::new();
     for (name, px) in targets {
         let dst = xcode_dir.join(name);
-        let resized = Command::new("/usr/bin/sips")
-            .args(["-s", "format", "png", "-z", px, px])
-            .arg(&src)
-            .arg("--out")
-            .arg(&dst)
-            .output()
-            .map(|o| o.status.success() && dst.is_file())
-            .unwrap_or(false);
-        if !resized {
+        if resize_icon_to_png(&src, &dst, px, true).is_err() {
             let _ = fs::copy(&src, &dst);
         }
         if dst.is_file() {
@@ -5459,17 +5463,11 @@ fn generate_ios_app_icon_catalog(project_root: &Path, xcode_dir: &Path) -> Resul
     )?;
 
     let icon_dst = appiconset.join("Icon-1024.png");
-    if let Some(src_icon) = find_project_ios_icon(project_root) {
-        let converted = Command::new("/usr/bin/sips")
-            .args(["-z", "1024", "1024", "-s", "format", "png"])
-            .arg(&src_icon)
-            .arg("--out")
-            .arg(&icon_dst)
-            .output()
-            .is_ok_and(|o| o.status.success() && icon_dst.is_file());
-        if converted {
-            return Ok(());
-        }
+    if let Some(src_icon) = find_project_ios_icon(project_root)
+        && resize_icon_to_png(&src_icon, &icon_dst, 1024, true).is_ok()
+        && icon_dst.is_file()
+    {
+        return Ok(());
     }
 
     // Clean fallback solid/gradient 1024x1024 opaque RGB PNG when no PlayerSettings icon is set.
@@ -5478,86 +5476,9 @@ fn generate_ios_app_icon_catalog(project_root: &Path, xcode_dir: &Path) -> Resul
 }
 
 fn find_project_ios_icon(project_root: &Path) -> Option<PathBuf> {
-    let ps_path = project_root.join("ProjectSettings/ProjectSettings.asset");
-    let text = fs::read_to_string(&ps_path).ok()?;
-    let docs = unbound_yaml::parse_documents(&text).ok()?;
-    let mut best_iphone: Option<(i64, String)> = None;
-    let mut best_default: Option<(i64, String)> = None;
-
-    for doc in &docs {
-        let Some(targets) = doc.body.get("m_BuildTargetIcons").and_then(|v| v.as_seq()) else {
-            continue;
-        };
-        for target_entry in targets {
-            let bt = target_entry
-                .get("m_BuildTarget")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let is_iphone = bt.eq_ignore_ascii_case("iPhone") || bt.eq_ignore_ascii_case("iOS");
-            let is_default = bt.is_empty();
-            if !is_iphone && !is_default {
-                continue;
-            }
-            let Some(icons) = target_entry.get("m_Icons").and_then(|v| v.as_seq()) else {
-                continue;
-            };
-            for icon in icons {
-                let width = icon.get("m_Width").and_then(|v| v.as_i64()).unwrap_or(0);
-                let Some(guid) = icon
-                    .get("m_Icon")
-                    .and_then(|m| m.get("guid"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()))
-                else {
-                    continue;
-                };
-                let slot = if is_iphone {
-                    &mut best_iphone
-                } else {
-                    &mut best_default
-                };
-                if slot.as_ref().is_none_or(|(w, _)| width > *w) {
-                    *slot = Some((width, guid.to_ascii_lowercase()));
-                }
-            }
-        }
-    }
-
-    let chosen_guid = best_iphone.or(best_default)?.1;
-    let assets_dir = project_root.join("Assets");
-    if !assets_dir.is_dir() {
-        return None;
-    }
-    for entry in WalkDir::new(&assets_dir).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
-        {
-            continue;
-        }
-        let Ok(meta_text) = fs::read_to_string(path) else {
-            continue;
-        };
-        let has_guid = meta_text.lines().any(|l| {
-            l.trim()
-                .strip_prefix("guid:")
-                .is_some_and(|g| g.trim().eq_ignore_ascii_case(&chosen_guid))
-        });
-        if has_guid {
-            let asset_path = path.with_extension("");
-            if asset_path.is_file() {
-                return Some(asset_path);
-            }
-        }
-    }
-    None
+    let settings = unbound_project::Settings::read(project_root).ok()?;
+    let guid = settings.icon_guid_for("iOS")?;
+    resolve_icon_path_by_guid(project_root, guid)
 }
 
 fn write_fallback_app_icon_png(path: &Path, width: u32, height: u32) -> Result<()> {
@@ -5999,6 +5920,13 @@ UNITY_INTERFACE_EXPORT void UnityRegisterRenderingPluginV5(UnityPluginLoadFunc l
 
 // Blittable device metrics, touch points, and managed runtime hooks shared with libunbound_ios.a
 // and Unbound.IosHost (NativeAOT).
+typedef struct UnboundIosCutoutRect {
+    float x;
+    float y;
+    float width;
+    float height;
+} UnboundIosCutoutRect;
+
 typedef struct UnboundIosDeviceMetrics {
     const char* system_version_utf8;
     const char* machine_model_utf8;
@@ -6014,6 +5942,8 @@ typedef struct UnboundIosDeviceMetrics {
     float safe_area_width;
     float safe_area_height;
     int32_t screen_orientation;
+    const UnboundIosCutoutRect* cutouts;
+    int32_t cutout_count;
 } UnboundIosDeviceMetrics;
 
 typedef struct UnboundIosTouchPoint {
@@ -6046,6 +5976,8 @@ typedef struct UnboundIosFrameState {
     int32_t low_power_mode;
     const UnboundIosTouchPoint* touches;
     int32_t touch_count;
+    const UnboundIosCutoutRect* cutouts;
+    int32_t cutout_count;
 } UnboundIosFrameState;
 
 typedef struct UnboundIosManagedHooks {
@@ -6074,6 +6006,7 @@ void unbound_ios_set_native_log_sink(UnboundIosNativeLogSink sink);
 void unbound_ios_register_managed_hooks(const UnboundIosManagedHooks* hooks);
 int32_t unbound_ios_boot_managed(const char* data_dir, const char* docs_dir, const char* cache_dir, const UnboundIosDeviceMetrics* metrics);
 void unbound_ios_update_display_metrics(int32_t width, int32_t height, float dpi, float safe_x, float safe_y, float safe_w, float safe_h, int32_t orientation, int32_t low_power_mode);
+void unbound_ios_set_cutouts(const UnboundIosCutoutRect* cutouts, int32_t count);
 void unbound_ios_set_touches(const UnboundIosTouchPoint* touches, int32_t count);
 void unbound_ios_managed_log(int32_t level, const uint8_t* utf8, int32_t length);
 void unbound_ios_gfx_upload_mesh(uint32_t mesh_id, const void* vertices, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
@@ -6108,6 +6041,7 @@ UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
 const UNITY_APP_CONTROLLER_MM: &str = r#"#import "UnityAppController.h"
 #import "UnityFramework/UnityFramework.h"
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <Metal/Metal.h>
 #import <TargetConditionals.h>
 #import <os/log.h>
@@ -6306,6 +6240,10 @@ extern "C" void unbound_ios_free_bytes(uint8_t* ptr) {
     }
 }
 
+extern "C" void unbound_ios_vibrate(void) {
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+}
+
 static NSString* UnboundMachineModelIdentifier(void) {
 #if TARGET_OS_SIMULATOR
     const char* simModel = getenv("SIMULATOR_MODEL_IDENTIFIER");
@@ -6338,13 +6276,40 @@ static int32_t UnboundCurrentScreenOrientation(UIView* view) {
     if (view.window.windowScene != nil) {
         iface = view.window.windowScene.interfaceOrientation;
     }
+    // UIKit UIInterfaceOrientationLandscapeRight equals UIDeviceOrientationLandscapeLeft
+    // (counter-clockwise from portrait, matching Unity ScreenOrientation.LandscapeLeft = 3),
+    // and UIInterfaceOrientationLandscapeLeft matches Unity ScreenOrientation.LandscapeRight = 4.
     switch (iface) {
         case UIInterfaceOrientationPortrait: return 1;
         case UIInterfaceOrientationPortraitUpsideDown: return 2;
-        case UIInterfaceOrientationLandscapeLeft: return 3;
-        case UIInterfaceOrientationLandscapeRight: return 4;
+        case UIInterfaceOrientationLandscapeRight: return 3;
+        case UIInterfaceOrientationLandscapeLeft: return 4;
         default: return 1;
     }
+}
+
+static int32_t UnboundBuildCutouts(
+    UIEdgeInsets insets,
+    CGFloat scale,
+    int32_t width,
+    int32_t height,
+    UnboundIosCutoutRect outRects[4])
+{
+    int32_t count = 0;
+    const CGFloat thresholdPt = 44.0;
+    if (insets.top >= thresholdPt && count < 4) {
+        float h = (float)(insets.top * scale);
+        outRects[count++] = (UnboundIosCutoutRect){ 0.0f, MAX(0.0f, (float)height - h), (float)width, h };
+    }
+    if (insets.left >= thresholdPt && count < 4) {
+        float w = (float)(insets.left * scale);
+        outRects[count++] = (UnboundIosCutoutRect){ 0.0f, 0.0f, w, (float)height };
+    }
+    if (insets.right >= thresholdPt && count < 4) {
+        float w = (float)(insets.right * scale);
+        outRects[count++] = (UnboundIosCutoutRect){ MAX(0.0f, (float)width - w), 0.0f, w, (float)height };
+    }
+    return count;
 }
 
 static void UnboundSyncViewMetrics(UIView* view) {
@@ -6378,6 +6343,9 @@ static void UnboundSyncViewMetrics(UIView* view) {
         safeH,
         UnboundCurrentScreenOrientation(view),
         lowPower);
+    UnboundIosCutoutRect cutouts[4];
+    int32_t cutoutCount = UnboundBuildCutouts(insets, scale, width, height, cutouts);
+    unbound_ios_set_cutouts(cutouts, cutoutCount);
 }
 
 // Lifecycle codes matching `crates/unbound-ios/src/messages.rs`.
@@ -6428,6 +6396,7 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_audio_advance,
     (const void*)&unbound_ios_audio_output_data,
     (const void*)&unbound_ios_audio_set_callback,
+    (const void*)&unbound_ios_vibrate,
 };
 
 static void UnboundConfigureAudioSession(BOOL activate) {
@@ -6502,7 +6471,18 @@ extern "C" void UnityPause(int pause) {
     }
 }
 
-@implementation UnityMetalView
+typedef struct {
+    void* touchPtr;
+    int32_t fingerId;
+    float rawX;
+    float rawY;
+    NSTimeInterval lastTimestamp;
+    BOOL active;
+} UnboundActiveTouchSlot;
+
+@implementation UnityMetalView {
+    UnboundActiveTouchSlot _touchSlots[16];
+}
 
 + (Class)layerClass {
     return [CAMetalLayer class];
@@ -6512,8 +6492,35 @@ extern "C" void UnityPause(int pause) {
     self = [super initWithFrame:frame];
     if (self != nil) {
         self.multipleTouchEnabled = YES;
+        memset(_touchSlots, 0, sizeof(_touchSlots));
     }
     return self;
+}
+
+- (int)unboundFindOrAllocTouchSlot:(UITouch*)touch rawX:(float)px rawY:(float)py isBegan:(BOOL)isBegan {
+    void* ptr = (__bridge void*)touch;
+    for (int i = 0; i < 16; i++) {
+        if (_touchSlots[i].active && _touchSlots[i].touchPtr == ptr) {
+            if (isBegan) {
+                _touchSlots[i].rawX = px;
+                _touchSlots[i].rawY = py;
+                _touchSlots[i].lastTimestamp = touch.timestamp;
+            }
+            return i;
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!_touchSlots[i].active) {
+            _touchSlots[i].active = YES;
+            _touchSlots[i].touchPtr = ptr;
+            _touchSlots[i].fingerId = i;
+            _touchSlots[i].rawX = px;
+            _touchSlots[i].rawY = py;
+            _touchSlots[i].lastTimestamp = touch.timestamp;
+            return i;
+        }
+    }
+    return -1;
 }
 
 - (void)layoutSubviews {
@@ -6543,6 +6550,7 @@ extern "C" void UnityPause(int pause) {
 - (void)unboundForwardTouches:(UIEvent*)event {
     NSSet<UITouch*>* allTouches = event.allTouches;
     if (allTouches.count == 0) {
+        memset(_touchSlots, 0, sizeof(_touchSlots));
         unbound_ios_set_touches(NULL, 0);
         return;
     }
@@ -6555,6 +6563,8 @@ extern "C" void UnityPause(int pause) {
     }
     CGFloat viewHeightPx = MAX(1.0, self.bounds.size.height * scale);
     UnboundIosTouchPoint points[16];
+    BOOL seenInEvent[16];
+    memset(seenInEvent, 0, sizeof(seenInEvent));
     int32_t count = 0;
     for (UITouch* t in allTouches) {
         if (count >= 16) {
@@ -6575,16 +6585,37 @@ extern "C" void UnityPause(int pause) {
             case UITouchPhaseCancelled: phase = 4; break;
             default: phase = 2; break;
         }
+        int slotIdx = [self unboundFindOrAllocTouchSlot:t rawX:px rawY:py isBegan:(phase == 0)];
+        float rawX = px;
+        float rawY = py;
+        float dt = 1.0f / 60.0f;
+        int32_t fingerId = count;
+        if (slotIdx >= 0) {
+            seenInEvent[slotIdx] = YES;
+            fingerId = _touchSlots[slotIdx].fingerId;
+            rawX = _touchSlots[slotIdx].rawX;
+            rawY = _touchSlots[slotIdx].rawY;
+            NSTimeInterval elapsed = t.timestamp - _touchSlots[slotIdx].lastTimestamp;
+            if (elapsed > 0.0 && elapsed < 1.0) {
+                dt = (float)elapsed;
+            }
+            _touchSlots[slotIdx].lastTimestamp = t.timestamp;
+        }
+        float dx = (phase == 0) ? 0.0f : (px - ppx);
+        float dy = (phase == 0) ? 0.0f : (py - ppy);
+        if (phase == 1 && dx == 0.0f && dy == 0.0f) {
+            phase = 2;
+        }
         UnboundIosTouchPoint pt;
-        pt.finger_id = (int32_t)((uintptr_t)t & 0x7FFFFFFF);
+        pt.finger_id = fingerId;
         pt.pos_x = px;
         pt.pos_y = py;
-        pt.raw_pos_x = px;
-        pt.raw_pos_y = py;
-        pt.delta_x = px - ppx;
-        pt.delta_y = py - ppy;
-        pt.delta_time = 1.0f / 60.0f;
-        pt.tap_count = (int32_t)t.tapCount;
+        pt.raw_pos_x = rawX;
+        pt.raw_pos_y = rawY;
+        pt.delta_x = dx;
+        pt.delta_y = dy;
+        pt.delta_time = dt;
+        pt.tap_count = MAX(1, (int32_t)t.tapCount);
         pt.phase = phase;
         pt.pressure = (float)t.force;
         pt.max_pressure = (float)t.maximumPossibleForce;
@@ -6592,6 +6623,17 @@ extern "C" void UnityPause(int pause) {
         pt.radius_variance = (float)(t.majorRadiusTolerance * scale);
         pt.touch_type = (t.type == UITouchTypePencil) ? 2 : 0;
         points[count++] = pt;
+        if (slotIdx >= 0 && (phase == 3 || phase == 4)) {
+            _touchSlots[slotIdx].active = NO;
+            _touchSlots[slotIdx].touchPtr = NULL;
+        }
+    }
+    // Clear any stale slots no longer referenced by UIKit.
+    for (int i = 0; i < 16; i++) {
+        if (_touchSlots[i].active && !seenInEvent[i]) {
+            _touchSlots[i].active = NO;
+            _touchSlots[i].touchPtr = NULL;
+        }
     }
     unbound_ios_set_touches(points, count);
 }
@@ -6622,6 +6664,23 @@ extern "C" void UnityPause(int pause) {
 
 - (BOOL)prefersStatusBarHidden {
     return YES;
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    NSArray<NSString*>* list = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UISupportedInterfaceOrientations"];
+    UIInterfaceOrientationMask mask = 0;
+    for (NSString* item in list) {
+        if ([item isEqualToString:@"UIInterfaceOrientationPortrait"]) {
+            mask |= UIInterfaceOrientationMaskPortrait;
+        } else if ([item isEqualToString:@"UIInterfaceOrientationPortraitUpsideDown"]) {
+            mask |= UIInterfaceOrientationMaskPortraitUpsideDown;
+        } else if ([item isEqualToString:@"UIInterfaceOrientationLandscapeLeft"]) {
+            mask |= UIInterfaceOrientationMaskLandscapeLeft;
+        } else if ([item isEqualToString:@"UIInterfaceOrientationLandscapeRight"]) {
+            mask |= UIInterfaceOrientationMaskLandscapeRight;
+        }
+    }
+    return mask != 0 ? mask : UIInterfaceOrientationMaskAllButUpsideDown;
 }
 
 @end
@@ -6686,6 +6745,7 @@ extern "C" void UnityPause(int pause) {
     self.rootViewController.view = self.unityView;
     self.window.rootViewController = self.rootViewController;
     [self.window makeKeyAndVisible];
+    [self.window layoutIfNeeded];
 
     [self startUnity:application];
 
@@ -6753,6 +6813,12 @@ extern "C" void UnityPause(int pause) {
         metrics.safe_area_width = MAX(1.0f, (float)width - left - right);
         metrics.safe_area_height = MAX(1.0f, (float)height - top - bottom);
         metrics.screen_orientation = UnboundCurrentScreenOrientation(self.unityView);
+
+        UnboundIosCutoutRect bootCutouts[4];
+        int32_t bootCutoutCount = UnboundBuildCutouts(insets, scale, (int32_t)width, (int32_t)height, bootCutouts);
+        metrics.cutouts = bootCutoutCount > 0 ? bootCutouts : NULL;
+        metrics.cutout_count = bootCutoutCount;
+        unbound_ios_set_cutouts(bootCutouts, bootCutoutCount);
 
         unbound_ios_boot_managed(
             dataPath.UTF8String,
@@ -7118,17 +7184,19 @@ fn orientation_label(orientation: i64) -> &'static str {
 }
 
 fn supported_orientations(default_orientation: i64, autorotate: [bool; 4]) -> Vec<&'static str> {
+    // UIKit UIInterfaceOrientationLandscapeLeft == UIDeviceOrientationLandscapeRight (Unity LandscapeRight = 2),
+    // and UIInterfaceOrientationLandscapeRight == UIDeviceOrientationLandscapeLeft (Unity LandscapeLeft = 3).
     match default_orientation {
         0 => vec!["UIInterfaceOrientationPortrait"],
         1 => vec!["UIInterfaceOrientationPortraitUpsideDown"],
-        2 => vec!["UIInterfaceOrientationLandscapeRight"],
-        3 => vec!["UIInterfaceOrientationLandscapeLeft"],
+        2 => vec!["UIInterfaceOrientationLandscapeLeft"],
+        3 => vec!["UIInterfaceOrientationLandscapeRight"],
         _ => {
             let all = [
                 (autorotate[0], "UIInterfaceOrientationPortrait"),
                 (autorotate[1], "UIInterfaceOrientationPortraitUpsideDown"),
-                (autorotate[2], "UIInterfaceOrientationLandscapeRight"),
-                (autorotate[3], "UIInterfaceOrientationLandscapeLeft"),
+                (autorotate[2], "UIInterfaceOrientationLandscapeLeft"),
+                (autorotate[3], "UIInterfaceOrientationLandscapeRight"),
             ];
             let list: Vec<&'static str> = all
                 .into_iter()
@@ -7137,8 +7205,8 @@ fn supported_orientations(default_orientation: i64, autorotate: [bool; 4]) -> Ve
             if list.is_empty() {
                 vec![
                     "UIInterfaceOrientationPortrait",
-                    "UIInterfaceOrientationLandscapeLeft",
                     "UIInterfaceOrientationLandscapeRight",
+                    "UIInterfaceOrientationLandscapeLeft",
                 ]
             } else {
                 list
@@ -7965,5 +8033,100 @@ SpriteRenderer:
         assert_eq!(untouched1 & 0x00ff_ffff, 3);
         let untouched2 = u32::from_le_bytes(buf[reloff + 36..reloff + 40].try_into().unwrap());
         assert_eq!(untouched2 & 0x00ff_ffff, 0);
+    }
+
+    #[test]
+    fn ios_orientations_uikit_mapping_plist_and_opaque_icon_resizing() {
+        // Unity LandscapeLeft (3) -> UIKit UIInterfaceOrientationLandscapeRight;
+        // Unity LandscapeRight (2) -> UIKit UIInterfaceOrientationLandscapeLeft.
+        assert_eq!(
+            supported_orientations(0, [true; 4]),
+            vec!["UIInterfaceOrientationPortrait"]
+        );
+        assert_eq!(
+            supported_orientations(3, [true; 4]),
+            vec!["UIInterfaceOrientationLandscapeRight"]
+        );
+        assert_eq!(
+            supported_orientations(2, [true; 4]),
+            vec!["UIInterfaceOrientationLandscapeLeft"]
+        );
+        assert_eq!(
+            supported_orientations(4, [false, false, false, true]),
+            vec!["UIInterfaceOrientationLandscapeRight"]
+        );
+
+        let dir = std::env::temp_dir().join(format!("unbound-ios-ux-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Icons")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        let src_png = dir.join("Assets/Icons/ios_icon.png");
+        let mut rgba = image::RgbaImage::from_pixel(512, 512, image::Rgba([20, 200, 120, 128]));
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
+        rgba.save_with_format(&src_png, image::ImageFormat::Png)
+            .unwrap();
+        let guid = "fedcba9876543210fedcba9876543210";
+        fs::write(
+            dir.join("Assets/Icons/ios_icon.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+                 productName: MobileUxApp\n  bundleVersion: 3.2.1\n  buildNumber:\n    iPhone: 88\n  \
+                 m_BuildTargetPlatformIcons:\n  - m_BuildTarget: iPhone\n    m_Icons:\n    \
+                 - m_Textures:\n      - {{fileID: 2800000, guid: {guid}, type: 3}}\n      \
+                 m_Width: 1024\n      m_Kind: 4\n"
+            ),
+        )
+        .unwrap();
+
+        let xcode_dir = dir.join("XcodeProject");
+        generate_ios_app_icon_catalog(&dir, &xcode_dir).unwrap();
+        let icon_1024 = xcode_dir.join("Images.xcassets/AppIcon.appiconset/Icon-1024.png");
+        let decoded_1024 = image::open(&icon_1024).unwrap();
+        assert_eq!((decoded_1024.width(), decoded_1024.height()), (1024, 1024));
+        assert!(
+            !decoded_1024.color().has_alpha(),
+            "iOS App Store icon must be opaque RGB without alpha"
+        );
+
+        let fallback = generate_fallback_bundle_app_icons(&xcode_dir).unwrap();
+        assert_eq!(fallback.len(), 5);
+        for (name, expected_px) in [
+            ("AppIcon60x60@2x.png", 120),
+            ("AppIcon60x60@3x.png", 180),
+            ("AppIcon76x76~ipad.png", 76),
+            ("AppIcon76x76@2x~ipad.png", 152),
+            ("AppIcon83.5x83.5@2x~ipad.png", 167),
+        ] {
+            let p = xcode_dir.join(name);
+            let img = image::open(&p).unwrap();
+            assert_eq!((img.width(), img.height()), (expected_px, expected_px));
+            assert!(!img.color().has_alpha());
+        }
+
+        let plist = generate_merged_info_plist(
+            &dir,
+            "MobileUxApp",
+            "com.example.mobileux",
+            "3.2.1",
+            "88",
+            "15.0",
+            &["UIInterfaceOrientationLandscapeRight"],
+            false,
+            true,
+        );
+        assert!(plist.contains("<key>UIInterfaceOrientation</key>"));
+        assert!(plist.contains("<string>UIInterfaceOrientationLandscapeRight</string>"));
+        assert!(plist.contains("<key>UISupportedInterfaceOrientations~ipad</key>"));
+        assert!(plist.contains("<key>CFBundleDisplayName</key>\n\t<string>MobileUxApp</string>"));
+        assert!(plist.contains("<key>CFBundleShortVersionString</key>\n\t<string>3.2.1</string>"));
+        assert!(plist.contains("<key>CFBundleVersion</key>\n\t<string>88</string>"));
+        assert!(plist.contains("<string>AppIcon83.5x83.5</string>"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

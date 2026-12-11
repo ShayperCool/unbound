@@ -99,6 +99,44 @@ internal struct AndroidTouchEvent
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct AndroidKeyEvent
+{
+    public int KeyCode;
+    public int Pressed;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AndroidCutoutRect
+{
+    public float X;
+    public float Y;
+    public float Width;
+    public float Height;
+}
+
+/// <summary>Matches <c>AndroidDisplayMetrics</c> in <c>crates/unbound-android/src/managed_host.rs</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct AndroidDisplayMetrics
+{
+    public ulong Version;
+    public float Dpi;
+    public float SafeX;
+    public float SafeY;
+    public float SafeWidth;
+    public float SafeHeight;
+    public int Orientation;
+    public int CutoutCount;
+    public AndroidCutoutRect Cutout0;
+    public AndroidCutoutRect Cutout1;
+    public AndroidCutoutRect Cutout2;
+    public AndroidCutoutRect Cutout3;
+    public AndroidCutoutRect Cutout4;
+    public AndroidCutoutRect Cutout5;
+    public AndroidCutoutRect Cutout6;
+    public AndroidCutoutRect Cutout7;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct AndroidLocalLight
 {
     public float PosX, PosY, PosZ, Range;
@@ -221,7 +259,11 @@ public static unsafe class AndroidEntry
     static readonly Dictionary<int, (int PosVer, int IdxVer, int SyncVer)> s_UploadedMeshes = new();
     static float[] s_VertexScratch = new float[VertexFloats * 256];
     static uint[] s_IndexScratch = new uint[512];
-    static readonly byte[] s_EmptyKeys = new byte[64];
+    static readonly byte[] s_KeyBitmap = new byte[64];
+    static readonly AndroidKeyEvent[] s_RawKeyScratch = new AndroidKeyEvent[32];
+    static readonly KeyEvent[] s_FrameKeyEventScratch = new KeyEvent[32];
+    static bool s_HasFocus = true;
+    static bool s_IsPaused;
     static readonly List<Camera> s_CameraScratch = new(8);
     static Camera[] s_CameraArrayScratch = new Camera[8];
     static readonly List<Canvas> s_CanvasScratch = new(16);
@@ -232,9 +274,8 @@ public static unsafe class AndroidEntry
     static readonly Light?[] s_LocalLightScratch = new Light?[4];
     static readonly float[] s_LocalLightDistScratch = new float[4];
     static readonly List<SortingGroup> s_GroupWalkScratch = new(8);
-    static readonly Dictionary<int, ActiveTouch> s_ActiveTouches = new(10);
-    static readonly List<int> s_TouchRemoveScratch = new(10);
-    static readonly Touch[] s_TouchOutScratch = new Touch[16];
+    static readonly MobileTouchTracker s_TouchTracker = new();
+    static readonly Touch[] s_TouchOutScratch = new Touch[MobileTouchTracker.MaxTouches];
     static readonly AndroidTouchEvent[] s_RawTouchScratch = new AndroidTouchEvent[32];
     static readonly Comparison<Camera> s_CompareCameras = CompareCameras;
     static readonly Comparison<AndroidDrawEntry> s_CompareOpaque = CompareOpaqueDraws;
@@ -243,17 +284,10 @@ public static unsafe class AndroidEntry
     static float s_LastPointerX;
     static float s_LastPointerY;
     static bool s_HasPointerPos;
+    static ulong s_LastDisplayMetricsVersion = ulong.MaxValue;
+    static int s_LastDisplayMetricsWidth;
+    static int s_LastDisplayMetricsHeight;
     static bool s_Initialized;
-
-    struct ActiveTouch
-    {
-        public int FingerId;
-        public Vector2 Position;
-        public Vector2 RawPosition;
-        public Vector2 Delta;
-        public TouchPhase Phase;
-        public bool UpdatedThisFrame;
-    }
 
     enum DrawEntryKind : byte
     {
@@ -403,6 +437,21 @@ public static unsafe class AndroidEntry
 
     [DllImport(Lib, EntryPoint = "unbound_android_poll_touches", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativePollTouches(AndroidTouchEvent* outEvents, int maxCount);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_poll_key_events", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativePollKeyEvents(AndroidKeyEvent* outEvents, int maxCount);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_set_back_button_leaves_app", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeSetBackButtonLeavesApp(int leaves);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_vibrate", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeVibrate();
+
+    [DllImport(Lib, EntryPoint = "unbound_android_register_lifecycle_callback", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeRegisterLifecycleCallback(delegate* unmanaged<int, int, IntPtr, void> cb);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_get_display_metrics", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeGetDisplayMetrics(int screenWidth, int screenHeight, AndroidDisplayMetrics* outMetrics);
 
     [DllImport(Lib, EntryPoint = "unbound_android_set_target_frame_rate", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeSetTargetFrameRate(int fps);
@@ -681,6 +730,8 @@ public static unsafe class AndroidEntry
                 "Direct");
 
             AndroidBridge.EnsureInitialized();
+            Handheld.VibrateOverride = () => NativeVibrate();
+            NativeRegisterLifecycleCallback(&OnLifecycle);
 
             // Apply packed ProjectSettings (tags, layers, sorting layers, time, color space, sort mode).
             if (cfg.Tags.Count > 0) TagManager.SetProjectTags(cfg.Tags);
@@ -702,7 +753,10 @@ public static unsafe class AndroidEntry
             if (cfg.TransparencySortAxis.Length == 3)
                 GraphicsSettings.transparencySortAxis = new Vector3(cfg.TransparencySortAxis[0], cfg.TransparencySortAxis[1], cfg.TransparencySortAxis[2]);
 
-            Screen.SetInitialSize(Math.Max(cfg.ScreenWidth, 1), Math.Max(cfg.ScreenHeight, 1));
+            int initW = Math.Max(cfg.ScreenWidth, 1);
+            int initH = Math.Max(cfg.ScreenHeight, 1);
+            Screen.SetInitialSize(initW, initH);
+            SyncDisplayMetrics(initW, initH, force: true);
             SeedDefaultInputAxes();
             SeedBuiltinResources(cfg.Builtins);
 
@@ -762,11 +816,15 @@ public static unsafe class AndroidEntry
 
             int w = Math.Max(screenWidth, 1);
             int h = Math.Max(screenHeight, 1);
+            SyncDisplayMetrics(w, h, force: false);
             double dt = deltaTime > 0f && float.IsFinite(deltaTime) ? Math.Min(deltaTime, 0.25) : 1.0 / 60.0;
 
             PollAndApplyTouches(w, h, (float)dt, out float mouseX, out float mouseY, out uint mouseButtons, out int pointerKnown);
+            int keyEventCount = PollKeyEvents();
+            NativeSetBackButtonLeavesApp(Input.backButtonLeavesApp ? 1 : 0);
 
-            fixed (byte* keysPtr = s_EmptyKeys)
+            fixed (byte* keysPtr = s_KeyBitmap)
+            fixed (KeyEvent* keyEventsPtr = s_FrameKeyEventScratch)
             {
                 var input = new FrameInput
                 {
@@ -777,8 +835,10 @@ public static unsafe class AndroidEntry
                     MouseY = mouseY,
                     MouseButtons = mouseButtons,
                     PointerKnown = pointerKnown,
-                    Focused = 1,
+                    Focused = s_HasFocus ? 1 : 0,
                     Keys = keysPtr,
+                    KeyEvents = keyEventCount > 0 ? keyEventsPtr : null,
+                    KeyEventCount = keyEventCount,
                     Paced = 1,
                 };
                 PlayerLoopDriver.Tick(&input);
@@ -795,6 +855,40 @@ public static unsafe class AndroidEntry
         }
     }
 
+    static void SyncDisplayMetrics(int screenWidth, int screenHeight, bool force)
+    {
+        AndroidDisplayMetrics metrics = default;
+        if (NativeGetDisplayMetrics(screenWidth, screenHeight, &metrics) == 0)
+            return;
+        if (!force
+            && metrics.Version == s_LastDisplayMetricsVersion
+            && screenWidth == s_LastDisplayMetricsWidth
+            && screenHeight == s_LastDisplayMetricsHeight)
+        {
+            return;
+        }
+        s_LastDisplayMetricsVersion = metrics.Version;
+        s_LastDisplayMetricsWidth = screenWidth;
+        s_LastDisplayMetricsHeight = screenHeight;
+
+        int n = Math.Clamp(metrics.CutoutCount, 0, 8);
+        Span<Rect> cutouts = stackalloc Rect[n];
+        AndroidCutoutRect* src = &metrics.Cutout0;
+        for (int i = 0; i < n; i++)
+            cutouts[i] = new Rect(src[i].X, src[i].Y, src[i].Width, src[i].Height);
+
+        var safe = metrics.SafeWidth > 0f && metrics.SafeHeight > 0f
+            ? new Rect(metrics.SafeX, metrics.SafeY, metrics.SafeWidth, metrics.SafeHeight)
+            : new Rect(0f, 0f, screenWidth, screenHeight);
+        Screen.SetMobileDisplayMetrics(
+            screenWidth,
+            screenHeight,
+            metrics.Dpi,
+            safe,
+            cutouts,
+            (ScreenOrientation)metrics.Orientation);
+    }
+
     static void PollAndApplyTouches(
         int screenWidth,
         int screenHeight,
@@ -804,115 +898,58 @@ public static unsafe class AndroidEntry
         out uint mouseButtons,
         out int pointerKnown)
     {
-        s_TouchRemoveScratch.Clear();
-        foreach (var kv in s_ActiveTouches)
-        {
-            if (kv.Value.Phase is TouchPhase.Ended or TouchPhase.Canceled)
-                s_TouchRemoveScratch.Add(kv.Key);
-        }
-        for (int i = 0; i < s_TouchRemoveScratch.Count; i++)
-            s_ActiveTouches.Remove(s_TouchRemoveScratch[i]);
-
-        if (s_ActiveTouches.Count > 0)
-        {
-            s_TouchRemoveScratch.Clear();
-            foreach (var k in s_ActiveTouches.Keys) s_TouchRemoveScratch.Add(k);
-            for (int i = 0; i < s_TouchRemoveScratch.Count; i++)
-            {
-                int id = s_TouchRemoveScratch[i];
-                var t = s_ActiveTouches[id];
-                t.Delta = Vector2.zero;
-                t.Phase = TouchPhase.Stationary;
-                t.UpdatedThisFrame = false;
-                s_ActiveTouches[id] = t;
-            }
-        }
+        bool multiTouch = Input.multiTouchEnabled;
+        s_TouchTracker.BeginFrame(dt);
 
         int polled;
-        fixed (AndroidTouchEvent* rawPtr = s_RawTouchScratch)
-            polled = NativePollTouches(rawPtr, s_RawTouchScratch.Length);
-
-        for (int i = 0; i < polled; i++)
+        do
         {
-            var ev = s_RawTouchScratch[i];
-            var pos = new Vector2(
-                Math.Clamp(ev.X, 0f, screenWidth),
-                Math.Clamp(screenHeight - ev.Y, 0f, screenHeight));
-            var phase = ev.Phase switch
+            fixed (AndroidTouchEvent* rawPtr = s_RawTouchScratch)
+                polled = NativePollTouches(rawPtr, s_RawTouchScratch.Length);
+
+            for (int i = 0; i < polled; i++)
             {
-                0 => TouchPhase.Began,
-                1 => TouchPhase.Moved,
-                3 => TouchPhase.Ended,
-                4 => TouchPhase.Canceled,
-                _ => TouchPhase.Stationary,
-            };
-            if (s_ActiveTouches.TryGetValue(ev.FingerId, out var cur))
-            {
-                cur.Delta += pos - cur.Position;
-                cur.Position = pos;
-                if (phase == TouchPhase.Began)
+                var ev = s_RawTouchScratch[i];
+                var pos = new Vector2(
+                    Math.Clamp(ev.X, 0f, screenWidth),
+                    Math.Clamp(screenHeight - ev.Y, 0f, screenHeight));
+                var phase = ev.Phase switch
                 {
-                    cur.RawPosition = pos;
-                    cur.Delta = Vector2.zero;
-                    cur.Phase = TouchPhase.Began;
-                }
-                else if (phase is TouchPhase.Ended or TouchPhase.Canceled)
-                {
-                    cur.Phase = phase;
-                }
-                else if (cur.Phase != TouchPhase.Began)
-                {
-                    cur.Phase = TouchPhase.Moved;
-                }
-                cur.UpdatedThisFrame = true;
-                s_ActiveTouches[ev.FingerId] = cur;
-            }
-            else
-            {
-                s_ActiveTouches[ev.FingerId] = new ActiveTouch
-                {
-                    FingerId = ev.FingerId,
-                    Position = pos,
-                    RawPosition = pos,
-                    Delta = Vector2.zero,
-                    Phase = phase,
-                    UpdatedThisFrame = true,
+                    0 => TouchPhase.Began,
+                    1 => TouchPhase.Moved,
+                    3 => TouchPhase.Ended,
+                    4 => TouchPhase.Canceled,
+                    _ => TouchPhase.Stationary,
                 };
+                s_TouchTracker.PushEvent(ev.FingerId, phase, pos, multiTouch);
             }
         }
+        while (polled == s_RawTouchScratch.Length);
 
-        int outCount = 0;
-        bool anyPrimaryDown = false;
-        foreach (var kv in s_ActiveTouches)
-        {
-            var t = kv.Value;
-            if (outCount < s_TouchOutScratch.Length)
-            {
-                s_TouchOutScratch[outCount++] = new Touch
-                {
-                    fingerId = t.FingerId,
-                    position = t.Position,
-                    rawPosition = t.RawPosition,
-                    deltaPosition = t.Delta,
-                    deltaTime = dt,
-                    tapCount = 1,
-                    phase = t.Phase,
-                    type = TouchType.Direct,
-                    pressure = 1f,
-                    maximumPossiblePressure = 1f,
-                };
-            }
-            if (!anyPrimaryDown)
-            {
-                s_LastPointerX = t.Position.x;
-                s_LastPointerY = screenHeight - t.Position.y;
-                s_HasPointerPos = true;
-                if (t.Phase is TouchPhase.Began or TouchPhase.Moved or TouchPhase.Stationary)
-                    anyPrimaryDown = true;
-            }
-        }
-
+        int outCount = s_TouchTracker.CopyTo(s_TouchOutScratch, multiTouch);
         Input.SetAndroidTouches(new ReadOnlySpan<Touch>(s_TouchOutScratch, 0, outCount));
+
+        // Pick the first living touch (Began/Moved/Stationary) as primary pointer for simulated mouse
+        // so lifting finger 0 while finger 1 stays down keeps Mouse0 pressed seamlessly.
+        bool anyPrimaryDown = false;
+        int primaryIdx = -1;
+        for (int i = 0; i < outCount; i++)
+        {
+            var ph = s_TouchOutScratch[i].phase;
+            if (ph is TouchPhase.Began or TouchPhase.Moved or TouchPhase.Stationary)
+            {
+                if (primaryIdx < 0) primaryIdx = i;
+                anyPrimaryDown = true;
+            }
+        }
+        if (primaryIdx < 0 && outCount > 0) primaryIdx = 0;
+        if (primaryIdx >= 0)
+        {
+            var primary = s_TouchOutScratch[primaryIdx];
+            s_LastPointerX = primary.position.x;
+            s_LastPointerY = screenHeight - primary.position.y;
+            s_HasPointerPos = true;
+        }
 
         if (Input.simulateMouseWithTouches && s_HasPointerPos)
         {
@@ -927,6 +964,72 @@ public static unsafe class AndroidEntry
             mouseY = 0f;
             mouseButtons = 0u;
             pointerKnown = 0;
+        }
+    }
+
+    static int PollKeyEvents()
+    {
+        int polled;
+        fixed (AndroidKeyEvent* rawPtr = s_RawKeyScratch)
+            polled = NativePollKeyEvents(rawPtr, s_RawKeyScratch.Length);
+        int outCount = 0;
+        for (int i = 0; i < polled; i++)
+        {
+            int key = s_RawKeyScratch[i].KeyCode;
+            bool pressed = s_RawKeyScratch[i].Pressed != 0;
+            if (key <= 0 || key >= 512) continue;
+            if (pressed) s_KeyBitmap[key >> 3] |= (byte)(1 << (key & 7));
+            else s_KeyBitmap[key >> 3] &= (byte)~(1 << (key & 7));
+            if (outCount < s_FrameKeyEventScratch.Length)
+            {
+                s_FrameKeyEventScratch[outCount++] = new KeyEvent
+                {
+                    Key = key,
+                    Pressed = pressed ? 1 : 0,
+                };
+            }
+        }
+        return outCount;
+    }
+
+    [UnmanagedCallersOnly]
+    public static void OnLifecycle(int kind, int value, IntPtr payloadPtr)
+    {
+        if (!s_Initialized) return;
+        try
+        {
+            switch (kind)
+            {
+                case 1: // onPause / onResume
+                    bool paused = value != 0;
+                    if (paused != s_IsPaused)
+                    {
+                        s_IsPaused = paused;
+                        Lifecycle.BroadcastByObject(m => m.OnApplicationPause, paused);
+                    }
+                    break;
+                case 2: // onWindowFocusChanged
+                    bool focused = value != 0;
+                    s_HasFocus = focused;
+                    if (focused != Application.isFocused)
+                    {
+                        Application.Internal_FocusChanged(focused);
+                        Lifecycle.BroadcastByObject(m => m.OnApplicationFocus, focused);
+                    }
+                    break;
+                case 3: // onLowMemory
+                    Application.Internal_LowMemory();
+                    break;
+                case 4: // onNewIntent deep link
+                    string uri = payloadPtr == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(payloadPtr) ?? "";
+                    if (!string.IsNullOrEmpty(uri))
+                        Application.Internal_DeepLink(uri);
+                    break;
+            }
+        }
+        catch (Exception e)
+        {
+            LogError($"Unbound.AndroidHost: OnLifecycle({kind}) failed: {e}");
         }
     }
 
