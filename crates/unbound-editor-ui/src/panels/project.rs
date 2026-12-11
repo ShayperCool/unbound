@@ -73,13 +73,19 @@ impl ParsedSearchQuery {
         let mut label_tokens = Vec::new();
         let mut name_tokens = Vec::new();
         for token in raw.split_whitespace() {
-            if token.len() >= 2 && token[..2].eq_ignore_ascii_case("t:") {
-                let ty = token[2..].trim().to_ascii_lowercase();
+            if let Some(value) = token
+                .strip_prefix("t:")
+                .or_else(|| token.strip_prefix("T:"))
+            {
+                let ty = value.trim().to_ascii_lowercase();
                 if !ty.is_empty() {
                     type_tokens.push(ty);
                 }
-            } else if token.len() >= 2 && token[..2].eq_ignore_ascii_case("l:") {
-                let lbl = token[2..].trim().to_ascii_lowercase();
+            } else if let Some(value) = token
+                .strip_prefix("l:")
+                .or_else(|| token.strip_prefix("L:"))
+            {
+                let lbl = value.trim().to_ascii_lowercase();
                 if !lbl.is_empty() {
                     label_tokens.push(lbl);
                 }
@@ -3510,6 +3516,14 @@ mod tests {
         assert_eq!(breadcrumb_parents("").count(), 0);
         assert_eq!(sidebar_indent(0), sidebar_indent(1));
         assert_eq!(sidebar_indent(2) - sidebar_indent(1), 12.);
+    }
+
+    #[test]
+    fn search_does_not_slice_through_unicode_names() {
+        let query = ParsedSearchQuery::parse("雪 xя 🎥 T:Camera L:Props");
+        assert_eq!(query.name_tokens, ["雪", "xя", "🎥"]);
+        assert_eq!(query.type_tokens, ["camera"]);
+        assert_eq!(query.label_tokens, ["props"]);
     }
 
     #[test]
