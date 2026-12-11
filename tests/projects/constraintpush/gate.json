@@ -1,0 +1,14 @@
+{
+  "commands": [
+    "python3 tests/projects/constraintpush/run.py check"
+  ],
+  "summary": "\\d+/\\d+ records match; \\d+ differ",
+  "engine_paths": [
+    "managed/UnityEngine/Animation/Constraints/ConstraintData.cs",
+    "managed/UnityEngine/Animation/Constraints/ConstraintData.Evaluation.cs",
+    "managed/UnityEngine/Animation/Constraints/ConstraintSystem.cs",
+    "managed/UnityEngine/Animation/Constraints/ParentConstraint.cs",
+    "managed/UnityEngine/Physics/PhysicsWorld.cs",
+    "native/unbound_physx.cpp"
+  ]
+}
