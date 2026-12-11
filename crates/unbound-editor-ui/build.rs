@@ -12,10 +12,21 @@ fn main() {
         .collect();
     files.sort();
     let mut variants = String::new();
-    // Eight icons per row. Two transparent pixels between sizes prevent linear filtering bleed.
-    let width = 8 * 120;
-    let mut regions = Vec::new();
-    let height = files.len().div_ceil(8) * 66;
+    // Pack each raster size in rows with a one-pixel gutter on every side.
+    // The small sizes cover toolbar and tree icons at both 1x and 2x.
+    let sizes = [
+        10usize, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 24, 26, 28, 30, 32, 34, 36, 40, 42,
+        44, 48, 52, 64, 88, 96,
+    ];
+    let width = 2048;
+    let mut height = 0;
+    let rows = sizes.map(|size| {
+        let stride = size + 2;
+        let columns = width / stride;
+        let start = height;
+        height += files.len().div_ceil(columns) * stride;
+        (start, columns, stride)
+    });
     let mut atlas = vec![0u8; width * height];
     for (i, path) in files.iter().enumerate() {
         let name = path.file_stem().unwrap().to_str().unwrap();
@@ -28,11 +39,10 @@ fn main() {
         .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(tree.size().width(), 16.0);
         assert_eq!(tree.size().height(), 16.0);
-        let sizes = [(1, 16), (19, 32), (53, 64)]
-            .map(|(offset, size)| (i % 8 * 120 + offset, i / 8 * 66 + 1, size));
-        regions.push(sizes);
-        for (x, top, size) in sizes {
-            let mut pix = tiny_skia::Pixmap::new(size, size).unwrap();
+        for (&size, (start, columns, stride)) in sizes.iter().zip(rows) {
+            let x = (i % columns) * stride + 1;
+            let top = start + (i / columns) * stride + 1;
+            let mut pix = tiny_skia::Pixmap::new(size as u32, size as u32).unwrap();
             let scale = size as f32 / 16.;
             resvg::render(
                 &tree,
@@ -43,7 +53,7 @@ fn main() {
                 pix.pixels().iter().any(|p| p.alpha() > 0),
                 "empty icon {name}"
             );
-            for (y, row) in pix.pixels().chunks(size as usize).enumerate() {
+            for (y, row) in pix.pixels().chunks(size).enumerate() {
                 let start = (top + y) * width + x;
                 for (j, pixel) in row.iter().enumerate() {
                     atlas[start + j] = pixel.alpha();
@@ -55,7 +65,8 @@ fn main() {
     let bindings = format!(
         "#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum IconKind {{ {variants} }}
          const ATLAS_SIZE:[usize;2]=[{width},{height}];
-         const REGIONS:&[[(usize,usize,u32);3]]=&{regions:?};"
+         const ICON_SIZES:&[usize]=&{sizes:?};
+         const ICON_ROWS:&[(usize,usize,usize)]=&{rows:?};"
     );
     fs::write(out.join("icons.rs"), bindings).unwrap();
 }

@@ -1245,7 +1245,7 @@ impl TabViewer for EditorTabViewer<'_> {
         response.ctx.data_mut(|d| {
             d.insert_temp(
                 self.id(tab).with("button"),
-                (response.rect, response.interact_rect, icon),
+                (response.rect, response.interact_rect),
             )
         });
         let painter = response
@@ -1260,7 +1260,7 @@ impl TabViewer for EditorTabViewer<'_> {
             &painter,
             icon_rect,
             icon,
-            if response.hovered() {
+            if response.hovered() || self.dock_targets.iter().any(|(active, _, _)| active == tab) {
                 self.state.theme.sem_prefab
             } else {
                 self.state.theme.text_2
@@ -1270,24 +1270,15 @@ impl TabViewer for EditorTabViewer<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         let button = self.id(tab).with("button");
-        if let Some((rect, clip, icon)) = ui
+        if let Some((rect, clip)) = ui
             .ctx()
-            .data(|d| d.get_temp::<(egui::Rect, egui::Rect, crate::widgets::IconKind)>(button))
+            .data(|d| d.get_temp::<(egui::Rect, egui::Rect)>(button))
         {
             let painter = ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(clip);
             let accent = self.state.theme.sem_prefab;
             painter.rect_filled(
                 egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.)),
                 0.,
-                accent,
-            );
-            crate::widgets::paint_icon(
-                &painter,
-                egui::Rect::from_center_size(
-                    rect.left_center() + egui::vec2(20., 0.),
-                    egui::vec2(16., 16.),
-                ),
-                icon,
                 accent,
             );
         }

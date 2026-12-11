@@ -32,22 +32,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
             });
             id
         });
-    let side = rect.width().min(rect.height());
-    let pixels = side * ctx.pixels_per_point();
-    let level = if (pixels - 16.).abs() < 0.1 {
-        0
-    } else if pixels <= 32. {
-        1
-    } else {
-        2
-    };
-    let (x, y, extent) = REGIONS[icon as usize][level];
-    let size = extent as f32;
+    let ppp = ctx.pixels_per_point();
+    let pixels = (rect.width().min(rect.height()) * ppp).round().max(1.) as usize;
+    let side = pixels as f32 / ppp;
+    let level = ICON_SIZES
+        .partition_point(|&s| s < pixels)
+        .min(ICON_SIZES.len() - 1);
+    let (top, columns, stride) = ICON_ROWS[level];
+    let x = (icon as usize % columns) * stride + 1;
+    let y = top + (icon as usize / columns) * stride + 1;
+    let size = ICON_SIZES[level] as f32;
     let atlas = vec2(ATLAS_SIZE[0] as f32, ATLAS_SIZE[1] as f32);
     let start = vec2(x as f32, y as f32);
     let uv = Rect::from_min_size((start / atlas).to_pos2(), vec2(size, size) / atlas);
     // Avoid a second blur from sampling half a texel off the device-pixel grid.
-    let ppp = ctx.pixels_per_point();
     let origin = rect.center() - vec2(side, side) * 0.5;
     let dest = Rect::from_min_size(
         pos2(
