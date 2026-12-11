@@ -63,7 +63,7 @@ namespace Unbound.Runtime
             var sizePatch = TryProp(args, "sizeOverLifetime", out var szEl) && szEl.ValueKind != JsonValueKind.Null
                 ? ParseSizeOverLifetimePatch(RequireObjectArg(szEl, "sizeOverLifetime")) : null;
             var rendererPatch = TryProp(args, "renderer", out var renEl) && renEl.ValueKind != JsonValueKind.Null
-                ? ParseRendererPatch(RequireObjectArg(renEl, "renderer"), renderer) : null;
+                ? ParseRendererPatch(RequireObjectArg(renEl, "renderer")) : null;
 
             if (mainPatch == null && emissionPatch == null && shapePatch == null
                 && colorPatch == null && sizePatch == null && rendererPatch == null)
@@ -78,6 +78,13 @@ namespace Unbound.Runtime
                 throw new McpError(
                     "not_found",
                     $"GameObject '{ps.gameObject?.name}' has no ParticleSystemRenderer component.");
+            }
+
+            if (EditorSession.IsPlaying && mainPatch?.Duration != null && (ps.isPlaying || ps.m_Count > 0))
+            {
+                throw new McpError(
+                    "invalid_operation",
+                    "Cannot change main.duration while ParticleSystem is playing or has active particles in Play mode. Stop and clear the system first.");
             }
 
             var before = CaptureParticleSystemSnapshot(ps, renderer);
@@ -660,10 +667,10 @@ namespace Unbound.Runtime
                     return new ParticleSystem.MinMaxGradient(ParseGradientArg(el, label));
                 if (TryProp(el, "gradient", out var rawGrad) && rawGrad.ValueKind != JsonValueKind.Null)
                     return new ParticleSystem.MinMaxGradient(ParseGradientArg(rawGrad, label + ".gradient"));
-                if (HasProp(el, "colorMin") && HasProp(el, "colorMax"))
-                    return new ParticleSystem.MinMaxGradient(GetColor(el, "colorMin").Value, GetColor(el, "colorMax").Value);
-                if (HasProp(el, "color"))
-                    return new ParticleSystem.MinMaxGradient(GetColor(el, "color").Value);
+                if (GetColor(el, "colorMin") is Color cMin && GetColor(el, "colorMax") is Color cMax)
+                    return new ParticleSystem.MinMaxGradient(cMin, cMax);
+                if (GetColor(el, "color") is Color cOnly)
+                    return new ParticleSystem.MinMaxGradient(cOnly);
                 if (HasProp(el, "r") || HasProp(el, "g") || HasProp(el, "b"))
                     return new ParticleSystem.MinMaxGradient(ParseColor(el, label));
             }
@@ -1044,7 +1051,7 @@ namespace Unbound.Runtime
             return p;
         }
 
-        static RendererPatch ParseRendererPatch(JsonElement el, ParticleSystemRenderer existing)
+        static RendererPatch ParseRendererPatch(JsonElement el)
         {
             var p = new RendererPatch
             {
@@ -1100,7 +1107,7 @@ namespace Unbound.Runtime
                 if (mainPatch.Duration.HasValue)
                 {
                     if (!EditorSession.IsPlaying)
-                        ps.m_Main.duration = Mathf.Max(0.05f, mainPatch.Duration.Value);
+                        ps.ModifiedByScript().m_Main.duration = Mathf.Max(0.05f, mainPatch.Duration.Value);
                     else
                         main.duration = mainPatch.Duration.Value;
                 }
@@ -1231,6 +1238,14 @@ namespace Unbound.Runtime
             return copy;
         }
 
+        static List<ParticleSystem.Burst> CloneBursts(List<ParticleSystem.Burst> source)
+        {
+            var list = new List<ParticleSystem.Burst>(source.Count);
+            for (int i = 0; i < source.Count; i++)
+                list.Add(source[i].Stored());
+            return list;
+        }
+
         static ParticleSystemUndoSnapshot CaptureParticleSystemSnapshot(ParticleSystem ps, ParticleSystemRenderer r)
         {
             var main = (ParticleSystem.MainData)ps.m_Main.MemberwiseCopy();
@@ -1246,7 +1261,7 @@ namespace Unbound.Runtime
             var emission = (ParticleSystem.EmissionData)ps.m_Emission.MemberwiseCopy();
             emission.rateOverTime = CloneModuleCurve(ps.m_Emission.rateOverTime);
             emission.rateOverDistance = CloneModuleCurve(ps.m_Emission.rateOverDistance);
-            emission.bursts = new List<ParticleSystem.Burst>(ps.m_Emission.bursts);
+            emission.bursts = CloneBursts(ps.m_Emission.bursts);
 
             var shape = (ParticleSystem.ShapeData)ps.m_Shape.MemberwiseCopy();
             var color = (ParticleSystem.ColorData)ps.m_Color.MemberwiseCopy();
@@ -1300,7 +1315,7 @@ namespace Unbound.Runtime
             ps.m_Emission = (ParticleSystem.EmissionData)snap.Emission.MemberwiseCopy();
             ps.m_Emission.rateOverTime = CloneModuleCurve(snap.Emission.rateOverTime);
             ps.m_Emission.rateOverDistance = CloneModuleCurve(snap.Emission.rateOverDistance);
-            ps.m_Emission.bursts = new List<ParticleSystem.Burst>(snap.Emission.bursts);
+            ps.m_Emission.bursts = CloneBursts(snap.Emission.bursts);
 
             ps.m_Shape = (ParticleSystem.ShapeData)snap.Shape.MemberwiseCopy();
 
@@ -1311,6 +1326,9 @@ namespace Unbound.Runtime
             ps.m_Size.x = CloneModuleCurve(snap.Size.x);
             ps.m_Size.y = CloneModuleCurve(snap.Size.y);
             ps.m_Size.z = CloneModuleCurve(snap.Size.z);
+            ps.BurstsChanged();
+            ps.ModifiedByScript();
+            RenderWorldNative.InvalidateDynamicSync();
 
             if (snap.HasRenderer && r != null && !r.m_Destroyed)
             {
