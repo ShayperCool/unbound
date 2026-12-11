@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use std::{
     sync::{
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, Sender, SyncSender},
     },
     time::{Duration, Instant},
@@ -198,15 +199,39 @@ impl McpCommand {
 pub struct Router {
     shared: Arc<SharedState>,
     cmd_tx: Sender<McpCommand>,
+    initialize_seen: AtomicBool,
+    initialized: AtomicBool,
+    cancelled_notifications: AtomicU64,
 }
 
 impl Router {
     pub fn new(shared: Arc<SharedState>, cmd_tx: Sender<McpCommand>) -> Self {
-        Self { shared, cmd_tx }
+        Self {
+            shared,
+            cmd_tx,
+            initialize_seen: AtomicBool::new(false),
+            initialized: AtomicBool::new(false),
+            cancelled_notifications: AtomicU64::new(0),
+        }
     }
 
     pub fn shared(&self) -> &Arc<SharedState> {
         &self.shared
+    }
+
+    /// Returns `true` once an `initialize` request has been processed.
+    pub fn has_initialize_request(&self) -> bool {
+        self.initialize_seen.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once the client's `notifications/initialized` notification has been handled.
+    pub fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
+    }
+
+    /// Number of `notifications/cancelled` notifications processed by this router.
+    pub fn cancelled_notification_count(&self) -> u64 {
+        self.cancelled_notifications.load(Ordering::Relaxed)
     }
 
     /// Parses and dispatches a JSON-RPC 2.0 payload (single object or batch array).
@@ -262,8 +287,9 @@ impl Router {
     }
 
     fn handle_single_value(&self, value: Value) -> Option<JsonRpcResponse> {
+        let has_id_member = value.as_object().is_some_and(|obj| obj.contains_key("id"));
         let fallback_id = value.get("id").cloned().unwrap_or(Value::Null);
-        let req = match serde_json::from_value::<JsonRpcRequest>(value) {
+        let mut req = match serde_json::from_value::<JsonRpcRequest>(value) {
             Ok(req) => req,
             Err(err) => {
                 return Some(JsonRpcResponse::err(
@@ -274,6 +300,11 @@ impl Router {
                 ));
             }
         };
+        // Distinguish JSON-RPC notifications (absent `id` member) from requests with explicit
+        // `"id": null`, which serde otherwise collapses into `Option::None`.
+        if has_id_member && req.id.is_none() {
+            req.id = Some(Value::Null);
+        }
         self.handle_request(req)
     }
 
@@ -289,12 +320,19 @@ impl Router {
             });
         }
 
-        // Notifications have no `id` and never produce a response.
-        let id = req.id?;
+        // JSON-RPC 2.0 notifications omit `id`: dispatch their side effects before requiring
+        // `id`, and return `None` so no JSON-RPC response body is emitted (HTTP returns 202).
+        let Some(id) = req.id else {
+            self.handle_notification(&req.method, req.params);
+            return None;
+        };
 
         match req.method.as_str() {
             "initialize" => Some(self.handle_initialize(id, req.params)),
-            "notifications/initialized" => Some(JsonRpcResponse::ok(id, json!({}))),
+            "notifications/initialized" => {
+                self.handle_notification("notifications/initialized", req.params);
+                Some(JsonRpcResponse::ok(id, json!({})))
+            }
             "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
             "tools/list" => Some(JsonRpcResponse::ok(id, json!({ "tools": all_tools() }))),
             "tools/call" => Some(self.handle_tools_call(id, req.params)),
@@ -309,7 +347,33 @@ impl Router {
         }
     }
 
+    fn handle_notification(&self, method: &str, params: Option<Value>) {
+        match method {
+            "notifications/initialized" => {
+                self.initialized.store(true, Ordering::Release);
+                tracing::debug!("MCP session transitioned to initialized");
+            }
+            "notifications/cancelled" => {
+                let request_id = params.as_ref().and_then(|p| p.get("requestId"));
+                let reason = params
+                    .as_ref()
+                    .and_then(|p| p.get("reason"))
+                    .and_then(Value::as_str);
+                self.cancelled_notifications.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    ?request_id,
+                    ?reason,
+                    "MCP client sent notifications/cancelled"
+                );
+            }
+            other => {
+                tracing::trace!("Ignoring unhandled JSON-RPC notification '{other}'");
+            }
+        }
+    }
+
     fn handle_initialize(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+        self.initialize_seen.store(true, Ordering::Release);
         let requested = params
             .as_ref()
             .and_then(|p| p.get("protocolVersion"))
@@ -701,6 +765,8 @@ mod tests {
     #[test]
     fn initialize_ping_and_notification_handling() {
         let (_shared, router, _rx) = test_router();
+        assert!(!router.has_initialize_request());
+        assert!(!router.is_initialized());
 
         let init = router
             .handle_message(
@@ -710,10 +776,40 @@ mod tests {
         let init_val: Value = serde_json::from_str(&init).unwrap();
         assert_eq!(init_val["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init_val["result"]["serverInfo"]["name"], "unbound-edit");
+        assert!(router.has_initialize_request());
+        assert!(
+            !router.is_initialized(),
+            "initialize alone must not mark server initialized before notifications/initialized"
+        );
 
         let notif =
             router.handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         assert!(notif.is_none());
+        assert!(
+            router.is_initialized(),
+            "notifications/initialized without id must transition router to initialized"
+        );
+
+        let cancelled = router.handle_message(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99,"reason":"user abort"}}"#,
+        );
+        assert!(cancelled.is_none());
+        assert_eq!(router.cancelled_notification_count(), 1);
+
+        // Unknown notification without id must produce no response (never METHOD_NOT_FOUND).
+        assert!(
+            router
+                .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/unknown"}"#)
+                .is_none()
+        );
+
+        // Explicit `"id": null` is a request, not a notification.
+        let null_id_ping = router
+            .handle_message(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
+            .unwrap();
+        let null_id_val: Value = serde_json::from_str(&null_id_ping).unwrap();
+        assert_eq!(null_id_val["id"], Value::Null);
+        assert_eq!(null_id_val["result"], json!({}));
 
         let ping = router
             .handle_message(r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)
@@ -721,6 +817,20 @@ mod tests {
         let ping_val: Value = serde_json::from_str(&ping).unwrap();
         assert_eq!(ping_val["id"], "p1");
         assert_eq!(ping_val["result"], json!({}));
+    }
+
+    #[test]
+    fn batch_notifications_dispatch_side_effects_without_response() {
+        let (_shared, router, _rx) = test_router();
+        assert!(!router.is_initialized());
+
+        // Batch containing only notifications returns None while applying state transitions.
+        let resp = router.handle_message(
+            r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}]"#,
+        );
+        assert!(resp.is_none());
+        assert!(router.is_initialized());
+        assert_eq!(router.cancelled_notification_count(), 1);
     }
 
     #[test]
