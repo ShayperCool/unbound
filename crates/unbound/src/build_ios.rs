@@ -1513,7 +1513,8 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     );
 
     // 4b. Compile Zero-JIT .NET 10 NativeAOT managed static libraries
-    // (`Libraries/libunbound_managed.a` + `Libraries/libunbound_managed_bootstrap.a`).
+    // (`Libraries/libunbound_managed.a` + `Libraries/libunbound_managed_bootstrap.a`) and
+    // cross-compile / stage cached static PhysX 4.1 (`Libraries/libunbound_physx.a`).
     let has_managed_aot = if args.skip_scripts {
         false
     } else {
@@ -1532,6 +1533,13 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             managed_aot.bootstrap_lib_bytes as f64 / 1024.0,
         );
         true
+    };
+    let has_physx = if has_managed_aot {
+        let repo_root = find_unbound_repo_root()?;
+        stage_ios_physx(&repo_root, &toolchain, sdk, &deployment_target, &libs_dir)?;
+        true
+    } else {
+        false
     };
 
     // 5. Generate Xcode project (`Unity-iPhone.xcodeproj`, `Classes/`, `Info.plist`, `Podfile`).
@@ -1608,6 +1616,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             team_id: team_id.as_deref(),
             has_google_service_plist: google_service_plist.is_some(),
             has_managed_aot,
+            has_physx,
             compile_launch_storyboard,
             compile_asset_catalog,
             fallback_bundle_icons: &fallback_bundle_icons,
@@ -4597,10 +4606,495 @@ struct XcodeProjectSpec<'a> {
     team_id: Option<&'a str>,
     has_google_service_plist: bool,
     has_managed_aot: bool,
+    has_physx: bool,
     compile_launch_storyboard: bool,
     compile_asset_catalog: bool,
     fallback_bundle_icons: &'a [String],
     staged_plugins: &'a [StagedPlugin],
+}
+
+// =============================================================================
+// Native iOS PhysX 4.1 + NvCloth 1.1 + libtess2 + Mbed TLS Static Library Builder
+// =============================================================================
+
+const IOS_PHYSX_CACHE_VERSION: u32 = 1;
+
+fn collect_dirs_recursive_ios(dir: &Path, into: &mut Vec<PathBuf>) -> Result<()> {
+    into.push(dir.to_path_buf());
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        collect_dirs_recursive_ios(&entry, into)?;
+    }
+    Ok(())
+}
+
+fn collect_ext_recursive_ios(dir: &Path, ext: &str, into: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_ext_recursive_ios(&entry, ext, into)?;
+        } else if entry.extension().is_some_and(|e| e == ext) {
+            into.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn prepare_mbedtls_source_ios(native: &Path) -> Result<PathBuf> {
+    let script = native.join("mbedtls/source.py");
+    let py = std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
+    let out = Command::new(&py)
+        .arg(&script)
+        .output()
+        .with_context(|| format!("running {}", script.display()))?;
+    if !out.status.success() {
+        bail!(
+            "preparing Mbed TLS sources failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+struct IosPhysxSources {
+    physx_includes: Vec<PathBuf>,
+    physx_sources: Vec<PathBuf>,
+    nvcloth_includes: Vec<PathBuf>,
+    nvcloth_sources: Vec<PathBuf>,
+    mbedtls_includes: Vec<PathBuf>,
+    mbedtls_sources: Vec<PathBuf>,
+    tess_includes: Vec<PathBuf>,
+    tess_sources: Vec<PathBuf>,
+    headers: Vec<PathBuf>,
+    physx_shim: PathBuf,
+    cloth_shim: PathBuf,
+    tls_shim: PathBuf,
+}
+
+fn gather_ios_physx_sources(workspace_root: &Path) -> Result<IosPhysxSources> {
+    let native = workspace_root.join("native");
+    let physx = native.join("physx");
+    let nvcloth = native.join("nvcloth");
+    let tess = native.join("libtess2");
+    let mbedtls = prepare_mbedtls_source_ios(&native)?;
+
+    let mut physx_includes = Vec::new();
+    collect_dirs_recursive_ios(&physx.join("source"), &mut physx_includes)?;
+    physx_includes.push(physx.join("include"));
+    physx_includes.push(physx.join("pxshared/include"));
+
+    let mut physx_sources = Vec::new();
+    collect_ext_recursive_ios(&physx.join("source"), "cpp", &mut physx_sources)?;
+    physx_sources.retain(|path| {
+        let rel = path.strip_prefix(&physx).unwrap_or(path);
+        !rel.components().any(|c| c.as_os_str() == "windows")
+    });
+
+    let nvcloth_includes = vec![
+        nvcloth.join("include"),
+        nvcloth.join("extensions/include"),
+        nvcloth.join("src"),
+        nvcloth.join("extensions/src"),
+        physx.join("pxshared/include"),
+    ];
+    let mut nvcloth_sources = Vec::new();
+    for dir in ["src", "extensions/src"] {
+        for entry in fs::read_dir(nvcloth.join(dir))
+            .with_context(|| format!("reading {}", nvcloth.join(dir).display()))?
+        {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "cpp") {
+                nvcloth_sources.push(path);
+            }
+        }
+    }
+    nvcloth_sources.push(nvcloth.join("include/NvCloth/ps/PsAllocator.cpp"));
+    nvcloth_sources.push(nvcloth.join("src/ps/unix/PsUnixAtomic.cpp"));
+    nvcloth_sources.sort();
+
+    let mbedtls_includes = vec![mbedtls.join("include"), mbedtls.join("library")];
+    let mut mbedtls_sources = Vec::new();
+    collect_ext_recursive_ios(&mbedtls.join("library"), "c", &mut mbedtls_sources)?;
+
+    let tess_includes = vec![tess.join("Include"), tess.join("Source")];
+    let mut tess_sources = Vec::new();
+    collect_ext_recursive_ios(&tess.join("Source"), "c", &mut tess_sources)?;
+    tess_sources.push(native.join("unbound_tess.c"));
+
+    let mut headers = Vec::new();
+    for dir in ["source", "include", "pxshared"] {
+        collect_ext_recursive_ios(&physx.join(dir), "h", &mut headers)?;
+    }
+    collect_ext_recursive_ios(&nvcloth, "h", &mut headers)?;
+    collect_ext_recursive_ios(&mbedtls.join("include"), "h", &mut headers)?;
+    collect_ext_recursive_ios(&mbedtls.join("library"), "h", &mut headers)?;
+    collect_ext_recursive_ios(&tess, "h", &mut headers)?;
+    headers.sort();
+
+    Ok(IosPhysxSources {
+        physx_includes,
+        physx_sources,
+        nvcloth_includes,
+        nvcloth_sources,
+        mbedtls_includes,
+        mbedtls_sources,
+        tess_includes,
+        tess_sources,
+        headers,
+        physx_shim: native.join("unbound_physx.cpp"),
+        cloth_shim: native.join("unbound_cloth.cpp"),
+        tls_shim: native.join("unbound_tls.c"),
+    })
+}
+
+fn compute_ios_physx_fingerprint(
+    sources: &IosPhysxSources,
+    sdk: IosSdk,
+    deployment_target: &str,
+    clang_version: &str,
+) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-ios-physx\0");
+    hasher.update(&IOS_PHYSX_CACHE_VERSION.to_le_bytes());
+    hasher.update(sdk.rust_target().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(deployment_target.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(clang_version.as_bytes());
+    hasher.update(b"\0");
+
+    let all_files = sources
+        .physx_sources
+        .iter()
+        .chain(sources.nvcloth_sources.iter())
+        .chain(sources.mbedtls_sources.iter())
+        .chain(sources.tess_sources.iter())
+        .chain(sources.headers.iter())
+        .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim]);
+    for path in all_files {
+        let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        hasher.update(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        hasher.update(&meta.len().to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(hasher.finalize().to_hex()[..24].to_string())
+}
+
+fn ios_clang_target_triple(sdk: IosSdk, deployment_target: &str) -> String {
+    let min_os = deployment_target.trim();
+    let ver = if min_os.is_empty() { "15.0" } else { min_os };
+    match sdk {
+        IosSdk::Device => format!("arm64-apple-ios{ver}"),
+        IosSdk::Simulator => format!("arm64-apple-ios{ver}-simulator"),
+    }
+}
+
+fn resolve_xcode_tool(sdk: IosSdk, tool: &str) -> Result<PathBuf> {
+    let out = Command::new("xcrun")
+        .args(["--sdk", sdk.xcode_sdk_name(), "--find", tool])
+        .output()
+        .with_context(|| format!("locating Xcode `{tool}` via xcrun"))?;
+    if !out.status.success() {
+        bail!(
+            "xcrun --sdk {} --find {tool} failed: {}",
+            sdk.xcode_sdk_name(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// Cross-compiles and content-hash caches static `libunbound_physx.a` (PhysX 4.1, NvCloth 1.1,
+/// libtess2, Mbed TLS 3.6 + flat C shims) for `aarch64-apple-ios` or `aarch64-apple-ios-sim`,
+/// then copies it into `Libraries/libunbound_physx.a`.
+fn stage_ios_physx(
+    workspace_root: &Path,
+    toolchain: &IosToolchain,
+    sdk: IosSdk,
+    deployment_target: &str,
+    libs_dir: &Path,
+) -> Result<()> {
+    let clang = resolve_xcode_tool(sdk, "clang")?;
+    let clangxx = resolve_xcode_tool(sdk, "clang++")?;
+    let libtool = resolve_xcode_tool(sdk, "libtool")?;
+
+    let ver_out = Command::new(&clangxx).arg("--version").output()?;
+    let clang_version = String::from_utf8_lossy(&ver_out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("apple-clang")
+        .trim()
+        .to_string();
+
+    let sources = gather_ios_physx_sources(workspace_root)?;
+    let fingerprint =
+        compute_ios_physx_fingerprint(&sources, sdk, deployment_target, &clang_version)?;
+
+    let cache_dir = unbound_project::cache_root()
+        .join("ios-physx")
+        .join(format!("{}-{fingerprint}", sdk.rust_target()));
+    let cached_a = cache_dir.join("libunbound_physx.a");
+
+    if !cached_a.is_file() {
+        let started = Instant::now();
+        let target_triple = ios_clang_target_triple(sdk, deployment_target);
+        println!(
+            "Cross-compiling PhysX 4.1 static library for iOS ({}, {})...",
+            sdk.rust_target(),
+            target_triple
+        );
+        let work = std::env::temp_dir().join(format!(
+            "unbound-ios-physx-{}-{}-{}",
+            sdk.rust_target(),
+            std::process::id(),
+            &fingerprint[..8]
+        ));
+        if work.exists() {
+            let _ = fs::remove_dir_all(&work);
+        }
+        fs::create_dir_all(&work)?;
+
+        let build_result: Result<()> = (|| {
+            let sysroot = toolchain.sdk_path.to_string_lossy().into_owned();
+            let base_common = vec![
+                "-target".to_string(),
+                target_triple.clone(),
+                "-arch".to_string(),
+                "arm64".to_string(),
+                "-isysroot".to_string(),
+                sysroot,
+                "-O2".to_string(),
+                "-DNDEBUG".to_string(),
+                "-fvisibility=hidden".to_string(),
+                "-w".to_string(),
+            ];
+
+            let mut physx_flags = base_common.clone();
+            physx_flags.extend([
+                "-std=c++17".to_string(),
+                "-fvisibility-inlines-hidden".to_string(),
+                "-DPX_SUPPORT_PVD=0".to_string(),
+                "-DPX_PHYSX_STATIC_LIB".to_string(),
+                "-DDISABLE_CUDA_PHYSX".to_string(),
+                "-DPX_NVTX=0".to_string(),
+                "-DPX_COOKING".to_string(),
+            ]);
+            for inc in &sources.physx_includes {
+                physx_flags.push(format!("-I{}", inc.display()));
+            }
+
+            let mut nvcloth_flags = base_common.clone();
+            nvcloth_flags.extend([
+                "-std=c++17".to_string(),
+                "-fvisibility-inlines-hidden".to_string(),
+                "-DNV_CLOTH_ENABLE_CUDA=0".to_string(),
+                "-DNV_CLOTH_ENABLE_DX11=0".to_string(),
+                "-U__ARM_NEON".to_string(),
+                "-U__ARM_NEON__".to_string(),
+            ]);
+            for inc in &sources.nvcloth_includes {
+                nvcloth_flags.push(format!("-I{}", inc.display()));
+            }
+
+            let mut mbedtls_flags = base_common.clone();
+            mbedtls_flags.push("-std=c11".to_string());
+            for inc in &sources.mbedtls_includes {
+                mbedtls_flags.push(format!("-I{}", inc.display()));
+            }
+
+            let mut tess_flags = base_common;
+            tess_flags.extend(["-std=c11".to_string(), "-ffp-contract=off".to_string()]);
+            for inc in &sources.tess_includes {
+                tess_flags.push(format!("-I{}", inc.display()));
+            }
+
+            let jobs = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 16);
+
+            let compile_group = |tag: &str,
+                                 compiler: &Path,
+                                 flags: &[String],
+                                 files: &[PathBuf]|
+             -> Result<Vec<PathBuf>> {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let obj_dir = work.join(format!("obj_{tag}"));
+                fs::create_dir_all(&obj_dir)?;
+                let pairs: Vec<(PathBuf, PathBuf)> = files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, src)| {
+                        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
+                        (src.clone(), obj_dir.join(format!("{i:04}_{stem}.o")))
+                    })
+                    .collect();
+
+                let next_idx = AtomicUsize::new(0);
+                let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                let worker_count = jobs.min(pairs.len().max(1));
+
+                std::thread::scope(|s| {
+                    for _ in 0..worker_count {
+                        s.spawn(|| {
+                            loop {
+                                if first_err.lock().unwrap().is_some() {
+                                    break;
+                                }
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= pairs.len() {
+                                    break;
+                                }
+                                let (src, obj) = &pairs[idx];
+                                let out = Command::new(compiler)
+                                    .args(flags)
+                                    .arg("-c")
+                                    .arg(src)
+                                    .arg("-o")
+                                    .arg(obj)
+                                    .output();
+                                match out {
+                                    Ok(o) if o.status.success() => {}
+                                    Ok(o) => {
+                                        let mut guard = first_err.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some(format!(
+                                                "compiling {} failed:\n{}",
+                                                src.display(),
+                                                String::from_utf8_lossy(&o.stderr)
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        let mut guard = first_err.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some(format!(
+                                                "spawning compiler for {}: {err}",
+                                                src.display()
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner().unwrap() {
+                    bail!("{err}");
+                }
+                Ok(pairs.into_iter().map(|(_, obj)| obj).collect())
+            };
+
+            let mut all_objs = Vec::new();
+            all_objs.extend(compile_group(
+                "physx",
+                &clangxx,
+                &physx_flags,
+                &sources.physx_sources,
+            )?);
+            all_objs.extend(compile_group(
+                "nvcloth",
+                &clangxx,
+                &nvcloth_flags,
+                &sources.nvcloth_sources,
+            )?);
+            all_objs.extend(compile_group(
+                "mbedtls",
+                &clang,
+                &mbedtls_flags,
+                &sources.mbedtls_sources,
+            )?);
+            all_objs.extend(compile_group(
+                "tess",
+                &clang,
+                &tess_flags,
+                &sources.tess_sources,
+            )?);
+            all_objs.extend(compile_group(
+                "shim_physx",
+                &clangxx,
+                &physx_flags,
+                std::slice::from_ref(&sources.physx_shim),
+            )?);
+            all_objs.extend(compile_group(
+                "shim_cloth",
+                &clangxx,
+                &nvcloth_flags,
+                std::slice::from_ref(&sources.cloth_shim),
+            )?);
+            all_objs.extend(compile_group(
+                "shim_tls",
+                &clang,
+                &mbedtls_flags,
+                std::slice::from_ref(&sources.tls_shim),
+            )?);
+
+            let filelist_path = work.join("physx_objs.txt");
+            let mut filelist = String::new();
+            for obj in &all_objs {
+                filelist.push_str(&obj.to_string_lossy());
+                filelist.push('\n');
+            }
+            fs::write(&filelist_path, &filelist)?;
+
+            let built_a = work.join("libunbound_physx.a");
+            let lt_out = Command::new(&libtool)
+                .args(["-static", "-no_warning_for_no_symbols", "-o"])
+                .arg(&built_a)
+                .arg("-filelist")
+                .arg(&filelist_path)
+                .output()
+                .context("running Apple libtool for libunbound_physx.a")?;
+            if !lt_out.status.success() {
+                bail!(
+                    "libtool failed archiving libunbound_physx.a: {}",
+                    String::from_utf8_lossy(&lt_out.stderr).trim()
+                );
+            }
+
+            fs::create_dir_all(&cache_dir)?;
+            let tmp_cache = cache_dir.join(format!("libunbound_physx.{}.tmp", std::process::id()));
+            fs::copy(&built_a, &tmp_cache)?;
+            fs::rename(&tmp_cache, &cached_a)?;
+            println!(
+                "Built libunbound_physx.a ({}, {:.2} MiB) in {:.1}s",
+                sdk.rust_target(),
+                fs::metadata(&cached_a).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&work);
+        build_result?;
+    } else {
+        println!(
+            "Reused cached libunbound_physx.a ({}, {:.2} MiB)",
+            sdk.rust_target(),
+            fs::metadata(&cached_a).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    fs::create_dir_all(libs_dir)?;
+    fs::copy(&cached_a, libs_dir.join("libunbound_physx.a"))?;
+    Ok(())
 }
 
 /// Probes whether `xcrun ibtool` can compile `LaunchScreen.storyboard` with the active Xcode
@@ -4795,6 +5289,8 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let lib_managed_ref = pbx_id("PBXFileReference:Libraries/libunbound_managed.a");
     let lib_managed_build = pbx_id("PBXBuildFile:Libraries/libunbound_managed.a");
     let lib_managed_boot_ref = pbx_id("PBXFileReference:Libraries/libunbound_managed_bootstrap.a");
+    let lib_physx_ref = pbx_id("PBXFileReference:Libraries/libunbound_physx.a");
+    let lib_physx_build = pbx_id("PBXBuildFile:Libraries/libunbound_physx.a");
     let gs_plist_ref = pbx_id("PBXFileReference:GoogleService-Info.plist");
     let gs_plist_build = pbx_id("PBXBuildFile:GoogleService-Info.plist");
 
@@ -4962,6 +5458,17 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         frameworks_phase_files.push(lib_managed_build);
         libs_group_children.push(lib_managed_ref);
         libs_group_children.push(lib_managed_boot_ref);
+    }
+
+    if spec.has_physx {
+        build_files_section.push_str(&format!(
+            "\t\t{lib_physx_build} /* libunbound_physx.a in Frameworks */ = {{isa = PBXBuildFile; fileRef = {lib_physx_ref}; }};\n"
+        ));
+        file_refs_section.push_str(&format!(
+            "\t\t{lib_physx_ref} /* libunbound_physx.a */ = {{isa = PBXFileReference; lastKnownFileType = archive.ar; name = libunbound_physx.a; path = Libraries/libunbound_physx.a; sourceTree = \"<group>\"; }};\n"
+        ));
+        frameworks_phase_files.push(lib_physx_build);
+        libs_group_children.push(lib_physx_ref);
     }
 
     if spec.has_google_service_plist {
@@ -7385,6 +7892,7 @@ MonoBehaviour:
                 team_id: None,
                 has_google_service_plist: false,
                 has_managed_aot: true,
+                has_physx: true,
                 compile_launch_storyboard: true,
                 compile_asset_catalog: true,
                 fallback_bundle_icons: &[],
@@ -7401,6 +7909,7 @@ MonoBehaviour:
             pbx.contains("-Wl,-force_load,$(SRCROOT)/Libraries/libunbound_managed_bootstrap.a")
         );
         assert!(pbx.contains("UNBOUND_IOS_HAS_MANAGED=1"));
+        assert!(pbx.contains("libunbound_physx.a"));
         assert!(pbx.contains("-licucore"));
         assert!(pbx.contains("-lz"));
         assert!(pbx.contains("GSS.framework"));
@@ -7482,7 +7991,7 @@ SpriteRenderer:
         ];
         let umesh = crate::build_ios_assets::encode_umesh(&verts, &[0, 1, 2]);
         assert_eq!(&umesh[..4], b"UMSH");
-        assert_eq!(umesh.len(), 16 + 3 * 48 + 3 * 4);
+        assert_eq!(umesh.len(), 24 + 3 * 48 + 4 + 3 * 4);
     }
 
     #[test]
@@ -7731,6 +8240,7 @@ SpriteRenderer:
                 team_id: None,
                 has_google_service_plist: false,
                 has_managed_aot: false,
+                has_physx: false,
                 compile_launch_storyboard: true,
                 compile_asset_catalog: true,
                 fallback_bundle_icons: &[],
@@ -7776,6 +8286,7 @@ SpriteRenderer:
                 team_id: None,
                 has_google_service_plist: false,
                 has_managed_aot: false,
+                has_physx: false,
                 compile_launch_storyboard: false,
                 compile_asset_catalog: false,
                 fallback_bundle_icons: &fallback_icons,
@@ -7965,5 +8476,57 @@ SpriteRenderer:
         assert_eq!(untouched1 & 0x00ff_ffff, 3);
         let untouched2 = u32::from_le_bytes(buf[reloff + 36..reloff + 40].try_into().unwrap());
         assert_eq!(untouched2 & 0x00ff_ffff, 0);
+    }
+
+    #[test]
+    fn ios_physx_sources_and_fingerprint_are_deterministic_and_exclude_windows() {
+        let root = find_unbound_repo_root().unwrap();
+        let sources = gather_ios_physx_sources(&root).unwrap();
+        assert!(
+            !sources.physx_sources.is_empty(),
+            "expected PhysX C++ sources"
+        );
+        assert!(
+            !sources.nvcloth_sources.is_empty(),
+            "expected NvCloth C++ sources"
+        );
+        assert!(
+            !sources.mbedtls_sources.is_empty(),
+            "expected Mbed TLS C sources"
+        );
+        assert!(
+            !sources.tess_sources.is_empty(),
+            "expected libtess2 C sources"
+        );
+        assert!(
+            sources
+                .physx_sources
+                .iter()
+                .all(|p| !p.components().any(|c| c.as_os_str() == "windows")),
+            "Windows-only PhysX files must be excluded from iOS builds"
+        );
+        assert!(sources.physx_shim.is_file());
+        assert!(sources.cloth_shim.is_file());
+        assert!(sources.tls_shim.is_file());
+
+        let fp_dev =
+            compute_ios_physx_fingerprint(&sources, IosSdk::Device, "15.0", "clang-17").unwrap();
+        let fp_dev2 =
+            compute_ios_physx_fingerprint(&sources, IosSdk::Device, "15.0", "clang-17").unwrap();
+        let fp_sim =
+            compute_ios_physx_fingerprint(&sources, IosSdk::Simulator, "15.0", "clang-17").unwrap();
+        let fp_os16 =
+            compute_ios_physx_fingerprint(&sources, IosSdk::Device, "16.0", "clang-17").unwrap();
+        assert_eq!(fp_dev, fp_dev2);
+        assert_ne!(fp_dev, fp_sim);
+        assert_ne!(fp_dev, fp_os16);
+        assert_eq!(
+            ios_clang_target_triple(IosSdk::Device, "15.0"),
+            "arm64-apple-ios15.0"
+        );
+        assert_eq!(
+            ios_clang_target_triple(IosSdk::Simulator, "15.0"),
+            "arm64-apple-ios15.0-simulator"
+        );
     }
 }

@@ -33,7 +33,10 @@
 #include <pthread.h>
 #endif
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
 #include <Security/Security.h>
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -273,7 +276,7 @@ static void load_system_roots(void) {
     while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL)
         mbedtls_x509_crt_parse_der(&s_system_roots, cert->pbCertEncoded, cert->cbCertEncoded);
     CertCloseStore(store, 0);
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
     CFArrayRef anchors = NULL;
     if (SecTrustCopyAnchorCertificates(&anchors) != errSecSuccess || anchors == NULL) return;
     for (CFIndex i = 0; i < CFArrayGetCount(anchors); i++) {
@@ -283,6 +286,8 @@ static void load_system_roots(void) {
         CFRelease(der);
     }
     CFRelease(anchors);
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    // iOS does not expose SecTrustCopyAnchorCertificates; explicit CAs provided by callers are used.
 #else
     static const char *bundles[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
                                     "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem", "/etc/ssl/cert.pem"};
