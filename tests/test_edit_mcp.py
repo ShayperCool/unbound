@@ -280,6 +280,24 @@ def create_test_project(project_dir: Path) -> None:
         lambda x, y: (240, 190, 40, 255) if 4 <= x < 28 and 4 <= y < 28 else (30, 50, 90, 255),
     )
 
+    # Seed a deterministic mono 16-bit PCM WAV clip for audio_import_* and audio_source_* E2E checks.
+    import math
+    import wave
+
+    wav_path = project_dir / "Assets/Audio/Tone.wav"
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    sample_rate = 22050
+    num_frames = int(sample_rate * 0.1)
+    pcm = bytearray()
+    for i in range(num_frames):
+        val = int(16000.0 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate))
+        pcm.extend(struct.pack("<h", val))
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(pcm))
+
     (project_dir / "Assets/Scripts/McpUiButtonHook.cs").write_text(
         """using UnityEngine;
 using UnityEngine.UI;
@@ -563,7 +581,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         tools_list = client.request("tools/list")
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 103, f"Expected 103 tools, got {len(tool_names)}"
+        assert len(tool_names) == 117, f"Expected 117 tools, got {len(tool_names)}"
         for required_superpower in (
             "type_inspect",
             "shader_properties_list",
@@ -593,6 +611,20 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             "packages_list",
             "asmdef_list",
             "asmdef_create",
+            "tags_layers_get",
+            "tags_layers_set",
+            "build_settings_get",
+            "build_settings_set",
+            "quality_settings_get",
+            "quality_settings_set",
+            "player_settings_get",
+            "player_settings_set",
+            "audio_source_get",
+            "audio_source_set",
+            "audio_import_get",
+            "audio_import_set",
+            "scene_validate",
+            "asset_dependencies",
         ):
             assert required_superpower in tool_names, f"Missing tool {required_superpower} from tools/list"
         resources = client.request("resources/list")["resources"]
@@ -1581,13 +1613,189 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         custom_compile = client.call_tool("scripts_compile", {"reload": True, "force": True})
         assert custom_compile["errorCount"] == 0, f"CustomModule asmdef compile failed: {custom_compile}"
 
+        # ── Section 18–20: Project Settings (Tags/Layers/Build/Quality/Player), Audio, Prefab Overrides & Diagnostics ──
+        print("[6d/10] Testing Tags/Layers, Build/Quality/Player Settings, Audio, Prefab Overrides & Scene Validation...")
+        tl_set = client.call_tool(
+            "tags_layers_set",
+            {
+                "tags": {"add": ["Collectible", "Hazard"]},
+                "layers": {"set": [{"index": 10, "name": "Collectibles"}]},
+                "sortingLayers": {"add": ["Background", {"name": "Gameplay", "locked": False}, "UIFront"]},
+            },
+        )
+        assert tl_set["saved"] is True
+        assert "Collectible" in tl_set["tags"]["custom"]
+        assert any(sl["name"] == "Gameplay" for sl in tl_set["sortingLayers"])
+        # Built-in layer protection control
+        bad_layer_err = client.call_tool(
+            "tags_layers_set",
+            {"layers": {"set": [{"index": 5, "name": "Illegal"}]}},
+            expect_error=True,
+        )
+        assert bad_layer_err["code"] == "invalid_argument"
+
+        bs_set = client.call_tool(
+            "build_settings_set",
+            {
+                "scenes": [
+                    {"path": "Assets/Scenes/Main.unity", "enabled": True},
+                    {"path": "Assets/Scenes/Extra.unity", "enabled": True},
+                ]
+            },
+        )
+        assert bs_set["saved"] is True and bs_set["count"] == 2 and bs_set["enabledCount"] == 2
+        bs_get = client.call_tool("build_settings_get")
+        assert bs_get["scenes"][0]["path"] == "Assets/Scenes/Main.unity" and bs_get["scenes"][0]["exists"] is True
+
+        qs_set = client.call_tool(
+            "quality_settings_set",
+            {
+                "currentLevel": "High",
+                "vSyncCount": 0,
+                "shadows": "All",
+                "shadowResolution": "High",
+                "shadowDistance": 95.0,
+                "shadowCascades": 2,
+                "antiAliasing": 4,
+                "pixelLightCount": 4,
+                "anisotropicFiltering": "ForceEnable",
+            },
+        )
+        assert qs_set["saved"] is True and qs_set["currentLevelName"] == "High"
+        assert qs_set["settings"]["antiAliasing"] == 4 and qs_set["settings"]["vSyncCount"] == 0
+        qs_get = client.call_tool("quality_settings_get")
+        assert qs_get["currentLevelName"] == "High" and abs(qs_get["settings"]["shadowDistance"] - 95.0) < 1e-2
+
+        ps_set = client.call_tool(
+            "player_settings_set",
+            {
+                "productName": "UnboundMcpDemo",
+                "companyName": "UnboundTest",
+                "bundleVersion": "1.2.0",
+                "defaultScreenWidth": 1280,
+                "defaultScreenHeight": 720,
+                "runInBackground": True,
+            },
+        )
+        assert ps_set["saved"] is True and ps_set["productName"] == "UnboundMcpDemo"
+        ps_get = client.call_tool("player_settings_get")
+        assert ps_get["bundleVersion"] == "1.2.0"
+
+        # AudioImporter (.meta) + AudioSource authoring, Undo/Redo & YAML persistence
+        audio_imp_before = client.call_tool("audio_import_get", {"path": "Assets/Audio/Tone.wav"})
+        assert audio_imp_before["importerType"] == "UnityEditor.AudioImporter"
+        audio_imp_after = client.call_tool(
+            "audio_import_set",
+            {
+                "path": "Assets/Audio/Tone.wav",
+                "forceToMono": True,
+                "loadInBackground": True,
+                "ambisonic": False,
+                "defaultSampleSettings": {
+                    "loadType": "DecompressOnLoad",
+                    "compressionFormat": "PCM",
+                    "quality": 0.85,
+                    "sampleRateSetting": "PreserveSampleRate",
+                },
+            },
+        )
+        assert audio_imp_after["saved"] is True and audio_imp_after["forceToMono"] is True
+        assert audio_imp_after["defaultSampleSettings"]["compressionFormat"] == "PCM"
+        tone_meta = (project_dir / "Assets/Audio/Tone.wav.meta").read_text(encoding="utf-8")
+        assert "forceToMono: 1" in tone_meta and "loadInBackground: 1" in tone_meta
+
+        sfx_go = client.call_tool("gameobject_create", {"name": "SfxSpeaker", "position": [0, 1, 2]})
+        client.call_tool("component_add", {"gameObjectId": sfx_go["id"], "type": "AudioSource"})
+        sfx_set = client.call_tool(
+            "audio_source_set",
+            {
+                "id": sfx_go["id"],
+                "clip": "Assets/Audio/Tone.wav",
+                "volume": 0.75,
+                "pitch": 1.1,
+                "loop": True,
+                "playOnAwake": False,
+                "mute": False,
+                "spatialBlend": 0.5,
+                "minDistance": 2.0,
+                "maxDistance": 60.0,
+                "rolloffMode": "Linear",
+                "dopplerLevel": 0.5,
+                "priority": 96,
+                "undoGroupName": "SetupSfxSpeaker",
+            },
+        )
+        assert sfx_set["clip"] is not None and sfx_set["clip"]["path"] == "Assets/Audio/Tone.wav"
+        assert sfx_set["clip"]["frequency"] == 22050 and sfx_set["clip"]["channels"] == 1
+        assert sfx_set["clip"]["length"] > 0.05
+        assert abs(sfx_set["volume"] - 0.75) < 1e-3 and sfx_set["rolloffMode"] == "Linear"
+        client.call_tool("undo", {"steps": 1})
+        sfx_undone = client.call_tool("audio_source_get", {"id": sfx_go["id"]})
+        assert abs(sfx_undone["volume"] - 1.0) < 1e-3
+        client.call_tool("redo", {"steps": 1})
+        sfx_redone = client.call_tool("audio_source_get", {"id": sfx_go["id"]})
+        assert abs(sfx_redone["volume"] - 0.75) < 1e-3 and sfx_redone["clip"]["path"] == "Assets/Audio/Tone.wav"
+
+        # Prefab override inspection (prefabAssetGuid + instanceValue vs prefabValue), revert, apply, unpack
+        linked_hero = client.call_tool("scene_find", {"name": "LinkedHeroInst", "matchMode": "exact"})["results"][0]
+        client.call_tool("transform_set", {"id": linked_hero["id"], "localScale": [2.25, 2.25, 2.25]})
+        ov_before = client.call_tool("prefab_overrides_get", {"id": linked_hero["id"]})
+        assert ov_before["hasOverrides"] is True and len(ov_before["prefabAssetGuid"]) == 32
+        scale_mods = [m for m in ov_before["propertyModifications"] if "m_LocalScale.x" in m["propertyPath"]]
+        assert scale_mods and abs(scale_mods[0]["instanceValue"] - 2.25) < 1e-3 and abs(scale_mods[0]["prefabValue"] - 1.5) < 1e-3, (
+            f"Expected m_LocalScale.x override (2.25 vs 1.5), got: {ov_before}"
+        )
+        ov_reverted = client.call_tool("prefab_override_revert", {"id": linked_hero["id"]})
+        assert ov_reverted["reverted"] is True
+        tr_reverted = client.call_tool("transform_get", {"id": linked_hero["id"]})
+        assert abs(tr_reverted["localScale"][0] - 1.5) < 1e-3
+        # Undo revert -> override comes back -> apply to source prefab!
+        client.call_tool("undo", {"steps": 1})
+        ov_applied = client.call_tool("prefab_override_apply", {"id": linked_hero["id"]})
+        assert ov_applied["applied"] is True and ov_applied["saved"] is True
+
+        # Unpack with `completely: true` + Undo control on a fresh temporary prefab instance
+        temp_inst = client.call_tool("prefab_instantiate", {"assetPath": "Assets/Prefabs/Hero.prefab", "name": "TempUnpackHero"})
+        unpacked = client.call_tool("prefab_unpack", {"id": temp_inst["id"], "completely": True})
+        assert unpacked["unpacked"] is True and unpacked["completely"] is True
+        client.call_tool("undo", {"steps": 1})
+        ov_restored_after_undo = client.call_tool("prefab_overrides_get", {"id": temp_inst["id"]})
+        assert ov_restored_after_undo["prefabAssetPath"] == "Assets/Prefabs/Hero.prefab"
+        client.call_tool("gameobject_delete", {"id": temp_inst["id"]})
+
+        # Scene validation: inject intentional defects, verify caught, then fix to 0 issues!
+        bad_val_go = client.call_tool("gameobject_create", {"name": "IntentionalDefectObj", "localScale": [0, 1, 1]})
+        client.call_tool("component_add", {"gameObjectId": bad_val_go["id"], "type": "MeshCollider"})
+        client.call_tool("component_add", {"gameObjectId": bad_val_go["id"], "type": "AudioListener"})
+        val_bad = client.call_tool("scene_validate", {})
+        bad_codes = {i["code"] for i in val_bad["issues"]}
+        assert val_bad["ok"] is False
+        assert "missing_mesh_collider_mesh" in bad_codes
+        assert "invalid_collider_scale" in bad_codes
+        assert "duplicate_audio_listener" in bad_codes
+        client.call_tool("gameobject_delete", {"id": bad_val_go["id"]})
+
         client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
+        val_clean = client.call_tool("scene_validate", {})
+        assert val_clean["errorCount"] == 0, f"Unexpected scene_validate errors: {val_clean}"
+
+        # Asset dependencies & reverse referencers
+        deps_main = client.call_tool("asset_dependencies", {"path": "Assets/Scenes/Main.unity", "recursive": True})
+        dep_paths = {d["path"] for d in deps_main["dependencies"] if d["exists"]}
+        assert "Assets/Audio/Tone.wav" in dep_paths, f"Expected Tone.wav in Main.unity deps: {dep_paths}"
+        tone_refs = client.call_tool(
+            "asset_dependencies",
+            {"path": "Assets/Audio/Tone.wav", "recursive": False, "includeReferencers": True},
+        )
+        assert any(r["path"] == "Assets/Scenes/Main.unity" for r in tone_refs["referencers"]), f"Expected Main.unity in Tone.wav referencers: {tone_refs}"
+
         main_scene_yaml = (project_dir / "Assets/Scenes/Main.unity").read_text(encoding="utf-8")
         assert "m_Fog: 1" in main_scene_yaml and "m_LinearFogEnd: 140" in main_scene_yaml
         assert "m_Tiles:" in main_scene_yaml and "first: {x: 0, y: 1, z: 0}" in main_scene_yaml
         assert "MainUiCanvas" in main_scene_yaml and "ActionButton" in main_scene_yaml
         assert "ParticleSystem:" in main_scene_yaml and "maxNumParticles: 300" in main_scene_yaml
         assert "ParticleSystemRenderer:" in main_scene_yaml and "m_SortingOrder: 4" in main_scene_yaml
+        assert "AudioSource:" in main_scene_yaml and "m_Volume: 0.75" in main_scene_yaml
 
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
         print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")

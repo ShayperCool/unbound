@@ -1800,5 +1800,472 @@ namespace UnityEngine.Tests
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void DedicatedSettingsAudioPrefabGuardsAndValidationToolsWork()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool prevReadOnly = ProjectInfo.ReadOnly;
+            string prevProductName = ProjectInfo.ProductName;
+            string prevCompanyName = ProjectInfo.CompanyName;
+            string prevBundleVersion = ProjectInfo.BundleVersion;
+            var prevTags = Unbound.Runtime.TagManager.Snapshot();
+            var prevLayers = (string[])Unbound.Runtime.TagManager.Layers.Clone();
+            var prevSorting = SortingLayer.s_Layers.ToArray();
+            var prevBuildScenes = EditorBuildSettings.scenes;
+            int prevQualityLevel = QualitySettings.GetQualityLevel();
+            string[] prevQualityNames = QualitySettings.names;
+            var prevQualitySettings = QualitySettings.s_LevelSettings;
+            int prevVsync = QualitySettings.vSyncCount;
+            ShadowQuality prevShadows = QualitySettings.shadows;
+            ShadowResolution prevShadowRes = QualitySettings.shadowResolution;
+            float prevShadowDist = QualitySettings.shadowDistance;
+            int prevShadowCascades = QualitySettings.shadowCascades;
+            int prevAa = QualitySettings.antiAliasing;
+            int prevPixelLights = QualitySettings.pixelLightCount;
+            AnisotropicFiltering prevAniso = QualitySettings.anisotropicFiltering;
+            ColorSpace prevColorSpace = QualitySettings.s_ColorSpace;
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound_mcp_m026_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets", "Scenes"));
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets", "Audio"));
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets", "Materials"));
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets", "Prefabs"));
+                Directory.CreateDirectory(Path.Combine(tempDir, "ProjectSettings"));
+
+                // Seed two scene files + metas, a material, a texture, a prefab, and a WAV file.
+                string sceneAGuid = "11111111111111111111111111111101";
+                string sceneBGuid = "11111111111111111111111111111102";
+                string matGuid = "22222222222222222222222222222201";
+                string texGuid = "33333333333333333333333333333301";
+                string audioGuid = "44444444444444444444444444444401";
+                string missingGuid = "deadbeefdeadbeefdeadbeefdeadbeef";
+
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Scenes", "LevelA.unity"), "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n");
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Scenes", "LevelA.unity.meta"), $"fileFormatVersion: 2\nguid: {sceneAGuid}\nDefaultImporter:\n  userData: \n");
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Scenes", "LevelB.unity"), "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n");
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Scenes", "LevelB.unity.meta"), $"fileFormatVersion: 2\nguid: {sceneBGuid}\nDefaultImporter:\n  userData: \n");
+                File.WriteAllBytes(Path.Combine(tempDir, "Assets", "Materials", "Albedo.png"), new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Materials", "Albedo.png.meta"), $"fileFormatVersion: 2\nguid: {texGuid}\nTextureImporter:\n  userData: \n");
+                File.WriteAllText(
+                    Path.Combine(tempDir, "Assets", "Materials", "Hero.mat"),
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: Hero\n" +
+                    $"  m_SavedProperties:\n    m_TexEnvs:\n    - _MainTex:\n        m_Texture: {{fileID: 2800000, guid: {texGuid}, type: 3}}\n");
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Materials", "Hero.mat.meta"), $"fileFormatVersion: 2\nguid: {matGuid}\nNativeFormatImporter:\n  userData: \n");
+                File.WriteAllText(
+                    Path.Combine(tempDir, "Assets", "Prefabs", "BrokenProp.prefab"),
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n" +
+                    "--- !u!1 &100\nGameObject:\n  m_Name: BrokenProp\n  m_IsActive: 1\n" +
+                    "--- !u!4 &101\nTransform:\n  m_GameObject: {fileID: 100}\n  m_Father: {fileID: 0}\n  m_LocalScale: {x: 0, y: 1, z: 1}\n" +
+                    $"--- !u!23 &102\nMeshRenderer:\n  m_GameObject: {{fileID: 100}}\n  m_Materials:\n  - {{fileID: 2100000, guid: {matGuid}, type: 2}}\n  - {{fileID: 2100000, guid: {missingGuid}, type: 2}}\n" +
+                    $"--- !u!114 &103\nMonoBehaviour:\n  m_GameObject: {{fileID: 100}}\n  m_Script: {{fileID: 11500000, guid: {missingGuid}, type: 3}}\n" +
+                    "--- !u!64 &104\nMeshCollider:\n  m_GameObject: {fileID: 100}\n  m_Mesh: {fileID: 0}\n");
+                File.WriteAllText(Path.Combine(tempDir, "Assets", "Prefabs", "BrokenProp.prefab.meta"), "fileFormatVersion: 2\nguid: 55555555555555555555555555555501\nPrefabImporter:\n  userData: \n");
+                File.WriteAllBytes(Path.Combine(tempDir, "Assets", "Audio", "Ping.wav"), new byte[44]);
+                File.WriteAllText(
+                    Path.Combine(tempDir, "Assets", "Audio", "Ping.wav.meta"),
+                    $"fileFormatVersion: 2\nguid: {audioGuid}\nAudioImporter:\n  externalObjects: {{}}\n  serializedVersion: 8\n" +
+                    "  defaultSettings:\n    serializedVersion: 2\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 1\n    conversionMode: 0\n    preloadAudioData: 1\n" +
+                    "  platformSettingOverrides: {}\n  forceToMono: 0\n  normalize: 1\n  loadInBackground: 0\n  ambisonic: 0\n  3D: 1\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
+
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.ReadOnly = false;
+                SettingsAssets.Reset();
+                AssetDatabase.List(
+                    "[{\"guid\":\"" + sceneAGuid + "\",\"path\":\"Assets/Scenes/LevelA.unity\",\"kind\":\"scene\"}," +
+                    "{\"guid\":\"" + sceneBGuid + "\",\"path\":\"Assets/Scenes/LevelB.unity\",\"kind\":\"scene\"}," +
+                    "{\"guid\":\"" + matGuid + "\",\"path\":\"Assets/Materials/Hero.mat\",\"kind\":\"material\"}," +
+                    "{\"guid\":\"" + texGuid + "\",\"path\":\"Assets/Materials/Albedo.png\",\"kind\":\"texture\"}," +
+                    "{\"guid\":\"" + audioGuid + "\",\"path\":\"Assets/Audio/Ping.wav\",\"kind\":\"audio\"}," +
+                    "{\"guid\":\"55555555555555555555555555555501\",\"path\":\"Assets/Prefabs/BrokenProp.prefab\",\"kind\":\"prefab\"}]");
+                EditorSession.IsPlaying = false;
+                EditorSession.InteractiveEditMode = true;
+                Undo.ClearAll();
+                CleanupOpenScenes();
+
+                // ── 1. tags_layers_get / tags_layers_set ──────────────────────────────────────
+                using var tlSet = Exec("tags_layers_set", new
+                {
+                    tags = new { add = new[] { "Hazard", "Pickup" } },
+                    layers = new
+                    {
+                        set = new object[] { new { index = 8, name = "Hero" }, new { index = 9, name = "Foe" } },
+                        add = new[] { "TriggerZone" },
+                    },
+                    sortingLayers = new
+                    {
+                        add = new object[] { "Background", new { name = "Characters", locked = true }, "Foreground" },
+                    },
+                });
+                Assert.True(tlSet.RootElement.GetProperty("ok").GetBoolean(), tlSet.RootElement.ToString());
+                var tlRes = tlSet.RootElement.GetProperty("result");
+                Assert.True(tlRes.GetProperty("saved").GetBoolean());
+                Assert.Equal(2, tlRes.GetProperty("tags").GetProperty("custom").GetArrayLength());
+                Assert.Equal(4, tlRes.GetProperty("sortingLayers").GetArrayLength());
+
+                // Rename + reorder + remove controls
+                using var tlEdit = Exec("tags_layers_set", new
+                {
+                    tags = new
+                    {
+                        rename = new object[] { new { from = "Hazard", to = "Trap" } },
+                        remove = new[] { "Pickup" },
+                    },
+                    layers = new
+                    {
+                        rename = new object[] { new { from = "Foe", to = "Enemy" } },
+                        remove = new object[] { "TriggerZone" },
+                    },
+                    sortingLayers = new
+                    {
+                        rename = new object[] { new { from = "Characters", to = "Actors" } },
+                        reorder = new[] { "Background", "Default", "Actors", "Foreground" },
+                    },
+                });
+                Assert.True(tlEdit.RootElement.GetProperty("ok").GetBoolean(), tlEdit.RootElement.ToString());
+                string tagMgrYaml = File.ReadAllText(Path.Combine(tempDir, "ProjectSettings", "TagManager.asset"));
+                Assert.Contains("Trap", tagMgrYaml);
+                Assert.DoesNotContain("Pickup", tagMgrYaml);
+                Assert.Contains("Enemy", tagMgrYaml);
+                Assert.Contains("Actors", tagMgrYaml);
+
+                // Built-in protection controls: layer 0..7, built-in tag, and Default sorting layer MUST fail with zero mutation.
+                using var badLayer = Exec("tags_layers_set", new
+                {
+                    layers = new { set = new object[] { new { index = 5, name = "HackedUI" } } },
+                });
+                Assert.False(badLayer.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badLayer.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                using var badTag = Exec("tags_layers_set", new { tags = new { remove = new[] { "Player" } } });
+                Assert.False(badTag.RootElement.GetProperty("ok").GetBoolean());
+
+                using var badSort = Exec("tags_layers_set", new { sortingLayers = new { remove = new[] { "Default" } } });
+                Assert.False(badSort.RootElement.GetProperty("ok").GetBoolean());
+
+                // ── 2. build_settings_get / build_settings_set ────────────────────────────────
+                using var bsSet = Exec("build_settings_set", new
+                {
+                    scenes = new object[]
+                    {
+                        new { path = "Assets/Scenes/LevelA.unity", enabled = true },
+                        new { path = "Assets/Scenes/LevelB.unity", enabled = false },
+                    },
+                });
+                Assert.True(bsSet.RootElement.GetProperty("ok").GetBoolean(), bsSet.RootElement.ToString());
+                var bsRes = bsSet.RootElement.GetProperty("result");
+                Assert.Equal(2, bsRes.GetProperty("count").GetInt32());
+                Assert.Equal(1, bsRes.GetProperty("enabledCount").GetInt32());
+                Assert.Equal(sceneAGuid, bsRes.GetProperty("scenes")[0].GetProperty("guid").GetString());
+
+                using var bsToggle = Exec("build_settings_set", new
+                {
+                    setEnabled = new object[] { new { path = "Assets/Scenes/LevelB.unity", enabled = true } },
+                    reorder = new[] { "Assets/Scenes/LevelB.unity", "Assets/Scenes/LevelA.unity" },
+                });
+                Assert.True(bsToggle.RootElement.GetProperty("ok").GetBoolean(), bsToggle.RootElement.ToString());
+                Assert.Equal("Assets/Scenes/LevelB.unity", bsToggle.RootElement.GetProperty("result").GetProperty("scenes")[0].GetProperty("path").GetString());
+                Assert.Equal(2, bsToggle.RootElement.GetProperty("result").GetProperty("enabledCount").GetInt32());
+                string buildYaml = File.ReadAllText(Path.Combine(tempDir, "ProjectSettings", "EditorBuildSettings.asset"));
+                Assert.Contains("Assets/Scenes/LevelB.unity", buildYaml);
+                Assert.Contains(sceneBGuid, buildYaml);
+
+                // Missing scene rejected when requireExisting=true (default)
+                using var bsMissing = Exec("build_settings_set", new { add = new[] { "Assets/Scenes/DoesNotExist.unity" } });
+                Assert.False(bsMissing.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("not_found", bsMissing.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // ── 3. quality_settings_get / quality_settings_set ────────────────────────────
+                using var qsSet = Exec("quality_settings_set", new
+                {
+                    currentLevel = "High",
+                    vSyncCount = 0,
+                    shadows = "HardOnly",
+                    shadowResolution = "VeryHigh",
+                    shadowDistance = 120.5f,
+                    shadowCascades = 2,
+                    antiAliasing = 4,
+                    pixelLightCount = 6,
+                    anisotropicFiltering = "ForceEnable",
+                });
+                Assert.True(qsSet.RootElement.GetProperty("ok").GetBoolean(), qsSet.RootElement.ToString());
+                var qsRes = qsSet.RootElement.GetProperty("result");
+                Assert.Equal("High", qsRes.GetProperty("currentLevelName").GetString());
+                var qSettings = qsRes.GetProperty("settings");
+                Assert.Equal(0, qSettings.GetProperty("vSyncCount").GetInt32());
+                Assert.Equal("HardOnly", qSettings.GetProperty("shadows").GetString());
+                Assert.Equal("VeryHigh", qSettings.GetProperty("shadowResolution").GetString());
+                Assert.Equal(120.5f, qSettings.GetProperty("shadowDistance").GetSingle(), 2);
+                Assert.Equal(2, qSettings.GetProperty("shadowCascades").GetInt32());
+                Assert.Equal(4, qSettings.GetProperty("antiAliasing").GetInt32());
+                Assert.Equal(6, qSettings.GetProperty("pixelLightCount").GetInt32());
+                Assert.Equal("ForceEnable", qSettings.GetProperty("anisotropicFiltering").GetString());
+                Assert.Equal(0, QualitySettings.vSyncCount);
+                Assert.Equal(4, QualitySettings.antiAliasing);
+                Assert.Equal(6, QualitySettings.pixelLightCount);
+                Assert.Equal(AnisotropicFiltering.ForceEnable, QualitySettings.anisotropicFiltering);
+                string qualityYaml = File.ReadAllText(Path.Combine(tempDir, "ProjectSettings", "QualitySettings.asset"));
+                Assert.Contains("m_CurrentQuality: 3", qualityYaml);
+                Assert.Contains("shadowDistance: 120.5", qualityYaml);
+
+                // Invalid antiAliasing value must reject cleanly without mutating
+                using var qsBad = Exec("quality_settings_set", new { antiAliasing = 3, pixelLightCount = 99 });
+                Assert.False(qsBad.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", qsBad.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.Equal(6, QualitySettings.pixelLightCount);
+
+                // ── 4. player_settings_get / player_settings_set ──────────────────────────────
+                using var psSet = Exec("player_settings_set", new
+                {
+                    productName = "M026TestApp",
+                    companyName = "TestOrg",
+                    bundleVersion = "2.1.0",
+                    defaultScreenWidth = 1280,
+                    defaultScreenHeight = 720,
+                    runInBackground = false,
+                    fullScreenMode = "Windowed",
+                    colorSpace = "Linear",
+                    scriptingDefineSymbols = new[] { "FEATURE_A", "FEATURE_B" },
+                });
+                Assert.True(psSet.RootElement.GetProperty("ok").GetBoolean(), psSet.RootElement.ToString());
+                var psRes = psSet.RootElement.GetProperty("result");
+                Assert.Equal("M026TestApp", psRes.GetProperty("productName").GetString());
+                Assert.Equal("TestOrg", psRes.GetProperty("companyName").GetString());
+                Assert.Equal("2.1.0", psRes.GetProperty("bundleVersion").GetString());
+                Assert.Equal("Linear", psRes.GetProperty("colorSpace").GetString());
+                Assert.False(psRes.GetProperty("runInBackground").GetBoolean());
+
+                // ── 5. audio_source_get / audio_source_set + Undo/Redo + YAML round-trip ──────
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                var audioGo = new GameObject("SfxEmitter");
+                var audioSrc = audioGo.AddComponent<AudioSource>();
+                string audioGoHandle = EditMcpBridge.MakeHandle(audioGo);
+
+                using var asBad = Exec("audio_source_set", new { id = audioGoHandle, volume = 0.5f, priority = 999 });
+                Assert.False(asBad.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", asBad.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.Equal(1f, audioSrc.volume, 3); // Zero partial mutation!
+
+                using var asSet = Exec("audio_source_set", new
+                {
+                    id = audioGoHandle,
+                    volume = 0.65f,
+                    pitch = 1.25f,
+                    loop = true,
+                    playOnAwake = false,
+                    mute = true,
+                    spatialBlend = 0.85f,
+                    minDistance = 2.5f,
+                    maxDistance = 75f,
+                    rolloffMode = "Linear",
+                    dopplerLevel = 0.4f,
+                    priority = 64,
+                    panStereo = -0.25f,
+                    undoGroupName = "ConfigureSfx",
+                });
+                Assert.True(asSet.RootElement.GetProperty("ok").GetBoolean(), asSet.RootElement.ToString());
+                var asRes = asSet.RootElement.GetProperty("result");
+                Assert.Equal(0.65f, asRes.GetProperty("volume").GetSingle(), 3);
+                Assert.Equal(1.25f, asRes.GetProperty("pitch").GetSingle(), 3);
+                Assert.True(asRes.GetProperty("loop").GetBoolean());
+                Assert.False(asRes.GetProperty("playOnAwake").GetBoolean());
+                Assert.True(asRes.GetProperty("mute").GetBoolean());
+                Assert.Equal(0.85f, asRes.GetProperty("spatialBlend").GetSingle(), 3);
+                Assert.Equal("Linear", asRes.GetProperty("rolloffMode").GetString());
+                Assert.Equal(64, asRes.GetProperty("priority").GetInt32());
+
+                using var asUndo = Exec("undo", new { });
+                Assert.True(asUndo.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1f, audioSrc.volume, 3);
+                Assert.False(audioSrc.loop);
+                Assert.Equal(0f, audioSrc.spatialBlend, 3);
+
+                using var asRedo = Exec("redo", new { });
+                Assert.True(asRedo.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(0.65f, audioSrc.volume, 3);
+                Assert.True(audioSrc.loop);
+                Assert.Equal(0.85f, audioSrc.spatialBlend, 3);
+
+                string audioSceneYaml;
+                using (TestRelease.Pin(TestRelease.Measured))
+                    audioSceneYaml = SceneFiles.Write(SceneRegistry.Active);
+                Assert.Contains("AudioSource:", audioSceneYaml);
+                Assert.Contains("m_Volume: 0.65", audioSceneYaml);
+                Assert.Contains("m_Pitch: 1.25", audioSceneYaml);
+                Assert.Contains("Loop: 1", audioSceneYaml);
+                Assert.Contains("rolloffMode: 1", audioSceneYaml);
+                var parsedAudioDoc = UnityYamlText.Parse(audioSceneYaml).First(d => d.ClassId == 82);
+                var reloadedAudioGo = new GameObject("ReloadedAudio");
+                var reloadedAudio = reloadedAudioGo.AddComponent<AudioSource>();
+                reloadedAudio.ReadSerialized(parsedAudioDoc.Body.ToNode(), null);
+                Assert.Equal(0.65f, reloadedAudio.volume, 3);
+                Assert.Equal(1.25f, reloadedAudio.pitch, 3);
+                Assert.True(reloadedAudio.loop);
+                Assert.Equal(0.85f, reloadedAudio.spatialBlend, 3);
+                Assert.Equal(AudioRolloffMode.Linear, reloadedAudio.rolloffMode);
+                Assert.Equal(64, reloadedAudio.priority);
+
+                // ── 6. audio_import_get / audio_import_set ────────────────────────────────────
+                using var aiSet = Exec("audio_import_set", new
+                {
+                    path = "Assets/Audio/Ping.wav",
+                    forceToMono = true,
+                    loadInBackground = true,
+                    ambisonic = false,
+                    defaultSampleSettings = new
+                    {
+                        loadType = "Streaming",
+                        compressionFormat = "PCM",
+                        quality = 0.75f,
+                        sampleRateSetting = "OptimizeSampleRate",
+                    },
+                });
+                Assert.True(aiSet.RootElement.GetProperty("ok").GetBoolean(), aiSet.RootElement.ToString());
+                var aiRes = aiSet.RootElement.GetProperty("result");
+                Assert.True(aiRes.GetProperty("forceToMono").GetBoolean());
+                Assert.True(aiRes.GetProperty("loadInBackground").GetBoolean());
+                Assert.Equal("Streaming", aiRes.GetProperty("defaultSampleSettings").GetProperty("loadType").GetString());
+                Assert.Equal("PCM", aiRes.GetProperty("defaultSampleSettings").GetProperty("compressionFormat").GetString());
+                Assert.Equal("OptimizeSampleRate", aiRes.GetProperty("defaultSampleSettings").GetProperty("sampleRateSetting").GetString());
+                string pingMeta = File.ReadAllText(Path.Combine(tempDir, "Assets", "Audio", "Ping.wav.meta"));
+                Assert.Contains("forceToMono: 1", pingMeta);
+                Assert.Contains("loadInBackground: 1", pingMeta);
+                Assert.Contains("loadType: 2", pingMeta);
+                Assert.Contains("compressionFormat: 0", pingMeta);
+
+                // Conflicting top-level vs nested defaultSampleSettings must fail cleanly
+                using var aiConflict = Exec("audio_import_set", new
+                {
+                    path = "Assets/Audio/Ping.wav",
+                    loadType = "DecompressOnLoad",
+                    defaultSampleSettings = new { loadType = "Streaming" },
+                });
+                Assert.False(aiConflict.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", aiConflict.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // ── 7. ReadOnly & Play-mode guards on every mutating settings/audio/prefab tool ──
+                ProjectInfo.ReadOnly = true;
+                try
+                {
+                    Assert.Equal("invalid_operation", Exec("tags_layers_set", new { tags = new { add = new[] { "RoTag" } } }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_operation", Exec("build_settings_set", new { scenes = Array.Empty<object>() }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_operation", Exec("quality_settings_set", new { vSyncCount = 1 }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_operation", Exec("player_settings_set", new { productName = "Blocked" }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_operation", Exec("audio_import_set", new { path = "Assets/Audio/Ping.wav", forceToMono = false }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_operation", Exec("prefab_override_apply", new { id = audioGoHandle }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                }
+                finally
+                {
+                    ProjectInfo.ReadOnly = false;
+                }
+
+                EditorSession.IsPlaying = true;
+                try
+                {
+                    Assert.Equal("invalid_phase", Exec("tags_layers_set", new { tags = new { add = new[] { "PlayTag" } } }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_phase", Exec("build_settings_set", new { scenes = Array.Empty<object>() }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_phase", Exec("quality_settings_set", new { vSyncCount = 1 }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                    Assert.Equal("invalid_phase", Exec("audio_import_set", new { path = "Assets/Audio/Ping.wav", forceToMono = false }).RootElement.GetProperty("error").GetProperty("code").GetString());
+                }
+                finally
+                {
+                    EditorSession.IsPlaying = false;
+                }
+
+                // ── 8. scene_validate (live scene + standalone broken prefab) ─────────────────
+                CleanupOpenScenes();
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                var cam1 = new GameObject("Cam1");
+                cam1.AddComponent<AudioListener>();
+                var cam2 = new GameObject("Cam2");
+                cam2.AddComponent<AudioListener>();
+                var badColGo = new GameObject("BadCollider");
+                badColGo.transform.localScale = new Vector3(1f, 0f, 1f);
+                badColGo.AddComponent<BoxCollider>();
+                var badMeshColGo = new GameObject("EmptyMeshCol");
+                badMeshColGo.AddComponent<MeshCollider>();
+
+                using var valLive = Exec("scene_validate", new { });
+                Assert.True(valLive.RootElement.GetProperty("ok").GetBoolean());
+                var vl = valLive.RootElement.GetProperty("result");
+                Assert.False(vl.GetProperty("ok").GetBoolean());
+                var codes = vl.GetProperty("issues").EnumerateArray().Select(i => i.GetProperty("code").GetString()).ToHashSet();
+                Assert.Contains("duplicate_audio_listener", codes);
+                Assert.Contains("invalid_collider_scale", codes);
+                Assert.Contains("missing_mesh_collider_mesh", codes);
+                Assert.Contains("scene_unsaved", codes);
+
+                // Validate standalone broken prefab file (missing script, missing asset ref, zero scale collider, missing MeshCollider.sharedMesh)
+                using var valPrefab = Exec("scene_validate", new { assetPath = "Assets/Prefabs/BrokenProp.prefab" });
+                Assert.True(valPrefab.RootElement.GetProperty("ok").GetBoolean());
+                var vp = valPrefab.RootElement.GetProperty("result");
+                Assert.False(vp.GetProperty("ok").GetBoolean());
+                var prefabCodes = vp.GetProperty("issues").EnumerateArray().Select(i => i.GetProperty("code").GetString()).ToHashSet();
+                Assert.Contains("missing_script", prefabCodes);
+                Assert.Contains("missing_asset_reference", prefabCodes);
+                Assert.Contains("missing_mesh_collider_mesh", prefabCodes);
+                Assert.Contains("invalid_collider_scale", prefabCodes);
+
+                // ── 9. asset_dependencies (direct + recursive + missing GUID + referencers) ───
+                using var depsRes = Exec("asset_dependencies", new
+                {
+                    path = "Assets/Prefabs/BrokenProp.prefab",
+                    recursive = true,
+                });
+                Assert.True(depsRes.RootElement.GetProperty("ok").GetBoolean(), depsRes.RootElement.ToString());
+                var dr = depsRes.RootElement.GetProperty("result");
+                var directGuids = dr.GetProperty("directDependencies").EnumerateArray().ToDictionary(e => e.GetProperty("guid").GetString(), e => e.GetProperty("exists").GetBoolean());
+                Assert.True(directGuids[matGuid]);
+                Assert.False(directGuids[missingGuid]);
+                var recGuids = dr.GetProperty("dependencies").EnumerateArray().Select(e => e.GetProperty("guid").GetString()).ToHashSet();
+                Assert.Contains(texGuid, recGuids);
+
+                using var refsRes = Exec("asset_dependencies", new
+                {
+                    path = "Assets/Materials/Hero.mat",
+                    recursive = false,
+                    includeReferencers = true,
+                });
+                Assert.True(refsRes.RootElement.GetProperty("ok").GetBoolean(), refsRes.RootElement.ToString());
+                var refPaths = refsRes.RootElement.GetProperty("result").GetProperty("referencers").EnumerateArray().Select(e => e.GetProperty("path").GetString()).ToList();
+                Assert.Contains("Assets/Prefabs/BrokenProp.prefab", refPaths);
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                Unbound.Runtime.TagManager.RestoreSnapshot(prevTags);
+                Array.Copy(prevLayers, Unbound.Runtime.TagManager.Layers, 32);
+                SortingLayer.s_Layers.Clear();
+                SortingLayer.s_Layers.AddRange(prevSorting);
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ReadOnly = prevReadOnly;
+                ProjectInfo.ProductName = prevProductName;
+                ProjectInfo.CompanyName = prevCompanyName;
+                ProjectInfo.BundleVersion = prevBundleVersion;
+                SettingsAssets.Reset();
+                AssetDatabase.Invalidate();
+                EditorBuildSettings.scenes = prevBuildScenes;
+                QualitySettings.Internal_SetNames(prevQualityNames);
+                QualitySettings.s_LevelSettings = prevQualitySettings;
+                QualitySettings.SetQualityLevel(prevQualityLevel, false);
+                QualitySettings.vSyncCount = prevVsync;
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowResolution = prevShadowRes;
+                QualitySettings.shadowDistance = prevShadowDist;
+                QualitySettings.shadowCascades = prevShadowCascades;
+                QualitySettings.antiAliasing = prevAa;
+                QualitySettings.pixelLightCount = prevPixelLights;
+                QualitySettings.anisotropicFiltering = prevAniso;
+                QualitySettings.s_ColorSpace = prevColorSpace;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }
