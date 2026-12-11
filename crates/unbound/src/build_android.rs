@@ -1862,7 +1862,7 @@ fn stage_android_openssl(
     Ok(())
 }
 
-const ANDROID_PHYSX_CACHE_VERSION: u32 = 1;
+const ANDROID_PHYSX_CACHE_VERSION: u32 = 2;
 
 fn collect_dirs_recursive(dir: &Path, into: &mut Vec<PathBuf>) -> Result<()> {
     into.push(dir.to_path_buf());
@@ -1916,6 +1916,7 @@ struct AndroidPhysxSources {
     physx_sources: Vec<PathBuf>,
     nvcloth_includes: Vec<PathBuf>,
     nvcloth_sources: Vec<PathBuf>,
+    mbedtls_root: PathBuf,
     mbedtls_includes: Vec<PathBuf>,
     mbedtls_sources: Vec<PathBuf>,
     tess_includes: Vec<PathBuf>,
@@ -1995,6 +1996,7 @@ fn gather_android_physx_sources(workspace_root: &Path) -> Result<AndroidPhysxSou
         physx_sources,
         nvcloth_includes,
         nvcloth_sources,
+        mbedtls_root: mbedtls,
         mbedtls_includes,
         mbedtls_sources,
         tess_includes,
@@ -2007,6 +2009,7 @@ fn gather_android_physx_sources(workspace_root: &Path) -> Result<AndroidPhysxSou
 }
 
 fn compute_android_physx_fingerprint(
+    workspace_root: &Path,
     sources: &AndroidPhysxSources,
     abi: AndroidAbi,
     min_sdk: u32,
@@ -2028,7 +2031,13 @@ fn compute_android_physx_fingerprint(
         .chain(sources.headers.iter())
         .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim]);
     for path in all_files {
-        let rel = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let rel = if let Ok(rel) = path.strip_prefix(workspace_root) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else if let Ok(rel) = path.strip_prefix(&sources.mbedtls_root) {
+            format!("mbedtls/{}", rel.to_string_lossy().replace('\\', "/"))
+        } else {
+            path.to_string_lossy().replace('\\', "/")
+        };
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         hasher.update(&(rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
@@ -2082,7 +2091,8 @@ fn stage_android_physx(
         .unwrap_or_else(|_| clangxx.to_string_lossy().into_owned());
 
     let sources = gather_android_physx_sources(workspace_root)?;
-    let fingerprint = compute_android_physx_fingerprint(&sources, abi, api_level, &clang_ver)?;
+    let fingerprint =
+        compute_android_physx_fingerprint(workspace_root, &sources, abi, api_level, &clang_ver)?;
 
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -4378,18 +4388,112 @@ mod tests {
         assert!(sources.cloth_shim.is_file());
         assert!(sources.tls_shim.is_file());
 
-        let fp1 = compute_android_physx_fingerprint(&sources, AndroidAbi::Arm64V8a, 24, "clang-28")
-            .unwrap();
-        let fp2 = compute_android_physx_fingerprint(&sources, AndroidAbi::Arm64V8a, 24, "clang-28")
-            .unwrap();
+        let fp1 = compute_android_physx_fingerprint(
+            &root,
+            &sources,
+            AndroidAbi::Arm64V8a,
+            24,
+            "clang-28",
+        )
+        .unwrap();
+        let fp2 = compute_android_physx_fingerprint(
+            &root,
+            &sources,
+            AndroidAbi::Arm64V8a,
+            24,
+            "clang-28",
+        )
+        .unwrap();
         let fp_x64 =
-            compute_android_physx_fingerprint(&sources, AndroidAbi::X86_64, 24, "clang-28")
+            compute_android_physx_fingerprint(&root, &sources, AndroidAbi::X86_64, 24, "clang-28")
                 .unwrap();
-        let fp_api =
-            compute_android_physx_fingerprint(&sources, AndroidAbi::Arm64V8a, 28, "clang-28")
-                .unwrap();
+        let fp_api = compute_android_physx_fingerprint(
+            &root,
+            &sources,
+            AndroidAbi::Arm64V8a,
+            28,
+            "clang-28",
+        )
+        .unwrap();
         assert_eq!(fp1, fp2);
         assert_ne!(fp1, fp_x64);
         assert_ne!(fp1, fp_api);
+    }
+
+    #[test]
+    fn android_physx_fingerprint_uses_relative_paths_not_basenames() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-android-fp-relpath-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let make_tree = |root: &Path, header_subdir: &str| -> AndroidPhysxSources {
+            let shim_dir = root.join("native");
+            let hdr_dir = shim_dir.join(header_subdir);
+            let mbed_dir = root.join("external_mbedtls");
+            fs::create_dir_all(&hdr_dir).unwrap();
+            fs::create_dir_all(&mbed_dir).unwrap();
+            let hdr = hdr_dir.join("common.h");
+            let mbed_src = mbed_dir.join("aes.c");
+            let physx_shim = shim_dir.join("unbound_physx.cpp");
+            let cloth_shim = shim_dir.join("unbound_cloth.cpp");
+            let tls_shim = shim_dir.join("unbound_tls.c");
+            fs::write(&hdr, b"#define VAL 1\n").unwrap();
+            fs::write(&mbed_src, b"int aes(void) { return 0; }\n").unwrap();
+            fs::write(&physx_shim, b"").unwrap();
+            fs::write(&cloth_shim, b"").unwrap();
+            fs::write(&tls_shim, b"").unwrap();
+            AndroidPhysxSources {
+                physx_includes: vec![],
+                physx_sources: vec![],
+                nvcloth_includes: vec![],
+                nvcloth_sources: vec![],
+                mbedtls_root: mbed_dir,
+                mbedtls_includes: vec![],
+                mbedtls_sources: vec![mbed_src],
+                tess_includes: vec![],
+                tess_sources: vec![],
+                headers: vec![hdr],
+                physx_shim,
+                cloth_shim,
+                tls_shim,
+            }
+        };
+
+        let root_a = base.join("checkout-a");
+        let root_b = base.join("checkout-b");
+        let src_a = make_tree(&root_a, "sub_one");
+        let src_b_same = make_tree(&root_b, "sub_one");
+        let fp_a =
+            compute_android_physx_fingerprint(&root_a, &src_a, AndroidAbi::Arm64V8a, 24, "clang")
+                .unwrap();
+        let fp_b_same = compute_android_physx_fingerprint(
+            &root_b,
+            &src_b_same,
+            AndroidAbi::Arm64V8a,
+            24,
+            "clang",
+        )
+        .unwrap();
+        assert_eq!(
+            fp_a, fp_b_same,
+            "identical relative layouts in different checkouts must share one fingerprint"
+        );
+
+        let root_c = base.join("checkout-c");
+        let src_c_moved = make_tree(&root_c, "sub_two");
+        let fp_c_moved = compute_android_physx_fingerprint(
+            &root_c,
+            &src_c_moved,
+            AndroidAbi::Arm64V8a,
+            24,
+            "clang",
+        )
+        .unwrap();
+        assert_ne!(
+            fp_a, fp_c_moved,
+            "moving a header to a different subdirectory with the same basename must change the fingerprint"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
