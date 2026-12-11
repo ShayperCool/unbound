@@ -3,7 +3,10 @@
 
 use egui::{Color32, CornerRadius, FontId, Margin, Shadow, Stroke, Style, TextStyle, Visuals};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Built-in editor themes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -257,7 +260,7 @@ impl ThemeSpec {
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub preset: Option<ThemePreset>,
-    pub spec: ThemeSpec,
+    pub spec: Arc<ThemeSpec>,
     pub dark_mode: bool,
     pub radius: f32,
     pub bg: Color32,
@@ -357,7 +360,7 @@ impl Theme {
             sem_err_bg,
             sem_ok: c(&spec.sem_ok, &fallback_dark.sem_ok),
             sem_ok_bg,
-            spec,
+            spec: Arc::new(spec),
         }
     }
 
