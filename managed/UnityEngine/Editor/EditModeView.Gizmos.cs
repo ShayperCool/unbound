@@ -59,16 +59,16 @@ namespace Unbound.Runtime
         const float PlaneHandleMax = 0.48f;
         const int RingSegments = 48;
 
-        static readonly Color s_GizmoRed = new Color(1.0f, 0.32f, 0.30f, 1.0f);
-        static readonly Color s_GizmoGreen = new Color(0.38f, 0.90f, 0.40f, 1.0f);
-        static readonly Color s_GizmoBlue = new Color(0.22f, 0.54f, 1.00f, 1.0f);
+        static readonly Color s_GizmoRed = new Color(1.0f, 0.10f, 0.095f, 1.0f);
+        static readonly Color s_GizmoGreen = new Color(0.17f, 0.78f, 0.16f, 1.0f);
+        static readonly Color s_GizmoBlue = new Color(0.075f, 0.34f, 1.0f, 1.0f);
         static readonly Color s_GizmoYellow = new Color(1.0f, 0.92f, 0.15f, 1.0f);
         static readonly Color s_GizmoCenter = new Color(0.86f, 0.86f, 0.90f, 1.0f);
         static readonly Color s_GizmoViewRing = new Color(0.90f, 0.92f, 0.96f, 0.85f);
         static readonly Color s_GizmoRect = new Color(0.32f, 0.78f, 1.0f, 0.95f);
-        static readonly Color s_GizmoPlaneXY = new Color(0.22f, 0.54f, 1.00f, 0.24f);
-        static readonly Color s_GizmoPlaneXZ = new Color(0.38f, 0.90f, 0.40f, 0.24f);
-        static readonly Color s_GizmoPlaneYZ = new Color(1.0f, 0.32f, 0.30f, 0.24f);
+        static readonly Color s_GizmoPlaneXY = new Color(0.075f, 0.34f, 1.0f, 0.24f);
+        static readonly Color s_GizmoPlaneXZ = new Color(0.17f, 0.78f, 0.16f, 0.24f);
+        static readonly Color s_GizmoPlaneYZ = new Color(1.0f, 0.10f, 0.095f, 0.24f);
         static readonly Color s_GizmoPlaneHighlight = new Color(1.0f, 0.92f, 0.15f, 0.58f);
 
         static readonly Quaternion s_RotToX = Quaternion.Euler(0f, 0f, -90f);
@@ -244,8 +244,8 @@ namespace Unbound.Runtime
                 if (!s_Is2DMode)
                     DrawAxisArrow(origin, basis, s_RotToZ, scaleVec, highlighted == GizmoHandle.AxisZ ? s_GizmoYellow : s_GizmoBlue);
 
-                if (highlighted == GizmoHandle.Center)
-                    Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(origin, camera.transform.rotation, scaleVec), s_GizmoYellow, lit: false);
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(origin, camera.transform.rotation, scaleVec * 0.72f),
+                    highlighted == GizmoHandle.Center ? s_GizmoYellow : s_GizmoCenter, lit: false);
                 DrawPlaneHandle(origin, basis, s_PlaneXYRot, scaleVec,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoPlaneHighlight : s_GizmoPlaneXY,
                     highlighted == GizmoHandle.PlaneXY ? s_GizmoYellow : s_GizmoBlue);
@@ -335,14 +335,14 @@ namespace Unbound.Runtime
         {
             var m = Matrix4x4.TRS(origin, basis * axisRot, scaleVec);
             Gizmos.DrawEditorSolidMesh(s_ShaftMesh, m, color, lit: false);
-            Gizmos.DrawEditorSolidMesh(s_ConeMesh, m, color, lit: true);
+            Gizmos.DrawEditorSolidMesh(s_ConeMesh, m, color, lit: false);
         }
 
         static void DrawScaleAxis(Vector3 origin, Quaternion basis, Quaternion axisRot, Vector3 scaleVec, Color color)
         {
             var m = Matrix4x4.TRS(origin, basis * axisRot, scaleVec);
             Gizmos.DrawEditorSolidMesh(s_ShaftMesh, m, color, lit: false);
-            Gizmos.DrawEditorSolidMesh(s_CubeTipMesh, m, color, lit: true);
+            Gizmos.DrawEditorSolidMesh(s_CubeTipMesh, m, color, lit: false);
         }
 
         static void DrawPlaneHandle(Vector3 origin, Quaternion basis, Quaternion planeRot, Vector3 scaleVec, Color fill, Color border)
