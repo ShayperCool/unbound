@@ -15,6 +15,7 @@ namespace UnityEngine
     {
         internal override void WriteSerialized(Unbound.Runtime.UnityYamlWriter.Writer w)
         {
+            w.Bool("m_Enabled", m_Enabled);
             w.Ref("m_TerrainData", m_TerrainData);
             w.Float("m_TreeDistance", m_TreeDistance);
             w.Float("m_TreeBillboardDistance", m_TreeBillboardDistance);
@@ -48,9 +49,21 @@ namespace UnityEngine
     {
         internal override void WriteSerialized(Unbound.Runtime.UnityYamlWriter.Writer w)
         {
-            WriteColliderData(w);
+            w.Ref("m_Material", m_Material);
+            WriteLayerMaskField(w, "m_IncludeLayers", m_IncludeLayers);
+            WriteLayerMaskField(w, "m_ExcludeLayers", m_ExcludeLayers);
+            w.Int("m_LayerOverridePriority", m_LayerOverridePriority);
+            w.Bool("m_ProvidesContacts", m_ProvidesContacts);
+            w.Bool("m_Enabled", m_Enabled);
             w.Ref("m_TerrainData", m_TerrainData);
             w.Bool("m_EnableTreeColliders", m_EnableTreeColliders);
+        }
+
+        static void WriteLayerMaskField(Unbound.Runtime.UnityYamlWriter.Writer w, string key, int bits)
+        {
+            w.Key(key, 1);
+            w.Int("serializedVersion", 2, 2);
+            w.Int("m_Bits", unchecked((uint)bits), 2);
         }
     }
 }
@@ -222,7 +235,7 @@ namespace Unbound.Runtime
 
             float[,] raw = td.GetHeights(x, y, width, height);
             float scaleY = td.size.y;
-            ComputeHeightStats(raw, scaleY, out float minH, out float maxH, out float avgH);
+            ComputeHeightStats(raw, out float minH, out float maxH, out float avgH);
 
             int gridW = Math.Min(width, maxGridSize);
             int gridH = Math.Min(height, maxGridSize);
@@ -280,10 +293,12 @@ namespace Unbound.Runtime
             bool save = GetBool(args, "save") ?? true;
 
             string assetPath = GetTrackedOrDbAssetPath(td);
-            if (save && !string.IsNullOrEmpty(assetPath))
+            bool shouldPersist = save && !string.IsNullOrEmpty(assetPath) && !string.IsNullOrEmpty(ProjectInfo.ProjectPath);
+            if (shouldPersist)
             {
                 RequireWritableProject("terrain_heights_set");
                 EnsureMutableProjectAssetPath(assetPath, "terrain_heights_set");
+                EnsureTerrainDataCanBeSafelySaved(td, assetPath, "terrain_heights_set");
             }
 
             string mode = GetString(args, "mode");
@@ -376,9 +391,16 @@ namespace Unbound.Runtime
                 if (radiusArg <= 0f)
                     throw new McpError("invalid_argument", $"radius must be > 0, got {radiusArg}.");
 
-                float strengthArg = GetFloat(args, "strength") ?? (brushOp == "smooth" ? 0.5f : 0.1f);
+                float? brushValueArg = GetFloat(args, "value");
+                float strengthArg = GetFloat(args, "strength") ?? (brushOp == "smooth" ? 0.5f : (brushOp == "set" && brushValueArg.HasValue ? 1.0f : 0.1f));
                 if (strengthArg < 0f)
                     throw new McpError("invalid_argument", $"strength must be >= 0, got {strengthArg}.");
+                if (brushOp == "set" && brushValueArg.HasValue)
+                {
+                    float checkNorm = worldSpace ? brushValueArg.Value / scaleY : brushValueArg.Value;
+                    if (checkNorm < 0f || checkNorm > 1f)
+                        throw new McpError("invalid_argument", $"Height value ({brushValueArg.Value}) must map into [0, 1] (normalized: {checkNorm}).");
+                }
 
                 string falloff = GetString(args, "falloff", "smooth").ToLowerInvariant();
                 if (falloff != "smooth" && falloff != "linear" && falloff != "hard")
@@ -422,7 +444,13 @@ namespace Unbound.Runtime
 
                 float normStrength = brushOp == "smooth"
                     ? Mathf.Clamp01(strengthArg)
-                    : (worldSpace ? strengthArg / scaleY : strengthArg);
+                    : (brushOp == "set" && brushValueArg.HasValue)
+                        ? Mathf.Clamp01(strengthArg)
+                        : (worldSpace ? strengthArg / scaleY : strengthArg);
+                float setTargetNorm = brushValueArg.HasValue
+                    ? Mathf.Clamp01(worldSpace ? brushValueArg.Value / scaleY : brushValueArg.Value)
+                    : Mathf.Clamp01(normStrength);
+                float setOpacity = brushValueArg.HasValue ? Mathf.Clamp01(strengthArg) : 1f;
 
                 float[,] fullForSmooth = brushOp == "smooth" ? td.GetHeights(0, 0, res, res) : null;
 
@@ -450,8 +478,7 @@ namespace Unbound.Runtime
                         }
                         else if (brushOp == "set")
                         {
-                            float target = Mathf.Clamp01(normStrength);
-                            next = Mathf.Lerp(cur, target, w);
+                            next = Mathf.Lerp(cur, setTargetNorm, w * setOpacity);
                         }
                         else if (brushOp == "smooth")
                         {
@@ -481,15 +508,18 @@ namespace Unbound.Runtime
 
             float[,] beforeCopy = (float[,])beforePatch.Clone();
             float[,] afterCopy = (float[,])afterPatch.Clone();
-            bool shouldPersist = save && !string.IsNullOrEmpty(assetPath) && !string.IsNullOrEmpty(ProjectInfo.ProjectPath);
+            string tdFullPath = shouldPersist ? ResolveProjectFullPath(assetPath) : null;
+            byte[] beforeFileBytes = (shouldPersist && File.Exists(tdFullPath)) ? File.ReadAllBytes(tdFullPath) : null;
 
             int undoGroup = BeginToolUndo(args, $"Edit Terrain Heights ({mode})");
             td.SetHeights(modX, modY, afterCopy);
             EditorUtility.SetDirty(td);
+            byte[] afterFileBytes = null;
             if (shouldPersist)
             {
                 PersistTerrainDataAsset(td, assetPath);
                 EditorUtility.ClearDirty(td);
+                if (File.Exists(tdFullPath)) afterFileBytes = File.ReadAllBytes(tdFullPath);
             }
 
             string opName = EffectiveUndoName(args, $"Edit Terrain Heights ({mode})");
@@ -499,29 +529,37 @@ namespace Unbound.Runtime
                 {
                     if (td == null || td.m_Destroyed) return;
                     td.SetHeights(modX, modY, beforeCopy);
-                    EditorUtility.SetDirty(td);
                     if (shouldPersist)
                     {
-                        PersistTerrainDataAsset(td, assetPath);
+                        if (beforeFileBytes != null) RestoreFileBytesAndImport(assetPath, tdFullPath, beforeFileBytes);
+                        else PersistTerrainDataAsset(td, assetPath);
                         EditorUtility.ClearDirty(td);
+                    }
+                    else
+                    {
+                        EditorUtility.SetDirty(td);
                     }
                 },
                 () =>
                 {
                     if (td == null || td.m_Destroyed) return;
                     td.SetHeights(modX, modY, afterCopy);
-                    EditorUtility.SetDirty(td);
                     if (shouldPersist)
                     {
-                        PersistTerrainDataAsset(td, assetPath);
+                        if (afterFileBytes != null) RestoreFileBytesAndImport(assetPath, tdFullPath, afterFileBytes);
+                        else PersistTerrainDataAsset(td, assetPath);
                         EditorUtility.ClearDirty(td);
+                    }
+                    else
+                    {
+                        EditorUtility.SetDirty(td);
                     }
                 });
             EndToolUndo(undoGroup);
             MarkObjectSceneDirty(terrain);
 
             float[,] fullAfter = td.GetHeights(0, 0, res, res);
-            ComputeHeightStats(fullAfter, td.size.y, out float minH, out float maxH, out float avgH);
+            ComputeHeightStats(fullAfter, out float minH, out float maxH, out float avgH);
 
             return new JsonObject
             {
@@ -592,7 +630,7 @@ namespace Unbound.Runtime
             List<ParsedTerrainLayerSpec> parsedLayers = null;
             if (hasLayersArg)
             {
-                if (hasProjectDir)
+                if (save && hasProjectDir)
                     RequireWritableProject("terrain_layers_set");
                 parsedLayers = new List<ParsedTerrainLayerSpec>();
                 int idx = 0;
@@ -691,15 +729,20 @@ namespace Unbound.Runtime
                 }
             }
 
-            if (save && !string.IsNullOrEmpty(tdAssetPath))
+            bool shouldPersist = save && !string.IsNullOrEmpty(tdAssetPath) && hasProjectDir;
+            if (shouldPersist)
             {
                 RequireWritableProject("terrain_layers_set");
                 EnsureMutableProjectAssetPath(tdAssetPath, "terrain_layers_set");
+                EnsureTerrainDataCanBeSafelySaved(td, tdAssetPath, "terrain_layers_set");
             }
 
-            // Capture Undo snapshot BEFORE modifying TerrainData layers or alphamaps.
+            // Capture Undo snapshot BEFORE modifying TerrainData layers, existing TerrainLayer assets, or alphamaps.
             var beforeLayers = td.terrainLayers;
             float[,,] beforeAlpha = beforeLayers.Length > 0 ? td.GetAlphamaps(0, 0, alphaW, alphaH) : null;
+            string tdFullPath = shouldPersist ? ResolveProjectFullPath(tdAssetPath) : null;
+            byte[] beforeTdBytes = (shouldPersist && File.Exists(tdFullPath)) ? File.ReadAllBytes(tdFullPath) : null;
+            var layerUndoRecords = new List<TerrainLayerUndoRecord>();
 
             TerrainLayer[] newLayers = null;
             if (parsedLayers != null)
@@ -713,7 +756,16 @@ namespace Unbound.Runtime
                         layer = AssetDatabase.LoadAssetAtPath<TerrainLayer>(spec.AssetPath);
 
                     bool createdNew = layer == null;
-                    if (layer == null)
+                    TerrainLayerState beforeLayerState = default;
+                    byte[] beforeLayerFileBytes = null;
+                    string layerFullPath = hasProjectDir ? ResolveProjectFullPath(spec.AssetPath) : null;
+                    if (!createdNew)
+                    {
+                        beforeLayerState = CaptureTerrainLayerState(layer);
+                        if (save && hasProjectDir && File.Exists(layerFullPath))
+                            beforeLayerFileBytes = File.ReadAllBytes(layerFullPath);
+                    }
+                    else
                     {
                         layer = new TerrainLayer
                         {
@@ -732,9 +784,11 @@ namespace Unbound.Runtime
                     if (spec.Smoothness.HasValue) { layer.smoothness = spec.Smoothness.Value; modifiedLayer = true; }
                     if (spec.NormalScale.HasValue) { layer.normalScale = spec.NormalScale.Value; modifiedLayer = true; }
 
-                    if (hasProjectDir && modifiedLayer)
+                    bool persistedLayer = false;
+                    if (save && hasProjectDir && modifiedLayer)
                     {
                         string layerGuid = PersistTerrainLayerAsset(layer, spec.AssetPath);
+                        persistedLayer = true;
                         if (Native.IsReady)
                         {
                             var loadedLayer = AssetDatabase.LoadAssetAtPath<TerrainLayer>(spec.AssetPath);
@@ -750,6 +804,21 @@ namespace Unbound.Runtime
                             EditorUtility.ClearDirty(layer);
                         }
                         s_TrackedTerrainAssetPaths[layer.GetInstanceID()] = spec.AssetPath;
+                    }
+
+                    if (!createdNew && modifiedLayer)
+                    {
+                        layerUndoRecords.Add(new TerrainLayerUndoRecord
+                        {
+                            Layer = layer,
+                            AssetPath = spec.AssetPath,
+                            FullPath = layerFullPath,
+                            Before = beforeLayerState,
+                            After = CaptureTerrainLayerState(layer),
+                            BeforeFileBytes = beforeLayerFileBytes,
+                            AfterFileBytes = (persistedLayer && File.Exists(layerFullPath)) ? File.ReadAllBytes(layerFullPath) : null,
+                            Persisted = persistedLayer,
+                        });
                     }
 
                     newLayers[i] = layer;
@@ -775,13 +844,14 @@ namespace Unbound.Runtime
 
             var afterLayers = td.terrainLayers;
             float[,,] afterAlpha = afterLayers.Length > 0 ? td.GetAlphamaps(0, 0, alphaW, alphaH) : null;
-            bool shouldPersist = save && !string.IsNullOrEmpty(tdAssetPath) && hasProjectDir;
 
             EditorUtility.SetDirty(td);
+            byte[] afterTdBytes = null;
             if (shouldPersist)
             {
                 PersistTerrainDataAsset(td, tdAssetPath);
                 EditorUtility.ClearDirty(td);
+                if (File.Exists(tdFullPath)) afterTdBytes = File.ReadAllBytes(tdFullPath);
             }
 
             string opName = EffectiveUndoName(args, $"Edit Terrain Layers {terrain.gameObject?.name}");
@@ -789,28 +859,50 @@ namespace Unbound.Runtime
                 opName,
                 () =>
                 {
+                    foreach (var rec in layerUndoRecords)
+                    {
+                        if (rec.Layer != null && !rec.Layer.m_Destroyed)
+                            ApplyTerrainLayerState(rec.Layer, rec.Before);
+                        if (rec.Persisted && rec.BeforeFileBytes != null)
+                            RestoreFileBytesAndImport(rec.AssetPath, rec.FullPath, rec.BeforeFileBytes);
+                    }
                     if (td == null || td.m_Destroyed) return;
                     td.terrainLayers = beforeLayers;
                     if (beforeAlpha != null && beforeLayers.Length > 0)
                         td.SetAlphamaps(0, 0, beforeAlpha);
-                    EditorUtility.SetDirty(td);
                     if (shouldPersist)
                     {
-                        PersistTerrainDataAsset(td, tdAssetPath);
+                        if (beforeTdBytes != null) RestoreFileBytesAndImport(tdAssetPath, tdFullPath, beforeTdBytes);
+                        else PersistTerrainDataAsset(td, tdAssetPath);
                         EditorUtility.ClearDirty(td);
+                    }
+                    else
+                    {
+                        EditorUtility.SetDirty(td);
                     }
                 },
                 () =>
                 {
+                    foreach (var rec in layerUndoRecords)
+                    {
+                        if (rec.Layer != null && !rec.Layer.m_Destroyed)
+                            ApplyTerrainLayerState(rec.Layer, rec.After);
+                        if (rec.Persisted && rec.AfterFileBytes != null)
+                            RestoreFileBytesAndImport(rec.AssetPath, rec.FullPath, rec.AfterFileBytes);
+                    }
                     if (td == null || td.m_Destroyed) return;
                     td.terrainLayers = afterLayers;
                     if (afterAlpha != null && afterLayers.Length > 0)
                         td.SetAlphamaps(0, 0, afterAlpha);
-                    EditorUtility.SetDirty(td);
                     if (shouldPersist)
                     {
-                        PersistTerrainDataAsset(td, tdAssetPath);
+                        if (afterTdBytes != null) RestoreFileBytesAndImport(tdAssetPath, tdFullPath, afterTdBytes);
+                        else PersistTerrainDataAsset(td, tdAssetPath);
                         EditorUtility.ClearDirty(td);
+                    }
+                    else
+                    {
+                        EditorUtility.SetDirty(td);
                     }
                 });
             EndToolUndo(undoGroup);
@@ -895,7 +987,75 @@ namespace Unbound.Runtime
             };
         }
 
-        static void ComputeHeightStats(float[,] heights, float scaleY, out float min, out float max, out float avg)
+        struct TerrainLayerState
+        {
+            internal Texture2D Diffuse, Normal, Mask;
+            internal Vector2 TileSize, TileOffset;
+            internal float Metallic, Smoothness, NormalScale;
+        }
+
+        sealed class TerrainLayerUndoRecord
+        {
+            internal TerrainLayer Layer;
+            internal string AssetPath;
+            internal string FullPath;
+            internal TerrainLayerState Before;
+            internal TerrainLayerState After;
+            internal byte[] BeforeFileBytes;
+            internal byte[] AfterFileBytes;
+            internal bool Persisted;
+        }
+
+        static TerrainLayerState CaptureTerrainLayerState(TerrainLayer l) => new TerrainLayerState
+        {
+            Diffuse = l.diffuseTexture,
+            Normal = l.normalMapTexture,
+            Mask = l.maskMapTexture,
+            TileSize = l.tileSize,
+            TileOffset = l.tileOffset,
+            Metallic = l.metallic,
+            Smoothness = l.smoothness,
+            NormalScale = l.normalScale,
+        };
+
+        static void ApplyTerrainLayerState(TerrainLayer l, TerrainLayerState s)
+        {
+            l.diffuseTexture = s.Diffuse;
+            l.normalMapTexture = s.Normal;
+            l.maskMapTexture = s.Mask;
+            l.tileSize = s.TileSize;
+            l.tileOffset = s.TileOffset;
+            l.metallic = s.Metallic;
+            l.smoothness = s.Smoothness;
+            l.normalScale = s.NormalScale;
+        }
+
+        static void EnsureTerrainDataCanBeSafelySaved(TerrainData td, string assetPath, string toolName)
+        {
+            if (td.HasHoles)
+                throw new McpError("invalid_operation", $"{toolName}: cannot overwrite TerrainData '{assetPath}' because it contains terrain holes, which are not yet preserved on YAML rewrite. Pass save: false for in-memory edits.");
+            if (td.treeInstanceCount > 0 || (td.treePrototypes != null && td.treePrototypes.Length > 0))
+                throw new McpError("invalid_operation", $"{toolName}: cannot overwrite TerrainData '{assetPath}' because it contains trees or tree prototypes, which are not yet preserved on YAML rewrite. Pass save: false for in-memory edits.");
+            if ((td.detailPrototypes != null && td.detailPrototypes.Length > 0) || td.detailResolution > 0)
+                throw new McpError("invalid_operation", $"{toolName}: cannot overwrite TerrainData '{assetPath}' because it contains detail layers/prototypes, which are not yet preserved on YAML rewrite. Pass save: false for in-memory edits.");
+
+            string fullPath = ResolveProjectFullPath(assetPath);
+            if (File.Exists(fullPath) && !IsYamlHeaderOrBomFile(fullPath))
+                throw new McpError("invalid_operation", $"{toolName}: cannot overwrite binary TerrainData '{assetPath}' with YAML. Pass save: false for in-memory edits or create a YAML TerrainData via terrain_create.");
+        }
+
+        static void RestoreFileBytesAndImport(string assetPath, string fullPath, byte[] bytes)
+        {
+            if (string.IsNullOrEmpty(fullPath) || bytes == null) return;
+            try
+            {
+                File.WriteAllBytes(fullPath, bytes);
+                AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
+            }
+            catch { }
+        }
+
+        static void ComputeHeightStats(float[,] heights, out float min, out float max, out float avg)
         {
             int h = heights.GetLength(0);
             int w = heights.GetLength(1);
@@ -1162,7 +1322,7 @@ namespace Unbound.Runtime
             sb.Append("    m_PatchCount: 0\n");
             sb.Append("    m_PatchSamples: ").Append(td.detailResolutionPerPatch > 0 ? td.detailResolutionPerPatch : 32).Append('\n');
             sb.Append("    m_RandomRotations: []\n");
-            sb.Append("    m_WavingGrassTint: {r: ").Append(FmtFloat(td.wavingGrassTint.r)).Append(", g: ").Append(FmtFloat(td.wavingGrassTint.g)).Append(", b: ").Append(FmtFloat(td.wavingGrassTint.b)).Append(", a: ").Append(FmtFloat(td.wavingGrassTint.a)).Append("}\n");
+            sb.Append("    WavingGrassTint: {r: ").Append(FmtFloat(td.wavingGrassTint.r)).Append(", g: ").Append(FmtFloat(td.wavingGrassTint.g)).Append(", b: ").Append(FmtFloat(td.wavingGrassTint.b)).Append(", a: ").Append(FmtFloat(td.wavingGrassTint.a)).Append("}\n");
             sb.Append("    m_WavingGrassStrength: ").Append(FmtFloat(td.wavingGrassStrength)).Append('\n');
             sb.Append("    m_WavingGrassAmount: ").Append(FmtFloat(td.wavingGrassAmount)).Append('\n');
             sb.Append("    m_WavingGrassSpeed: ").Append(FmtFloat(td.wavingGrassSpeed)).Append('\n');
@@ -1237,21 +1397,30 @@ namespace Unbound.Runtime
         static string FormatExternalAssetRef(Object asset, long defaultFileId)
         {
             if (asset == null) return "{fileID: 0}";
+            string path = GetTrackedOrDbAssetPath(asset);
+            int defaultType = IsImportedExternalAsset(asset, path) ? 3 : 2;
             if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(asset, out string guid, out long localId)
                 && !string.IsNullOrEmpty(guid))
             {
                 long fid = localId != 0 ? localId : defaultFileId;
-                int refType = guid.StartsWith("0000000000000000", StringComparison.Ordinal) ? 0 : 2;
+                int refType = guid.StartsWith("0000000000000000", StringComparison.Ordinal) ? 0 : defaultType;
                 return $"{{fileID: {fid}, guid: {guid}, type: {refType}}}";
             }
-            string path = GetTrackedOrDbAssetPath(asset);
             if (!string.IsNullOrEmpty(path))
             {
                 string diskGuid = ResolveAssetGuidOrDiskMeta(path);
                 if (!string.IsNullOrEmpty(diskGuid))
-                    return $"{{fileID: {defaultFileId}, guid: {diskGuid}, type: 2}}";
+                    return $"{{fileID: {defaultFileId}, guid: {diskGuid}, type: {defaultType}}}";
             }
             return "{fileID: 0}";
+        }
+
+        static bool IsImportedExternalAsset(Object asset, string path)
+        {
+            if (asset is Texture || asset is Sprite || asset is AudioClip) return true;
+            if (string.IsNullOrEmpty(path)) return false;
+            string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+            return ext is ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" or ".hdr" or ".tif" or ".tiff" or ".bmp" or ".gif" or ".webp" or ".fbx" or ".obj" or ".prefab";
         }
 
         static string EnsureNativeFormatMetaAndImport(string assetPath, string fullPath, long mainObjectFileId)
