@@ -311,10 +311,12 @@ namespace Unbound.Runtime
             void Indent(int level) => m_Out.Append(' ', level * 2);
 
             // Typed fields of native objects, at the document's top level unless a level is given.
+            internal void Raw(string key, string raw, int level = 1) => Line(level, key, raw);
             internal void Float(string key, float value, int level = 1) => Line(level, key, F(value));
             internal void Int(string key, long value, int level = 1) => Line(level, key, value.ToString(CultureInfo.InvariantCulture));
             internal void Bool(string key, bool value, int level = 1) => Line(level, key, value ? "1" : "0");
             internal void Vector3(string key, Vector3 value, int level = 1) => Line(level, key, Flow(value, typeof(Vector3), Shape.Vector3));
+            internal void Vector3Int(string key, Vector3Int value, int level = 1) => Line(level, key, Flow(value, typeof(Vector3Int), Shape.Vector3Int));
             internal void Quaternion(string key, Quaternion value, int level = 1) => Line(level, key, Flow(value, typeof(Quaternion), Shape.Quaternion));
             internal void Vector2(string key, Vector2 value, int level = 1) => Line(level, key, Flow(value, typeof(Vector2), Shape.Vector2));
             internal void Color(string key, Color value, int level = 1) => Line(level, key, Flow(value, typeof(Color), Shape.Color));
@@ -412,13 +414,22 @@ namespace Unbound.Runtime
                 Line(1, "m_PrefabAsset", "{fileID: 0}");
             }
 
+            internal string MonoScriptReference(Type type)
+            {
+                var script = MonoScript.FromType(type);
+                if (script != null) return Reference(script);
+                if (EngineScripts.ScriptOf(type) is { } builtin)
+                    return $"{{fileID: {builtin.FileId}, guid: {builtin.Guid}, type: 0}}";
+                return "{fileID: 0}";
+            }
+
             internal void Header(Object o)
             {
                 ObjectHeader(o);
                 Line(1, "m_GameObject", o is Component c ? Reference(c.gameObject) : "{fileID: 0}");
                 Line(1, "m_Enabled", o is Behaviour b && !b.enabled ? "0" : "1");
                 Line(1, "m_EditorHideFlags", "0");
-                Line(1, "m_Script", Reference(MonoScript.FromType(o.GetType())));
+                Line(1, "m_Script", MonoScriptReference(o.GetType()));
                 // A component's document names nothing (its GameObject has the name).
                 String("m_Name", o is Component ? "" : o.name);
                 Line(1, "m_EditorClassIdentifier", "");

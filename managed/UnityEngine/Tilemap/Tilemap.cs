@@ -1543,6 +1543,172 @@ namespace UnityEngine.Tilemaps
             m_ShapeVersion++;
         }
 
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_Enabled", m_Enabled);
+
+            var tileAssets = new List<TileBase>();
+            var tileAssetRefs = new List<int>();
+            var tileAssetIdx = new Dictionary<TileBase, int>(ReferenceEqualityComparer.Instance);
+
+            var sprites = new List<Sprite>();
+            var spriteRefs = new List<int>();
+            var spriteIdx = new Dictionary<Sprite, int>(ReferenceEqualityComparer.Instance);
+
+            var matrices = new List<Matrix4x4>();
+            var matrixRefs = new List<int>();
+            var matrixIdx = new Dictionary<Matrix4x4, int>();
+
+            var colors = new List<Color>();
+            var colorRefs = new List<int>();
+            var colorIdx = new Dictionary<Color, int>();
+
+            var objects = new List<GameObject>();
+            var objectRefs = new List<int>();
+            var objectIdx = new Dictionary<GameObject, int>(ReferenceEqualityComparer.Instance);
+
+            int AddRef<T>(T value, List<T> list, List<int> counts, Dictionary<T, int> map)
+            {
+                if (value == null) return 65535;
+                if (map.TryGetValue(value, out int existing))
+                {
+                    counts[existing]++;
+                    return existing;
+                }
+                int idx = list.Count;
+                list.Add(value);
+                counts.Add(1);
+                map[value] = idx;
+                return idx;
+            }
+
+            int AddVal<T>(T value, List<T> list, List<int> counts, Dictionary<T, int> map) where T : struct
+            {
+                if (map.TryGetValue(value, out int existing))
+                {
+                    counts[existing]++;
+                    return existing;
+                }
+                int idx = list.Count;
+                list.Add(value);
+                counts.Add(1);
+                map[value] = idx;
+                return idx;
+            }
+
+            var serializedCells = new List<(Vector3Int Pos, int TileI, int SpriteI, int MatrixI, int ColorI, int ObjI, long AllFlags, Cell Cell)>(m_Cells.Count);
+            var animatedCells = new List<(Vector3Int Pos, Cell Cell)>();
+
+            foreach (var pair in m_Cells)
+            {
+                var cell = pair.Value;
+                if (cell == null || cell.Tile == null) continue;
+                int ti = AddRef(cell.Tile, tileAssets, tileAssetRefs, tileAssetIdx);
+                int si = AddRef(cell.Sprite, sprites, spriteRefs, spriteIdx);
+                int mi = AddVal(cell.Transform, matrices, matrixRefs, matrixIdx);
+                int ci = AddVal(cell.Color, colors, colorRefs, colorIdx);
+                int oi = AddRef(cell.ObjectToInstantiate, objects, objectRefs, objectIdx);
+                long allFlags = (((long)cell.Collider & 3L) << 30) | ((long)cell.Flags & 0xffL);
+                serializedCells.Add((pair.Key, ti, si, mi, ci, oi, allFlags, cell));
+                if (cell.Frames != null && cell.Frames.Length > 0)
+                    animatedCells.Add((pair.Key, cell));
+            }
+
+            if (serializedCells.Count == 0)
+            {
+                w.Raw("m_Tiles", "{}");
+            }
+            else
+            {
+                w.Key("m_Tiles", 1);
+                for (int i = 0; i < serializedCells.Count; i++)
+                {
+                    var c = serializedCells[i];
+                    w.Item("first", $"{{x: {c.Pos.x}, y: {c.Pos.y}, z: {c.Pos.z}}}", 1);
+                    w.Key("second", 2);
+                    w.Int("serializedVersion", 2, 3);
+                    w.Int("m_TileIndex", c.TileI, 3);
+                    w.Int("m_TileSpriteIndex", c.SpriteI, 3);
+                    w.Int("m_TileMatrixIndex", c.MatrixI, 3);
+                    w.Int("m_TileColorIndex", c.ColorI, 3);
+                    w.Int("m_TileObjectToInstantiateIndex", c.ObjI, 3);
+                    w.Int("dummyAlignment", 0, 3);
+                    w.Int("m_AllTileFlags", c.AllFlags, 3);
+                }
+            }
+
+            if (animatedCells.Count == 0)
+            {
+                w.Raw("m_AnimatedTiles", "{}");
+            }
+            else
+            {
+                w.Key("m_AnimatedTiles", 1);
+                for (int i = 0; i < animatedCells.Count; i++)
+                {
+                    var (pos, cell) = animatedCells[i];
+                    w.Item("first", $"{{x: {pos.x}, y: {pos.y}, z: {pos.z}}}", 1);
+                    w.Key("second", 2);
+                    w.RefList("m_AnimatedSprites", cell.Frames, 3);
+                    w.Float("m_AnimationSpeed", cell.AnimationSpeed, 3);
+                    w.Float("m_AnimationTimeOffset", cell.AnimationStartTime, 3);
+                    w.Int("m_Flags", (int)cell.AnimationFlags, 3);
+                }
+            }
+
+            void WriteRefArray<T>(string key, List<T> items, List<int> counts) where T : Object
+            {
+                if (items.Count == 0) { w.Raw(key, "[]"); return; }
+                w.Key(key, 1);
+                for (int i = 0; i < items.Count; i++)
+                {
+                    w.Item("m_RefCount", counts[i].ToString(System.Globalization.CultureInfo.InvariantCulture), 1);
+                    w.Ref("m_Data", items[i], 2);
+                }
+            }
+
+            WriteRefArray("m_TileAssetArray", tileAssets, tileAssetRefs);
+            WriteRefArray("m_TileSpriteArray", sprites, spriteRefs);
+
+            if (matrices.Count == 0)
+            {
+                w.Raw("m_TileMatrixArray", "[]");
+            }
+            else
+            {
+                w.Key("m_TileMatrixArray", 1);
+                for (int i = 0; i < matrices.Count; i++)
+                {
+                    w.Item("m_RefCount", matrixRefs[i].ToString(System.Globalization.CultureInfo.InvariantCulture), 1);
+                    w.Matrix("m_Data", matrices[i], 2);
+                }
+            }
+
+            if (colors.Count == 0)
+            {
+                w.Raw("m_TileColorArray", "[]");
+            }
+            else
+            {
+                w.Key("m_TileColorArray", 1);
+                for (int i = 0; i < colors.Count; i++)
+                {
+                    w.Item("m_RefCount", colorRefs[i].ToString(System.Globalization.CultureInfo.InvariantCulture), 1);
+                    w.Color("m_Data", colors[i], 2);
+                }
+            }
+
+            WriteRefArray("m_TileObjectToInstantiateArray", objects, objectRefs);
+
+            w.Float("m_AnimationFrameRate", m_AnimationFrameRate);
+            w.Color("m_Color", m_Color);
+            w.Vector3Int("m_Origin", m_Origin);
+            w.Vector3Int("m_Size", m_Size);
+            w.Vector3("m_TileAnchor", m_TileAnchor);
+            w.Int("m_TileOrientation", (int)m_Orientation);
+            w.Matrix("m_TileOrientationMatrix", m_OrientationMatrix);
+        }
+
         internal static Matrix4x4 ReadMatrix(YNode n)
         {
             if (n == null) return Matrix4x4.identity;

@@ -401,6 +401,14 @@ namespace UnityEngine.Tilemaps
             m_UseDelaunayMesh = body.Bool("m_UseDelaunayMesh");
         }
 
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            WriteColliderData(w);
+            w.Int("m_MaximumTileChangeCount", m_MaximumTileChangeCount);
+            w.Float("m_ExtrusionFactor", m_ExtrusionFactor);
+            w.Bool("m_UseDelaunayMesh", m_UseDelaunayMesh);
+        }
+
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (TilemapCollider2D)source;

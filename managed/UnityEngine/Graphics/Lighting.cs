@@ -602,6 +602,7 @@ namespace UnityEngine
             var sun = PeekNamedSun(
                 saved != null ? (Light)saved[s_IdxSun] : s_Sun,
                 saved != null ? ((ObjectRef, IReferenceResolver)?)saved[s_IdxPendingSun] : s_PendingSun);
+            ser.FeedObj(sun);
 
             var extra = Digest128.Create();
             extra.FeedInt(customProbe.HasValue ? 1 : 0);
@@ -611,7 +612,6 @@ namespace UnityEngine
             if (envProbe is { } esh)
                 for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) extra.FeedFloat(esh[k / 9, k % 9]);
             extra.FeedInt(ambientSkybox != (skybox != null) ? 1 : 0);
-            extra.FeedObj(sun);
 
             return (ser.Finish(), extra.Finish());
         }
@@ -739,9 +739,46 @@ namespace UnityEngine
         /// holds them as they are now).</summary>
         internal static bool InEffectFor(SceneData scene) => scene != null && s_SettingsScene == scene;
 
+        /// <summary>Ensures the active scene owns the current RenderSettings state so edits made
+        /// to a newly created scene (not loaded from disk) are written when the scene saves.</summary>
+        internal static void BindToScene(SceneData scene)
+        {
+            if (scene == null) return;
+            if (s_SettingsScene == scene && s_SceneSettings.ContainsKey(scene)) return;
+            if (s_SettingsScene != null && s_SettingsScene != scene && s_SceneSettings.TryGetValue(s_SettingsScene, out var prev))
+            {
+                if (s_SettingsScene.IsLoaded)
+                    prev.Saved = Array.ConvertAll(s_StateFields, f => f.GetValue(null));
+                else
+                    s_SceneSettings.Remove(s_SettingsScene);
+            }
+            if (!s_SceneSettings.TryGetValue(scene, out var entry))
+            {
+                entry = new SceneSettings();
+                if (s_UnownedBaselines.TryGetValue(scene, out var baseline))
+                {
+                    entry.BaselineSerialized = baseline.Serialized;
+                    entry.BaselineExtra = baseline.Extra;
+                }
+                else
+                {
+                    (entry.BaselineSerialized, entry.BaselineExtra) = SnapshotDigests();
+                }
+                s_SceneSettings[scene] = entry;
+            }
+            else if (entry.Saved != null)
+            {
+                for (int i = 0; i < s_StateFields.Length; i++) s_StateFields[i].SetValue(null, entry.Saved[i]);
+                entry.Saved = null;
+                Halos.UseHaloTexture(s_HaloTexture);
+            }
+            s_SettingsScene = scene;
+            s_SettingsOwner = entry;
+        }
+
         /// <summary>The fields of a scene's RenderSettings document <see cref="Read"/> reads back,
-        /// from the settings in effect (the sun, the spot cookie, the indirect specular color and
-        /// the baked environment keep the file's).</summary>
+        /// from the settings in effect (the spot cookie, the indirect specular color and the baked
+        /// environment keep the file's).</summary>
         internal static void WriteSerialized(UnityYamlWriter.Writer w)
         {
             w.Bool("m_Fog", s_Fog);
@@ -766,6 +803,7 @@ namespace UnityEngine
             w.Int("m_ReflectionBounces", s_ReflectionBounces);
             w.Float("m_ReflectionIntensity", s_ReflectionIntensity);
             w.Ref("m_CustomReflection", s_CustomReflection);
+            w.Ref("m_Sun", NamedSun);
         }
 
         /// <summary>Reads a scene's RenderSettings document.</summary>

@@ -1137,7 +1137,7 @@ namespace Unbound.Runtime
                     body.Add("m_GameObject", FlowValue("{fileID: " + (m_Stands.Contains(go) ? m_Ids[go] : 0) + "}"));
                     body.Add("m_Enabled", Raw("1"));
                     body.Add("m_EditorHideFlags", Raw("0"));
-                    body.Add("m_Script", FlowValue(new UnityYamlWriter.Writer(new StringBuilder(), m_Ids, null, null, m_Locations).ReferenceText(MonoScript.FromType(mb.GetType()))));
+                    body.Add("m_Script", FlowValue(new UnityYamlWriter.Writer(new StringBuilder(), m_Ids, null, null, m_Locations).MonoScriptReference(mb.GetType())));
                     body.Add("m_Name", Raw(""));
                     body.Add("m_EditorClassIdentifier", Raw(""));
                 }

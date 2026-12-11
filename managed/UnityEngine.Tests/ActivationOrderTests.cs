@@ -2455,7 +2455,7 @@ Transform:
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public void SavedRenderSettingsEditReloadsCleanlyUnlessUnwrittenSunChanged(bool editSun)
+        public void SavedRenderSettingsEditReloadsCleanlyUnlessUnwrittenProbeChanged(bool editProbe)
         {
             const string Relative = "Assets/Scenes/FogSaved.unity";
             const string SceneYaml = @"%YAML 1.1
@@ -2492,16 +2492,25 @@ Light:
             var light = oldGo.GetComponent<Light>();
             Assert.False(RenderSettings.fog);
             RenderSettings.fog = true;
-            if (editSun) RenderSettings.sun = light;
+            RenderSettings.sun = light;
+            if (editProbe)
+            {
+                var customProbe = new UnityEngine.Rendering.SphericalHarmonicsL2();
+                customProbe.AddAmbientLight(Color.red);
+                RenderSettings.ambientProbe = customProbe;
+            }
             Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle)));
-            Assert.Contains("m_Fog: 1", File.ReadAllText(play.File(Relative)));
+            var savedText = File.ReadAllText(play.File(Relative));
+            Assert.Contains("m_Fog: 1", savedText);
+            Assert.Contains("m_Sun: {fileID: 102}", savedText);
             play.Enter(() => File.ReadAllText(play.File(Relative)));
-            // SaveScene writes m_Fog (so a fog-only edit reloads cleanly), not m_Sun (so a sun
-            // edit still skips reload to preserve it).
-            Assert.Equal(!editSun, play.Reloaded);
-            Assert.Equal(!editSun, oldGo == null);
+            // SaveScene writes m_Fog and m_Sun (so fog+sun edits reload cleanly), not custom
+            // ambientProbe overrides (so an ambientProbe edit still skips reload to preserve it).
+            Assert.Equal(!editProbe, play.Reloaded);
+            Assert.Equal(!editProbe, oldGo == null);
             Assert.True(RenderSettings.fog);
-            if (editSun) Assert.Same(light, RenderSettings.sun);
+            Assert.NotNull(RenderSettings.sun);
+            Assert.Equal("SunObj", RenderSettings.sun.gameObject.name);
         }
 
         [Theory]

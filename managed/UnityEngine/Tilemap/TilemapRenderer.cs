@@ -251,6 +251,19 @@ namespace UnityEngine.Tilemaps
             m_MaskInteraction = (SpriteMaskInteraction)body.Int("m_MaskInteraction");
         }
 
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            WriteRendererData(w);
+            w.Vector3Int("m_ChunkSize", m_ChunkSize);
+            w.Vector3("m_ChunkCullingBounds", m_ChunkCullingBounds);
+            w.Int("m_MaxChunkCount", m_MaxChunkCount);
+            w.Int("m_MaxFrameAge", m_MaxFrameAge);
+            w.Int("m_SortOrder", (int)m_SortOrder);
+            w.Int("m_Mode", (int)m_Mode);
+            w.Int("m_DetectChunkCullingBounds", (int)m_DetectChunkCullingBounds);
+            w.Int("m_MaskInteraction", (int)m_MaskInteraction);
+        }
+
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (TilemapRenderer)source;
