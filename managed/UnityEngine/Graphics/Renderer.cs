@@ -285,6 +285,85 @@ namespace UnityEngine
                 return m_StaticBatchRoot != null ? m_StaticBatchRoot.LocalToWorldFast * m_StaticBatchLocal : m_StaticBatchLocal;
             }
         }
+
+        /// <summary>Resolves the effective draw model matrix and local submesh count for
+        /// <paramref name="mesh"/>, honoring static batching (<see cref="m_StaticBatchCombinedMesh"/>,
+        /// <see cref="m_StaticBatchRoot"/>, and the renderer's own submesh slice).</summary>
+        internal void ResolveStaticBatchDraw(Mesh mesh, out Matrix4x4 model, out int localSubCount, out bool usesCombined)
+        {
+            usesCombined = m_StaticBatched && ReferenceEquals(mesh, m_StaticBatchCombinedMesh);
+            if (usesCombined)
+            {
+                model = m_StaticBatchRoot != null ? m_StaticBatchRoot.localToWorldMatrix : Matrix4x4.identity;
+                localSubCount = m_StaticBatchSubMeshCount > 0
+                    ? m_StaticBatchSubMeshCount
+                    : Math.Max(1, mesh.m_SubMeshes.Count);
+            }
+            else
+            {
+                model = m_StaticBatched ? RenderMatrix : transform.localToWorldMatrix;
+                localSubCount = Math.Max(1, mesh.m_SubMeshes.Count);
+            }
+        }
+
+        /// <summary>Maps a renderer's local submesh/material index to the underlying
+        /// <see cref="Mesh.m_SubMeshes"/> index.</summary>
+        internal int ResolveSubmeshIndex(Mesh mesh, int localSubIndex, bool usesCombined)
+        {
+            int maxSub = mesh.m_SubMeshes.Count;
+            if (maxSub <= 0) return 0;
+            if (!usesCombined) return Math.Min(localSubIndex, maxSub - 1);
+            int mapped = m_StaticBatchSubMeshes != null && localSubIndex < m_StaticBatchSubMeshes.Length
+                ? m_StaticBatchSubMeshes[localSubIndex]
+                : m_StaticBatchFirstSubMesh + localSubIndex;
+            return Math.Clamp(mapped, 0, maxSub - 1);
+        }
+
+        /// <summary>Computes a tight contiguous vertex slice <c>[firstVertex, firstVertex + sliceCount)</c>
+        /// for a submesh of a multi-submesh (e.g. statically batched combined) mesh so uploaders only
+        /// transfer vertices referenced by that submesh and Rust-side bounds remain tight.</summary>
+        internal static void ComputeSubmeshVertexSlice(
+            Mesh mesh,
+            int subMeshIndex,
+            int totalVerts,
+            int indexCount,
+            out int firstVertex,
+            out int sliceVertCount,
+            out int indexOffset)
+        {
+            firstVertex = 0;
+            sliceVertCount = totalVerts;
+            indexOffset = 0;
+            if (mesh == null || mesh.m_SubMeshes.Count <= 1 || (uint)subMeshIndex >= (uint)mesh.m_SubMeshes.Count)
+                return;
+            var sub = mesh.m_SubMeshes[subMeshIndex];
+            if (sub == null || sub.Indices == null || indexCount <= 0)
+                return;
+            int baseV = sub.BaseVertex;
+            int minV = int.MaxValue;
+            int maxV = -1;
+            var tris = sub.Indices;
+            int n = Math.Min(indexCount, tris.Length);
+            for (int i = 0; i < n; i++)
+            {
+                int vi = tris[i] + baseV;
+                if ((uint)vi >= (uint)totalVerts) return;
+                if (vi < minV) minV = vi;
+                if (vi > maxV) maxV = vi;
+            }
+            if (minV > maxV) return;
+            int span = maxV - minV + 1;
+            if (span < totalVerts)
+            {
+                firstVertex = minV;
+                sliceVertCount = span;
+                indexOffset = baseV - minV;
+            }
+            else
+            {
+                indexOffset = baseV;
+            }
+        }
         int m_LightmapIndex = -1;
         public int lightmapIndex
         {

@@ -99,6 +99,7 @@ struct GpuMesh {
     index_buffer: wgpu::Buffer,
     index_capacity: u64,
     index_count: u32,
+    bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 struct GpuTexture {
@@ -177,6 +178,8 @@ pub struct IosMetalRenderer {
     pending_texture_releases: Vec<u32>,
     submitted_frame: SubmittedFrame,
     pass_has_casters: Vec<bool>,
+    visible_draw_indices: Vec<usize>,
+    visible_pass_ranges: Vec<(usize, usize)>,
     frame_index: u64,
     logged_first_draw: bool,
 }
@@ -254,6 +257,12 @@ impl IosMetalRenderer {
             .find(|f| f.is_srgb())
             .unwrap_or_else(|| caps.formats[0]);
 
+        let alpha_mode = caps
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
+            .unwrap_or_else(|| caps.alpha_modes[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -261,7 +270,7 @@ impl IosMetalRenderer {
             height: height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
@@ -615,6 +624,8 @@ impl IosMetalRenderer {
             pending_texture_releases: Vec::new(),
             submitted_frame: SubmittedFrame::default(),
             pass_has_casters: Vec::new(),
+            visible_draw_indices: Vec::with_capacity(INITIAL_DRAW_CAPACITY),
+            visible_pass_ranges: Vec::with_capacity(INITIAL_PASS_CAPACITY),
             frame_index: 0,
             logged_first_draw: false,
         })
@@ -640,6 +651,7 @@ impl IosMetalRenderer {
             if mesh.vertices.is_empty() || mesh.indices.is_empty() {
                 continue;
             }
+            let bounds = gfx::compute_mesh_bounds(&mesh.vertices);
             let vbytes = pod_slice_bytes(&mesh.vertices);
             let ibytes = pod_slice_bytes(&mesh.indices);
             let vlen = vbytes.len() as u64;
@@ -651,6 +663,7 @@ impl IosMetalRenderer {
                 self.queue.write_buffer(&existing.vertex_buffer, 0, vbytes);
                 self.queue.write_buffer(&existing.index_buffer, 0, ibytes);
                 existing.index_count = mesh.indices.len() as u32;
+                existing.bounds = bounds;
                 continue;
             }
             let vcap = vlen.next_power_of_two().max(256);
@@ -677,6 +690,7 @@ impl IosMetalRenderer {
                     index_buffer,
                     index_capacity: icap,
                     index_count: mesh.indices.len() as u32,
+                    bounds,
                 },
             );
         }
@@ -1027,12 +1041,40 @@ impl IosMetalRenderer {
         };
 
         let pass_count = self.submitted_frame.passes.len();
-        let total_draws: usize = self
+        let total_submitted_draws: usize = self
             .submitted_frame
             .passes
             .iter()
             .map(|p| p.draws.len())
             .sum();
+
+        // Filter missing/empty meshes and out-of-frustum 3D draws in Rust before uniform packing
+        // and pipeline/command encoding (reuses scratch Vecs with zero per-frame allocations).
+        self.visible_draw_indices.clear();
+        self.visible_pass_ranges.clear();
+        for pass_cmd in &self.submitted_frame.passes {
+            let start = self.visible_draw_indices.len();
+            let planes = gfx::frustum_planes_from_view_proj(&pass_cmd.view_proj);
+            for (di, d) in pass_cmd.draws.iter().enumerate() {
+                let Some(mesh) = self.meshes.get(&d.mesh_id) else {
+                    continue;
+                };
+                if mesh.index_count == 0 {
+                    continue;
+                }
+                let mode = (d.params[0] + 0.5) as i32;
+                if mode < 6
+                    && let (Some((bmin, bmax)), Some(frustum)) = (mesh.bounds, planes.as_ref())
+                    && !gfx::aabb_intersects_frustum(bmin, bmax, &d.model, frustum)
+                {
+                    continue;
+                }
+                self.visible_draw_indices.push(di);
+            }
+            let end = self.visible_draw_indices.len();
+            self.visible_pass_ranges.push((start, end));
+        }
+        let total_draws = self.visible_draw_indices.len();
 
         if pass_count > 0 {
             self.ensure_frame_capacity(pass_count);
@@ -1072,10 +1114,12 @@ impl IosMetalRenderer {
                 self.frame_staging[start..start + frame_size]
                     .copy_from_slice(pod_bytes(&frame_ubo));
 
+                let (r_start, r_end) = self.visible_pass_ranges[pi];
                 let mut scene = pass_cmd.lighting;
                 let has_casters = !pass_cmd.is_overlay
                     && scene.shadow_params[3] > 0.5
-                    && pass_cmd.draws.iter().any(|d| {
+                    && self.visible_draw_indices[r_start..r_end].iter().any(|&di| {
+                        let d = &pass_cmd.draws[di];
                         (d.state_flags & draw_state::CAST_SHADOWS) != 0
                             && self.meshes.contains_key(&d.mesh_id)
                     });
@@ -1114,8 +1158,11 @@ impl IosMetalRenderer {
             self.ensure_draw_capacity(total_draws);
             let draw_size = size_of::<DrawUniforms>();
             let mut slot = 0usize;
-            for pass_cmd in &self.submitted_frame.passes {
-                for d in &pass_cmd.draws {
+            for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
+                let (r_start, r_end) = self.visible_pass_ranges[pi];
+                let flip_winding = pass_cmd.target_texture_id != 0;
+                for &di in &self.visible_draw_indices[r_start..r_end] {
+                    let d = &pass_cmd.draws[di];
                     let ubo = DrawUniforms {
                         model: d.model,
                         base_color: d.base_color,
@@ -1128,18 +1175,7 @@ impl IosMetalRenderer {
                     let start = slot * self.draw_stride;
                     self.draw_staging[start..start + draw_size].copy_from_slice(pod_bytes(&ubo));
                     slot += 1;
-                }
-            }
-            self.queue.write_buffer(
-                &self.draw_buffer,
-                0,
-                &self.draw_staging[..total_draws * self.draw_stride],
-            );
 
-            // Populate any missing pipeline variants before starting render passes.
-            for pass_cmd in &self.submitted_frame.passes {
-                let flip_winding = pass_cmd.target_texture_id != 0;
-                for d in &pass_cmd.draws {
                     let mut flags = d.state_flags;
                     if (flags & draw_state::DOUBLE_SIDED) == 0
                         && (flip_winding ^ model_has_negative_det(&d.model))
@@ -1169,6 +1205,11 @@ impl IosMetalRenderer {
                     });
                 }
             }
+            self.queue.write_buffer(
+                &self.draw_buffer,
+                0,
+                &self.draw_staging[..total_draws * self.draw_stride],
+            );
         }
 
         let view = output
@@ -1211,6 +1252,8 @@ impl IosMetalRenderer {
             let mut slot = 0usize;
             let mut screen_pass_seen = false;
             for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
+                let (r_start, r_end) = self.visible_pass_ranges[pi];
+                let pass_draw_count = r_end - r_start;
                 let is_offscreen = pass_cmd.target_texture_id != 0;
                 let force_first_clear = if is_offscreen {
                     if let Some(rt) = self.render_targets.get_mut(&pass_cmd.target_texture_id) {
@@ -1218,7 +1261,7 @@ impl IosMetalRenderer {
                         rt.cleared_once = true;
                         first
                     } else {
-                        slot += pass_cmd.draws.len();
+                        slot += pass_draw_count;
                         continue;
                     }
                 } else {
@@ -1263,7 +1306,8 @@ impl IosMetalRenderer {
                     });
                     sh_pass.set_pipeline(&self.shadow_pipeline);
                     sh_pass.set_bind_group(0, &self.shadow_pass_bind_group, &[pass_lit_offset]);
-                    for (di, d) in pass_cmd.draws.iter().enumerate() {
+                    for (vi, &di) in self.visible_draw_indices[r_start..r_end].iter().enumerate() {
+                        let d = &pass_cmd.draws[di];
                         if (d.state_flags & draw_state::CAST_SHADOWS) == 0 {
                             continue;
                         }
@@ -1275,7 +1319,7 @@ impl IosMetalRenderer {
                             .get(&d.texture_id)
                             .map(|t| &t.bind_group)
                             .unwrap_or(&self.white_texture.bind_group);
-                        let dyn_offset = ((pass_slot_start + di) * self.draw_stride) as u32;
+                        let dyn_offset = ((pass_slot_start + vi) * self.draw_stride) as u32;
                         sh_pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
                         sh_pass.set_bind_group(2, tex_bg, &[]);
                         sh_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -1293,7 +1337,7 @@ impl IosMetalRenderer {
                         r: srgb_to_linear(f64::from(r)),
                         g: srgb_to_linear(f64::from(g)),
                         b: srgb_to_linear(f64::from(b)),
-                        a: f64::from(a),
+                        a: if is_offscreen { f64::from(a) } else { 1.0 },
                     }
                 };
                 let color_load =
@@ -1354,13 +1398,16 @@ impl IosMetalRenderer {
                     multiview_mask: None,
                 });
 
-                if !pass_cmd.draws.is_empty() {
+                if pass_draw_count > 0 {
                     let frame_offset = (pi * self.frame_stride) as u32;
                     let mut last_key = u64::MAX;
                     let mut last_is_lit: Option<bool> = None;
                     let mut last_stencil_ref = u32::MAX;
+                    let mut last_mesh_id = u32::MAX;
+                    let mut last_tex_id = u32::MAX;
 
-                    for d in &pass_cmd.draws {
+                    for &di in &self.visible_draw_indices[r_start..r_end] {
+                        let d = &pass_cmd.draws[di];
                         let draw_slot = slot;
                         slot += 1;
                         let Some(mesh) = self.meshes.get(&d.mesh_id) else {
@@ -1393,6 +1440,7 @@ impl IosMetalRenderer {
                                 pass.set_bind_group(0, &self.frame_bind_group, &[frame_offset]);
                             }
                             last_is_lit = Some(is_lit);
+                            last_tex_id = u32::MAX;
                         }
                         if draw_state::has_stencil(flags) {
                             let sref = draw_state::stencil_ref(flags);
@@ -1402,25 +1450,40 @@ impl IosMetalRenderer {
                             }
                         }
                         // Guard against render-target read+write feedback loops within the same pass.
-                        let tex_bg = if d.texture_id != 0
+                        let eff_tex_id = if d.texture_id != 0
                             && (!is_offscreen || d.texture_id != pass_cmd.target_texture_id)
                         {
-                            self.textures
-                                .get(&d.texture_id)
-                                .map(|t| &t.bind_group)
-                                .or_else(|| {
-                                    self.render_targets
-                                        .get(&d.texture_id)
-                                        .map(|rt| &rt.bind_group)
-                                })
-                                .unwrap_or(&self.white_texture.bind_group)
+                            d.texture_id
                         } else {
-                            &self.white_texture.bind_group
+                            0
                         };
+                        if eff_tex_id != last_tex_id {
+                            let tex_bg = if eff_tex_id != 0 {
+                                self.textures
+                                    .get(&eff_tex_id)
+                                    .map(|t| &t.bind_group)
+                                    .or_else(|| {
+                                        self.render_targets
+                                            .get(&eff_tex_id)
+                                            .map(|rt| &rt.bind_group)
+                                    })
+                                    .unwrap_or(&self.white_texture.bind_group)
+                            } else {
+                                &self.white_texture.bind_group
+                            };
+                            pass.set_bind_group(2, tex_bg, &[]);
+                            last_tex_id = eff_tex_id;
+                        }
+                        if d.mesh_id != last_mesh_id {
+                            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                            pass.set_index_buffer(
+                                mesh.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            last_mesh_id = d.mesh_id;
+                        }
                         let dyn_offset = (draw_slot * self.draw_stride) as u32;
-
                         pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
-                        pass.set_bind_group(2, tex_bg, &[]);
                         if is_lit {
                             let bump_bg = self
                                 .textures
@@ -1429,11 +1492,6 @@ impl IosMetalRenderer {
                                 .unwrap_or(&self.flat_normal_texture.bind_group);
                             pass.set_bind_group(3, bump_bg, &[]);
                         }
-                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
                         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                     }
                 }
@@ -1477,17 +1535,36 @@ impl IosMetalRenderer {
 
         self.queue.present(output);
         self.frame_index += 1;
-        if !self.logged_first_draw && total_draws > 0 {
+        if !self.logged_first_draw && total_submitted_draws > 0 {
             self.logged_first_draw = true;
+            let mut mode_counts = [0usize; 9];
+            let mut mesh_counts: HashMap<u32, usize> = HashMap::new();
+            for p in &self.submitted_frame.passes {
+                for d in &p.draws {
+                    let m = ((d.params[0] + 0.5) as usize).min(8);
+                    mode_counts[m] += 1;
+                    *mesh_counts.entry(d.mesh_id).or_insert(0) += 1;
+                }
+            }
+            let (top_mesh, top_count) = mesh_counts
+                .iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(k, v)| (*k, *v))
+                .unwrap_or((0, 0));
             crate::ios_log_info(&format!(
-                "Rendered multi-pass Metal scene (frame #{}): passes={} draws={} pipelines={} meshes={} textures={} lights={}",
+                "Rendered multi-pass Metal scene (frame #{}): passes={} submitted={} drawn={} culled={} pipelines={} meshes={} textures={} lights={} top_mesh={}x{} modes={:?}",
                 self.frame_index,
                 pass_count,
+                total_submitted_draws,
                 total_draws,
+                total_submitted_draws.saturating_sub(total_draws),
                 self.pipelines.len(),
                 self.meshes.len(),
                 self.textures.len(),
-                self.submitted_frame.light_count
+                self.submitted_frame.light_count,
+                top_mesh,
+                top_count,
+                mode_counts,
             ));
         }
         Ok(())

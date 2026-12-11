@@ -858,6 +858,109 @@ fn read_f32(bytes: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
+/// Computes the finite local-space axis-aligned bounding box of a mesh's vertices.
+/// Returns `None` if no vertex has finite coordinates.
+pub fn compute_mesh_bounds(vertices: &[IosVertex]) -> Option<([f32; 3], [f32; 3])> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for v in vertices {
+        let [x, y, z] = v.position;
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            continue;
+        }
+        any = true;
+        if x < min[0] {
+            min[0] = x;
+        }
+        if y < min[1] {
+            min[1] = y;
+        }
+        if z < min[2] {
+            min[2] = z;
+        }
+        if x > max[0] {
+            max[0] = x;
+        }
+        if y > max[1] {
+            max[1] = y;
+        }
+        if z > max[2] {
+            max[2] = z;
+        }
+    }
+    any.then_some((min, max))
+}
+
+/// Extracts the six inward-pointing clip-space frustum planes (`[nx, ny, nz, d]`) from a
+/// column-major `view_proj` matrix using wgpu's `[0, 1]` Z clip range (Gribb-Hartmann).
+/// Returns `None` if the matrix contains non-finite entries.
+pub fn frustum_planes_from_view_proj(m: &[f32; 16]) -> Option<[[f32; 4]; 6]> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let row = |r: usize| [m[r], m[4 + r], m[8 + r], m[12 + r]];
+    let r0 = row(0);
+    let r1 = row(1);
+    let r2 = row(2);
+    let r3 = row(3);
+    let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    Some([
+        add(r3, r0), // Left:   x >= -w
+        sub(r3, r0), // Right:  x <=  w
+        add(r3, r1), // Bottom: y >= -w
+        sub(r3, r1), // Top:    y <=  w
+        r2,          // Near:   z >=  0 (wgpu [0, 1] depth)
+        sub(r3, r2), // Far:    z <=  w
+    ])
+}
+
+/// Tests whether a local-space AABB transformed by a column-major `model` matrix intersects (or
+/// touches) the six inward-pointing frustum planes. Non-finite transforms conservatively return
+/// `true` so unusual content is never falsely culled.
+#[inline]
+pub fn aabb_intersects_frustum(
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    model: &[f32; 16],
+    planes: &[[f32; 4]; 6],
+) -> bool {
+    if !model.iter().all(|v| v.is_finite()) {
+        return true;
+    }
+    let lc = [
+        0.5 * (bounds_min[0] + bounds_max[0]),
+        0.5 * (bounds_min[1] + bounds_max[1]),
+        0.5 * (bounds_min[2] + bounds_max[2]),
+    ];
+    let le = [
+        0.5 * (bounds_max[0] - bounds_min[0]),
+        0.5 * (bounds_max[1] - bounds_min[1]),
+        0.5 * (bounds_max[2] - bounds_min[2]),
+    ];
+    // Transform local center to world space (column-major 4x4).
+    let wc = [
+        model[0] * lc[0] + model[4] * lc[1] + model[8] * lc[2] + model[12],
+        model[1] * lc[0] + model[5] * lc[1] + model[9] * lc[2] + model[13],
+        model[2] * lc[0] + model[6] * lc[1] + model[10] * lc[2] + model[14],
+    ];
+    // Conservative world-space AABB extents from abs(3x3 basis) * local extents.
+    let we = [
+        model[0].abs() * le[0] + model[4].abs() * le[1] + model[8].abs() * le[2],
+        model[1].abs() * le[0] + model[5].abs() * le[1] + model[9].abs() * le[2],
+        model[2].abs() * le[0] + model[6].abs() * le[1] + model[10].abs() * le[2],
+    ];
+    for p in planes {
+        let dist = p[0] * wc[0] + p[1] * wc[1] + p[2] * wc[2] + p[3];
+        let radius = p[0].abs() * we[0] + p[1].abs() * we[1] + p[2].abs() * we[2];
+        if dist + radius < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Unified multi-mode mobile WGSL shader shared with `crates/unbound/src/build_ios_assets.rs`.
 pub const FALLBACK_MOBILE_UBER_WGSL: &str = include_str!("mobile_uber.wgsl");
 
@@ -1010,5 +1113,172 @@ mod tests {
         assert_eq!(full.bone_weights[0].weights, [0.75, 0.25, 0.0, 0.0]);
         assert_eq!(full.bone_weights[0].bones, [0, 1, 0, 0]);
         assert_eq!(full.bindposes, vec![id_mat]);
+    }
+
+    #[test]
+    fn ios_render_target_pass_release_and_skybox_shader_parity() {
+        let mut meshes = Vec::new();
+        let mut textures = Vec::new();
+        let mut render_targets = Vec::new();
+        let mut releases = Vec::new();
+        let mut frame = SubmittedFrame::default();
+        // Drain any state from prior tests.
+        drain_for_render(
+            &mut meshes,
+            &mut textures,
+            &mut render_targets,
+            &mut releases,
+            &mut frame,
+        );
+
+        let identity = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        begin_frame(&[], [0.2, 0.2, 0.2, 1.0]);
+        queue_ensure_render_target(42, 512, 256, 1, 1);
+        begin_pass_target(
+            42,
+            512,
+            256,
+            1,
+            [0.1, 0.2, 0.3, 1.0],
+            identity,
+            [0.0, 1.0, -5.0, 1.0],
+        );
+        // Control: display pass uses target_texture_id == 0.
+        begin_pass(1, [0.0, 0.0, 0.0, 1.0], identity, [0.0, 1.0, -5.0, 1.0]);
+        finish_frame();
+        queue_texture_release(42);
+
+        drain_for_render(
+            &mut meshes,
+            &mut textures,
+            &mut render_targets,
+            &mut releases,
+            &mut frame,
+        );
+        assert_eq!(render_targets.len(), 1);
+        assert_eq!(render_targets[0].id, 42);
+        assert_eq!(render_targets[0].width, 512);
+        assert_eq!(render_targets[0].height, 256);
+        assert_eq!(releases, vec![42]);
+        assert_eq!(frame.passes.len(), 2);
+        assert_eq!(frame.passes[0].target_texture_id, 42);
+        assert_eq!(frame.passes[0].target_width, 512);
+        assert_eq!(frame.passes[0].target_height, 256);
+        assert_eq!(frame.passes[1].target_texture_id, 0);
+
+        // Embedded shader header must match runtime constant and support skybox modes + ACES tonemapping.
+        assert!(FALLBACK_MOBILE_UBER_WGSL.starts_with(MOBILE_UBER_WGSL_HEADER));
+        assert!(FALLBACK_MOBILE_UBER_WGSL.contains("mode == 6"));
+        assert!(FALLBACK_MOBILE_UBER_WGSL.contains("mode == 7"));
+        assert!(FALLBACK_MOBILE_UBER_WGSL.contains("mode == 8"));
+        assert!(FALLBACK_MOBILE_UBER_WGSL.contains("2.51 * hdr"));
+    }
+
+    #[test]
+    fn frustum_culling_accepts_visible_and_rejects_outside_and_behind_camera() {
+        // Unity-style perspective projection looking down -Z (camera at origin, fov 90, aspect 1, near 0.1, far 100).
+        let near = 0.1f32;
+        let far = 100.0f32;
+        let vp = [
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -far / (far - near),
+            -1.0,
+            0.0,
+            0.0,
+            -(far * near) / (far - near),
+            0.0,
+        ];
+        let planes = frustum_planes_from_view_proj(&vp).expect("finite vp");
+        let translate = |tx: f32, ty: f32, tz: f32| {
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, tz, 1.0,
+            ]
+        };
+        let min = [-0.5, -0.5, -0.5];
+        let max = [0.5, 0.5, 0.5];
+
+        // Inside frustum in front of camera (-Z).
+        assert!(aabb_intersects_frustum(
+            min,
+            max,
+            &translate(0.0, 0.0, -5.0),
+            &planes
+        ));
+        // Behind camera (+Z).
+        assert!(!aabb_intersects_frustum(
+            min,
+            max,
+            &translate(0.0, 0.0, 5.0),
+            &planes
+        ));
+        // Beyond far plane.
+        assert!(!aabb_intersects_frustum(
+            min,
+            max,
+            &translate(0.0, 0.0, -150.0),
+            &planes
+        ));
+        // Far to the right of frustum at z = -5 (frustum half-width = 5).
+        assert!(!aabb_intersects_frustum(
+            min,
+            max,
+            &translate(10.0, 0.0, -5.0),
+            &planes
+        ));
+        // Straddling frustum edge at x = 5.2 (radius 0.5 reaches 4.7 <= 5.0) must stay visible.
+        assert!(aabb_intersects_frustum(
+            min,
+            max,
+            &translate(5.2, 0.0, -5.0),
+            &planes
+        ));
+
+        // Control: flipped-Y offscreen RenderTexture projection keeps the same visibility.
+        let mut vp_flip = vp;
+        vp_flip[5] = -vp_flip[5];
+        let planes_flip = frustum_planes_from_view_proj(&vp_flip).expect("finite flipped vp");
+        assert!(aabb_intersects_frustum(
+            min,
+            max,
+            &translate(0.0, 0.0, -5.0),
+            &planes_flip
+        ));
+        assert!(!aabb_intersects_frustum(
+            min,
+            max,
+            &translate(0.0, 10.0, -5.0),
+            &planes_flip
+        ));
+
+        // Non-finite vertex coordinates are skipped when computing bounds.
+        let verts = [
+            IosVertex {
+                position: [f32::NAN, 0.0, 0.0],
+                ..Default::default()
+            },
+            IosVertex {
+                position: [-1.0, 2.0, -3.0],
+                ..Default::default()
+            },
+            IosVertex {
+                position: [4.0, -5.0, 6.0],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_mesh_bounds(&verts),
+            Some(([-1.0, -5.0, -3.0], [4.0, 2.0, 6.0]))
+        );
     }
 }

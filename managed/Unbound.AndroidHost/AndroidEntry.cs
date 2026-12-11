@@ -281,7 +281,7 @@ public static unsafe class AndroidEntry
         return null;
     }
 
-    static readonly Dictionary<int, (int PosVer, int IdxVer, int SyncVer)> s_UploadedMeshes = new();
+    static readonly Dictionary<ulong, (int PosVer, int IdxVer, int SyncVer)> s_UploadedMeshes = new();
     static float[] s_VertexScratch = new float[VertexFloats * 256];
     static uint[] s_IndexScratch = new uint[512];
     static readonly byte[] s_KeyBitmap = new byte[64];
@@ -1623,8 +1623,9 @@ public static unsafe class AndroidEntry
                 if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
                 if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
                 bool castShadows = mr.m_CastShadows != ShadowCastingMode.Off;
+                mr.ResolveStaticBatchDraw(mesh, out var drawModel, out int localSubCount, out bool usesCombined);
                 if (EnqueueMeshRendererDraws(
-                    mr, mesh, mr.transform.localToWorldMatrix, isDynamic: false,
+                    mr, mesh, drawModel, localSubCount, usesCombined, isDynamic: false,
                     castShadows, mr.m_ReceiveShadows,
                     mr.m_Materials, mr.GetSharedMaterial(),
                     cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
@@ -1642,7 +1643,7 @@ public static unsafe class AndroidEntry
                 bool isDeformed = !ReferenceEquals(drawMesh, srcMesh);
                 bool castShadows = smr.m_CastShadows != ShadowCastingMode.Off;
                 if (EnqueueMeshRendererDraws(
-                    smr, drawMesh, drawModel, isDynamic: isDeformed,
+                    smr, drawMesh, drawModel, Math.Max(1, drawMesh.m_SubMeshes.Count), usesCombined: false, isDynamic: isDeformed,
                     castShadows, smr.m_ReceiveShadows,
                     smr.m_Materials, smr.GetSharedMaterial(),
                     cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
@@ -2284,6 +2285,8 @@ public static unsafe class AndroidEntry
         Renderer renderer,
         Mesh mesh,
         Matrix4x4 model,
+        int localSubCount,
+        bool usesCombined,
         bool isDynamic,
         bool castShadows,
         bool receiveShadows,
@@ -2299,13 +2302,15 @@ public static unsafe class AndroidEntry
         ref int seq)
     {
         float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
-        int subCount = mesh.m_SubMeshes.Count;
+        int subCount = Math.Max(1, localSubCount);
         bool anyShadowCaster = false;
-        for (int sub = 0; sub < subCount; sub++)
+        for (int localSub = 0; localSub < subCount; localSub++)
         {
+            int sub = renderer.ResolveSubmeshIndex(mesh, localSub, usesCombined);
+            if (sub >= mesh.m_SubMeshes.Count) continue;
             var indices = mesh.m_SubMeshes[sub].Indices;
             if (indices == null || indices.Length < 3) continue;
-            var mat = (mats != null && sub < mats.Length && mats[sub] != null) ? mats[sub] : fallbackMat;
+            var mat = (mats != null && localSub < mats.Length && mats[localSub] != null) ? mats[localSub] : fallbackMat;
             int queue = mat != null ? mat.renderQueue : 2000;
             bool subCastShadows = castShadows && CanMaterialCastShadows(mat, queue);
             if (subCastShadows) anyShadowCaster = true;
@@ -2610,20 +2615,19 @@ public static unsafe class AndroidEntry
 
         bool canCacheStatic = entry.Kind == DrawEntryKind.MeshSubmesh
             && !entry.IsDynamic
-            && mesh.m_SubMeshes.Count == 1
             && isLit3D;
         if (canCacheStatic)
         {
-            int meshKey = mesh.GetInstanceID();
-            ulong meshId = unchecked((ulong)(uint)meshKey);
-            bool needUpload = !s_UploadedMeshes.TryGetValue(meshKey, out var ver)
+            ulong meshId = ((ulong)(uint)mesh.GetInstanceID() << 20) | ((uint)entry.Submesh & 0xFFFFFu);
+            if (meshId == 0) meshId = 1;
+            bool needUpload = !s_UploadedMeshes.TryGetValue(meshId, out var ver)
                 || ver.PosVer != mesh.m_PositionsVersion
                 || ver.IdxVer != mesh.m_IndicesVersion
                 || ver.SyncVer != mesh.m_SyncVersion;
             if (needUpload)
             {
-                PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
-                s_UploadedMeshes[meshKey] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion, mesh.m_SyncVersion);
+                PackMeshVertices(mesh, entry.Submesh, indices, out uint vCount, out uint iCount);
+                s_UploadedMeshes[meshId] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion, mesh.m_SyncVersion);
                 fixed (float* vPtr = s_VertexScratch)
                 fixed (uint* iPtr = s_IndexScratch)
                     NativeSubmitDrawPbr(meshId, texId, bumpTexId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
@@ -2635,14 +2639,14 @@ public static unsafe class AndroidEntry
         }
         else if (isLit3D)
         {
-            PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+            PackMeshVertices(mesh, entry.Submesh, indices, out uint vCount, out uint iCount);
             fixed (float* vPtr = s_VertexScratch)
             fixed (uint* iPtr = s_IndexScratch)
                 NativeSubmitDrawPbr(0, texId, bumpTexId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
         }
         else
         {
-            PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+            PackMeshVertices(mesh, entry.Submesh, indices, out uint vCount, out uint iCount);
             fixed (float* vPtr = s_VertexScratch)
             fixed (uint* iPtr = s_IndexScratch)
                 NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
@@ -2942,7 +2946,7 @@ public static unsafe class AndroidEntry
             outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
             sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
 
-            PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+            PackMeshVertices(mesh, 0, indices, out uint vCount, out uint iCount);
             fixed (float* vPtr = s_VertexScratch)
             fixed (uint* iPtr = s_IndexScratch)
                 NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, clipPtr);
@@ -3176,25 +3180,27 @@ public static unsafe class AndroidEntry
         }
     }
 
-    static void PackMeshVertices(Mesh mesh, int[] indices, out uint vertCount, out uint idxCount)
+    static void PackMeshVertices(Mesh mesh, int subMeshIndex, int[] indices, out uint vertCount, out uint idxCount)
     {
         var verts = mesh.m_Vertices;
         var normals = mesh.m_Normals;
         var uvs = mesh.m_UVs[0];
         var colors = mesh.m_Colors;
 
-        int vLen = verts.Length;
-        EnsureVertexScratch(vLen);
-        for (int i = 0; i < vLen; i++)
+        int iLen = indices.Length;
+        Renderer.ComputeSubmeshVertexSlice(mesh, subMeshIndex, verts.Length, iLen, out int firstV, out int sliceV, out int idxOffset);
+        EnsureVertexScratch(sliceV);
+        for (int i = 0; i < sliceV; i++)
         {
+            int vi = firstV + i;
             int o = i * VertexFloats;
-            var v = verts[i];
+            var v = verts[vi];
             s_VertexScratch[o] = v.x;
             s_VertexScratch[o + 1] = v.y;
             s_VertexScratch[o + 2] = v.z;
-            if (normals != null && i < normals.Length)
+            if (normals != null && vi < normals.Length)
             {
-                var n = normals[i];
+                var n = normals[vi];
                 s_VertexScratch[o + 3] = n.x;
                 s_VertexScratch[o + 4] = n.y;
                 s_VertexScratch[o + 5] = n.z;
@@ -3205,9 +3211,9 @@ public static unsafe class AndroidEntry
                 s_VertexScratch[o + 4] = 0f;
                 s_VertexScratch[o + 5] = 1f;
             }
-            if (uvs != null && i < uvs.Length)
+            if (uvs != null && vi < uvs.Length)
             {
-                var uv = uvs[i];
+                var uv = uvs[vi];
                 s_VertexScratch[o + 6] = uv.x;
                 s_VertexScratch[o + 7] = uv.y;
             }
@@ -3216,9 +3222,9 @@ public static unsafe class AndroidEntry
                 s_VertexScratch[o + 6] = 0f;
                 s_VertexScratch[o + 7] = 0f;
             }
-            if (colors != null && i < colors.Length)
+            if (colors != null && vi < colors.Length)
             {
-                var c = colors[i];
+                var c = colors[vi];
                 s_VertexScratch[o + 8] = c.r * (1f / 255f);
                 s_VertexScratch[o + 9] = c.g * (1f / 255f);
                 s_VertexScratch[o + 10] = c.b * (1f / 255f);
@@ -3233,12 +3239,11 @@ public static unsafe class AndroidEntry
             }
         }
 
-        int iLen = indices.Length;
         EnsureIndexScratch(iLen);
         for (int i = 0; i < iLen; i++)
-            s_IndexScratch[i] = (uint)indices[i];
+            s_IndexScratch[i] = (uint)(indices[i] + idxOffset);
 
-        vertCount = (uint)vLen;
+        vertCount = (uint)sliceV;
         idxCount = (uint)iLen;
     }
 
