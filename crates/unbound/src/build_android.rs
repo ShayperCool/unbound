@@ -1962,12 +1962,15 @@ fn gather_android_physx_sources(workspace_root: &Path) -> Result<AndroidPhysxSou
     let mut headers = Vec::new();
     for dir in ["source", "include", "pxshared"] {
         collect_ext_recursive(&physx.join(dir), "h", &mut headers)?;
+        collect_ext_recursive(&physx.join(dir), "inl", &mut headers)?;
     }
     collect_ext_recursive(&nvcloth, "h", &mut headers)?;
+    collect_ext_recursive(&nvcloth, "inl", &mut headers)?;
     collect_ext_recursive(&mbedtls.join("include"), "h", &mut headers)?;
     collect_ext_recursive(&mbedtls.join("library"), "h", &mut headers)?;
     collect_ext_recursive(&tess.join("Include"), "h", &mut headers)?;
     collect_ext_recursive(&tess.join("Source"), "h", &mut headers)?;
+    headers.sort();
 
     Ok(AndroidPhysxSources {
         physx_includes,
