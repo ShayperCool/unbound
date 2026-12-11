@@ -1625,22 +1625,23 @@ fn publish_android_managed_runtime(
 
     println!("Publishing trimmed .NET 10 Android runtime ({rid})...");
     let mut cmd = Command::new(&dotnet);
-    cmd.current_dir(workspace_root).args([
-        "publish",
-        &csproj.to_string_lossy(),
-        "-c",
-        "Release",
-        "-r",
-        rid,
-        "--self-contained",
-        "true",
-        &format!("-p:DOTNET_HOST_PATH={}", dotnet.display()),
-        "-o",
-        &publish_dir.to_string_lossy(),
-        "--nologo",
-        "-v",
-        "minimal",
-    ]);
+    cmd.current_dir(workspace_root)
+        .env("DOTNET_HOST_PATH", &dotnet)
+        .args([
+            "publish",
+            &csproj.to_string_lossy(),
+            "-c",
+            "Release",
+            "-r",
+            rid,
+            "--self-contained",
+            "true",
+            "-o",
+            &publish_dir.to_string_lossy(),
+            "--nologo",
+            "-v",
+            "minimal",
+        ]);
     run_checked(&mut cmd, "dotnet publish Unbound.AndroidHost")?;
 
     let mut packed_dlls = Vec::new();
