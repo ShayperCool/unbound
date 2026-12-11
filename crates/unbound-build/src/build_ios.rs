@@ -3846,6 +3846,44 @@ fn compile_ios_scripts(
         }
     }
 
+    // Apply all 8 desktop Cecil IL compatibility passes to staged iOS game and precompiled plugin
+    // assemblies before NativeAOT compilation (and emit `Unbound.EngineMath.dll` when widened).
+    if !result.dll_paths.is_empty() {
+        let runtime = ensure_managed_runtime(runtime_slot)?;
+        if result.facade_dir.is_none()
+            && let Ok(facades) = unbound_runtime::config::ensure_facades(project, runtime)
+        {
+            result.facade_dir = Some(facades.output_dir);
+        }
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(ref fdir) = result.facade_dir {
+            search_dirs.push(fdir.clone());
+        }
+        search_dirs.push(project.install.managed_engine_dir().to_path_buf());
+        let plugin_dll_names: Vec<String> = plugin_dll_paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .collect();
+        let report = crate::il_passes::rewrite_mobile_assemblies(
+            runtime,
+            "iOS",
+            out_dir,
+            result.facade_dir.as_deref(),
+            &project.version.to_string(),
+            &search_dirs,
+            &plugin_dll_names,
+        )?;
+        if let Some(engine_math_file) = report.engine_math_dll {
+            let em_path = out_dir.join(&engine_math_file);
+            if em_path.is_file() {
+                result
+                    .packed_paths
+                    .push(format!("managed/{engine_math_file}"));
+                result.dll_paths.push(em_path);
+            }
+        }
+    }
+
     // Scan precompiled managed plugin DLLs for concrete MonoBehaviour / ScriptableObject /
     // Component subclasses so runtime `AddComponent<T>()` / `CreateInstance<T>()` work under
     // NativeAOT without trimming their constructors or lifecycle callbacks.

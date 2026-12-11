@@ -117,15 +117,21 @@ internal sealed class BakeScriptedAssetsResponse
     public List<string> BakedGuids { get; set; } = new();
 }
 
-internal sealed class RewriteAndroidAssembliesRequest
+internal sealed class RewriteMobileAssembliesRequest
 {
     public string Directory { get; set; } = "";
     public List<string> SearchDirectories { get; set; } = new();
+    public string FacadeDir { get; set; } = "";
+    public string UnityRelease { get; set; } = "";
+    public string Platform { get; set; } = "";
+    public List<string> PluginDllNames { get; set; } = new();
 }
 
-internal sealed class RewriteAndroidAssembliesResponse
+internal sealed class RewriteMobileAssembliesResponse
 {
     public int Rewritten { get; set; }
+    public List<string> PassesExecuted { get; set; } = new();
+    public string? EngineMathDll { get; set; }
 }
 
 public static class BuildCallbacksHost
@@ -344,49 +350,136 @@ public static class BuildCallbacksHost
         return new BakeScriptedAssetsResponse { BakedGuids = baked };
     }
 
-    /// <summary>Applies standalone player IL compatibility shims (<see cref="ModuleNestedTypes.Repair"/>,
+    /// <summary>Applies all 8 desktop Cecil IL compatibility passes (<see cref="ModuleNestedTypes.Repair"/>,
     /// <see cref="AccessChecks.Relax"/>, <see cref="NativeCallbacks.KeepAlive"/>,
-    /// <see cref="FrameworkShims.RedirectForPlayer"/>) to staged Android game/plugin assemblies at
-    /// build time so obfuscated plugins, generic delegate marshaling, P/Invoke callback rooting,
-    /// and Mono compatibility work without shipping Cecil on device.</summary>
-    internal static RewriteAndroidAssembliesResponse RewriteAndroidAssemblies(RewriteAndroidAssembliesRequest request)
+    /// <see cref="FrameworkShims.RedirectForPlayer"/>, <see cref="NumberFormatShims.TryRedirectForPlayer"/>,
+    /// <see cref="WideFloats.TryWiden"/>, <see cref="LifetimeChecks.TryInstrument"/>, and
+    /// <see cref="MissingImplementations.Repair"/>) to staged Android and iOS game/plugin assemblies
+    /// at build time so standalone mobile builds match desktop IL semantics without shipping Cecil
+    /// on device.</summary>
+    internal static RewriteMobileAssembliesResponse RewriteMobileAssemblies(RewriteMobileAssembliesRequest request)
     {
-        int rewritten = 0;
+        var response = new RewriteMobileAssembliesResponse();
         if (request == null || string.IsNullOrEmpty(request.Directory) || !Directory.Exists(request.Directory))
-            return new RewriteAndroidAssembliesResponse { Rewritten = 0 };
+            return response;
+
+        string prevUnityVersion = ProjectInfo.UnityVersion;
+        if (!string.IsNullOrEmpty(request.UnityRelease))
+            ProjectInfo.UnityVersion = request.UnityRelease;
+
+        string facadeDir = request.FacadeDir ?? "";
+        if (!string.IsNullOrEmpty(facadeDir))
+            LifetimeChecks.Load(facadeDir);
+        else
+            LifetimeChecks.Load("");
+
+        bool widenFloats = Unbound.Runtime.Compat.ScriptFloatsWide;
+        response.PassesExecuted.AddRange(new[]
+        {
+            "ModuleNestedTypes",
+            "AccessChecks",
+            "NativeCallbacks",
+            "FrameworkShims",
+            "NumberFormatShims",
+            "WideFloats",
+            "LifetimeChecks",
+            "MissingImplementations",
+        });
+
+        var pluginSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (request.PluginDllNames != null)
+        {
+            foreach (var p in request.PluginDllNames)
+                if (!string.IsNullOrEmpty(p)) pluginSet.Add(p);
+        }
 
         var dirs = new List<string> { request.Directory };
+        if (!string.IsNullOrEmpty(facadeDir) && Directory.Exists(facadeDir))
+            dirs.Add(facadeDir);
         if (request.SearchDirectories != null)
         {
             foreach (var d in request.SearchDirectories)
                 if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dirs.Add(d);
         }
-        AccessChecks.SetSearchDirectories(dirs, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+
+        string engineMathFileName = WideFloats.EngineMathAssembly + ".dll";
+        bool needsEngineMath = false;
+        int rewritten = 0;
+
+        AccessChecks.SetSearchDirectories(dirs.Distinct(), new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
         try
         {
-            foreach (string dllPath in Directory.EnumerateFiles(request.Directory, "*.dll", SearchOption.TopDirectoryOnly))
+            foreach (string dllPath in Directory.EnumerateFiles(request.Directory, "*.dll", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
             {
+                string fileName = Path.GetFileName(dllPath);
+                if (string.Equals(fileName, engineMathFileName, StringComparison.OrdinalIgnoreCase))
+                    continue;
                 try
                 {
                     byte[] original = File.ReadAllBytes(dllPath);
-                    byte[] updated = FrameworkShims.RedirectForPlayer(NativeCallbacks.KeepAlive(AccessChecks.Relax(ModuleNestedTypes.Repair(original))));
+                    byte[] updated = ModuleNestedTypes.Repair(original);
+                    updated = AccessChecks.Relax(updated);
+                    updated = NativeCallbacks.KeepAlive(updated);
+                    updated = FrameworkShims.RedirectForPlayer(updated);
+                    updated = NumberFormatShims.TryRedirectForPlayer(updated);
+                    if (widenFloats)
+                        updated = WideFloats.TryWiden(updated);
+                    updated = LifetimeChecks.TryInstrument(updated);
+                    if (pluginSet.Count == 0 || pluginSet.Contains(fileName))
+                        updated = MissingImplementations.Repair(updated);
+
                     if (!ReferenceEquals(updated, original))
                     {
                         File.WriteAllBytes(dllPath, updated);
                         rewritten++;
                     }
+                    if (widenFloats && !needsEngineMath && ReferencesAssembly(updated, WideFloats.EngineMathAssembly))
+                        needsEngineMath = true;
                 }
                 catch (Exception e)
                 {
-                    UnityEngine.Debug.LogWarning($"Unbound: Android IL compat rewrite skipped for {Path.GetFileName(dllPath)}: {e.Message}");
+                    string platformLabel = string.IsNullOrEmpty(request.Platform) ? "Mobile" : request.Platform;
+                    UnityEngine.Debug.LogWarning($"Unbound: {platformLabel} IL compat rewrite skipped for {fileName}: {e.Message}");
                 }
+            }
+
+            if (needsEngineMath)
+            {
+                string engineMathPath = Path.Combine(request.Directory, engineMathFileName);
+                File.WriteAllBytes(engineMathPath, WideFloats.EngineMathImage());
+                response.EngineMathDll = engineMathFileName;
             }
         }
         finally
         {
             AccessChecks.ReleaseResolved();
+            ProjectInfo.UnityVersion = prevUnityVersion;
         }
-        return new RewriteAndroidAssembliesResponse { Rewritten = rewritten };
+
+        response.Rewritten = rewritten;
+        return response;
+    }
+
+    static bool ReferencesAssembly(byte[] image, string targetAssemblyName)
+    {
+        try
+        {
+            using var pe = new PEReader(new MemoryStream(image, writable: false));
+            if (!pe.HasMetadata) return false;
+            var reader = pe.GetMetadataReader();
+            foreach (var handle in reader.AssemblyReferences)
+            {
+                var ar = reader.GetAssemblyReference(handle);
+                if (string.Equals(reader.GetString(ar.Name), targetAssemblyName, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        catch
+        {
+            // Ignore malformed PE images.
+        }
+        return false;
     }
 
     internal static ImportScriptedAssetsResponse ImportScriptedAssets(ImportScriptedAssetsRequest request)

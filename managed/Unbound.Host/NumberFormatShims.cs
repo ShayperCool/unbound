@@ -79,11 +79,15 @@ static class NumberFormatShims
 
     /// <summary><see cref="Redirect"/>, or the image as it is (reported) when it cannot be rewritten:
     /// the assembly still loads, formatting numbers and exceptions as .NET does.</summary>
-    internal static byte[] TryRedirect(byte[] image)
+    internal static byte[] TryRedirect(byte[] image) => TryRedirect(image, forPlayer: false);
+
+    internal static byte[] TryRedirectForPlayer(byte[] image) => TryRedirect(image, forPlayer: true);
+
+    static byte[] TryRedirect(byte[] image, bool forPlayer)
     {
         try
         {
-            return Redirect(image);
+            return Redirect(image, forPlayer);
         }
         catch (Exception e)
         {
@@ -96,7 +100,11 @@ static class NumberFormatShims
         }
     }
 
-    internal static byte[] Redirect(byte[] image)
+    internal static byte[] Redirect(byte[] image) => Redirect(image, forPlayer: false);
+
+    internal static byte[] RedirectForPlayer(byte[] image) => Redirect(image, forPlayer: true);
+
+    static byte[] Redirect(byte[] image, bool forPlayer)
     {
         if (!ReferencesShimmedNames(image)) return image;
         using var input = new MemoryStream(image);
@@ -114,6 +122,7 @@ static class NumberFormatShims
             instance.GenericArguments.Add(argument);
             return instance;
         }
+        bool changed = false;
         foreach (var type in module.GetTypes())
         {
             foreach (var method in type.Methods)
@@ -134,6 +143,7 @@ static class NumberFormatShims
                         instruction.OpCode = OpCodes.Call;
                         instruction.Operand = Instance(constrainedShim, receiver);
                         Nop(il, constrained);
+                        changed = true;
                         continue;
                     }
                     if (target is GenericInstanceMethod { GenericArguments.Count: 1 } generic && FindGenericShim(generic.ElementMethod) is { } genericShim)
@@ -141,6 +151,7 @@ static class NumberFormatShims
                         // (callvirt on a StringBuilder: the shim takes it as its first argument.)
                         instruction.OpCode = OpCodes.Call;
                         instruction.Operand = Instance(genericShim, generic.GenericArguments[0]);
+                        changed = true;
                         continue;
                     }
                     var shim = FindShim(target.Name, target.DeclaringType.FullName, target.HasThis,
@@ -150,24 +161,32 @@ static class NumberFormatShims
                     instruction.OpCode = OpCodes.Call;
                     instruction.Operand = ReferenceTo(shim);
                     if (constrained != null) Nop(il, constrained);
+                    changed = true;
                 }
             }
         }
-        // Every shim referenced, used or not: a hot-reload delta's calls are redirected to these
-        // references (a delta cannot be given new ones once emitted).
-        var holder = new Mono.Cecil.TypeDefinition("", "<Unbound>NumberFormatShims",
-            Mono.Cecil.TypeAttributes.NotPublic | Mono.Cecil.TypeAttributes.Abstract | Mono.Cecil.TypeAttributes.Sealed, module.TypeSystem.Object);
-        var keep = new Mono.Cecil.MethodDefinition("References",
-            Mono.Cecil.MethodAttributes.Private | Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.HideBySig, module.TypeSystem.Void);
-        var body = keep.Body.GetILProcessor();
-        foreach (var shim in s_Shims.Values.OrderBy(m => Key(m.Name, m.GetParameters().Select(p => p.ParameterType.FullName!)), StringComparer.Ordinal))
+        if (forPlayer)
         {
-            body.Emit(OpCodes.Ldtoken, ReferenceTo(shim));
-            body.Emit(OpCodes.Pop);
+            if (!changed) return image;
         }
-        body.Emit(OpCodes.Ret);
-        holder.Methods.Add(keep);
-        module.Types.Add(holder);
+        else
+        {
+            // Every shim referenced, used or not: a hot-reload delta's calls are redirected to these
+            // references (a delta cannot be given new ones once emitted).
+            var holder = new Mono.Cecil.TypeDefinition("", "<Unbound>NumberFormatShims",
+                Mono.Cecil.TypeAttributes.NotPublic | Mono.Cecil.TypeAttributes.Abstract | Mono.Cecil.TypeAttributes.Sealed, module.TypeSystem.Object);
+            var keep = new Mono.Cecil.MethodDefinition("References",
+                Mono.Cecil.MethodAttributes.Private | Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.HideBySig, module.TypeSystem.Void);
+            var body = keep.Body.GetILProcessor();
+            foreach (var shim in s_Shims.Values.OrderBy(m => Key(m.Name, m.GetParameters().Select(p => p.ParameterType.FullName!)), StringComparer.Ordinal))
+            {
+                body.Emit(OpCodes.Ldtoken, ReferenceTo(shim));
+                body.Emit(OpCodes.Pop);
+            }
+            body.Emit(OpCodes.Ret);
+            holder.Methods.Add(keep);
+            module.Types.Add(holder);
+        }
         using var output = new MemoryStream();
         AccessChecks.Write(assembly, output);
         return output.ToArray();
