@@ -18,19 +18,20 @@ libc = "0.2"
 libloading = "0.8"
 serde.workspace = true
 serde_json.workspace = true
-symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "ogg", "vorbis", "flac", "aiff"] }
 texture2ddecoder = "0.1"
 tracing.workspace = true
 unbound-bundle.workspace = true
 unbound-compat.workspace = true
 unbound-graphics.workspace = true
 unbound-jobs.workspace = true
+unbound-mobile-runtime.workspace = true
 unbound-plugin-api.workspace = true
 unbound-scene.workspace = true
 unbound-world.workspace = true
 unbound-yaml.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
+unbound-mobile-runtime = { path = "../unbound-mobile-runtime", features = ["wgpu"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
 jni-sys = "0.3"
 ndk = "0.9"

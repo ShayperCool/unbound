@@ -12,10 +12,19 @@ use crate::plugins;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
+use unbound_mobile_runtime::culling::{
+    aabb_outside_frustum, compute_mesh_bounds_floats, extract_frustum_planes,
+};
+use unbound_mobile_runtime::render_state::{
+    maybe_srgb_to_linear, model_has_negative_det, vendor_name_from_id,
+    wgpu_helpers::{
+        DEPTH_STENCIL_FORMAT, blend_state_from_mode, cull_mode_to_wgpu,
+        depth_stencil_state_from_key, front_face_from_key,
+    },
+};
 use unbound_plugin_api::{RENDERER_OPENGLES30, RENDERER_VULKAN};
 use winit::window::Window;
 
-const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const SHADOW_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Use the same depth-stencil format as the main pass so GLES3 FBO rebinding replaces both
 /// `GL_DEPTH_ATTACHMENT` and `GL_STENCIL_ATTACHMENT` atomically (`GL_FRAMEBUFFER_COMPLETE`).
@@ -729,6 +738,7 @@ struct GpuMesh {
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 struct GpuTexture {
@@ -1580,12 +1590,14 @@ impl AndroidRenderer {
                 mapped_at_creation: false,
             });
             self.queue.write_buffer(&index_buf, 0, i_bytes);
+            let bounds = compute_mesh_bounds_floats(&upload.vertices);
             self.gpu_meshes.insert(
                 upload.mesh_id,
                 GpuMesh {
                     vertex_buf,
                     index_buf,
                     index_count: upload.indices.len() as u32,
+                    bounds,
                 },
             );
         }
@@ -1960,11 +1972,27 @@ impl AndroidRenderer {
                 });
 
                 let lighting_offset = (pass_idx * LIGHTING_STRIDE) as u32;
+                let frustum = if pass_cmd.is_overlay {
+                    None
+                } else {
+                    extract_frustum_planes(&pass_cmd.view_proj)
+                };
                 let mut active_pipe_key: Option<u64> = None;
                 let mut active_stencil_ref: Option<u32> = None;
                 let mut lighting_bound = false;
                 let mut dyn_bound = false;
                 for draw in &pass_cmd.draws {
+                    // Rust-side AABB frustum culling for cached non-skybox meshes (matching iOS).
+                    if draw.mesh_id != 0
+                        && draw.params[0] < 5.5
+                        && let Some(ref planes) = frustum
+                        && let Some(gpu_mesh) = self.gpu_meshes.get(&draw.mesh_id)
+                        && let Some((bmin, bmax)) = gpu_mesh.bounds
+                        && aabb_outside_frustum(bmin, bmax, &draw.model, planes)
+                    {
+                        slot += 1;
+                        continue;
+                    }
                     let mut flags = draw.state_flags;
                     if draw_state::cull_mode(flags) != draw_state::CULL_NONE
                         && (is_offscreen ^ model_has_negative_det(&draw.model))
@@ -2090,81 +2118,6 @@ impl AndroidRenderer {
     }
 }
 
-fn unity_compare_to_wgpu(code: u64, default: wgpu::CompareFunction) -> wgpu::CompareFunction {
-    match code {
-        1 => wgpu::CompareFunction::Never,
-        2 => wgpu::CompareFunction::Less,
-        3 => wgpu::CompareFunction::Equal,
-        4 => wgpu::CompareFunction::LessEqual,
-        5 => wgpu::CompareFunction::Greater,
-        6 => wgpu::CompareFunction::NotEqual,
-        7 => wgpu::CompareFunction::GreaterEqual,
-        8 => wgpu::CompareFunction::Always,
-        _ => default,
-    }
-}
-
-fn unity_stencil_op_to_wgpu(code: u64) -> wgpu::StencilOperation {
-    match code {
-        1 => wgpu::StencilOperation::Zero,
-        2 => wgpu::StencilOperation::Replace,
-        3 => wgpu::StencilOperation::IncrementClamp,
-        4 => wgpu::StencilOperation::DecrementClamp,
-        5 => wgpu::StencilOperation::Invert,
-        6 => wgpu::StencilOperation::IncrementWrap,
-        7 => wgpu::StencilOperation::DecrementWrap,
-        _ => wgpu::StencilOperation::Keep,
-    }
-}
-
-fn blend_state_from_mode(mode: u64) -> Option<wgpu::BlendState> {
-    match mode {
-        draw_state::BLEND_OPAQUE => None,
-        draw_state::BLEND_PREMUL => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        draw_state::BLEND_ADDITIVE => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        draw_state::BLEND_PREMUL_ADDITIVE => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        draw_state::BLEND_MULTIPLY => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        draw_state::BLEND_SCREEN => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDst,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        _ => Some(wgpu::BlendState::ALPHA_BLENDING),
-    }
-}
-
 fn create_pipeline_for_state(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -2173,41 +2126,7 @@ fn create_pipeline_for_state(
     key: u64,
 ) -> wgpu::RenderPipeline {
     let blend_mode = key & draw_state::BLEND_MASK;
-    let depth_write = (key & draw_state::DEPTH_WRITE) != 0;
-    let depth_compare = unity_compare_to_wgpu(
-        (key >> draw_state::DEPTH_COMP_SHIFT) & 0xF,
-        wgpu::CompareFunction::LessEqual,
-    );
     let color_write_off = (key & draw_state::COLOR_WRITE_OFF) != 0;
-    let stencil_comp = unity_compare_to_wgpu(
-        (key >> draw_state::STENCIL_COMP_SHIFT) & 0xF,
-        wgpu::CompareFunction::Always,
-    );
-    let stencil_pass_op = unity_stencil_op_to_wgpu((key >> draw_state::STENCIL_OP_SHIFT) & 0xF);
-    let (read_mask, write_mask) = if (key & draw_state::HAS_STENCIL_MASKS) != 0 {
-        (
-            ((key >> draw_state::STENCIL_READ_SHIFT) & 0xFF) as u32,
-            ((key >> draw_state::STENCIL_WRITE_SHIFT) & 0xFF) as u32,
-        )
-    } else {
-        (0xFF, 0xFF)
-    };
-    let stencil_face = wgpu::StencilFaceState {
-        compare: stencil_comp,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Keep,
-        pass_op: stencil_pass_op,
-    };
-    let stencil = if draw_state::has_stencil(key) {
-        wgpu::StencilState {
-            front: stencil_face,
-            back: stencil_face,
-            read_mask,
-            write_mask,
-        }
-    } else {
-        wgpu::StencilState::default()
-    };
 
     let vertex_attrs = [
         wgpu::VertexAttribute {
@@ -2232,16 +2151,6 @@ fn create_pipeline_for_state(
         },
     ];
     let is_lit = draw_state::is_lit_3d(key);
-    let cull_mode = match draw_state::cull_mode(key) {
-        draw_state::CULL_BACK => Some(wgpu::Face::Back),
-        draw_state::CULL_FRONT => Some(wgpu::Face::Front),
-        _ => None,
-    };
-    let front_face = if (key & draw_state::FRONT_FACE_CCW) != 0 {
-        wgpu::FrontFace::Ccw
-    } else {
-        wgpu::FrontFace::Cw
-    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(if is_lit {
             "unbound-android-lit3d-pipeline"
@@ -2262,19 +2171,13 @@ fn create_pipeline_for_state(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face,
-            cull_mode,
+            front_face: front_face_from_key(key),
+            cull_mode: cull_mode_to_wgpu(key),
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_STENCIL_FORMAT,
-            depth_write_enabled: Some(depth_write),
-            depth_compare: Some(depth_compare),
-            stencil,
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: Some(depth_stencil_state_from_key(key, DEPTH_STENCIL_FORMAT)),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
@@ -2411,18 +2314,6 @@ fn create_lighting_ring(
         ],
     });
     (buf, bg)
-}
-
-fn maybe_srgb_to_linear(c: f32, is_srgb_surface: bool) -> f64 {
-    let x = c.clamp(0.0, 1.0);
-    if !is_srgb_surface {
-        return f64::from(x);
-    }
-    if x <= 0.04045 {
-        f64::from(x / 12.92)
-    } else {
-        f64::from(((x + 0.055) / 1.055).powf(2.4))
-    }
 }
 
 fn create_sampler(
@@ -2570,20 +2461,6 @@ fn create_gpu_texture_compressed(
     }
 }
 
-fn vendor_name_from_id(vendor_id: u32) -> &'static str {
-    match vendor_id {
-        0x5143 => "Qualcomm",
-        0x13B5 => "ARM",
-        0x1010 => "Imagination Technologies",
-        0x10DE => "NVIDIA",
-        0x1002 => "AMD",
-        0x8086 => "Intel",
-        0x106B => "Apple",
-        0x1AE0 => "Google",
-        _ => "Unknown",
-    }
-}
-
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("unbound-android-depth"),
@@ -2671,12 +2548,6 @@ fn create_gpu_render_target(
         _depth_texture: depth_texture,
         depth_view,
     }
-}
-
-fn model_has_negative_det(m: &[f32; 16]) -> bool {
-    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9])
-        + m[8] * (m[1] * m[6] - m[2] * m[5]);
-    det < 0.0
 }
 
 fn create_uniform_ring(
