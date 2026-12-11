@@ -831,5 +831,198 @@ namespace UnityEngine.Tests
             }
             return result;
         }
+
+        [Fact]
+        public void NoScreenspaceShadowsForcesSingleCascadeAndSkipsShadowDepth()
+        {
+            var definesField = typeof(GraphicsSettings).GetField("s_PlatformDefines", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var savedDefines = definesField.GetValue(null);
+            int savedCascades = QualitySettings.shadowCascades;
+            var savedShadows = QualitySettings.shadows;
+            float savedDistance = QualitySettings.shadowDistance;
+            var camGo = new GameObject("no-sss-cam");
+            var lightGo = new GameObject("no-sss-sun");
+            try
+            {
+                QualitySettings.shadowCascades = 4;
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 60f;
+                var cam = camGo.AddComponent<Camera>();
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 100f;
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.shadows = LightShadows.Soft;
+                var ctx = FrameBuilder.ContextOf(cam);
+
+                // Control: with screen-space shadows enabled, perspective uses 4 cascades and needs CameraDepth.
+                GraphicsSettings.SetPlatformShaderDefines(Array.Empty<string>());
+                Assert.True(GraphicsSettings.UsesScreenSpaceShadows);
+                Assert.Equal(4, FrameBuilder.BuiltinShadowCascades(false));
+                Assert.True(FrameBuilder.NeedsShadowDepth(ctx));
+
+                // With UNITY_NO_SCREENSPACE_SHADOWS, cascades clamp to 1 and forward shadows skip CameraDepth.
+                GraphicsSettings.SetPlatformShaderDefines(new[] { "UNITY_NO_SCREENSPACE_SHADOWS" });
+                Assert.False(GraphicsSettings.UsesScreenSpaceShadows);
+                Assert.Equal(1, FrameBuilder.BuiltinShadowCascades(false));
+                Assert.Equal(1, FrameBuilder.BuiltinShadowCascades(true));
+                Assert.False(FrameBuilder.NeedsShadowDepth(ctx));
+            }
+            finally
+            {
+                definesField.SetValue(null, savedDefines);
+                QualitySettings.shadowCascades = savedCascades;
+                QualitySettings.shadows = savedShadows;
+                QualitySettings.shadowDistance = savedDistance;
+                Object.DestroyImmediate(lightGo);
+                Object.DestroyImmediate(camGo);
+            }
+        }
+
+        [Fact]
+        public void DirectDirectionalShadowBindsDepthMapDirectlyAndSkipsCollector()
+        {
+            var definesField = typeof(GraphicsSettings).GetField("s_PlatformDefines", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var savedDefines = definesField.GetValue(null);
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            int savedCascades = QualitySettings.shadowCascades;
+            var savedShadows = QualitySettings.shadows;
+            float savedDistance = QualitySettings.shadowDistance;
+            var savedStream = GfxStream.Current;
+
+            var camGo = new GameObject("direct-shadow-cam");
+            var mainGo = new GameObject("direct-shadow-main");
+            var extraGo = new GameObject("direct-shadow-extra");
+            var beforeShadowCb = new CommandBuffer { name = "before-shadow" };
+            var afterShadowCb = new CommandBuffer { name = "after-shadow" };
+            var beforeMaskCb = new CommandBuffer { name = "before-mask" };
+            var afterMaskCb = new CommandBuffer { name = "after-mask" };
+            try
+            {
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                    "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{\"RenderType\":\"Opaque\"},\"passes\":["
+                    + "{\"name\":\"Forward\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":false},"
+                    + "{\"name\":\"Shadow\",\"tags\":{\"LightMode\":\"ShadowCaster\"},\"lighting\":false}"
+                    + "]}";
+
+                QualitySettings.shadowCascades = 4;
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 60f;
+
+                var cam = camGo.AddComponent<Camera>();
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 100f;
+                cam.aspect = 1f;
+                camGo.transform.position = new Vector3(0f, 5f, -10f);
+                camGo.transform.LookAt(Vector3.zero);
+                var ctx = FrameBuilder.ContextOf(cam);
+
+                var main = mainGo.AddComponent<Light>();
+                main.type = LightType.Directional;
+                main.shadows = LightShadows.Soft;
+                main.shadowStrength = 0.5f;
+                main.shadowNormalBias = 0.4f;
+                main.intensity = 1f;
+                mainGo.transform.rotation = Quaternion.Euler(50f, -130f, 0f);
+
+                // Track which LightEvents run by setting distinct global floats from each CommandBuffer.
+                int beforeShadowId = Shader.PropertyToID("_ProbeBeforeShadow");
+                int afterShadowId = Shader.PropertyToID("_ProbeAfterShadow");
+                int beforeMaskId = Shader.PropertyToID("_ProbeBeforeMask");
+                int afterMaskId = Shader.PropertyToID("_ProbeAfterMask");
+                beforeShadowCb.SetGlobalFloat(beforeShadowId, 1f);
+                afterShadowCb.SetGlobalFloat(afterShadowId, 1f);
+                beforeMaskCb.SetGlobalFloat(beforeMaskId, 1f);
+                afterMaskCb.SetGlobalFloat(afterMaskId, 1f);
+                main.AddCommandBuffer(LightEvent.BeforeShadowMap, beforeShadowCb);
+                main.AddCommandBuffer(LightEvent.AfterShadowMap, afterShadowCb);
+                main.AddCommandBuffer(LightEvent.BeforeScreenspaceMask, beforeMaskCb);
+                main.AddCommandBuffer(LightEvent.AfterScreenspaceMask, afterMaskCb);
+
+                var extra = extraGo.AddComponent<Light>();
+                extra.type = LightType.Directional;
+                extra.shadows = LightShadows.Hard;
+                extra.shadowStrength = 0.7f;
+                extra.intensity = 0.5f;
+                extraGo.transform.rotation = Quaternion.Euler(35f, 45f, 0f);
+
+                GraphicsSettings.SetPlatformShaderDefines(new[] { "UNITY_NO_SCREENSPACE_SHADOWS" });
+
+                // 1. Soft directional shadow in forward rendering binds depth map directly (Bilinear, CompareDepths) and skips collector.
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                Assert.True(FrameBuilder.HasScreenShadowsForTests);
+                var softDirect = FrameBuilder.ScreenShadowMaskForTests;
+                Assert.NotNull(softDirect);
+                Assert.Equal(GraphicsFormat.None, softDirect.graphicsFormat);
+                Assert.Equal(ShadowSamplingMode.CompareDepths, softDirect.descriptor.shadowSamplingMode);
+                Assert.Equal(FilterMode.Bilinear, softDirect.filterMode);
+                Assert.Equal(1f, Shader.GetGlobalFloat(beforeShadowId));
+                Assert.Equal(1f, Shader.GetGlobalFloat(afterShadowId));
+                Assert.Equal(0f, Shader.GetGlobalFloat(beforeMaskId));
+                Assert.Equal(0f, Shader.GetGlobalFloat(afterMaskId));
+
+                // Additional directional light receives depth map + unity_WorldToShadow in ForwardAdd properties.
+                var addProps = new Dictionary<int, object>();
+                FrameBuilder.AddPassShadowForTests(extra, true, addProps, out var addKw, out var addSoftKw);
+                Assert.Equal("SHADOWS_SCREEN", addKw);
+                Assert.Null(addSoftKw);
+                var extraMap = Assert.IsType<RenderTexture>(addProps[Shader.PropertyToID("_ShadowMapTexture")]);
+                Assert.Equal(GraphicsFormat.None, extraMap.graphicsFormat);
+                Assert.Equal(ShadowSamplingMode.CompareDepths, extraMap.descriptor.shadowSamplingMode);
+                Assert.Equal(FilterMode.Point, extraMap.filterMode);
+                var extraMats = Assert.IsType<Matrix4x4[]>(addProps[Shader.PropertyToID("unity_WorldToShadow")]);
+                Assert.Equal(4, extraMats.Length);
+                Assert.NotEqual(Matrix4x4.identity, extraMats[0]);
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+
+                // 2. Hard directional shadow control in direct mode uses Point filter.
+                main.shadows = LightShadows.Hard;
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                var hardDirect = FrameBuilder.ScreenShadowMaskForTests;
+                Assert.NotNull(hardDirect);
+                Assert.Equal(GraphicsFormat.None, hardDirect.graphicsFormat);
+                Assert.Equal(FilterMode.Point, hardDirect.filterMode);
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+
+                // 3. Deferred control: even with UNITY_NO_SCREENSPACE_SHADOWS, deferred collects an ARGB32 screen-space mask.
+                main.shadows = LightShadows.Soft;
+                Shader.SetGlobalFloat(beforeMaskId, 0f);
+                Shader.SetGlobalFloat(afterMaskId, 0f);
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: true);
+                var deferredMask = FrameBuilder.ScreenShadowMaskForTests;
+                Assert.NotNull(deferredMask);
+                Assert.NotEqual(GraphicsFormat.None, deferredMask.graphicsFormat);
+                Assert.Equal(1f, Shader.GetGlobalFloat(beforeMaskId));
+                Assert.Equal(1f, Shader.GetGlobalFloat(afterMaskId));
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+            }
+            finally
+            {
+                definesField.SetValue(null, savedDefines);
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                QualitySettings.shadowCascades = savedCascades;
+                QualitySettings.shadows = savedShadows;
+                QualitySettings.shadowDistance = savedDistance;
+                GfxStream.Restore(savedStream);
+                GfxStream.Flush();
+                beforeShadowCb.Dispose();
+                afterShadowCb.Dispose();
+                beforeMaskCb.Dispose();
+                afterMaskCb.Dispose();
+                Object.DestroyImmediate(extraGo);
+                Object.DestroyImmediate(mainGo);
+                Object.DestroyImmediate(camGo);
+            }
+        }
     }
 }

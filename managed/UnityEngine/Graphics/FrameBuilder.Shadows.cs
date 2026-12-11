@@ -26,6 +26,9 @@ namespace Unbound.Runtime
         /// global one does not reach it).</summary>
         static RenderTexture s_ScreenShadowMask;
         static readonly Dictionary<int, object> s_CollectorProperties = new Dictionary<int, object>();
+        static readonly float[] s_WorldToShadow = new float[64];
+        static readonly float[] s_SplitSpheres = new float[16];
+        static readonly float[] s_ShadowOffsets = new float[16];
 
         /// <summary>A light's shadow map size, as the built-in pipeline picks it: the light's pixel
         /// size (the larger side of what it reaches on screen) times the quality's multiplier (Very
@@ -55,27 +58,30 @@ namespace Unbound.Runtime
         /// <c>_WorldSpaceLightPos0</c> to their own light; the base passes get the main light's
         /// back (measured: tests/projects/rendersettingssun shadows short, an other directional
         /// light casting shadows).</summary>
-        static void RenderShadows(Camera camera, CameraContext context, int width, int height)
+        static void RenderShadows(Camera camera, CameraContext context, int width, int height, bool deferred = false)
         {
-            RenderAdditionalShadows(camera, context, width, height);
-            RenderMainLightShadows(camera, context, width, height);
+            bool collectScreenSpace = deferred || GraphicsSettings.UsesScreenSpaceShadows;
+            RenderAdditionalShadows(camera, context, width, height, collectScreenSpace);
+            RenderMainLightShadows(camera, context, width, height, collectScreenSpace);
             GfxStream.GlobalVector("_WorldSpaceLightPos0", LightingGlobals.MainLightPosition(LightingGlobals.MainLightOf()));
         }
 
-        /// <summary>Draws the main light's shadows for a camera into its screen-space mask and
-        /// makes it the forward base passes' _ShadowMapTexture; false when the light casts none.</summary>
-        static bool RenderMainLightShadows(Camera camera, CameraContext context, int width, int height)
+        /// <summary>Draws the main light's shadows for a camera (either into its screen-space mask
+        /// or directly into a single-cascade depth shadow map when <c>UNITY_NO_SCREENSPACE_SHADOWS</c>
+        /// is active in forward rendering) and binds it as <c>_ShadowMapTexture</c>; false when the
+        /// light casts none.</summary>
+        static bool RenderMainLightShadows(Camera camera, CameraContext context, int width, int height, bool collectScreenSpace)
         {
             s_ScreenShadows = false;
             s_ScreenShadowMask = null;
             var light = LightingGlobals.MainLightOf();
             if (light == null || light.shadows == LightShadows.None || QualitySettings.shadows == ShadowQuality.Disable) return false;
             if (GraphicsSettings.ScreenShadowsDisabled()) return false;
-            var mask = RenderDirectionalShadow(light, camera, context, width, height);
-            if (mask == null) return false;
-            GfxStream.GlobalTexture("_ShadowMapTexture", TextureHandles.Of(mask));
+            var shadow = RenderDirectionalShadow(light, camera, context, width, height, collectScreenSpace, captureMatrices: false, out _);
+            if (shadow == null) return false;
+            GfxStream.GlobalTexture("_ShadowMapTexture", TextureHandles.Of(shadow));
             s_ScreenShadows = true;
-            s_ScreenShadowMask = mask;
+            s_ScreenShadowMask = shadow;
             return true;
         }
 
@@ -135,10 +141,13 @@ namespace Unbound.Runtime
         /// not <see cref="s_CameraDepth"/> (0: that one); a deferred camera's G-buffer depth.</summary>
         static ulong s_CameraDepthBuffer;
 
-        /// <summary>The built-in orthographic camera uses one directional shadow map in the
-        /// measured rendering profile, independently of the configured cascade count.</summary>
+        /// <summary>The built-in directional cascade count: 1 when the active tier disables
+        /// cascaded/screen-space shadow maps (<c>UNITY_NO_SCREENSPACE_SHADOWS</c>) or on an
+        /// orthographic camera in the measured rendering profile; otherwise the quality level's
+        /// cascade count.</summary>
         internal static int BuiltinShadowCascades(bool orthographic)
         {
+            if (!GraphicsSettings.UsesScreenSpaceShadows) return 1;
             if (Compat.RenderingMeasured && orthographic) return 1;
             int count = QualitySettings.shadowCascades;
             return count >= 4 ? 4 : count >= 2 ? 2 : 1;
@@ -182,39 +191,54 @@ namespace Unbound.Runtime
             return 0;
         }
 
-        /// <summary>A directional light's shadows collected into a screen-space mask (what its
-        /// passes read with SHADOWS_SCREEN); null when it casts none.</summary>
-        static RenderTexture RenderDirectionalShadow(Light light, Camera camera, CameraContext context, int width, int height)
+        /// <summary>A directional light's shadows: either collected into a screen-space mask (when
+        /// <paramref name="collectScreenSpace"/> is true: desktop/cascaded forward or deferred) or
+        /// returned as the single-cascade depth shadow map directly (when forward shaders compile
+        /// with <c>UNITY_NO_SCREENSPACE_SHADOWS</c> and sample <c>_ShadowMapTexture</c> with a
+        /// comparison sampler and <c>unity_WorldToShadow[0]</c>); null when it casts none.</summary>
+        static RenderTexture RenderDirectionalShadow(Light light, Camera camera, CameraContext context, int width, int height,
+            bool collectScreenSpace, bool captureMatrices, out Matrix4x4[] worldToShadowMatrices)
         {
+            worldToShadowMatrices = null;
             float distance = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
             if (distance <= context.NearClip) return null;
-            // The project's collector shader where the target collects shadows in screen space,
-            // else Unity's own standing for the direct shadow map reads.
-            var collector = GraphicsSettings.UsesScreenSpaceShadows
-                ? GraphicsSettings.RendererMaterial(BuiltinShaderType.ScreenSpaceShadows, ref s_Collector)
-                : s_OwnCollector ??= new Material(Shader.Find("Hidden/Internal-ScreenSpaceShadows")) { hideFlags = HideFlags.HideAndDontSave };
-            if (collector == null) return null;
+            Material collector = null;
+            if (collectScreenSpace)
+            {
+                // The project's collector shader where the target collects shadows in screen space,
+                // else Unity's own collector (deferred shading always collects into a 2D mask).
+                collector = GraphicsSettings.UsesScreenSpaceShadows
+                    ? GraphicsSettings.RendererMaterial(BuiltinShaderType.ScreenSpaceShadows, ref s_Collector)
+                    : s_OwnCollector ??= new Material(Shader.Find("Hidden/Internal-ScreenSpaceShadows")) { hideFlags = HideFlags.HideAndDontSave };
+                if (collector == null) return null;
+            }
             if (QualitySettings.shadowNearPlaneOffset != 3f)
                 Stubs.Ignored("QualitySettings.shadowNearPlaneOffset", "directional shadow maps keep the near plane measured at the default offset of 3");
-            int cascades = BuiltinShadowCascades(context.Orthographic);
+            int cascades = collectScreenSpace ? BuiltinShadowCascades(context.Orthographic) : 1;
             var ratios = cascades == 4 ? QualitySettings.shadowCascade4Split : new Vector3(QualitySettings.shadowCascade2Split, 0f, 0f);
             int atlas = ShadowMapSize(light, Mathf.Max(width, height));
             int tile = cascades == 1 ? atlas : atlas / 2;
             int atlasHeight = BuiltinShadowAtlasHeight(atlas, cascades);
             bool soft = light.shadows == LightShadows.Soft && QualitySettings.shadows == ShadowQuality.All;
 
-            // The camera's depth texture first, then the light's casters.
-            var depth = CameraDepth(context, width, height);
+            // The camera's depth texture is only needed when collecting shadows in screen space.
+            var depth = collectScreenSpace ? CameraDepth(context, width, height) : null;
             CollectCasters(light, context);
             GfxStream.Keyword("SHADOWS_DEPTH", true);
 
             // The cascades, each leaving its bias set (the last one's stays, as in the Editor).
             var shadowMap = Temporary(new RenderTextureDescriptor(atlas, atlasHeight, GraphicsFormat.None, BuiltinShadowDepthFormat) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
+            // Without cascaded/screen-space shadows, hard directional shadow maps use Point and
+            // soft ones use Bilinear (hardware 2x2 PCF); cascaded maps use Bilinear.
+            var shadowFilter = !GraphicsSettings.UsesScreenSpaceShadows && !soft ? FilterMode.Point : FilterMode.Bilinear;
+            if (shadowMap.filterMode != shadowFilter) shadowMap.filterMode = shadowFilter;
+            if (shadowMap.wrapMode != TextureWrapMode.Clamp) shadowMap.wrapMode = TextureWrapMode.Clamp;
             ulong shadowTarget = TextureHandles.Of(shadowMap);
             var lightToWorld = light.LocalToWorldNoScale;
             var forward = light.transform.forward;
-            var worldToShadow = new float[64];
-            var spheres = new float[16];
+            Array.Clear(s_WorldToShadow, 0, s_WorldToShadow.Length);
+            Array.Clear(s_SplitSpheres, 0, s_SplitSpheres.Length);
+            var firstWorldToShadow = Matrix4x4.identity;
             Vector4 splitsNear = default, splitsFar = default, radii = default;
             float near = context.NearClip;
             var parameters = default(ScriptableCullingParameters);
@@ -244,9 +268,10 @@ namespace Unbound.Runtime
                 float half = 1f / Mathf.Max(projection.m00, 1e-8f);
                 float range = 2f / Mathf.Max(-projection.m22, 1e-8f);
                 float texel = 2f * half / tile;
-                // The normal offset is the bias in texels, 3.65 times wider for the soft filter's
-                // kernel (measured: tests/projects/lighting's shadow_globals_*).
-                float normalBias = light.shadowNormalBias * texel * (soft ? 3.65f : 1f);
+                // The normal offset is the bias in texels, 3.65 times wider for the screen-space
+                // soft PCF filter's kernel; direct shadow map sampling (UNITY_NO_SCREENSPACE_SHADOWS)
+                // keeps 1x (measured: tests/projects/lighting's shadow_globals_* and Unity 6000.0.71f1).
+                float normalBias = light.shadowNormalBias * texel * (soft && GraphicsSettings.UsesScreenSpaceShadows ? 3.65f : 1f);
                 // The bias in clip-space depth: twice the bias over the depth range on OpenGL
                 // Core, scaled by the device's clip depth (Vulkan: half of it, negated).
                 float clipBias = light.shadowBias * 2f / range * Unbound.Runtime.GraphicsDeviceProfile.Current.ClipDepthSlope;
@@ -260,11 +285,12 @@ namespace Unbound.Runtime
                 // Clip space to the cascade's tile of the atlas, depth as the shadow map stores it.
                 var toTexture = BuiltinShadowTileTransform(atlas, atlasHeight, tile, c);
                 var m = toTexture * projection * view;
-                for (int k = 0; k < 16; k++) worldToShadow[c * 16 + k] = m[k % 4, k / 4];
-                spheres[c * 4] = sphere.x;
-                spheres[c * 4 + 1] = sphere.y;
-                spheres[c * 4 + 2] = sphere.z;
-                spheres[c * 4 + 3] = sphere.w * sphere.w;
+                if (c == 0) firstWorldToShadow = m;
+                for (int k = 0; k < 16; k++) s_WorldToShadow[c * 16 + k] = m[k % 4, k / 4];
+                s_SplitSpheres[c * 4] = sphere.x;
+                s_SplitSpheres[c * 4 + 1] = sphere.y;
+                s_SplitSpheres[c * 4 + 2] = sphere.z;
+                s_SplitSpheres[c * 4 + 3] = sphere.w * sphere.w;
                 radii[c] = sphere.w * sphere.w;
                 float Ratio(int i) => i >= cascades - 1 ? 1f : i switch { 0 => ratios.x, 1 => ratios.y, _ => ratios.z };
                 splitsNear[c] = c == 0 ? near : near + Ratio(c - 1) * (distance - near);
@@ -275,20 +301,34 @@ namespace Unbound.Runtime
             GfxStream.DepthBias(0f, 0f);
             RunLightEvent(camera, light, LightEvent.AfterShadowMap, shadowMap);
 
+            GfxStream.GlobalArray("unity_WorldToShadow", 16, s_WorldToShadow);
+            // Strength, far over distance, and the fade from half to 0.7 of the distance away from
+            // a center 0.3 of the distance along the view (measured).
+            GfxStream.GlobalVector("_LightShadowData", LightShadowData(light, context));
+            SetShadowFade(context);
+
+            if (!collectScreenSpace)
+            {
+                float hx = 0.5f / atlas, hy = 0.5f / atlasHeight;
+                s_ShadowOffsets[0] = -hx; s_ShadowOffsets[1] = -hy; s_ShadowOffsets[2] = 0f; s_ShadowOffsets[3] = 0f;
+                s_ShadowOffsets[4] = hx; s_ShadowOffsets[5] = -hy; s_ShadowOffsets[6] = 0f; s_ShadowOffsets[7] = 0f;
+                s_ShadowOffsets[8] = -hx; s_ShadowOffsets[9] = hy; s_ShadowOffsets[10] = 0f; s_ShadowOffsets[11] = 0f;
+                s_ShadowOffsets[12] = hx; s_ShadowOffsets[13] = hy; s_ShadowOffsets[14] = 0f; s_ShadowOffsets[15] = 0f;
+                GfxStream.GlobalArray("_ShadowOffsets", 4, s_ShadowOffsets);
+                if (captureMatrices)
+                    worldToShadowMatrices = new[] { firstWorldToShadow, Matrix4x4.identity, Matrix4x4.identity, Matrix4x4.identity };
+                return shadowMap;
+            }
+
             // Collect into the screen-space mask.
             var mask = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = false });
             SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(depth));
             GfxStream.GlobalTexture("_ShadowMapTexture", shadowTarget);
-            GfxStream.GlobalArray("unity_WorldToShadow", 16, worldToShadow);
-            GfxStream.GlobalArray("unity_ShadowSplitSpheres", 4, spheres);
+            GfxStream.GlobalArray("unity_ShadowSplitSpheres", 4, s_SplitSpheres);
             GfxStream.GlobalVector("unity_ShadowSplitSqRadii", radii);
             GfxStream.GlobalVector("_LightSplitsNear", splitsNear);
             GfxStream.GlobalVector("_LightSplitsFar", splitsFar);
-            // Strength, far over distance, and the fade from half to 0.7 of the distance away from
-            // a center 0.3 of the distance along the view (measured).
-            GfxStream.GlobalVector("_LightShadowData", LightShadowData(light, context));
-            SetShadowFade(context);
             bool spheresFit = QualitySettings.shadowProjection == ShadowProjection.StableFit;
             GfxStream.Keyword("SHADOWS_SPLIT_SPHERES", spheresFit);
             GfxStream.Keyword("SHADOWS_SINGLE_CASCADE", cascades == 1);
@@ -510,6 +550,13 @@ namespace Unbound.Runtime
         }
 
         internal static List<DrawItem> CollectedCastersForTests => s_Casters;
+        internal static RenderTexture ScreenShadowMaskForTests => s_ScreenShadowMask;
+        internal static bool HasScreenShadowsForTests => s_ScreenShadows;
+        internal static void RenderShadowsForTests(Camera camera, CameraContext context, int width, int height, bool deferred = false) =>
+            RenderShadows(camera, context, width, height, deferred);
+        internal static void AddPassShadowForTests(Light light, bool receives, Dictionary<int, object> properties, out string keyword, out string softKeyword) =>
+            AddPassShadow(light, receives, properties, out keyword, out softKeyword);
+        internal static void ReleaseShadowTemporariesForTests() => ReleaseShadowTemporaries();
 
         internal static bool BuiltinSeesShadowSplit(in DrawItem source, in ShadowSplitData split)
         {
@@ -593,7 +640,7 @@ namespace Unbound.Runtime
 
         /// <summary>The shadows of the camera's other shadowed lights (directional, spot and
         /// point), drawn before the main light's and the scene.</summary>
-        static void RenderAdditionalShadows(Camera camera, CameraContext context, int width, int height)
+        static void RenderAdditionalShadows(Camera camera, CameraContext context, int width, int height, bool collectScreenSpace)
         {
             s_LightShadows.Clear();
             if (QualitySettings.shadows == ShadowQuality.Disable) return;
@@ -612,9 +659,18 @@ namespace Unbound.Runtime
                         any = true;
                         break;
                     case LightType.Directional:
-                        var mask = RenderDirectionalShadow(light, camera, context, width, height);
-                        if (mask != null)
-                            s_LightShadows[light] = new LightShadow { Map = mask, Data = LightShadowData(light, context), Screen = true };
+                        var shadow = RenderDirectionalShadow(light, camera, context, width, height, collectScreenSpace, captureMatrices: !collectScreenSpace, out var matrices);
+                        if (shadow != null)
+                        {
+                            s_LightShadows[light] = new LightShadow
+                            {
+                                Map = shadow,
+                                WorldToShadow = matrices,
+                                Data = LightShadowData(light, context),
+                                Screen = true,
+                            };
+                            any = true;
+                        }
                         break;
                     default:
                         if (s_ShadowWarnings.Add(light.type.ToString()))
@@ -775,6 +831,8 @@ namespace Unbound.Runtime
             properties[s_LightShadowDataId] = shadow.Data;
             if (shadow.Screen)
             {
+                if (shadow.WorldToShadow != null)
+                    properties[s_WorldToShadowId] = shadow.WorldToShadow;
                 keyword = "SHADOWS_SCREEN";
                 return;
             }

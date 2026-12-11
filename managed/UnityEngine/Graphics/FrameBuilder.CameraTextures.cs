@@ -16,6 +16,7 @@ namespace Unbound.Runtime
         /// texture (they collect against it; measured: its events fire for a shadowed sun).</summary>
         internal static bool NeedsShadowDepth(CameraContext context)
         {
+            if (!GraphicsSettings.UsesScreenSpaceShadows) return false;
             if (QualitySettings.shadows == ShadowQuality.Disable) return false;
             if (Mathf.Min(QualitySettings.shadowDistance, context.FarClip) <= context.NearClip) return false;
             var main = LightingGlobals.MainLightOf();

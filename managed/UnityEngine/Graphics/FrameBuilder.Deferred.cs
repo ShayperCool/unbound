@@ -218,7 +218,7 @@ namespace Unbound.Runtime
             // depth as before (which depth Unity tests them against is unmeasured).
             s_CameraDepth = sampledDepth;
             s_CameraDepthBuffer = TextureHandles.Of(depth);
-            RenderShadows(camera, context, width, height);
+            RenderShadows(camera, context, width, height, deferred: true);
             GfxStream.GlobalTexture("_CameraDepthTexture", sampledHandle);
 
             // The lights and reflections draw as quads over the view (Unity's global).
