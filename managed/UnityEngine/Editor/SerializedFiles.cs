@@ -129,12 +129,33 @@ namespace Unbound.Runtime
 
         static string Overlay(string absolute)
         {
-            var preferences = Path.GetFullPath(UnityEditorInternal.InternalEditorUtility.unityPreferencesFolder).TrimEnd('/') + "/";
-            if (absolute.StartsWith(preferences, StringComparison.Ordinal))
+            var preferences = Path.GetFullPath(UnityEditorInternal.InternalEditorUtility.unityPreferencesFolder).Replace('\\', '/').TrimEnd('/') + "/";
+            var normalized = absolute.Replace('\\', '/');
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (normalized.StartsWith(preferences, comparison))
             {
-                var cache = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
-                if (string.IsNullOrEmpty(cache)) cache = Path.Combine(Environment.GetEnvironmentVariable("HOME") ?? "", ".cache");
-                return Path.Combine(cache, "unbound", "EditorPreferences", absolute.Substring(preferences.Length));
+                string cacheRoot = Environment.GetEnvironmentVariable("UNBOUND_CACHE");
+                if (string.IsNullOrEmpty(cacheRoot)) cacheRoot = Environment.GetEnvironmentVariable("UNBOUND_CACHE_DIR");
+                if (string.IsNullOrEmpty(cacheRoot))
+                {
+                    var xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+                    if (!string.IsNullOrEmpty(xdg)) cacheRoot = Path.Combine(xdg, "unbound");
+                }
+                if (string.IsNullOrEmpty(cacheRoot) && OperatingSystem.IsWindows())
+                {
+                    var local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+                    if (!string.IsNullOrEmpty(local)) cacheRoot = Path.Combine(local, "unbound");
+                }
+                if (string.IsNullOrEmpty(cacheRoot))
+                {
+                    var home = Environment.GetEnvironmentVariable("HOME") is { Length: > 0 } h
+                        ? h
+                        : Environment.GetEnvironmentVariable("USERPROFILE") is { Length: > 0 } u
+                            ? u
+                            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    cacheRoot = Path.Combine(home, ".cache", "unbound");
+                }
+                return Path.Combine(cacheRoot, "EditorPreferences", normalized.Substring(preferences.Length));
             }
             return null;
         }

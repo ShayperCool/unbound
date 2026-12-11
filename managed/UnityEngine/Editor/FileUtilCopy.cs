@@ -108,9 +108,10 @@ namespace UnityEditor
         static bool Inside(string path, string directory)
         {
             string parent = Path.GetDirectoryName(path);
-            string real = parent == null ? path : Path.Combine(ConsoleLogPath.Resolve(parent), Path.GetFileName(path));
-            string root = ConsoleLogPath.Resolve(directory);
-            return real == root || real.StartsWith(root + "/", StringComparison.Ordinal);
+            string real = (parent == null ? path : Path.Combine(ConsoleLogPath.Resolve(parent), Path.GetFileName(path))).Replace('\\', '/');
+            string root = ConsoleLogPath.Resolve(directory).Replace('\\', '/').TrimEnd('/');
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return string.Equals(real, root, comparison) || real.StartsWith(root + "/", comparison);
         }
 
         public static void CopyFileOrDirectory(string source, string dest)
@@ -232,8 +233,10 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(path)) return "";
             string project = UnityEngine.ProjectInfo.ProjectPath;
             if (string.IsNullOrEmpty(project)) project = Directory.GetCurrentDirectory();
-            project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)) + "/";
-            return path.StartsWith(project, StringComparison.Ordinal) ? path.Substring(project.Length) : "";
+            project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)).Replace('\\', '/') + "/";
+            string normalized = path.Replace('\\', '/');
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return normalized.StartsWith(project, comparison) ? normalized.Substring(project.Length) : "";
         }
 
         // The start of a path's last component: slashes separate, backslashes are name characters.

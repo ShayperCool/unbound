@@ -216,5 +216,28 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(settings);
             }
         }
+
+        [Fact]
+        public void PackagePathMatchingAndProjectRelativeNormalizeWindowsBackslashes()
+        {
+            Assert.True(UnityEditor.PackageManager.PackageInfo.PathInsideRoot(
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal\Runtime\UniversalRenderPipeline.cs",
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal",
+                ignoreCase: true));
+            Assert.True(UnityEditor.PackageManager.PackageInfo.PathInsideRoot(
+                @"c:\work\proj\Packages\com.unity.render-pipelines.universal\Runtime\Foo.cs",
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal\",
+                ignoreCase: true));
+            Assert.False(UnityEditor.PackageManager.PackageInfo.PathInsideRoot(
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal-extra\Runtime\Foo.cs",
+                @"C:\work\proj\Packages\com.unity.render-pipelines.universal",
+                ignoreCase: true));
+            Assert.Equal(
+                "Assets/Scenes/Main.unity",
+                UnityEditor.SceneFiles.MakeProjectRelative(
+                    @"C:\work\proj\Assets\Scenes\Main.unity",
+                    @"C:\work\proj",
+                    ignoreCase: true));
+        }
     }
 }

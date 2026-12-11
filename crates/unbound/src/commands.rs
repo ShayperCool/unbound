@@ -1676,15 +1676,24 @@ fn write_session_state_file(snapshot: &str) -> Result<PathBuf> {
     anyhow::bail!("could not allocate temporary SessionState handoff file")
 }
 
+/// Moves the current process out of `ProjectView` before spawning a restarted child on non-Unix
+/// hosts so the child can clear and rebuild `ProjectView` without hitting a Windows sharing
+/// violation (os error 32).
+fn leave_directory_for_relaunch(target: &Path) -> Result<()> {
+    std::env::set_current_dir(target)
+        .with_context(|| format!("restoring working directory to {}", target.display()))
+}
+
 /// [`relaunch`] with more environment variables for the new session.
 fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
     let exe = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let start = start_directory()?;
     tracing::info!("restarting the game with the edited code");
     let mut command = std::process::Command::new(exe);
     command.args(args);
     // Relative paths among the arguments name what they named for the first session.
-    command.current_dir(start_directory()?);
+    command.current_dir(&start);
     // The new session continues the edited scripts' reload: the old one raised beforeAssemblyReload.
     command.env(unbound_runtime::SCRIPT_RELOAD_VARIABLE, "1");
     if unbound_runtime::restart_in_debug() {
@@ -1717,6 +1726,9 @@ fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
+        // Leave ProjectView before spawning the child so Windows does not hold a directory handle
+        // on ProjectView while the restarted child clears and rebuilds it.
+        leave_directory_for_relaunch(&start)?;
         let status = command.status();
         if let Some(path) = session_state_file {
             let _ = std::fs::remove_file(path);
@@ -2253,6 +2265,30 @@ mod stub_generation_tests {
         }
         let _ = std::fs::remove_file(path_a);
         let _ = std::fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn leave_directory_for_relaunch_restores_working_directory_outside_project_view() {
+        let original = std::env::current_dir().unwrap();
+        let base =
+            std::env::temp_dir().join(format!("unbound-relaunch-cwd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let view = base.join("ProjectView");
+        std::fs::create_dir_all(&view).unwrap();
+        let start = base.join("start");
+        std::fs::create_dir_all(&start).unwrap();
+
+        std::env::set_current_dir(&view).unwrap();
+        super::leave_directory_for_relaunch(&start).unwrap();
+        assert_eq!(
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            start.canonicalize().unwrap()
+        );
+        // Removing ProjectView succeeds once CWD has moved outside it.
+        std::fs::remove_dir_all(&view).unwrap();
+
+        std::env::set_current_dir(&original).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
