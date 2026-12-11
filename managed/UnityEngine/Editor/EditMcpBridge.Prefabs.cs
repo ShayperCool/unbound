@@ -242,12 +242,65 @@ namespace Unbound.Runtime
                 }
                 var prop = so.FindProperty(propertyPath);
                 if (prop != null) return SerializePropertyValue(prop);
+
+                // Vector/Color/Quaternion/Rect sub-field fallback (e.g. "m_LocalScale.x", "m_LocalRotation.w", "m_Color.r").
+                int lastDot = propertyPath.LastIndexOf('.');
+                if (lastDot > 0 && lastDot < propertyPath.Length - 1)
+                {
+                    string parentPath = propertyPath.Substring(0, lastDot);
+                    string leaf = propertyPath.Substring(lastDot + 1);
+                    var parent = so.FindProperty(parentPath);
+                    if (parent != null)
+                    {
+                        JsonNode componentVal = ExtractCompoundSubField(parent, leaf);
+                        if (componentVal != null) return componentVal;
+                    }
+                }
             }
             catch
             {
                 // Fall back cleanly when a modified property path is not exposed through SerializedObject.
             }
             return null;
+        }
+
+        static JsonNode ExtractCompoundSubField(SerializedProperty parent, string leaf)
+        {
+            switch (parent.propertyType)
+            {
+                case SerializedPropertyType.Vector2:
+                {
+                    var v = parent.vector2Value;
+                    return leaf switch { "x" => JsonValue.Create(SafeFiniteFloat(v.x)), "y" => JsonValue.Create(SafeFiniteFloat(v.y)), _ => null };
+                }
+                case SerializedPropertyType.Vector3:
+                {
+                    var v = parent.vector3Value;
+                    return leaf switch { "x" => JsonValue.Create(SafeFiniteFloat(v.x)), "y" => JsonValue.Create(SafeFiniteFloat(v.y)), "z" => JsonValue.Create(SafeFiniteFloat(v.z)), _ => null };
+                }
+                case SerializedPropertyType.Vector4:
+                {
+                    var v = parent.vector4Value;
+                    return leaf switch { "x" => JsonValue.Create(SafeFiniteFloat(v.x)), "y" => JsonValue.Create(SafeFiniteFloat(v.y)), "z" => JsonValue.Create(SafeFiniteFloat(v.z)), "w" => JsonValue.Create(SafeFiniteFloat(v.w)), _ => null };
+                }
+                case SerializedPropertyType.Quaternion:
+                {
+                    var q = parent.quaternionValue;
+                    return leaf switch { "x" => JsonValue.Create(SafeFiniteFloat(q.x)), "y" => JsonValue.Create(SafeFiniteFloat(q.y)), "z" => JsonValue.Create(SafeFiniteFloat(q.z)), "w" => JsonValue.Create(SafeFiniteFloat(q.w)), _ => null };
+                }
+                case SerializedPropertyType.Color:
+                {
+                    var c = parent.colorValue;
+                    return leaf switch { "r" => JsonValue.Create(SafeFiniteFloat(c.r)), "g" => JsonValue.Create(SafeFiniteFloat(c.g)), "b" => JsonValue.Create(SafeFiniteFloat(c.b)), "a" => JsonValue.Create(SafeFiniteFloat(c.a)), _ => null };
+                }
+                case SerializedPropertyType.Rect:
+                {
+                    var r = parent.rectValue;
+                    return leaf switch { "x" => JsonValue.Create(SafeFiniteFloat(r.x)), "y" => JsonValue.Create(SafeFiniteFloat(r.y)), "width" => JsonValue.Create(SafeFiniteFloat(r.width)), "height" => JsonValue.Create(SafeFiniteFloat(r.height)), _ => null };
+                }
+                default:
+                    return null;
+            }
         }
 
         static JsonNode HandlePrefabOverrideApply(JsonElement args)
