@@ -356,6 +356,13 @@ Drop `--headless` to watch edits and Play mode in a live window while the agent 
   scene lighting/fog/skybox/sun (`render_settings_get`/`set`), slice 2D sprite sheets
   (`sprite_slice_set`), and build Grid/Tilemap levels (`tilemap_create`, `tilemap_set_tiles`,
   `tilemap_get_tiles`) persisted in standard Unity YAML.
+- **ParticleSystem VFX, physics matrices & packages/asmdef**: inspect, author, and Undo-track
+  `ParticleSystem` modules and `ParticleSystemRenderer` (`particle_system_get`/`set`) with
+  Edit-mode `Simulate` preview (`particle_system_preview`) and scene YAML persistence; configure
+  3D/2D physics gravity, solver iterations, contact offsets, and Layer Collision Matrices
+  (`physics_settings_get`/`set`) persisted to `DynamicsManager.asset` and `Physics2DSettings.asset`;
+  and inspect UPM packages (`packages_list`) and create/list Unity `.asmdef` assemblies
+  (`asmdef_list`, `asmdef_create`).
 - **Viewport, screenshots, input & automation**: Edit-mode camera with world-space grid and gizmos,
   PNG screenshots (`editor_camera`, `game_view`, or specific scene cameras), Play-mode mouse/key/text
   input injection, frame/condition waiting, persistent console logs, live `scripts_compile` with
