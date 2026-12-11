@@ -1696,7 +1696,10 @@ pub unsafe extern "C" fn unbound_ios_audio_source_command(
     let entry = m.sources.entry(handle).or_default();
     match c.kind {
         command::PLAY => {
-            if !LOGGED_FIRST_PLAY.swap(true, Ordering::Relaxed) {
+            if entry.params.clip != 0
+                && clip_frames > 0
+                && !LOGGED_FIRST_PLAY.swap(true, Ordering::Relaxed)
+            {
                 eprintln!(
                     "[Unbound] Started first iOS audio voice: source={handle} clip={} frames={clip_frames}",
                     entry.params.clip
@@ -1757,7 +1760,7 @@ pub unsafe extern "C" fn unbound_ios_audio_source_command(
         }
         command::PLAY_ONE_SHOT => {
             if c.clip != 0 {
-                if !LOGGED_FIRST_PLAY.swap(true, Ordering::Relaxed) {
+                if os_frames > 0 && !LOGGED_FIRST_PLAY.swap(true, Ordering::Relaxed) {
                     eprintln!(
                         "[Unbound] Started first iOS audio one-shot: source={handle} clip={} frames={os_frames}",
                         c.clip

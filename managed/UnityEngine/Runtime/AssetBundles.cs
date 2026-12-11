@@ -61,7 +61,8 @@ namespace UnityEngine
                 LoadErrors.Unreadable($"Unable to read header from archive file: {path}", Path.GetFileName(path));
                 return null;
             }
-            return Open(JsonSerializer.Serialize(new { path = Path.GetFullPath(path), offset, crc }), path);
+            string escapedPath = JsonEncodedText.Encode(Path.GetFullPath(path)).ToString();
+            return Open($"{{\"path\":\"{escapedPath}\",\"offset\":{offset},\"crc\":{crc}}}", path);
         }
 
         public static AssetBundle LoadFromMemory(byte[] binary) => LoadFromMemory(binary, 0);
@@ -79,7 +80,7 @@ namespace UnityEngine
         }
 
         static AssetBundle OpenBytes(byte[] binary, uint crc, string description) =>
-            Open(JsonSerializer.Serialize(new { data = Convert.ToBase64String(binary), crc }), description);
+            Open($"{{\"data\":\"{Convert.ToBase64String(binary)}\",\"crc\":{crc}}}", description);
 
         public static AssetBundle LoadFromStream(Stream stream) => LoadFromStream(stream, 0, 0);
         public static AssetBundle LoadFromStream(Stream stream, uint crc) => LoadFromStream(stream, crc, 0);
@@ -215,7 +216,7 @@ namespace UnityEngine
             foreach (var other in s_Loaded)
                 if (other.m_Files.Intersect(files).Any())
                 {
-                    Native.Call("bundle-close", JsonSerializer.Serialize(new { id }));
+                    Native.Call("bundle-close", $"{{\"id\":{id}}}");
                     error = $"The AssetBundle '{description}' can't be loaded because another AssetBundle with the same files is already loaded.";
                     Debug.LogError(error);
                     return null;
@@ -232,7 +233,7 @@ namespace UnityEngine
             {
                 bundle.m_Destroyed = true;
                 ObjectRegistry.Unregister(bundle);
-                Native.Call("bundle-close", JsonSerializer.Serialize(new { id }));
+                Native.Call("bundle-close", $"{{\"id\":{id}}}");
                 error = $"Failed to read the AssetBundle '{description}': {e.Message}";
                 Debug.LogError(error);
                 return null;
@@ -493,7 +494,7 @@ namespace UnityEngine
             if (m_CacheVersion != null) BundleCaches.Release(m_CacheVersion);
             m_CacheVersion = null;
             foreach (var file in m_Files) BundleFiles.Unregister(file, unloadAllLoadedObjects);
-            try { Native.Call("bundle-close", JsonSerializer.Serialize(new { id = m_NativeId })); }
+            try { Native.Call("bundle-close", $"{{\"id\":{m_NativeId}}}"); }
             catch (Exception) { }
             m_NativeId = 0;
             DestroyImmediate(this, allowDestroyingAssets: true);
