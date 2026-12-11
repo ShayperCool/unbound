@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
@@ -726,6 +727,324 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void BatchExecuteInterpolatesGroupsUndoAndEnforcesGuards()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            try
+            {
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = false;
+                Undo.ClearAll();
+                using var _newScene = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+
+                // 1. Guards: recursive batch_execute and disallowed lifecycle tools fail BEFORE mutating anything.
+                using var recErr = Exec("batch_execute", new
+                {
+                    operations = new object[]
+                    {
+                        new { tool = "gameobject_create", arguments = new { name = "ShouldNotExist" } },
+                        new { tool = "batch_execute", arguments = new { operations = Array.Empty<object>() } },
+                    },
+                });
+                Assert.False(recErr.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("recursive_batch", recErr.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.Null(GameObject.Find("ShouldNotExist"));
+
+                using var closeErr = Exec("batch_execute", new
+                {
+                    operations = new object[]
+                    {
+                        new { tool = "gameobject_create", arguments = new { name = "ShouldNotExist2" } },
+                        new { tool = "session_close", arguments = new { discard = true } },
+                    },
+                });
+                Assert.False(closeErr.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("disallowed_in_batch", closeErr.RootElement.GetProperty("error").GetProperty("code").GetString());
+                Assert.Null(GameObject.Find("ShouldNotExist2"));
+
+                using var undoGuardErr = Exec("batch_execute", new
+                {
+                    undoGroupName = "GuardedGroup",
+                    operations = new object[]
+                    {
+                        new { tool = "undo", arguments = new { } },
+                    },
+                });
+                Assert.False(undoGuardErr.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("disallowed_in_batch", undoGuardErr.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // 2. Successful grouped batch with $0.id and $prev.id interpolation + single Undo reverts all created objects.
+                using var batchOk = Exec("batch_execute", new
+                {
+                    undoGroupName = "BuildRig",
+                    operations = new object[]
+                    {
+                        new { tool = "gameobject_create", arguments = new { name = "BatchRoot" } },
+                        new { tool = "gameobject_create", arguments = new { name = "BatchChild", parentId = "$0.id" } },
+                        new { tool = "transform_set", arguments = new { id = "$prev.id", localPosition = new[] { 1f, 2f, 3f } } },
+                    },
+                });
+                Assert.True(batchOk.RootElement.GetProperty("ok").GetBoolean());
+                var bRes = batchOk.RootElement.GetProperty("result");
+                Assert.True(bRes.GetProperty("ok").GetBoolean());
+                Assert.Equal(3, bRes.GetProperty("succeeded").GetInt32());
+                Assert.Equal(0, bRes.GetProperty("failed").GetInt32());
+                Assert.Equal("BuildRig", bRes.GetProperty("undoGroupName").GetString());
+
+                var childGo = GameObject.Find("BatchChild");
+                Assert.NotNull(childGo);
+                Assert.Equal("BatchRoot", childGo.transform.parent?.name);
+                Assert.Equal(new Vector3(1f, 2f, 3f), childGo.transform.localPosition);
+
+                // Single Undo collapses the entire batch!
+                using var undoRes = Exec("undo", new { });
+                Assert.True(undoRes.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Null(GameObject.Find("BatchRoot"));
+                Assert.Null(GameObject.Find("BatchChild"));
+
+                // 3. stopOnError: true halts at first error and reports failedIndex; stopOnError: false runs all steps.
+                using var stopBatch = Exec("batch_execute", new
+                {
+                    stopOnError = true,
+                    operations = new object[]
+                    {
+                        new { tool = "gameobject_create", arguments = new { name = "BeforeFail" } },
+                        new { tool = "transform_get", arguments = new { id = "go:999999:1" } },
+                        new { tool = "gameobject_create", arguments = new { name = "AfterFailSkipped" } },
+                    },
+                });
+                var sRes = stopBatch.RootElement.GetProperty("result");
+                Assert.False(sRes.GetProperty("ok").GetBoolean());
+                Assert.True(sRes.GetProperty("stoppedOnError").GetBoolean());
+                Assert.Equal(1, sRes.GetProperty("failedIndex").GetInt32());
+                Assert.Equal(2, sRes.GetProperty("completed").GetInt32());
+                Assert.NotNull(GameObject.Find("BeforeFail"));
+                Assert.Null(GameObject.Find("AfterFailSkipped"));
+
+                using var contBatch = Exec("batch_execute", new
+                {
+                    stopOnError = false,
+                    operations = new object[]
+                    {
+                        new { tool = "transform_get", arguments = new { id = "go:999999:1" } },
+                        new { tool = "gameobject_create", arguments = new { name = "AfterFailRan" } },
+                    },
+                });
+                var cRes = contBatch.RootElement.GetProperty("result");
+                Assert.False(cRes.GetProperty("ok").GetBoolean());
+                Assert.False(cRes.GetProperty("stoppedOnError").GetBoolean());
+                Assert.Equal(0, cRes.GetProperty("failedIndex").GetInt32());
+                Assert.Equal(1, cRes.GetProperty("succeeded").GetInt32());
+                Assert.Equal(1, cRes.GetProperty("failed").GetInt32());
+                Assert.NotNull(GameObject.Find("AfterFailRan"));
+            }
+            finally
+            {
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void UiCanvasRectTransformRenderSettingsAndTilemapRoundTrip()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevFog = RenderSettings.fog;
+            Color prevFogColor = RenderSettings.fogColor;
+            var prevAmbientMode = RenderSettings.ambientMode;
+            Color prevAmbientSky = RenderSettings.ambientSkyColor;
+            Light prevSun = RenderSettings.NamedSun;
+            try
+            {
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = false;
+                Undo.ClearAll();
+                using var _newScene = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+
+                // 1. ui_create(canvas) + rect_transform_get/set presets & Undo.
+                using var canvasDoc = Exec("ui_create", new
+                {
+                    kind = "canvas",
+                    name = "HudCanvas",
+                    renderMode = "ScreenSpaceOverlay",
+                    sortingOrder = 5,
+                });
+                Assert.True(canvasDoc.RootElement.GetProperty("ok").GetBoolean());
+                string canvasId = canvasDoc.RootElement.GetProperty("result").GetProperty("id").GetString();
+                var canvasGo = GameObject.Find("HudCanvas");
+                Assert.NotNull(canvasGo);
+                Assert.Equal(5, canvasGo.layer);
+                Assert.Equal(5, canvasGo.GetComponent<Canvas>().sortingOrder);
+
+                var childRtGo = new GameObject("PanelNode", typeof(RectTransform));
+                childRtGo.transform.SetParent(canvasGo.transform, worldPositionStays: false);
+                string rtHandle = EditMcpBridge.MakeHandle(childRtGo);
+
+                using var rtSet1 = Exec("rect_transform_set", new
+                {
+                    id = rtHandle,
+                    preset = "top_center",
+                    anchoredPosition = new[] { 0f, -24f },
+                    sizeDelta = new[] { 320f, 64f },
+                });
+                Assert.True(rtSet1.RootElement.GetProperty("ok").GetBoolean());
+                var rt1 = rtSet1.RootElement.GetProperty("result");
+                Assert.Equal(0.5f, rt1.GetProperty("anchorMin")[0].GetSingle(), 3);
+                Assert.Equal(1f, rt1.GetProperty("anchorMin")[1].GetSingle(), 3);
+                Assert.Equal(-24f, rt1.GetProperty("anchoredPosition")[1].GetSingle(), 3);
+                Assert.Equal(320f, rt1.GetProperty("sizeDelta")[0].GetSingle(), 3);
+
+                using var rtSet2 = Exec("rect_transform_set", new
+                {
+                    id = rtHandle,
+                    preset = "stretch",
+                });
+                var rt2 = rtSet2.RootElement.GetProperty("result");
+                Assert.Equal(0f, rt2.GetProperty("anchorMin")[0].GetSingle(), 3);
+                Assert.Equal(1f, rt2.GetProperty("anchorMax")[1].GetSingle(), 3);
+                Assert.Equal(0f, rt2.GetProperty("offsetMin")[0].GetSingle(), 3);
+                Assert.Equal(0f, rt2.GetProperty("offsetMax")[1].GetSingle(), 3);
+
+                // Undo restores previous RectTransform layout.
+                using var _undoRt = Exec("undo", new { });
+                using var rtAfterUndo = Exec("rect_transform_get", new { id = rtHandle });
+                Assert.Equal(0.5f, rtAfterUndo.RootElement.GetProperty("result").GetProperty("anchorMin")[0].GetSingle(), 3);
+
+                // 2. render_settings_set / get + YAML persistence (including m_Sun on a new scene!).
+                var sunGo = new GameObject("MainSun", typeof(Light));
+                var sunLight = sunGo.GetComponent<Light>();
+                sunLight.type = LightType.Directional;
+
+                using var rsSet = Exec("render_settings_set", new
+                {
+                    ambientMode = "Trilight",
+                    ambientSkyColor = new[] { 0.3f, 0.4f, 0.6f, 1f },
+                    ambientEquatorColor = new[] { 0.2f, 0.25f, 0.3f, 1f },
+                    ambientGroundColor = new[] { 0.1f, 0.08f, 0.06f, 1f },
+                    ambientIntensity = 1.25f,
+                    fog = true,
+                    fogMode = "Linear",
+                    fogColor = new[] { 0.7f, 0.8f, 0.9f, 1f },
+                    fogStartDistance = 10f,
+                    fogEndDistance = 120f,
+                    sun = EditMcpBridge.MakeHandle(sunGo),
+                });
+                Assert.True(rsSet.RootElement.GetProperty("ok").GetBoolean());
+                var rs = rsSet.RootElement.GetProperty("result");
+                Assert.Equal("Trilight", rs.GetProperty("ambientMode").GetString());
+                Assert.True(rs.GetProperty("fog").GetBoolean());
+                Assert.Equal("Linear", rs.GetProperty("fogMode").GetString());
+                Assert.Equal("MainSun", rs.GetProperty("sun").GetProperty("name").GetString());
+                Assert.True(rs.GetProperty("sun").GetProperty("isExplicit").GetBoolean());
+
+                // Conflicting ambientLight + ambientSkyColor is rejected cleanly.
+                using var rsConflict = Exec("render_settings_set", new
+                {
+                    ambientLight = new[] { 1f, 0f, 0f, 1f },
+                    ambientSkyColor = new[] { 0f, 1f, 0f, 1f },
+                });
+                Assert.False(rsConflict.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", rsConflict.RootElement.GetProperty("error").GetProperty("code").GetString());
+
+                // 3. Tilemap create, paint/clear, get, Tile m_Script serialization, and scene YAML round-trip!
+                using var tmCreate = Exec("tilemap_create", new
+                {
+                    name = "Ground",
+                    gridName = "WorldGrid",
+                    cellSize = new[] { 2f, 2f, 0f },
+                    sortingOrder = 3,
+                    addCollider = true,
+                });
+                Assert.True(tmCreate.RootElement.GetProperty("ok").GetBoolean());
+                var tmInfo = tmCreate.RootElement.GetProperty("result");
+                string tmId = tmInfo.GetProperty("tilemapId").GetString();
+                var tmComp = GameObject.Find("Ground").GetComponent<UnityEngine.Tilemaps.Tilemap>();
+                var gridComp = GameObject.Find("WorldGrid").GetComponent<Grid>();
+                var tmRend = GameObject.Find("Ground").GetComponent<UnityEngine.Tilemaps.TilemapRenderer>();
+                Assert.Equal(new Vector3(2f, 2f, 0f), gridComp.cellSize);
+                Assert.Equal(3, tmRend.sortingOrder);
+                Assert.NotNull(GameObject.Find("Ground").GetComponent<UnityEngine.Tilemaps.TilemapCollider2D>());
+
+                // Verify Tile built-in script reference serializes with Unity's built-in Tile fileID 13312.
+                var tileObj = ScriptableObject.CreateInstance<UnityEngine.Tilemaps.Tile>();
+                tileObj.name = "TestTile";
+                tileObj.color = new Color(0.2f, 0.8f, 0.3f, 1f);
+                string tileYaml = UnityYamlWriter.Write(new Object[] { tileObj });
+                Assert.Contains("m_Script: {fileID: 13312, guid: 0000000000000000e000000000000000, type: 0}", tileYaml);
+                // Mark as persistent asset for in-memory SceneFiles.Write verification (real tilemap_set_tiles saves .asset files).
+                tileObj.IsPersistentAsset = true;
+
+                // Paint directly via Tilemap API and verify tilemap_get_tiles + SceneFiles.Write YAML!
+                tmComp.SetTile(new Vector3Int(0, 0, 0), tileObj);
+                tmComp.SetTile(new Vector3Int(2, 1, 0), tileObj);
+                tmComp.CompressBounds();
+
+                using var getTiles = Exec("tilemap_get_tiles", new { id = tmId });
+                Assert.True(getTiles.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(2, getTiles.RootElement.GetProperty("result").GetProperty("totalTiles").GetInt32());
+
+                using var getFiltered = Exec("tilemap_get_tiles", new
+                {
+                    id = tmId,
+                    bounds = new { min = new[] { 1, 0, 0 }, max = new[] { 3, 2, 0 } },
+                });
+                Assert.Equal(1, getFiltered.RootElement.GetProperty("result").GetProperty("totalTiles").GetInt32());
+                Assert.Equal(2, getFiltered.RootElement.GetProperty("result").GetProperty("tiles")[0].GetProperty("position")[0].GetInt32());
+
+                // Clear one tile via tilemap_set_tiles.
+                using var clearTile = Exec("tilemap_set_tiles", new
+                {
+                    id = tmId,
+                    tiles = new object[]
+                    {
+                        new { position = new[] { 0, 0, 0 }, clear = true },
+                    },
+                });
+                Assert.True(clearTile.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(1, clearTile.RootElement.GetProperty("result").GetProperty("clearedCount").GetInt32());
+                Assert.Equal(1, clearTile.RootElement.GetProperty("result").GetProperty("totalTiles").GetInt32());
+
+                // Verify SpriteRenderer property_get / property_set works via SerializedPropertyTree!
+                var srGo = new GameObject("SpriteObj", typeof(SpriteRenderer));
+                string srCompId = EditMcpBridge.MakeHandle(srGo.GetComponent<SpriteRenderer>());
+                using var srSet1 = Exec("property_set", new { targetId = srCompId, propertyPath = "m_FlipX", value = true });
+                Assert.True(srSet1.RootElement.GetProperty("ok").GetBoolean());
+                using var srSet2 = Exec("property_set", new { targetId = srCompId, propertyPath = "m_SortingOrder", value = 7 });
+                Assert.True(srSet2.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(srGo.GetComponent<SpriteRenderer>().flipX);
+                Assert.Equal(7, srGo.GetComponent<SpriteRenderer>().sortingOrder);
+
+                // Verify SceneFiles.Write writes RenderSettings (including m_Sun), Grid, Tilemap, and TilemapRenderer cleanly!
+                string sceneYaml = SceneFiles.Write(SceneRegistry.Active);
+                Assert.NotNull(sceneYaml);
+                Assert.Contains("m_Fog: 1", sceneYaml);
+                Assert.Contains("m_LinearFogEnd: 120", sceneYaml);
+                Assert.DoesNotContain("m_Sun: {fileID: 0}", sceneYaml);
+                Assert.Contains("m_CellSize: {x: 2, y: 2, z: 0}", sceneYaml);
+                Assert.Contains("m_SortingOrder: 3", sceneYaml);
+                Assert.Contains("first: {x: 2, y: 1, z: 0}", sceneYaml);
+
+                Object.DestroyImmediate(tileObj);
+            }
+            finally
+            {
+                RenderSettings.fog = prevFog;
+                RenderSettings.fogColor = prevFogColor;
+                RenderSettings.ambientMode = prevAmbientMode;
+                RenderSettings.ambientSkyColor = prevAmbientSky;
+                RenderSettings.sun = prevSun;
                 CleanupOpenScenes();
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
