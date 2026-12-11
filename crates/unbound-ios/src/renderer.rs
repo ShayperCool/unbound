@@ -20,8 +20,14 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
+use unbound_mobile_runtime::render_state::{
+    model_has_negative_det, pod_bytes, pod_slice_bytes, srgb_to_linear,
+    wgpu_helpers::{
+        DEPTH_STENCIL_FORMAT, blend_state_from_mode, create_depth_stencil_target,
+        cull_mode_to_wgpu, depth_stencil_state_from_key, front_face_from_key,
+    },
+};
 
-const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const SHADOW_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SHADOW_DEPTH_FORMAT: wgpu::TextureFormat = DEPTH_STENCIL_FORMAT;
 const INITIAL_PASS_CAPACITY: usize = 8;
@@ -82,14 +88,6 @@ struct DrawUniforms {
     params: [f32; 4],
     clip_rect: [f32; 4],
     pbr_extra: [f32; 4],
-}
-
-fn pod_bytes<T>(value: &T) -> &[u8] {
-    unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
-}
-
-fn pod_slice_bytes<T>(slice: &[T]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
 struct GpuMesh {
@@ -1176,7 +1174,7 @@ impl IosMetalRenderer {
                     slot += 1;
 
                     let mut flags = d.state_flags;
-                    if (flags & draw_state::DOUBLE_SIDED) == 0
+                    if draw_state::cull_mode(flags) != draw_state::CULL_NONE
                         && (flip_winding ^ model_has_negative_det(&d.model))
                     {
                         flags ^= draw_state::FRONT_FACE_CCW;
@@ -1413,7 +1411,7 @@ impl IosMetalRenderer {
                             continue;
                         };
                         let mut flags = d.state_flags;
-                        if (flags & draw_state::DOUBLE_SIDED) == 0
+                        if draw_state::cull_mode(flags) != draw_state::CULL_NONE
                             && (is_offscreen ^ model_has_negative_det(&d.model))
                         {
                             flags ^= draw_state::FRONT_FACE_CCW;
@@ -1576,96 +1574,6 @@ impl Drop for IosMetalRenderer {
     }
 }
 
-fn srgb_to_linear(c: f64) -> f64 {
-    let clamped = c.clamp(0.0, 1.0);
-    if clamped <= 0.04045 {
-        clamped / 12.92
-    } else {
-        ((clamped + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn model_has_negative_det(m: &[f32; 16]) -> bool {
-    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9])
-        + m[8] * (m[1] * m[6] - m[2] * m[5]);
-    det < 0.0
-}
-
-fn unity_compare_to_wgpu(code: u64, default: wgpu::CompareFunction) -> wgpu::CompareFunction {
-    match code {
-        1 => wgpu::CompareFunction::Never,
-        2 => wgpu::CompareFunction::Less,
-        3 => wgpu::CompareFunction::Equal,
-        4 => wgpu::CompareFunction::LessEqual,
-        5 => wgpu::CompareFunction::Greater,
-        6 => wgpu::CompareFunction::NotEqual,
-        7 => wgpu::CompareFunction::GreaterEqual,
-        8 => wgpu::CompareFunction::Always,
-        _ => default,
-    }
-}
-
-fn unity_stencil_op_to_wgpu(code: u64) -> wgpu::StencilOperation {
-    match code {
-        1 => wgpu::StencilOperation::Zero,
-        2 => wgpu::StencilOperation::Replace,
-        3 => wgpu::StencilOperation::IncrementClamp,
-        4 => wgpu::StencilOperation::DecrementClamp,
-        5 => wgpu::StencilOperation::Invert,
-        6 => wgpu::StencilOperation::IncrementWrap,
-        7 => wgpu::StencilOperation::DecrementWrap,
-        _ => wgpu::StencilOperation::Keep,
-    }
-}
-
-fn blend_state_from_mode(mode: u64) -> Option<wgpu::BlendState> {
-    match mode {
-        draw_state::BLEND_OPAQUE => None,
-        draw_state::BLEND_PREMUL => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        draw_state::BLEND_ADDITIVE => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        draw_state::BLEND_PREMUL_ADDITIVE => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
-        draw_state::BLEND_MULTIPLY => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        draw_state::BLEND_SCREEN => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDst,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        }),
-        _ => Some(wgpu::BlendState::ALPHA_BLENDING),
-    }
-}
-
 fn create_pipeline_for_state(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -1674,52 +1582,7 @@ fn create_pipeline_for_state(
     key: u64,
 ) -> wgpu::RenderPipeline {
     let blend_mode = key & draw_state::BLEND_MASK;
-    let depth_write = (key & draw_state::DEPTH_WRITE) != 0;
-    let depth_compare = unity_compare_to_wgpu(
-        (key >> draw_state::DEPTH_COMP_SHIFT) & 0xF,
-        wgpu::CompareFunction::LessEqual,
-    );
     let color_write_off = (key & draw_state::COLOR_WRITE_OFF) != 0;
-    let double_sided = (key & draw_state::DOUBLE_SIDED) != 0;
-    let front_face = if (key & draw_state::FRONT_FACE_CCW) != 0 {
-        wgpu::FrontFace::Ccw
-    } else {
-        wgpu::FrontFace::Cw
-    };
-    let cull_mode = if double_sided {
-        None
-    } else {
-        Some(wgpu::Face::Back)
-    };
-    let stencil_comp = unity_compare_to_wgpu(
-        (key >> draw_state::STENCIL_COMP_SHIFT) & 0xF,
-        wgpu::CompareFunction::Always,
-    );
-    let stencil_pass_op = unity_stencil_op_to_wgpu((key >> draw_state::STENCIL_OP_SHIFT) & 0xF);
-    let (read_mask, write_mask) = if (key & draw_state::HAS_STENCIL_MASKS) != 0 {
-        (
-            ((key >> draw_state::STENCIL_READ_SHIFT) & 0xFF) as u32,
-            ((key >> draw_state::STENCIL_WRITE_SHIFT) & 0xFF) as u32,
-        )
-    } else {
-        (0xFF, 0xFF)
-    };
-    let stencil_face = wgpu::StencilFaceState {
-        compare: stencil_comp,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Keep,
-        pass_op: stencil_pass_op,
-    };
-    let stencil = if draw_state::has_stencil(key) {
-        wgpu::StencilState {
-            front: stencil_face,
-            back: stencil_face,
-            read_mask,
-            write_mask,
-        }
-    } else {
-        wgpu::StencilState::default()
-    };
 
     let vertex_attrs = [
         wgpu::VertexAttribute {
@@ -1778,21 +1641,13 @@ fn create_pipeline_for_state(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            // Unity's meshes wind clockwise as seen from outside the front face; mirrored
-            // transforms (negative determinant) flip front-face winding to counter-clockwise.
-            front_face,
-            cull_mode,
+            front_face: front_face_from_key(key),
+            cull_mode: cull_mode_to_wgpu(key),
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_STENCIL_FORMAT,
-            depth_write_enabled: Some(depth_write),
-            depth_compare: Some(depth_compare),
-            stencil,
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil: Some(depth_stencil_state_from_key(key, DEPTH_STENCIL_FORMAT)),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -1922,29 +1777,6 @@ fn create_pass_lit_ring(
         }],
     });
     (buffer, lit_bg, shadow_bg)
-}
-
-fn create_depth_stencil_target(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("unbound-ios-depth-stencil"),
-        size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: DEPTH_STENCIL_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view)
 }
 
 #[allow(clippy::too_many_arguments)]

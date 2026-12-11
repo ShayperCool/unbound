@@ -4,6 +4,11 @@ use std::collections::VecDeque;
 use std::ffi::{CString, c_char};
 use std::sync::{Mutex, OnceLock};
 
+pub use unbound_mobile_runtime::input::{
+    CutoutRect as IosCutoutRect, MAX_IOS_CUTOUTS, MAX_IOS_TOUCHES,
+    MobileTouchPoint as IosTouchPoint, TouchFrame, compute_ios_safe_area_and_cutouts,
+};
+
 /// Blittable device & screen metrics passed from `UnityAppController.mm` to `Unbound.IosHost`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -24,27 +29,6 @@ pub struct IosDeviceMetrics {
     pub screen_orientation: i32,
     pub cutouts: *const IosCutoutRect,
     pub cutout_count: i32,
-}
-
-/// Blittable single touch point matching `Unbound.IosHost.IosTouchPoint`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct IosTouchPoint {
-    pub finger_id: i32,
-    pub pos_x: f32,
-    pub pos_y: f32,
-    pub raw_pos_x: f32,
-    pub raw_pos_y: f32,
-    pub delta_x: f32,
-    pub delta_y: f32,
-    pub delta_time: f32,
-    pub tap_count: i32,
-    pub phase: i32,
-    pub pressure: f32,
-    pub max_pressure: f32,
-    pub radius: f32,
-    pub radius_variance: f32,
-    pub touch_type: i32,
 }
 
 /// Blittable per-frame screen/power/touch state matching `Unbound.IosHost.IosFrameState`.
@@ -88,191 +72,6 @@ pub struct IosManagedHooks {
     pub send_message: Option<ManagedSendMessageFn>,
     pub lifecycle: Option<ManagedLifecycleFn>,
     pub shutdown: Option<ManagedShutdownFn>,
-}
-
-pub const MAX_IOS_TOUCHES: usize = 16;
-pub const MAX_IOS_CUTOUTS: usize = 4;
-
-/// A display cutout rectangle in Unity bottom-left pixel coordinates.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct IosCutoutRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-/// Converts UIKit safe-area insets (in points, top-left origin) scaled by `nativeScale` into Unity
-/// bottom-left pixel `safeArea` `[x, y, width, height]` and hardware sensor-housing `cutouts`
-/// (Dynamic Island / notch when the sensor-housing edge inset is >= 44pt; bottom home indicator is
-/// excluded). `screen_orientation` follows Unity's `ScreenOrientation` enum (`1`=Portrait,
-/// `2`=PortraitUpsideDown, `3`=LandscapeLeft, `4`=LandscapeRight) so symmetrical landscape safe-area
-/// insets report only the physical sensor-housing edge.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_ios_safe_area_and_cutouts(
-    screen_w: i32,
-    screen_h: i32,
-    inset_left_pt: f32,
-    inset_top_pt: f32,
-    inset_right_pt: f32,
-    inset_bottom_pt: f32,
-    scale: f32,
-    screen_orientation: i32,
-) -> ([f32; 4], [IosCutoutRect; MAX_IOS_CUTOUTS], usize) {
-    let w = screen_w.max(1) as f32;
-    let h = screen_h.max(1) as f32;
-    let s = if scale > 0.0 && scale.is_finite() {
-        scale
-    } else {
-        1.0
-    };
-    let left_pt = if inset_left_pt.is_finite() {
-        inset_left_pt.max(0.0)
-    } else {
-        0.0
-    };
-    let top_pt = if inset_top_pt.is_finite() {
-        inset_top_pt.max(0.0)
-    } else {
-        0.0
-    };
-    let right_pt = if inset_right_pt.is_finite() {
-        inset_right_pt.max(0.0)
-    } else {
-        0.0
-    };
-    let bottom_pt = if inset_bottom_pt.is_finite() {
-        inset_bottom_pt.max(0.0)
-    } else {
-        0.0
-    };
-
-    let left_px = (left_pt * s).clamp(0.0, w);
-    let right_px = (right_pt * s).clamp(0.0, w);
-    let top_px = (top_pt * s).clamp(0.0, h);
-    let bottom_px = (bottom_pt * s).clamp(0.0, h);
-    let safe_w = (w - left_px - right_px).max(0.0);
-    let safe_h = (h - top_px - bottom_px).max(0.0);
-    let safe_area = if safe_w > 0.0 && safe_h > 0.0 {
-        [left_px, bottom_px, safe_w, safe_h]
-    } else {
-        [0.0, 0.0, w, h]
-    };
-
-    const CUTOUT_THRESHOLD_PT: f32 = 44.0;
-    let mut cutouts = [IosCutoutRect::default(); MAX_IOS_CUTOUTS];
-    let mut count = 0usize;
-    match screen_orientation {
-        // Portrait: sensor housing is on the top edge.
-        1 => {
-            if top_pt >= CUTOUT_THRESHOLD_PT && top_px > 0.0 {
-                cutouts[count] = IosCutoutRect {
-                    x: 0.0,
-                    y: (h - top_px).max(0.0),
-                    width: w,
-                    height: top_px,
-                };
-                count += 1;
-            }
-        }
-        // PortraitUpsideDown: sensor housing is on the bottom edge.
-        2 => {
-            if bottom_pt >= CUTOUT_THRESHOLD_PT && bottom_px > 0.0 {
-                cutouts[count] = IosCutoutRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: w,
-                    height: bottom_px,
-                };
-                count += 1;
-            }
-        }
-        // Unity LandscapeLeft (UIInterfaceOrientationLandscapeRight): top of device rotated
-        // counter-clockwise, so the sensor housing sits on the left edge only.
-        3 => {
-            if left_pt >= CUTOUT_THRESHOLD_PT && left_px > 0.0 {
-                cutouts[count] = IosCutoutRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: left_px,
-                    height: h,
-                };
-                count += 1;
-            }
-        }
-        // Unity LandscapeRight (UIInterfaceOrientationLandscapeLeft): top of device rotated
-        // clockwise, so the sensor housing sits on the right edge only.
-        4 => {
-            if right_pt >= CUTOUT_THRESHOLD_PT && right_px > 0.0 {
-                cutouts[count] = IosCutoutRect {
-                    x: (w - right_px).max(0.0),
-                    y: 0.0,
-                    width: right_px,
-                    height: h,
-                };
-                count += 1;
-            }
-        }
-        // Unknown orientation: infer a single sensor-housing edge from aspect and insets.
-        _ => {
-            if top_pt >= CUTOUT_THRESHOLD_PT && top_px > 0.0 {
-                cutouts[count] = IosCutoutRect {
-                    x: 0.0,
-                    y: (h - top_px).max(0.0),
-                    width: w,
-                    height: top_px,
-                };
-                count += 1;
-            } else if left_pt >= CUTOUT_THRESHOLD_PT && left_px > 0.0 {
-                cutouts[count] = IosCutoutRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: left_px,
-                    height: h,
-                };
-                count += 1;
-            } else if right_pt >= CUTOUT_THRESHOLD_PT && right_px > 0.0 {
-                cutouts[count] = IosCutoutRect {
-                    x: (w - right_px).max(0.0),
-                    y: 0.0,
-                    width: right_px,
-                    height: h,
-                };
-                count += 1;
-            }
-        }
-    }
-    (safe_area, cutouts, count)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TouchFrame {
-    points: [IosTouchPoint; MAX_IOS_TOUCHES],
-    count: usize,
-}
-
-impl Default for TouchFrame {
-    fn default() -> Self {
-        Self {
-            points: [IosTouchPoint::default(); MAX_IOS_TOUCHES],
-            count: 0,
-        }
-    }
-}
-
-impl TouchFrame {
-    fn from_slice(touches: &[IosTouchPoint]) -> Self {
-        let mut frame = Self::default();
-        let n = touches.len().min(MAX_IOS_TOUCHES);
-        frame.points[..n].copy_from_slice(&touches[..n]);
-        frame.count = n;
-        frame
-    }
-
-    fn as_slice(&self) -> &[IosTouchPoint] {
-        &self.points[..self.count]
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -783,6 +783,88 @@ pub extern "C" fn unbound_ios_gfx_finish_frame() {
     gfx::finish_frame();
 }
 
+/// Queues the shared inward-facing unit skybox cube (full 6-face mesh + per-face meshes) built
+/// natively in `unbound_mobile_runtime::skybox`.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_gfx_ensure_skybox_meshes(full_cube_id: u32, face_mesh_base_id: u32) {
+    gfx::queue_skybox_meshes(full_cube_id, face_mesh_base_id);
+}
+
+/// Partitions and sorts draw keys natively in `unbound_mobile_runtime::batching` (zero alloc).
+///
+/// # Safety
+/// `keys` must point to `count` valid `DrawSortKey`s; `out_opaque` and `out_transparent` must
+/// each point to writable buffers of at least `count` `u32` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_sort_draw_keys(
+    keys: *const unbound_mobile_runtime::batching::DrawSortKey,
+    count: i32,
+    out_opaque: *mut u32,
+    out_opaque_count: *mut i32,
+    out_transparent: *mut u32,
+    out_transparent_count: *mut i32,
+) {
+    unsafe {
+        unbound_mobile_runtime::batching::sort_draw_keys_ffi(
+            keys,
+            count,
+            out_opaque,
+            out_opaque_count,
+            out_transparent,
+            out_transparent_count,
+        );
+    }
+}
+
+/// Packs up to `max_out` raw scene lights into `MobileLightData` natively in Rust.
+///
+/// # Safety
+/// `raw` must point to `raw_count` valid `RawSceneLight`s and `out` to `max_out` writable slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_pack_lights(
+    raw: *const unbound_mobile_runtime::lighting::RawSceneLight,
+    raw_count: i32,
+    out: *mut gfx::IosLightData,
+    max_out: i32,
+) -> i32 {
+    if out.is_null() || max_out <= 0 {
+        return 0;
+    }
+    let raw_slice = if raw.is_null() || raw_count <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(raw, raw_count as usize) }
+    };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(out, max_out as usize) };
+    unbound_mobile_runtime::lighting::pack_mobile_lights(raw_slice, out_slice) as i32
+}
+
+/// Computes per-pass 3D PBR lighting, closest local lights, and directional shadow frustum matrix
+/// natively in `unbound_mobile_runtime::lighting` and installs it on the active Metal render pass.
+///
+/// # Safety
+/// `input` must point to a valid `SceneLightingInput`, and `lights` (if non-null) to `light_count`
+/// valid `RawSceneLight`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_build_and_set_pass_lighting(
+    input: *const unbound_mobile_runtime::lighting::SceneLightingInput,
+    lights: *const unbound_mobile_runtime::lighting::RawSceneLight,
+    light_count: i32,
+) {
+    if input.is_null() {
+        return;
+    }
+    let input_val = unsafe { &*input };
+    let light_slice = if lights.is_null() || light_count <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(lights, light_count as usize) }
+    };
+    let lighting =
+        unbound_mobile_runtime::lighting::build_scene_lighting_uniform(input_val, light_slice);
+    gfx::set_pass_lighting(lighting);
+}
+
 fn write_rust_buffer(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut i32) {
     if out_ptr.is_null() || out_len.is_null() {
         return;
