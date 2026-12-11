@@ -11,6 +11,18 @@ use std::{
     sync::Arc,
 };
 
+/// Logical sizes shared by the dock and editor controls, independent of display scale.
+pub const DIVIDER: f32 = 1.;
+pub const LABEL_FONT: f32 = 13.;
+pub const BAR_HEIGHT: f32 = 33.;
+pub const FIELD_HEIGHT: f32 = 22.;
+pub const FIELD_FONT: f32 = 12.;
+pub const PROPERTY_PITCH: f32 = 27.;
+
+pub fn field_text(text: impl Into<String>, theme: &Theme) -> egui::RichText {
+    egui::RichText::new(text).size(FIELD_FONT).color(theme.text)
+}
+
 /// Built-in editor themes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemePreset {
@@ -389,6 +401,8 @@ impl Theme {
         let r_sm = self.small_radius();
 
         visuals.dark_mode = self.dark_mode;
+        // Preserve the font's original coverage. Boosting edge alpha thickens small labels.
+        visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Off;
         visuals.override_text_color = Some(self.text);
         visuals.panel_fill = self.panel;
         visuals.window_fill = self.elevated;
@@ -452,7 +466,7 @@ impl Theme {
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(8.0, 3.0);
         style.spacing.indent = 14.0;
-        style.spacing.interact_size = egui::vec2(32.0, 22.0);
+        style.spacing.interact_size = egui::vec2(32.0, FIELD_HEIGHT);
         style.spacing.slider_width = 110.0;
         style.spacing.combo_width = 110.0;
         style.spacing.window_margin = Margin::same(8);
@@ -466,7 +480,7 @@ impl Theme {
             .insert(TextStyle::Small, FontId::proportional(11.0));
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::proportional(13.));
+            .insert(TextStyle::Body, FontId::proportional(LABEL_FONT));
         style
             .text_styles
             .insert(TextStyle::Button, FontId::proportional(12.5));
@@ -489,10 +503,10 @@ impl Theme {
     pub fn dock_style(&self, base: &Style) -> egui_dock::Style {
         let mut s = egui_dock::Style::from_egui(base);
         s.main_surface_border_stroke = Stroke::new(1.0, self.bg);
-        s.dock_area_padding = Some(Margin::same(0));
+        s.dock_area_padding = Some(Margin::symmetric(0, 1));
 
-        s.separator.width = 2.0;
-        s.separator.extra_interact_width = 4.0;
+        s.separator.width = DIVIDER;
+        s.separator.extra_interact_width = 5.0;
         s.separator.color_idle = self.bg;
         s.separator.color_hovered = self.border_strong;
         s.separator.color_dragged = self.sem_prefab;
@@ -663,7 +677,7 @@ pub(crate) fn heading_family() -> FontFamily {
 pub fn heading(text: &str) -> egui::RichText {
     egui::RichText::new(text)
         .family(heading_family())
-        .size(12.5)
+        .size(LABEL_FONT)
 }
 
 fn load_first_system_font(candidates: &[(&str, u32)]) -> Option<FontData> {

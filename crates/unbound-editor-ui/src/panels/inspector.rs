@@ -139,7 +139,6 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if let Some(node) = inspected_go {
-                    ui.spacing_mut().item_spacing.y = 2.;
                     show_gameobject_inspector(ui, state, bridge, &theme, &node);
                 } else if let Some(asset_path) = state.selected_asset_path.clone() {
                     show_asset_inspector(ui, state, bridge, &theme, &asset_path);
@@ -292,7 +291,7 @@ fn show_gameobject_inspector(
                     .max(48.);
                 egui::ComboBox::from_id_salt(("insp_tag", &go_id))
                     .icon(widgets::combo_arrow)
-                    .selected_text(&node.tag)
+                    .selected_text(crate::theme::field_text(&node.tag, theme))
                     .width(combo_w)
                     .truncate()
                     .show_ui(ui, |ui| {
@@ -315,7 +314,7 @@ fn show_gameobject_inspector(
                 ui.label(RichText::new("Layer").size(12.0).color(theme.text_2));
                 egui::ComboBox::from_id_salt(("insp_layer", &go_id))
                     .icon(widgets::combo_arrow)
-                    .selected_text(&cur_layer_name)
+                    .selected_text(crate::theme::field_text(&cur_layer_name, theme))
                     .width(ui.available_width())
                     .truncate()
                     .show_ui(ui, |ui| {
@@ -955,7 +954,8 @@ fn show_component_card(
                     let body_w = (card_inner_w - 20.0).max(100.0);
                     ui.set_min_width(body_w);
                     ui.set_max_width(body_w);
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y =
+                        crate::theme::PROPERTY_PITCH - crate::theme::FIELD_HEIGHT;
                     if let Some(stream) = custom_gui {
                         if let Some(err) = &stream.error {
                             ui.colored_label(theme.sem_err, err);

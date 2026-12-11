@@ -1,6 +1,6 @@
 //! Reusable Unity-style custom widgets and crisp vector icons painted directly with `egui::Painter`.
 
-use crate::theme::Theme;
+use crate::theme::{FIELD_FONT, FIELD_HEIGHT, LABEL_FONT, Theme};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2,
 };
@@ -66,8 +66,12 @@ pub fn object_field(
     missing: bool,
     assigned: bool,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(22.), 22.), Sense::click());
-    let button = Rect::from_min_size(pos2(rect.right() - 22., rect.top()), vec2(22., 22.));
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(width.max(FIELD_HEIGHT), FIELD_HEIGHT), Sense::click());
+    let button = Rect::from_min_size(
+        pos2(rect.right() - FIELD_HEIGHT, rect.top()),
+        vec2(FIELD_HEIGHT, FIELD_HEIGHT),
+    );
     let hover = resp.hovered() && ui.is_enabled();
     let border = if hover {
         theme.sem_prefab
@@ -98,7 +102,7 @@ pub fn object_field(
     if label.width() > 0. {
         let mut job = egui::text::LayoutJob::simple_singleline(
             name.to_owned(),
-            FontId::proportional(12.),
+            FontId::proportional(FIELD_FONT),
             fg,
         );
         job.wrap = egui::text::TextWrapping::truncate_at_width(label.width());
@@ -200,9 +204,11 @@ pub fn toolbar_menu(
     raised: bool,
     contents: impl FnOnce(&mut Ui),
 ) {
-    let text =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), theme.text);
+    let text = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(LABEL_FONT),
+        theme.text,
+    );
     let leading = if icon.is_some() { 22. } else { 0. };
     let (rect, r) =
         ui.allocate_exact_size(vec2(leading + text.size().x + 34., 25.), Sense::click());
@@ -296,7 +302,7 @@ pub fn toolbar_label(
 ) -> Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
-        FontId::proportional(12.0),
+        FontId::proportional(LABEL_FONT),
         if active { theme.text } else { theme.text_2 },
     );
     let extra = if icon.is_some() { 21. } else { 0. };
@@ -330,7 +336,7 @@ pub fn toolbar_label(
             rect.center() + vec2(extra * 0.5, 0.),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(12.0),
+            FontId::proportional(LABEL_FONT),
             text_color,
         );
     }
@@ -367,8 +373,10 @@ pub fn small_action(
 
 /// Align the editing baseline, placeholder, magnifier and clear action to one centerline.
 pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -> bool {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(42.), 22.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width().max(42.), FIELD_HEIGHT),
+        Sense::hover(),
+    );
     ui.painter().rect(
         rect,
         theme.small_radius(),
@@ -396,7 +404,7 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
     field.set_clip_rect(edit.intersect(ui.clip_rect()));
     let resp = field.add(
         egui::TextEdit::singleline(text)
-            .font(FontId::proportional(12.))
+            .font(FontId::proportional(FIELD_FONT))
             .margin(egui::Margin::ZERO)
             .align(Align2::LEFT_CENTER)
             .frame(egui::Frame::NONE)
@@ -409,7 +417,7 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
             edit.left_center(),
             Align2::LEFT_CENTER,
             hint,
-            FontId::proportional(12.),
+            FontId::proportional(FIELD_FONT),
             theme.text_3,
         );
     }
@@ -437,48 +445,6 @@ pub fn search_field(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -
 
 /// W-axis purple accent matching the editor palette (`#8B5CF6`).
 const SEM_W: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
-
-/// The whole value column is the hit target, just like the other property fields.
-pub fn bool_field(ui: &mut Ui, theme: &Theme, label: &str, value: &mut bool) -> Response {
-    let (rect, mut response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::click());
-    if response.clicked() {
-        *value = !*value;
-        response.mark_changed();
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
-    });
-    let border = if response.hovered() || response.has_focus() {
-        theme.sem_prefab
-    } else {
-        theme.border
-    };
-    ui.painter().rect(
-        rect,
-        theme.small_radius(),
-        theme.input,
-        Stroke::new(1., border),
-        egui::StrokeKind::Inside,
-    );
-    let center = rect.left_center() + vec2(14., 0.);
-    if *value {
-        paint_icon(
-            ui.painter(),
-            Rect::from_center_size(center, vec2(15., 15.)),
-            IconKind::Check,
-            theme.text,
-        );
-    } else {
-        ui.painter().rect_stroke(
-            Rect::from_center_size(center, vec2(6., 6.)),
-            CornerRadius::ZERO,
-            Stroke::new(1., theme.text_3),
-            egui::StrokeKind::Inside,
-        );
-    }
-    response
-}
 
 /// Applies borderless DragValue visuals inside a unified `.num-box` cell scope.
 fn apply_borderless_drag_style(
@@ -542,7 +508,7 @@ pub fn axis_drag_f32_styled(
     width: f32,
 ) -> Response {
     let cell_w = width.max(32.0);
-    let total_h = 22.0;
+    let total_h = FIELD_HEIGHT;
     let tag_w = axis_tag_width(cell_w);
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
@@ -665,7 +631,7 @@ pub fn axis_drag_i32(
     width: f32,
 ) -> Response {
     let cell_w = width.max(32.0);
-    let total_h = 22.0;
+    let total_h = FIELD_HEIGHT;
     let tag_w = axis_tag_width(cell_w);
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
@@ -774,7 +740,7 @@ pub fn scalar_drag_f32(
     max_decimals: usize,
 ) -> Response {
     let cell_w = ui.available_width().max(48.0);
-    let total_h = 22.0;
+    let total_h = FIELD_HEIGHT;
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
 
@@ -818,7 +784,7 @@ pub fn scalar_drag_f32(
 /// Sleek single-bordered `.num-box` drag input for scalar `i64` inspector properties.
 pub fn scalar_drag_i64(ui: &mut Ui, theme: &Theme, value: &mut i64, speed: f64) -> Response {
     let cell_w = ui.available_width().max(48.0);
-    let total_h = 22.0;
+    let total_h = FIELD_HEIGHT;
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
 
@@ -1017,7 +983,7 @@ pub fn property_row(
 ) {
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
-    let gap = 4.0;
+    let gap = 6.;
     let label_w = (avail_w * 0.32)
         .round()
         .clamp(80.0, 145.0)
@@ -1026,10 +992,10 @@ pub fn property_row(
 
     let resp = ui.horizontal_top(|ui| {
         ui.set_max_width(avail_w);
-        ui.spacing_mut().interact_size.y = 22.;
+        ui.spacing_mut().interact_size.y = FIELD_HEIGHT;
         ui.spacing_mut().item_spacing.x = gap;
         ui.allocate_ui_with_layout(
-            vec2(label_w, 22.0),
+            vec2(label_w, FIELD_HEIGHT),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_width(label_w);
@@ -1039,14 +1005,16 @@ pub fn property_row(
                         .strong()
                         .color(theme.text)
                 } else {
-                    egui::RichText::new(label).size(12.).color(theme.text_2)
+                    egui::RichText::new(label)
+                        .size(LABEL_FONT)
+                        .color(theme.text_2)
                 };
                 ui.add(egui::Label::new(lbl_text).truncate())
                     .on_hover_text(label);
             },
         );
         ui.allocate_ui_with_layout(
-            vec2(val_w, 22.0),
+            vec2(val_w, FIELD_HEIGHT),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_min_width(val_w);
@@ -1380,11 +1348,11 @@ mod tests {
                 let mut fields = Vec::new();
                 let mut value = false;
                 let mut hit = false;
+                let mut check = Rect::NOTHING;
                 for down in [None, Some(true), Some(false)] {
                     let mut input = egui::RawInput::default();
                     if let Some(pressed) = down {
-                        let rect: Rect = fields[4];
-                        let pos = rect.right_center() - vec2(6., 0.);
+                        let pos = check.center();
                         input.events.push(egui::Event::PointerMoved(pos));
                         input.events.push(egui::Event::PointerButton {
                             pos,
@@ -1403,8 +1371,9 @@ mod tests {
                             object_field(ui, &theme, ui.available_width(), "Asset", false, true);
                         });
                         property_row(ui, &theme, "Apply Root Motion", false, |ui| {
-                            hit |=
-                                bool_field(ui, &theme, "Apply Root Motion", &mut value).changed();
+                            let response = ui.checkbox(&mut value, "");
+                            check = response.rect;
+                            hit |= response.changed();
                         });
                         property_row(ui, &theme, "Mass", false, |ui| {
                             scalar_drag_f32(ui, &theme, &mut 1., 0.05, 4);
@@ -1423,7 +1392,8 @@ mod tests {
                             _ => None,
                         })
                         .collect();
-                    assert_eq!(fields.len(), 6, "{fields:?}");
+                    assert_eq!(fields.len(), 5, "{fields:?}");
+                    assert!(check.width() <= 22.);
                     for number in ["-4.25", "-5.75"] {
                         let (end, clip) = output
                             .shapes
@@ -1450,17 +1420,18 @@ mod tests {
                         })
                         .unwrap();
                     assert!((asset_left - row.left() - 8.).abs() <= 1. / scale);
-                    for (i, rect) in [fields[0].union(fields[2]), row, fields[4], fields[5]]
+                    for (i, rect) in [fields[0].union(fields[2]), row, check, fields[4]]
                         .iter()
                         .enumerate()
                     {
                         assert!(
                             (rect.left() - row.left()).abs() <= 1. / scale
-                                && (rect.right() - row.right()).abs() <= 1. / scale,
+                                && (i == 2 || (rect.right() - row.right()).abs() <= 1. / scale),
                             "{fields:?}"
                         );
                         assert!(
-                            (rect.top() - fields[0].top() - i as f32 * 27.).abs() <= 1. / scale,
+                            (rect.center().y - fields[0].center().y - i as f32 * 27.).abs()
+                                <= 1. / scale,
                             "{fields:?}"
                         );
                     }

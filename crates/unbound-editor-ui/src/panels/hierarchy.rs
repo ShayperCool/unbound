@@ -15,9 +15,9 @@ use egui::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-const ROW_HEIGHT: f32 = 22.0;
+const ROW_HEIGHT: f32 = crate::theme::FIELD_HEIGHT;
 const SCENE_HEADER_HEIGHT: f32 = ROW_HEIGHT;
-const INDENT_STEP: f32 = 14.0;
+const INDENT_STEP: f32 = 15.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropPlacement {
@@ -104,7 +104,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     // Top subbar: `+` create dropdown + search field.
     egui::Panel::top(ui.scope_id().with("hierarchy_subbar"))
         .show_separator_line(false)
-        .exact_size(33.0)
+        .exact_size(crate::theme::BAR_HEIGHT)
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel_alt)
@@ -168,11 +168,10 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let mut consumed_go_drop = false;
 
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::NONE
-                .fill(theme.panel)
-                .inner_margin(Margin::ZERO),
-        )
+        .frame(egui::Frame::NONE.fill(theme.panel).inner_margin(Margin {
+            top: crate::theme::DIVIDER as i8,
+            ..Margin::ZERO
+        }))
         .show(ui, |ui| {
             let panel_rect = ui.available_rect_before_wrap();
             egui::ScrollArea::vertical()
@@ -565,9 +564,9 @@ fn draw_nodes(
                     label_col = dim_color(label_col);
                 }
                 let font = if node.has_prefab_overrides {
-                    FontId::new(12.5, crate::theme::heading_family())
+                    FontId::new(crate::theme::LABEL_FONT, crate::theme::heading_family())
                 } else {
-                    FontId::proportional(12.5)
+                    FontId::proportional(crate::theme::LABEL_FONT)
                 };
                 let mut job =
                     egui::text::LayoutJob::simple_singleline(node.name.clone(), font, label_col);
@@ -968,9 +967,9 @@ fn paint_scene_header(
             Align2::LEFT_CENTER,
             &title,
             if scene.is_active {
-                FontId::new(12.5, crate::theme::heading_family())
+                FontId::new(crate::theme::LABEL_FONT, crate::theme::heading_family())
             } else {
-                FontId::proportional(12.5)
+                FontId::proportional(crate::theme::LABEL_FONT)
             },
             label_color,
         );
@@ -1494,6 +1493,7 @@ fn node_icon_and_color(node: &GameObjectNode, theme: &Theme) -> (IconKind, Color
         match comp.short_name.as_str() {
             "Camera" => return (IconKind::Camera, theme.text_2),
             "Light" => return (IconKind::Light, theme.sem_warn),
+            "AudioSource" => return (IconKind::Audio, theme.text_2),
             _ => {}
         }
     }

@@ -250,7 +250,8 @@ pub fn draw_transform_card(
                     let body_w = (card_inner_w - 20.0).max(100.0);
                     ui.set_min_width(body_w);
                     ui.set_max_width(body_w);
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y =
+                        crate::theme::PROPERTY_PITCH - crate::theme::FIELD_HEIGHT;
 
                     let pos_row = ui.scope(|ui| {
                         widgets::property_row(ui, &theme, "Position", pos_overridden, |ui| {
@@ -515,7 +516,7 @@ pub fn draw_serialized_prop(
                     egui::ComboBox::from_id_salt(("capsule_axis", target.id_key()))
                         .icon(widgets::combo_arrow)
                         .width(ui.available_width())
-                        .selected_text(AXES[v as usize])
+                        .selected_text(crate::theme::field_text(AXES[v as usize], theme))
                         .truncate()
                         .show_ui(ui, |ui| {
                             for (i, axis) in AXES.iter().enumerate() {
@@ -549,7 +550,7 @@ pub fn draw_serialized_prop(
         "Boolean" => {
             let mut v = prop.value.as_bool().unwrap_or(false);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::bool_field(ui, theme, &label, &mut v).changed() {
+                if ui.checkbox(&mut v, "").on_hover_text(&label).changed() {
                     pending_commit = Some(Value::Bool(v));
                 }
             });
@@ -623,7 +624,7 @@ pub fn draw_serialized_prop(
                 let val_w = ui.available_width().max(60.0);
                 egui::ComboBox::from_id_salt(("prop_enum", target.id_key(), &prop.property_path))
                     .icon(widgets::combo_arrow)
-                    .selected_text(&cur_name)
+                    .selected_text(crate::theme::field_text(&cur_name, theme))
                     .width(val_w)
                     .truncate()
                     .show_ui(ui, |ui| {
@@ -919,7 +920,7 @@ pub fn draw_serialized_prop(
                     &prop.property_path,
                 ))
                 .icon(widgets::combo_arrow)
-                .selected_text(summary)
+                .selected_text(crate::theme::field_text(summary, theme))
                 .width(val_w)
                 .truncate()
                 .show_ui(ui, |ui| {

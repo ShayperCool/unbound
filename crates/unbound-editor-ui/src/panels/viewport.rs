@@ -406,6 +406,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
         });
 
+    ui.add_space(crate::theme::DIVIDER - ui.spacing().item_spacing.y);
     // 2. Live Scene Viewport Canvas
     let vp_rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(vp_rect, Sense::click_and_drag());
@@ -661,6 +662,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
         });
 
+    ui.add_space(crate::theme::DIVIDER - ui.spacing().item_spacing.y);
     // 2. Game Canvas with clean #08080A letterboxing
     let avail_rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(avail_rect, Sense::click_and_drag());

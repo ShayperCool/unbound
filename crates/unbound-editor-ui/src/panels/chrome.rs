@@ -56,13 +56,13 @@ pub fn show_menu_bar(
         .frame(
             egui::Frame::NONE
                 .fill(bar_fill)
-                .inner_margin(Margin::symmetric(8, 0)),
+                .inner_margin(Margin::symmetric(10, 0)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 3.;
                 widgets::icon_widget(ui, 18., IconKind::Brand, theme.sem_prefab);
-                ui.add_space(12.);
+                ui.add_space(15.);
                 ui.label(crate::theme::heading("Unbound"));
                 ui.add_space(6.);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -677,11 +677,11 @@ pub fn show_menu_bar(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let scene_label = state.active_scene_label();
                     let dirty = scene_label.ends_with('*');
-                    ui.label(RichText::new(scene_label).size(11.5).color(if dirty {
-                        theme.text
-                    } else {
-                        theme.text_2
-                    }));
+                    ui.label(
+                        RichText::new(scene_label)
+                            .size(crate::theme::LABEL_FONT)
+                            .color(if dirty { theme.text } else { theme.text_2 }),
+                    );
                 });
             });
         });
@@ -840,6 +840,7 @@ pub fn show_toolbar(
                     }
                 });
 
+                ui.separator();
                 // Segmented Pivot Mode & Coordinate Space
                 toolbar_group(ui, |ui| {
                     if widgets::toolbar_label(
@@ -1033,7 +1034,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
 
     egui::Panel::bottom("editor_statusbar")
         .show_separator_line(false)
-        .exact_size(24.0)
+        .exact_size(crate::theme::FIELD_HEIGHT)
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel)
@@ -1054,7 +1055,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                             widgets::icon_widget(ui, 12.0, IconKind::Info, theme.sem_prefab);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(toast_msg).size(11.0).color(theme.text_2),
+                                    RichText::new(toast_msg).size(12.).color(theme.text_2),
                                 )
                                 .truncate(),
                             );
@@ -1076,7 +1077,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(single_line)
-                                                .size(11.0)
+                                                .size(12.)
                                                 .color(theme.text_2),
                                         )
                                         .truncate()
@@ -1091,7 +1092,14 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                             resp.on_hover_text("Click to open Console");
                         } else {
                             widgets::icon_widget(ui, 14., IconKind::Check, theme.sem_ok);
-                            ui.add(egui::Label::new(state.active_scene_label()).truncate());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(state.active_scene_label())
+                                        .size(12.)
+                                        .color(theme.text_2),
+                                )
+                                .truncate(),
+                            );
                         }
                     },
                 );
@@ -1106,7 +1114,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                             SessionPhase::Starting => "Starting...",
                             _ => "Working...",
                         };
-                        ui.label(RichText::new(busy_text).size(11.0).color(theme.text_2));
+                        ui.label(RichText::new(busy_text).size(12.).color(theme.text_2));
                         ui.add(egui::Spinner::new().size(12.0));
                     });
                 } else {
@@ -1134,7 +1142,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                                             } else {
                                                 count.to_string()
                                             })
-                                            .size(11.5)
+                                            .size(12.)
                                             .color(theme.text_2),
                                         );
                                         widgets::icon_widget(ui, 17., icon, color);
