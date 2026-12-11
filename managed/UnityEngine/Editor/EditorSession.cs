@@ -59,6 +59,19 @@ namespace Unbound.Runtime
         }
 
         static EditSceneSnapshotSet s_InteractivePlaySnapshot;
+        static readonly HashSet<GameObject> s_PrePlayDetachedRoots =
+            new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+
+        static string ResolveExistingProjectSceneFile(string scenePath)
+        {
+            if (string.IsNullOrEmpty(scenePath)) return null;
+            string root = !string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+                ? ProjectInfo.ProjectPath
+                : ProjectInfo.ProjectRootPath;
+            if (string.IsNullOrEmpty(root)) return null;
+            string full = Path.Combine(root, scenePath.Replace('/', Path.DirectorySeparatorChar));
+            return File.Exists(full) ? full : null;
+        }
 
         internal static EditSceneSnapshotSet CaptureOpenScenesSnapshot(string subfolder)
         {
@@ -75,14 +88,26 @@ namespace Unbound.Runtime
                     string snapshotFile = null;
                     if (scene.IsLoaded)
                     {
-                        var yaml = SceneFiles.Write(scene);
-                        if (yaml == null)
+                        // For clean file-backed scenes, reload directly from the original project
+                        // scene file on disk rather than round-tripping through SceneFiles.Write.
+                        // This preserves exact original fileIDs, prefab instance overrides, and
+                        // baked LightingDataAsset bindings without mutating scene metadata.
+                        string existingDiskFile = !scene.IsDirty ? ResolveExistingProjectSceneFile(scene.Path) : null;
+                        if (existingDiskFile != null)
                         {
-                            var reason = SceneFiles.LastWriteError ?? $"Failed to serialize open scene '{scene.Name}'.";
-                            throw new InvalidOperationException(reason);
+                            snapshotFile = existingDiskFile;
                         }
-                        snapshotFile = Path.Combine(dir, $"scene_{idx}.unity");
-                        File.WriteAllText(snapshotFile, yaml);
+                        else
+                        {
+                            var yaml = SceneFiles.Write(scene);
+                            if (yaml == null)
+                            {
+                                var reason = SceneFiles.LastWriteError ?? $"Failed to serialize open scene '{scene.Name}'.";
+                                throw new InvalidOperationException(reason);
+                            }
+                            snapshotFile = Path.Combine(dir, $"scene_{idx}.unity");
+                            File.WriteAllText(snapshotFile, yaml);
+                        }
                     }
                     set.Entries.Add(new EditSceneSnapshotEntry
                     {
@@ -139,6 +164,7 @@ namespace Unbound.Runtime
 
                 SceneData activeScene = null;
                 SceneData firstLoaded = null;
+                var restoredDirtyStates = new List<(SceneData Scene, bool IsDirty, int DirtyID)>(snapshot.Entries.Count);
                 int loadedIndex = 0;
                 foreach (var entry in snapshot.Entries)
                 {
@@ -166,6 +192,7 @@ namespace Unbound.Runtime
                         }
                         scene.IsDirty = entry.IsDirty;
                         scene.DirtyID = entry.DirtyID;
+                        restoredDirtyStates.Add((scene, entry.IsDirty, entry.DirtyID));
                         if (firstLoaded == null) firstLoaded = scene;
                         loadedIndex++;
                     }
@@ -175,18 +202,25 @@ namespace Unbound.Runtime
                         scene.LoadingState = Scene.LoadingState.NotLoaded;
                         scene.IsDirty = entry.IsDirty;
                         scene.DirtyID = entry.DirtyID;
+                        restoredDirtyStates.Add((scene, entry.IsDirty, entry.DirtyID));
                     }
                     if (entry.IsActive) activeScene = scene;
                 }
                 SceneRegistry.Active = activeScene ?? firstLoaded ?? SceneRegistry.EnsureActive();
                 // In Edit mode, activate restored roots so Cameras, Lights, Renderers, Canvases,
                 // and [ExecuteAlways] scripts are registered and live (matching SceneLoader.LoadPrepared).
-                // Capture EditModeSnapshot AFTER activation so [ExecuteAlways] Awake/OnEnable
-                // initialization does not mark clean scenes as dirty.
+                // Re-apply pre-Play dirty flags AFTER activation + Undo flush so [ExecuteAlways]
+                // initialization does not falsely mark clean scenes as dirty.
                 if (!playModeEntry)
                 {
                     foreach (var roots in builtRoots.Values)
                         SceneLoader.ActivateRoots(roots);
+                    Undo.FlushDirtiness();
+                    foreach (var (scene, wasDirty, dirtyId) in restoredDirtyStates)
+                    {
+                        scene.IsDirty = wasDirty;
+                        scene.DirtyID = dirtyId;
+                    }
                     foreach (var scene in builtRoots.Keys)
                     {
                         if (!scene.IsDirty)
@@ -1724,16 +1758,69 @@ namespace Unbound.Runtime
             foreach (var child in t.m_Children) Collect(child, into);
         }
 
-        /// <summary>Destroys playing scene roots. Internal detached holders remain available in
-        /// Edit mode and are destroyed only when the process shuts down.</summary>
+        /// <summary>Destroys playing scene roots (including objects spawned reentrantly inside
+        /// OnDisable/OnDestroy and detached objects created during Play mode). Pre-Play internal
+        /// detached holders such as the Editor Scene Camera stay alive until shutdown.</summary>
         internal static void DestroyPlayModeObjects(bool destroyDetached = false)
         {
-            var scenes = new List<SceneData>(SceneRegistry.Loaded);
-            scenes.Add(SceneRegistry.DontDestroyOnLoad);
-            if (destroyDetached) scenes.Add(SceneRegistry.Detached);
-            foreach (var scene in scenes)
-                foreach (var root in scene.Roots.ToArray())
-                    if (root != null) Object.DestroyImmediate(root);
+            for (int pass = 0; pass < 8; pass++)
+            {
+                bool destroyedAny = false;
+                var scenes = new List<SceneData>(SceneRegistry.Loaded);
+                scenes.Add(SceneRegistry.DontDestroyOnLoad);
+                foreach (var scene in scenes)
+                {
+                    if (scene == null || scene.Roots.Count == 0) continue;
+                    foreach (var root in scene.Roots.ToArray())
+                    {
+                        if (root != null && !root.m_Destroyed)
+                        {
+                            Object.DestroyImmediate(root);
+                            destroyedAny = true;
+                        }
+                    }
+                }
+                if (destroyDetached)
+                {
+                    foreach (var root in SceneRegistry.Detached.Roots.ToArray())
+                    {
+                        if (root != null && !root.m_Destroyed)
+                        {
+                            Object.DestroyImmediate(root);
+                            destroyedAny = true;
+                        }
+                    }
+                }
+                else if (InteractiveEditMode)
+                {
+                    var editCam = EditModeView.CameraObject;
+                    foreach (var root in SceneRegistry.Detached.Roots.ToArray())
+                    {
+                        if (root == null || root.m_Destroyed) continue;
+                        if (ReferenceEquals(root, editCam) || s_PrePlayDetachedRoots.Contains(root))
+                            continue;
+                        Object.DestroyImmediate(root);
+                        destroyedAny = true;
+                    }
+                }
+                if (!destroyedAny) break;
+            }
+        }
+
+        static void PruneDestroyedRenderRegistrations()
+        {
+            for (int i = Light.s_Enabled.Count - 1; i >= 0; i--)
+            {
+                var l = Light.s_Enabled[i];
+                if (l == null || l.m_Destroyed || l.m_GameObject == null || l.m_GameObject.m_Destroyed)
+                    Light.s_Enabled.RemoveAt(i);
+            }
+            for (int i = Camera.s_Enabled.Count - 1; i >= 0; i--)
+            {
+                var c = Camera.s_Enabled[i];
+                if (c == null || c.m_Destroyed || c.m_GameObject == null || c.m_GameObject.m_Destroyed)
+                    Camera.s_Enabled.RemoveAt(i);
+            }
         }
 
         static void EnterInteractivePlayMode()
@@ -1749,6 +1836,12 @@ namespace Unbound.Runtime
             bool reloadDomain = (options & EnterPlayModeOptions.DisableDomainReload) == 0
                 && GameDomain.CanReloadCollectible;
             bool reloadScene = (options & EnterPlayModeOptions.DisableSceneReload) == 0 || reloadDomain;
+
+            // Snapshot pre-Play detached roots (e.g. Editor Scene Camera) so Play-mode detached
+            // objects (particle lights, HideFlags.DontSave helpers) are cleaned up on ExitPlayMode.
+            s_PrePlayDetachedRoots.Clear();
+            foreach (var root in SceneRegistry.Detached.Roots)
+                if (root != null && !root.m_Destroyed) s_PrePlayDetachedRoots.Add(root);
 
             // Snapshot every currently open scene (including unsaved edits and isDirty flags) into
             // a private directory inside UnboundDirectory before Play mode touches anything.
@@ -1770,6 +1863,7 @@ namespace Unbound.Runtime
                         if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
                         DestroyRootsForReload(scene.Roots);
                     }
+                    DestroyRootsForReload(SceneRegistry.DontDestroyOnLoad.Roots);
                     SceneRegistry.ClearPlayModeScenes();
                     EditStartupDomainReload.ReloadInProcess(collectible: true);
                     EditorInitialization.LoadEditorDomain(enteringPlayMode: true);
@@ -1830,10 +1924,21 @@ namespace Unbound.Runtime
                 Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
                 if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
                 DestroyPlayModeObjects();
+                s_PrePlayDetachedRoots.Clear();
+                StaticBatchingUtility.ResetDomainState();
+                FrameBuilder.ClearDomainState();
+                PruneDestroyedRenderRegistrations();
+                Cursor.lockState = CursorLockMode.None;
+                Cursor.visible = true;
+                Time.timeScale = 1f;
+                AudioListener.pause = false;
                 EndLeavingPlayMode();
                 var snapshot = s_InteractivePlaySnapshot;
                 s_InteractivePlaySnapshot = null;
                 RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true);
+                PruneDestroyedRenderRegistrations();
+                if (Selection.activeObject != null && Selection.activeObject.m_Destroyed)
+                    Selection.activeObject = null;
                 EditorApplication.ClearPlayModePause();
                 BumpSessionGeneration();
                 EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.EnteredEditMode);

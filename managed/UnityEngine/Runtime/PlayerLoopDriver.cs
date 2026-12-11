@@ -514,6 +514,8 @@ namespace Unbound.Runtime
                 }
             }
             AfterLoop();
+            if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
+                EditModeView.RenderSceneViewOnly();
             if (!s_EnteredPlayMode)
             {
                 AnimationSystem.EndPlayModeEntry();
@@ -787,7 +789,7 @@ namespace Unbound.Runtime
                 EditModeFrame(input);
                 return;
             }
-            if (EditorSession.InteractiveEditMode && EditModeView.IsPlayToggleShortcut(input))
+            if (EditorSession.InteractiveEditMode && !EditModeView.NativeOverlayOwnsShortcuts && EditModeView.IsPlayToggleShortcut(input))
             {
                 EditModeView.TogglePlayModeShortcut();
                 Jobs.JobSystem.Flush();
@@ -827,6 +829,8 @@ namespace Unbound.Runtime
                 }
             }
             AfterLoop();
+            if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
+                EditModeView.RenderSceneViewOnly();
             if (!s_EnteredPlayMode)
             {
                 AnimationSystem.EndPlayModeEntry();
@@ -902,6 +906,7 @@ namespace Unbound.Runtime
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
+            Profiling.ProfilerCore.EndFrame();
             s_Input = null;
             FrameTimings.Present();
             if (s_QuitRequested) Quit();

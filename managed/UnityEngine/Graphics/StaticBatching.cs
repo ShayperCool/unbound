@@ -52,6 +52,12 @@ namespace UnityEngine
         /// O(1) no-op on steady-state frames.</summary>
         internal static void CombineSceneStaticIfNeeded()
         {
+            // Automatic static batching combines BatchingStatic meshes into runtime-only
+            // "Combined Mesh (root: scene)" assets during Play mode / player builds only.
+            // Never overwrite Edit-mode MeshFilter.m_Mesh references (saving or Play-mode
+            // snapshotting would serialize unpersisted runtime meshes as {fileID: 0}).
+            if (!EditorSession.IsPlaying)
+                return;
             int regCount = RenderRegistry.Renderers.Count;
             int epoch = RenderRegistry.Renderers.Generation;
             if (regCount == s_LastSceneRendererCount && epoch == s_LastSceneEpoch)
