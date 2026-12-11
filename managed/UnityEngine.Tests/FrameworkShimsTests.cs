@@ -492,5 +492,191 @@ namespace UnityEngine.Tests
             }
             Assert.Equal(registeredBefore, Unbound.MonoAppDomain.RegisteredCount);
         }
+
+        [Fact]
+        public void DynamicMethodEmitAcceptsBakedTypeAndMemberBuilders()
+        {
+            var probeSource = """
+                using System;
+                using System.Reflection;
+                using System.Reflection.Emit;
+
+                public class CustomILGeneratorProbe : ILGenerator
+                {
+                    public int BaseCalls;
+                    public override int ILOffset => 0;
+                    public override void BeginCatchBlock(Type exceptionType) { }
+                    public override void BeginExceptFilterBlock() { }
+                    public override Label BeginExceptionBlock() => default;
+                    public override void BeginFaultBlock() { }
+                    public override void BeginFinallyBlock() { }
+                    public override void BeginScope() { }
+                    public override LocalBuilder DeclareLocal(Type localType, bool pinned) => null;
+                    public override Label DefineLabel() => default;
+                    public override void Emit(OpCode opcode) { }
+                    public override void Emit(OpCode opcode, byte arg) { }
+                    public override void Emit(OpCode opcode, ConstructorInfo con) { }
+                    public override void Emit(OpCode opcode, double arg) { }
+                    public override void Emit(OpCode opcode, FieldInfo field) { BaseCalls++; }
+                    public override void Emit(OpCode opcode, float arg) { }
+                    public override void Emit(OpCode opcode, int arg) { }
+                    public override void Emit(OpCode opcode, Label label) { }
+                    public override void Emit(OpCode opcode, Label[] labels) { }
+                    public override void Emit(OpCode opcode, LocalBuilder local) { }
+                    public override void Emit(OpCode opcode, long arg) { }
+                    public override void Emit(OpCode opcode, MethodInfo meth) { }
+                    public override void Emit(OpCode opcode, short arg) { }
+                    public override void Emit(OpCode opcode, SignatureHelper signature) { }
+                    public override void Emit(OpCode opcode, string str) { }
+                    public override void Emit(OpCode opcode, Type cls) { }
+                    public override void EmitCall(OpCode opcode, MethodInfo methodInfo, Type[] optionalParameterTypes) { }
+                    public override void EmitCalli(OpCode opcode, CallingConventions callingConvention, Type returnType, Type[] parameterTypes, Type[] optionalParameterTypes) { }
+                    public override void EmitCalli(OpCode opcode, System.Runtime.InteropServices.CallingConvention unmanagedCallConv, Type returnType, Type[] parameterTypes) { }
+                    public override void EndExceptionBlock() { }
+                    public override void EndScope() { }
+                    public override void MarkLabel(Label loc) { }
+                    public override void UsingNamespace(string usingNamespace) { }
+                }
+
+                public sealed class DerivedILGeneratorProbe : CustomILGeneratorProbe
+                {
+                    public override void Emit(OpCode opcode, FieldInfo field)
+                    {
+                        base.Emit(opcode, field);
+                    }
+                }
+
+                public static class EmitProbe
+                {
+                    public static int RunBakedBuilders()
+                    {
+                        var asm = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Unbound.EmitProbe.Dyn"), AssemblyBuilderAccess.Run);
+                        var mod = asm.DefineDynamicModule("Dyn");
+
+                        // Helper type with static FieldBuilder, MethodBuilder, ConstructorBuilder
+                        // (same pattern emitted serializers use when storing lookup/serializer tables).
+                        var tb = mod.DefineType("Helper", TypeAttributes.Public);
+                        var fb = tb.DefineField("Value", typeof(int), FieldAttributes.Public | FieldAttributes.Static);
+                        var ctor = tb.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, Type.EmptyTypes);
+                        {
+                            var cil = ctor.GetILGenerator();
+                            cil.Emit(OpCodes.Ldarg_0);
+                            cil.Emit(OpCodes.Call, typeof(object).GetConstructor(Type.EmptyTypes));
+                            cil.Emit(OpCodes.Ret);
+                        }
+                        var addOne = tb.DefineMethod("AddOne", MethodAttributes.Public | MethodAttributes.Static, typeof(int), new[] { typeof(int) });
+                        {
+                            var mil = addOne.GetILGenerator();
+                            // Non-dynamic ILGenerator emitting an uncreated FieldBuilder must still work.
+                            mil.Emit(OpCodes.Ldsfld, fb);
+                            mil.Emit(OpCodes.Ldarg_0);
+                            mil.Emit(OpCodes.Add);
+                            mil.Emit(OpCodes.Ldc_I4_1);
+                            mil.Emit(OpCodes.Add);
+                            mil.Emit(OpCodes.Ret);
+                        }
+                        var baked = tb.CreateType();
+                        baked.GetField("Value").SetValue(null, 10);
+
+                        // Generic TypeBuilder + closed FieldOnTypeBuilderInstantiation.
+                        var gtb = mod.DefineType("Box`1", TypeAttributes.Public);
+                        var gp = gtb.DefineGenericParameters("T")[0];
+                        var gfb = gtb.DefineField("Bonus", gp, FieldAttributes.Public | FieldAttributes.Static);
+                        var gBaked = gtb.CreateType();
+                        gBaked.MakeGenericType(typeof(int)).GetField("Bonus").SetValue(null, 5);
+                        var closedFieldBuilder = TypeBuilder.GetField(gtb.MakeGenericType(typeof(int)), gfb);
+
+                        // DynamicMethod calling another DynamicMethod must keep working.
+                        var innerDm = new DynamicMethod("Inner", typeof(int), new[] { typeof(int) }, true);
+                        {
+                            var iil = innerDm.GetILGenerator();
+                            iil.Emit(OpCodes.Ldarg_0);
+                            iil.Emit(OpCodes.Ldc_I4_2);
+                            iil.Emit(OpCodes.Mul);
+                            iil.Emit(OpCodes.Ret);
+                        }
+
+                        var dm = new DynamicMethod("Run", typeof(int), Type.EmptyTypes, true);
+                        var il = dm.GetILGenerator();
+                        // Emit using FieldBuilder, ConstructorBuilder, TypeBuilder, MethodBuilder,
+                        // FieldOnTypeBuilderInstantiation, and DynamicMethod.
+                        il.Emit(OpCodes.Newobj, ctor);
+                        il.Emit(OpCodes.Pop);
+                        il.Emit(OpCodes.Ldtoken, tb);
+                        il.Emit(OpCodes.Pop);
+                        il.Emit(OpCodes.Ldsfld, fb);
+                        il.Emit(OpCodes.Call, addOne); // 10 + 10 + 1 = 21
+                        il.Emit(OpCodes.Ldsfld, closedFieldBuilder); // + 5 = 26
+                        il.Emit(OpCodes.Add);
+                        il.Emit(OpCodes.Call, innerDm); // * 2 = 52
+                        il.Emit(OpCodes.Ret);
+
+                        var fn = (Func<int>)dm.CreateDelegate(typeof(Func<int>));
+                        return fn();
+                    }
+
+                    public static bool RunUncreatedThrowsAndControlsWork()
+                    {
+                        var asm = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Unbound.EmitProbe.Uncreated"), AssemblyBuilderAccess.Run);
+                        var mod = asm.DefineDynamicModule("Dyn");
+                        var tb = mod.DefineType("UncreatedHelper", TypeAttributes.Public);
+                        var fb = tb.DefineField("X", typeof(int), FieldAttributes.Public | FieldAttributes.Static);
+
+                        bool threwUncreated = false;
+                        try
+                        {
+                            var dm = new DynamicMethod("Fail", typeof(int), Type.EmptyTypes, true);
+                            dm.GetILGenerator().Emit(OpCodes.Ldsfld, fb);
+                        }
+                        catch (ArgumentException)
+                        {
+                            threwUncreated = true;
+                        }
+                        // Uncreated TypeBuilder must NOT have been baked by the failed Emit.
+                        bool stillUncreated = !tb.IsCreated();
+
+                        // Null ILGenerator throws NullReferenceException.
+                        bool threwNull = false;
+                        try
+                        {
+                            ILGenerator none = null;
+                            none.Emit(OpCodes.Ldsfld, typeof(string).GetField(nameof(string.Empty)));
+                        }
+                        catch (NullReferenceException)
+                        {
+                            threwNull = true;
+                        }
+
+                        // Non-virtual base.Emit call inside an ILGenerator subclass does not recurse.
+                        var derived = new DerivedILGeneratorProbe();
+                        derived.Emit(OpCodes.Ldsfld, typeof(string).GetField(nameof(string.Empty)));
+                        bool baseCallOk = derived.BaseCalls == 1;
+
+                        return threwUncreated && stillUncreated && threwNull && baseCallOk;
+                    }
+                }
+                """;
+
+            var raw = Compile(probeSource);
+
+            // Control without FrameworkShims.Redirect: CoreCLR rejects FieldBuilder on DynamicMethod.
+            CollectibleContexts.Use(nameof(DynamicMethodEmitAcceptsBakedTypeAndMemberBuilders) + "_raw", context =>
+            {
+                var plugin = context.LoadFromStream(new MemoryStream(raw));
+                var ex = Assert.Throws<TargetInvocationException>(() => plugin.GetType("EmitProbe").GetMethod("RunBakedBuilders").Invoke(null, null));
+                Assert.IsType<ArgumentException>(ex.InnerException);
+            });
+
+            // With FrameworkShims.Redirect (Editor) and RedirectForPlayer (Player): builders resolve and execute cleanly.
+            foreach (var image in new[] { FrameworkShims.Redirect(raw), FrameworkShims.RedirectForPlayer(raw) })
+            {
+                CollectibleContexts.Use(nameof(DynamicMethodEmitAcceptsBakedTypeAndMemberBuilders) + "_fixed", context =>
+                {
+                    var plugin = context.LoadFromStream(new MemoryStream(image));
+                    Assert.Equal(52, (int)plugin.GetType("EmitProbe").GetMethod("RunBakedBuilders").Invoke(null, null));
+                    Assert.True((bool)plugin.GetType("EmitProbe").GetMethod("RunUncreatedThrowsAndControlsWork").Invoke(null, null));
+                });
+            }
+        }
     }
 }

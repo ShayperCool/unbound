@@ -565,4 +565,354 @@ namespace Unbound
         static AssemblyBuilderAccess RunAccess(AssemblyBuilderAccess access) =>
             access == AssemblyBuilderAccess.RunAndCollect ? AssemblyBuilderAccess.RunAndCollect : AssemblyBuilderAccess.Run;
     }
+
+    /// <summary>
+    /// <c>ILGenerator.Emit</c> and <c>EmitCall</c> with Mono's tolerance for already-baked
+    /// <see cref="FieldBuilder"/>, <see cref="MethodBuilder"/>, <see cref="ConstructorBuilder"/>,
+    /// and <see cref="TypeBuilder"/> operands on a <see cref="DynamicMethod"/>'s
+    /// <see cref="ILGenerator"/>. CoreCLR's <c>DynamicILGenerator</c> throws
+    /// <see cref="ArgumentException"/> unless every operand is a runtime reflection object, whereas
+    /// Unity's Mono accepts builders whose declaring <see cref="TypeBuilder"/> has already been
+    /// created (for example, emitted serializer formatters that hold static fields on a helper
+    /// <see cref="TypeBuilder"/> and read them from a <see cref="DynamicMethod"/>). Calls on
+    /// non-dynamic <see cref="ILGenerator"/>s, already-runtime operands, <see cref="DynamicMethod"/>
+    /// targets, and uncreated builders pass straight through untouched. Game assemblies' virtual
+    /// calls are redirected here when they load (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoILGenerator
+    {
+        static readonly Type s_DynamicILGeneratorType =
+            new DynamicMethod("_unbound_ilgen_probe", typeof(void), Type.EmptyTypes).GetILGenerator().GetType();
+        static readonly Type s_RuntimeType = typeof(int).GetType();
+        static readonly Type s_RuntimeFieldType = typeof(string).GetField(nameof(string.Empty))!.GetType();
+        static readonly Type s_RuntimeMethodType = typeof(object).GetMethod(nameof(object.ToString))!.GetType();
+        static readonly Type s_RuntimeConstructorType = typeof(object).GetConstructor(Type.EmptyTypes)!.GetType();
+
+        const BindingFlags DeclaredMembers =
+            BindingFlags.DeclaredOnly | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
+
+        public static void Emit(ILGenerator gen, OpCode opcode, FieldInfo field)
+        {
+            if (gen is null) throw new NullReferenceException();
+            if (field != null && ReferenceEquals(gen.GetType(), s_DynamicILGeneratorType)
+                && !ReferenceEquals(field.GetType(), s_RuntimeFieldType))
+            {
+                field = ResolveField(field);
+            }
+            gen.Emit(opcode, field);
+        }
+
+        public static void Emit(ILGenerator gen, OpCode opcode, MethodInfo meth)
+        {
+            if (gen is null) throw new NullReferenceException();
+            if (meth != null && ReferenceEquals(gen.GetType(), s_DynamicILGeneratorType)
+                && !ReferenceEquals(meth.GetType(), s_RuntimeMethodType))
+            {
+                meth = ResolveMethod(meth);
+            }
+            gen.Emit(opcode, meth);
+        }
+
+        public static void Emit(ILGenerator gen, OpCode opcode, ConstructorInfo con)
+        {
+            if (gen is null) throw new NullReferenceException();
+            if (con != null && ReferenceEquals(gen.GetType(), s_DynamicILGeneratorType)
+                && !ReferenceEquals(con.GetType(), s_RuntimeConstructorType))
+            {
+                con = ResolveConstructor(con);
+            }
+            gen.Emit(opcode, con);
+        }
+
+        public static void Emit(ILGenerator gen, OpCode opcode, Type cls)
+        {
+            if (gen is null) throw new NullReferenceException();
+            if (cls != null && ReferenceEquals(gen.GetType(), s_DynamicILGeneratorType)
+                && !ReferenceEquals(cls.GetType(), s_RuntimeType))
+            {
+                cls = ResolveType(cls);
+            }
+            gen.Emit(opcode, cls);
+        }
+
+        public static void EmitCall(ILGenerator gen, OpCode opcode, MethodInfo methodInfo, Type[] optionalParameterTypes)
+        {
+            if (gen is null) throw new NullReferenceException();
+            if (ReferenceEquals(gen.GetType(), s_DynamicILGeneratorType))
+            {
+                if (methodInfo != null && !ReferenceEquals(methodInfo.GetType(), s_RuntimeMethodType))
+                    methodInfo = ResolveMethod(methodInfo);
+                if (optionalParameterTypes != null)
+                {
+                    Type[] resolved = null;
+                    for (int i = 0; i < optionalParameterTypes.Length; i++)
+                    {
+                        var t = optionalParameterTypes[i];
+                        var r = t != null && !ReferenceEquals(t.GetType(), s_RuntimeType) ? ResolveType(t) : t;
+                        if (!ReferenceEquals(r, t))
+                        {
+                            if (resolved == null)
+                            {
+                                resolved = new Type[optionalParameterTypes.Length];
+                                Array.Copy(optionalParameterTypes, resolved, i);
+                            }
+                        }
+                        if (resolved != null) resolved[i] = r;
+                    }
+                    if (resolved != null) optionalParameterTypes = resolved;
+                }
+            }
+            gen.EmitCall(opcode, methodInfo, optionalParameterTypes);
+        }
+
+        static Type ResolveType(Type type)
+        {
+            if (type == null || ReferenceEquals(type.GetType(), s_RuntimeType)) return type;
+            if (type is TypeBuilder tb)
+                return tb.IsCreated() ? (tb.CreateType() ?? type) : type;
+            if (type.HasElementType)
+            {
+                var elem = type.GetElementType();
+                var resolved = ResolveType(elem);
+                if (ReferenceEquals(resolved, elem) || !ReferenceEquals(resolved.GetType(), s_RuntimeType))
+                    return type;
+                if (type.IsByRef) return resolved.MakeByRefType();
+                if (type.IsPointer) return resolved.MakePointerType();
+                return type.IsSZArray ? resolved.MakeArrayType() : resolved.MakeArrayType(type.GetArrayRank());
+            }
+            if (type.IsGenericType && !type.IsGenericTypeDefinition)
+            {
+                var def = type.GetGenericTypeDefinition();
+                var rDef = ResolveType(def);
+                var args = type.GetGenericArguments();
+                bool changed = !ReferenceEquals(rDef, def);
+                Type[] rArgs = null;
+                for (int i = 0; i < args.Length; i++)
+                {
+                    var r = ResolveType(args[i]);
+                    if (!ReferenceEquals(r, args[i]))
+                    {
+                        if (rArgs == null)
+                        {
+                            rArgs = new Type[args.Length];
+                            Array.Copy(args, rArgs, i);
+                        }
+                        changed = true;
+                    }
+                    if (rArgs != null) rArgs[i] = r;
+                }
+                if (!changed || !ReferenceEquals(rDef.GetType(), s_RuntimeType)) return type;
+                var finalArgs = rArgs ?? args;
+                for (int i = 0; i < finalArgs.Length; i++)
+                    if (!ReferenceEquals(finalArgs[i].GetType(), s_RuntimeType))
+                        return type;
+                return rDef.MakeGenericType(finalArgs);
+            }
+            return type;
+        }
+
+        static FieldInfo ResolveField(FieldInfo field)
+        {
+            if (field is FieldBuilder fb)
+            {
+                if (fb.DeclaringType is TypeBuilder tb && tb.IsCreated())
+                {
+                    var baked = tb.CreateType();
+                    if (baked != null)
+                        return baked.Module.ResolveField(fb.MetadataToken, baked.IsGenericType ? baked.GetGenericArguments() : null, null) ?? field;
+                }
+                return field;
+            }
+            var decl = field.DeclaringType;
+            if (decl != null)
+            {
+                var rDecl = ResolveType(decl);
+                if (!ReferenceEquals(rDecl, decl) && ReferenceEquals(rDecl.GetType(), s_RuntimeType))
+                {
+                    int token = 0;
+                    try { token = field.MetadataToken; }
+                    catch (Exception e) when (e is InvalidOperationException || e is NotSupportedException) { }
+                    if (rDecl.IsGenericType && !rDecl.IsGenericTypeDefinition)
+                    {
+                        if (token != 0)
+                        {
+                            foreach (var cand in rDecl.GetFields(DeclaredMembers))
+                                if (cand.MetadataToken == token) return cand;
+                        }
+                        return rDecl.GetField(field.Name, DeclaredMembers) ?? field;
+                    }
+                    if (token != 0)
+                    {
+                        var resolved = rDecl.Module.ResolveField(token);
+                        if (resolved != null) return resolved;
+                    }
+                    return rDecl.GetField(field.Name, DeclaredMembers) ?? field;
+                }
+            }
+            return field;
+        }
+
+        static MethodInfo ResolveMethod(MethodInfo meth)
+        {
+            if (meth is MethodBuilder mb)
+            {
+                if (mb.DeclaringType is TypeBuilder tb && tb.IsCreated())
+                {
+                    var baked = tb.CreateType();
+                    if (baked != null)
+                    {
+                        return baked.Module.ResolveMethod(
+                            mb.MetadataToken,
+                            baked.IsGenericType ? baked.GetGenericArguments() : null,
+                            mb.IsGenericMethod ? mb.GetGenericArguments() : null) as MethodInfo ?? meth;
+                    }
+                }
+                return meth;
+            }
+            if (meth.IsGenericMethod && !meth.IsGenericMethodDefinition)
+            {
+                var def = meth.GetGenericMethodDefinition();
+                var rDef = ResolveMethod(def);
+                var args = meth.GetGenericArguments();
+                bool changed = !ReferenceEquals(rDef, def);
+                Type[] rArgs = null;
+                for (int i = 0; i < args.Length; i++)
+                {
+                    var r = ResolveType(args[i]);
+                    if (!ReferenceEquals(r, args[i]))
+                    {
+                        if (rArgs == null)
+                        {
+                            rArgs = new Type[args.Length];
+                            Array.Copy(args, rArgs, i);
+                        }
+                        changed = true;
+                    }
+                    if (rArgs != null) rArgs[i] = r;
+                }
+                if (!changed || !ReferenceEquals(rDef.GetType(), s_RuntimeMethodType)) return meth;
+                var finalArgs = rArgs ?? args;
+                for (int i = 0; i < finalArgs.Length; i++)
+                    if (!ReferenceEquals(finalArgs[i].GetType(), s_RuntimeType))
+                        return meth;
+                return rDef.MakeGenericMethod(finalArgs);
+            }
+            var decl = meth.DeclaringType;
+            if (decl != null)
+            {
+                var rDecl = ResolveType(decl);
+                if (!ReferenceEquals(rDecl, decl) && ReferenceEquals(rDecl.GetType(), s_RuntimeType))
+                {
+                    int token = 0;
+                    try { token = meth.MetadataToken; }
+                    catch (Exception e) when (e is InvalidOperationException || e is NotSupportedException) { }
+                    if (token != 0)
+                    {
+                        if (rDecl.IsGenericType && !rDecl.IsGenericTypeDefinition)
+                        {
+                            foreach (var cand in rDecl.GetMethods(DeclaredMembers))
+                                if (cand.MetadataToken == token) return cand;
+                        }
+                        else if (rDecl.Module.ResolveMethod(token, null, meth.IsGenericMethod ? meth.GetGenericArguments() : null) is MethodInfo resolved)
+                        {
+                            return resolved;
+                        }
+                    }
+                    return MatchMethodOnDeclaringType(meth, rDecl) ?? meth;
+                }
+            }
+            return meth;
+        }
+
+        static MethodInfo MatchMethodOnDeclaringType(MethodInfo meth, Type rDecl)
+        {
+            ParameterInfo[] wantedParams = null;
+            try { wantedParams = meth.GetParameters(); }
+            catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is InvalidOperationException) { }
+            int wantedArity = meth.IsGenericMethod ? meth.GetGenericArguments().Length : 0;
+            MethodInfo singleByNameAndArity = null;
+            int byNameCount = 0;
+            foreach (var cand in rDecl.GetMethods(DeclaredMembers))
+            {
+                if (cand.Name != meth.Name || cand.IsStatic != meth.IsStatic) continue;
+                int candArity = cand.IsGenericMethod ? cand.GetGenericArguments().Length : 0;
+                if (candArity != wantedArity) continue;
+                byNameCount++;
+                singleByNameAndArity = cand;
+                if (wantedParams == null) continue;
+                var candParams = cand.GetParameters();
+                if (candParams.Length != wantedParams.Length) continue;
+                bool match = true;
+                for (int i = 0; i < candParams.Length; i++)
+                {
+                    var wt = ResolveType(wantedParams[i].ParameterType);
+                    var ct = candParams[i].ParameterType;
+                    if (wt.IsGenericMethodParameter && ct.IsGenericMethodParameter)
+                    {
+                        if (wt.GenericParameterPosition != ct.GenericParameterPosition) { match = false; break; }
+                    }
+                    else if (wt != ct) { match = false; break; }
+                }
+                if (match) return cand;
+            }
+            return wantedParams == null && byNameCount == 1 ? singleByNameAndArity : null;
+        }
+
+        static ConstructorInfo ResolveConstructor(ConstructorInfo con)
+        {
+            if (con is ConstructorBuilder cb)
+            {
+                if (cb.DeclaringType is TypeBuilder tb && tb.IsCreated())
+                {
+                    var baked = tb.CreateType();
+                    if (baked != null)
+                        return baked.Module.ResolveMethod(cb.MetadataToken, baked.IsGenericType ? baked.GetGenericArguments() : null, null) as ConstructorInfo ?? con;
+                }
+                return con;
+            }
+            var decl = con.DeclaringType;
+            if (decl != null)
+            {
+                var rDecl = ResolveType(decl);
+                if (!ReferenceEquals(rDecl, decl) && ReferenceEquals(rDecl.GetType(), s_RuntimeType))
+                {
+                    int token = 0;
+                    try { token = con.MetadataToken; }
+                    catch (Exception e) when (e is InvalidOperationException || e is NotSupportedException) { }
+                    if (token != 0)
+                    {
+                        if (rDecl.IsGenericType && !rDecl.IsGenericTypeDefinition)
+                        {
+                            foreach (var cand in rDecl.GetConstructors(DeclaredMembers))
+                                if (cand.MetadataToken == token) return cand;
+                        }
+                        else if (rDecl.Module.ResolveMethod(token) is ConstructorInfo resolved)
+                        {
+                            return resolved;
+                        }
+                    }
+                    ParameterInfo[] wantedParams = null;
+                    try { wantedParams = con.GetParameters(); }
+                    catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is InvalidOperationException) { }
+                    ConstructorInfo single = null;
+                    int count = 0;
+                    foreach (var cand in rDecl.GetConstructors(DeclaredMembers))
+                    {
+                        if (cand.IsStatic != con.IsStatic) continue;
+                        count++;
+                        single = cand;
+                        if (wantedParams == null) continue;
+                        var candParams = cand.GetParameters();
+                        if (candParams.Length != wantedParams.Length) continue;
+                        bool match = true;
+                        for (int i = 0; i < candParams.Length; i++)
+                            if (ResolveType(wantedParams[i].ParameterType) != candParams[i].ParameterType) { match = false; break; }
+                        if (match) return cand;
+                    }
+                    if (wantedParams == null && count == 1) return single;
+                }
+            }
+            return con;
+        }
+    }
 }

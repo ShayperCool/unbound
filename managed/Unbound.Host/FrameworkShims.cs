@@ -70,6 +70,8 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"), ("System.Reflection.Module", "get_Name"),
         ("System.Object", "GetHashCode"),
+        ("System.Reflection.Emit.ILGenerator", "Emit"),
+        ("System.Reflection.Emit.ILGenerator", "EmitCall"),
     };
 
     static readonly System.Reflection.MethodInfo s_MonoStringGetHashCodeGeneric =
@@ -88,6 +90,10 @@ static class FrameworkShims
             new[] { typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.add_AssemblyResolve))! },
         [("System.AppDomain", "remove_AssemblyResolve")] =
             new[] { typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.remove_AssemblyResolve))! },
+        [("System.Reflection.Emit.ILGenerator", "Emit")] =
+            typeof(Unbound.MonoILGenerator).GetMethods().Where(m => m.Name == nameof(Unbound.MonoILGenerator.Emit)).ToArray(),
+        [("System.Reflection.Emit.ILGenerator", "EmitCall")] =
+            typeof(Unbound.MonoILGenerator).GetMethods().Where(m => m.Name == nameof(Unbound.MonoILGenerator.EmitCall)).ToArray(),
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>
@@ -187,7 +193,9 @@ static class FrameworkShims
                         changed = true;
                         continue;
                     }
-                    if (ReplacedWithArguments(module, target) is MethodReference withArguments)
+                    if (ReplacedWithArguments(module, target) is MethodReference withArguments
+                        && !(instruction.OpCode == OpCodes.Call && s_VirtualOnly.Contains((target.DeclaringType.FullName, target.Name)))
+                        && instruction.Previous?.OpCode != OpCodes.Constrained)
                     {
                         instruction.OpCode = OpCodes.Call;
                         instruction.Operand = withArguments;
