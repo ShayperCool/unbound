@@ -44,6 +44,7 @@ const PROJECTS: &[&str] = &[
     "meshreadable",
     "modelanimempty",
     "modelaxis",
+    "modelbakeaxis",
     "modelclips",
     "modeldupsplit",
     "modelfileids",

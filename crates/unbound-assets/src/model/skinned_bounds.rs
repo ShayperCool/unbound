@@ -213,7 +213,10 @@ fn vec3(p: [f32; 3]) -> ufbx::Vec3 {
 
 /// The import-pose box: per bone, the box of the vertices it influences (with their blend
 /// shape frame positions) in its bind space, carried into the root's space (`to_root`) by the
-/// bone's world matrix in `world`.
+/// bone's world matrix in `world`. When the mesh has blend shapes, each vertex's mesh-space
+/// component-wise min and max across the base mesh and all blend shape frames are transformed
+/// into each influencing bone's bind space (matches Unity 6000.0.71f1,
+/// `tests/projects/modelbakeaxis`).
 fn bone_boxes(
     renderer: &ModelRenderer,
     mesh: &ModelMesh,
@@ -225,21 +228,45 @@ fn bone_boxes(
     let mut boxes = vec![Box3::EMPTY; bones];
     let frames: Vec<&super::ModelBlendFrame> =
         mesh.blend_shapes.iter().flat_map(|s| &s.frames).collect();
-    for (v, weight) in mesh.bone_weights.iter().enumerate() {
-        let Some(&p) = mesh.positions.get(v) else {
-            break;
-        };
-        let shaped = std::iter::once(p).chain(frames.iter().filter_map(|f| {
-            f.vertices
-                .get(v)
-                .map(|d| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])
-        }));
-        for point in shaped {
-            let point = vec3(point);
+    if frames.is_empty() {
+        for (v, weight) in mesh.bone_weights.iter().enumerate() {
+            let Some(&p) = mesh.positions.get(v) else {
+                break;
+            };
+            let point = vec3(p);
             for k in 0..4 {
                 let bone = weight.bones[k] as usize;
                 if weight.weights[k] > 0.0 && bone < bones {
                     boxes[bone].add(ufbx::transform_position(&binds[bone], point));
+                }
+            }
+        }
+    } else {
+        let mut min_pos = mesh.positions.clone();
+        let mut max_pos = mesh.positions.clone();
+        for frame in &frames {
+            for (v, d) in frame.vertices.iter().enumerate() {
+                let Some(&base) = mesh.positions.get(v) else {
+                    break;
+                };
+                for c in 0..3 {
+                    let shaped = base[c] + d[c];
+                    min_pos[v][c] = min_pos[v][c].min(shaped);
+                    max_pos[v][c] = max_pos[v][c].max(shaped);
+                }
+            }
+        }
+        for (v, weight) in mesh.bone_weights.iter().enumerate() {
+            if v >= min_pos.len() {
+                break;
+            }
+            let lo = vec3(min_pos[v]);
+            let hi = vec3(max_pos[v]);
+            for k in 0..4 {
+                let bone = weight.bones[k] as usize;
+                if weight.weights[k] > 0.0 && bone < bones {
+                    boxes[bone].add(ufbx::transform_position(&binds[bone], lo));
+                    boxes[bone].add(ufbx::transform_position(&binds[bone], hi));
                 }
             }
         }
@@ -720,6 +747,68 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .update_when_offscreen
+        );
+    }
+
+    #[test]
+    fn blend_shape_bone_bounds_transform_mesh_space_vertex_min_max() {
+        // A 45-degree rotated bind pose with a mixed-sign blend shape delta (+1, -1, 0):
+        // mesh-space min/max are (0, -1, 0) and (1, 0, 0), whereas the unboxed points are
+        // (0, 0, 0) and (1, -1, 0). Transforming min/max into bind space differs along the
+        // diagonal axis.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let rot45 = [
+            s, s, 0.0, 0.0, -s, s, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut mesh = skinned_column();
+        mesh.positions = vec![[0.0, 0.0, 0.0]];
+        mesh.bone_weights = vec![super::super::BoneWeight {
+            bones: [0, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }];
+        mesh.bind_poses = vec![rot45];
+        mesh.blend_shapes = vec![ModelBlendShape {
+            name: "Mixed".into(),
+            frames: vec![ModelBlendFrame {
+                weight: 100.0,
+                vertices: vec![[1.0, -1.0, 0.0]],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+            }],
+        }];
+        let mut nodes = vec![
+            node_at(None, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+            node_at(Some(0), [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+        ];
+        nodes[0].renderer = Some(skinned_renderer(vec![1], Some(1)));
+        let meta = unbound_yaml::parse_value("ModelImporter:\n  animationType: 2\n").unwrap();
+        let mut model = ImportedModel {
+            name: String::new(),
+            nodes,
+            file_order: Vec::new(),
+            meshes: vec![mesh],
+            materials: Vec::new(),
+            clips: Vec::new(),
+            animator: None,
+            avatar: None,
+            human_description: None,
+            lod_group: None,
+            scale: 1.0,
+            settings: ModelSettings::read(&meta),
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        set_skinned_local_bounds(&mut model, &HashMap::new());
+        // rot45 * (0, -1, 0) = (+s, -s, 0); rot45 * (1, 0, 0) = (+s, +s, 0) -> x in [s, s], y in [-s, s].
+        assert_box(
+            model.nodes[0].renderer.as_ref().unwrap().local_bounds,
+            [s, -s, 0.0],
+            [s, s, 0.0],
         );
     }
 }

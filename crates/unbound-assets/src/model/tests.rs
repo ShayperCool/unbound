@@ -358,6 +358,7 @@ fn bind_pose_conversion_mirrors_and_scales() {
         node_index: HashMap::new(),
         sources: Vec::new(),
         reverse_winding: false,
+        baked_axes: None,
         pivots: Vec::new(),
         offsets: HashMap::new(),
         material_index: HashMap::new(),
@@ -1208,7 +1209,7 @@ fn obj_material_cache_tracks_library_content_and_missing_inputs() {
 }
 
 #[test]
-fn baked_axis_conversion_rejects_unmeasured_deformers_and_animation() {
+fn baked_axis_conversion_imports_deformers_and_animation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/projects/modelimport/Assets/Models");
     let settings = meta("ModelImporter:\n  meshes:\n    bakeAxisConversion: 1\n");
@@ -1217,17 +1218,74 @@ fn baked_axis_conversion_rejects_unmeasured_deformers_and_animation() {
     for filename in ["Animated.fbx", "Skinned.fbx"] {
         let source = root.join(filename);
         let bytes = std::fs::read(&source).unwrap();
-        let error = ModelImporter::default()
+        let imported = ModelImporter::default()
             .import(&source, &bytes, &settings)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains(
-                "FBX Bake Axis Conversion for animation or deformers is not yet supported"
-            ),
-            "{error}"
-        );
+            .unwrap_or_else(|e| panic!("{filename}: {e}"));
+        assert!(!imported.nodes.is_empty(), "{filename}: expected nodes");
     }
+
+    // Verify Z-up baked vs unbaked skinned+blendshape+animated fixture imports cleanly
+    // with distinct baked transforms, bind poses, blend shape deltas, and animation curves.
+    let probe_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/modelbakeaxis/Assets/Resources/Models");
+    let load_probe = |name: &str| {
+        let fbx = probe_root.join(format!("{name}.fbx"));
+        let meta_text =
+            std::fs::read_to_string(probe_root.join(format!("{name}.fbx.meta"))).unwrap();
+        let bytes = std::fs::read(&fbx).unwrap();
+        ModelImporter::default()
+            .import(&fbx, &bytes, &meta(&meta_text))
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let unbaked = load_probe("ZupRh_Unbaked");
+    let baked = load_probe("ZupRh_Baked");
+    assert!(!baked.meshes[0].bind_poses.is_empty());
+    assert!(!baked.meshes[0].blend_shapes.is_empty());
+    assert!(!baked.clips.is_empty());
+    assert_ne!(
+        unbaked.meshes[0].bind_poses[0],
+        baked.meshes[0].bind_poses[0]
+    );
+    assert_ne!(
+        unbaked.meshes[0].blend_shapes[0].frames[1].vertices,
+        baked.meshes[0].blend_shapes[0].frames[1].vertices
+    );
+    assert_ne!(
+        unbaked.clips[0].curves[0].positions,
+        baked.clips[0].curves[0].positions
+    );
+
+    // Blend shape tangents are omitted when blendShapeNormalImportMode is None, and calculated
+    // from unsplit faces when blendShapeNormalImportMode is Calculate.
+    assert!(baked.meshes[0].blend_shapes[0].frames[0].normals.is_empty());
+    assert!(
+        baked.meshes[0].blend_shapes[0].frames[0]
+            .tangents
+            .is_empty()
+    );
+    let shape_norm = load_probe("ZupRh_ShapeNorm_Baked");
+    assert!(
+        !shape_norm.meshes[0].blend_shapes[0].frames[0]
+            .normals
+            .is_empty()
+    );
+    assert!(
+        !shape_norm.meshes[0].blend_shapes[0].frames[0]
+            .tangents
+            .is_empty()
+    );
+
+    // Under axis-permuting Bake Axis Conversion (Z-up -> Y-up), rotation-order/pivot conversion
+    // replaces unkeyed near-zero rest scale components with 1.0, so Tip has unit scale and a
+    // non-zero bind pose (matches Unity 6000.0.71f1, tests/projects/modelbakeaxis).
+    let zero_bone = load_probe("ZupRh_ZeroBone_Baked");
+    let tip = zero_bone
+        .nodes
+        .iter()
+        .find(|n| n.name == "Tip")
+        .expect("Tip node");
+    assert_eq!(tip.scale, [1.0, 1.0, 1.0]);
+    assert_ne!(zero_bone.meshes[0].bind_poses[2], [0.0; 16]);
 }
 
 /// Take spans and clip ends as the importer derives them (tests/projects/modelimport

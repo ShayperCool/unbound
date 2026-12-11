@@ -319,11 +319,54 @@ pub fn calculate(
     angle: f32,
     smoothing: Option<&[u32]>,
 ) -> Vec<V3> {
+    calculate_with_angle_positions(
+        positions, positions, faces, weighting, source, angle, smoothing,
+    )
+}
+
+/// Calculated normals for a blend shape frame: face normals, smoothing-angle edges, and area
+/// weights come from `shaped_positions`, while corner angle weights come from `base_positions`
+/// (matches Unity 6000.0.71f1, `tests/projects/blendshapes`, `tests/projects/modelbakeaxis`).
+pub fn calculate_for_shape(
+    shaped_positions: &[V3],
+    base_positions: &[V3],
+    faces: &Faces,
+    weighting: Weighting,
+    source: SmoothingSource,
+    angle: f32,
+    smoothing: Option<&[u32]>,
+) -> Vec<V3> {
+    calculate_with_angle_positions(
+        shaped_positions,
+        base_positions,
+        faces,
+        weighting,
+        source,
+        angle,
+        smoothing,
+    )
+}
+
+fn calculate_with_angle_positions(
+    positions: &[V3],
+    angle_positions: &[V3],
+    faces: &Faces,
+    weighting: Weighting,
+    source: SmoothingSource,
+    angle: f32,
+    smoothing: Option<&[u32]>,
+) -> Vec<V3> {
     let corners = faces.corners;
     let points = |f: usize| -> Vec<V3> {
         faces
             .range(f)
             .map(|c| positions[corners[c] as usize])
+            .collect()
+    };
+    let angle_points = |f: usize| -> Vec<V3> {
+        faces
+            .range(f)
+            .map(|c| angle_positions[corners[c] as usize])
             .collect()
     };
     let face_of: Vec<usize> = (0..faces.count())
@@ -381,7 +424,7 @@ pub fn calculate(
     let mut corner_angle = vec![1.0f32; corners.len()];
     if matches!(weighting, Weighting::Angle | Weighting::AreaAndAngle) {
         for f in 0..faces.count() {
-            let (range, p) = (faces.range(f), points(f));
+            let (range, p) = (faces.range(f), angle_points(f));
             let n = p.len();
             for k in 0..n {
                 let (a, b) = (sub(p[(k + n - 1) % n], p[k]), sub(p[(k + 1) % n], p[k]));

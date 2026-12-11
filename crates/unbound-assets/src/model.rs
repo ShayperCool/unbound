@@ -9,8 +9,9 @@
 //! reversed. Positions (vertices, node translations, bind-pose translations) are multiplied by
 //! the import scale: `meshes.globalScale`, times the file's unit in metres when
 //! `meshes.useFileScale` ("Convert Units") is set. Node scales are untouched.
-//! Static "Bake Axis Conversion" instead maps geometry and every local transform to Unity's
-//! axes. Animated/deformed baked-axis imports fail explicitly pending separate measurements.
+//! "Bake Axis Conversion" instead maps geometry (including blend shapes and bind poses),
+//! every local transform, and animation curves to Unity's axes (measured on Unity 6000.0.71f1:
+//! `tests/projects/modelaxis`, `tests/projects/modelbakeaxis`).
 //!
 //! **Hierarchy.** The prefab root is a GameObject named after the file (`//RootNode` in the
 //! fileID tables). When the file has a single top-level node and `preserveHierarchy` is off, that
@@ -1157,7 +1158,7 @@ impl Importer for ModelImporter {
     // 70: drop empty/0-key/out-of-span AnimationCurveNodes, apply removeConstantScaleCurves, and use rest Lcl defaults for unkeyed translation/scale axes.
     // 71: humanoid auto-mapping and extra-root settings.
     // 72: match Unity 6000.0.71f1 nodeNameCollisionStrategy (0/1, empty names, 21201 boundary), file-order mesh asset IDs, pre-scale MikkTSpace + robust tangent normalization, and 8-bit vertex-color quantization before splitting.
-    const VERSION: u32 = 72;
+    const VERSION: u32 = 73;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1501,8 +1502,8 @@ fn import_with(
         && scene.blend_deformers.is_empty()
         && scene.cache_deformers.is_empty();
     anyhow::ensure!(
-        !baked || static_geometry,
-        "{}: FBX Bake Axis Conversion for animation or deformers is not yet supported",
+        !baked || scene.cache_deformers.is_empty(),
+        "{}: FBX Bake Axis Conversion for vertex cache deformers is not yet supported",
         source.display()
     );
     let conversion = if !is_obj && (baked || static_geometry) {
@@ -1562,6 +1563,7 @@ fn import_with(
         settings: &settings,
         scale,
         reverse_winding: baked && conversion.as_ref().is_some_and(|c| c.reverses_handedness()),
+        baked_axes: baked.then_some(conversion).flatten(),
         obj: scene.metadata.file_format == ufbx::FileFormat::Obj,
         name: asset_name(source),
         legacy: table.legacy,
@@ -1594,7 +1596,7 @@ fn import_with(
         rest_pose: (settings.import_animation && settings.animation_type != 0)
             .then(|| scene.anim_stacks.first())
             .flatten()
-            .map(|stack| (stack.anim.as_ref(), take_span(&scene, stack).0)),
+            .map(|stack| (stack.as_ref(), take_span(&scene, stack).0)),
         material_index: HashMap::new(),
         obj_diffuse: is_obj
             .then(|| {
@@ -1685,7 +1687,7 @@ fn import_with(
             }
         }
     }
-    if !is_obj && static_geometry {
+    if !is_obj && (static_geometry || baked) {
         for node in &mut builder.model.nodes {
             axes::normalize_rotation(node);
         }
@@ -1943,6 +1945,9 @@ struct Builder<'a> {
     scale: f32,
     /// Triangles are turned (see `build_mesh`) for a baked handedness-reversing conversion.
     reverse_winding: bool,
+    /// Active baked axis conversion, applied to animation curves and root motion as well as
+    /// imported nodes and meshes.
+    baked_axes: Option<axes::StaticAxes>,
     /// The file is OBJ.
     obj: bool,
     name: String,
@@ -1973,7 +1978,7 @@ struct Builder<'a> {
     /// With animation import, nodes rest in the first take's pose at its start, not in the file's
     /// static transforms, which can hold another frame's pose (measured, tests/projects/modelclips
     /// and tests/projects/humanoid).
-    rest_pose: Option<(&'a ufbx::Anim, f64)>,
+    rest_pose: Option<(&'a ufbx::AnimStack, f64)>,
 }
 
 /// The ID of a hierarchy object (`key`: `//RootNode` for the root, else the node's name;
@@ -2297,8 +2302,8 @@ impl<'a> Builder<'a> {
         let transform = self.hierarchy_id(ids, class::TRANSFORM, "Transform", &key, &path);
         let evaluated;
         let t = match self.rest_pose {
-            Some((anim, time)) => {
-                evaluated = ufbx::evaluate_transform(anim, node, time);
+            Some((stack, time)) => {
+                evaluated = ufbx::evaluate_transform(&stack.anim, node, time);
                 &evaluated
             }
             None => &node.local_transform,
@@ -2311,13 +2316,26 @@ impl<'a> Builder<'a> {
         let placement = pivots::Placement::of(node, self.settings.animation_type != 0);
         self.pivots.push(placement);
         let parent_offset = parent.map_or(pivots::ZERO, |p| self.pivots[p as usize].offset());
+        let mut scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
+        // When FBX pivot or rotation-order conversion runs on a node (including axis-permuting
+        // Bake Axis Conversion that changes XYZ to a non-XYZ Euler order before pivot reset),
+        // unkeyed rest scale components within 1e-6 of zero are clamped to 1.0 (matches Unity
+        // 6000.0.71f1, tests/projects/modelbakeaxis ZupRh_ZeroBone_Baked).
+        if !self.obj && self.node_converts_pivots(node, parent) {
+            let scale_animated = self.rest_scale_animated_axes(node);
+            for (k, value) in scale.iter_mut().enumerate() {
+                if !scale_animated[k] && value.abs() <= 1e-6 {
+                    *value = 1.0;
+                }
+            }
+        }
         self.model.nodes.push(ModelNode {
             name,
             parent,
             children: Vec::new(),
             position: self.position(placement.position(t, parent_offset)),
             rotation: unity_rotation(t.rotation),
-            scale: [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32],
+            scale,
             game_object: game_object.into(),
             transform: transform.into(),
             renderer: None,
@@ -2667,19 +2685,23 @@ impl<'a> Builder<'a> {
                         let position_time = if time == end { end as f32 } else { frame_time };
                         positions.push(Key {
                             time: position_time,
-                            value: self.position(self.placed(index, &t)),
+                            value: self.baked_position(self.position(self.placed(index, &t))),
                         });
                     }
                     if channels[1] {
                         rotations.push(Key {
                             time: frame_time,
-                            value: unity_rotation(t.rotation),
+                            value: self.baked_rotation(unity_rotation(t.rotation)),
                         });
                     }
                     if channels[2] {
                         scales.push(Key {
                             time: frame_time,
-                            value: [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32],
+                            value: self.baked_scale([
+                                t.scale.x as f32,
+                                t.scale.y as f32,
+                                t.scale.z as f32,
+                            ]),
                         });
                     }
                 }
@@ -2690,7 +2712,7 @@ impl<'a> Builder<'a> {
                     let signed = take_signs
                         .entry((stack.element.element_id, index))
                         .or_default()
-                        .at(&stack.anim, source, time_begin, start, fps);
+                        .at(&stack.anim, source, time_begin, start, fps, self.baked_axes);
                     if dot(first, signed) < 0.0 {
                         for key in &mut rotations {
                             key.value = key.value.map(|v| -v);
@@ -2940,16 +2962,13 @@ impl<'a> Builder<'a> {
             let (mut p, mut q, mut s) = ([0f32; 3], [0f32, 0.0, 0.0, 1.0], [1f32; 3]);
             for &i in &chain {
                 let t = ufbx::evaluate_transform(anim, self.sources[i as usize], time);
-                let lp = self.position(self.placed(i, &t));
-                let lq = unity_rotation(t.rotation);
+                let lp = self.baked_position(self.position(self.placed(i, &t)));
+                let lq = self.baked_rotation(unity_rotation(t.rotation));
+                let ls = self.baked_scale([t.scale.x as f32, t.scale.y as f32, t.scale.z as f32]);
                 let moved = rotate(q, [lp[0] * s[0], lp[1] * s[1], lp[2] * s[2]]);
                 p = [p[0] + moved[0], p[1] + moved[1], p[2] + moved[2]];
                 q = quat_mul(q, lq);
-                s = [
-                    s[0] * t.scale.x as f32,
-                    s[1] * t.scale.y as f32,
-                    s[2] * t.scale.z as f32,
-                ];
+                s = [s[0] * ls[0], s[1] * ls[1], s[2] * ls[2]];
             }
             // In one hemisphere from key to key.
             if last.is_some_and(|l| (0..4).map(|c| l[c] * q[c]).sum::<f32>() < 0.0) {
@@ -3018,6 +3037,74 @@ impl<'a> Builder<'a> {
             v.y as f32 * self.scale,
             v.z as f32 * self.scale,
         ]
+    }
+
+    fn baked_position(&self, p: [f32; 3]) -> [f32; 3] {
+        match self.baked_axes {
+            Some(conv) => conv.vector(p),
+            None => p,
+        }
+    }
+
+    fn baked_rotation(&self, q: [f32; 4]) -> [f32; 4] {
+        match self.baked_axes {
+            Some(conv) => axes::normalize_quat(conv.baked_rotation(q)),
+            None => q,
+        }
+    }
+
+    fn baked_scale(&self, s: [f32; 3]) -> [f32; 3] {
+        match self.baked_axes {
+            Some(conv) => conv.baked_scale(s),
+            None => s,
+        }
+    }
+
+    /// Whether FBX pivot or rotation-order conversion runs on `node` during import preprocessing.
+    fn node_converts_pivots(&self, node: &ufbx::Node, parent: Option<u32>) -> bool {
+        if node.is_root {
+            return false;
+        }
+        let rotation_active = ufbx::find_prop(&node.element.props, "RotationActive")
+            .is_some_and(|p| p.value_int != 0);
+        let converts_order = match self.baked_axes {
+            Some(conv) => conv.converts_rotation_order(node.rotation_order, rotation_active),
+            None => rotation_active && node.rotation_order != ufbx::RotationOrder::Xyz,
+        };
+        if converts_order {
+            return true;
+        }
+        let has_vec = |name: &str| {
+            ufbx::find_prop(&node.element.props, name).is_some_and(|p| {
+                p.value_vec4.x != 0.0 || p.value_vec4.y != 0.0 || p.value_vec4.z != 0.0
+            })
+        };
+        let has_pivots = has_vec("RotationPivot")
+            || has_vec("ScalingPivot")
+            || has_vec("RotationOffset")
+            || has_vec("ScalingOffset")
+            || (rotation_active && (has_vec("PreRotation") || has_vec("PostRotation")));
+        has_pivots || parent.is_some_and(|p| self.pivots[p as usize].shifts_children())
+    }
+
+    /// Per-axis flags indicating whether `node`'s `Lcl Scaling` has a keyed curve in the rest-pose
+    /// animation stack.
+    fn rest_scale_animated_axes(&self, node: &ufbx::Node) -> [bool; 3] {
+        let Some((stack, _)) = self.rest_pose else {
+            return [false; 3];
+        };
+        let mut animated = [false; 3];
+        for layer in stack.layers.iter() {
+            let Some(anim_prop) = ufbx::find_anim_prop(layer, &node.element, "Lcl Scaling") else {
+                continue;
+            };
+            for (k, curve) in anim_prop.anim_value.curves.iter().enumerate() {
+                if curve.as_deref().is_some_and(|c| !c.keyframes.is_empty()) {
+                    animated[k] = true;
+                }
+            }
+        }
+        animated
     }
 
     /// Renderers and meshes, once all nodes exist (bones may come after the mesh node).
@@ -3567,7 +3654,6 @@ impl<'a> Builder<'a> {
 
         // The faces' corners ("wedges") in face order: triangles and quads as they are (in Unity's
         // winding), larger polygons as triangles; degenerate faces are dropped (`face_pieces`).
-        let mut polygons: Vec<(Vec<u32>, Vec<usize>)> = Vec::new();
         let mut wedges: Vec<Wedge> = Vec::new();
         let mut face_start: Vec<u32> = vec![0];
         let mut triangles: Vec<TriangleCorners> = Vec::new();
@@ -3579,11 +3665,6 @@ impl<'a> Builder<'a> {
             let Some(part) = part_of[face_index] else {
                 continue;
             };
-            let range = face.index_begin as usize..(face.index_begin + face.num_indices) as usize;
-            polygons.push((
-                range.clone().map(|c| mesh.vertex_indices[c]).collect(),
-                range.clone().collect(),
-            ));
             let face_pieces = face_pieces(mesh, &vertices, *face, point)?;
             discarded += face_pieces.discarded as usize;
             let pieces: Vec<&[u32]> = match &face_pieces.quad {
@@ -3601,13 +3682,25 @@ impl<'a> Builder<'a> {
                 }
                 face_start.push(wedges.len() as u32);
                 // A quad becomes the triangles (0, 1, 2) and (0, 2, 3) after the normals.
+                // When `reverse_winding` turns each triangle's corners back, reverse the quad's
+                // two-triangle order as well so the split matches the un-reversed quad
+                // (c0, c1, c2) then (c0, c2, c3) (measured: tests/projects/modelbakeaxis).
                 let split: &[[usize; 3]] = if piece.len() == 4 {
-                    &[[0, 1, 2], [0, 2, 3]]
+                    if self.reverse_winding {
+                        &[[0, 2, 3], [0, 1, 2]]
+                    } else {
+                        &[[0, 1, 2], [0, 2, 3]]
+                    }
                 } else {
                     &[[0, 1, 2]]
                 };
                 for (i, tri) in split.iter().enumerate() {
-                    let t = t + i;
+                    let uv_i = if piece.len() == 4 && self.reverse_winding {
+                        1 - i
+                    } else {
+                        i
+                    };
+                    let t = t + uv_i;
                     triangles.push(TriangleCorners {
                         part,
                         wedges: tri.map(|k| first + k),
@@ -3628,12 +3721,46 @@ impl<'a> Builder<'a> {
             });
         }
         let corners: Vec<u32> = wedges.iter().map(|w| w.point).collect();
+        let need_calc_base_normals =
+            with_normals && !(settings.normals == NormalMode::Import && mesh.vertex_normal.exists);
+        let need_calc_shape_normals = with_normals
+            && !channels.is_empty()
+            && settings.blend_shape_normals == NormalMode::Calculate;
+        // Smoothing groups per face corner of the file's polygons in the importer's face order
+        // (before triangulation and winding changes), which the importer reads at a point's index
+        // (`normals::calculate`): an OBJ's `s` groups, an FBX's smoothing layer.
+        let smoothing: Option<std::borrow::Cow<[u32]>> =
+            if need_calc_base_normals || need_calc_shape_normals {
+                let obj = self.obj_meshes.get(mesh.element.typed_id as usize);
+                match obj.map(|o| &o.groups) {
+                    Some(groups) if obj_smoothing::smooths(groups) => Some(
+                        order
+                            .iter()
+                            .flat_map(|&f| {
+                                std::iter::repeat_n(
+                                    groups[f as usize],
+                                    mesh.faces[f as usize].num_indices as usize,
+                                )
+                            })
+                            .collect::<Vec<u32>>()
+                            .into(),
+                    ),
+                    _ if self.obj => None,
+                    _ => self
+                        .fbx_smoothing
+                        .get(mesh.element.typed_id as usize)
+                        .and_then(Option::as_deref)
+                        .map(Into::into),
+                }
+            } else {
+                None
+            };
 
         // Normals per wedge (mirrored): the file's, or calculated (also when the file has none);
         // then scaled as the mesh is and renormalized.
         let normals: Vec<[f32; 3]> = if !with_normals {
             Vec::new()
-        } else if settings.normals == NormalMode::Import && mesh.vertex_normal.exists {
+        } else if !need_calc_base_normals {
             wedges
                 .iter()
                 .map(|w| {
@@ -3642,30 +3769,6 @@ impl<'a> Builder<'a> {
                 })
                 .collect()
         } else {
-            // Smoothing groups per face corner of the file's polygons in the importer's face
-            // order (before triangulation and winding changes), which the importer reads at a
-            // point's index (`normals::calculate`): an OBJ's `s` groups, an FBX's smoothing layer.
-            let obj = self.obj_meshes.get(mesh.element.typed_id as usize);
-            let smoothing: Option<std::borrow::Cow<[u32]>> = match obj.map(|o| &o.groups) {
-                Some(groups) if obj_smoothing::smooths(groups) => Some(
-                    order
-                        .iter()
-                        .flat_map(|&f| {
-                            std::iter::repeat_n(
-                                groups[f as usize],
-                                mesh.faces[f as usize].num_indices as usize,
-                            )
-                        })
-                        .collect::<Vec<u32>>()
-                        .into(),
-                ),
-                _ if self.obj => None,
-                _ => self
-                    .fbx_smoothing
-                    .get(mesh.element.typed_id as usize)
-                    .and_then(Option::as_deref)
-                    .map(Into::into),
-            };
             normals::calculate(
                 &file_positions,
                 &normals::Faces {
@@ -3686,6 +3789,12 @@ impl<'a> Builder<'a> {
         };
         // Tangents per wedge before the mesh's scale transform: the file's (with imported normals),
         // or MikkTSpace on the unscaled file positions and normals.
+        let wedge_uv0: Vec<[f32; 2]> =
+            if with_normals && settings.tangents == TangentMode::Calculate {
+                wedges.iter().map(|w| uv(0, w)).collect()
+            } else {
+                Vec::new()
+            };
         let tangents: Vec<[f32; 4]> = match settings.tangents {
             _ if !with_normals => Vec::new(),
             TangentMode::Import
@@ -3717,8 +3826,7 @@ impl<'a> Builder<'a> {
                     .iter()
                     .map(|&p| file_positions[p as usize])
                     .collect();
-                let uv0: Vec<[f32; 2]> = wedges.iter().map(|w| uv(0, w)).collect();
-                tangent_space::face_tangents(&wedge_positions, &normals, &uv0, &face_start)
+                tangent_space::face_tangents(&wedge_positions, &normals, &wedge_uv0, &face_start)
             }
             _ => Vec::new(),
         };
@@ -3808,7 +3916,7 @@ impl<'a> Builder<'a> {
         };
         let threshold = normals::split_threshold();
         let mut splitter = normals::Splitter::new(count);
-        let mut corner_vertex = vec![u32::MAX; mesh.num_indices];
+        let mut vertex_wedge = vec![usize::MAX; count];
         for triangle in &triangles {
             // A baked handedness-reversing axis conversion turns each triangle before its
             // corners make vertices, so split vertices follow the turned order (measured,
@@ -3827,7 +3935,8 @@ impl<'a> Builder<'a> {
                     _ => uv(set, w),
                 };
                 let p = used[w.point as usize];
-                let fill = |out: &mut ModelMesh, v: usize| {
+                let fill = |out: &mut ModelMesh, vertex_wedge: &mut [usize], v: usize| {
+                    vertex_wedge[v] = i;
                     if with_normals {
                         out.normals[v] = normals[i];
                     }
@@ -3861,7 +3970,7 @@ impl<'a> Builder<'a> {
                         })
                 };
                 let vertex = if splitter.is_new(p) {
-                    fill(&mut out, p as usize);
+                    fill(&mut out, &mut vertex_wedge, p as usize);
                     splitter.add(p, p);
                     p
                 } else if let Some(v) = splitter.find(p, same) {
@@ -3870,6 +3979,7 @@ impl<'a> Builder<'a> {
                     let v = out.positions.len() as u32;
                     out.positions.push(out.positions[p as usize]);
                     control_points.push(control_points[p as usize]);
+                    vertex_wedge.push(usize::MAX);
                     if with_normals {
                         out.normals.push([0.0; 3]);
                     }
@@ -3885,11 +3995,10 @@ impl<'a> Builder<'a> {
                     if skin.is_some() {
                         out.bone_weights.push(out.bone_weights[p as usize]);
                     }
-                    fill(&mut out, v as usize);
+                    fill(&mut out, &mut vertex_wedge, v as usize);
                     splitter.add(p, v);
                     v
                 };
-                corner_vertex[w.corner] = vertex;
                 out.submeshes[triangle.part].push(vertex);
             }
         }
@@ -3905,13 +4014,19 @@ impl<'a> Builder<'a> {
         if !channels.is_empty() {
             self.add_blend_shapes(
                 mesh,
-                &vertices,
                 offset,
                 &channels,
                 &mut out,
+                &points,
                 &control_points,
-                &corner_vertex,
-                &polygons,
+                &wedges,
+                &corners,
+                &file_positions,
+                &normals,
+                &wedge_uv0,
+                &face_start,
+                &vertex_wedge,
+                smoothing.as_deref(),
                 with_normals,
             );
         }
@@ -4082,31 +4197,46 @@ impl<'a> Builder<'a> {
     }
 
     /// The mesh's blend shapes: per frame the control points' offsets for each vertex, the
-    /// normals' change (the file's, or calculated as Unity does: see
-    /// [`tangent_space::shape_corner_normals`]) and the tangents' (MikkTSpace on the shaped mesh).
+    /// normals' change (the file's, or calculated via [`normals::calculate_for_shape`]) and the
+    /// tangents' (MikkTSpace on the shaped mesh when the frame has normals).
     #[allow(clippy::too_many_arguments)]
     fn add_blend_shapes(
         &self,
         mesh: &ufbx::Mesh,
-        vertices: &[ufbx::Vec3],
         offset: &pivots::GeometryOffset,
         channels: &[&ufbx::BlendChannel],
         out: &mut ModelMesh,
+        points: &[u32],
         control_points: &[u32],
-        corner_vertex: &[u32],
-        polygons: &[(Vec<u32>, Vec<usize>)],
+        wedges: &[Wedge],
+        corners: &[u32],
+        file_positions: &[[f32; 3]],
+        base_wedge_normals: &[[f32; 3]],
+        wedge_uv0: &[[f32; 2]],
+        face_start: &[u32],
+        vertex_wedge: &[usize],
+        smoothing: Option<&[u32]>,
         with_normals: bool,
     ) {
         let settings = self.settings;
-        let base: Vec<[f64; 3]> = vertices.iter().map(|v| [v.x, v.y, v.z]).collect();
-        let cp_polygons: Vec<Vec<u32>> = polygons.iter().map(|(cps, _)| cps.clone()).collect();
-        let uv0 = out.uvs.first().cloned().unwrap_or_default();
-        // Tangent deltas compare MikkTSpace on the final vertices, shaped and not.
-        let base_tangents = if out.tangents.is_empty() {
-            Vec::new()
+        let use_face_tangents =
+            settings.tangents == TangentMode::Calculate && !wedge_uv0.is_empty();
+        let uv0 = if !use_face_tangents && !out.tangents.is_empty() {
+            out.uvs.first().cloned().unwrap_or_default()
         } else {
-            tangent_space::mikk_tangents(&out.positions, &out.normals, &uv0, &out.submeshes)
+            Vec::new()
         };
+        let base_tangents = if !use_face_tangents
+            && !out.tangents.is_empty()
+            && with_normals
+            && settings.blend_shape_normals != NormalMode::None
+        {
+            tangent_space::mikk_tangents(&out.positions, &out.normals, &uv0, &out.submeshes)
+        } else {
+            Vec::new()
+        };
+        let inverse_scale = [1.0 / self.scale; 3];
+        let forward_scale = [self.scale; 3];
         for channel in channels {
             let mut frames = Vec::new();
             for key in channel.keyframes.iter() {
@@ -4138,6 +4268,8 @@ impl<'a> Builder<'a> {
                     .iter()
                     .map(|&cp| to_unity(offsets[cp as usize]))
                     .collect();
+                let mut shaped_file_positions: Vec<[f32; 3]> = Vec::new();
+                let mut shaped_wedge_normals: Vec<[f32; 3]> = Vec::new();
                 let normals: Vec<[f32; 3]> = match settings.blend_shape_normals {
                     _ if !with_normals => Vec::new(),
                     NormalMode::None => Vec::new(),
@@ -4149,40 +4281,113 @@ impl<'a> Builder<'a> {
                         })
                         .collect(),
                     NormalMode::Calculate => {
-                        let shaped: Vec<[f64; 3]> = base
+                        shaped_file_positions = points
                             .iter()
-                            .zip(&offsets)
-                            .map(|(p, o)| [p[0] + o[0], p[1] + o[1], p[2] + o[2]])
+                            .zip(file_positions)
+                            .map(|(&cp, &base_p)| {
+                                let o = offsets[cp as usize];
+                                [
+                                    base_p[0] - o[0] as f32,
+                                    base_p[1] + o[1] as f32,
+                                    base_p[2] + o[2] as f32,
+                                ]
+                            })
                             .collect();
-                        let corner_normals = tangent_space::shape_corner_normals(
-                            &base,
-                            &shaped,
-                            &cp_polygons,
-                            settings.normal_smoothing_angle as f64,
+                        shaped_wedge_normals = normals::calculate_for_shape(
+                            &shaped_file_positions,
+                            file_positions,
+                            &normals::Faces {
+                                corners,
+                                start: face_start,
+                            },
+                            normals::Weighting::from_mode(settings.normal_calculation),
+                            normals::SmoothingSource::from_mode(settings.normal_smoothing_source),
+                            settings.normal_smoothing_angle,
+                            smoothing,
                         );
                         let mut deltas = vec![[0f32; 3]; out.positions.len()];
-                        let mut done = vec![false; out.positions.len()];
-                        for ((_, corners), normals) in polygons.iter().zip(&corner_normals) {
-                            for (&c, n) in corners.iter().zip(normals) {
-                                let v = corner_vertex[c];
-                                if v == u32::MAX || done[v as usize] {
-                                    continue;
-                                }
-                                done[v as usize] = true;
-                                let base_normal = out.normals[v as usize];
-                                deltas[v as usize] = [
-                                    -n[0] as f32 - base_normal[0],
-                                    n[1] as f32 - base_normal[1],
-                                    n[2] as f32 - base_normal[2],
-                                ];
+                        for (v, &wi) in vertex_wedge.iter().enumerate() {
+                            if wi == usize::MAX {
+                                continue;
                             }
+                            let sn =
+                                normals::transform_normal(shaped_wedge_normals[wi], inverse_scale);
+                            let base_normal = out.normals[v];
+                            deltas[v] = [
+                                sn[0] - base_normal[0],
+                                sn[1] - base_normal[1],
+                                sn[2] - base_normal[2],
+                            ];
                         }
                         deltas
                     }
                 };
-                // Tangents: MikkTSpace on the shaped vertices and normals.
-                let tangents = if out.tangents.is_empty() {
+                // Blend shape tangents are computed only when the frame has normals (matches
+                // Unity 6000.0.71f1, tests/projects/modelbakeaxis). For calculated tangents,
+                // run MikkTSpace on the unsplit faces before vertex splitting, matching base
+                // mesh tangent calculation.
+                let tangents = if out.tangents.is_empty() || normals.is_empty() {
                     Vec::new()
+                } else if use_face_tangents {
+                    let shaped_positions: Vec<[f32; 3]> = if !shaped_file_positions.is_empty() {
+                        corners
+                            .iter()
+                            .map(|&p| shaped_file_positions[p as usize])
+                            .collect()
+                    } else {
+                        wedges
+                            .iter()
+                            .map(|w| {
+                                let base_p = file_positions[w.point as usize];
+                                let o = offsets[mesh.vertex_indices[w.corner] as usize];
+                                [
+                                    base_p[0] - o[0] as f32,
+                                    base_p[1] + o[1] as f32,
+                                    base_p[2] + o[2] as f32,
+                                ]
+                            })
+                            .collect()
+                    };
+                    let shaped_normals: std::borrow::Cow<[[f32; 3]]> = if !shaped_wedge_normals
+                        .is_empty()
+                    {
+                        std::borrow::Cow::Borrowed(&shaped_wedge_normals)
+                    } else {
+                        wedges
+                            .iter()
+                            .enumerate()
+                            .map(|(i, w)| {
+                                let base_n = base_wedge_normals[i];
+                                let dn = normal_offsets[mesh.vertex_indices[w.corner] as usize];
+                                let v = [
+                                    base_n[0] - dn[0] as f32,
+                                    base_n[1] + dn[1] as f32,
+                                    base_n[2] + dn[2] as f32,
+                                ];
+                                let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-20);
+                                [v[0] / l, v[1] / l, v[2] / l]
+                            })
+                            .collect::<Vec<_>>()
+                            .into()
+                    };
+                    let shaped = tangent_space::face_tangents(
+                        &shaped_positions,
+                        &shaped_normals,
+                        wedge_uv0,
+                        face_start,
+                    );
+                    (0..out.positions.len())
+                        .map(|v| {
+                            let wi = vertex_wedge[v];
+                            if wi == usize::MAX {
+                                return [0.0; 3];
+                            }
+                            let t = shaped[wi];
+                            let dir = normals::transform_normal([t[0], t[1], t[2]], forward_scale);
+                            let b = out.tangents[v];
+                            [dir[0] - b[0], dir[1] - b[1], dir[2] - b[2]]
+                        })
+                        .collect()
                 } else {
                     let positions: Vec<[f32; 3]> = out
                         .positions
@@ -4658,8 +4863,17 @@ fn take_key_time(time: f64, fps: f64) -> f32 {
 
 /// A node's rotation (`x, y, z, w`, Unity's axes) in a take at `time`, with the sign ufbx
 /// gives it.
-fn take_rotation(anim: &ufbx::Anim, node: &ufbx::Node, time: f64) -> [f32; 4] {
-    unity_rotation(ufbx::evaluate_transform(anim, node, time).rotation)
+fn take_rotation(
+    anim: &ufbx::Anim,
+    node: &ufbx::Node,
+    time: f64,
+    baked_axes: Option<axes::StaticAxes>,
+) -> [f32; 4] {
+    let q = unity_rotation(ufbx::evaluate_transform(anim, node, time).rotation);
+    match baked_axes {
+        Some(conv) => axes::normalize_quat(conv.baked_rotation(q)),
+        None => q,
+    }
 }
 
 /// A ufbx rotation in Unity's axes (the X reflection), with the sign ufbx gives it.
@@ -4710,6 +4924,7 @@ impl TakeSigns {
         begin: f64,
         time: f64,
         fps: f64,
+        baked_axes: Option<axes::StaticAxes>,
     ) -> [f32; 4] {
         let towards = |q: [f32; 4], previous: [f32; 4]| {
             if dot(q, previous) < 0.0 {
@@ -4719,24 +4934,29 @@ impl TakeSigns {
             }
         };
         if self.negated.is_empty() {
-            let raw = take_rotation(anim, node, begin);
+            let raw = take_rotation(anim, node, begin, baked_axes);
             self.last = importer_sign(raw);
             self.negated.push(self.last != raw);
         }
         // The last frame at or before `time`.
         let frame = (whole_frame(time, fps) - whole_frame(begin, fps)).max(0) as usize;
         while self.negated.len() <= frame {
-            let raw = take_rotation(anim, node, Self::frame_time(begin, fps, self.negated.len()));
+            let raw = take_rotation(
+                anim,
+                node,
+                Self::frame_time(begin, fps, self.negated.len()),
+                baked_axes,
+            );
             self.last = towards(raw, self.last);
             self.negated.push(self.last != raw);
         }
-        let raw = take_rotation(anim, node, Self::frame_time(begin, fps, frame));
+        let raw = take_rotation(anim, node, Self::frame_time(begin, fps, frame), baked_axes);
         let signed = if self.negated[frame] {
             raw.map(|v| -v)
         } else {
             raw
         };
-        towards(take_rotation(anim, node, time), signed)
+        towards(take_rotation(anim, node, time, baked_axes), signed)
     }
 }
 

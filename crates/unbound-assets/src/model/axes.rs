@@ -1,7 +1,9 @@
-//! Static FBX coordinate conversion measured by `tests/projects/modelaxis` on 6000.0.71f1.
+//! FBX coordinate conversion measured by `tests/projects/modelaxis` and
+//! `tests/projects/modelbakeaxis` on Unity 6000.0.71f1.
 use super::{ModelMesh, ModelNode};
 
 /// A signed axis permutation, applied after the importer's existing X reflection.
+#[derive(Clone, Copy)]
 pub(super) struct StaticAxes {
     source: [usize; 3],
     sign: [f32; 3],
@@ -12,7 +14,7 @@ impl StaticAxes {
     pub fn new(axes: ufbx::CoordinateAxes, baked: bool) -> anyhow::Result<Self> {
         anyhow::ensure!(
             ufbx::coordinate_axes_valid(axes),
-            "static FBX axis conversion requires valid coordinate-axis metadata"
+            "FBX axis conversion requires valid coordinate-axis metadata"
         );
         // ufbx's `front` is the direction towards the viewer. Unity's Z-forward,
         // left-handed target therefore has front = -Z.
@@ -37,19 +39,76 @@ impl StaticAxes {
         })
     }
 
-    fn vector(&self, v: [f32; 3]) -> [f32; 3] {
+    pub fn vector(&self, v: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|i| v[self.source[i]] * self.sign[i])
+    }
+
+    pub fn baked_scale(&self, s: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| s[self.source[i]])
+    }
+
+    /// Whether permuting `order` (or `XYZ` when `!rotation_active`) into the baked coordinate
+    /// system produces a non-`XYZ` Euler order, requiring rotation-order conversion.
+    pub fn converts_rotation_order(
+        &self,
+        order: ufbx::RotationOrder,
+        rotation_active: bool,
+    ) -> bool {
+        let axes = if !rotation_active {
+            [0, 1, 2]
+        } else {
+            match order {
+                ufbx::RotationOrder::Xyz => [0, 1, 2],
+                ufbx::RotationOrder::Xzy => [0, 2, 1],
+                ufbx::RotationOrder::Yzx => [1, 2, 0],
+                ufbx::RotationOrder::Yxz => [1, 0, 2],
+                ufbx::RotationOrder::Zxy => [2, 0, 1],
+                ufbx::RotationOrder::Zyx => [2, 1, 0],
+                ufbx::RotationOrder::Spheric => return true,
+            }
+        };
+        axes != self.source
+    }
+
+    /// `C R C^-1`: the quaternion's vector part is an axial vector, so reflections
+    /// contribute the determinant in addition to the signed permutation.
+    pub fn baked_rotation(&self, q: [f32; 4]) -> [f32; 4] {
+        let v = self.vector([q[0], q[1], q[2]]);
+        [
+            v[0] * self.determinant,
+            v[1] * self.determinant,
+            v[2] * self.determinant,
+            q[3],
+        ]
+    }
+
+    /// `C M C^-1` for a column-major 4x4 affine matrix (preserving the bottom row so
+    /// all-zero singular bind poses remain all-zero).
+    pub fn baked_matrix(&self, m: [f32; 16]) -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        for c in 0..3 {
+            let sc = self.source[c];
+            let sign_c = self.sign[c];
+            for r in 0..3 {
+                let sr = self.source[r];
+                out[c * 4 + r] = self.sign[r] * sign_c * m[sc * 4 + sr];
+            }
+        }
+        for r in 0..3 {
+            let sr = self.source[r];
+            out[12 + r] = self.sign[r] * m[12 + sr];
+        }
+        out[3] = m[3];
+        out[7] = m[7];
+        out[11] = m[11];
+        out[15] = m[15];
+        out
     }
 
     pub fn baked_node(&self, node: &mut ModelNode) {
         node.position = self.vector(node.position);
-        node.scale = std::array::from_fn(|i| node.scale[self.source[i]]);
-        // C R C^-1: the quaternion's vector part is an axial vector, so reflections
-        // contribute the determinant in addition to the signed permutation.
-        let q = self.vector([node.rotation[0], node.rotation[1], node.rotation[2]]);
-        for (i, value) in q.into_iter().enumerate() {
-            node.rotation[i] = value * self.determinant;
-        }
+        node.scale = self.baked_scale(node.scale);
+        node.rotation = self.baked_rotation(node.rotation);
     }
 
     pub fn mesh(&self, mesh: &mut ModelMesh) {
@@ -63,6 +122,22 @@ impl StaticAxes {
             let v = self.vector([t[0], t[1], t[2]]);
             *t = [v[0], v[1], v[2], t[3] * self.determinant];
         }
+        for shape in &mut mesh.blend_shapes {
+            for frame in &mut shape.frames {
+                for v in &mut frame.vertices {
+                    *v = self.vector(*v);
+                }
+                for n in &mut frame.normals {
+                    *n = self.vector(*n);
+                }
+                for t in &mut frame.tangents {
+                    *t = self.vector(*t);
+                }
+            }
+        }
+        for bind_pose in &mut mesh.bind_poses {
+            *bind_pose = self.baked_matrix(*bind_pose);
+        }
         let a = self.vector(mesh.bounds_min);
         let b = self.vector(mesh.bounds_max);
         mesh.bounds_min = std::array::from_fn(|i| a[i].min(b[i]));
@@ -71,14 +146,17 @@ impl StaticAxes {
     }
 }
 
-/// The f64 source quaternion can round to a non-unit f32 quaternion. Unity's
-/// stored imported rotation is normalized in the measured static conversion paths.
-pub(super) fn normalize_rotation(node: &mut ModelNode) {
-    let [x, y, z, w] = node.rotation;
+/// Normalizes a quaternion cast from f64 to f32 when non-zero.
+pub(super) fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
+    let [x, y, z, w] = q;
     let norm = ((x * x + y * y) + (z * z + w * w)).sqrt();
-    if norm > 0.0 {
-        node.rotation = node.rotation.map(|v| v / norm);
-    }
+    if norm > 0.0 { q.map(|v| v / norm) } else { q }
+}
+
+/// The f64 source quaternion can round to a non-unit f32 quaternion. Unity's
+/// stored imported rotation is normalized in the measured conversion paths.
+pub(super) fn normalize_rotation(node: &mut ModelNode) {
+    node.rotation = normalize_quat(node.rotation);
 }
 
 impl StaticAxes {
