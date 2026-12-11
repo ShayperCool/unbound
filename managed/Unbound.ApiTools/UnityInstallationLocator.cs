@@ -62,13 +62,19 @@ public static class UnityInstallationLocator
         bool requireApiReference = false,
         Func<string, string?>? getEnv = null,
         string? homeDir = null,
-        bool? isMacOs = null)
+        bool? isMacOs = null,
+        bool? isWindows = null)
     {
         getEnv ??= Environment.GetEnvironmentVariable;
         var macOs = isMacOs ?? OperatingSystem.IsMacOS();
+        var windows = isWindows ?? OperatingSystem.IsWindows();
         var home = !string.IsNullOrEmpty(homeDir)
             ? homeDir
-            : (getEnv("HOME") is { Length: > 0 } h ? h : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            : (getEnv("HOME") is { Length: > 0 } h
+                ? h
+                : getEnv("USERPROFILE") is { Length: > 0 } u
+                    ? u
+                    : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
 
         var explicitPath = !string.IsNullOrWhiteSpace(explicitUnityPath)
             ? explicitUnityPath
@@ -93,8 +99,8 @@ public static class UnityInstallationLocator
         }
 
         var measuredRelease = MeasuredReleaseFor(family);
-        var hubDirs = HubDirs(home, macOs);
-        var cacheRoot = CacheRoot(home, getEnv);
+        var hubDirs = HubDirs(home, macOs, windows, getEnv);
+        var cacheRoot = CacheRoot(home, getEnv, windows);
         var editorsCache = Path.Combine(cacheRoot, "editors");
         var cacheVersionDirs = CachedEditorVersionDirs(editorsCache);
         var searched = new List<string>();
@@ -220,7 +226,9 @@ public static class UnityInstallationLocator
             return null;
         var full = Path.GetFullPath(path.Trim());
         var trimmed = TrimTrailingSeparators(full);
-        if (Path.GetFileName(trimmed) == "Unity" && File.Exists(trimmed))
+        var fileName = Path.GetFileName(trimmed);
+        if ((fileName == "Unity" || string.Equals(fileName, "Unity.exe", StringComparison.OrdinalIgnoreCase))
+            && File.Exists(trimmed))
             trimmed = Path.GetDirectoryName(trimmed) ?? trimmed;
 
         string[] suffixes =
@@ -305,15 +313,34 @@ public static class UnityInstallationLocator
             .OrderBy(f => f, StringComparer.Ordinal);
     }
 
-    public static List<string> HubDirs(string home, bool isMacOs)
+    public static List<string> HubDirs(string home, bool isMacOs, bool isWindows = false, Func<string, string?>? getEnv = null)
     {
-        var dirs = new List<string> { Path.Combine(home, "Unity", "Hub", "Editor") };
+        getEnv ??= Environment.GetEnvironmentVariable;
+        var dirs = new List<string>();
+        if (isWindows)
+        {
+            var programFiles = getEnv("ProgramFiles") is { Length: > 0 } pf
+                ? pf
+                : getEnv("ProgramW6432") is { Length: > 0 } pf64
+                    ? pf64
+                    : @"C:\Program Files";
+            dirs.Add(Path.Combine(programFiles, "Unity", "Hub", "Editor"));
+            var programFilesX86 = getEnv("ProgramFiles(x86)") is { Length: > 0 } pf86
+                ? pf86
+                : @"C:\Program Files (x86)";
+            dirs.Add(Path.Combine(programFilesX86, "Unity", "Hub", "Editor"));
+        }
+        dirs.Add(Path.Combine(home, "Unity", "Hub", "Editor"));
         if (isMacOs)
             dirs.Add("/Applications/Unity/Hub/Editor");
 
         var config = isMacOs
             ? Path.Combine(home, "Library", "Application Support", "UnityHub")
-            : Path.Combine(home, ".config", "UnityHub");
+            : isWindows
+                ? Path.Combine(
+                    getEnv("APPDATA") is { Length: > 0 } appData ? appData : Path.Combine(home, "AppData", "Roaming"),
+                    "UnityHub")
+                : Path.Combine(home, ".config", "UnityHub");
         var secondaryFile = Path.Combine(config, "secondaryInstallPath.json");
         if (File.Exists(secondaryFile))
         {
@@ -331,14 +358,22 @@ public static class UnityInstallationLocator
         return dirs.Distinct(StringComparer.Ordinal).ToList();
     }
 
-    public static string CacheRoot(string home, Func<string, string?> getEnv)
+    public static string CacheRoot(string home, Func<string, string?> getEnv, bool? isWindows = null)
     {
         var explicitCache = getEnv("UNBOUND_CACHE");
         if (!string.IsNullOrWhiteSpace(explicitCache))
             return explicitCache;
+        var cacheDir = getEnv("UNBOUND_CACHE_DIR");
+        if (!string.IsNullOrWhiteSpace(cacheDir))
+            return cacheDir;
         var xdg = getEnv("XDG_CACHE_HOME");
         if (!string.IsNullOrWhiteSpace(xdg))
             return Path.Combine(xdg, "unbound");
+        if ((isWindows ?? OperatingSystem.IsWindows())
+            && getEnv("LOCALAPPDATA") is { Length: > 0 } localAppData)
+        {
+            return Path.Combine(localAppData, "unbound");
+        }
         return Path.Combine(home, ".cache", "unbound");
     }
 

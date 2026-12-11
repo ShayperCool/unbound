@@ -461,4 +461,59 @@ namespace UnityEngine
             Directory.Delete(temp, recursive: true);
         }
     }
+
+    [Fact]
+    public void WindowsCacheRootAndHubDirsHonorLocalAppDataAndProgramFiles()
+    {
+        var temp = TestAssemblies.TempDir();
+        try
+        {
+            var home = Path.Combine(temp, "User");
+            var local = Path.Combine(temp, "LocalAppData");
+            var appData = Path.Combine(temp, "Roaming");
+            var pf = Path.Combine(temp, "ProgramFiles");
+            var pf86 = Path.Combine(temp, "ProgramFilesX86");
+            var custom = Path.Combine(temp, "CustomHub");
+            Touch(Path.Combine(appData, "UnityHub", "secondaryInstallPath.json"),
+                System.Text.Json.JsonSerializer.Serialize(custom));
+
+            string? Lookup(Dictionary<string, string?> map, string k) => map.TryGetValue(k, out var v) ? v : null;
+
+            Assert.Equal(
+                Path.Combine(local, "unbound"),
+                UnityInstallationLocator.CacheRoot(home, k => Lookup(new() { ["LOCALAPPDATA"] = local }, k), isWindows: true));
+            Assert.Equal(
+                Path.Combine(temp, "override"),
+                UnityInstallationLocator.CacheRoot(home, k => Lookup(new()
+                {
+                    ["UNBOUND_CACHE_DIR"] = Path.Combine(temp, "override"),
+                    ["LOCALAPPDATA"] = local,
+                }, k), isWindows: true));
+
+            var dirs = UnityInstallationLocator.HubDirs(home, isMacOs: false, isWindows: true, k => Lookup(new()
+            {
+                ["ProgramFiles"] = pf,
+                ["ProgramFiles(x86)"] = pf86,
+                ["APPDATA"] = appData,
+            }, k));
+            Assert.Equal(new[]
+            {
+                custom,
+                Path.Combine(pf, "Unity", "Hub", "Editor"),
+                Path.Combine(pf86, "Unity", "Hub", "Editor"),
+                Path.Combine(home, "Unity", "Hub", "Editor"),
+            }, dirs);
+
+            // Unity.exe resolves to Editor/Data.
+            var winRoot = Path.Combine(temp, "win", "6000.0.71f1");
+            var winData = CreateFakeLinuxInstall(winRoot, withAllApiRefPlatforms: true);
+            var winExe = Path.Combine(winRoot, "Editor", "Unity.exe");
+            Touch(winExe);
+            Assert.Equal(Path.GetFullPath(winData), UnityInstallationLocator.ResolveDataDir(winExe));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
 }
