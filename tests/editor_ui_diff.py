@@ -7,9 +7,10 @@ Only the native frame is resampled. No region is shifted or scaled independently
 """
 import argparse
 import json
+from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageCms, ImageStat
 
 # Logical design coordinates. Include the viewport edges in the comparison.
 REGIONS = {
@@ -24,9 +25,16 @@ REGIONS = {
 }
 
 
+def srgb(path):
+    image = Image.open(path).convert("RGB")
+    if profile := image.info.get("icc_profile"):
+        return ImageCms.profileToProfile(image, BytesIO(profile), ImageCms.createProfile("sRGB"))
+    return image
+
+
 def compare(reference, capture, heatmap):
-    reference = Image.open(reference).convert("RGB")
-    frame = Image.open(capture).convert("RGB")
+    reference = srgb(reference)
+    frame = srgb(capture)
     for image in (reference, frame):
         if abs(image.width * 5 / 8 - image.height) > 1:
             raise ValueError("expected an uncropped workspace with a 16:10 aspect ratio")
