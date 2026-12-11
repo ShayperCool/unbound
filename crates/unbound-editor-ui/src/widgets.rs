@@ -500,7 +500,11 @@ fn apply_borderless_drag_style(
         CornerRadius::same(3)
     };
     let style = child.style_mut();
-    style.drag_value_text_style = egui::TextStyle::Button;
+    style.drag_value_text_style = if has_left_tag && field_rect.width() < 36. {
+        egui::TextStyle::Small
+    } else {
+        egui::TextStyle::Button
+    };
     style.spacing.button_padding = vec2(if has_left_tag { 1. } else { 7. }, 0.0);
     style.spacing.interact_size = vec2(field_rect.width().max(1.0), field_rect.height().max(1.0));
     let v = &mut style.visuals;
@@ -520,6 +524,11 @@ fn apply_borderless_drag_style(
     v.widgets.active.corner_radius = inner_r;
 }
 
+// Keep enough space for a signed decimal when the Inspector is docked narrowly.
+fn axis_tag_width(cell_width: f32) -> f32 {
+    (cell_width - 38.).clamp(13., 20.)
+}
+
 /// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`).
 /// When `neutral_tag` is `true`, the left tag uses subtle `theme.elevated` fill with `theme.text_2`
 /// text (ideal for `Rect` X/Y/W/H cells).
@@ -536,7 +545,7 @@ pub fn axis_drag_f32_styled(
 ) -> Response {
     let cell_w = width.max(32.0);
     let total_h = 22.0;
-    let tag_w = 20.0_f32.min((cell_w * 0.4).floor());
+    let tag_w = axis_tag_width(cell_w);
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
     let tag_rect = Rect::from_min_size(inner.min, vec2(tag_w, inner.height()));
@@ -659,7 +668,7 @@ pub fn axis_drag_i32(
 ) -> Response {
     let cell_w = width.max(32.0);
     let total_h = 22.0;
-    let tag_w = 20.0_f32.min((cell_w * 0.4).floor());
+    let tag_w = axis_tag_width(cell_w);
     let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
     let inner = outer.shrink(1.0);
     let tag_rect = Rect::from_min_size(inner.min, vec2(tag_w, inner.height()));
@@ -853,7 +862,7 @@ pub fn scalar_drag_i64(ui: &mut Ui, theme: &Theme, value: &mut i64, speed: f64) 
 /// Unity-style 3-component `Vector3` field with X red, Y green, Z blue tags.
 pub fn vec3_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> bool {
     let avail = ui.available_width().max(1.0);
-    let gap = if avail >= 150. { 7. } else { 3. };
+    let gap = if avail >= 180. { 7. } else { 3. };
     let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -1366,7 +1375,7 @@ mod tests {
     fn inspector_value_columns_share_edges_and_row_height() {
         let theme = Theme::default();
         for scale in [1., 2.] {
-            for width in [220., 321., 480.] {
+            for width in [220., 240., 321., 480.] {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(scale);
                 theme.apply_to_egui(&ctx);
@@ -1390,7 +1399,7 @@ mod tests {
                         ui.set_width(width);
                         ui.spacing_mut().item_spacing.y = 5.;
                         property_row(ui, &theme, "Position", false, |ui| {
-                            vec3_editor(ui, &theme, &mut [1., 2., 3.], 0.05);
+                            vec3_editor(ui, &theme, &mut [-4.25, 0., -5.75], 0.05);
                         });
                         property_row(ui, &theme, "Controller", false, |ui| {
                             object_field(ui, &theme, ui.available_width(), "Asset", false, true);
@@ -1417,6 +1426,22 @@ mod tests {
                         })
                         .collect();
                     assert_eq!(fields.len(), 6, "{fields:?}");
+                    for number in ["-4.25", "-5.75"] {
+                        let (end, clip) = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.text() == number => {
+                                    Some((t.pos.x + t.galley.size().x, shape.clip_rect.right()))
+                                }
+                                _ => None,
+                            })
+                            .expect("numeric value");
+                        assert!(
+                            end <= clip + 0.5,
+                            "{width}pt at {scale}x: {number} ends at {end}, clipped at {clip}"
+                        );
+                    }
                     let row = fields[3];
                     let asset_left = output
                         .shapes

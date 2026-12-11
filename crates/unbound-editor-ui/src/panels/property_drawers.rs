@@ -10,7 +10,7 @@ use crate::{
     theme::Theme,
     widgets::{self, IconKind},
 };
-use egui::{Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, FontId, Margin, RichText, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 

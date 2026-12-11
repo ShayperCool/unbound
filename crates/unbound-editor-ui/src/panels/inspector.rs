@@ -819,9 +819,10 @@ fn show_component_card(
                     let (c_ico, c_col) = component_icon(&comp.short_name, theme);
                     widgets::icon_widget(ui, 16.0, c_ico, c_col);
 
+                    let compact = hdr_w < 284.;
                     let title_max_w = (ui.available_width()
                         - if has_advanced && !collapsed {
-                            124.
+                            if compact { 72. } else { 124. }
                         } else if has_custom {
                             98.0
                         } else {
@@ -875,28 +876,34 @@ fn show_component_card(
                             );
                         }
 
-                        if has_advanced
-                            && !collapsed
-                            && ui
-                                .add(
-                                    egui::Label::new(RichText::new("Advanced").size(11.5).color(
-                                        if advanced {
-                                            theme.sem_prefab
-                                        } else {
-                                            theme.text_3
-                                        },
-                                    ))
+                        if has_advanced && !collapsed {
+                            let color = if advanced {
+                                theme.sem_prefab
+                            } else {
+                                theme.text_3
+                            };
+                            let toggle = if compact {
+                                widgets::icon_widget(ui, 16., IconKind::Settings, color)
+                                    .interact(Sense::click())
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Advanced").size(11.5).color(color),
+                                    )
                                     .sense(Sense::click()),
                                 )
+                            };
+                            if toggle
                                 .on_hover_text(if animator {
-                                    "Show update, culling and state settings"
+                                    "Advanced update, culling and state settings"
                                 } else {
-                                    "Show layer overrides and contact settings"
+                                    "Advanced layer overrides and contact settings"
                                 })
                                 .clicked()
-                        {
-                            advanced = !advanced;
-                            ui.data_mut(|d| d.insert_temp(advanced_id, advanced));
+                            {
+                                advanced = !advanced;
+                                ui.data_mut(|d| d.insert_temp(advanced_id, advanced));
+                            }
                         }
                         egui::Popup::menu(&button).show(|ui| {
                             if ui.button("Reset").clicked() {
