@@ -1870,21 +1870,6 @@ pub unsafe extern "C" fn unbound_android_begin_pass_target(
     });
 }
 
-/// Attaches per-camera-pass 3D lighting, ambient, fog, and directional shadow parameters to the
-/// most recently started render pass.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_set_pass_lighting(lighting: *const SceneLightingUniform) {
-    if lighting.is_null() {
-        return;
-    }
-    let Ok(mut state) = scene_state().lock() else {
-        return;
-    };
-    if let Some(pass) = state.passes.last_mut() {
-        pass.lighting = unsafe { *lighting };
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 unsafe fn submit_draw_inner(
     mesh_id: u64,
@@ -2140,7 +2125,7 @@ pub extern "C" fn unbound_android_ensure_skybox_meshes(full_cube_id: u64, face_m
             });
         }
         if face_mesh_base_id != 0 {
-            let face_indices = vec![0u32, 1, 2, 0, 2, 3];
+            let face_indices = unbound_mobile_runtime::skybox::SKYBOX_FACE_INDICES.to_vec();
             for face in 0..6u64 {
                 let start = (face as usize) * 4 * VERTEX_FLOATS;
                 let end = start + 4 * VERTEX_FLOATS;
@@ -3189,6 +3174,7 @@ mod tests {
 
     #[test]
     fn pass_lighting_and_pbr_draw_submission_preserve_lights_shadows_and_bump() {
+        use unbound_mobile_runtime::lighting::{RawSceneLight, SceneLightingInput};
         let _guard = SCENE_STATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3204,27 +3190,61 @@ mod tests {
         let verts = [0.0f32; VERTEX_FLOATS * 3];
         let indices = [0u32, 1, 2];
 
-        let mut lighting = SceneLightingUniform::default();
-        lighting.camera_pos = [0.0, 3.0, -8.0, 0.0];
-        lighting.ambient_sky = [0.25, 0.35, 0.55, 2.0];
-        lighting.ambient_equator = [0.15, 0.18, 0.22, 0.0];
-        lighting.ambient_ground = [0.08, 0.07, 0.06, 0.0];
-        lighting.dir_light_dir = [0.4, 0.8, 0.45, 1.0];
-        lighting.dir_light_color = [1.2, 1.1, 0.95, 0.85];
-        lighting.fog_color = [0.6, 0.7, 0.8, 1.0];
-        lighting.fog_params = [15.0, 80.0, 0.02, 2.0];
-        lighting.shadow_params = [0.002, 0.03, 1.0 / 2048.0, 1.0];
-        lighting.local_lights[0] = LocalLightUniform {
-            pos_range: [2.0, 2.5, -1.0, 12.0],
-            color_type: [1.0, 0.4, 0.1, 0.0],
-            spot_dir_outer: [0.0, -1.0, 0.0, 0.0],
+        let light_input = SceneLightingInput {
+            cam_pos: [0.0, 3.0, -8.0],
+            has_shadow_bounds: 1,
+            cam_forward: [0.0, 0.0, 1.0],
+            ambient_mode: 0, // Skybox
+            ambient_sky: [0.25, 0.35, 0.55],
+            ambient_intensity: 1.0,
+            ambient_equator: [0.15, 0.18, 0.22],
+            fog_mode: 1,
+            ambient_ground: [0.08, 0.07, 0.06],
+            fog_start: 15.0,
+            fog_color: [0.6, 0.7, 0.8],
+            fog_end: 80.0,
+            shadow_min: [-5.0, -1.0, -5.0],
+            fog_density: 0.02,
+            shadow_max: [5.0, 5.0, 5.0],
+            _pad: 0.0,
         };
-        lighting.local_lights[1] = LocalLightUniform {
-            pos_range: [-3.0, 4.0, 1.0, 18.0],
-            color_type: [0.2, 0.8, 1.0, 1.0],
-            spot_dir_outer: [0.0, -1.0, 0.0, 0.75],
-        };
-        lighting.local_spot_inner = [1.0, 0.9, 1.0, 1.0];
+        let raw_lights = [
+            RawSceneLight {
+                light_type: 0,
+                is_sun: 1,
+                casts_shadows: 1,
+                forward: [-0.4, -0.8, -0.45],
+                intensity: 1.0,
+                linear_color: [1.2, 1.1, 0.95],
+                shadow_strength: 0.85,
+                shadow_bias: 0.05,
+                shadow_normal_bias: 0.375,
+                ..Default::default()
+            },
+            RawSceneLight {
+                light_type: 1,
+                position: [2.0, 2.5, -1.0],
+                range: 12.0,
+                intensity: 1.0,
+                linear_color: [1.0, 0.4, 0.1],
+                ..Default::default()
+            },
+            RawSceneLight {
+                light_type: 2,
+                position: [-3.0, 4.0, 1.0],
+                range: 18.0,
+                forward: [0.0, -1.0, 0.0],
+                intensity: 1.0,
+                linear_color: [0.2, 0.8, 1.0],
+                spot_angle_deg: 60.0,
+                inner_spot_angle_deg: 30.0,
+                ..Default::default()
+            },
+        ];
+        let expected_lighting = unbound_mobile_runtime::lighting::build_scene_lighting_uniform(
+            &light_input,
+            &raw_lights,
+        );
 
         let lit_flags = draw_state::BLEND_OPAQUE
             | draw_state::DEPTH_WRITE
@@ -3248,7 +3268,11 @@ mod tests {
         unsafe {
             unbound_android_begin_frame();
             unbound_android_begin_pass(0, CLEAR_COLOR_AND_DEPTH, 0.1, 0.2, 0.3, 1.0, vp.as_ptr());
-            unbound_android_set_pass_lighting(&lighting);
+            unbound_android_build_and_set_pass_lighting(
+                &light_input,
+                raw_lights.as_ptr(),
+                raw_lights.len() as i32,
+            );
             unbound_android_submit_draw_pbr(
                 11,
                 101,
@@ -3271,7 +3295,7 @@ mod tests {
         let state = scene_state().lock().unwrap();
         assert_eq!(state.passes.len(), 1);
         let pass = &state.passes[0];
-        assert_eq!(pass.lighting, lighting);
+        assert_eq!(pass.lighting, expected_lighting);
         assert_eq!(pass.draws.len(), 1);
         let d = &pass.draws[0];
         assert_eq!(d.mesh_id, 11);
