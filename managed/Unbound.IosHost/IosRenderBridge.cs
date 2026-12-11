@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Unbound.MobileHost;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -25,35 +26,6 @@ namespace Unbound.IosHost
         public float PosX, PosY, PosZ, Type;
         public float DirX, DirY, DirZ, Range;
         public float ColorR, ColorG, ColorB, SpotCos;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct IosLocalLight
-    {
-        public float PosX, PosY, PosZ, Range;
-        public float ColR, ColG, ColB, LightType;
-        public float DirX, DirY, DirZ, CosOuter;
-    }
-
-    /// <summary>Matches <c>IosSceneLighting</c> (416 bytes, std140) in <c>crates/unbound-ios/src/gfx.rs</c>.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct IosSceneLighting
-    {
-        public float CamX, CamY, CamZ, CamW;
-        public float AmbSkyR, AmbSkyG, AmbSkyB, AmbMode;
-        public float AmbEqR, AmbEqG, AmbEqB, AmbEqW;
-        public float AmbGndR, AmbGndG, AmbGndB, AmbGndW;
-        public float DirX, DirY, DirZ, DirEnabled;
-        public float DirColR, DirColG, DirColB, ShadowStrength;
-        public float FogR, FogG, FogB, FogMode;
-        public float FogStart, FogEnd, FogDensity, LocalLightCount;
-        public fixed float ShadowVp[16];
-        public float ShadowBias, ShadowNormalBias, ShadowInvSize, ShadowsEnabled;
-        public IosLocalLight Local0;
-        public IosLocalLight Local1;
-        public IosLocalLight Local2;
-        public IosLocalLight Local3;
-        public float SpotInner0, SpotInner1, SpotInner2, SpotInner3;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -98,23 +70,11 @@ namespace Unbound.IosHost
         public Mesh ManagedMesh;
     }
 
-    internal sealed class PackedMaterialInfo
+    internal sealed class PackedMaterialInfo : MobilePackedMaterialMeta
     {
         public string Name;
-        public string ShaderName;
-        public string ShaderKind;
-        public Color Color;
-        public Color Emission;
-        public bool EmissionEnabled;
-        public float Metallic;
-        public float Smoothness;
         public string MainTexGuid;
         public Vector4 MainTexSt;
-        public string BumpTexGuid;
-        public float BumpScale = 1f;
-        public float Cutoff;
-        public bool AlphaTest;
-        public bool AlphaBlend;
         public Material ManagedMaterial;
     }
 
@@ -137,91 +97,6 @@ namespace Unbound.IosHost
     /// </summary>
     internal static unsafe class IosRenderBridge
     {
-        const uint ClearNone = 0;
-        const uint ClearDepthOnly = 1;
-        const uint ClearColorAndDepth = 2;
-
-        const uint DrawModeLit3D = 0;
-        const uint DrawModeUnlit2D = 1;
-        const uint DrawModeTmpSdf = 2;
-        const uint DrawModeAlphaFont = 3;
-        const uint DrawModePremul2D = 4;
-        const uint DrawModePackedUi = 5;
-        const uint DrawModeSkyboxProcedural = 6;
-        const uint DrawModeSkyboxSixSided = 7;
-        const uint DrawModeSkyboxPanoramic = 8;
-
-        const ulong BlendAlpha = 0;
-        const ulong BlendOpaque = 1;
-        const ulong BlendPremul = 2;
-        const ulong BlendAdditive = 3;
-        const ulong BlendPremulAdditive = 4;
-        const ulong BlendMultiply = 5;
-        const ulong BlendScreen = 6;
-
-        const ulong StateDepthWrite = 1UL << 3;
-        const int StateDepthCompShift = 4;
-        const ulong StateColorWriteOff = 1UL << 8;
-        const int StateStencilCompShift = 9;
-        const int StateStencilOpShift = 13;
-        const int StateStencilRefShift = 17;
-        const int StateStencilReadShift = 25;
-        const int StateStencilWriteShift = 33;
-        const ulong StateHasStencilMasks = 1UL << 41;
-        const ulong StateDoubleSided = 1UL << 42;
-        const ulong StateLit3DPipeline = 1UL << 44;
-        const ulong StateCastShadows = 1UL << 45;
-        const ulong StateReceiveShadows = 1UL << 46;
-
-        static readonly int s_PropColor = Shader.PropertyToID("_Color");
-        static readonly int s_PropBaseColor = Shader.PropertyToID("_BaseColor");
-        static readonly int s_PropTintColor = Shader.PropertyToID("_TintColor");
-        static readonly int s_PropMainTex = Shader.PropertyToID("_MainTex");
-        static readonly int s_PropBaseMap = Shader.PropertyToID("_BaseMap");
-        static readonly int s_PropMetallic = Shader.PropertyToID("_Metallic");
-        static readonly int s_PropSmoothness = Shader.PropertyToID("_Smoothness");
-        static readonly int s_PropGlossiness = Shader.PropertyToID("_Glossiness");
-        static readonly int s_PropShininess = Shader.PropertyToID("_Shininess");
-        static readonly int s_PropBumpMap = Shader.PropertyToID("_BumpMap");
-        static readonly int s_PropBumpScale = Shader.PropertyToID("_BumpScale");
-        static readonly int s_PropEmissionColor = Shader.PropertyToID("_EmissionColor");
-        static readonly int s_PropCutoff = Shader.PropertyToID("_Cutoff");
-
-        static bool TryGetMaterialFloat(Material mat, int propId, out float value)
-        {
-            if (mat.m_Floats.TryGetValue(propId, out value))
-                return true;
-            if (mat.HasProperty(propId))
-            {
-                value = mat.GetFloat(propId);
-                return true;
-            }
-            value = 0f;
-            return false;
-        }
-
-        static bool TryGetMaterialColor(Material mat, int propId, out Color color)
-        {
-            if (mat.m_Vectors.TryGetValue(propId, out var v))
-            {
-                color = new Color(v.x, v.y, v.z, v.w);
-                return true;
-            }
-            if (mat.HasProperty(propId))
-            {
-                color = mat.GetColor(propId);
-                return true;
-            }
-            color = default;
-            return false;
-        }
-
-        static Texture TryGetMaterialTexture(Material mat, int propId)
-        {
-            if (mat.m_Textures.TryGetValue(propId, out var slot))
-                return slot.Texture ? slot.Texture : null;
-            return null;
-        }
 
         static readonly float[] s_SrgbByteToLinear = BuildSrgbLut();
 
@@ -286,12 +161,6 @@ namespace Unbound.IosHost
             float* cameraPos4);
 
         [DllImport("__Internal")]
-        static extern void unbound_ios_gfx_set_pass_lighting(IosSceneLighting* lighting);
-
-        [DllImport("__Internal")]
-        static extern void unbound_ios_gfx_mark_pass_overlay();
-
-        [DllImport("__Internal")]
         static extern void unbound_ios_gfx_begin_pass_target(
             uint targetTextureId,
             uint targetWidth,
@@ -309,7 +178,33 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern void unbound_ios_gfx_finish_frame();
 
-        static string s_DataDir = "";
+        [DllImport("__Internal")]
+        static extern void unbound_ios_gfx_ensure_skybox_meshes(uint fullCubeId, uint faceMeshBaseId);
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_sort_draw_keys(
+            MobileDrawSortKey* keys,
+            int count,
+            uint* outOpaque,
+            int* outOpaqueCount,
+            uint* outTransparent,
+            int* outTransparentCount);
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_gfx_mark_pass_overlay();
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_build_and_set_pass_lighting(
+            MobileSceneLightingInput* input,
+            MobileRawSceneLight* lights,
+            int lightCount);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_pack_lights(
+            MobileRawSceneLight* raw,
+            int rawCount,
+            IosLightData* outLights,
+            int maxOut);
 
         static readonly Dictionary<string, PackedTextureInfo> s_TexturesByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedMeshInfo> s_MeshesByKey = new(StringComparer.OrdinalIgnoreCase);
@@ -359,68 +254,17 @@ namespace Unbound.IosHost
         const uint DynamicMeshIdBase = 100;
         static uint s_FrameDynamicMeshCursor;
 
-        enum DrawEntryKind : byte
-        {
-            Sprite,
-            MeshSubmesh,
-            Particle,
-            LineStrip,
-            Canvas,
-        }
-
-        struct SortGroupLevel
-        {
-            public int Id;
-            public int SortingLayer;
-            public int SortingOrder;
-            public float Distance;
-        }
-
-        struct DrawEntry
-        {
-            public DrawEntryKind Kind;
-            public SpriteRenderer Sprite;
-            public Mesh Mesh;
-            public int Submesh;
-            public bool CastShadows;
-            public bool ReceiveShadows;
-            public ParticleSystemRenderer.Geometry ParticleGeom;
-            public LineStrip Strip;
-            public Canvas Canvas;
-            public Material Material;
-            public Matrix4x4 Model;
-            public Color Color;
-            public int Queue;
-            public int SortingLayer;
-            public int SortingOrder;
-            public float Distance;
-            public int Sequence;
-            public byte GroupDepth;
-            public SortGroupLevel Group0;
-            public SortGroupLevel Group1;
-        }
-
         // Reusable per-frame staging buffers (zero per-frame allocations after warm-up).
         static IosLightData[] s_LightBuf = new IosLightData[8];
         static IosDrawItem[] s_DrawBuf = new IosDrawItem[128];
+        static int s_PassDrawCount;
         static IosVertex[] s_VertScratch = new IosVertex[256];
         static uint[] s_IdxScratch = new uint[512];
         static byte[] s_PixelScratch = new byte[256];
-        static Camera[] s_CameraScratch = new Camera[8];
-        static Camera[] s_OffscreenCameraScratch = new Camera[4];
-        static readonly List<Renderer> s_ActiveRenderers = new(256);
-        static readonly List<SkinnedMeshRenderer> s_SkinnedBatchScratch = new(32);
-        static readonly Light[] s_LocalLightScratch = new Light[4];
-        static readonly float[] s_LocalLightDistScratch = new float[4];
         static readonly List<Mesh> s_DirtyMeshesThisFrame = new(64);
-        static readonly List<DrawEntry> s_OpaqueDraws = new(64);
-        static readonly List<DrawEntry> s_TransparentDraws = new(256);
-        static readonly List<SortingGroup> s_GroupWalkScratch = new(8);
-        static readonly List<Canvas> s_OverlayScratch = new(16);
-        static readonly Comparison<DrawEntry> s_CompareOpaque = CompareOpaqueDraws;
-        static readonly Comparison<DrawEntry> s_CompareTransparent = CompareTransparentDraws;
-        static readonly Comparison<Canvas> s_CompareOverlayCanvases = CompareOverlayCanvases;
+        static readonly IosRenderBackend s_RenderBackend = new();
         static bool s_LoggedSceneDraws;
+        static string s_DataDir = "";
 
         internal static void Reset()
         {
@@ -489,14 +333,14 @@ namespace Unbound.IosHost
                         var v = prop.Value;
                         bool hasMin = v.TryGetProperty("bounds_min", out var bMinEl);
                         bool hasMax = v.TryGetProperty("bounds_max", out var bMaxEl);
-                        var bMin = hasMin ? ReadVec3(bMinEl, Vector3.zero) : Vector3.zero;
-                        var bMax = hasMax ? ReadVec3(bMaxEl, Vector3.zero) : Vector3.zero;
+                        Vector3 bMin = hasMin ? ReadVec3(bMinEl, Vector3.zero) : Vector3.zero;
+                        Vector3 bMax = hasMax ? ReadVec3(bMaxEl, Vector3.zero) : Vector3.zero;
                         bool hasBounds = hasMin && hasMax && (bMin != Vector3.zero || bMax != Vector3.zero);
                         s_MeshesByKey[prop.Name] = new PackedMeshInfo
                         {
                             Name = v.TryGetProperty("name", out var n) ? n.GetString() ?? prop.Name : prop.Name,
                             PackPath = v.TryGetProperty("pack_path", out var p) ? p.GetString() ?? "" : "",
-                            VertexCount = v.TryGetProperty("vertex_count", out var vc) && vc.TryGetInt32(out var vci) ? Math.Max(0, vci) : 0,
+                            VertexCount = v.TryGetProperty("vertex_count", out var vc) && vc.TryGetInt32(out var vci) ? vci : 0,
                             SubmeshCount = v.TryGetProperty("submesh_count", out var sc) && sc.TryGetInt32(out var sci) ? Math.Max(1, sci) : 1,
                             HasBones = v.TryGetProperty("has_bones", out var hb) && hb.ValueKind == JsonValueKind.True,
                             HasBounds = hasBounds,
@@ -981,15 +825,15 @@ namespace Unbound.IosHost
                 }
                 mat.mainTextureScale = new Vector2(info.MainTexSt.x, info.MainTexSt.y);
                 mat.mainTextureOffset = new Vector2(info.MainTexSt.z, info.MainTexSt.w);
-                mat.SetFloat(s_PropMetallic, info.Metallic);
-                mat.SetFloat(s_PropGlossiness, info.Smoothness);
+                mat.SetFloat(MobileMaterialResolver.PropMetallic, info.Metallic);
+                mat.SetFloat(MobileMaterialResolver.PropGlossiness, info.Smoothness);
                 if (!string.IsNullOrEmpty(info.BumpTexGuid))
                 {
                     var bumpTex = ResolveTexture(info.BumpTexGuid);
-                    if (bumpTex != null) mat.SetTexture(s_PropBumpMap, bumpTex);
+                    if (bumpTex != null) mat.SetTexture(MobileMaterialResolver.PropBumpMap, bumpTex);
                 }
-                if (info.BumpScale != 1f) mat.SetFloat(s_PropBumpScale, info.BumpScale);
-                if (info.Cutoff > 0f) mat.SetFloat(s_PropCutoff, info.Cutoff);
+                if (info.BumpScale != 1f) mat.SetFloat(MobileMaterialResolver.PropBumpScale, info.BumpScale);
+                if (info.Cutoff > 0f) mat.SetFloat(MobileMaterialResolver.PropCutoff, info.Cutoff);
                 if (info.AlphaTest)
                 {
                     mat.EnableKeyword("_ALPHATEST_ON");
@@ -1000,7 +844,7 @@ namespace Unbound.IosHost
                 if (info.EmissionEnabled)
                 {
                     mat.EnableKeyword("_EMISSION");
-                    mat.SetColor(s_PropEmissionColor, info.Emission);
+                    mat.SetColor(MobileMaterialResolver.PropEmissionColor, info.Emission);
                 }
                 info.ManagedMaterial = mat;
                 s_MaterialMetaByInstanceId[mat.GetInstanceID()] = info;
@@ -1077,1472 +921,345 @@ namespace Unbound.IosHost
             return info.ManagedSprite;
         }
 
-        internal static void SubmitFrame()
+        internal static void SubmitFrame() =>
+            MobileFramePipeline.SubmitFrame(s_RenderBackend, Math.Max(1, Screen.width), Math.Max(1, Screen.height));
+
+        sealed class IosRenderBackend : IMobileRenderBackend
         {
-            float w = Math.Max(1f, Screen.width);
-            float h = Math.Max(1f, Screen.height);
-            float aspect = w / h;
-            s_FrameDynamicMeshCursor = DynamicMeshIdBase;
-            PruneReleasedRenderTargets();
+            public bool UseUberLitPacking => true;
+            public bool SupportsPassLightingAndShadows => true;
 
-            // Collect active lights (up to 8).
-            int lightCount = CollectLights();
-            var ambColor = RenderSettings.ambientLight.linear;
-            float* ambient = stackalloc float[4];
-            ambient[0] = Math.Max(ambColor.r, 0.16f);
-            ambient[1] = Math.Max(ambColor.g, 0.18f);
-            ambient[2] = Math.Max(ambColor.b, 0.22f);
-            ambient[3] = 1f;
-
-            fixed (IosLightData* lightsPtr = s_LightBuf)
-                unbound_ios_gfx_begin_frame(lightsPtr, (uint)lightCount, ambient);
-
-            // Collect and sort active offscreen RenderTexture cameras (rendered first so screen
-            // cameras & UI RawImages sample fresh pixels) and display cameras by ascending depth.
-            int offscreenCount = 0;
-            int camCount = 0;
-            var enabledCams = Camera.s_Enabled;
-            for (int i = 0; i < enabledCams.Count; i++)
+            public void BeginFrame(int width, int height)
             {
-                var c = enabledCams[i];
-                if (c == null || !c.isActiveAndEnabled) continue;
-                var rt = c.targetTexture;
-                if (rt != null)
-                {
-                    if (rt.m_Destroyed) continue;
-                    if (offscreenCount >= s_OffscreenCameraScratch.Length)
-                        Array.Resize(ref s_OffscreenCameraScratch, s_OffscreenCameraScratch.Length * 2);
-                    s_OffscreenCameraScratch[offscreenCount++] = c;
-                }
+                s_FrameDynamicMeshCursor = DynamicMeshIdBase;
+                PruneReleasedRenderTargets();
+
+                int rawCount = MobileFramePipeline.CollectRawLights(-1, filterByMaskAndBaked: false, out var rawLights);
+                int lightCount;
+                fixed (MobileRawSceneLight* rPtr = rawLights)
+                fixed (IosLightData* lPtr = s_LightBuf)
+                    lightCount = unbound_ios_pack_lights(rPtr, rawCount, lPtr, s_LightBuf.Length);
+
+                var ambColor = RenderSettings.ambientLight.linear;
+                float* ambient = stackalloc float[4];
+                ambient[0] = Math.Max(ambColor.r, 0.16f);
+                ambient[1] = Math.Max(ambColor.g, 0.18f);
+                ambient[2] = Math.Max(ambColor.b, 0.22f);
+                ambient[3] = 1f;
+
+                fixed (IosLightData* lightsPtr = s_LightBuf)
+                    unbound_ios_gfx_begin_frame(lightsPtr, (uint)lightCount, ambient);
+            }
+
+            public ulong EnsureRenderTarget(RenderTexture rt) => IosRenderBridge.EnsureRenderTarget(rt);
+
+            public void BeginPass(
+                ulong targetTexId,
+                uint targetWidth,
+                uint targetHeight,
+                bool isOverlay,
+                uint clearFlags,
+                Color clearColor,
+                float* viewProj16,
+                Vector3 cameraPos)
+            {
+                s_PassDrawCount = 0;
+                float* clearBuf = stackalloc float[4];
+                clearBuf[0] = clearColor.r; clearBuf[1] = clearColor.g; clearBuf[2] = clearColor.b; clearBuf[3] = clearColor.a;
+                float* camPosBuf = stackalloc float[4];
+                camPosBuf[0] = cameraPos.x; camPosBuf[1] = cameraPos.y; camPosBuf[2] = cameraPos.z; camPosBuf[3] = 1f;
+
+                if (targetTexId != 0)
+                    unbound_ios_gfx_begin_pass_target((uint)targetTexId, targetWidth, targetHeight, clearFlags, clearBuf, viewProj16, camPosBuf);
                 else
+                    unbound_ios_gfx_begin_pass(clearFlags, clearBuf, viewProj16, camPosBuf);
+                if (isOverlay)
+                    unbound_ios_gfx_mark_pass_overlay();
+            }
+
+            public void EndPass()
+            {
+                if (s_PassDrawCount > 0)
                 {
-                    if (camCount >= s_CameraScratch.Length)
-                        Array.Resize(ref s_CameraScratch, s_CameraScratch.Length * 2);
-                    s_CameraScratch[camCount++] = c;
-                }
-            }
-            SortCamerasByDepth(s_OffscreenCameraScratch, offscreenCount);
-            SortCamerasByDepth(s_CameraScratch, camCount);
-
-            // Gather active renderers once per frame (zero allocations).
-            s_ActiveRenderers.Clear();
-            var renderers = RenderRegistry.Renderers;
-            int slotCap = renderers.SlotCapacity;
-            for (int i = 0; i < slotCap; i++)
-            {
-                var r = renderers.SlotAt(i);
-                if (r == null || !r.enabled || r.m_Destroyed) continue;
-                var go = r.m_GameObject;
-                if (go == null || !go.activeInHierarchy) continue;
-                if (r is MeshRenderer or SkinnedMeshRenderer or SpriteRenderer or ParticleSystemRenderer or LineRenderer or TrailRenderer)
-                    s_ActiveRenderers.Add(r);
-            }
-
-            float* clearBuf = stackalloc float[4];
-            float* vpBuf = stackalloc float[16];
-            float* camPosBuf = stackalloc float[4];
-            int totalDraws = 0;
-            int worldDraws = 0;
-            int overlayDraws = 0;
-
-            // 1. Offscreen RenderTexture camera passes (flipped-Y projection for Unity bottom-up UV parity).
-            for (int ci = 0; ci < offscreenCount; ci++)
-            {
-                var cam = s_OffscreenCameraScratch[ci];
-                var rt = cam.targetTexture;
-                if (rt == null || rt.m_Destroyed) continue;
-                uint rtId = EnsureRenderTarget(rt);
-                if (rtId == 0) continue;
-                int rtW = Math.Max(1, rt.width);
-                int rtH = Math.Max(1, rt.height);
-                float rtAspect = (float)rtW / rtH;
-                uint clearFlags = cam.clearFlags switch
-                {
-                    CameraClearFlags.Nothing => ClearNone,
-                    CameraClearFlags.Depth => ClearDepthOnly,
-                    _ => ClearColorAndDepth,
-                };
-                var bg = cam.backgroundColor;
-                clearBuf[0] = bg.r; clearBuf[1] = bg.g; clearBuf[2] = bg.b; clearBuf[3] = bg.a;
-                var vp = BuildViewProj(cam, rtAspect, flipY: true);
-                WriteMatrix(vp, vpBuf);
-                var pos = cam.transform.position;
-                camPosBuf[0] = pos.x; camPosBuf[1] = pos.y; camPosBuf[2] = pos.z; camPosBuf[3] = 1f;
-                unbound_ios_gfx_begin_pass_target(rtId, (uint)rtW, (uint)rtH, clearFlags, clearBuf, vpBuf, camPosBuf);
-
-                int passDraws = SubmitCameraPass(cam, in vp, rtW, rtH);
-                worldDraws += passDraws;
-                totalDraws += passDraws;
-            }
-
-            // 2. Display camera passes.
-            if (camCount == 0)
-            {
-                clearBuf[0] = 0.192f; clearBuf[1] = 0.302f; clearBuf[2] = 0.475f; clearBuf[3] = 1f;
-                WriteMatrix(Matrix4x4.identity, vpBuf);
-                camPosBuf[0] = 0f; camPosBuf[1] = 0f; camPosBuf[2] = -10f; camPosBuf[3] = 1f;
-                unbound_ios_gfx_begin_pass(ClearColorAndDepth, clearBuf, vpBuf, camPosBuf);
-            }
-            else
-            {
-                for (int ci = 0; ci < camCount; ci++)
-                {
-                    var cam = s_CameraScratch[ci];
-                    uint clearFlags = cam.clearFlags switch
-                    {
-                        CameraClearFlags.Nothing => ClearNone,
-                        CameraClearFlags.Depth => ClearDepthOnly,
-                        _ => ClearColorAndDepth,
-                    };
-                    if (ci == 0 && (clearFlags == ClearNone || clearFlags == ClearDepthOnly))
-                        clearFlags = ClearColorAndDepth;
-
-                    var bg = cam.backgroundColor;
-                    clearBuf[0] = bg.r; clearBuf[1] = bg.g; clearBuf[2] = bg.b; clearBuf[3] = bg.a;
-                    var vp = BuildViewProj(cam, aspect, flipY: false);
-                    WriteMatrix(vp, vpBuf);
-                    var pos = cam.transform.position;
-                    camPosBuf[0] = pos.x; camPosBuf[1] = pos.y; camPosBuf[2] = pos.z; camPosBuf[3] = 1f;
-                    unbound_ios_gfx_begin_pass(clearFlags, clearBuf, vpBuf, camPosBuf);
-
-                    int passDraws = SubmitCameraPass(cam, in vp, (int)w, (int)h);
-                    worldDraws += passDraws;
-                    totalDraws += passDraws;
+                    fixed (IosDrawItem* ptr = s_DrawBuf)
+                        unbound_ios_gfx_submit_pass_draws(ptr, (uint)s_PassDrawCount);
+                    s_PassDrawCount = 0;
                 }
             }
 
-            // Final pass: ScreenSpaceOverlay canvases (and ScreenSpaceCamera canvases with null camera).
-            overlayDraws = SubmitOverlayPass(w, h, clearBuf, vpBuf, camPosBuf);
-            totalDraws += overlayDraws;
-
-            if (!s_LoggedSceneDraws && totalDraws > 5)
+            public void FinishFrame(
+                int displayCameraCount,
+                int activeRendererCount,
+                int opaqueCount,
+                int transparentCount,
+                int worldDraws,
+                int overlayDraws)
             {
-                s_LoggedSceneDraws = true;
-                string firstName = camCount > 0 ? (s_CameraScratch[0]?.name ?? "") : "none";
-                Debug.Log($"[IosRenderBridge] Multi-pass frame: cams={camCount} first='{firstName}' activeR={s_ActiveRenderers.Count} opq={s_OpaqueDraws.Count} trn={s_TransparentDraws.Count} world={worldDraws} overlay={overlayDraws} total={totalDraws}");
-            }
-
-            for (int i = 0; i < s_DirtyMeshesThisFrame.Count; i++)
-                s_DirtyMeshesThisFrame[i].m_Dirty = false;
-            s_DirtyMeshesThisFrame.Clear();
-
-            unbound_ios_gfx_finish_frame();
-        }
-
-        static int CollectLights()
-        {
-            int lightCount = 0;
-            var enabledLights = Light.s_Enabled;
-            for (int i = 0; i < enabledLights.Count && lightCount < 8; i++)
-            {
-                var l = enabledLights[i];
-                if (l == null || !l.isActiveAndEnabled) continue;
-                var tr = l.transform;
-                var col = l.color.linear * l.intensity;
-                IosLightData ld = default;
-                ld.ColorR = col.r;
-                ld.ColorG = col.g;
-                ld.ColorB = col.b;
-                if (l.type == LightType.Directional)
+                int totalDraws = worldDraws + overlayDraws;
+                if (!s_LoggedSceneDraws && totalDraws > 5)
                 {
-                    var dirToLight = -tr.forward;
-                    ld.PosX = dirToLight.x;
-                    ld.PosY = dirToLight.y;
-                    ld.PosZ = dirToLight.z;
-                    ld.Type = 0f;
-                    ld.DirX = -dirToLight.x;
-                    ld.DirY = -dirToLight.y;
-                    ld.DirZ = -dirToLight.z;
-                    ld.Range = 0f;
-                    ld.SpotCos = -1f;
+                    s_LoggedSceneDraws = true;
+                    Debug.Log($"[IosRenderBridge] Multi-pass frame: cams={displayCameraCount} activeR={activeRendererCount} opq={opaqueCount} trn={transparentCount} world={worldDraws} overlay={overlayDraws} total={totalDraws}");
                 }
-                else
-                {
-                    var p = tr.position;
-                    var fwd = tr.forward;
-                    ld.PosX = p.x;
-                    ld.PosY = p.y;
-                    ld.PosZ = p.z;
-                    ld.Type = l.type == LightType.Spot ? 2f : 1f;
-                    ld.DirX = fwd.x;
-                    ld.DirY = fwd.y;
-                    ld.DirZ = fwd.z;
-                    ld.Range = Math.Max(0.1f, l.range);
-                    ld.SpotCos = Mathf.Cos(l.spotAngle * 0.5f * Mathf.Deg2Rad);
-                }
-                s_LightBuf[lightCount++] = ld;
-            }
-            if (lightCount == 0)
-            {
-                var defaultDir = new Vector3(0.45f, 0.75f, -0.48f).normalized;
-                s_LightBuf[0] = new IosLightData
-                {
-                    PosX = defaultDir.x,
-                    PosY = defaultDir.y,
-                    PosZ = defaultDir.z,
-                    Type = 0f,
-                    ColorR = 1.0f,
-                    ColorG = 0.98f,
-                    ColorB = 0.94f,
-                    SpotCos = -1f,
-                };
-                lightCount = 1;
-            }
-            return lightCount;
-        }
 
-        static float ComputeCameraDistance(
-            Camera cam,
-            Vector3 camPos,
-            Vector3 camForward,
-            TransparencySortMode sortMode,
-            Vector3 sortAxis,
-            Vector3 worldPos)
-        {
-            var delta = worldPos - camPos;
-            return sortMode switch
-            {
-                TransparencySortMode.Orthographic => Vector3.Dot(delta, camForward),
-                TransparencySortMode.CustomAxis => Vector3.Dot(worldPos, sortAxis),
-                TransparencySortMode.Perspective => delta.sqrMagnitude,
-                _ => cam.orthographic ? Vector3.Dot(delta, camForward) : delta.sqrMagnitude,
-            };
-        }
+                for (int i = 0; i < s_DirtyMeshesThisFrame.Count; i++)
+                    s_DirtyMeshesThisFrame[i].m_Dirty = false;
+                s_DirtyMeshesThisFrame.Clear();
 
-        static void PopulateSortingGroups(
-            Renderer renderer,
-            Camera cam,
-            Vector3 camPos,
-            Vector3 camForward,
-            TransparencySortMode sortMode,
-            Vector3 sortAxis,
-            ref DrawEntry entry)
-        {
-            entry.GroupDepth = 0;
-            if (!SortingGroup.HasAnyLive) return;
-            var enclosing = SortingGroup.Enclosing(renderer);
-            if (enclosing == null) return;
-
-            s_GroupWalkScratch.Clear();
-            for (var g = enclosing; g != null; g = SortingGroup.NearestFrom(g.transform.m_Parent))
-                s_GroupWalkScratch.Add(g);
-
-            int count = s_GroupWalkScratch.Count;
-            for (int i = count - 1; i >= 0 && entry.GroupDepth < 2; i--)
-            {
-                var g = s_GroupWalkScratch[i];
-                var lvl = new SortGroupLevel
-                {
-                    Id = g.GetInstanceID(),
-                    SortingLayer = SortingLayer.GetLayerValueFromID(g.m_SortingLayerID),
-                    SortingOrder = g.m_SortingOrder,
-                    Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, g.transform.position),
-                };
-                if (entry.GroupDepth == 0) entry.Group0 = lvl;
-                else entry.Group1 = lvl;
-                entry.GroupDepth++;
-            }
-        }
-
-        static bool IsUnderDisabledCanvas(Canvas c)
-        {
-            for (var p = c.transform.m_Parent; p != null; p = p.m_Parent)
-            {
-                var comps = p.m_GameObject.m_Components;
-                for (int i = 0; i < comps.Count; i++)
-                {
-                    if (comps[i] is Canvas parentCanvas && !parentCanvas.m_Destroyed && !parentCanvas.m_Enabled)
-                        return true;
-                }
-            }
-            return false;
-        }
-
-        static int SubmitCameraPass(Camera cam, in Matrix4x4 camViewProj, int screenWidth, int screenHeight)
-        {
-            int mask = cam.cullingMask;
-            var camPos = cam.transform.position;
-            var camForward = cam.transform.forward;
-            var sortMode = cam.transparencySortMode != TransparencySortMode.Default
-                ? cam.transparencySortMode
-                : GraphicsSettings.transparencySortMode;
-            var sortAxis = cam.transparencySortMode == TransparencySortMode.CustomAxis
-                ? cam.transparencySortAxis
-                : GraphicsSettings.transparencySortAxis;
-
-            s_OpaqueDraws.Clear();
-            s_TransparentDraws.Clear();
-            s_SkinnedBatchScratch.Clear();
-            int seq = 0;
-
-            // Pre-skin visible SkinnedMeshRenderers in one zero-alloc batch before geometry emission.
-            for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
-            {
-                if (s_ActiveRenderers[ri] is not SkinnedMeshRenderer smr) continue;
-                if ((mask & (1 << smr.m_GameObject.m_Layer)) == 0) continue;
-                var smesh = smr.sharedMesh;
-                if (smesh == null) continue;
-                EnsurePackedMeshLoadedOnCpu(smesh);
-                if (smesh.m_DeferredModel) smesh.EnsureModelLoaded();
-                if (smr.NeedsSkinForCurrentPass)
-                    s_SkinnedBatchScratch.Add(smr);
-            }
-            if (s_SkinnedBatchScratch.Count > 0)
-                SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_SkinnedBatchScratch));
-
-            bool hasShadowBounds = false;
-            Vector3 shadowMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-            Vector3 shadowMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-            float maxShadowDist = QualitySettings.shadowDistance > 1f ? QualitySettings.shadowDistance : 60f;
-
-            for (int ri = 0; ri < s_ActiveRenderers.Count; ri++)
-            {
-                var r = s_ActiveRenderers[ri];
-                if ((mask & (1 << r.m_GameObject.m_Layer)) == 0) continue;
-
-                int sortingLayer = SortingLayer.GetLayerValueFromID(r.m_SortingLayerID);
-                int sortingOrder = r.m_SortingOrder;
-
-                if (r is SpriteRenderer sr)
-                {
-                    var sp = sr.sprite;
-                    if (sp == null || sp.texture == null || sr.color.a <= 0.001f) continue;
-                    var mat = sr.sharedMaterial;
-                    int queue = mat != null ? mat.renderQueue : 3000;
-                    var entry = new DrawEntry
-                    {
-                        Kind = DrawEntryKind.Sprite,
-                        Sprite = sr,
-                        Material = mat,
-                        Color = sr.color,
-                        Queue = queue,
-                        SortingLayer = sortingLayer,
-                        SortingOrder = sortingOrder,
-                        Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, sr.transform.position),
-                        Sequence = seq++,
-                    };
-                    PopulateSortingGroups(sr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
-                    AddSortedEntry(in entry);
-                }
-                else if (r is MeshRenderer mr)
-                {
-                    var mf = mr.m_GameObject.GetComponent<MeshFilter>();
-                    var mesh = mf != null ? mf.sharedMesh : null;
-                    if (mesh == null) continue;
-                    // Keep single-submesh packed .umesh on the direct GPU upload path (bounds are
-                    // already populated from index.json; CPU readers / MeshCollider still hydrate
-                    // lazily through Mesh.DeferredMeshHydrator).
-                    if (mesh.m_DeferredModel && !s_PackedMeshPathsByInstanceId.ContainsKey(mesh.GetInstanceID()))
-                        mesh.EnsureModelLoaded();
-                    mr.ResolveStaticBatchDraw(mesh, out var drawModel, out int localSubCount, out bool usesCombined);
-                    bool castShadows = mr.shadowCastingMode != ShadowCastingMode.Off;
-                    if (EnqueueMeshRendererDraws(
-                        mr, mesh, in drawModel, castShadows, mr.receiveShadows,
-                        localSubCount, usesCombined,
-                        mr.m_Materials, mr.sharedMaterial,
-                        cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
-                    {
-                        AccumulateShadowCasterBounds(mr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
-                    }
-                }
-                else if (r is SkinnedMeshRenderer smr)
-                {
-                    var srcMesh = smr.sharedMesh;
-                    if (srcMesh == null) continue;
-                    EnsurePackedMeshLoadedOnCpu(srcMesh);
-                    if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
-                    var drawMesh = smr.DrawGeometry(out var drawModel);
-                    if (drawMesh == null || drawMesh.m_Vertices == null || drawMesh.m_Vertices.Length == 0) continue;
-                    bool castShadows = smr.shadowCastingMode != ShadowCastingMode.Off;
-                    if (EnqueueMeshRendererDraws(
-                        smr, drawMesh, in drawModel, castShadows, smr.receiveShadows,
-                        Math.Max(1, drawMesh.m_SubMeshes.Count), usesCombined: false,
-                        smr.m_Materials, smr.sharedMaterial,
-                        cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq))
-                    {
-                        AccumulateShadowCasterBounds(smr.bounds, camPos, maxShadowDist, ref hasShadowBounds, ref shadowMin, ref shadowMax);
-                    }
-                }
-                else if (r is ParticleSystemRenderer psr)
-                {
-                    var mat = psr.sharedMaterial;
-                    if (psr.BuildDirectGeometry(cam, out var geom))
-                    {
-                        int queue = mat != null ? mat.renderQueue : 3000;
-                        float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, geom.Center);
-                        if (psr.sortingFudge != 0f)
-                            dist += cam.orthographic ? psr.sortingFudge : psr.sortingFudge * psr.sortingFudge;
-                        var entry = new DrawEntry
-                        {
-                            Kind = DrawEntryKind.Particle,
-                            ParticleGeom = geom,
-                            Material = mat,
-                            Model = Matrix4x4.identity,
-                            Color = Color.white,
-                            Queue = queue,
-                            SortingLayer = sortingLayer,
-                            SortingOrder = sortingOrder,
-                            Distance = dist,
-                            Sequence = seq++,
-                        };
-                        PopulateSortingGroups(psr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
-                        AddSortedEntry(in entry);
-                    }
-                    if (psr.BuildDirectTrailsGeometry(cam, out var trailGeom))
-                    {
-                        var trailMat = psr.trailMaterial ?? mat;
-                        int queue = trailMat != null ? trailMat.renderQueue : 3000;
-                        float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, trailGeom.Center);
-                        var entry = new DrawEntry
-                        {
-                            Kind = DrawEntryKind.Particle,
-                            ParticleGeom = trailGeom,
-                            Material = trailMat,
-                            Model = Matrix4x4.identity,
-                            Color = Color.white,
-                            Queue = queue,
-                            SortingLayer = sortingLayer,
-                            SortingOrder = sortingOrder,
-                            Distance = dist,
-                            Sequence = seq++,
-                        };
-                        PopulateSortingGroups(psr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
-                        AddSortedEntry(in entry);
-                    }
-                }
-                else if (r is LineRenderer lr)
-                {
-                    if (lr.BuildDirectStrip(cam, out var strip))
-                    {
-                        var mat = lr.sharedMaterial;
-                        int queue = mat != null ? mat.renderQueue : 3000;
-                        var entry = new DrawEntry
-                        {
-                            Kind = DrawEntryKind.LineStrip,
-                            Strip = strip,
-                            Material = mat,
-                            Model = Matrix4x4.identity,
-                            Color = Color.white,
-                            Queue = queue,
-                            SortingLayer = sortingLayer,
-                            SortingOrder = sortingOrder,
-                            Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, lr.transform.position),
-                            Sequence = seq++,
-                        };
-                        PopulateSortingGroups(lr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
-                        AddSortedEntry(in entry);
-                    }
-                }
-                else if (r is TrailRenderer tr)
-                {
-                    if (tr.StepAndBuildDirectStrip(cam, out var strip))
-                    {
-                        var mat = tr.sharedMaterial;
-                        int queue = mat != null ? mat.renderQueue : 3000;
-                        var entry = new DrawEntry
-                        {
-                            Kind = DrawEntryKind.LineStrip,
-                            Strip = strip,
-                            Material = mat,
-                            Model = Matrix4x4.identity,
-                            Color = Color.white,
-                            Queue = queue,
-                            SortingLayer = sortingLayer,
-                            SortingOrder = sortingOrder,
-                            Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, tr.transform.position),
-                            Sequence = seq++,
-                        };
-                        PopulateSortingGroups(tr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
-                        AddSortedEntry(in entry);
-                    }
-                }
+                unbound_ios_gfx_finish_frame();
             }
 
-            // Collect WorldSpace and ScreenSpaceCamera canvases belonging to this camera so they
-            // interleave cleanly with sprites, Spine skeletons, and VFX via SortingLayer & SortingOrder.
-            var allCanvases = CanvasSystem.AllCanvases;
-            for (int i = 0; i < allCanvases.Count; i++)
+            public void SortDrawKeys(
+                MobileDrawSortKey* keys,
+                int count,
+                uint* outOpaque,
+                out int opaqueCount,
+                uint* outTransparent,
+                out int transparentCount)
             {
-                var c = allCanvases[i];
-                if (c == null || c.m_Destroyed || !c.isActiveAndEnabled) continue;
-                if (!c.isRootCanvas && !c.m_OverrideSorting) continue;
-                var root = c.rootCanvas ?? c;
-                if (root.m_RenderMode == RenderMode.ScreenSpaceOverlay) continue;
-                if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera != cam) continue;
-                if ((mask & (1 << c.m_GameObject.m_Layer)) == 0) continue;
-                if (IsUnderDisabledCanvas(c)) continue;
-
-                var entry = new DrawEntry
-                {
-                    Kind = DrawEntryKind.Canvas,
-                    Canvas = c,
-                    Queue = 3000,
-                    SortingLayer = c.cachedSortingLayerValue,
-                    SortingOrder = c.sortingOrder,
-                    Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, c.transform.position),
-                    Sequence = seq++,
-                };
-                s_TransparentDraws.Add(entry);
+                int opq = 0, trn = 0;
+                unbound_ios_sort_draw_keys(keys, count, outOpaque, &opq, outTransparent, &trn);
+                opaqueCount = opq;
+                transparentCount = trn;
             }
 
-            if (s_OpaqueDraws.Count > 1) s_OpaqueDraws.Sort(s_CompareOpaque);
-            if (s_TransparentDraws.Count > 1) s_TransparentDraws.Sort(s_CompareTransparent);
-
-            // Submit per-pass 3D PBR scene lighting, ambient, fog, and directional shadow frustum.
-            BuildAndSubmitPassLighting(cam, mask, hasShadowBounds, shadowMin, shadowMax);
-
-            int drawCount = 0;
-            for (int i = 0; i < s_OpaqueDraws.Count; i++)
-                EmitDrawEntry(s_OpaqueDraws[i], in camViewProj, screenWidth, screenHeight, ref drawCount);
-            if (cam.clearFlags == CameraClearFlags.Skybox)
-                EmitCameraSkybox(cam, ref drawCount);
-            for (int i = 0; i < s_TransparentDraws.Count; i++)
-                EmitDrawEntry(s_TransparentDraws[i], in camViewProj, screenWidth, screenHeight, ref drawCount);
-
-            if (drawCount > 0)
+            public void SubmitPassLighting(in MobileSceneLightingInput input, MobileRawSceneLight* lights, int lightCount)
             {
-                fixed (IosDrawItem* ptr = s_DrawBuf)
-                    unbound_ios_gfx_submit_pass_draws(ptr, (uint)drawCount);
-            }
-            return drawCount;
-        }
-
-        static int SubmitOverlayPass(float w, float h, float* clearBuf, float* vpBuf, float* camPosBuf)
-        {
-            s_OverlayScratch.Clear();
-            var allCanvases = CanvasSystem.AllCanvases;
-            for (int i = 0; i < allCanvases.Count; i++)
-            {
-                var c = allCanvases[i];
-                if (c == null || c.m_Destroyed || !c.isActiveAndEnabled) continue;
-                if (!c.isRootCanvas && !c.m_OverrideSorting) continue;
-                var root = c.rootCanvas ?? c;
-                if (root.m_TargetDisplay != 0) continue;
-                bool isOverlayMode = root.m_RenderMode == RenderMode.ScreenSpaceOverlay
-                    || (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == null);
-                if (!isOverlayMode) continue;
-                if (IsUnderDisabledCanvas(c)) continue;
-                s_OverlayScratch.Add(c);
-            }
-            if (s_OverlayScratch.Count == 0)
-                return 0;
-
-            if (s_OverlayScratch.Count > 1)
-                s_OverlayScratch.Sort(s_CompareOverlayCanvases);
-
-            // Screen-space orthographic projection mapping Unity bottom-left [0..w] x [0..h] to NDC [-1..1].
-            Matrix4x4 ortho = default;
-            ortho.m00 = 2f / Math.Max(1f, w);
-            ortho.m03 = -1f;
-            ortho.m11 = 2f / Math.Max(1f, h);
-            ortho.m13 = -1f;
-            ortho.m22 = 0f;
-            ortho.m23 = 0.5f;
-            ortho.m33 = 1f;
-
-            clearBuf[0] = 0f; clearBuf[1] = 0f; clearBuf[2] = 0f; clearBuf[3] = 0f;
-            WriteMatrix(ortho, vpBuf);
-            camPosBuf[0] = w * 0.5f; camPosBuf[1] = h * 0.5f; camPosBuf[2] = -10f; camPosBuf[3] = 1f;
-            unbound_ios_gfx_begin_pass(ClearDepthOnly, clearBuf, vpBuf, camPosBuf);
-            unbound_ios_gfx_mark_pass_overlay();
-
-            int drawCount = 0;
-            for (int i = 0; i < s_OverlayScratch.Count; i++)
-                CollectCanvasDraws(s_OverlayScratch[i], isOverlay: true, in ortho, (int)w, (int)h, ref drawCount);
-
-            if (drawCount > 0)
-            {
-                fixed (IosDrawItem* ptr = s_DrawBuf)
-                    unbound_ios_gfx_submit_pass_draws(ptr, (uint)drawCount);
-            }
-            return drawCount;
-        }
-
-        static int CompareOverlayCanvases(Canvas a, Canvas b)
-        {
-            int c = a.sortingOrder.CompareTo(b.sortingOrder);
-            return c != 0 ? c : a.GetInstanceID().CompareTo(b.GetInstanceID());
-        }
-
-        static void AccumulateShadowCasterBounds(
-            Bounds b,
-            Vector3 camPos,
-            float maxDist,
-            ref bool hasBounds,
-            ref Vector3 min,
-            ref Vector3 max)
-        {
-            Vector3 bMin = b.min;
-            Vector3 bMax = b.max;
-            if (!float.IsFinite(bMin.x) || !float.IsFinite(bMax.x)) return;
-            float halfSpan = Math.Clamp(maxDist, 10f, 80f);
-            bMin.x = Math.Clamp(bMin.x, camPos.x - halfSpan, camPos.x + halfSpan);
-            bMin.y = Math.Clamp(bMin.y, camPos.y - halfSpan, camPos.y + halfSpan);
-            bMin.z = Math.Clamp(bMin.z, camPos.z - halfSpan, camPos.z + halfSpan);
-            bMax.x = Math.Clamp(bMax.x, camPos.x - halfSpan, camPos.x + halfSpan);
-            bMax.y = Math.Clamp(bMax.y, camPos.y - halfSpan, camPos.y + halfSpan);
-            bMax.z = Math.Clamp(bMax.z, camPos.z - halfSpan, camPos.z + halfSpan);
-            if (!hasBounds)
-            {
-                min = bMin;
-                max = bMax;
-                hasBounds = true;
-            }
-            else
-            {
-                if (bMin.x < min.x) min.x = bMin.x;
-                if (bMin.y < min.y) min.y = bMin.y;
-                if (bMin.z < min.z) min.z = bMin.z;
-                if (bMax.x > max.x) max.x = bMax.x;
-                if (bMax.y > max.y) max.y = bMax.y;
-                if (bMax.z > max.z) max.z = bMax.z;
-            }
-        }
-
-        static bool CanMaterialCastShadows(Material mat, int queue)
-        {
-            if (queue > 2500) return false;
-            PackedMaterialInfo meta = null;
-            if (mat != null) s_MaterialMetaByInstanceId.TryGetValue(mat.GetInstanceID(), out meta);
-            var shader = mat?.shader;
-            string shaderName = shader != null ? (shader.name ?? "") : (meta?.ShaderName ?? "");
-            var ps = shader != null ? shader.m_PassState : default;
-
-            // Mirror ResolveMaterialAndState: TMP/font/premultiplied shaders stay on the 2D uber
-            // pipeline and never set StateCastShadows, so exclude them from shadow caster bounds.
-            if (mat != null
-                && shaderName.IndexOf("Sprite", StringComparison.OrdinalIgnoreCase) < 0
-                && shaderName.IndexOf("Bitmap", StringComparison.OrdinalIgnoreCase) < 0
-                && (shaderName.IndexOf("TextMeshPro", StringComparison.OrdinalIgnoreCase) >= 0
-                    || shaderName.IndexOf("Distance Field", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (mat.HasProperty("_FaceDilate") && mat.HasProperty("_FaceColor"))))
-            {
-                return false;
+                MobileSceneLightingInput copy = input;
+                unbound_ios_build_and_set_pass_lighting(&copy, lights, lightCount);
             }
 
-            bool metaAlphaFallback = meta != null && (meta.AlphaBlend || meta.ShaderKind == "sprite");
-            ulong blendMode = ShaderLab.ResolveMobileBlendMode(
-                shaderName, ps, mat, queue: 2000, isCanvas: false, isParticleOrTrail: false, metaAlphaFallback);
-            if (blendMode == BlendPremul || blendMode == BlendPremulAdditive)
-                return false;
+            public void PrepareMeshForCpu(Mesh mesh) => EnsurePackedMeshLoadedOnCpu(mesh);
 
-            if (ShaderLab.IsLit3DShader(shaderName, ps, isCanvas: false))
-                return true;
-            return !ps.Parsed && !ps.LightingOff && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend;
-        }
+            public bool IsPackedMesh(Mesh mesh) => s_PackedMeshPathsByInstanceId.ContainsKey(mesh.GetInstanceID());
 
-        static void BuildAndSubmitPassLighting(
-            Camera cam,
-            int camMask,
-            bool hasShadowBounds,
-            Vector3 shadowMin,
-            Vector3 shadowMax)
-        {
-            IosSceneLighting lighting = default;
-            Vector3 camPos = cam.transform.position;
-            lighting.CamX = camPos.x;
-            lighting.CamY = camPos.y;
-            lighting.CamZ = camPos.z;
-            lighting.CamW = 1f;
+            public MobilePackedMaterialMeta GetPackedMaterialMeta(Material mat) =>
+                mat != null && s_MaterialMetaByInstanceId.TryGetValue(mat.GetInstanceID(), out var meta) ? meta : null;
 
-            // 1. Ambient lighting from RenderSettings (converted to linear space).
-            float ambIntensity = Math.Max(RenderSettings.ambientIntensity, 0f);
-            AmbientMode ambMode = RenderSettings.ambientMode;
-            Color skyLin = RenderSettings.ambientSkyColor.linear;
-            Color eqLin = RenderSettings.ambientEquatorColor.linear;
-            Color gndLin = RenderSettings.ambientGroundColor.linear;
-            if (ambMode == AmbientMode.Flat)
+            public int EmitSprite(SpriteRenderer sr, Material mat, in MobileMaterialResolution resolved)
             {
-                lighting.AmbSkyR = skyLin.r;
-                lighting.AmbSkyG = skyLin.g;
-                lighting.AmbSkyB = skyLin.b;
-                lighting.AmbMode = 0f;
-                lighting.AmbEqR = skyLin.r;
-                lighting.AmbEqG = skyLin.g;
-                lighting.AmbEqB = skyLin.b;
-                lighting.AmbGndR = skyLin.r;
-                lighting.AmbGndG = skyLin.g;
-                lighting.AmbGndB = skyLin.b;
-            }
-            else if (ambMode == AmbientMode.Trilight)
-            {
-                lighting.AmbSkyR = skyLin.r;
-                lighting.AmbSkyG = skyLin.g;
-                lighting.AmbSkyB = skyLin.b;
-                lighting.AmbMode = 1f;
-                lighting.AmbEqR = eqLin.r;
-                lighting.AmbEqG = eqLin.g;
-                lighting.AmbEqB = eqLin.b;
-                lighting.AmbGndR = gndLin.r;
-                lighting.AmbGndG = gndLin.g;
-                lighting.AmbGndB = gndLin.b;
-            }
-            else
-            {
-                lighting.AmbSkyR = skyLin.r * ambIntensity;
-                lighting.AmbSkyG = skyLin.g * ambIntensity;
-                lighting.AmbSkyB = skyLin.b * ambIntensity;
-                lighting.AmbMode = 2f;
-                lighting.AmbEqR = eqLin.r * ambIntensity;
-                lighting.AmbEqG = eqLin.g * ambIntensity;
-                lighting.AmbEqB = eqLin.b * ambIntensity;
-                lighting.AmbGndR = gndLin.r * ambIntensity;
-                lighting.AmbGndG = gndLin.g * ambIntensity;
-                lighting.AmbGndB = gndLin.b * ambIntensity;
+                var sp = sr.sprite;
+                if (sp == null || sp.texture == null) return 0;
+                EnsureSpriteQuadMesh();
+
+                var tex = sp.texture;
+                float ppu = Math.Max(1f, sp.pixelsPerUnit);
+                float wUnits = sp.rect.width / ppu;
+                float hUnits = sp.rect.height / ppu;
+                float pivX = sp.rect.width > 0f ? sp.pivot.x / sp.rect.width : 0.5f;
+                float pivY = sp.rect.height > 0f ? sp.pivot.y / sp.rect.height : 0.5f;
+                float offsetX = (0.5f - pivX) * wUnits;
+                float offsetY = (0.5f - pivY) * hUnits;
+
+                var local = Matrix4x4.TRS(
+                    new Vector3(offsetX, offsetY, 0f),
+                    Quaternion.identity,
+                    new Vector3(sr.flipX ? -wUnits : wUnits, sr.flipY ? -hUnits : hUnits, 1f));
+                var model = sr.transform.localToWorldMatrix * local;
+
+                uint texId = resolved.Texture != null ? EnsureTextureUploaded(resolved.Texture) : 0u;
+                float tw = Math.Max(1f, tex.width);
+                float th = Math.Max(1f, tex.height);
+                EnsureDrawCapacity(s_PassDrawCount + 1);
+                ref var item = ref s_DrawBuf[s_PassDrawCount++];
+                WriteDrawItem(
+                    ref item, in model, resolved.Tint, resolved.OutlineOrEmission,
+                    new Vector4(sp.rect.width / tw, sp.rect.height / th, sp.rect.x / tw, sp.rect.y / th),
+                    resolved.Mode, resolved.ModeParams, s_SpriteQuadMeshId, texId,
+                    resolved.StateFlags & ~(3UL << MobileDrawState.StateCullModeShift),
+                    hasClip: false, 0f, 0f, 0f, 0f);
+                return 1;
             }
 
-            // 2. Primary directional light (RenderSettings.sun else brightest enabled directional light)
-            //    plus up to 4 closest enabled point/spot lights (zero allocations).
-            Light primaryDir = null;
-            float bestDirIntensity = -1f;
-            var sun = RenderSettings.sun;
-            if (sun != null && sun.isActiveAndEnabled && sun.type == LightType.Directional
-                && !sun.IsFullyBaked && (sun.cullingMask & camMask) != 0)
+            public int EmitMeshSubmesh(
+                Mesh mesh,
+                int subMeshIndex,
+                Material mat,
+                Texture overrideTexture,
+                Color color,
+                in Matrix4x4 model,
+                int queue,
+                bool isDynamic,
+                bool castShadows,
+                bool receiveShadows,
+                in MobileMaterialResolution resolved)
             {
-                primaryDir = sun;
-            }
+                uint meshId = EnsureMeshUploaded(mesh, subMeshIndex);
+                if (meshId == 0) return 0;
+                uint texId = resolved.Texture != null ? EnsureTextureUploaded(resolved.Texture) : 0u;
 
-            int localCount = 0;
-            for (int i = 0; i < 4; i++)
-            {
-                s_LocalLightScratch[i] = null;
-                s_LocalLightDistScratch[i] = float.PositiveInfinity;
-            }
-
-            var enabledLights = Light.s_Enabled;
-            Vector3 focusPos = camPos + cam.transform.forward * 8f;
-            for (int i = 0; i < enabledLights.Count; i++)
-            {
-                var l = enabledLights[i];
-                if (l == null || !l.isActiveAndEnabled || l.IsFullyBaked || l.intensity <= 0.0001f) continue;
-                if ((l.cullingMask & camMask) == 0) continue;
-
-                if (l.type == LightType.Directional)
-                {
-                    if (primaryDir == null && l.intensity > bestDirIntensity)
-                    {
-                        bestDirIntensity = l.intensity;
-                        primaryDir = l;
-                    }
-                }
-                else if (l.type is LightType.Point or LightType.Spot)
-                {
-                    if (l.range <= 0.001f) continue;
-                    float sqrDist = (l.transform.position - focusPos).sqrMagnitude;
-                    int insertAt = -1;
-                    int limit = Math.Min(localCount + 1, 4);
-                    for (int slot = 0; slot < limit; slot++)
-                    {
-                        if (sqrDist < s_LocalLightDistScratch[slot])
-                        {
-                            insertAt = slot;
-                            break;
-                        }
-                    }
-                    if (insertAt >= 0)
-                    {
-                        for (int shift = Math.Min(localCount, 3); shift > insertAt; shift--)
-                        {
-                            s_LocalLightScratch[shift] = s_LocalLightScratch[shift - 1];
-                            s_LocalLightDistScratch[shift] = s_LocalLightDistScratch[shift - 1];
-                        }
-                        s_LocalLightScratch[insertAt] = l;
-                        s_LocalLightDistScratch[insertAt] = sqrDist;
-                        if (localCount < 4) localCount++;
-                    }
-                }
-            }
-
-            Matrix4x4 shadowVp = Matrix4x4.identity;
-            if (primaryDir != null)
-            {
-                Vector3 toLight = -primaryDir.transform.forward;
-                float len = toLight.magnitude;
-                toLight = len > 1e-5f ? (toLight / len) : new Vector3(0.45f, 0.80f, 0.40f).normalized;
-                Color dirCol = primaryDir.FinalColor(linear: true);
-                lighting.DirX = toLight.x;
-                lighting.DirY = toLight.y;
-                lighting.DirZ = toLight.z;
-                lighting.DirEnabled = 1f;
-                lighting.DirColR = dirCol.r;
-                lighting.DirColG = dirCol.g;
-                lighting.DirColB = dirCol.b;
-
-                bool wantShadows = primaryDir.shadows != LightShadows.None
-                    && primaryDir.shadowStrength > 0.001f
-                    && hasShadowBounds;
-                if (wantShadows)
-                {
-                    lighting.ShadowStrength = Math.Clamp(primaryDir.shadowStrength, 0f, 1f);
-                    lighting.ShadowBias = Math.Clamp(primaryDir.shadowBias * 0.04f, 0.0005f, 0.01f);
-                    lighting.ShadowNormalBias = Math.Clamp(primaryDir.shadowNormalBias * 0.08f, 0.0f, 0.25f);
-                    lighting.ShadowInvSize = 1f / 2048f;
-                    lighting.ShadowsEnabled = 1f;
-                    shadowVp = BuildDirectionalShadowMatrix(toLight, shadowMin, shadowMax);
-                }
-            }
-            WriteMatrix(in shadowVp, lighting.ShadowVp);
-
-            lighting.LocalLightCount = localCount;
-            for (int i = 0; i < localCount; i++)
-            {
-                var l = s_LocalLightScratch[i];
-                Vector3 pos = l.transform.position;
-                Color col = l.FinalColor(linear: true);
-                Vector3 fwd = l.transform.forward;
-                float fwdLen = fwd.magnitude;
-                fwd = fwdLen > 1e-5f ? (fwd / fwdLen) : Vector3.forward;
-                float outerHalfRad = Math.Clamp(l.spotAngle * 0.5f, 1f, 89f) * Mathf.Deg2Rad;
-                float innerDeg = l.innerSpotAngle > 0f && l.innerSpotAngle < l.spotAngle
-                    ? l.innerSpotAngle
-                    : l.spotAngle * 0.7f;
-                float innerHalfRad = Math.Clamp(innerDeg * 0.5f, 0.5f, outerHalfRad * Mathf.Rad2Deg - 0.1f) * Mathf.Deg2Rad;
-
-                var ll = new IosLocalLight
-                {
-                    PosX = pos.x,
-                    PosY = pos.y,
-                    PosZ = pos.z,
-                    Range = l.range,
-                    ColR = col.r,
-                    ColG = col.g,
-                    ColB = col.b,
-                    LightType = l.type == LightType.Spot ? 1f : 0f,
-                    DirX = fwd.x,
-                    DirY = fwd.y,
-                    DirZ = fwd.z,
-                    CosOuter = MathF.Cos(outerHalfRad),
-                };
-                float cosInner = MathF.Cos(innerHalfRad);
-                switch (i)
-                {
-                    case 0: lighting.Local0 = ll; lighting.SpotInner0 = cosInner; break;
-                    case 1: lighting.Local1 = ll; lighting.SpotInner1 = cosInner; break;
-                    case 2: lighting.Local2 = ll; lighting.SpotInner2 = cosInner; break;
-                    case 3: lighting.Local3 = ll; lighting.SpotInner3 = cosInner; break;
-                }
-            }
-
-            // 3. Distance fog (Unity RenderSettings.fog).
-            if (RenderSettings.fog)
-            {
-                Color fogLin = RenderSettings.fogColor.linear;
-                lighting.FogR = fogLin.r;
-                lighting.FogG = fogLin.g;
-                lighting.FogB = fogLin.b;
-                lighting.FogMode = RenderSettings.fogMode switch
-                {
-                    FogMode.Linear => 1f,
-                    FogMode.Exponential => 2f,
-                    _ => 3f,
-                };
-                lighting.FogStart = RenderSettings.fogStartDistance;
-                lighting.FogEnd = RenderSettings.fogEndDistance;
-                lighting.FogDensity = RenderSettings.fogDensity;
-            }
-
-            unbound_ios_gfx_set_pass_lighting(&lighting);
-        }
-
-        /// <summary>Builds a tightly-fitted column-major orthographic shadow view-projection matrix
-        /// (clip Z in [0, 1]) enclosing the shadow-casting world AABB along <paramref name="dirToLight"/>.</summary>
-        static Matrix4x4 BuildDirectionalShadowMatrix(Vector3 dirToLight, Vector3 boundsMin, Vector3 boundsMax)
-        {
-            Vector3 center = (boundsMin + boundsMax) * 0.5f;
-            Vector3 extents = (boundsMax - boundsMin) * 0.5f;
-            float radius = MathF.Max(extents.magnitude, 2f);
-
-            Vector3 up = MathF.Abs(dirToLight.y) > 0.95f ? Vector3.forward : Vector3.up;
-            Vector3 right = Vector3.Cross(up, dirToLight).normalized;
-            Vector3 orthoUp = Vector3.Cross(dirToLight, right).normalized;
-
-            Vector3 eye = center + dirToLight * (radius + 10f);
-            Matrix4x4 view = new Matrix4x4();
-            view.m00 = right.x; view.m01 = right.y; view.m02 = right.z; view.m03 = -Vector3.Dot(right, eye);
-            view.m10 = orthoUp.x; view.m11 = orthoUp.y; view.m12 = orthoUp.z; view.m13 = -Vector3.Dot(orthoUp, eye);
-            view.m20 = dirToLight.x; view.m21 = dirToLight.y; view.m22 = dirToLight.z; view.m23 = -Vector3.Dot(dirToLight, eye);
-            view.m33 = 1f;
-
-            float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
-            float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
-            float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
-            for (int cx = 0; cx < 2; cx++)
-            {
-                float px = cx == 0 ? boundsMin.x : boundsMax.x;
-                for (int cy = 0; cy < 2; cy++)
-                {
-                    float py = cy == 0 ? boundsMin.y : boundsMax.y;
-                    for (int cz = 0; cz < 2; cz++)
-                    {
-                        float pz = cz == 0 ? boundsMin.z : boundsMax.z;
-                        Vector3 lp = view.MultiplyPoint3x4(new Vector3(px, py, pz));
-                        if (lp.x < minX) minX = lp.x;
-                        if (lp.x > maxX) maxX = lp.x;
-                        if (lp.y < minY) minY = lp.y;
-                        if (lp.y > maxY) maxY = lp.y;
-                        if (lp.z < minZ) minZ = lp.z;
-                        if (lp.z > maxZ) maxZ = lp.z;
-                    }
-                }
-            }
-
-            float pad = MathF.Max(1.0f, radius * 0.08f);
-            minX -= pad; maxX += pad;
-            minY -= pad; maxY += pad;
-            float near = MathF.Max(0.1f, -maxZ - pad * 4f);
-            float far = MathF.Max(near + 1f, -minZ + pad * 2f);
-
-            Matrix4x4 proj = new Matrix4x4();
-            float invW = 1f / MathF.Max(maxX - minX, 0.01f);
-            float invH = 1f / MathF.Max(maxY - minY, 0.01f);
-            float invD = 1f / (near - far);
-            proj.m00 = 2f * invW;
-            proj.m03 = -(maxX + minX) * invW;
-            proj.m11 = 2f * invH;
-            proj.m13 = -(maxY + minY) * invH;
-            proj.m22 = invD;
-            proj.m23 = near * invD;
-            proj.m33 = 1f;
-
-            return proj * view;
-        }
-
-        static bool EnqueueMeshRendererDraws(
-            Renderer renderer,
-            Mesh mesh,
-            in Matrix4x4 model,
-            bool castShadows,
-            bool receiveShadows,
-            int localSubCount,
-            bool usesCombined,
-            Material[] mats,
-            Material fallbackMat,
-            Camera cam,
-            Vector3 camPos,
-            Vector3 camForward,
-            TransparencySortMode sortMode,
-            Vector3 sortAxis,
-            int sortingLayer,
-            int sortingOrder,
-            ref int seq)
-        {
-            int iid = mesh.GetInstanceID();
-            bool isPacked = s_PackedMeshPathsByInstanceId.ContainsKey(iid);
-            int subCount = isPacked ? 1 : Math.Max(1, localSubCount);
-            float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, renderer.transform.position);
-            int matLen = mats != null ? mats.Length : 0;
-            bool anyShadowCaster = false;
-
-            for (int localSub = 0; localSub < subCount; localSub++)
-            {
-                int sub = isPacked ? 0 : renderer.ResolveSubmeshIndex(mesh, localSub, usesCombined);
-                if (!isPacked)
-                {
-                    if (sub >= mesh.m_SubMeshes.Count) continue;
-                    var indices = mesh.m_SubMeshes[sub]?.Indices;
-                    if (indices == null || indices.Length < 3) continue;
-                }
-                var mat = (matLen > 0 && localSub < matLen && mats[localSub] != null) ? mats[localSub] : (matLen > 0 ? mats[matLen - 1] : fallbackMat);
-                int queue = mat != null ? mat.renderQueue : 2000;
-                bool subCastShadows = castShadows && CanMaterialCastShadows(mat, queue);
-                if (subCastShadows) anyShadowCaster = true;
-                var entry = new DrawEntry
-                {
-                    Kind = DrawEntryKind.MeshSubmesh,
-                    Mesh = mesh,
-                    Submesh = sub,
-                    CastShadows = subCastShadows,
-                    ReceiveShadows = receiveShadows,
-                    Material = mat,
-                    Model = model,
-                    Color = Color.white,
-                    Queue = queue,
-                    SortingLayer = sortingLayer,
-                    SortingOrder = sortingOrder,
-                    Distance = dist,
-                    Sequence = seq++,
-                };
-                PopulateSortingGroups(renderer, cam, camPos, camForward, sortMode, sortAxis, ref entry);
-                AddSortedEntry(in entry);
-            }
-            return anyShadowCaster;
-        }
-
-        static void AddSortedEntry(in DrawEntry entry)
-        {
-            if (entry.Queue <= 2500)
-                s_OpaqueDraws.Add(entry);
-            else
-                s_TransparentDraws.Add(entry);
-        }
-
-        static int CompareOpaqueDraws(DrawEntry a, DrawEntry b)
-        {
-            int c = a.Queue.CompareTo(b.Queue);
-            if (c != 0) return c;
-            c = a.Distance.CompareTo(b.Distance);
-            if (c != 0) return c;
-            return a.Sequence.CompareTo(b.Sequence);
-        }
-
-        static int CompareTransparentDraws(DrawEntry a, DrawEntry b)
-        {
-            for (int level = 0; ; level++)
-            {
-                bool groupA = level < a.GroupDepth;
-                bool groupB = level < b.GroupDepth;
-                var gA = level == 0 ? a.Group0 : a.Group1;
-                var gB = level == 0 ? b.Group0 : b.Group1;
-                if (groupA && groupB && gA.Id == gB.Id) continue;
-
-                int layerA = groupA ? gA.SortingLayer : a.SortingLayer;
-                int layerB = groupB ? gB.SortingLayer : b.SortingLayer;
-                int c = layerA.CompareTo(layerB);
-                if (c != 0) return c;
-
-                int orderA = groupA ? gA.SortingOrder : a.SortingOrder;
-                int orderB = groupB ? gB.SortingOrder : b.SortingOrder;
-                c = orderA.CompareTo(orderB);
-                if (c != 0) return c;
-
-                float distA = groupA ? gA.Distance : a.Distance;
-                float distB = groupB ? gB.Distance : b.Distance;
-                c = distB.CompareTo(distA); // Back-to-front
-                if (c != 0) return c;
-
-                if (groupA && groupB && gA.Id != gB.Id)
-                    return gA.Id.CompareTo(gB.Id);
-
-                break;
-            }
-            int qc = a.Queue.CompareTo(b.Queue);
-            if (qc != 0) return qc;
-            return a.Sequence.CompareTo(b.Sequence);
-        }
-
-        static void EmitDrawEntry(
-            in DrawEntry entry,
-            in Matrix4x4 camViewProj,
-            int screenWidth,
-            int screenHeight,
-            ref int drawCount)
-        {
-            switch (entry.Kind)
-            {
-                case DrawEntryKind.Sprite:
-                    EmitSpriteDraw(entry.Sprite, entry.Material, ref drawCount);
-                    break;
-                case DrawEntryKind.MeshSubmesh:
-                    EmitMeshSubmeshDraw(entry, ref drawCount);
-                    break;
-                case DrawEntryKind.Particle:
-                    EmitParticleDraw(entry.ParticleGeom, entry.Material, ref drawCount);
-                    break;
-                case DrawEntryKind.LineStrip:
-                    EmitLineStripDraw(entry.Strip, entry.Material, ref drawCount);
-                    break;
-                case DrawEntryKind.Canvas:
-                    CollectCanvasDraws(entry.Canvas, isOverlay: false, in camViewProj, screenWidth, screenHeight, ref drawCount);
-                    break;
-            }
-        }
-
-        static void EmitSpriteDraw(SpriteRenderer sr, Material mat, ref int drawCount)
-        {
-            var sp = sr.sprite;
-            if (sp == null || sp.texture == null) return;
-            EnsureSpriteQuadMesh();
-
-            var tex = sp.texture;
-            float ppu = Math.Max(1f, sp.pixelsPerUnit);
-            float wUnits = sp.rect.width / ppu;
-            float hUnits = sp.rect.height / ppu;
-            float pivX = sp.rect.width > 0f ? sp.pivot.x / sp.rect.width : 0.5f;
-            float pivY = sp.rect.height > 0f ? sp.pivot.y / sp.rect.height : 0.5f;
-            float offsetX = (0.5f - pivX) * wUnits;
-            float offsetY = (0.5f - pivY) * hUnits;
-
-            var local = Matrix4x4.TRS(
-                new Vector3(offsetX, offsetY, 0f),
-                Quaternion.identity,
-                new Vector3(sr.flipX ? -wUnits : wUnits, sr.flipY ? -hUnits : hUnits, 1f));
-            var model = sr.transform.localToWorldMatrix * local;
-
-            ResolveMaterialAndState(
-                mat,
-                tex,
-                sr.color,
-                isOverlay: false,
-                isCanvas: false,
-                defaultQueue: 3000,
-                allowLit3D: false,
-                out uint texId,
-                out uint mode,
-                out ulong stateFlags,
-                out Color tint,
-                out Color outOrEmis,
-                out Vector4 modeParams);
-
-            float tw = Math.Max(1f, tex.width);
-            float th = Math.Max(1f, tex.height);
-            EnsureDrawCapacity(drawCount + 1);
-            ref var item = ref s_DrawBuf[drawCount++];
-            WriteDrawItem(
-                ref item,
-                in model,
-                tint,
-                outOrEmis,
-                new Vector4(sp.rect.width / tw, sp.rect.height / th, sp.rect.x / tw, sp.rect.y / th),
-                mode,
-                modeParams,
-                s_SpriteQuadMeshId,
-                texId,
-                stateFlags | StateDoubleSided,
-                hasClip: false,
-                0f, 0f, 0f, 0f);
-        }
-
-        static void EmitMeshSubmeshDraw(in DrawEntry entry, ref int drawCount)
-        {
-            var mesh = entry.Mesh;
-            int subIdx = entry.Submesh;
-            var mat = entry.Material;
-            uint meshId = EnsureMeshUploaded(mesh, subIdx);
-            if (meshId == 0) return;
-
-            ResolveMaterialAndState(
-                mat,
-                overrideTex: null,
-                Color.white,
-                isOverlay: false,
-                isCanvas: false,
-                defaultQueue: 2000,
-                allowLit3D: true,
-                out uint texId,
-                out uint mode,
-                out ulong stateFlags,
-                out Color tint,
-                out Color outOrEmis,
-                out Vector4 modeParams);
-
-            uint bumpTexId = 0;
-            Vector4 pbrExtra = Vector4.zero;
-            if (mode == DrawModeLit3D)
-            {
-                PackedMaterialInfo meta = null;
-                if (mat != null) s_MaterialMetaByInstanceId.TryGetValue(mat.GetInstanceID(), out meta);
-                string shaderName = mat?.shader != null ? (mat.shader.name ?? "") : (meta?.ShaderName ?? "");
-                bool isLegacyBlinn = ShaderLab.IsLegacyBlinnPhongShader(shaderName);
-
-                float metallic = meta?.Metallic ?? 0f;
-                float smoothness = meta?.Smoothness ?? 0.5f;
-                float normalScale = meta?.BumpScale ?? 1f;
-                float alphaCutoff = 0f;
-
+                Vector4 st = new Vector4(1f, 1f, 0f, 0f);
                 if (mat != null)
                 {
-                    if (TryGetMaterialFloat(mat, s_PropMetallic, out float mVal))
-                        metallic = Math.Clamp(mVal, 0f, 1f);
-                    if (TryGetMaterialFloat(mat, s_PropSmoothness, out float sVal))
-                        smoothness = Math.Clamp(sVal, 0f, 1f);
-                    else if (TryGetMaterialFloat(mat, s_PropGlossiness, out float gVal))
-                        smoothness = Math.Clamp(gVal, 0f, 1f);
-                    else if (TryGetMaterialFloat(mat, s_PropShininess, out float shVal))
-                        smoothness = Math.Clamp(shVal, 0.05f, 1f);
-
-                    var bumpTex = TryGetMaterialTexture(mat, s_PropBumpMap) as Texture2D;
-                    if (bumpTex != null)
-                    {
-                        bumpTexId = EnsureTextureUploaded(bumpTex);
-                        if (TryGetMaterialFloat(mat, s_PropBumpScale, out float bs))
-                            normalScale = bs;
-                    }
-
-                    // Gate emission strictly on _EMISSION keyword so non-emissive Standard materials do not glow.
-                    outOrEmis = Color.clear;
-                    if (mat.IsKeywordEnabled("_EMISSION") && TryGetMaterialColor(mat, s_PropEmissionColor, out Color em))
-                    {
-                        if (em.r > 0.001f || em.g > 0.001f || em.b > 0.001f)
-                        {
-                            Color emLin = em.maxColorComponent > 1f ? em : em.linear;
-                            outOrEmis = new Color(emLin.r, emLin.g, emLin.b, 1f);
-                        }
-                    }
-
-                    bool isCutout = (entry.Queue >= 2400 && entry.Queue < 2600)
-                        || mat.IsKeywordEnabled("_ALPHATEST_ON")
-                        || (meta != null && meta.AlphaTest);
-                    if (isCutout)
-                    {
-                        if (TryGetMaterialFloat(mat, s_PropCutoff, out float cVal))
-                            alphaCutoff = Math.Clamp(cVal, 0.001f, 0.999f);
-                        else if (meta != null && meta.Cutoff > 0f)
-                            alphaCutoff = Math.Clamp(meta.Cutoff, 0.001f, 0.999f);
-                        else
-                            alphaCutoff = 0.5f;
-                    }
+                    var sc = mat.mainTextureScale;
+                    var of = mat.mainTextureOffset;
+                    st = new Vector4(sc.x != 0f ? sc.x : 1f, sc.y != 0f ? sc.y : 1f, of.x, of.y);
                 }
-                else if (meta != null && meta.AlphaTest)
+
+                ulong stateFlags = resolved.StateFlags;
+                Color outOrEmis = resolved.OutlineOrEmission;
+                Vector4 modeParams = resolved.ModeParams;
+                uint bumpTexId = 0;
+                Vector4 pbrExtra = Vector4.zero;
+
+                if (resolved.Mode == MobileDrawState.DrawModeLit3D)
                 {
-                    alphaCutoff = meta.Cutoff > 0f ? Math.Clamp(meta.Cutoff, 0.001f, 0.999f) : 0.5f;
+                    MobileMaterialResolver.ResolveLit3DPbr(mat, GetPackedMaterialMeta(mat), queue, out var pbr);
+                    if (pbr.BumpMap != null)
+                        bumpTexId = EnsureTextureUploaded(pbr.BumpMap);
+                    outOrEmis = pbr.EmissionEnabled ? pbr.EmissionLinear : Color.clear;
+                    modeParams = new Vector4(pbr.Metallic, pbr.Smoothness, pbr.NormalScale, 0f);
+                    pbrExtra = new Vector4(
+                        receiveShadows ? 1f : 0f,
+                        bumpTexId != 0 ? 1f : 0f,
+                        pbr.AlphaCutoff,
+                        pbr.IsLegacyBlinn ? 1f : 0f);
+                    stateFlags |= MobileDrawState.StateLit3DPipeline;
+                    if (castShadows && queue <= 2500)
+                        stateFlags |= MobileDrawState.StateCastShadows;
+                    if (receiveShadows)
+                        stateFlags |= MobileDrawState.StateReceiveShadows;
                 }
 
-                modeParams = new Vector4(0f, metallic, smoothness, normalScale);
-                pbrExtra = new Vector4(
-                    entry.ReceiveShadows ? 1f : 0f,
-                    bumpTexId != 0 ? 1f : 0f,
-                    alphaCutoff,
-                    isLegacyBlinn ? 1f : 0f);
+                EnsureDrawCapacity(s_PassDrawCount + 1);
+                ref var item = ref s_DrawBuf[s_PassDrawCount++];
+                WriteDrawItem(
+                    ref item, in model, resolved.Tint, outOrEmis, st,
+                    resolved.Mode, modeParams, meshId, texId, stateFlags,
+                    hasClip: false, 0f, 0f, 0f, 0f, bumpTexId, pbrExtra);
 
-                stateFlags |= StateLit3DPipeline;
-                if (entry.CastShadows && entry.Queue <= 2500)
-                    stateFlags |= StateCastShadows;
-                if (entry.ReceiveShadows)
-                    stateFlags |= StateReceiveShadows;
+                int iid = mesh.GetInstanceID();
+                if (mesh.m_Dirty && !s_PackedMeshPathsByInstanceId.ContainsKey(iid))
+                    s_DirtyMeshesThisFrame.Add(mesh);
+                return 1;
             }
 
-            Vector4 st = new Vector4(1f, 1f, 0f, 0f);
-            if (mat != null)
+            public int EmitParticleGeometry(ParticleSystemRenderer.Geometry geom, Material mat, in MobileMaterialResolution resolved)
             {
-                var sc = mat.mainTextureScale;
-                var of = mat.mainTextureOffset;
-                st = new Vector4(sc.x != 0f ? sc.x : 1f, sc.y != 0f ? sc.y : 1f, of.x, of.y);
+                uint meshId = UploadDynamicParticleGeometry(geom);
+                if (meshId == 0) return 0;
+                uint texId = resolved.Texture != null ? EnsureTextureUploaded(resolved.Texture) : 0u;
+                var identity = Matrix4x4.identity;
+                EnsureDrawCapacity(s_PassDrawCount + 1);
+                ref var item = ref s_DrawBuf[s_PassDrawCount++];
+                WriteDrawItem(
+                    ref item, in identity, resolved.Tint, resolved.OutlineOrEmission,
+                    new Vector4(1f, 1f, 0f, 0f), resolved.Mode, resolved.ModeParams, meshId, texId,
+                    resolved.StateFlags & ~(3UL << MobileDrawState.StateCullModeShift),
+                    hasClip: false, 0f, 0f, 0f, 0f);
+                return 1;
             }
 
-            EnsureDrawCapacity(drawCount + 1);
-            ref var item = ref s_DrawBuf[drawCount++];
-            WriteDrawItem(
-                ref item,
-                in entry.Model,
-                tint,
-                outOrEmis,
-                st,
-                mode,
-                modeParams,
-                meshId,
-                texId,
-                stateFlags,
-                hasClip: false,
-                0f, 0f, 0f, 0f,
-                bumpTexId,
-                pbrExtra);
+            public int EmitLineStrip(LineStrip strip, Material mat, in MobileMaterialResolution resolved)
+            {
+                uint meshId = UploadDynamicLineStrip(strip);
+                if (meshId == 0) return 0;
+                uint texId = resolved.Texture != null ? EnsureTextureUploaded(resolved.Texture) : 0u;
+                var identity = Matrix4x4.identity;
+                EnsureDrawCapacity(s_PassDrawCount + 1);
+                ref var item = ref s_DrawBuf[s_PassDrawCount++];
+                WriteDrawItem(
+                    ref item, in identity, resolved.Tint, resolved.OutlineOrEmission,
+                    new Vector4(1f, 1f, 0f, 0f), resolved.Mode, resolved.ModeParams, meshId, texId,
+                    resolved.StateFlags & ~(3UL << MobileDrawState.StateCullModeShift),
+                    hasClip: false, 0f, 0f, 0f, 0f);
+                return 1;
+            }
 
-            int iid = mesh.GetInstanceID();
-            if (mesh.m_Dirty && !s_PackedMeshPathsByInstanceId.ContainsKey(iid))
-                s_DirtyMeshesThisFrame.Add(mesh);
+            public int EmitSkybox(in ShaderLab.MobileSkyboxParams sky)
+            {
+                EnsureSkyboxMeshesUploaded();
+                var scaleVec = new Vector3(sky.CubeScale, sky.CubeScale, sky.CubeScale);
+
+                if (sky.Kind == MobileSkyboxKind.Procedural)
+                {
+                    var model = Matrix4x4.TRS(sky.CameraPos, Quaternion.identity, scaleVec);
+                    EnsureDrawCapacity(s_PassDrawCount + 1);
+                    ref var item = ref s_DrawBuf[s_PassDrawCount++];
+                    WriteDrawItem(
+                        ref item, in model,
+                        new Color(sky.SkyTint.r, sky.SkyTint.g, sky.SkyTint.b, sky.Exposure),
+                        new Color(sky.GroundColor.r, sky.GroundColor.g, sky.GroundColor.b, sky.AtmosphereThickness),
+                        new Vector4(sky.ToSun.x, sky.ToSun.y, sky.ToSun.z, sky.SunSize),
+                        MobileDrawState.DrawModeSkyboxProcedural,
+                        new Vector4(sky.SunDisk, sky.SunConvergence, sky.SunIntensity, 0f),
+                        s_SkyboxCubeMeshId, 0u, MobileDrawState.SkyboxStateFlags,
+                        hasClip: false, 0f, 0f, 0f, 0f);
+                    return 1;
+                }
+
+                var rotModel = Matrix4x4.TRS(sky.CameraPos, Quaternion.Euler(0f, -sky.RotationDeg, 0f), scaleVec);
+                if (sky.Kind == MobileSkyboxKind.SixSided)
+                {
+                    for (int f = 0; f < 6; f++)
+                    {
+                        Texture faceTex = ShaderLab.GetSkyboxFaceTexture(sky.Material, f);
+                        uint faceTexId = faceTex != null ? EnsureTextureUploaded(faceTex) : 0u;
+                        EnsureDrawCapacity(s_PassDrawCount + 1);
+                        ref var item = ref s_DrawBuf[s_PassDrawCount++];
+                        WriteDrawItem(
+                            ref item, in rotModel,
+                            new Color(sky.Tint.r, sky.Tint.g, sky.Tint.b, 1f),
+                            Color.clear, new Vector4(1f, 1f, 0f, 0f),
+                            MobileDrawState.DrawModeSkyboxSixSided,
+                            new Vector4(sky.Exposure, 0f, 0f, 0f),
+                            s_SkyboxFaceMeshIds[f], faceTexId, MobileDrawState.SkyboxStateFlags,
+                            hasClip: false, 0f, 0f, 0f, 0f);
+                    }
+                    return 6;
+                }
+
+                uint panoTexId = sky.PanoramicTex != null ? EnsureTextureUploaded(sky.PanoramicTex) : 0u;
+                if (panoTexId == 0u) return 0;
+                EnsureDrawCapacity(s_PassDrawCount + 1);
+                ref var panoItem = ref s_DrawBuf[s_PassDrawCount++];
+                WriteDrawItem(
+                    ref panoItem, in rotModel,
+                    new Color(sky.Tint.r, sky.Tint.g, sky.Tint.b, 1f),
+                    Color.clear, new Vector4(1f, 1f, 0f, 0f),
+                    MobileDrawState.DrawModeSkyboxPanoramic,
+                    new Vector4(sky.Exposure, 0f, 0f, 0f),
+                    s_SkyboxCubeMeshId, panoTexId, MobileDrawState.SkyboxStateFlags,
+                    hasClip: false, 0f, 0f, 0f, 0f);
+                return 1;
+            }
+
+            public int EmitCanvasSubmesh(
+                CanvasRenderer cr,
+                Mesh mesh,
+                int subMeshIndex,
+                int[] indices,
+                in Matrix4x4 model,
+                in MobileMaterialResolution resolved,
+                bool hasClip,
+                float clipMinX,
+                float clipMinY,
+                float clipMaxX,
+                float clipMaxY)
+            {
+                uint meshId = EnsureCanvasMeshUploaded(cr);
+                if (meshId == 0) return 0;
+                uint texId = resolved.Texture != null ? EnsureTextureUploaded(resolved.Texture) : 0u;
+                EnsureDrawCapacity(s_PassDrawCount + 1);
+                ref var item = ref s_DrawBuf[s_PassDrawCount++];
+                WriteDrawItem(
+                    ref item, in model, resolved.Tint, resolved.OutlineOrEmission,
+                    new Vector4(1f, 1f, 0f, 0f), resolved.Mode, resolved.ModeParams, meshId, texId,
+                    resolved.StateFlags & ~(3UL << MobileDrawState.StateCullModeShift),
+                    hasClip, clipMinX, clipMinY, clipMaxX, clipMaxY);
+                return 1;
+            }
         }
 
         static void EnsureSkyboxMeshesUploaded()
         {
             if (s_SkyboxCubeMeshId != 0) return;
-
-            var allVerts = new IosVertex[24];
-            var allIdx = new uint[36];
-            void SetFace(int face,
-                float x0, float y0, float z0,
-                float x1, float y1, float z1,
-                float x2, float y2, float z2,
-                float x3, float y3, float z3)
-            {
-                void Put(int vi, float x, float y, float z, float u, float v)
-                {
-                    allVerts[face * 4 + vi] = new IosVertex
-                    {
-                        Px = x, Py = y, Pz = z,
-                        Nx = x, Ny = y, Nz = z,
-                        U = u, V = v,
-                        Cr = 1f, Cg = 1f, Cb = 1f, Ca = 1f,
-                    };
-                }
-                Put(0, x0, y0, z0, 0f, 0f);
-                Put(1, x1, y1, z1, 1f, 0f);
-                Put(2, x2, y2, z2, 1f, 1f);
-                Put(3, x3, y3, z3, 0f, 1f);
-
-                uint b = (uint)(face * 4);
-                int o = face * 6;
-                allIdx[o] = b; allIdx[o + 1] = b + 2; allIdx[o + 2] = b + 1;
-                allIdx[o + 3] = b; allIdx[o + 4] = b + 3; allIdx[o + 5] = b + 2;
-            }
-            SetFace(0, -1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f, 1f, -1f, 1f, 1f);
-            SetFace(1, 1f, -1f, -1f, -1f, -1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f);
-            SetFace(2, 1f, -1f, 1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f);
-            SetFace(3, -1f, -1f, -1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, -1f);
-            SetFace(4, -1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, -1f, -1f, 1f, -1f);
-            SetFace(5, -1f, -1f, -1f, 1f, -1f, -1f, 1f, -1f, 1f, -1f, -1f, 1f);
-
             s_SkyboxCubeMeshId = s_NextNativeMeshId++;
-            fixed (IosVertex* vp = allVerts)
-            fixed (uint* ip = allIdx)
-                unbound_ios_gfx_upload_mesh(s_SkyboxCubeMeshId, vp, 24, ip, 36);
-
-            uint* faceIdx = stackalloc uint[6];
-            faceIdx[0] = 0; faceIdx[1] = 2; faceIdx[2] = 1;
-            faceIdx[3] = 0; faceIdx[4] = 3; faceIdx[5] = 2;
-            fixed (IosVertex* allPtr = allVerts)
-            {
-                for (int f = 0; f < 6; f++)
-                {
-                    uint fid = s_NextNativeMeshId++;
-                    unbound_ios_gfx_upload_mesh(fid, allPtr + f * 4, 4, faceIdx, 6);
-                    s_SkyboxFaceMeshIds[f] = fid;
-                }
-            }
-        }
-
-        static void EmitCameraSkybox(Camera cam, ref int drawCount)
-        {
-            if (!ShaderLab.TryResolveMobileSkybox(cam, out var sky)) return;
-
-            EnsureSkyboxMeshesUploaded();
-            const ulong skyFlags = BlendOpaque | (4UL << StateDepthCompShift) | StateDoubleSided;
-            var scaleVec = new Vector3(sky.CubeScale, sky.CubeScale, sky.CubeScale);
-
-            if (sky.Kind == MobileSkyboxKind.Procedural)
-            {
-                var model = Matrix4x4.TRS(sky.CameraPos, Quaternion.identity, scaleVec);
-
-                EnsureDrawCapacity(drawCount + 1);
-                ref var item = ref s_DrawBuf[drawCount++];
-                WriteDrawItem(
-                    ref item,
-                    in model,
-                    new Color(sky.SkyTint.r, sky.SkyTint.g, sky.SkyTint.b, sky.Exposure),
-                    new Color(sky.GroundColor.r, sky.GroundColor.g, sky.GroundColor.b, sky.AtmosphereThickness),
-                    new Vector4(sky.ToSun.x, sky.ToSun.y, sky.ToSun.z, sky.SunSize),
-                    DrawModeSkyboxProcedural,
-                    new Vector4(0f, sky.SunDisk, sky.SunConvergence, sky.SunIntensity),
-                    s_SkyboxCubeMeshId,
-                    0u,
-                    skyFlags,
-                    hasClip: false,
-                    0f, 0f, 0f, 0f);
-                return;
-            }
-
-            var rotModel = Matrix4x4.TRS(sky.CameraPos, Quaternion.Euler(0f, -sky.RotationDeg, 0f), scaleVec);
-
-            if (sky.Kind == MobileSkyboxKind.SixSided)
-            {
-                for (int f = 0; f < 6; f++)
-                {
-                    Texture faceTex = ShaderLab.GetSkyboxFaceTexture(sky.Material, f);
-                    uint faceTexId = faceTex != null ? EnsureTextureUploaded(faceTex) : 0u;
-                    EnsureDrawCapacity(drawCount + 1);
-                    ref var item = ref s_DrawBuf[drawCount++];
-                    WriteDrawItem(
-                        ref item,
-                        in rotModel,
-                        new Color(sky.Tint.r, sky.Tint.g, sky.Tint.b, 1f),
-                        Color.clear,
-                        new Vector4(1f, 1f, 0f, 0f),
-                        DrawModeSkyboxSixSided,
-                        new Vector4(0f, sky.Exposure, 0f, 0f),
-                        s_SkyboxFaceMeshIds[f],
-                        faceTexId,
-                        skyFlags,
-                        hasClip: false,
-                        0f, 0f, 0f, 0f);
-                }
-                return;
-            }
-
-            uint panoTexId = sky.PanoramicTex != null ? EnsureTextureUploaded(sky.PanoramicTex) : 0u;
-            if (panoTexId == 0u) return;
-
-            EnsureDrawCapacity(drawCount + 1);
-            ref var panoItem = ref s_DrawBuf[drawCount++];
-            WriteDrawItem(
-                ref panoItem,
-                in rotModel,
-                new Color(sky.Tint.r, sky.Tint.g, sky.Tint.b, 1f),
-                Color.clear,
-                new Vector4(1f, 1f, 0f, 0f),
-                DrawModeSkyboxPanoramic,
-                new Vector4(0f, sky.Exposure, 0f, 0f),
-                s_SkyboxCubeMeshId,
-                panoTexId,
-                skyFlags,
-                hasClip: false,
-                0f, 0f, 0f, 0f);
-        }
-
-        static void EmitParticleDraw(ParticleSystemRenderer.Geometry geom, Material mat, ref int drawCount)
-        {
-            uint meshId = UploadDynamicParticleGeometry(geom);
-            if (meshId == 0) return;
-
-            ResolveMaterialAndState(
-                mat,
-                overrideTex: geom.Texture,
-                Color.white,
-                isOverlay: false,
-                isCanvas: false,
-                defaultQueue: 3000,
-                allowLit3D: false,
-                out uint texId,
-                out uint mode,
-                out ulong stateFlags,
-                out Color tint,
-                out Color outOrEmis,
-                out Vector4 modeParams,
-                isParticleOrTrail: true);
-
-            var identity = Matrix4x4.identity;
-            EnsureDrawCapacity(drawCount + 1);
-            ref var item = ref s_DrawBuf[drawCount++];
-            WriteDrawItem(
-                ref item,
-                in identity,
-                tint,
-                outOrEmis,
-                new Vector4(1f, 1f, 0f, 0f),
-                mode,
-                modeParams,
-                meshId,
-                texId,
-                stateFlags | StateDoubleSided,
-                hasClip: false,
-                0f, 0f, 0f, 0f);
-        }
-
-        static void EmitLineStripDraw(LineStrip strip, Material mat, ref int drawCount)
-        {
-            uint meshId = UploadDynamicLineStrip(strip);
-            if (meshId == 0) return;
-
-            ResolveMaterialAndState(
-                mat,
-                overrideTex: null,
-                Color.white,
-                isOverlay: false,
-                isCanvas: false,
-                defaultQueue: 3000,
-                allowLit3D: false,
-                out uint texId,
-                out uint mode,
-                out ulong stateFlags,
-                out Color tint,
-                out Color outOrEmis,
-                out Vector4 modeParams,
-                isParticleOrTrail: true);
-
-            var identity = Matrix4x4.identity;
-            EnsureDrawCapacity(drawCount + 1);
-            ref var item = ref s_DrawBuf[drawCount++];
-            WriteDrawItem(
-                ref item,
-                in identity,
-                tint,
-                outOrEmis,
-                new Vector4(1f, 1f, 0f, 0f),
-                mode,
-                modeParams,
-                meshId,
-                texId,
-                stateFlags | StateDoubleSided,
-                hasClip: false,
-                0f, 0f, 0f, 0f);
+            uint faceBase = s_NextNativeMeshId;
+            s_NextNativeMeshId += 6;
+            for (int f = 0; f < 6; f++)
+                s_SkyboxFaceMeshIds[f] = faceBase + (uint)f;
+            unbound_ios_gfx_ensure_skybox_meshes(s_SkyboxCubeMeshId, faceBase);
         }
 
         static uint UploadDynamicParticleGeometry(ParticleSystemRenderer.Geometry geom)
@@ -2633,470 +1350,6 @@ namespace Unbound.IosHost
             return id;
         }
 
-        static void CollectCanvasDraws(
-            Canvas canvas,
-            bool isOverlay,
-            in Matrix4x4 viewProj,
-            int screenWidth,
-            int screenHeight,
-            ref int drawCount)
-        {
-            float parentAlpha = 1f;
-            for (var p = canvas.transform.m_Parent; p != null; p = p.m_Parent)
-            {
-                var comps = p.m_GameObject.m_Components;
-                for (int i = 0; i < comps.Count; i++)
-                {
-                    if (comps[i] is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
-                    {
-                        parentAlpha *= g.m_Alpha;
-                        if (g.m_IgnoreParentGroups) goto DoneParentAlpha;
-                    }
-                }
-            }
-        DoneParentAlpha:
-            var rootCanvas = canvas.rootCanvas ?? canvas;
-            var rootMatrix = rootCanvas.transform.localToWorldMatrix;
-            WalkCanvasTransform(
-                canvas.transform,
-                isCanvasRoot: true,
-                isOverlay,
-                in rootMatrix,
-                in viewProj,
-                screenWidth,
-                screenHeight,
-                parentAlpha,
-                ref drawCount);
-        }
-
-        static void WalkCanvasTransform(
-            Transform t,
-            bool isCanvasRoot,
-            bool isOverlay,
-            in Matrix4x4 rootCanvasMatrix,
-            in Matrix4x4 viewProj,
-            int screenWidth,
-            int screenHeight,
-            float parentAlpha,
-            ref int drawCount)
-        {
-            var go = t.m_GameObject;
-            if (go == null || !go.m_IsActive) return;
-
-            var comps = go.m_Components;
-            int compCount = comps.Count;
-            float localAlpha = 1f;
-            bool ignoreParentGroups = false;
-            bool stopGroups = false;
-            CanvasRenderer cr = null;
-
-            for (int i = 0; i < compCount; i++)
-            {
-                var c = comps[i];
-                if (!isCanvasRoot && c is Canvas nested && !nested.m_Destroyed)
-                {
-                    if (!nested.m_Enabled || nested.m_OverrideSorting) return;
-                }
-                else if (!stopGroups && c is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
-                {
-                    localAlpha *= g.m_Alpha;
-                    if (g.m_IgnoreParentGroups)
-                    {
-                        ignoreParentGroups = true;
-                        stopGroups = true;
-                    }
-                }
-                else if (c is CanvasRenderer found && !found.m_Destroyed)
-                {
-                    cr = found;
-                }
-            }
-
-            float groupAlpha = ignoreParentGroups ? localAlpha : parentAlpha * localAlpha;
-            if (cr != null && !cr.m_Cull && cr.m_Mesh != null && cr.m_MaterialCount > 0)
-            {
-                EmitCanvasRendererDraw(
-                    cr,
-                    t,
-                    isOverlay,
-                    in rootCanvasMatrix,
-                    in viewProj,
-                    screenWidth,
-                    screenHeight,
-                    groupAlpha,
-                    usePopMaterials: false,
-                    ref drawCount);
-            }
-
-            var children = t.m_Children;
-            for (int i = 0; i < children.Count; i++)
-            {
-                WalkCanvasTransform(
-                    children[i],
-                    isCanvasRoot: false,
-                    isOverlay,
-                    in rootCanvasMatrix,
-                    in viewProj,
-                    screenWidth,
-                    screenHeight,
-                    groupAlpha,
-                    ref drawCount);
-            }
-
-            // Emit uGUI Mask pop materials after children so stencil state is restored cleanly for siblings.
-            if (cr != null && !cr.m_Cull && cr.m_Mesh != null && cr.m_PopMaterialCount > 0)
-            {
-                EmitCanvasRendererDraw(
-                    cr,
-                    t,
-                    isOverlay,
-                    in rootCanvasMatrix,
-                    in viewProj,
-                    screenWidth,
-                    screenHeight,
-                    groupAlpha,
-                    usePopMaterials: true,
-                    ref drawCount);
-            }
-        }
-
-        static void EmitCanvasRendererDraw(
-            CanvasRenderer cr,
-            Transform t,
-            bool isOverlay,
-            in Matrix4x4 rootCanvasMatrix,
-            in Matrix4x4 viewProj,
-            int screenWidth,
-            int screenHeight,
-            float groupAlpha,
-            bool usePopMaterials,
-            ref int drawCount)
-        {
-            float alpha = cr.m_Color.a * groupAlpha;
-            if (!usePopMaterials)
-            {
-                if (alpha <= 0.0001f) return;
-                if (cr.m_CullTransparentMesh && cr.IsMeshAllTransparent()) return;
-            }
-
-            uint meshId = EnsureCanvasMeshUploaded(cr);
-            if (meshId == 0) return;
-
-            bool hasClip = cr.m_HasRectClipping;
-            float clipMinX = -1e9f, clipMinY = -1e9f, clipMaxX = 1e9f, clipMaxY = 1e9f;
-            if (hasClip)
-            {
-                var r = cr.m_ClipRect;
-                if (isOverlay)
-                {
-                    var p0 = rootCanvasMatrix.MultiplyPoint3x4(new Vector3(r.xMin, r.yMin, 0f));
-                    var p1 = rootCanvasMatrix.MultiplyPoint3x4(new Vector3(r.xMax, r.yMax, 0f));
-                    clipMinX = Math.Min(p0.x, p1.x);
-                    clipMinY = Math.Min(p0.y, p1.y);
-                    clipMaxX = Math.Max(p0.x, p1.x);
-                    clipMaxY = Math.Max(p0.y, p1.y);
-                }
-                else
-                {
-                    var mvp = viewProj * rootCanvasMatrix;
-                    ProjectClipCorner(in mvp, r.xMin, r.yMin, screenWidth, screenHeight, out float sx0, out float sy0);
-                    ProjectClipCorner(in mvp, r.xMax, r.yMin, screenWidth, screenHeight, out float sx1, out float sy1);
-                    ProjectClipCorner(in mvp, r.xMax, r.yMax, screenWidth, screenHeight, out float sx2, out float sy2);
-                    ProjectClipCorner(in mvp, r.xMin, r.yMax, screenWidth, screenHeight, out float sx3, out float sy3);
-                    clipMinX = Math.Min(Math.Min(sx0, sx1), Math.Min(sx2, sx3));
-                    clipMinY = Math.Min(Math.Min(sy0, sy1), Math.Min(sy2, sy3));
-                    clipMaxX = Math.Max(Math.Max(sx0, sx1), Math.Max(sx2, sx3));
-                    clipMaxY = Math.Max(Math.Max(sy0, sy1), Math.Max(sy2, sy3));
-                }
-            }
-
-            var baseCol = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
-            var matArray = usePopMaterials ? cr.m_PopMaterials : cr.m_Materials;
-            int matCount = usePopMaterials ? cr.m_PopMaterialCount : cr.m_MaterialCount;
-            var model = t.localToWorldMatrix;
-
-            for (int mi = 0; mi < matCount; mi++)
-            {
-                var held = (matArray != null && mi < matArray.Length) ? matArray[mi] : null;
-                if (usePopMaterials && held == null) continue;
-                if (!ReferenceEquals(held, null) && held == null) continue;
-                var mat = held ?? CanvasSystem.DefaultMaterial;
-
-                ResolveMaterialAndState(
-                    mat,
-                    cr.m_Texture,
-                    baseCol,
-                    isOverlay,
-                    isCanvas: true,
-                    defaultQueue: 3000,
-                    allowLit3D: false,
-                    out uint texId,
-                    out uint mode,
-                    out ulong stateFlags,
-                    out Color tint,
-                    out Color outOrEmis,
-                    out Vector4 modeParams);
-
-                EnsureDrawCapacity(drawCount + 1);
-                ref var item = ref s_DrawBuf[drawCount++];
-                WriteDrawItem(
-                    ref item,
-                    in model,
-                    tint,
-                    outOrEmis,
-                    new Vector4(1f, 1f, 0f, 0f),
-                    mode,
-                    modeParams,
-                    meshId,
-                    texId,
-                    stateFlags | StateDoubleSided,
-                    hasClip,
-                    clipMinX,
-                    clipMinY,
-                    clipMaxX,
-                    clipMaxY);
-            }
-        }
-
-        static void ProjectClipCorner(in Matrix4x4 mvp, float x, float y, int w, int h, out float sx, out float sy)
-        {
-            float cx = mvp.m00 * x + mvp.m01 * y + mvp.m03;
-            float cy = mvp.m10 * x + mvp.m11 * y + mvp.m13;
-            float cw = mvp.m30 * x + mvp.m31 * y + mvp.m33;
-            float invW = MathF.Abs(cw) > 1e-6f ? 1f / cw : 1f;
-            sx = (cx * invW * 0.5f + 0.5f) * w;
-            sy = (cy * invW * 0.5f + 0.5f) * h;
-        }
-
-        static void ResolveMaterialAndState(
-            Material mat,
-            Texture overrideTex,
-            Color baseTint,
-            bool isOverlay,
-            bool isCanvas,
-            int defaultQueue,
-            bool allowLit3D,
-            out uint texId,
-            out uint mode,
-            out ulong stateFlags,
-            out Color tint,
-            out Color outOrEmis,
-            out Vector4 modeParams,
-            bool isParticleOrTrail = false)
-        {
-            texId = 0;
-            tint = baseTint;
-            outOrEmis = Color.clear;
-            modeParams = Vector4.zero;
-
-            PackedMaterialInfo meta = null;
-            if (mat != null) s_MaterialMetaByInstanceId.TryGetValue(mat.GetInstanceID(), out meta);
-
-            var shader = mat?.shader;
-            string shaderName = shader != null ? (shader.name ?? "") : (meta?.ShaderName ?? "");
-            var ps = shader != null ? shader.m_PassState : default;
-            int queue = mat != null ? mat.renderQueue : defaultQueue;
-            bool isOpaqueQueue = queue <= 2500;
-
-            // 1. Resolve albedo texture (supports Texture2D, RenderTexture, and ShaderGraph properties without logging missing `_MainTex` errors).
-            Texture tex = overrideTex;
-            if (tex == null && mat != null)
-                tex = mat.ResolveMobileAlbedoTexture();
-
-            // 2. Resolve blend mode via shared mobile ShaderLab classifier (supports URP & Legacy Particles).
-            bool metaAlphaFallback = meta != null && (meta.AlphaBlend || meta.ShaderKind == "sprite");
-            byte blendByte = ShaderLab.ResolveMobileBlendMode(
-                shaderName, ps, mat, queue, isCanvas, isParticleOrTrail, metaAlphaFallback);
-            ulong blendMode = blendByte;
-
-            // 3. Resolve shader draw mode and material tint.
-            // Exclude TextMeshPro/Sprite (inline full-color sprite icons) and Bitmap shaders from SDF mode.
-            bool isTmp = mat != null
-                && shaderName.IndexOf("Sprite", StringComparison.OrdinalIgnoreCase) < 0
-                && shaderName.IndexOf("Bitmap", StringComparison.OrdinalIgnoreCase) < 0
-                && (shaderName.IndexOf("TextMeshPro", StringComparison.OrdinalIgnoreCase) >= 0
-                    || shaderName.IndexOf("Distance Field", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (mat.HasProperty("_FaceDilate") && mat.HasProperty("_FaceColor")));
-            bool isPackedUi = isCanvas && (
-                ps.UsesPackedUv
-                || shaderName.IndexOf("UIShiny", StringComparison.OrdinalIgnoreCase) >= 0
-                || shaderName.IndexOf("UIEffect", StringComparison.OrdinalIgnoreCase) >= 0
-                || (mat != null && mat.HasProperty("_ParamTex")));
-
-            if (isTmp)
-            {
-                mode = DrawModeTmpSdf;
-                if (mat.HasProperty("_FaceColor"))
-                {
-                    var fc = mat.GetColor("_FaceColor");
-                    tint = new Color(tint.r * fc.r, tint.g * fc.g, tint.b * fc.b, tint.a * fc.a);
-                }
-                if (mat.HasProperty("_OutlineColor"))
-                    outOrEmis = mat.GetColor("_OutlineColor");
-                float dilate = mat.HasProperty("_FaceDilate") ? mat.GetFloat("_FaceDilate") : 0f;
-                float ratioA = mat.HasProperty("_ScaleRatioA") ? mat.GetFloat("_ScaleRatioA") : 1f;
-                float outlineW = mat.HasProperty("_OutlineWidth") ? mat.GetFloat("_OutlineWidth") : 0f;
-                float softness = mat.HasProperty("_OutlineSoftness") ? mat.GetFloat("_OutlineSoftness") : 0f;
-                modeParams = new Vector4(0f, dilate * ratioA, outlineW * ratioA, softness);
-            }
-            else if (isPackedUi)
-            {
-                mode = DrawModePackedUi;
-                if (mat != null && mat.HasProperty("_Color"))
-                {
-                    var mc = mat.GetColor("_Color");
-                    tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
-                }
-                float loc = mat != null && mat.HasProperty("_Location") ? mat.GetFloat("_Location") : 0.5f;
-                float width = mat != null && mat.HasProperty("_Width") ? mat.GetFloat("_Width") : 0.25f;
-                float bright = mat != null && mat.HasProperty("_Brightness") ? mat.GetFloat("_Brightness") : 0f;
-                modeParams = new Vector4(0f, loc, width, bright);
-            }
-            else
-            {
-                if (mat != null)
-                {
-                    bool isUrp = shaderName.StartsWith("Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase);
-                    Color mc;
-                    if (isUrp && TryGetMaterialColor(mat, s_PropBaseColor, out var cBaseUrp))
-                    {
-                        mc = cBaseUrp;
-                    }
-                    else if (!isUrp && TryGetMaterialColor(mat, s_PropTintColor, out var cTint))
-                    {
-                        mc = new Color(MathF.Min(cTint.r * 2f, 2f), MathF.Min(cTint.g * 2f, 2f), MathF.Min(cTint.b * 2f, 2f), MathF.Min(cTint.a * 2f, 1f));
-                    }
-                    else if (TryGetMaterialColor(mat, s_PropBaseColor, out var cBase))
-                    {
-                        mc = cBase;
-                    }
-                    else if (TryGetMaterialColor(mat, s_PropColor, out var c0))
-                    {
-                        mc = c0;
-                    }
-                    else
-                    {
-                        mc = meta?.Color ?? Color.white;
-                    }
-                    tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
-                }
-
-                bool isPremulBlend = blendMode == BlendPremul || blendMode == BlendPremulAdditive;
-                bool isSpineShader = shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase);
-                bool straightAlphaTex = !isSpineShader
-                    || shaderName.IndexOf("Straight", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (mat != null && mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
-                    || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
-
-                if (tex is Texture2D fontTex && (fontTex.format == TextureFormat.Alpha8 || fontTex.format == TextureFormat.R8)
-                    && shaderName.IndexOf("Font", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    mode = DrawModeAlphaFont;
-                }
-                else if (isPremulBlend)
-                {
-                    mode = DrawModePremul2D;
-                    modeParams = new Vector4(0f, straightAlphaTex ? 1f : 0f, 0f, 0f);
-                }
-                else
-                {
-                    bool isLit3D = allowLit3D && !isParticleOrTrail && (ShaderLab.IsLit3DShader(shaderName, ps, isCanvas)
-                        || (!isCanvas && !ps.Parsed && !ps.LightingOff && meta != null && meta.ShaderKind == "lit" && !meta.AlphaBlend && isOpaqueQueue));
-                    if (isLit3D)
-                    {
-                        mode = DrawModeLit3D;
-                        modeParams = new Vector4(0f, meta?.Metallic ?? 0f, meta?.Smoothness ?? 0.5f, meta?.BumpScale ?? 1f);
-                    }
-                    else
-                    {
-                        mode = DrawModeUnlit2D;
-                        bool unlitCutout = (queue >= 2400 && queue < 2600)
-                            || (mat != null && mat.IsKeywordEnabled("_ALPHATEST_ON"))
-                            || (meta != null && meta.AlphaTest);
-                        float cutoff = (unlitCutout && mat != null && TryGetMaterialFloat(mat, s_PropCutoff, out float cf))
-                            ? cf
-                            : 0f;
-                        float noAlphaDiscard = blendMode == BlendOpaque ? 1f : 0f;
-                        modeParams = new Vector4(0f, 0f, cutoff, noAlphaDiscard);
-                    }
-                }
-            }
-
-            if (tex != null) texId = EnsureTextureUploaded(tex);
-
-            // 4. Resolve depth write, depth compare, color mask, and stencil state -> packed `stateFlags`.
-            var (depthWrite, depthCompByte) = ShaderLab.ResolveMobileDepthState(
-                ps, mat, queue, blendByte, isOverlay, isCanvas, isParticleOrTrail);
-            ulong depthComp = depthCompByte;
-
-            bool colorWriteOff = ps.Parsed && ps.ColorMaskZero;
-            if (!colorWriteOff && mat != null && mat.HasProperty("_ColorMask") && mat.GetFloat("_ColorMask") == 0f)
-                colorWriteOff = true;
-
-            ulong stencilComp = 8UL; // Always
-            ulong stencilOp = 0UL;   // Keep
-            ulong stencilRef = 0UL;
-            ulong stencilRead = 255UL;
-            ulong stencilWrite = 255UL;
-            bool hasCustomMasks = false;
-
-            if (mat != null)
-            {
-                if (mat.HasProperty("_StencilComp"))
-                    stencilComp = (ulong)Math.Clamp((int)mat.GetFloat("_StencilComp"), 0, 8);
-                else if (ps.Parsed && ps.HasStencil && ps.StencilComp != 0)
-                    stencilComp = ps.StencilComp;
-
-                if (mat.HasProperty("_StencilOp"))
-                    stencilOp = (ulong)Math.Clamp((int)mat.GetFloat("_StencilOp"), 0, 7);
-                else if (ps.Parsed && ps.HasStencil && ps.StencilOp != 0)
-                    stencilOp = ps.StencilOp;
-
-                if (mat.HasProperty("_Stencil"))
-                    stencilRef = (ulong)Math.Clamp((int)mat.GetFloat("_Stencil"), 0, 255);
-                else if (mat.HasProperty("_StencilRef"))
-                    stencilRef = (ulong)Math.Clamp((int)mat.GetFloat("_StencilRef"), 0, 255);
-                else if (ps.Parsed && ps.HasStencil)
-                    stencilRef = ps.StencilRef;
-
-                if (mat.HasProperty("_StencilReadMask"))
-                {
-                    stencilRead = (ulong)Math.Clamp((int)mat.GetFloat("_StencilReadMask"), 0, 255);
-                    hasCustomMasks = true;
-                }
-                if (mat.HasProperty("_StencilWriteMask"))
-                {
-                    stencilWrite = (ulong)Math.Clamp((int)mat.GetFloat("_StencilWriteMask"), 0, 255);
-                    hasCustomMasks = true;
-                }
-            }
-            else if (ps.Parsed && ps.HasStencil)
-            {
-                stencilComp = ps.StencilComp != 0 ? (ulong)ps.StencilComp : 8UL;
-                stencilOp = ps.StencilOp;
-                stencilRef = ps.StencilRef;
-            }
-            if (stencilComp == 0UL) stencilComp = 8UL;
-            bool stencilActive = stencilComp != 8UL || stencilOp != 0UL;
-
-            bool doubleSided = isCanvas || mode != DrawModeLit3D || blendMode != BlendOpaque;
-
-            stateFlags = (blendMode & 0x7UL)
-                | (depthWrite ? StateDepthWrite : 0UL)
-                | ((depthComp & 0xFUL) << StateDepthCompShift)
-                | (colorWriteOff ? StateColorWriteOff : 0UL)
-                | ((stencilComp & 0xFUL) << StateStencilCompShift)
-                | ((stencilOp & 0xFUL) << StateStencilOpShift)
-                | ((stencilRef & 0xFFUL) << StateStencilRefShift)
-                | (doubleSided ? StateDoubleSided : 0UL);
-            if (hasCustomMasks && stencilActive && (stencilRead != 255UL || stencilWrite != 255UL))
-            {
-                stateFlags |= StateHasStencilMasks
-                    | ((stencilRead & 0xFFUL) << StateStencilReadShift)
-                    | ((stencilWrite & 0xFFUL) << StateStencilWriteShift);
-            }
-        }
-
         static void WriteDrawItem(
             ref IosDrawItem item,
             in Matrix4x4 model,
@@ -3118,14 +1371,14 @@ namespace Unbound.IosHost
         {
             item = default;
             fixed (float* dst = item.Model)
-                WriteMatrix(model, dst);
+                MobileMath.WriteMatrixColumnMajor(in model, dst);
             var lin = tint.linear;
             item.BaseR = lin.r;
             item.BaseG = lin.g;
             item.BaseB = lin.b;
             item.BaseA = tint.a;
 
-            if (mode == DrawModeTmpSdf)
+            if (mode == MobileDrawState.DrawModeTmpSdf)
             {
                 var linOut = outOrEmis.linear;
                 item.OutOrEmisR = linOut.r;
@@ -3133,9 +1386,9 @@ namespace Unbound.IosHost
                 item.OutOrEmisB = linOut.b;
                 item.OutOrEmisA = outOrEmis.a;
             }
-            else if (mode == DrawModeLit3D)
+            else if (mode == MobileDrawState.DrawModeLit3D)
             {
-                // Emission RGB is already linear when supplied by EmitMeshSubmeshDraw; A = enabled flag (0/1).
+                // Emission RGB is already linear from MobileMaterialResolver.ResolveLit3DPbr; A = enabled flag (0/1).
                 item.OutOrEmisR = outOrEmis.r;
                 item.OutOrEmisG = outOrEmis.g;
                 item.OutOrEmisB = outOrEmis.b;
@@ -3156,9 +1409,9 @@ namespace Unbound.IosHost
             item.StW = uvSt.w;
 
             item.ParamX = mode;
-            item.ParamY = modeParams.y;
-            item.ParamZ = modeParams.z;
-            item.ParamW = modeParams.w;
+            item.ParamY = modeParams.x;
+            item.ParamZ = modeParams.y;
+            item.ParamW = modeParams.z;
 
             if (hasClip)
             {
@@ -3185,54 +1438,6 @@ namespace Unbound.IosHost
             item.BumpTextureId = bumpTexId;
             item.Pad = 0;
             item.StateFlags = stateFlags;
-        }
-
-        static void SortCamerasByDepth(Camera[] cams, int count)
-        {
-            for (int i = 1; i < count; i++)
-            {
-                var key = cams[i];
-                int j = i - 1;
-                while (j >= 0 && cams[j].depth > key.depth)
-                {
-                    cams[j + 1] = cams[j];
-                    j--;
-                }
-                cams[j + 1] = key;
-            }
-        }
-
-        static Matrix4x4 BuildViewProj(Camera cam, float aspect, bool flipY = false)
-        {
-            float near = Math.Max(0.01f, cam.nearClipPlane);
-            float far = Math.Max(near + 0.1f, cam.farClipPlane);
-            Matrix4x4 proj = default;
-            if (cam.orthographic)
-            {
-                float hh = Math.Max(0.001f, cam.orthographicSize);
-                float hw = hh * Math.Max(0.01f, aspect);
-                proj.m00 = 1f / hw;
-                proj.m11 = 1f / hh;
-                proj.m22 = -1f / (far - near);
-                proj.m23 = -near / (far - near);
-                proj.m33 = 1f;
-            }
-            else
-            {
-                float fovRad = Mathf.Clamp(cam.fieldOfView, 1f, 179f) * Mathf.Deg2Rad;
-                float f = 1f / Mathf.Tan(fovRad * 0.5f);
-                proj.m00 = f / Math.Max(0.01f, aspect);
-                proj.m11 = f;
-                proj.m22 = -far / (far - near);
-                proj.m23 = -(far * near) / (far - near);
-                proj.m32 = -1f;
-            }
-            if (flipY)
-            {
-                proj.m11 = -proj.m11;
-                proj.m13 = -proj.m13;
-            }
-            return proj * cam.worldToCameraMatrix;
         }
 
         static uint EnsureCanvasMeshUploaded(CanvasRenderer cr)
@@ -3564,14 +1769,6 @@ namespace Unbound.IosHost
             int next = s_DrawBuf.Length * 2;
             while (next < needed) next *= 2;
             Array.Resize(ref s_DrawBuf, next);
-        }
-
-        static void WriteMatrix(in Matrix4x4 m, float* dst)
-        {
-            dst[0] = m.m00; dst[1] = m.m10; dst[2] = m.m20; dst[3] = m.m30;
-            dst[4] = m.m01; dst[5] = m.m11; dst[6] = m.m21; dst[7] = m.m31;
-            dst[8] = m.m02; dst[9] = m.m12; dst[10] = m.m22; dst[11] = m.m32;
-            dst[12] = m.m03; dst[13] = m.m13; dst[14] = m.m23; dst[15] = m.m33;
         }
 
         static Color ReadColor(JsonElement el, Color fallback)

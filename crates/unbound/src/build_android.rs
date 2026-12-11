@@ -4145,7 +4145,10 @@ fn print_size_report(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if fname == "UnityEngine.CoreModule.dll" || fname == "Unbound.AndroidHost.dll" {
+            if fname == "UnityEngine.CoreModule.dll"
+                || fname == "Unbound.AndroidHost.dll"
+                || fname == "Unbound.MobileHost.dll"
+            {
                 ue_compressed += entry.compressed_size();
                 ue_raw += entry.size();
             } else {

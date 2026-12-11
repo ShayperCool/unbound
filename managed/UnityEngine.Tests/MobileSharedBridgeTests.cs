@@ -1,0 +1,164 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Unbound.MobileHost;
+using Unbound.Runtime;
+using UnityEngine;
+using UnityEngine.Rendering;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    public unsafe class MobileSharedBridgeTests
+    {
+        [Fact]
+        public void NativeAbiStructsMatchUnboundMobileRuntimeSizes()
+        {
+            Assert.Equal(16, sizeof(MobileSortGroupLevel));
+            Assert.Equal(64, sizeof(MobileDrawSortKey));
+            Assert.Equal(80, sizeof(MobileRawSceneLight));
+            Assert.Equal(128, sizeof(MobileSceneLightingInput));
+        }
+
+        [Fact]
+        public void MaterialResolverClassifiesLitUnlitTmpAndCullingWithControls()
+        {
+            var litShader = Shader.Create("Standard", 2000);
+            var litMat = new Material(litShader) { renderQueue = 2000 };
+            litMat.SetColor("_Color", new Color(0.5f, 0.25f, 0.75f, 1f));
+
+            MobileMaterialResolver.Resolve(
+                litMat, null, Color.white, isOverlay: false, isCanvas: false,
+                defaultQueue: 2000, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
+                out var litRes);
+            Assert.Equal(MobileDrawState.DrawModeLit3D, litRes.Mode);
+            Assert.Equal(MobileDrawState.BlendOpaque, litRes.BlendMode);
+            Assert.Equal(MobileDrawState.StateCullBack, litRes.StateFlags & (3UL << MobileDrawState.StateCullModeShift));
+
+            // Control: canvas draw with same material becomes double-sided and non-Lit3D.
+            MobileMaterialResolver.Resolve(
+                litMat, null, Color.white, isOverlay: true, isCanvas: true,
+                defaultQueue: 3000, isParticleOrTrail: false, meta: null, useUberLitPacking: true,
+                out var uiRes);
+            Assert.NotEqual(MobileDrawState.DrawModeLit3D, uiRes.Mode);
+            Assert.Equal(MobileDrawState.StateCullNone, uiRes.StateFlags & (3UL << MobileDrawState.StateCullModeShift));
+
+            // Control: TextMeshPro SDF shader resolves to TMP SDF mode, whereas TMP Sprite stays non-SDF.
+            var tmpShader = Shader.Create("TextMeshPro/Mobile/Distance Field", 3000);
+            var tmpMat = new Material(tmpShader) { renderQueue = 3000 };
+            MobileMaterialResolver.Resolve(
+                tmpMat, null, Color.white, isOverlay: true, isCanvas: true,
+                defaultQueue: 3000, isParticleOrTrail: false, meta: null, useUberLitPacking: false,
+                out var tmpRes);
+            Assert.Equal(MobileDrawState.DrawModeTmpSdf, tmpRes.Mode);
+
+            var tmpSpriteShader = Shader.Create("TextMeshPro/Sprite", 3000);
+            var tmpSpriteMat = new Material(tmpSpriteShader) { renderQueue = 3000 };
+            MobileMaterialResolver.Resolve(
+                tmpSpriteMat, null, Color.white, isOverlay: true, isCanvas: true,
+                defaultQueue: 3000, isParticleOrTrail: false, meta: null, useUberLitPacking: false,
+                out var tmpSpriteRes);
+            Assert.NotEqual(MobileDrawState.DrawModeTmpSdf, tmpSpriteRes.Mode);
+        }
+
+        [Fact]
+        public void FramePipelineOrdersOffscreenRtBeforeDisplayCameraAndOverlayLast()
+        {
+            var rt = new RenderTexture(128, 128, 16);
+            rt.Create();
+            var goOff = new GameObject("OffscreenCam");
+            var camOff = goOff.AddComponent<Camera>();
+            camOff.depth = 5f;
+            camOff.targetTexture = rt;
+            camOff.clearFlags = CameraClearFlags.SolidColor;
+
+            var goMain = new GameObject("MainCam");
+            var camMain = goMain.AddComponent<Camera>();
+            camMain.depth = 0f;
+            camMain.clearFlags = CameraClearFlags.SolidColor;
+
+            var backend = new RecordingBackend();
+            try
+            {
+                MobileFramePipeline.SubmitFrame(backend, 800, 600);
+                Assert.True(backend.BeganFrame);
+                Assert.True(backend.FinishedFrame);
+                Assert.True(backend.Passes.Count >= 2);
+                // Offscreen RenderTexture pass executes before display pass even with higher depth.
+                Assert.NotEqual(0UL, backend.Passes[0].TargetTexId);
+                Assert.Equal(128u, backend.Passes[0].Width);
+                Assert.Equal(0UL, backend.Passes[1].TargetTexId);
+                Assert.False(backend.Passes[1].IsOverlay);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(goOff);
+                UnityEngine.Object.DestroyImmediate(goMain);
+                rt.Release();
+                UnityEngine.Object.DestroyImmediate(rt);
+            }
+        }
+
+        [Fact]
+        public void ResolveLit3DPbr_GatesEmissionOnKeyword_AndCutoutOnAlphaTest()
+        {
+            var shader = Shader.Create("Standard", 2000);
+            var mat = new Material(shader);
+            mat.SetFloat("_Metallic", 0.75f);
+            mat.SetFloat("_Glossiness", 0.6f);
+            mat.SetFloat("_Cutoff", 0.4f);
+            mat.SetColor("_EmissionColor", new Color(1f, 0.5f, 0f, 1f));
+
+            // Control: without _EMISSION or _ALPHATEST_ON, emission is disabled and cutoff stays 0.
+            MobileMaterialResolver.ResolveLit3DPbr(mat, null, 2000, out var pbrOff);
+            Assert.Equal(0.75f, pbrOff.Metallic, 3);
+            Assert.Equal(0.6f, pbrOff.Smoothness, 3);
+            Assert.False(pbrOff.EmissionEnabled);
+            Assert.Equal(0f, pbrOff.AlphaCutoff, 3);
+
+            // Enabling both keywords activates linear emission and alpha cutout.
+            mat.EnableKeyword("_EMISSION");
+            mat.EnableKeyword("_ALPHATEST_ON");
+            MobileMaterialResolver.ResolveLit3DPbr(mat, null, 2450, out var pbrOn);
+            Assert.True(pbrOn.EmissionEnabled);
+            Assert.True(pbrOn.EmissionLinear.r > 0.9f);
+            Assert.Equal(0.4f, pbrOn.AlphaCutoff, 3);
+        }
+
+        sealed class RecordingBackend : IMobileRenderBackend
+        {
+            public bool BeganFrame;
+            public bool FinishedFrame;
+            public readonly List<(ulong TargetTexId, uint Width, uint Height, bool IsOverlay)> Passes = new();
+
+            public bool UseUberLitPacking => true;
+            public bool SupportsPassLightingAndShadows => false;
+            public void BeginFrame(int width, int height) => BeganFrame = true;
+            public ulong EnsureRenderTarget(RenderTexture rt) => (ulong)(uint)rt.GetInstanceID() + 100UL;
+            public void BeginPass(ulong targetTexId, uint targetWidth, uint targetHeight, bool isOverlay, uint clearFlags, Color clearColor, float* viewProj16, Vector3 cameraPos) =>
+                Passes.Add((targetTexId, targetWidth, targetHeight, isOverlay));
+            public void EndPass() { }
+            public void FinishFrame(int displayCameraCount, int activeRendererCount, int opaqueCount, int transparentCount, int worldDraws, int overlayDraws) => FinishedFrame = true;
+            public void SortDrawKeys(MobileDrawSortKey* keys, int count, uint* outOpaque, out int opaqueCount, uint* outTransparent, out int transparentCount)
+            {
+                opaqueCount = 0;
+                transparentCount = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (keys[i].Queue <= 2500) outOpaque[opaqueCount++] = keys[i].EntryIndex;
+                    else outTransparent[transparentCount++] = keys[i].EntryIndex;
+                }
+            }
+            public void SubmitPassLighting(in MobileSceneLightingInput input, MobileRawSceneLight* lights, int lightCount) { }
+            public void PrepareMeshForCpu(Mesh mesh) { }
+            public bool IsPackedMesh(Mesh mesh) => false;
+            public MobilePackedMaterialMeta GetPackedMaterialMeta(Material mat) => null;
+            public int EmitMeshSubmesh(Mesh mesh, int subMeshIndex, Material mat, Texture overrideTexture, Color color, in Matrix4x4 model, int queue, bool isDynamic, bool castShadows, bool receiveShadows, in MobileMaterialResolution resolved) => 1;
+            public int EmitSprite(SpriteRenderer sr, Material mat, in MobileMaterialResolution resolved) => 1;
+            public int EmitParticleGeometry(ParticleSystemRenderer.Geometry geom, Material mat, in MobileMaterialResolution resolved) => 1;
+            public int EmitLineStrip(LineStrip strip, Material mat, in MobileMaterialResolution resolved) => 1;
+            public int EmitSkybox(in ShaderLab.MobileSkyboxParams sky) => 1;
+            public int EmitCanvasSubmesh(CanvasRenderer cr, Mesh mesh, int subMeshIndex, int[] indices, in Matrix4x4 model, in MobileMaterialResolution resolved, bool hasClip, float clipMinX, float clipMinY, float clipMaxX, float clipMaxY) => 1;
+        }
+    }
+}
