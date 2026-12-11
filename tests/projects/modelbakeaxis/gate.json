@@ -4,9 +4,11 @@
   "engine_paths": [
     "crates/unbound-assets/src/model.rs",
     "crates/unbound-assets/src/model/axes.rs",
+    "crates/unbound-assets/src/model/fbx_smoothing.rs",
     "crates/unbound-assets/src/model/normals.rs",
     "crates/unbound-assets/src/model/pivots.rs",
     "crates/unbound-assets/src/model/skinned_bounds.rs",
-    "crates/unbound-assets/src/model/tangent_space.rs"
+    "crates/unbound-assets/src/model/tangent_space.rs",
+    "managed/UnityEngine/Graphics/SkinnedMeshRenderer.cs"
   ]
 }

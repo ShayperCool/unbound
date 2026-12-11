@@ -316,6 +316,9 @@ def build_rigged_fbx(
     include_blend_shapes=True,
     mesh_geo=False,
     zero_tip_bone=False,
+    spine_pivots=True,
+    tip_anim_rot=False,
+    tip_scaling_pivot=False,
 ):
     pts, corners, uvs, normals, tangents, binormals, weights = asymmetric_column()
     objects = [mesh_geometry(100, "Body", pts, corners, uvs, normals, tangents, binormals, include_tangents)]
@@ -337,6 +340,29 @@ def build_rigged_fbx(
     rig_world = node_matrix({"Lcl Translation": (0.5, 0.25, -0.75), "Lcl Rotation": (5.0, 10.0, -15.0), "Lcl Scaling": (1.0, 1.0, 1.0)})
     mesh_world = node_matrix(mesh_props)
 
+    spine_props = {
+        "Lcl Translation": (0.1, 1.8, 0.25),
+        "Lcl Rotation": (-12.0, 22.0, -8.0),
+        "Lcl Scaling": (1.0, 1.0, 1.0),
+    }
+    if spine_pivots:
+        spine_props.update(
+            {
+                "RotationActive": 1,
+                "RotationOrder": 4,  # ZXY
+                "PreRotation": (20.0, -10.0, 30.0),
+                "RotationPivot": (0.15, 0.25, -0.1),
+                "ScalingPivot": (0.15, 0.25, -0.1),
+            }
+        )
+    tip_props = {
+        "Lcl Translation": (-0.15, 1.9, 0.2),
+        "Lcl Rotation": (0.0, 0.0, 0.0) if (zero_tip_bone and not tip_anim_rot) else (15.0, 5.0, -25.0),
+        "Lcl Scaling": (0.0, 0.0, 0.0) if zero_tip_bone else (0.95, 1.05, 1.1),
+    }
+    if tip_scaling_pivot:
+        tip_props["ScalingPivot"] = (0.2, -0.1, 0.3)
+
     bone_specs = [
         (
             "Hips",
@@ -351,27 +377,14 @@ def build_rigged_fbx(
         (
             "Spine",
             "Hips",
-            {
-                "Lcl Translation": (0.1, 1.8, 0.25),
-                "Lcl Rotation": (-12.0, 22.0, -8.0),
-                "Lcl Scaling": (1.0, 1.0, 1.0),
-                "RotationActive": 1,
-                "RotationOrder": 4,  # ZXY
-                "PreRotation": (20.0, -10.0, 30.0),
-                "RotationPivot": (0.15, 0.25, -0.1),
-                "ScalingPivot": (0.15, 0.25, -0.1),
-            },
+            spine_props,
             (-20.0, 35.0, 18.0),
         ),
         (
             "Tip",
             "Spine",
-            {
-                "Lcl Translation": (-0.15, 1.9, 0.2),
-                "Lcl Rotation": (0.0, 0.0, 0.0) if zero_tip_bone else (15.0, 5.0, -25.0),
-                "Lcl Scaling": (0.0, 0.0, 0.0) if zero_tip_bone else (0.95, 1.05, 1.1),
-            },
-            (0.0, 0.0, 0.0) if zero_tip_bone else (30.0, -20.0, 40.0),
+            tip_props,
+            (0.0, 0.0, 0.0) if (zero_tip_bone and not tip_anim_rot) else (30.0, -20.0, 40.0),
         ),
     ]
 
@@ -467,7 +480,7 @@ def build_rigged_fbx(
     links.append((601, 600))
 
     # 1) Hips: Lcl Translation (3 keys), Lcl Rotation (>180 deg turn on Y, 4 keys), Lcl Scaling (non-uniform)
-    # 2) Spine: Lcl Rotation (non-XYZ order + PreRotation, 3 keys), partial Lcl Translation (only X keyed, Y/Z fallback to rest!)
+    # 2) Spine: Lcl Rotation (non-XYZ order + PreRotation when spine_pivots, 3 keys), Lcl Translation (3 keys)
     # 3) Tip: Lcl Rotation (3 keys), constant Lcl Scaling equal to rest (tests removeConstantScaleCurves)
     # 4) BlendShapeChannel Grow: DeformPercent (25 -> 100 -> 10)
     vec_tracks = [
@@ -481,9 +494,9 @@ def build_rigged_fbx(
             660,
             312,
             "Lcl Rotation",
-            (0.0, 0.0, 0.0) if zero_tip_bone else (30.0, -20.0, 40.0),
+            (0.0, 0.0, 0.0) if (zero_tip_bone and not tip_anim_rot) else (30.0, -20.0, 40.0),
             []
-            if zero_tip_bone
+            if (zero_tip_bone and not tip_anim_rot)
             else [(0, t3, [30.0, -40.0, 60.0]), (1, t3, [-20.0, 50.0, -10.0]), (2, t3, [40.0, -30.0, 25.0])],
         ),
         (
@@ -788,6 +801,17 @@ def main():
             build_rigged_fbx(up=2, front=1, front_sign=-1, include_tangents=False),
             dict(bake=1, normal_import_mode=1, tangent_import_mode=3, blend_shape_normal_mode=1),
         ),
+        # Imported blend shape normals (blendShapeNormalImportMode=Import) + MikkTSpace tangents
+        (
+            "ZupRh_ShapeImport_Unbaked",
+            build_rigged_fbx(up=2, front=1, front_sign=-1, include_tangents=False),
+            dict(bake=0, normal_import_mode=0, tangent_import_mode=3, blend_shape_normal_mode=0),
+        ),
+        (
+            "ZupRh_ShapeImport_Baked",
+            build_rigged_fbx(up=2, front=1, front_sign=-1, include_tangents=False),
+            dict(bake=1, normal_import_mode=0, tangent_import_mode=3, blend_shape_normal_mode=0),
+        ),
         # Single-root animated mesh: preserveHierarchy 0 vs 1
         (
             "ZupRh_SingleRoot_Baked",
@@ -799,11 +823,51 @@ def main():
             build_single_root_anim_fbx(up=2, front=1, front_sign=-1),
             dict(bake=1, preserve_hierarchy=1, avatar_setup=0, motion_node="", tangent_import_mode=0),
         ),
-        # Singular zero-scale rest bone under bakeAxisConversion
+        # Singular zero-scale rest bone: pivoted parent unbaked vs baked, unpivoted parent unbaked vs baked,
+        # and animated rotation + ScalingPivot + root motion on the zero-scale bone
+        (
+            "ZupRh_ZeroBone_Unbaked",
+            build_rigged_fbx(up=2, front=1, front_sign=-1, zero_tip_bone=True),
+            dict(bake=0),
+        ),
         (
             "ZupRh_ZeroBone_Baked",
             build_rigged_fbx(up=2, front=1, front_sign=-1, zero_tip_bone=True),
             dict(bake=1),
+        ),
+        (
+            "ZupRh_ZeroBoneNoPivot_Unbaked",
+            build_rigged_fbx(up=2, front=1, front_sign=-1, zero_tip_bone=True, spine_pivots=False),
+            dict(bake=0),
+        ),
+        (
+            "ZupRh_ZeroBoneNoPivot_Baked",
+            build_rigged_fbx(up=2, front=1, front_sign=-1, zero_tip_bone=True, spine_pivots=False),
+            dict(bake=1),
+        ),
+        (
+            "ZupRh_ZeroBoneAnim_Unbaked",
+            build_rigged_fbx(
+                up=2,
+                front=1,
+                front_sign=-1,
+                zero_tip_bone=True,
+                tip_anim_rot=True,
+                tip_scaling_pivot=True,
+            ),
+            dict(bake=0, motion_node="Rig/Hips/Spine/Tip"),
+        ),
+        (
+            "ZupRh_ZeroBoneAnim_Baked",
+            build_rigged_fbx(
+                up=2,
+                front=1,
+                front_sign=-1,
+                zero_tip_bone=True,
+                tip_anim_rot=True,
+                tip_scaling_pivot=True,
+            ),
+            dict(bake=1, motion_node="Rig/Hips/Spine/Tip"),
         ),
     ]
 
