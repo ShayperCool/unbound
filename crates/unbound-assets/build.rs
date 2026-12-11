@@ -138,12 +138,14 @@ mod full_build {
     fn build_crunch(native: &Path) {
         let prepare = native.join("crunch/source.py");
         let adapter = native.join("unbound_crunch.cpp");
+        let threading = native.join("unbound_crunch_threading.h");
         println!("cargo:rerun-if-changed={}", prepare.display());
         println!(
             "cargo:rerun-if-changed={}",
             native.join("pinned_source.py").display()
         );
         println!("cargo:rerun-if-changed={}", adapter.display());
+        println!("cargo:rerun-if-changed={}", threading.display());
         for key in [
             "XDG_CACHE_HOME",
             "UNBOUND_CRUNCH_ARCHIVE",
@@ -198,15 +200,17 @@ mod full_build {
         if msvc {
             build.flag("/FIstdint.h").define("WIN32", None);
         } else {
-            // The portable library path: no pthreads, no GCC-specific platform code.
+            // Portable ANSI path with C++14 standard-library threading (no pthreads/x86 asm).
             build
                 .flag("-include")
                 .flag("stdint.h")
-                .define("CRNLIB_ANSI_CPLUSPLUS", "1");
+                .define("CRNLIB_ANSI_CPLUSPLUS", "1")
+                .define("UNBOUND_CRUNCH_STD_THREADS", "1");
         }
         build
             .files(files)
             .file(adapter)
+            .include(native)
             .include(&source)
             .include(root.join("inc"))
             .define("NDEBUG", None)

@@ -9,7 +9,7 @@ import pinned_source  # noqa: E402
 REVISION = '8708900eca8ec609d279270e72936258f81ddfb7'
 SHA256 = '93068c7a541532b5ce4568ccac945e7cf43c2ac5a01d6a98b8c64ae53175cebf'
 URL = f'https://codeload.github.com/Unity-Technologies/crunch/tar.gz/{REVISION}'
-PATCH_VERSION = 2
+PATCH_VERSION = 3
 
 
 def patch(root, name, replacements):
@@ -46,6 +46,14 @@ def adjust(root):
     patch(root, 'crn_timer.cpp', [('#include <sys/timex.h>', '#include <sys/time.h>')])
     patch(root, 'crn_jpge.cpp', [
         ('#include <malloc.h>', '#if defined(__APPLE__)\n#include <malloc/malloc.h>\n#else\n#include <malloc.h>\n#endif'),
+    ])
+    patch(root, 'crn_core.h', [
+        ('#define CRNLIB_USE_GCC_ATOMIC_BUILTINS 0',
+         '#if defined(UNBOUND_CRUNCH_STD_THREADS) && defined(__GNUC__)\n#define CRNLIB_USE_GCC_ATOMIC_BUILTINS 1\n#else\n#define CRNLIB_USE_GCC_ATOMIC_BUILTINS 0\n#endif'),
+    ])
+    patch(root, 'crn_threading.h', [
+        ('#if CRNLIB_USE_WIN32_API',
+         '#if defined(UNBOUND_CRUNCH_STD_THREADS)\n#include "unbound_crunch_threading.h"\n#elif CRNLIB_USE_WIN32_API'),
     ])
     patch(root, '../inc/crn_decomp.h', [
         ('#include <malloc.h>', '#if defined(__APPLE__)\n#include <malloc/malloc.h>\n#define CRND_ALLOCATION_SIZE malloc_size\n#else\n#include <malloc.h>\n#define CRND_ALLOCATION_SIZE malloc_usable_size\n#endif'),

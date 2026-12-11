@@ -52,12 +52,13 @@ pub fn encode_alpha(alpha: &[u8; 16]) -> [u8; 8] {
         (lo.min(a.into()), hi.max(a.into()))
     });
     let error = |base: i32, mods: &[i32; 8], mul: i32, bound: i64| -> i64 {
+        let pal = mods.map(|m| (base + m * mul).clamp(0, 255));
         let mut sum = 0i64;
         for &a in alpha {
             let a = i32::from(a);
             let mut best = i32::MAX;
-            for m in mods {
-                let d = (base + m * mul).clamp(0, 255) - a;
+            for p in pal {
+                let d = p - a;
                 best = best.min(d * d);
             }
             sum += i64::from(best);
@@ -89,18 +90,23 @@ pub fn encode_alpha(alpha: &[u8; 16]) -> [u8; 8] {
     }
     let (_, table, mul, base) = best;
     let mods = eac_modifiers(table);
+    let pal = mods.map(|m| (base + m * mul).clamp(0, 255));
     // Indices of the texels column by column, three bits each, the first texel highest.
     let mut bits = 0u64;
     for x in 0..4 {
         for y in 0..4 {
             let a = i32::from(alpha[y * 4 + x]);
-            let index = (0..8)
-                .min_by_key(|&i| {
-                    let d = (base + mods[i] * mul).clamp(0, 255) - a;
-                    d * d
-                })
-                .unwrap();
-            bits = (bits << 3) | index as u64;
+            let mut best_err = i32::MAX;
+            let mut index = 0u64;
+            for (i, &p) in pal.iter().enumerate() {
+                let d = p - a;
+                let err = d * d;
+                if err < best_err {
+                    best_err = err;
+                    index = i as u64;
+                }
+            }
+            bits = (bits << 3) | index;
         }
     }
     let mut out = [0u8; 8];
@@ -143,26 +149,38 @@ fn fit_half(
     second: bool,
     base: [i32; 3],
 ) -> (i64, u32, [u32; 8]) {
+    let mut texels = [[0i32; 3]; 8];
+    for (i, (x, y)) in half(flip, second).enumerate() {
+        let t = block[y * 4 + x];
+        texels[i] = [i32::from(t[0]), i32::from(t[1]), i32::from(t[2])];
+    }
     let mut best = (i64::MAX, 0, [0; 8]);
     for (table, mods) in ETC1_MODIFIERS.iter().enumerate() {
+        let pal = mods.map(|m| {
+            [
+                (base[0] + m).clamp(0, 255),
+                (base[1] + m).clamp(0, 255),
+                (base[2] + m).clamp(0, 255),
+            ]
+        });
         let mut sum = 0i64;
         let mut indices = [0u32; 8];
-        for (i, (x, y)) in half(flip, second).enumerate() {
-            let t = block[y * 4 + x];
-            let (mut e, mut pick) = (i64::MAX, 0);
-            for (k, m) in mods.iter().enumerate() {
-                let err: i64 = (0..3)
-                    .map(|c| {
-                        let d = i64::from((base[c] + m).clamp(0, 255)) - i64::from(t[c]);
-                        d * d
-                    })
-                    .sum();
+        for (i, t) in texels.iter().enumerate() {
+            let (mut e, mut pick) = (i32::MAX, 0u32);
+            for (k, p) in pal.iter().enumerate() {
+                let d0 = p[0] - t[0];
+                let d1 = p[1] - t[1];
+                let d2 = p[2] - t[2];
+                let err = d0 * d0 + d1 * d1 + d2 * d2;
                 if err < e {
                     (e, pick) = (err, k as u32);
                 }
             }
             indices[i] = pick;
-            sum += e;
+            sum += i64::from(e);
+            if sum >= best.0 {
+                break;
+            }
         }
         if sum < best.0 {
             best = (sum, table as u32, indices);
@@ -252,31 +270,61 @@ fn fit_punchthrough_half(
     second: bool,
     base: [i32; 3],
 ) -> (i64, u32, [u32; 8]) {
+    let mut texels = [[0u8; 4]; 8];
+    for (i, (x, y)) in half(flip, second).enumerate() {
+        texels[i] = block[y * 4 + x];
+    }
     let mut best = (i64::MAX, 0, [0; 8]);
     for (table, mods) in ETC1_MODIFIERS.iter().enumerate() {
-        let choices = [(0u32, 0i32), (1u32, mods[1]), (3u32, mods[3])];
+        let choices = [
+            (
+                0u32,
+                [
+                    base[0].clamp(0, 255),
+                    base[1].clamp(0, 255),
+                    base[2].clamp(0, 255),
+                ],
+            ),
+            (
+                1u32,
+                [
+                    (base[0] + mods[1]).clamp(0, 255),
+                    (base[1] + mods[1]).clamp(0, 255),
+                    (base[2] + mods[1]).clamp(0, 255),
+                ],
+            ),
+            (
+                3u32,
+                [
+                    (base[0] + mods[3]).clamp(0, 255),
+                    (base[1] + mods[3]).clamp(0, 255),
+                    (base[2] + mods[3]).clamp(0, 255),
+                ],
+            ),
+        ];
         let mut sum = 0i64;
         let mut indices = [0u32; 8];
-        for (i, (x, y)) in half(flip, second).enumerate() {
-            let t = block[y * 4 + x];
+        for (i, t) in texels.iter().enumerate() {
             if t[3] < 128 {
                 indices[i] = 2;
                 continue;
             }
-            let (mut e, mut pick) = (i64::MAX, 0);
-            for (idx, m) in choices {
-                let err: i64 = (0..3)
-                    .map(|c| {
-                        let d = i64::from((base[c] + m).clamp(0, 255)) - i64::from(t[c]);
-                        d * d
-                    })
-                    .sum();
+            let (r, g, b) = (i32::from(t[0]), i32::from(t[1]), i32::from(t[2]));
+            let (mut e, mut pick) = (i32::MAX, 0u32);
+            for (idx, p) in choices {
+                let d0 = p[0] - r;
+                let d1 = p[1] - g;
+                let d2 = p[2] - b;
+                let err = d0 * d0 + d1 * d1 + d2 * d2;
                 if err < e {
                     (e, pick) = (err, idx);
                 }
             }
             indices[i] = pick;
-            sum += e;
+            sum += i64::from(e);
+            if sum >= best.0 {
+                break;
+            }
         }
         if sum < best.0 {
             best = (sum, table as u32, indices);
@@ -598,6 +646,99 @@ mod tests {
         texture2ddecoder::decode_etc2_rgba1_block(&encoded_extreme, &mut decoded);
         for p in decoded {
             assert_eq!(p.to_le_bytes()[3], 255);
+        }
+    }
+
+    #[test]
+    fn etc_and_eac_encoders_match_reference_search_bit_for_bit() {
+        let mut block = [[0u8; 4]; 16];
+        for (i, px) in block.iter_mut().enumerate() {
+            *px = [
+                ((i * 19 + 11) & 0xff) as u8,
+                ((i * 37 + 5) & 0xff) as u8,
+                ((i * 53 + 29) & 0xff) as u8,
+                ((i * 17) & 0xff) as u8,
+            ];
+        }
+        // Verify optimized fit_half matches unoptimized table/modifier scan bit-for-bit.
+        for flip in [false, true] {
+            for second in [false, true] {
+                let base = [120, 95, 160];
+                let got = fit_half(&block, flip, second, base);
+                let mut ref_best = (i64::MAX, 0u32, [0u32; 8]);
+                for (table, mods) in ETC1_MODIFIERS.iter().enumerate() {
+                    let mut sum = 0i64;
+                    let mut indices = [0u32; 8];
+                    for (i, (x, y)) in half(flip, second).enumerate() {
+                        let t = block[y * 4 + x];
+                        let (mut e, mut pick) = (i64::MAX, 0u32);
+                        for (k, m) in mods.iter().enumerate() {
+                            let err: i64 = (0..3)
+                                .map(|c| {
+                                    let d =
+                                        i64::from((base[c] + m).clamp(0, 255)) - i64::from(t[c]);
+                                    d * d
+                                })
+                                .sum();
+                            if err < e {
+                                (e, pick) = (err, k as u32);
+                            }
+                        }
+                        indices[i] = pick;
+                        sum += e;
+                    }
+                    if sum < ref_best.0 {
+                        ref_best = (sum, table as u32, indices);
+                    }
+                }
+                assert_eq!(got, ref_best);
+            }
+        }
+        // Verify encode_alpha matches unoptimized search bit-for-bit on a full-range ramp.
+        let alpha_in = block.map(|p| p[3]);
+        let alpha = encode_alpha(&alpha_in);
+        let (lo, hi) = alpha_in.iter().fold((255i32, 0i32), |(lo, hi), &a| {
+            (lo.min(a.into()), hi.max(a.into()))
+        });
+        let mut ref_best = (i64::MAX, 0usize, 1i32, lo);
+        'ref_search: for table in 0..16 {
+            let mods = eac_modifiers(table);
+            let (low, high) = (mods[3], mods[7]);
+            let span = high - low;
+            let fit = ((hi - lo + span - 1) / span).clamp(1, 15);
+            for mul in (fit - 1).max(1)..=(fit + 1).min(15) {
+                let centre = ((lo - low * mul) + (hi - high * mul)) / 2;
+                for base in centre - 1..=centre + 1 {
+                    let base = base.clamp(0, 255);
+                    let mut sum = 0i64;
+                    for &a in &alpha_in {
+                        let a = i32::from(a);
+                        let best_d = mods
+                            .iter()
+                            .map(|m| {
+                                let d = (base + m * mul).clamp(0, 255) - a;
+                                d * d
+                            })
+                            .min()
+                            .unwrap();
+                        sum += i64::from(best_d);
+                    }
+                    if sum < ref_best.0 {
+                        ref_best = (sum, table, mul, base);
+                        if sum == 0 {
+                            break 'ref_search;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(alpha[0], ref_best.3 as u8);
+        assert_eq!(alpha[1], ((ref_best.2 as u8) << 4) | ref_best.1 as u8);
+        for y in 0..4 {
+            for x in 0..4 {
+                let decoded = eac_texel(&alpha, x, y, false) as i32;
+                assert!((decoded - i32::from(alpha_in[y * 4 + x])).abs() <= 24);
+            }
         }
     }
 }

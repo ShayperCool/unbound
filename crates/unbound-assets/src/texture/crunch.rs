@@ -3,6 +3,39 @@ use super::{BlockFormat, Blocks, MipLevel};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Tracks concurrent Crunch encodes so helper threads scale down automatically when multiple
+/// textures are already encoding in parallel (avoiding CPU oversubscription).
+static ACTIVE_CRUNCH_ENCODES: AtomicUsize = AtomicUsize::new(0);
+/// Minimum base pixel count before spawning Crunch helper threads.
+const CRUNCH_MT_PIXEL_THRESHOLD: usize = 64 * 64;
+/// Maximum Crunch helper threads per encode (total threads = helper_threads + 1).
+const MAX_CRUNCH_HELPER_THREADS: usize = 7;
+
+struct ActiveCrunchGuard;
+impl ActiveCrunchGuard {
+    fn enter() -> (Self, usize) {
+        let active = ACTIVE_CRUNCH_ENCODES.fetch_add(1, Ordering::AcqRel) + 1;
+        (Self, active)
+    }
+}
+impl Drop for ActiveCrunchGuard {
+    fn drop(&mut self) {
+        ACTIVE_CRUNCH_ENCODES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn choose_helper_threads(width: u32, height: u32, active_encodes: usize) -> u32 {
+    if (width as usize).saturating_mul(height as usize) < CRUNCH_MT_PIXEL_THRESHOLD {
+        return 0;
+    }
+    let avail = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(MAX_CRUNCH_HELPER_THREADS + 1);
+    let budget = avail / active_encodes.max(1);
+    budget.saturating_sub(1).min(MAX_CRUNCH_HELPER_THREADS) as u32
+}
 
 /// The public Crunch library's maximum level resolution.
 pub const MAX_RESOLUTION: u32 = 4096;
@@ -52,6 +85,7 @@ unsafe extern "C" {
         format: u32,
         quality: u32,
         perceptual: bool,
+        helper_threads: u32,
         output: *mut *mut c_void,
         length: *mut usize,
     ) -> i32;
@@ -79,6 +113,20 @@ pub fn encode(
     format: CrunchFormat,
     quality: i32,
     perceptual: bool,
+) -> Result<Vec<u8>> {
+    let (_guard, active) = ActiveCrunchGuard::enter();
+    let helper_threads = mips.first().map_or(0, |first| {
+        choose_helper_threads(first.width, first.height, active)
+    });
+    encode_with_helper_threads(mips, format, quality, perceptual, helper_threads)
+}
+
+fn encode_with_helper_threads(
+    mips: &[MipLevel],
+    format: CrunchFormat,
+    quality: i32,
+    perceptual: bool,
+    helper_threads: u32,
 ) -> Result<Vec<u8>> {
     let first = mips
         .first()
@@ -125,6 +173,7 @@ pub fn encode(
             format.unity_format() as u32,
             quality.clamp(0, 100) as u32,
             perceptual,
+            helper_threads,
             &mut pointer,
             &mut length,
         )
@@ -300,5 +349,55 @@ mod tests {
                 handle.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn multithreaded_crunch_matches_single_threaded_bit_for_bit() {
+        let mips: Vec<_> = [
+            (128, 128),
+            (64, 64),
+            (32, 32),
+            (16, 16),
+            (8, 8),
+            (4, 4),
+            (2, 2),
+            (1, 1),
+        ]
+        .into_iter()
+        .map(|(width, height)| MipLevel {
+            width,
+            height,
+            data: (0..width * height)
+                .flat_map(|i| {
+                    let x = i % width;
+                    let y = i / width;
+                    [
+                        ((x * 17 + y * 5) & 0xff) as u8,
+                        ((x * 9 ^ y * 13) & 0xff) as u8,
+                        ((x * 3 + y * 23) & 0xff) as u8,
+                        if (x + y) % 4 == 0 { 48 } else { 255 },
+                    ]
+                })
+                .collect(),
+        })
+        .collect();
+        for format in [
+            CrunchFormat::Dxt1,
+            CrunchFormat::Dxt5,
+            CrunchFormat::Etc1,
+            CrunchFormat::Etc2Rgba8,
+        ] {
+            for quality in [0, 50, 100] {
+                let single = encode_with_helper_threads(&mips, format, quality, true, 0).unwrap();
+                for helpers in [3u32, 7u32] {
+                    let multi =
+                        encode_with_helper_threads(&mips, format, quality, true, helpers).unwrap();
+                    assert_eq!(
+                        multi, single,
+                        "Crunch {format:?} q={quality} helpers={helpers} diverged from single-threaded"
+                    );
+                }
+            }
+        }
     }
 }

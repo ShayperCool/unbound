@@ -10,6 +10,18 @@
 #include "crn_timer.h"
 #include "crnlib.h"
 #include "crn_defs.h"
+#include "crn_threading.h"
+#include <thread>
+
+#if defined(UNBOUND_CRUNCH_STD_THREADS)
+namespace crnlib {
+uint g_number_of_processors = 1;
+void crn_threading_init() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    g_number_of_processors = hw > 0 ? hw : 1;
+}
+}
+#endif
 
 namespace {
 // UnityEngine.TextureFormat values, also mapped by Rust's CrunchFormat.
@@ -72,7 +84,7 @@ bool archive_info(const uint8_t* bytes, size_t size, crnd::crn_texture_info& inf
 extern "C" {
 int unbound_crunch_encode(const uint32_t* pixels, size_t count, unsigned width, unsigned height,
                          unsigned levels, unsigned format, unsigned quality, bool perceptual,
-                         void** output, size_t* length) {
+                         unsigned helper_threads, void** output, size_t* length) {
     if (!output || !length) return 0;
     *output = nullptr;
     *length = 0;
@@ -80,11 +92,12 @@ int unbound_crunch_encode(const uint32_t* pixels, size_t count, unsigned width, 
         || height > cCRNMaxLevelResolution || !levels || levels > cCRNMaxLevels
         || codec_format(format) == cCRNFmtInvalid) return 0;
     try {
-        // Initialize shared console and timer state once before concurrent encodes.
-        // With m_num_helper_threads = 0 and console output disabled, crn_compress uses only
-        // per-call state and read-only startup tables, so imports can encode in parallel.
+        // Initialize shared threading, console and timer state once before concurrent encodes.
+        // With console output disabled, crn_compress uses only per-call state and read-only
+        // startup tables, so imports can encode in parallel.
         static std::once_flag init_once;
         std::call_once(init_once, [] {
+            crnlib::crn_threading_init();
             crnlib::console::init();
             crnlib::console::disable_output();
             crnlib::timer::init();
@@ -97,8 +110,8 @@ int unbound_crunch_encode(const uint32_t* pixels, size_t count, unsigned width, 
         params.m_userdata0 = ArchiveVariant;
         params.m_quality_level = static_cast<unsigned>((quality > 100 ? 100 : quality) * 0.01 * 255);
         params.set_flag(cCRNCompFlagPerceptual, perceptual);
-        // The portable library path has no worker threads; imports use the engine's job pool.
-        params.m_num_helper_threads = 0;
+        params.m_num_helper_threads =
+            helper_threads > cCRNMaxHelperThreads ? cCRNMaxHelperThreads : helper_threads;
         size_t at = 0;
         for (unsigned mip = 0; mip < levels; ++mip) {
             const size_t size = size_t(width) * height;

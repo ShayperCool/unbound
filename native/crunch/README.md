@@ -13,5 +13,6 @@ Prepared source carries modification notices for portability patches:
 - `crn_console.cpp` returns early in `console::vprintf` when console output is disabled with no output hooks or log stream, avoiding unsynchronized counter writes on the portable ANSI path during concurrent encodes.
 - `crn_timer.cpp` includes the portable time declarations.
 - `crn_jpge.cpp` and `inc/crn_decomp.h` use Apple's allocation declarations there.
+- `crn_core.h` and `crn_threading.h` enable atomic builtins and include `../unbound_crunch_threading.h` (standard C++14 `std::thread` task pool and synchronization primitives) when `UNBOUND_CRUNCH_STD_THREADS` is defined.
 
-The build disables fast-math and fused multiply-add contraction. The portable ANSI path uses no helper threads. Archive and transcoded-block comparisons are recorded by `tests/projects/texturecompression` against Unity 6000.0.71f1.
+The build disables fast-math and fused multiply-add contraction. Single-texture encodes may use Crunch helper threads through the portable C++14 task pool while keeping archives byte-for-byte identical to single-threaded encodes. Archive and transcoded-block comparisons are recorded by `tests/projects/texturecompression` against Unity 6000.0.71f1.
