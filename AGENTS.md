@@ -77,6 +77,12 @@ If `~/.codex/projects/unbound/AGENTS.md` exists, read and follow it before start
   `native/physx/UNBOUND_PATCHES.md`: file/function, change, Unity behavior that requires
   it, and the confirming runnable probe or canonical reference. Distinguish measured
   behavior from internal-mechanism inference.
+- **Native/Rust boundary for performance-critical subsystems:** Rendering (culling, sorting,
+  batching, draw tables, pass/GPU submission, shaders, mesh/vertex deformation), physics, audio
+  mixing, asset decoding/importing, and hot-path frame orchestration belong in Rust/native crates
+  (`crates/`, `native/`). Managed C# (`managed/`) is strictly for the Unity C# API surface,
+  compatibility types, and thin zero-alloc bridges forwarding handles/buffers across the native
+  boundary — never build large per-frame renderers, cullers, or heavy engine loops in C#.
 
 ## Unity contracts and parity decisions
 
@@ -144,6 +150,9 @@ these requirements in each worker and reviewer brief.
 - Check that each documented guarantee has a control where it changes the result. A missing
   control is P2, and an implementation that contradicts the documentation is P1 unless an Editor
   capture demonstrates the behaviour.
+- Implementing new rendering or performance-critical hot-path subsystems in managed C# instead of
+  Rust/native is a P2 (or P1 when it causes frame-time/allocation regressions or duplicates native
+  engine subsystems).
 
 ## Multi-agent work
 
