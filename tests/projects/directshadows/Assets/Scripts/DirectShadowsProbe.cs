@@ -41,14 +41,14 @@ public class DirectShadowsProbe : MonoBehaviour
         return (groundRenderer, casterRenderer);
     }
 
-    Light Directional(Vector3 euler, LightShadows shadows, float strength = 0.7f)
+    Light Directional(Vector3 euler, LightShadows shadows, float strength = 0.7f, Color? color = null, float intensity = 1f)
     {
         var go = Add(new GameObject("directional"));
         go.transform.rotation = Quaternion.Euler(euler);
         var l = go.AddComponent<Light>();
         l.type = LightType.Directional;
-        l.color = Color.white;
-        l.intensity = 1f;
+        l.color = color ?? Color.white;
+        l.intensity = intensity;
         l.shadows = shadows;
         l.shadowStrength = strength;
         l.shadowBias = 0.05f;
@@ -56,7 +56,7 @@ public class DirectShadowsProbe : MonoBehaviour
         return l;
     }
 
-    void Capture(string dir, string name)
+    void Capture(string dir, string name, Action<Camera> configure = null)
     {
         var go = Add(new GameObject("camera"));
         go.transform.position = new Vector3(0f, 2.6f, -4.2f);
@@ -66,18 +66,22 @@ public class DirectShadowsProbe : MonoBehaviour
         camera.nearClipPlane = 0.3f;
         camera.farClipPlane = 50f;
         camera.clearFlags = CameraClearFlags.SolidColor;
-        camera.backgroundColor = new Color(0.08f, 0.1f, 0.14f);
+        camera.backgroundColor = new Color(0.05f, 0.05f, 0.08f);
+        configure?.Invoke(camera);
         var target = new RenderTexture(Width, Height, 24, RenderTextureFormat.ARGB32);
         camera.targetTexture = target;
         camera.Render();
-        RenderTexture.active = target;
-        var texture = new Texture2D(Width, Height, TextureFormat.RGBA32, false);
-        texture.ReadPixels(new Rect(0, 0, Width, Height), 0, 0);
-        texture.Apply();
-        RenderTexture.active = null;
+        if (!string.IsNullOrEmpty(name))
+        {
+            RenderTexture.active = target;
+            var texture = new Texture2D(Width, Height, TextureFormat.RGBA32, false);
+            texture.ReadPixels(new Rect(0, 0, Width, Height), 0, 0);
+            texture.Apply();
+            RenderTexture.active = null;
+            File.WriteAllBytes(Path.Combine(dir, name + ".png"), texture.EncodeToPNG());
+            DestroyImmediate(texture);
+        }
         camera.targetTexture = null;
-        File.WriteAllBytes(Path.Combine(dir, name + ".png"), texture.EncodeToPNG());
-        DestroyImmediate(texture);
         DestroyImmediate(target);
         foreach (var o in m_Case) DestroyImmediate(o);
         m_Case.Clear();
@@ -99,43 +103,58 @@ public class DirectShadowsProbe : MonoBehaviour
         };
         Application.logMessageReceived += onLog;
 
+        Material mobileDiffuse = null;
+        Material standard = null;
+        Material compactMat = null;
         try
         {
             RenderSettings.ambientMode = AmbientMode.Flat;
-            RenderSettings.ambientLight = new Color(0.15f, 0.15f, 0.18f);
+            RenderSettings.ambientLight = new Color(0.05f, 0.05f, 0.05f);
+            RenderSettings.reflectionIntensity = 0f;
             QualitySettings.shadows = ShadowQuality.All;
             QualitySettings.shadowCascades = 4;
             QualitySettings.shadowDistance = 40f;
             QualitySettings.shadowResolution = ShadowResolution.Medium;
 
-            var mobileDiffuse = new Material(Shader.Find("Mobile/Diffuse"));
-            var standard = new Material(Shader.Find("Standard")) { color = Color.white };
+            mobileDiffuse = new Material(Shader.Find("Mobile/Diffuse"));
+            standard = new Material(Shader.Find("Standard")) { color = Color.white };
             var compactShader = Shader.Find("Probe/CompactColorDiffuse");
-            var compactMat = new Material(compactShader) { name = "CompactMat" };
+            compactMat = new Material(compactShader) { name = "CompactMat" };
             Color initialColor = compactMat.color;
             compactMat.color = new Color(0.9f, 0.75f, 0.25f, 1f);
             Color updatedColor = compactMat.color;
 
-            // 1. Direct soft shadow with Mobile/Diffuse + LightEvent observation.
+            // 1. Direct soft shadow with Mobile/Diffuse + LightEvent & CameraEvent.Before/AfterDepthTexture observation.
             Stage(mobileDiffuse, mobileDiffuse);
             var sun = Directional(new Vector3(50f, -35f, 0f), LightShadows.Soft);
             int beforeShadowId = Shader.PropertyToID("_ProbeEvBeforeShadow");
             int afterShadowId = Shader.PropertyToID("_ProbeEvAfterShadow");
             int beforeMaskId = Shader.PropertyToID("_ProbeEvBeforeMask");
             int afterMaskId = Shader.PropertyToID("_ProbeEvAfterMask");
+            int beforeDepthId = Shader.PropertyToID("_ProbeEvBeforeDepth");
+            int afterDepthId = Shader.PropertyToID("_ProbeEvAfterDepth");
             Shader.SetGlobalFloat(beforeShadowId, 0f);
             Shader.SetGlobalFloat(afterShadowId, 0f);
             Shader.SetGlobalFloat(beforeMaskId, 0f);
             Shader.SetGlobalFloat(afterMaskId, 0f);
+            Shader.SetGlobalFloat(beforeDepthId, 0f);
+            Shader.SetGlobalFloat(afterDepthId, 0f);
             var cbBs = new CommandBuffer(); cbBs.SetGlobalFloat(beforeShadowId, 1f);
             var cbAs = new CommandBuffer(); cbAs.SetGlobalFloat(afterShadowId, 1f);
             var cbBm = new CommandBuffer(); cbBm.SetGlobalFloat(beforeMaskId, 1f);
             var cbAm = new CommandBuffer(); cbAm.SetGlobalFloat(afterMaskId, 1f);
+            var cbBd = new CommandBuffer(); cbBd.SetGlobalFloat(beforeDepthId, 1f);
+            var cbAd = new CommandBuffer(); cbAd.SetGlobalFloat(afterDepthId, 1f);
             sun.AddCommandBuffer(LightEvent.BeforeShadowMap, cbBs);
             sun.AddCommandBuffer(LightEvent.AfterShadowMap, cbAs);
             sun.AddCommandBuffer(LightEvent.BeforeScreenspaceMask, cbBm);
             sun.AddCommandBuffer(LightEvent.AfterScreenspaceMask, cbAm);
-            Capture(dir, "direct_soft_mobile");
+            Capture(dir, "direct_soft_mobile", cam =>
+            {
+                cam.depthTextureMode = DepthTextureMode.None;
+                cam.AddCommandBuffer(CameraEvent.BeforeDepthTexture, cbBd);
+                cam.AddCommandBuffer(CameraEvent.AfterDepthTexture, cbAd);
+            });
             cbBs.Dispose(); cbAs.Dispose(); cbBm.Dispose(); cbAm.Dispose();
 
             var sb = new StringBuilder();
@@ -144,6 +163,23 @@ public class DirectShadowsProbe : MonoBehaviour
             sb.Append("event_after_shadow=").Append(Shader.GetGlobalFloat(afterShadowId) > 0.5f ? "1" : "0").Append('\n');
             sb.Append("event_before_mask=").Append(Shader.GetGlobalFloat(beforeMaskId) > 0.5f ? "1" : "0").Append('\n');
             sb.Append("event_after_mask=").Append(Shader.GetGlobalFloat(afterMaskId) > 0.5f ? "1" : "0").Append('\n');
+            sb.Append("event_before_depth=").Append(Shader.GetGlobalFloat(beforeDepthId) > 0.5f ? "1" : "0").Append('\n');
+            sb.Append("event_after_depth=").Append(Shader.GetGlobalFloat(afterDepthId) > 0.5f ? "1" : "0").Append('\n');
+
+            // Control: requesting DepthTextureMode.Depth runs CameraDepth and fires Before/AfterDepthTexture.
+            Stage(mobileDiffuse, mobileDiffuse);
+            Directional(new Vector3(50f, -35f, 0f), LightShadows.Soft);
+            Shader.SetGlobalFloat(beforeDepthId, 0f);
+            Shader.SetGlobalFloat(afterDepthId, 0f);
+            Capture(dir, null, cam =>
+            {
+                cam.depthTextureMode = DepthTextureMode.Depth;
+                cam.AddCommandBuffer(CameraEvent.BeforeDepthTexture, cbBd);
+                cam.AddCommandBuffer(CameraEvent.AfterDepthTexture, cbAd);
+            });
+            cbBd.Dispose(); cbAd.Dispose();
+            sb.Append("control_depth_before=").Append(Shader.GetGlobalFloat(beforeDepthId) > 0.5f ? "1" : "0").Append('\n');
+            sb.Append("control_depth_after=").Append(Shader.GetGlobalFloat(afterDepthId) > 0.5f ? "1" : "0").Append('\n');
             sb.Append("compact_has_color=").Append(compactMat.HasProperty("_Color") ? "1" : "0").Append('\n');
             sb.Append("compact_initial_color=").Append(FmtColor(initialColor)).Append('\n');
             sb.Append("compact_updated_color=").Append(FmtColor(updatedColor)).Append('\n');
@@ -158,23 +194,29 @@ public class DirectShadowsProbe : MonoBehaviour
             Directional(new Vector3(50f, -35f, 0f), LightShadows.Soft);
             Capture(dir, "direct_soft_standard");
 
-            // 4. Direct soft shadow with custom compact COLOR surface shader.
+            // 4. Two directional shadowed lights (ForwardBase + ForwardAdd) with Standard shader.
+            Stage(standard, standard);
+            Directional(new Vector3(50f, -35f, 0f), LightShadows.Soft, 0.7f, Color.white, 0.9f);
+            Directional(new Vector3(45f, 55f, 0f), LightShadows.Soft, 0.7f, new Color(0.6f, 0.8f, 1f), 0.7f);
+            Capture(dir, "direct_two_dir_standard");
+
+            // 5. Direct soft shadow with custom compact COLOR surface shader.
             Stage(compactMat, compactMat);
             Directional(new Vector3(50f, -35f, 0f), LightShadows.Soft);
             Capture(dir, "direct_soft_custom_color");
 
-            // 5. Control: LightShadows.None removes cast shadows.
+            // 6. Control: LightShadows.None removes cast shadows.
             Stage(mobileDiffuse, mobileDiffuse);
             Directional(new Vector3(50f, -35f, 0f), LightShadows.None);
             Capture(dir, "control_no_shadows");
 
-            // 6. Control: receiveShadows = false removes shadow on ground.
+            // 7. Control: receiveShadows = false removes shadow on ground.
             var (groundNoRecv, _) = Stage(mobileDiffuse, mobileDiffuse);
             groundNoRecv.receiveShadows = false;
             Directional(new Vector3(50f, -35f, 0f), LightShadows.Soft);
             Capture(dir, "control_no_receive");
 
-            // 7. Control: shadowCastingMode = Off removes cast shadow from cube.
+            // 8. Control: shadowCastingMode = Off removes cast shadow from cube.
             var (_, casterOff) = Stage(mobileDiffuse, mobileDiffuse);
             casterOff.shadowCastingMode = ShadowCastingMode.Off;
             Directional(new Vector3(50f, -35f, 0f), LightShadows.Soft);
@@ -186,6 +228,9 @@ public class DirectShadowsProbe : MonoBehaviour
         finally
         {
             Application.logMessageReceived -= onLog;
+            if (mobileDiffuse != null) DestroyImmediate(mobileDiffuse);
+            if (standard != null) DestroyImmediate(standard);
+            if (compactMat != null) DestroyImmediate(compactMat);
         }
 
 #if UNITY_EDITOR

@@ -13,6 +13,8 @@ parsing (`_Color("Color",COLOR)=(0.5,0.5,0.5,1.0)`).
 - `direct_hard_mobile.png`: `Mobile/Diffuse` under a hard directional light (Point comparison
   filtering control).
 - `direct_soft_standard.png`: `Standard` ground and cube under a soft directional light.
+- `direct_two_dir_standard.png`: two directional shadowed lights (`ForwardBase` + `ForwardAdd`)
+  on `Standard`.
 - `direct_soft_custom_color.png`: `Probe/CompactColorDiffuse` surface shader declaring
   `_Color("Color",COLOR)=(0.5,0.5,0.5,1.0)` and `Fallback "Mobile/VertexLit"`, tinting the
   material via `Material.color` with zero errors.
@@ -21,25 +23,23 @@ parsing (`_Color("Color",COLOR)=(0.5,0.5,0.5,1.0)`).
 - `control_no_cast.png`: `ShadowCastingMode.Off` on the cube caster control.
 - `events.txt`: records `UNITY_NO_SCREENSPACE_SHADOWS` define state, `LightEvent` execution
   (`BeforeShadowMap`/`AfterShadowMap` fire; `BeforeScreenspaceMask`/`AfterScreenspaceMask` do
-  not), `Material.color` initial/updated values, and error count (`0`).
+  not), `CameraEvent.BeforeDepthTexture`/`AfterDepthTexture` (`0` when `DepthTextureMode.None`,
+  `1` control when `DepthTextureMode.Depth`), `Material.color` initial/updated values, and error
+  count (`0`).
 
-## Recording references
+## Running and recording
 
-Record Unity `6000.0.71f1` Editor references from a private copy (OpenGL Core and Vulkan, each
-checked across two independent identical captures):
+Run the engine gate against the committed Unity references (artifacts go under
+`$XDG_CACHE_HOME/unbound/validation/runs/directshadows/`):
 
 ```sh
-DIRECTSHADOWS_PROBE_OUT=/path/to/out \
-    ~/Unity/Hub/Editor/6000.0.71f1/Editor/Unity -batchmode -force-vulkan \
-    -projectPath /path/to/copy -executeMethod ProbeRunner.Record
+python3 tests/projects/directshadows/run.py gate --release 6000.0.71f1
 ```
 
-Run Unbound on a private copy and compare:
+Record and publish Unity `6000.0.71f1` Editor references (two independent byte-identical repeats
+per backend, on private project copies):
 
 ```sh
-DIRECTSHADOWS_PROBE_OUT=/tmp/directshadows \
-    unbound run -p /path/to/copy --frames 10 --size 320x180 --no-watch --force-vulkan
-diff -u tests/projects/directshadows/Reference/unity-6000.0.71f1/vulkan/events.txt /tmp/directshadows/events.txt
-python3 tests/projects/particles/compare_images.py \
-    tests/projects/directshadows/Reference/unity-6000.0.71f1/vulkan /tmp/directshadows
+python3 tests/projects/directshadows/run.py record --release 6000.0.71f1 --label rec
+python3 tests/projects/directshadows/run.py publish --release 6000.0.71f1 --label rec --overwrite
 ```
