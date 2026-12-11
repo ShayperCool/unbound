@@ -350,6 +350,12 @@ Drop `--headless` to watch edits and Play mode in a live window while the agent 
   `.anim` clips (`animation_clip_set_curve`/`get`) and `.controller` state machines
   (`animator_controller_create`/`inspect`/`edit`), and inspect live Play-mode telemetry
   (`runtime_stats`).
+- **Batch execution, uGUI/Canvas, lighting & 2D/Tilemaps**: run multi-step MCP batches in one
+  round-trip with grouped Undo and `$0.id`/`$prev.id` result interpolation (`batch_execute`),
+  author uGUI hierarchies (`ui_create`) and anchor presets (`rect_transform_get`/`set`), configure
+  scene lighting/fog/skybox/sun (`render_settings_get`/`set`), slice 2D sprite sheets
+  (`sprite_slice_set`), and build Grid/Tilemap levels (`tilemap_create`, `tilemap_set_tiles`,
+  `tilemap_get_tiles`) persisted in standard Unity YAML.
 - **Viewport, screenshots, input & automation**: Edit-mode camera with world-space grid and gizmos,
   PNG screenshots (`editor_camera`, `game_view`, or specific scene cameras), Play-mode mouse/key/text
   input injection, frame/condition waiting, persistent console logs, live `scripts_compile` with
