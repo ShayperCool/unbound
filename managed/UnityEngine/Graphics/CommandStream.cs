@@ -165,8 +165,22 @@ namespace Unbound.Runtime
         static uint s_StreamEpoch = 1;
         static uint s_NextLocalStringId = 1;
         static int s_InternWatermark;
+        static bool s_PendingDefines;
+        static bool s_PendingSessionStringReset;
+        internal static bool s_ForcePersistentStringsForTests;
         static uint[] s_PropEpoch = new uint[256];
         static uint[] s_PropLocalId = new uint[256];
+
+        static bool UsePersistentStrings => Native.HasSubmitCommandsEx || s_ForcePersistentStringsForTests;
+
+        /// <summary>Resets the session-scoped interned string table (called on native session
+        /// initialization / teardown so the next flush resets Rust's matching table).</summary>
+        internal static void ResetSessionStrings()
+        {
+            ResetStreamStrings();
+            s_PendingDefines = false;
+            s_PendingSessionStringReset = true;
+        }
 
         sealed class CachedString
         {
@@ -200,7 +214,10 @@ namespace Unbound.Runtime
         static void EnsureStreamSync()
         {
             if (s_Length < s_InternWatermark)
-                ResetStreamStrings();
+            {
+                if (UsePersistentStrings) ResetSessionStrings();
+                else ResetStreamStrings();
+            }
         }
 
         static void EmitDefineFramed(uint localId, byte[] framed)
@@ -213,6 +230,7 @@ namespace Unbound.Runtime
             Buffer.BlockCopy(framed, 0, s_Buffer, pos + 5, framed.Length);
             s_Length = pos + total;
             s_InternWatermark = s_Length;
+            s_PendingDefines = true;
         }
 
         static void EmitDefineDirect(uint localId, string s)
@@ -231,6 +249,7 @@ namespace Unbound.Runtime
                 Encoding.UTF8.GetBytes(s, 0, s.Length, s_Buffer, pos + 9);
             s_Length = pos + total;
             s_InternWatermark = s_Length;
+            s_PendingDefines = true;
         }
 
         internal static uint CurrentStreamEpoch => s_StreamEpoch;
@@ -474,12 +493,25 @@ namespace Unbound.Runtime
             int flushed = s_Length;
             s_LastFlushedLength = flushed;
             s_FlushCount++;
+            bool persistent = UsePersistentStrings;
             uint submitFlags = (s_PendingPipelineChange ? Native.SubmitFlagHasPipelineTag : 0u)
-                | (s_PendingPlugin ? Native.SubmitFlagHasPlugin : 0u);
+                | (s_PendingPlugin ? Native.SubmitFlagHasPlugin : 0u)
+                | (persistent ? Native.SubmitFlagPersistentStrings : 0u)
+                | (persistent && s_PendingDefines ? Native.SubmitFlagHasDefines : 0u)
+                | (persistent && s_PendingSessionStringReset ? Native.SubmitFlagResetSessionStrings : 0u);
             int endFrames = s_PendingEndFrames;
             fixed (byte* p = s_Buffer) Native.SubmitCommandsEx(p, flushed, endFrames, submitFlags);
             s_Length = 0;
-            ResetStreamStrings();
+            s_PendingDefines = false;
+            if (persistent)
+            {
+                s_PendingSessionStringReset = false;
+                s_InternWatermark = 0;
+            }
+            else
+            {
+                ResetStreamStrings();
+            }
             s_SharedArrays.Clear();
             s_PendingMaterials.Clear();
             s_PendingMeshes.Clear();

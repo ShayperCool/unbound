@@ -1468,29 +1468,52 @@ extern "C" fn load_documents(key: *const u8, length: i32, out: *mut NativeBuffer
 
 const SUBMIT_FLAG_HAS_PIPELINE_TAG: u32 = 1 << 0;
 const SUBMIT_FLAG_HAS_PLUGIN: u32 = 1 << 1;
+const SUBMIT_FLAG_PERSISTENT_STRINGS: u32 = 1 << 2;
+const SUBMIT_FLAG_HAS_DEFINES: u32 = 1 << 3;
+const SUBMIT_FLAG_RESET_SESSION_STRINGS: u32 = 1 << 4;
 
 extern "C" fn submit_commands_ex(bytes: *const u8, length: i64, end_frames: i32, flags: u32) {
     ffi_guard!("submit_commands_ex", (), {
         if bytes.is_null() || length <= 0 {
             return;
         }
-        if (flags & (SUBMIT_FLAG_HAS_PIPELINE_TAG | SUBMIT_FLAG_HAS_PLUGIN)) == 0 && end_frames >= 0
-        {
-            let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-            if state::backend().submit_raw_commands(slice, end_frames as usize) {
-                return;
+        let persistent = (flags & SUBMIT_FLAG_PERSISTENT_STRINGS) != 0;
+        let has_defines = (flags & SUBMIT_FLAG_HAS_DEFINES) != 0;
+        let reset_strings = (flags & SUBMIT_FLAG_RESET_SESSION_STRINGS) != 0;
+        if persistent {
+            if reset_strings {
+                // Drain any in-flight raw streams before resetting the shared session string table.
+                state::backend().flush_commands();
+                commands::reset_session_strings();
             }
+            if !has_defines
+                && !reset_strings
+                && (flags & (SUBMIT_FLAG_HAS_PIPELINE_TAG | SUBMIT_FLAG_HAS_PLUGIN)) == 0
+                && end_frames >= 0
+            {
+                let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+                if state::backend().submit_raw_commands(slice, end_frames as usize) {
+                    return;
+                }
+            }
+            submit_commands_parsed(bytes, length, true, has_defines);
+            return;
         }
-        submit_commands_inner(bytes, length);
+        submit_commands_parsed(bytes, length, false, false);
     })
 }
 
-fn submit_commands_inner(bytes: *const u8, length: i64) {
+fn submit_commands_parsed(bytes: *const u8, length: i64, persistent: bool, has_defines: bool) {
     if bytes.is_null() || length <= 0 {
         return;
     }
     let bytes = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-    match commands::parse(bytes) {
+    let parsed = if persistent {
+        commands::parse_session(bytes, has_defines)
+    } else {
+        commands::parse(bytes)
+    };
+    match parsed {
         Ok(commands) => {
             if let Some(tag) = commands.iter().rev().find_map(|c| match c {
                 commands::Command::RenderPipeline(tag) => Some(tag.as_str()),
@@ -1506,7 +1529,7 @@ fn submit_commands_inner(bytes: *const u8, length: i64) {
 
 extern "C" fn submit_commands(bytes: *const u8, length: i64) {
     ffi_guard!("submit_commands", (), {
-        submit_commands_inner(bytes, length);
+        submit_commands_parsed(bytes, length, false, false);
     })
 }
 

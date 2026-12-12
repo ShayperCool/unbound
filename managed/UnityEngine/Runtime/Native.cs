@@ -80,6 +80,7 @@ namespace Unbound.Runtime
                 throw new InvalidOperationException($"native API version {api->Version}, managed expects {NativeApi.CurrentVersion}");
             s_Api = *api;
             s_Ready = true;
+            GfxStream.ResetSessionStrings();
             if (s_Api.JobsApi != null) Jobs.JobSystem.Install(s_Api.JobsApi());
             if (s_Api.WorldApi != null) TransformWorldNative.Install(s_Api.WorldApi());
             // Scene and prefab instances of ScriptedImporter prefabs expand from documents this writes.
@@ -359,6 +360,11 @@ namespace Unbound.Runtime
 
         internal const uint SubmitFlagHasPipelineTag = 1u << 0;
         internal const uint SubmitFlagHasPlugin = 1u << 1;
+        internal const uint SubmitFlagPersistentStrings = 1u << 2;
+        internal const uint SubmitFlagHasDefines = 1u << 3;
+        internal const uint SubmitFlagResetSessionStrings = 1u << 4;
+
+        internal static bool HasSubmitCommandsEx => s_Ready && s_Api.SubmitCommandsEx != null;
 
         internal static void SubmitCommandsEx(byte* commands, long length, int endFrames, uint flags)
         {

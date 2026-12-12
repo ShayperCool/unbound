@@ -341,7 +341,7 @@ impl<R: Rendering> Worker<R> {
                     worker_queue.complete_frames(end_frames);
                 }
                 RenderMsg::RawCommands { bytes, end_frames } => {
-                    let parsed = unbound_runtime::render_commands::parse(&bytes);
+                    let parsed = unbound_runtime::render_commands::parse_session(&bytes, false);
                     recycle_raw_command_buffer(bytes);
                     match parsed {
                         Ok(commands) => {
@@ -1152,6 +1152,10 @@ impl RenderBackend for GpuBackend {
     fn submit_raw_commands(&self, bytes: &[u8], end_frames: usize) -> bool {
         crate::render::gl_interop::mark_render_thread();
         self.0.submit_raw(bytes, end_frames)
+    }
+
+    fn flush_commands(&self) {
+        self.0.flush();
     }
 
     fn read_buffer(&self, buffer: u64, offset: u64, size: u64) -> Option<Vec<u8>> {

@@ -403,5 +403,86 @@ namespace UnityEngine.Tests
                 GfxStream.Flush();
             }
         }
+
+        [Fact]
+        public void PersistentSessionMode_AvoidsDuplicateDefinesAcrossFlushesAndResetsOnTeardown()
+        {
+            var saved = GfxStream.Current;
+            bool prevForce = GfxStream.s_ForcePersistentStringsForTests;
+            try
+            {
+                GfxStream.Flush();
+                GfxStream.s_ForcePersistentStringsForTests = true;
+                GfxStream.ResetSessionStrings();
+
+                int propA = Shader.PropertyToID("_SessionPersistA");
+                int propB = Shader.PropertyToID("_SessionPersistB");
+                var props = new Dictionary<int, object> { [propA] = 1f };
+
+                // Flush 1: defines propA once.
+                GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
+                byte[] wire1 = GfxStream.CopyForTests(0);
+                var sessionTable = new Dictionary<uint, string> { [0] = string.Empty };
+                var defs1 = CollectDefines(wire1, sessionTable);
+                Assert.Single(defs1);
+                Assert.Equal("_SessionPersistA", defs1[0].Value);
+                uint idA = defs1[0].Key;
+                GfxStream.Flush();
+
+                // Flush 2 (mid-frame flush): propA is already known in the session -> ZERO DefineStringOp records!
+                GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
+                byte[] wire2 = GfxStream.CopyForTests(0);
+                var defs2 = CollectDefines(wire2, sessionTable);
+                Assert.Empty(defs2);
+                Assert.Equal(idA, GfxStream.TryGetInternedPropertyId(propA));
+                GfxStream.Flush();
+
+                // Flush 3: introduces propB while reusing propA -> defines ONLY propB with next sequential ID.
+                props[propB] = 2f;
+                GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
+                byte[] wire3 = GfxStream.CopyForTests(0);
+                var defs3 = CollectDefines(wire3, sessionTable);
+                Assert.Single(defs3);
+                Assert.Equal(idA + 1, defs3[0].Key);
+                Assert.Equal("_SessionPersistB", defs3[0].Value);
+                GfxStream.Flush();
+
+                // Session teardown reset: resets table back to ID 1 so propA is cleanly redefined.
+                GfxStream.ResetSessionStrings();
+                sessionTable.Clear();
+                sessionTable[0] = string.Empty;
+                GfxStream.GlobalFloat(propA, 3f);
+                byte[] wire4 = GfxStream.CopyForTests(0);
+                var defs4 = CollectDefines(wire4, sessionTable);
+                Assert.Single(defs4);
+                Assert.Equal(1u, defs4[0].Key);
+                Assert.Equal("_SessionPersistA", defs4[0].Value);
+                GfxStream.Flush();
+            }
+            finally
+            {
+                GfxStream.s_ForcePersistentStringsForTests = prevForce;
+                GfxStream.ResetSessionStrings();
+                GfxStream.Restore(saved);
+                GfxStream.Flush();
+            }
+        }
+
+        static List<KeyValuePair<uint, string>> CollectDefines(byte[] wire, Dictionary<uint, string> sessionTable)
+        {
+            var defs = new List<KeyValuePair<uint, string>>();
+            int pos = 0;
+            while (pos < wire.Length && wire[pos] == DefineStringOp)
+            {
+                pos++;
+                uint id = BitConverter.ToUInt32(wire, pos); pos += 4;
+                int len = (int)BitConverter.ToUInt32(wire, pos); pos += 4;
+                string value = Encoding.UTF8.GetString(wire, pos, len); pos += len;
+                Assert.Equal((uint)sessionTable.Count, id);
+                sessionTable[id] = value;
+                defs.Add(new KeyValuePair<uint, string>(id, value));
+            }
+            return defs;
+        }
     }
 }

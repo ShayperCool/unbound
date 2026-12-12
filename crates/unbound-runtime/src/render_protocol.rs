@@ -817,6 +817,8 @@ pub trait RenderBackend: Send + Sync {
     fn submit_raw_commands(&self, _bytes: &[u8], _end_frames: usize) -> bool {
         false
     }
+    /// Waits for all queued command batches / raw command streams to finish decoding and executing.
+    fn flush_commands(&self) {}
     /// The pixels of a rectangle of a texture (0: the screen), after every command submitted so
     /// far: RGBA rows bottom first, 4 bytes per pixel, or 16 (f32) when `float`.
     fn read_pixels(&self, _texture: u64, _rect: [i32; 4], _float: bool) -> Option<Vec<u8>> {

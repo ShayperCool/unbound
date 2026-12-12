@@ -9,7 +9,7 @@
 //! by their `u32` stream-local ID; matrices are 16 `f32`s, column-major as Unity's `Matrix4x4`.
 use crate::render_protocol::{PropName, handle, owned::PropertyValue};
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// A texture handle meaning "none" (no depth attachment).
 pub const NO_TEXTURE: u64 = u64::MAX;
@@ -1019,27 +1019,83 @@ thread_local! {
     static READER_SCRATCH: RefCell<ReaderScratch> = RefCell::new(ReaderScratch::default());
 }
 
+/// Persistent session-scoped string table shared across command-stream flushes.
+/// ID 0 is always `PropName::EMPTY`; subsequent IDs `1..N` are appended strictly monotonically
+/// on the game thread whenever a flush defines new strings, and read lock-freely (shared `RwLock`
+/// read guard) on steady-state frames from either the game thread or the render worker thread.
+static SESSION_STRINGS: OnceLock<RwLock<Vec<PropName>>> = OnceLock::new();
+
+fn session_strings() -> &'static RwLock<Vec<PropName>> {
+    SESSION_STRINGS.get_or_init(|| RwLock::new(vec![PropName::EMPTY]))
+}
+
+/// Resets the persistent session string table back to `[PropName::EMPTY]` (called on session
+/// startup/teardown after draining any queued async command streams).
+pub fn reset_session_strings() {
+    let mut table = session_strings().write().unwrap_or_else(|e| e.into_inner());
+    table.clear();
+    table.push(PropName::EMPTY);
+}
+
+enum StringStore {
+    StreamLocal(Vec<PropName>),
+    SessionRead(RwLockReadGuard<'static, Vec<PropName>>),
+    SessionWrite(RwLockWriteGuard<'static, Vec<PropName>>),
+}
+
+impl StringStore {
+    #[inline]
+    fn get(&self, id: usize) -> Option<PropName> {
+        match self {
+            StringStore::StreamLocal(v) => v.get(id).copied(),
+            StringStore::SessionRead(g) => g.get(id).copied(),
+            StringStore::SessionWrite(g) => g.get(id).copied(),
+        }
+    }
+}
+
+fn define_into(table: &mut Vec<PropName>, id: u32, raw: &[u8]) -> Result<(), String> {
+    if id as usize != table.len() {
+        return Err(format!(
+            "string {id} defined where {} was next",
+            table.len()
+        ));
+    }
+    let s = std::str::from_utf8(raw).map_err(|_| "a string is not UTF-8".to_string())?;
+    table.push(PropName::intern(s));
+    Ok(())
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     /// The stream's shared arrays, by id ([`kind::SHARED_ARRAY`]).
     arrays: Vec<(u32, Arc<[f32]>)>,
-    /// The stream's interned names, by stream-local id ([`op::DEFINE_STRING`]; id 0 is always `""`).
-    string_table: Vec<PropName>,
+    /// The stream's interned names, either stream-local or backed by the persistent session table
+    /// ([`op::DEFINE_STRING`]; id 0 is always `""`).
+    strings: StringStore,
 }
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.arrays.clear();
-        self.string_table.clear();
         let arrays = std::mem::take(&mut self.arrays);
-        let string_table = std::mem::take(&mut self.string_table);
+        let local_strings =
+            match std::mem::replace(&mut self.strings, StringStore::StreamLocal(Vec::new())) {
+                StringStore::StreamLocal(mut v) => {
+                    v.clear();
+                    Some(v)
+                }
+                StringStore::SessionRead(_) | StringStore::SessionWrite(_) => None,
+            };
         let _ = READER_SCRATCH.try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
                 if arrays.capacity() <= 16_384 {
                     scratch.arrays = arrays;
                 }
-                if string_table.capacity() <= 16_384 {
+                if let Some(string_table) = local_strings
+                    && string_table.capacity() <= 16_384
+                {
                     scratch.string_table = string_table;
                 }
             }
@@ -1067,7 +1123,30 @@ impl<'a> Reader<'a> {
             bytes,
             at: 0,
             arrays,
-            string_table,
+            strings: StringStore::StreamLocal(string_table),
+        }
+    }
+
+    fn new_session(bytes: &'a [u8], has_defines: bool) -> Self {
+        let arrays = READER_SCRATCH
+            .try_with(|cell| {
+                if let Ok(mut scratch) = cell.try_borrow_mut() {
+                    std::mem::take(&mut scratch.arrays)
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+        let strings = if has_defines {
+            StringStore::SessionWrite(session_strings().write().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            StringStore::SessionRead(session_strings().read().unwrap_or_else(|e| e.into_inner()))
+        };
+        Self {
+            bytes,
+            at: 0,
+            arrays,
+            strings,
         }
     }
 
@@ -1135,25 +1214,27 @@ impl<'a> Reader<'a> {
 
     fn define_string(&mut self) -> Result<(), String> {
         let id = self.u32()?;
-        if id as usize != self.string_table.len() {
-            return Err(format!(
-                "string {id} defined where {} was next",
-                self.string_table.len()
-            ));
-        }
         let n = self.u32()? as usize;
         let raw = self.take(n)?;
-        let s = std::str::from_utf8(raw).map_err(|_| "a string is not UTF-8".to_string())?;
-        self.string_table.push(PropName::intern(s));
-        Ok(())
+        match &mut self.strings {
+            StringStore::StreamLocal(table) => define_into(table, id, raw),
+            StringStore::SessionWrite(table) => define_into(table, id, raw),
+            StringStore::SessionRead(_) => {
+                // Upgrade read guard to write guard if an unexpected DEFINE_STRING arrives.
+                self.strings = StringStore::StreamLocal(Vec::new());
+                let mut table = session_strings().write().unwrap_or_else(|e| e.into_inner());
+                let res = define_into(&mut table, id, raw);
+                self.strings = StringStore::SessionWrite(table);
+                res
+            }
+        }
     }
 
     #[inline]
     fn interned_string(&mut self) -> Result<PropName, String> {
         let id = self.u32()?;
-        self.string_table
+        self.strings
             .get(id as usize)
-            .copied()
             .ok_or_else(|| format!("string {id} is not defined in this stream"))
     }
 
@@ -1243,10 +1324,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes a stream into a pooled [`CommandBatch`]; an unknown opcode or a truncated command is an
-/// error.
+/// Decodes a self-contained stream into a pooled [`CommandBatch`]; an unknown opcode or a
+/// truncated command is an error.
 pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
-    let mut r = Reader::new(bytes);
+    parse_reader(Reader::new(bytes))
+}
+
+/// Decodes a stream backed by the persistent session string table (`SESSION_STRINGS`).
+/// When `has_defines` is `false`, takes a shared read lock (zero writer contention on steady-state
+/// frames); when `true`, takes a write lock to append new [`op::DEFINE_STRING`] definitions.
+pub fn parse_session(bytes: &[u8], has_defines: bool) -> Result<CommandBatch, String> {
+    parse_reader(Reader::new_session(bytes, has_defines))
+}
+
+fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
+    let bytes = r.bytes;
     let mut out = CommandBatch::acquire();
     let mut last_draw_props: Option<ArenaRange> = None;
     while r.at < bytes.len() {
@@ -3234,5 +3326,93 @@ mod tests {
         orphan.push(32);
         orphan.extend_from_slice(&[0u8; 16]);
         assert!(parse(&orphan).is_err());
+    }
+
+    #[test]
+    fn session_string_table_persists_across_streams_and_resets_cleanly() {
+        // Serialize against any concurrent test touching SESSION_STRINGS.
+        static GUARD: Mutex<()> = Mutex::new(());
+        let _lock = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_session_strings();
+
+        // Stream 1: defines id 1 = "_MainTex" and id 2 = "_BaseColor", then sets global float for id 1.
+        let mut s1 = Vec::new();
+        let push_def = |buf: &mut Vec<u8>, id: u32, name: &str| {
+            buf.push(op::DEFINE_STRING);
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+        };
+        push_def(&mut s1, 1, "_MainTex");
+        push_def(&mut s1, 2, "_BaseColor");
+        s1.push(op::GLOBAL);
+        s1.extend_from_slice(&1u32.to_le_bytes());
+        s1.push(kind::FLOAT);
+        s1.extend_from_slice(&2.5f32.to_le_bytes());
+
+        let b1 = parse_session(&s1, true).expect("stream 1 defines");
+        assert_eq!(b1.commands().len(), 1);
+        match &b1.commands()[0] {
+            Command::Global(name, PropertyValue::Float(v)) => {
+                assert_eq!(name.as_str(), "_MainTex");
+                assert_eq!(*v, 2.5);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Stream 2: NO DEFINE_STRING opcodes at all; references id 2 directly under read lock.
+        let mut s2 = Vec::new();
+        s2.push(op::GLOBAL);
+        s2.extend_from_slice(&2u32.to_le_bytes());
+        s2.push(kind::FLOAT);
+        s2.extend_from_slice(&7.0f32.to_le_bytes());
+
+        let b2 = parse_session(&s2, false).expect("stream 2 reuses session table");
+        assert_eq!(b2.commands().len(), 1);
+        match &b2.commands()[0] {
+            Command::Global(name, PropertyValue::Float(v)) => {
+                assert_eq!(name.as_str(), "_BaseColor");
+                assert_eq!(*v, 7.0);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Stream 3: appends new id 3 = "_SpecColor" while referencing earlier id 1.
+        let mut s3 = Vec::new();
+        push_def(&mut s3, 3, "_SpecColor");
+        s3.push(op::GLOBAL);
+        s3.extend_from_slice(&3u32.to_le_bytes());
+        s3.push(kind::INT);
+        s3.extend_from_slice(&9i32.to_le_bytes());
+
+        let b3 = parse_session(&s3, true).expect("stream 3 appends id 3");
+        match &b3.commands()[0] {
+            Command::Global(name, PropertyValue::Int(v)) => {
+                assert_eq!(name.as_str(), "_SpecColor");
+                assert_eq!(*v, 9);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Session teardown reset clears the table so old IDs are rejected until redefined.
+        reset_session_strings();
+        assert!(parse_session(&s2, false).is_err());
+
+        // Redefining id 1 after reset succeeds cleanly.
+        let mut s4 = Vec::new();
+        push_def(&mut s4, 1, "_AfterReset");
+        s4.push(op::GLOBAL);
+        s4.extend_from_slice(&1u32.to_le_bytes());
+        s4.push(kind::INT);
+        s4.extend_from_slice(&4i32.to_le_bytes());
+        let b4 = parse_session(&s4, true).expect("stream 4 after reset");
+        match &b4.commands()[0] {
+            Command::Global(name, PropertyValue::Int(v)) => {
+                assert_eq!(name.as_str(), "_AfterReset");
+                assert_eq!(*v, 4);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        reset_session_strings();
     }
 }
