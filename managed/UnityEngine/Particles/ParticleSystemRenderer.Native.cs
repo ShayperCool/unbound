@@ -170,8 +170,8 @@ namespace UnityEngine
                         }
                         if (!s_WarnedFlippedSheetSprite && sprite.packed && sprite.packingRotation != SpritePackingRotation.None)
                         {
-                            // Fall back once so the managed path emits the exact one-time warning when used.
-                            return false;
+                            s_WarnedFlippedSheetSprite = true;
+                            Debug.LogWarning($"Unbound: Texture Sheet Animation sprite {sprite.name} is flipped in its sprite atlas; particles draw it unflipped (unmeasured)");
                         }
                         var tr = sprite.textureRect;
                         var space = sprite.RectSpace;
@@ -346,27 +346,49 @@ namespace UnityEngine
                 return true;
             }
 
-            /// <summary>Builds particle geometry directly into a streaming camera mesh when native
-            /// support is active (zero copy, zero per-frame allocations), falling back transparently
-            /// to <see cref="Build"/> + <see cref="WriteTo"/> otherwise.</summary>
-            internal bool BuildAndWriteStreaming(ParticleSystemRenderer r, ParticleSystem ps, View view, Camera camera, out Mesh mesh)
+            byte ComputeUvChannelMask()
             {
-                mesh = null;
-                if (ParticleMeshNative.Enabled
-                    && TryBuildNativeCore(r, ps, in view, null, isStreaming: true, camera, out mesh, out bool built))
+                byte mask = 0;
+                for (int ch = 0; ch < 8; ch++)
                 {
-                    return built;
+                    int dim = m_Streams == null ? (ch == 0 ? 2 : 0) : m_ChannelDimensions[ch];
+                    if (dim > 0) mask |= (byte)(1 << ch);
                 }
-                if (!BuildManaged(r, ps, view)) return false;
-                mesh = r.MeshFor(camera);
-                WriteTo(mesh, Matrix4x4.identity, streaming: true);
+                return mask;
+            }
+
+            /// <summary>Builds particle geometry straight into a reusable native Rust staging buffer
+            /// and uploads it to a per-camera native mesh handle with zero managed <see cref="Mesh"/>
+            /// or vertex/index array round-trips.</summary>
+            internal bool BuildAndUploadNative(ParticleSystemRenderer r, ParticleSystem ps, View view, Camera camera, out ulong meshHandle)
+            {
+                meshHandle = 0;
+                ulong bufferId = r.EnsureNativeMeshBuffer();
+                if (bufferId == 0) return false;
+                if (!TryBuildNativeCore(r, ps, in view, null, isStreaming: false, streamingCamera: null,
+                    nativeBufferId: bufferId, out _, out bool built))
+                    return false;
+                if (!built) return false;
+                meshHandle = r.MeshHandleFor(camera);
+                Native.UploadParticleMeshNative(meshHandle, bufferId);
                 return true;
             }
 
-            /// <summary>Attempts to execute <see cref="Build"/> natively into <see cref="Geometry"/>'s own buffers.
-            /// Returns true if handled natively (with <paramref name="built"/> as the result), false to fall back to managed.</summary>
+            /// <summary>Builds particle geometry directly into a streaming camera mesh using the
+            /// native particle mesh builder.</summary>
+            internal bool BuildAndWriteStreaming(ParticleSystemRenderer r, ParticleSystem ps, View view, Camera camera, out Mesh mesh)
+            {
+                mesh = null;
+                if (!TryBuildNativeCore(r, ps, in view, null, isStreaming: true, streamingCamera: camera,
+                    nativeBufferId: 0, out mesh, out bool built))
+                    throw new InvalidOperationException("Unbound: native particle mesh builder is not available.");
+                return built;
+            }
+
+            /// <summary>Executes <see cref="Build"/> natively into <see cref="Geometry"/>'s own buffers.</summary>
             bool TryBuildNative(ParticleSystemRenderer r, ParticleSystem ps, in View view, Matrix4x4? simulationPose, out bool built) =>
-                TryBuildNativeCore(r, ps, in view, simulationPose, isStreaming: false, null, out _, out built);
+                TryBuildNativeCore(r, ps, in view, simulationPose, isStreaming: false, streamingCamera: null,
+                    nativeBufferId: 0, out _, out built);
 
             bool TryBuildNativeCore(
                 ParticleSystemRenderer r,
@@ -375,6 +397,7 @@ namespace UnityEngine
                 Matrix4x4? simulationPose,
                 bool isStreaming,
                 Camera streamingCamera,
+                ulong nativeBufferId,
                 out Mesh streamingMesh,
                 out bool built)
             {
@@ -475,6 +498,36 @@ namespace UnityEngine
                     out var streamIds, out bool fastDefaultUv))
                 {
                     return false;
+                }
+
+                if (nativeBufferId != 0)
+                {
+                    if (neededVerts == 0) { built = false; return true; }
+                    byte uvMask = ComputeUvChannelMask();
+                    NativeParticleMeshResult nativeRes;
+                    bool nativeOk = isMesh
+                        ? ParticleMeshNative.TryBuildMeshesNative(
+                            nativeBufferId, neededVerts, neededIndices, uvMask,
+                            ps.m_Particles, total, in cfg,
+                            curves, keys, keyCount,
+                            gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount,
+                            spriteRects, spriteRectCount, streamIds,
+                            ps.m_Custom[0], ps.m_Custom[1],
+                            liveMeshes, out nativeRes)
+                        : ParticleMeshNative.TryBuildQuadsNative(
+                            nativeBufferId, neededVerts, neededIndices, uvMask,
+                            ps.m_Particles, total, in cfg,
+                            curves, keys, keyCount,
+                            gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount,
+                            spriteRects, spriteRectCount, streamIds,
+                            ps.m_Custom[0], ps.m_Custom[1], out nativeRes);
+                    if (!nativeOk) return false;
+                    VertexCount = (int)nativeRes.VertexCount;
+                    IndexCount = (int)nativeRes.IndexCount;
+                    ParticleCount = (int)nativeRes.ParticleCount;
+                    Center = nativeRes.Center;
+                    built = VertexCount > 0;
+                    return true;
                 }
 
                 Vector3[] outPos, outNrm;
@@ -581,8 +634,31 @@ namespace UnityEngine
                 return true;
             }
 
-            /// <summary>Builds trail/ribbon geometry directly into a streaming camera mesh when native
-            /// support is active (zero copy, zero per-frame allocations).</summary>
+            /// <summary>Builds trail/ribbon geometry straight into a reusable native Rust staging
+            /// buffer and uploads it to a per-camera native mesh handle with zero managed
+            /// <see cref="Mesh"/> or vertex/index array round-trips.</summary>
+            internal bool BuildTrailsAndUploadNative(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                View view,
+                List<ParticleSystemVertexStream> streams,
+                Camera camera,
+                out ulong meshHandle)
+            {
+                meshHandle = 0;
+                ulong bufferId = r.EnsureNativeTrailBuffer();
+                if (bufferId == 0) return false;
+                if (!TryBuildTrailsNativeCore(r, ps, in view, streams, null, isStreaming: false, streamingCamera: null,
+                    nativeBufferId: bufferId, out _, out bool built))
+                    return false;
+                if (!built) return false;
+                meshHandle = r.TrailMeshHandleFor(camera);
+                Native.UploadParticleMeshNative(meshHandle, bufferId);
+                return true;
+            }
+
+            /// <summary>Builds trail/ribbon geometry directly into a streaming camera mesh using
+            /// the native trail mesh builder.</summary>
             internal bool BuildTrailsAndWriteStreaming(
                 ParticleSystemRenderer r,
                 ParticleSystem ps,
@@ -592,15 +668,10 @@ namespace UnityEngine
                 out Mesh mesh)
             {
                 mesh = null;
-                if (ParticleMeshNative.Enabled
-                    && TryBuildTrailsNativeCore(r, ps, in view, streams, null, isStreaming: true, camera, out mesh, out bool built))
-                {
-                    return built;
-                }
-                if (!BuildTrailsManaged(ps, view, streams)) return false;
-                mesh = r.TrailMeshFor(camera);
-                WriteTo(mesh, Matrix4x4.identity, streaming: true);
-                return true;
+                if (!TryBuildTrailsNativeCore(r, ps, in view, streams, null, isStreaming: true, streamingCamera: camera,
+                    nativeBufferId: 0, out mesh, out bool built))
+                    throw new InvalidOperationException("Unbound: native particle trail builder is not available.");
+                return built;
             }
 
             bool TryBuildTrailsNative(
@@ -609,7 +680,8 @@ namespace UnityEngine
                 List<ParticleSystemVertexStream> streams,
                 Matrix4x4? simulationPose,
                 out bool built) =>
-                TryBuildTrailsNativeCore(ps.CullingRenderer, ps, in view, streams, simulationPose, isStreaming: false, null, out _, out built);
+                TryBuildTrailsNativeCore(ps.CullingRenderer, ps, in view, streams, simulationPose, isStreaming: false, streamingCamera: null,
+                    nativeBufferId: 0, out _, out built);
 
             bool TryBuildTrailsNativeCore(
                 ParticleSystemRenderer r,
@@ -619,6 +691,7 @@ namespace UnityEngine
                 Matrix4x4? simulationPose,
                 bool isStreaming,
                 Camera streamingCamera,
+                ulong nativeBufferId,
                 out Mesh streamingMesh,
                 out bool built)
             {
@@ -704,6 +777,25 @@ namespace UnityEngine
                     WidthOverTrail = widthCurve,
                     ColorOverTrail = colorGrad,
                 };
+
+                if (nativeBufferId != 0)
+                {
+                    byte uvMask = ComputeUvChannelMask();
+                    if (!ParticleMeshNative.TryBuildTrailsNative(
+                        nativeBufferId, maxVerts, maxIndices, uvMask,
+                        m_DrawTrails, in cfg,
+                        keys, keyCount,
+                        colorKeys, ckCount, alphaKeys, akCount,
+                        streamIds, out var nativeRes))
+                    {
+                        return false;
+                    }
+                    VertexCount = (int)nativeRes.VertexCount;
+                    IndexCount = (int)nativeRes.IndexCount;
+                    Center = nativeRes.Center;
+                    built = VertexCount > 0;
+                    return true;
+                }
 
                 Vector3[] outPos, outNrm;
                 Vector4[] outTan;

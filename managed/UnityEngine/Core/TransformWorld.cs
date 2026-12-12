@@ -154,6 +154,7 @@ namespace Unbound.Runtime
             BumpTopologyVersion();
             RenderWorldNative.ResetAll();
             SkinningNative.ResetRetained();
+            ParticleMeshNative.ResetBuffers();
             var api = s_Api;
             if (api != null)
                 api->ResetAll();

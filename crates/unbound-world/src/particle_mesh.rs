@@ -5,15 +5,18 @@
 //! per-frame heap allocations, reusing thread-local scratch buffers and fanning out large
 //! particle counts across `unbound-jobs`.
 
+use crate::ffi::ffi_guard;
 use crate::particles::{
     FLAG_AGE_INITIALIZED, FLAG_ORPHAN_TRAIL, NativeCurve, NativeKeyframe, NativeParticle, UnityRng,
     clamp, clamp01, evaluate_curve, inverse_lerp, quat_from_euler_rad, quat_mul_vec3, vec3_add,
     vec3_mag, vec3_normalize, vec3_scale, vec3_scale_scalar, vec3_sqr_mag, vec3_sub,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Version of [`ParticleMeshApi`]; both Rust and managed sides verify this before installing.
-pub const PARTICLE_MESH_API_VERSION: u32 = 1;
+pub const PARTICLE_MESH_API_VERSION: u32 = 2;
 
 // Particle flag bit for explicit per-particle mesh index (`ParticleTypes.cs`).
 const FLAG_MESH_INDEX_SET: u32 = 1;
@@ -522,6 +525,90 @@ pub struct ParticleMeshApi {
         outputs: *const NativeParticleMeshOutputs,
         out_result: *mut NativeParticleMeshResult,
     ) -> u32,
+    // Version 2: Retained native staging mesh buffers avoiding C# array round-trips.
+    pub buffer_create: extern "C" fn() -> u64,
+    pub buffer_destroy: extern "C" fn(id: u64),
+    pub build_quads_native: extern "C" fn(
+        buffer_id: u64,
+        needed_verts: u32,
+        needed_indices: u32,
+        uv_channel_mask: u8,
+        particles: *const NativeParticle,
+        count: u32,
+        config: *const NativeParticleBuildConfig,
+        curves: *const NativeCurve,
+        curve_count: u32,
+        keys: *const NativeKeyframe,
+        key_count: u32,
+        gradients: *const NativeGradient,
+        gradient_count: u32,
+        color_keys: *const NativeGradientColorKey,
+        color_key_count: u32,
+        alpha_keys: *const NativeGradientAlphaKey,
+        alpha_key_count: u32,
+        sprite_rects: *const [f32; 4],
+        sprite_rect_count: u32,
+        streams: *const u8,
+        custom1: *const [f32; 4],
+        custom1_len: u32,
+        custom2: *const [f32; 4],
+        custom2_len: u32,
+        out_result: *mut NativeParticleMeshResult,
+    ) -> u32,
+    pub build_meshes_native: extern "C" fn(
+        buffer_id: u64,
+        needed_verts: u32,
+        needed_indices: u32,
+        uv_channel_mask: u8,
+        particles: *const NativeParticle,
+        count: u32,
+        config: *const NativeParticleBuildConfig,
+        curves: *const NativeCurve,
+        curve_count: u32,
+        keys: *const NativeKeyframe,
+        key_count: u32,
+        gradients: *const NativeGradient,
+        gradient_count: u32,
+        color_keys: *const NativeGradientColorKey,
+        color_key_count: u32,
+        alpha_keys: *const NativeGradientAlphaKey,
+        alpha_key_count: u32,
+        sprite_rects: *const [f32; 4],
+        sprite_rect_count: u32,
+        streams: *const u8,
+        custom1: *const [f32; 4],
+        custom1_len: u32,
+        custom2: *const [f32; 4],
+        custom2_len: u32,
+        source_meshes: *const NativeSourceMesh,
+        source_mesh_count: u32,
+        out_result: *mut NativeParticleMeshResult,
+    ) -> u32,
+    pub build_trails_native: extern "C" fn(
+        buffer_id: u64,
+        needed_verts: u32,
+        needed_indices: u32,
+        uv_channel_mask: u8,
+        trails: *const NativeTrailInput,
+        trail_count: u32,
+        points: *const [f32; 3],
+        point_count: u32,
+        times: *const f32,
+        time_count: u32,
+        ribbon_widths: *const f32,
+        ribbon_colors: *const [u8; 4],
+        ribbon_elem_count: u32,
+        config: *const NativeTrailBuildConfig,
+        keys: *const NativeKeyframe,
+        key_count: u32,
+        color_keys: *const NativeGradientColorKey,
+        color_key_count: u32,
+        alpha_keys: *const NativeGradientAlphaKey,
+        alpha_key_count: u32,
+        streams: *const u8,
+        out_result: *mut NativeParticleMeshResult,
+    ) -> u32,
+    pub reset_buffers: extern "C" fn(),
 }
 
 static PARTICLE_MESH_API: ParticleMeshApi = ParticleMeshApi {
@@ -537,6 +624,12 @@ static PARTICLE_MESH_API: ParticleMeshApi = ParticleMeshApi {
     build_quads: ffi_build_quads,
     build_meshes: ffi_build_meshes,
     build_trails: ffi_build_trails,
+    buffer_create: ffi_buffer_create,
+    buffer_destroy: ffi_buffer_destroy,
+    build_quads_native: ffi_build_quads_native,
+    build_meshes_native: ffi_build_meshes_native,
+    build_trails_native: ffi_build_trails_native,
+    reset_buffers: ffi_reset_buffers,
 };
 
 pub fn api() -> &'static ParticleMeshApi {
@@ -4540,6 +4633,492 @@ extern "C" fn ffi_build_trails(
     1
 }
 
+// ---------------------------------------------------------------------------
+// Retained Native Particle Mesh Staging Store (zero C# output array round-trip)
+// ---------------------------------------------------------------------------
+
+/// Borrowed view over a retained native particle/trail mesh staging buffer for direct
+/// `unbound-runtime` upload into the render backend.
+pub struct NativeParticleMeshSnapshot<'a> {
+    pub positions: &'a [[f32; 3]],
+    pub normals: &'a [[f32; 3]],
+    pub tangents: &'a [[f32; 4]],
+    pub colors: &'a [[u8; 4]],
+    pub uvs: [&'a [[f32; 4]]; 8],
+    pub indices: &'a [i32],
+    pub vertex_count: usize,
+    pub index_count: usize,
+}
+
+struct NativeParticleMeshBuffer {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    tangents: Vec<[f32; 4]>,
+    colors: Vec<[u8; 4]>,
+    uvs: [Vec<[f32; 4]>; 8],
+    indices: Vec<i32>,
+    vertex_count: usize,
+    index_count: usize,
+    has_normals: bool,
+    has_tangents: bool,
+    has_colors: bool,
+    uv_mask: u8,
+}
+
+impl NativeParticleMeshBuffer {
+    fn new() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uvs: std::array::from_fn(|_| Vec::new()),
+            indices: Vec::new(),
+            vertex_count: 0,
+            index_count: 0,
+            has_normals: false,
+            has_tangents: false,
+            has_colors: false,
+            uv_mask: 0,
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        needed_verts: usize,
+        needed_indices: usize,
+        has_normals: bool,
+        has_tangents: bool,
+        has_colors: bool,
+        uv_mask: u8,
+    ) -> NativeParticleMeshOutputs {
+        self.vertex_count = 0;
+        self.index_count = 0;
+        self.has_normals = has_normals;
+        self.has_tangents = has_tangents;
+        self.has_colors = has_colors;
+        self.uv_mask = uv_mask;
+
+        if self.positions.len() < needed_verts {
+            self.positions.resize(needed_verts, [0.0; 3]);
+        }
+        if has_normals {
+            if self.normals.len() < needed_verts {
+                self.normals.resize(needed_verts, [0.0; 3]);
+            }
+        } else {
+            self.normals.clear();
+        }
+        if has_tangents {
+            if self.tangents.len() < needed_verts {
+                self.tangents.resize(needed_verts, [0.0; 4]);
+            }
+        } else {
+            self.tangents.clear();
+        }
+        if has_colors {
+            if self.colors.len() < needed_verts {
+                self.colors.resize(needed_verts, [0; 4]);
+            }
+        } else {
+            self.colors.clear();
+        }
+        let mut uv_ptrs = [std::ptr::null_mut(); 8];
+        for ch in 0..8 {
+            if (uv_mask & (1u8 << ch)) != 0 {
+                if self.uvs[ch].len() < needed_verts {
+                    self.uvs[ch].resize(needed_verts, [0.0; 4]);
+                }
+                if needed_verts > 0 {
+                    uv_ptrs[ch] = self.uvs[ch].as_mut_ptr();
+                }
+            } else {
+                self.uvs[ch].clear();
+            }
+        }
+        if self.indices.len() < needed_indices {
+            self.indices.resize(needed_indices, 0);
+        }
+
+        NativeParticleMeshOutputs {
+            positions: if needed_verts > 0 {
+                self.positions.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            normals: if has_normals && needed_verts > 0 {
+                self.normals.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            tangents: if has_tangents && needed_verts > 0 {
+                self.tangents.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            colors: if has_colors && needed_verts > 0 {
+                self.colors.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            uvs: uv_ptrs,
+            indices: if needed_indices > 0 {
+                self.indices.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            vertex_capacity: needed_verts as u32,
+            index_capacity: needed_indices as u32,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        }
+    }
+
+    fn snapshot(&self) -> NativeParticleMeshSnapshot<'_> {
+        let vc = self.vertex_count.min(self.positions.len());
+        let ic = self.index_count.min(self.indices.len());
+        NativeParticleMeshSnapshot {
+            positions: &self.positions[..vc],
+            normals: if self.has_normals && self.normals.len() >= vc {
+                &self.normals[..vc]
+            } else {
+                &[]
+            },
+            tangents: if self.has_tangents && self.tangents.len() >= vc {
+                &self.tangents[..vc]
+            } else {
+                &[]
+            },
+            colors: if self.has_colors && self.colors.len() >= vc {
+                &self.colors[..vc]
+            } else {
+                &[]
+            },
+            uvs: std::array::from_fn(|ch| {
+                if (self.uv_mask & (1u8 << ch)) != 0 && self.uvs[ch].len() >= vc {
+                    &self.uvs[ch][..vc]
+                } else {
+                    &[]
+                }
+            }),
+            indices: &self.indices[..ic],
+            vertex_count: vc,
+            index_count: ic,
+        }
+    }
+}
+
+struct ParticleMeshStore {
+    next_id: u64,
+    buffers: HashMap<u64, NativeParticleMeshBuffer>,
+}
+
+static PARTICLE_MESH_STORE: OnceLock<Mutex<ParticleMeshStore>> = OnceLock::new();
+
+fn particle_mesh_store() -> &'static Mutex<ParticleMeshStore> {
+    PARTICLE_MESH_STORE.get_or_init(|| {
+        Mutex::new(ParticleMeshStore {
+            next_id: 1,
+            buffers: HashMap::new(),
+        })
+    })
+}
+
+/// Grants `unbound-runtime` direct read access to a retained native particle/trail mesh buffer
+/// so `upload_mesh` can upload straight to the render backend without managed copies.
+pub fn with_native_mesh<R>(
+    buffer_id: u64,
+    f: impl FnOnce(&NativeParticleMeshSnapshot<'_>) -> R,
+) -> Option<R> {
+    if buffer_id == 0 {
+        return None;
+    }
+    let store = particle_mesh_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let buf = store.buffers.get(&buffer_id)?;
+    let snap = buf.snapshot();
+    Some(f(&snap))
+}
+
+extern "C" fn ffi_buffer_create() -> u64 {
+    ffi_guard!("particle_mesh_buffer_create", 0, {
+        let mut store = particle_mesh_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = store.next_id;
+        store.next_id = store.next_id.wrapping_add(1).max(1);
+        store.buffers.insert(id, NativeParticleMeshBuffer::new());
+        id
+    })
+}
+
+extern "C" fn ffi_buffer_destroy(id: u64) {
+    ffi_guard!("particle_mesh_buffer_destroy", (), {
+        if id == 0 {
+            return;
+        }
+        let mut store = particle_mesh_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store.buffers.remove(&id);
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn ffi_build_quads_native(
+    buffer_id: u64,
+    needed_verts: u32,
+    needed_indices: u32,
+    uv_channel_mask: u8,
+    particles: *const NativeParticle,
+    count: u32,
+    config: *const NativeParticleBuildConfig,
+    curves: *const NativeCurve,
+    curve_count: u32,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    gradients: *const NativeGradient,
+    gradient_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    sprite_rects: *const [f32; 4],
+    sprite_rect_count: u32,
+    streams: *const u8,
+    custom1: *const [f32; 4],
+    custom1_len: u32,
+    custom2: *const [f32; 4],
+    custom2_len: u32,
+    out_result: *mut NativeParticleMeshResult,
+) -> u32 {
+    ffi_guard!("particle_build_quads_native", 0, {
+        if buffer_id == 0 || config.is_null() || out_result.is_null() {
+            return 0;
+        }
+        let cfg = unsafe { &*config };
+        let mut store = particle_mesh_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = store.buffers.get_mut(&buffer_id) else {
+            return 0;
+        };
+        let outputs = buf.prepare(
+            needed_verts as usize,
+            needed_indices as usize,
+            (cfg.flags & BUILD_FLAG_STREAM_NORMALS) != 0,
+            (cfg.flags & BUILD_FLAG_STREAM_TANGENTS) != 0,
+            (cfg.flags & BUILD_FLAG_STREAM_COLORS) != 0,
+            uv_channel_mask,
+        );
+        let mut res = NativeParticleMeshResult::default();
+        let ok = ffi_build_quads(
+            particles,
+            count,
+            config,
+            curves,
+            curve_count,
+            keys,
+            key_count,
+            gradients,
+            gradient_count,
+            color_keys,
+            color_key_count,
+            alpha_keys,
+            alpha_key_count,
+            sprite_rects,
+            sprite_rect_count,
+            streams,
+            custom1,
+            custom1_len,
+            custom2,
+            custom2_len,
+            &outputs,
+            &mut res,
+        );
+        if ok != 0 {
+            buf.vertex_count = res.vertex_count as usize;
+            buf.index_count = res.index_count as usize;
+            unsafe { *out_result = res };
+        }
+        ok
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn ffi_build_meshes_native(
+    buffer_id: u64,
+    needed_verts: u32,
+    needed_indices: u32,
+    uv_channel_mask: u8,
+    particles: *const NativeParticle,
+    count: u32,
+    config: *const NativeParticleBuildConfig,
+    curves: *const NativeCurve,
+    curve_count: u32,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    gradients: *const NativeGradient,
+    gradient_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    sprite_rects: *const [f32; 4],
+    sprite_rect_count: u32,
+    streams: *const u8,
+    custom1: *const [f32; 4],
+    custom1_len: u32,
+    custom2: *const [f32; 4],
+    custom2_len: u32,
+    source_meshes: *const NativeSourceMesh,
+    source_mesh_count: u32,
+    out_result: *mut NativeParticleMeshResult,
+) -> u32 {
+    ffi_guard!("particle_build_meshes_native", 0, {
+        if buffer_id == 0 || config.is_null() || out_result.is_null() {
+            return 0;
+        }
+        let cfg = unsafe { &*config };
+        let mut store = particle_mesh_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = store.buffers.get_mut(&buffer_id) else {
+            return 0;
+        };
+        let outputs = buf.prepare(
+            needed_verts as usize,
+            needed_indices as usize,
+            (cfg.flags & BUILD_FLAG_STREAM_NORMALS) != 0,
+            (cfg.flags & BUILD_FLAG_STREAM_TANGENTS) != 0,
+            (cfg.flags & BUILD_FLAG_STREAM_COLORS) != 0,
+            uv_channel_mask,
+        );
+        let mut res = NativeParticleMeshResult::default();
+        let ok = ffi_build_meshes(
+            particles,
+            count,
+            config,
+            curves,
+            curve_count,
+            keys,
+            key_count,
+            gradients,
+            gradient_count,
+            color_keys,
+            color_key_count,
+            alpha_keys,
+            alpha_key_count,
+            sprite_rects,
+            sprite_rect_count,
+            streams,
+            custom1,
+            custom1_len,
+            custom2,
+            custom2_len,
+            source_meshes,
+            source_mesh_count,
+            &outputs,
+            &mut res,
+        );
+        if ok != 0 {
+            buf.vertex_count = res.vertex_count as usize;
+            buf.index_count = res.index_count as usize;
+            unsafe { *out_result = res };
+        }
+        ok
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn ffi_build_trails_native(
+    buffer_id: u64,
+    needed_verts: u32,
+    needed_indices: u32,
+    uv_channel_mask: u8,
+    trails: *const NativeTrailInput,
+    trail_count: u32,
+    points: *const [f32; 3],
+    point_count: u32,
+    times: *const f32,
+    time_count: u32,
+    ribbon_widths: *const f32,
+    ribbon_colors: *const [u8; 4],
+    ribbon_elem_count: u32,
+    config: *const NativeTrailBuildConfig,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    streams: *const u8,
+    out_result: *mut NativeParticleMeshResult,
+) -> u32 {
+    ffi_guard!("particle_build_trails_native", 0, {
+        if buffer_id == 0 || config.is_null() || out_result.is_null() {
+            return 0;
+        }
+        let cfg = unsafe { &*config };
+        let mut store = particle_mesh_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(buf) = store.buffers.get_mut(&buffer_id) else {
+            return 0;
+        };
+        let outputs = buf.prepare(
+            needed_verts as usize,
+            needed_indices as usize,
+            (cfg.flags & TRAIL_FLAG_STREAM_NORMALS) != 0,
+            (cfg.flags & TRAIL_FLAG_STREAM_TANGENTS) != 0,
+            (cfg.flags & TRAIL_FLAG_STREAM_COLORS) != 0,
+            uv_channel_mask,
+        );
+        let mut res = NativeParticleMeshResult::default();
+        let ok = ffi_build_trails(
+            trails,
+            trail_count,
+            points,
+            point_count,
+            times,
+            time_count,
+            ribbon_widths,
+            ribbon_colors,
+            ribbon_elem_count,
+            config,
+            keys,
+            key_count,
+            color_keys,
+            color_key_count,
+            alpha_keys,
+            alpha_key_count,
+            streams,
+            &outputs,
+            &mut res,
+        );
+        if ok != 0 {
+            buf.vertex_count = res.vertex_count as usize;
+            buf.index_count = res.index_count as usize;
+            unsafe { *out_result = res };
+        }
+        ok
+    })
+}
+
+extern "C" fn ffi_reset_buffers() {
+    ffi_guard!("particle_mesh_reset_buffers", (), {
+        let mut store = particle_mesh_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store.buffers.clear();
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5213,5 +5792,211 @@ mod tests {
 
         // grad_step propagates NaN like C# Math.Min(Math.Max(...)).
         assert!(grad_step(f32::NAN, 0.0, KEY_STEPS).is_nan());
+    }
+
+    #[test]
+    fn native_staging_buffers_build_quads_meshes_and_trails_and_reset() {
+        let particles = [sample_particle(0), sample_particle(1)];
+        let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+        let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+
+        let buf_id = ffi_buffer_create();
+        assert_ne!(buf_id, 0);
+
+        // 1. Quads native build + snapshot inspection.
+        let quad_cfg = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED
+                | BUILD_FLAG_FAST_DEFAULT_UV
+                | BUILD_FLAG_STREAM_NORMALS
+                | BUILD_FLAG_STREAM_COLORS,
+            render_mode: RENDER_MODE_BILLBOARD,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0; 3],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            view: default_view(),
+            ..Default::default()
+        };
+        let mut res = NativeParticleMeshResult::default();
+        assert_eq!(
+            ffi_build_quads_native(
+                buf_id,
+                8,
+                12,
+                1,
+                particles.as_ptr(),
+                particles.len() as u32,
+                &quad_cfg,
+                curves.as_ptr(),
+                curves.len() as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                gradients.len() as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut res,
+            ),
+            1
+        );
+        assert_eq!(res.vertex_count, 8);
+        assert_eq!(res.index_count, 12);
+        let snap_ok = with_native_mesh(buf_id, |snap| {
+            assert_eq!(snap.positions.len(), 8);
+            assert_eq!(snap.normals.len(), 8);
+            assert_eq!(snap.colors.len(), 8);
+            assert_eq!(snap.uvs[0].len(), 8);
+            assert_eq!(snap.indices.len(), 12);
+            true
+        });
+        assert_eq!(snap_ok, Some(true));
+
+        // 2. Meshes native build reusing the same staging buffer.
+        let src_verts = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let src_indices = [0i32, 1, 2];
+        let src_mesh = NativeSourceMesh {
+            vertices: src_verts.as_ptr(),
+            normals: std::ptr::null(),
+            tangents: std::ptr::null(),
+            colors: std::ptr::null(),
+            uvs: [std::ptr::null(); 4],
+            uv_lens: [0; 4],
+            indices: src_indices.as_ptr(),
+            vertex_count: 3,
+            normal_count: 0,
+            tangent_count: 0,
+            color_count: 0,
+            index_count: 3,
+            bounds_size: [1.0, 1.0, 0.0],
+        };
+        let mut mesh_cfg = quad_cfg;
+        mesh_cfg.render_mode = RENDER_MODE_MESH;
+        assert_eq!(
+            ffi_build_meshes_native(
+                buf_id,
+                6,
+                6,
+                1,
+                particles.as_ptr(),
+                particles.len() as u32,
+                &mesh_cfg,
+                curves.as_ptr(),
+                curves.len() as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                gradients.len() as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &src_mesh,
+                1,
+                &mut res,
+            ),
+            1
+        );
+        assert_eq!(res.vertex_count, 6);
+        assert_eq!(res.index_count, 6);
+        let mesh_ok = with_native_mesh(buf_id, |snap| {
+            assert_eq!(snap.positions.len(), 6);
+            assert_eq!(snap.indices.len(), 6);
+            true
+        });
+        assert_eq!(mesh_ok, Some(true));
+
+        // 3. Trails native build reusing the same staging buffer.
+        let trails = [NativeTrailInput {
+            head: [0.0, 0.0, 0.0],
+            width: 0.5,
+            color: [255, 255, 255, 255],
+            lifetime: 2.0,
+            head_time: 1.0,
+            width_random: 0.5,
+            color_random: 0.5,
+            point_offset: 0,
+            point_count: 2,
+            ribbon_offset: 0,
+            flags: 0,
+        }];
+        let pts = [[0.0, 0.0, 1.0], [0.0, 0.0, 2.0]];
+        let times = [0.2, 0.8];
+        let trail_cfg = NativeTrailBuildConfig {
+            flags: TRAIL_FLAG_MEASURED | TRAIL_FLAG_FAST_DEFAULT_UV | TRAIL_FLAG_STREAM_COLORS,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            trail_time: 1.0,
+            uniform_scale: 1.0,
+            maximum_size: 1.0,
+            texture_scale_x: 1.0,
+            view: default_view(),
+            width_over_trail: NativeCurve {
+                scalar: 1.0,
+                ..Default::default()
+            },
+            color_over_trail: NativeGradient {
+                color_max: [1.0, 1.0, 1.0, 1.0],
+                color_min: [1.0, 1.0, 1.0, 1.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            ffi_build_trails_native(
+                buf_id,
+                6,
+                12,
+                1,
+                trails.as_ptr(),
+                trails.len() as u32,
+                pts.as_ptr(),
+                pts.len() as u32,
+                times.as_ptr(),
+                times.len() as u32,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &trail_cfg,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut res,
+            ),
+            1
+        );
+        assert_eq!(res.vertex_count, 6);
+        assert_eq!(res.index_count, 12);
+        let trail_ok = with_native_mesh(buf_id, |snap| {
+            assert_eq!(snap.positions.len(), 6);
+            assert_eq!(snap.indices.len(), 12);
+            true
+        });
+        assert_eq!(trail_ok, Some(true));
+
+        // 4. Destroy removes the buffer cleanly.
+        ffi_buffer_destroy(buf_id);
+        assert_eq!(with_native_mesh(buf_id, |_| true), None);
     }
 }
