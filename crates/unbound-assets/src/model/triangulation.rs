@@ -25,23 +25,38 @@ pub fn polygon(points: &[[f32; 3]]) -> Result<Option<Vec<u32>>> {
         points.iter().flatten().all(|v| v.is_finite()),
         "non-finite model polygon coordinates are not supported"
     );
-    let capacity = (points.len() - 2)
+    let mut capacity = (points.len() - 2)
         .checked_mul(3)
         .ok_or_else(|| anyhow::anyhow!("model polygon index count overflows"))?;
     ensure!(
         capacity <= i32::MAX as usize,
         "model polygon has too many triangle indices"
     );
+    // Collinear micro-backtracks along a polygon boundary can cause GLU to emit more than `n - 2`
+    // triangles without introducing edge crossings. Grow the buffer on `-4` up to a bounded cap.
+    let max_capacity = points
+        .len()
+        .saturating_mul(48)
+        .min((i32::MAX as usize / 3) * 3)
+        .max(capacity);
     let mut indices = vec![0; capacity];
-    // SAFETY: contiguous triples and bounded output live through the synchronous call. The
-    // adapter owns its callback state; it merges coincident corners and refuses crossings.
-    let count = unsafe {
-        unbound_model_tess(
-            points.as_ptr().cast(),
-            points.len() as u32,
-            indices.as_mut_ptr(),
-            indices.len(),
-        )
+    let count = loop {
+        // SAFETY: contiguous triples and bounded output live through the synchronous call. The
+        // adapter owns its callback state; it merges coincident corners and refuses crossings.
+        let count = unsafe {
+            unbound_model_tess(
+                points.as_ptr().cast(),
+                points.len() as u32,
+                indices.as_mut_ptr(),
+                indices.len(),
+            )
+        };
+        if count == -4 && capacity < max_capacity {
+            capacity = capacity.saturating_mul(2).min(max_capacity);
+            indices.resize(capacity, 0);
+            continue;
+        }
+        break count;
     };
     match count {
         -3 => return Ok(None),
@@ -110,5 +125,32 @@ mod tests {
             result.as_deref().is_none_or(<[u32]>::is_empty),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn collinear_boundary_backtracks_grow_output_buffer() {
+        // A polygon whose contour folds back collinearly through an interior vertex without
+        // crossing edges, causing GLU to split the edge and emit more than `n - 2` triangles.
+        let poly: [[f32; 3]; 8] = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 4.0, 0.0],
+            [0.0, 4.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 4.0, 0.0],
+        ];
+        let indices = polygon(&poly)
+            .expect("tessellation should grow buffer instead of failing")
+            .expect("collinear backtracks are not edge crossings");
+        assert_eq!(indices.len() % 3, 0);
+        assert!(
+            indices.len() > (poly.len() - 2) * 3,
+            "expected > {} indices, got {}",
+            (poly.len() - 2) * 3,
+            indices.len()
+        );
+        assert!(indices.iter().all(|&i| (i as usize) < poly.len()));
     }
 }
