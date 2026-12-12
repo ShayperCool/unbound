@@ -221,7 +221,10 @@ namespace Unbound.Runtime
             if (node.Kind == YKind.Map && node.Keys.Length != 0)
             {
                 for (int i = 0; i < node.Keys.Length; i++)
+                {
+                    if (node.Keys[i] == PrefabLinks.ModificationLayers) continue;
                     Leaves(node.Values[i], JoinPath(path, node.Keys[i]), consumed);
+                }
             }
             else if (node.Kind == YKind.Seq && node.Items.Length != 0)
             {

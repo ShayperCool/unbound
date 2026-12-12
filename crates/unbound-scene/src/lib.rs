@@ -8,8 +8,9 @@ pub use encode::{
     BINARY_FORMAT_VERSION, BINARY_MAGIC, decode_documents, encode_documents, encode_value,
 };
 pub use flatten::{
-    ADDED_COMPONENT_LAYERS, MISSING_PREFAB_NAME, MISSING_PREFAB_ROOT, MissingPrefab, PrefabSource,
-    flatten, flatten_owned, read_prefab_inputs, root_is_missing_prefab,
+    ADDED_COMPONENT_LAYERS, MISSING_PREFAB_NAME, MISSING_PREFAB_ROOT, MODIFICATION_LAYERS,
+    MissingPrefab, PrefabSource, flatten, flatten_owned, read_prefab_inputs,
+    root_is_missing_prefab,
 };
 
 use anyhow::{Context, Result};

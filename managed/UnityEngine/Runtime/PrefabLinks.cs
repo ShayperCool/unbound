@@ -159,6 +159,10 @@ namespace Unbound.Runtime
         /// tombstones `{removed: 1, classId, typeName, m_Script}`), used to resolve conflicting
         /// unique components.</summary>
         internal const string AddedComponentLayers = "m_UnboundAddedComponentLayers";
+        /// <summary>The MonoBehaviour field recording each PrefabInstance modification's layer
+        /// and order stamp, used to resolve [FormerlySerializedAs] overrides against current-name
+        /// overrides from the same or newer PrefabInstance layer.</summary>
+        internal const string ModificationLayers = "m_UnboundModificationLayers";
 
         static readonly ConditionalWeakTable<Object, PrefabLink> s_Links = new ConditionalWeakTable<Object, PrefabLink>();
 

@@ -328,7 +328,7 @@ namespace Unbound.Runtime
             m_ManagedReferences = null;
             m_Callbacks.Clear();
             m_Script = target.GetType().Name;
-            try { ReadFields(target, target.GetType(), body, 0); }
+            try { ReadFields(target, target.GetType(), body, 0, modLayers: body.Get(PrefabLinks.ModificationLayers)); }
             finally { m_Script = null; }
             if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
             foreach (var callback in m_Callbacks)
@@ -339,33 +339,167 @@ namespace Unbound.Runtime
         }
 
         /// <summary>
-        /// The node of a member: its own name's, else a former name's
-        /// ([FormerlySerializedAs]). A former name that is no other member's current name, beside
-        /// the current one, lies over it: the Editor writes only a field's current name, so it is
-        /// a prefab instance's override written before the rename (the base object keeps the
-        /// current name, the override the old one; the Editor applies such an override to the
-        /// renamed field). A variant that also overrides the current name keeps the old name's
-        /// value here (which of the two the Editor takes is not measured).
+        /// The node of a member: its own name's, else a former name's ([FormerlySerializedAs]).
+        /// When <paramref name="modLayers"/> is present (a flattened PrefabInstance), former-name
+        /// overrides take precedence only when they come from a newer PrefabInstance layer than
+        /// the current name's value, matching Unity 6000.0.71f1 (within the same PrefabInstance,
+        /// current-name overrides take precedence over former-name overrides; between multiple
+        /// former-name overrides, the later entry in <c>m_Modifications</c> wins). Without layer
+        /// metadata, a former name that is no other member's current name overlays the current one.
         /// </summary>
-        YNode MemberNode(YNode map, SerializedMember member)
+        YNode MemberNode(YNode map, SerializedMember member, YNode modLayers, out YNode memberLayers)
         {
-            var node = map.Get(m_MetaNames ? member.MetaName : member.Name);
+            string currentName = m_MetaNames ? member.MetaName : member.Name;
+            var node = map.Get(currentName);
+            var curLayers = modLayers?.Get(currentName);
             if (node == null)
             {
-                foreach (var former in m_MetaNames ? member.FormerMetaNames : member.FormerNames)
+                var formers = m_MetaNames ? member.FormerMetaNames : member.FormerNames;
+                if (modLayers == null)
                 {
-                    node = map.Get(former);
-                    if (node != null) break;
+                    memberLayers = null;
+                    foreach (var former in formers)
+                    {
+                        node = map.Get(former);
+                        if (node != null) break;
+                    }
+                    return node;
+                }
+                YNode best = null;
+                YNode bestLayers = null;
+                foreach (var former in formers)
+                {
+                    var old = map.Get(former);
+                    if (old == null) continue;
+                    var oldLayers = modLayers.Get(former);
+                    if (best == null)
+                    {
+                        best = old;
+                        bestLayers = oldLayers;
+                    }
+                    else
+                    {
+                        best = OverlayWithStamps(best, bestLayers, old, oldLayers, compareFullStamp: true, out bestLayers);
+                    }
+                }
+                memberLayers = bestLayers;
+                return best;
+            }
+            var overriding = m_MetaNames ? member.OverridingFormerMetaNames : member.OverridingFormerNames;
+            if (overriding.Length == 0)
+            {
+                memberLayers = curLayers;
+                return node;
+            }
+            if (modLayers == null)
+            {
+                memberLayers = null;
+                foreach (var former in overriding)
+                {
+                    var old = map.Get(former);
+                    if (old == null) continue;
+                    return Overlay(node, old);
                 }
                 return node;
             }
-            foreach (var former in m_MetaNames ? member.OverridingFormerMetaNames : member.OverridingFormerNames)
+            YNode bestFormer = null;
+            YNode bestFormerLayers = null;
+            foreach (var former in overriding)
             {
                 var old = map.Get(former);
                 if (old == null) continue;
-                return Overlay(node, old);
+                var oldLayers = modLayers.Get(former);
+                if (bestFormer == null)
+                {
+                    bestFormer = old;
+                    bestFormerLayers = oldLayers;
+                }
+                else
+                {
+                    bestFormer = OverlayWithStamps(bestFormer, bestFormerLayers, old, oldLayers, compareFullStamp: true, out bestFormerLayers);
+                }
             }
-            return node;
+            if (bestFormer == null)
+            {
+                memberLayers = curLayers;
+                return node;
+            }
+            return OverlayWithStamps(node, curLayers, bestFormer, bestFormerLayers, compareFullStamp: false, out memberLayers);
+        }
+
+        static ulong StampOf(YNode layerNode) =>
+            layerNode != null && layerNode.Kind == YKind.Scalar
+            && ulong.TryParse(layerNode.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out var s)
+                ? s : 0UL;
+
+        static uint StampLayer(ulong stamp) => (uint)(stamp >> 32);
+
+        static YNode OverlayWithStamps(YNode under, YNode underLayers, YNode over, YNode overLayers, bool compareFullStamp, out YNode mergedLayers)
+        {
+            if (under.Kind == YKind.Seq && over.Kind == YKind.Seq)
+            {
+                int len = Math.Max(under.Items.Length, over.Items.Length);
+                var items = new YNode[len];
+                var layerItems = new YNode[len];
+                for (int i = 0; i < len; i++)
+                {
+                    var top = i < over.Items.Length ? over.Items[i] : null;
+                    var bottom = i < under.Items.Length ? under.Items[i] : null;
+                    var topL = overLayers?.Kind == YKind.Seq && i < overLayers.Items.Length ? overLayers.Items[i] : null;
+                    var bottomL = underLayers?.Kind == YKind.Seq && i < underLayers.Items.Length ? underLayers.Items[i] : null;
+                    if (top == null || top.IsNull)
+                    {
+                        items[i] = bottom ?? top;
+                        layerItems[i] = bottomL ?? topL;
+                    }
+                    else if (bottom == null || bottom.IsNull)
+                    {
+                        items[i] = top;
+                        layerItems[i] = topL;
+                    }
+                    else
+                    {
+                        items[i] = OverlayWithStamps(bottom, bottomL, top, topL, compareFullStamp, out layerItems[i]);
+                    }
+                }
+                mergedLayers = new YNode { Kind = YKind.Seq, Items = layerItems };
+                return new YNode { Kind = YKind.Seq, Items = items, CoverageOn = under.CoverageOn || over.CoverageOn };
+            }
+            if (under.Kind != YKind.Map || over.Kind != YKind.Map || IsReference(over) || IsReference(under))
+            {
+                ulong underStamp = StampOf(underLayers);
+                ulong overStamp = StampOf(overLayers);
+                bool overWins = compareFullStamp
+                    ? overStamp > underStamp
+                    : StampLayer(overStamp) > StampLayer(underStamp);
+                mergedLayers = overWins ? overLayers : underLayers;
+                return overWins ? over : under;
+            }
+            var keys = new List<string>(under.Keys);
+            var values = new List<YNode>(under.Values);
+            var layerVals = new List<YNode>(under.Keys.Length);
+            for (int i = 0; i < under.Keys.Length; i++)
+                layerVals.Add(underLayers?.Get(under.Keys[i]));
+            for (int i = 0; i < over.Keys.Length; i++)
+            {
+                string key = over.Keys[i];
+                var overVal = over.Values[i];
+                var overL = overLayers?.Get(key);
+                int at = keys.IndexOf(key);
+                if (at < 0)
+                {
+                    keys.Add(key);
+                    values.Add(overVal);
+                    layerVals.Add(overL);
+                }
+                else
+                {
+                    values[at] = OverlayWithStamps(values[at], layerVals[at], overVal, overL, compareFullStamp, out var mergedL);
+                    layerVals[at] = mergedL;
+                }
+            }
+            mergedLayers = new YNode { Kind = YKind.Map, Keys = keys.ToArray(), Values = layerVals.ToArray() };
+            return new YNode { Kind = YKind.Map, Keys = keys.ToArray(), Values = values.ToArray(), CoverageOn = under.CoverageOn || over.CoverageOn };
         }
 
         static bool IsReference(YNode map) => map.Get("fileID") != null || map.Get("rid") != null;
@@ -413,21 +547,27 @@ namespace Unbound.Runtime
             m_ReferenceTable = body.Get("references");
             m_RefIdIndex = null;
             var visited = new HashSet<long>();
-            void Fields(Type owner, YNode map, int depth, bool guiStatePayload = false)
+            void Fields(Type owner, YNode map, YNode modLayers, int depth, bool guiStatePayload = false)
             {
                 if (map == null || map.Kind != YKind.Map) return;
                 foreach (var member in SerializationRules.Members(owner, guiStatePayload))
                 {
-                    var node = MemberNode(map, member);
-                    if (node != null) Value(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, depth);
+                    var node = MemberNode(map, member, modLayers, out var memberLayers);
+                    if (node != null) Value(node, memberLayers, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, depth);
                 }
             }
-            void Value(YNode node, Type valueType, Shape shape, Type element, Shape elementShape, int depth)
+            void Value(YNode node, YNode modLayers, Type valueType, Shape shape, Type element, Shape elementShape, int depth)
             {
-                if (SerializationRules.IsComposite(shape)) { if (depth < 10) Fields(valueType, node, depth + 1, shape == Shape.GuiStyleState); }
+                if (SerializationRules.IsComposite(shape)) { if (depth < 10) Fields(valueType, node, modLayers, depth + 1, shape == Shape.GuiStyleState); }
                 else if (shape == Shape.Array || shape == Shape.List)
                 {
-                    foreach (var item in node.Seq()) Value(item, element, elementShape, null, Shape.Unsupported, depth + 1);
+                    int idx = 0;
+                    foreach (var item in node.Seq())
+                    {
+                        var itemLayers = modLayers?.Kind == YKind.Seq && idx < modLayers.Items.Length ? modLayers.Items[idx] : null;
+                        Value(item, itemLayers, element, elementShape, null, Shape.Unsupported, depth + 1);
+                        idx++;
+                    }
                 }
                 else if (shape == Shape.ManagedReference)
                 {
@@ -435,7 +575,7 @@ namespace Unbound.Runtime
                     if (rid < 0 || !visited.Add(rid)) return;
                     var entry = ManagedReferenceEntry(rid);
                     var target = ManagedReferenceType(entry);
-                    if (target != null) Fields(target, entry.Get("data"), 1);
+                    if (target != null) Fields(target, entry.Get("data"), null, 1);
                 }
                 else ScanLeafValue(node, valueType, shape, element, elementShape, depth);
             }
@@ -508,7 +648,7 @@ namespace Unbound.Runtime
                         return;
                 }
             }
-            Fields(type, body, 0);
+            Fields(type, body, body.Get(PrefabLinks.ModificationLayers), 0);
         }
 
         /// <summary>The script object being read (its class name) and its top-level field, for the
@@ -523,7 +663,7 @@ namespace Unbound.Runtime
         Object Unassigned(Type type) =>
             m_Script == null || m_EngineOwned ? null : Placeholders.Make(type, m_Nested ? "" : Placeholders.Unassigned(m_Field, m_Script));
 
-        internal void ReadFields(object target, Type type, YNode map, int depth, bool guiStatePayload = false)
+        internal void ReadFields(object target, Type type, YNode map, int depth, bool guiStatePayload = false, YNode modLayers = null)
         {
             // Accept YKind.Null alongside YKind.Map so unoverridden composite elements created by
             // PrefabInstance Array.size growth still run FillMissing (empty strings/arrays/lists
@@ -532,7 +672,7 @@ namespace Unbound.Runtime
             bool wasNested = m_Nested, wasEngineOwned = m_EngineOwned;
             m_Nested = depth > 0;
             m_EngineOwned |= type.Assembly == typeof(Object).Assembly;
-            try { ReadMembers(target, type, map, depth, guiStatePayload); }
+            try { ReadMembers(target, type, map, depth, guiStatePayload, modLayers); }
             finally
             {
                 m_Nested = wasNested;
@@ -540,12 +680,12 @@ namespace Unbound.Runtime
             }
         }
 
-        void ReadMembers(object target, Type type, YNode map, int depth, bool guiStatePayload)
+        void ReadMembers(object target, Type type, YNode map, int depth, bool guiStatePayload, YNode modLayers)
         {
             foreach (var member in SerializationRules.Members(type, guiStatePayload))
             {
                 if (depth == 0) m_Field = member.Name;
-                var node = MemberNode(map, member);
+                var node = MemberNode(map, member, modLayers, out var memberLayers);
                 if (node == null)
                 {
                     // A reference the data does not name is unassigned all the same
@@ -562,8 +702,8 @@ namespace Unbound.Runtime
                     var value = member.Shape == Shape.ManagedReference
                         ? ReadManagedReference(node)
                         : (member.Shape == Shape.Array || member.Shape == Shape.List) && member.ElementShape == Shape.ManagedReference
-                            ? ReadCollection(node, member.Field.FieldType, member.ElementType, Shape.ManagedReference, depth)
-                            : ReadValue(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, existing, depth);
+                            ? ReadCollection(node, member.Field.FieldType, member.ElementType, Shape.ManagedReference, depth, memberLayers)
+                            : ReadValue(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, existing, depth, memberLayers);
                     member.Field.SetValue(target, value);
                 }
                 catch (Exception e)
@@ -617,7 +757,7 @@ namespace Unbound.Runtime
             }
         }
 
-        internal object ReadValue(YNode node, Type type, Shape shape, Type elementType, Shape elementShape, object existing, int depth)
+        internal object ReadValue(YNode node, Type type, Shape shape, Type elementType, Shape elementShape, object existing, int depth, YNode modLayers = null)
         {
             switch (shape)
             {
@@ -706,7 +846,7 @@ namespace Unbound.Runtime
                 case Shape.Composite:
                 {
                     var instance = existing ?? SerializationRules.Create(type);
-                    ReadFields(instance, type, node, depth + 1, shape == Shape.GuiStyleState);
+                    ReadFields(instance, type, node, depth + 1, shape == Shape.GuiStyleState, modLayers);
                     if (instance is ISerializationCallbackReceiver receiver)
                     {
                         if (type.IsValueType)
@@ -725,7 +865,7 @@ namespace Unbound.Runtime
                 }
                 case Shape.Array:
                 case Shape.List:
-                    return ReadCollection(node, type, elementType, elementShape, depth);
+                    return ReadCollection(node, type, elementType, elementShape, depth, modLayers);
                 default:
                     return existing;
             }
@@ -737,7 +877,7 @@ namespace Unbound.Runtime
             catch (MissingMethodException) { return (IList)Activator.CreateInstance(listType); }
         }
 
-        object ReadCollection(YNode node, Type collectionType, Type elementType, Shape elementShape, int depth)
+        object ReadCollection(YNode node, Type collectionType, Type elementType, Shape elementShape, int depth, YNode modLayers = null)
         {
             IList items;
             int count;
@@ -770,7 +910,11 @@ namespace Unbound.Runtime
                 object value;
                 if (items != null) value = items[i];
                 else if (elementShape == Shape.ManagedReference) value = ReadManagedReference(node.Items[i]);
-                else value = ReadValue(node.Items[i], elementType, elementShape, null, Shape.Unsupported, null, depth + 1);
+                else
+                {
+                    var itemLayers = modLayers?.Kind == YKind.Seq && i < modLayers.Items.Length ? modLayers.Items[i] : null;
+                    value = ReadValue(node.Items[i], elementType, elementShape, null, Shape.Unsupported, null, depth + 1, itemLayers);
+                }
                 if (collectionType.IsArray) result[i] = value;
                 else result.Add(value);
             }

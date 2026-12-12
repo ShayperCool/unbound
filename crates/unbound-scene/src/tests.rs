@@ -2049,3 +2049,108 @@ fn alloc_instance_id_matches_managed_parity_vectors() {
         1_524_751_698_004_519_490
     );
 }
+
+#[test]
+fn flatten_records_monobehaviour_modification_layers_across_nested_prefabs() {
+    let base_guid = Guid::parse("0000000000000000000000000000d001").unwrap();
+    let variant_guid = Guid::parse("0000000000000000000000000000d002").unwrap();
+    let base = "\
+%YAML 1.1
+--- !u!1 &10
+GameObject:
+  m_Name: Root
+  m_Component:
+  - component: {fileID: 11}
+  - component: {fileID: 12}
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 0}
+  m_Children: []
+--- !u!114 &12
+MonoBehaviour:
+  m_GameObject: {fileID: 10}
+  currentRef: {fileID: 0}
+  pair:
+    a: 1
+    b: 2
+";
+    let variant = format!(
+        "\
+%YAML 1.1
+--- !u!1001 &200
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: 12, guid: {base_guid}, type: 3}}
+      propertyPath: oldRef
+      value: 
+      objectReference: {{fileID: 101}}
+    - target: {{fileID: 12, guid: {base_guid}, type: 3}}
+      propertyPath: oldPair.b
+      value: 5
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {base_guid}, type: 3}}
+"
+    );
+    let variant_go = 200 ^ 10;
+    let variant_mb = 200 ^ 12;
+    let scene = format!(
+        "\
+%YAML 1.1
+--- !u!1001 &300
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: {variant_go}, guid: {variant_guid}, type: 3}}
+      propertyPath: m_Name
+      value: SceneRoot
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: {variant_mb}, guid: {variant_guid}, type: 3}}
+      propertyPath: currentRef
+      value: 
+      objectReference: {{fileID: 202}}
+    - target: {{fileID: {variant_mb}, guid: {variant_guid}, type: 3}}
+      propertyPath: olderRef
+      value: 
+      objectReference: {{fileID: 303}}
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {variant_guid}, type: 3}}
+"
+    );
+    let source = Fixture(HashMap::from([
+        (base_guid, parse_documents(base).unwrap()),
+        (variant_guid, parse_documents(&variant).unwrap()),
+    ]));
+    let docs = flatten(&parse_documents(&scene).unwrap(), &source, &mut Vec::new()).unwrap();
+
+    // Non-MonoBehaviour (GameObject) does not carry modification layer metadata.
+    let go = docs.iter().find(|d| d.class_id == 1).unwrap();
+    assert!(go.body.get(crate::MODIFICATION_LAYERS).is_none());
+
+    let mb = docs.iter().find(|d| d.class_id == 114).unwrap();
+    let layers = mb
+        .body
+        .get(crate::MODIFICATION_LAYERS)
+        .expect("modified MonoBehaviour must record modification layers");
+    let stamp = |path: &str| -> u64 {
+        crate::path::get(layers, path)
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap()
+    };
+    let old_ref = stamp("oldRef");
+    let old_pair_b = stamp("oldPair.b");
+    let cur_ref = stamp("currentRef");
+    let older_ref = stamp("olderRef");
+    // Inner variant modifications are layer 1; outer scene modifications are layer 2.
+    assert_eq!(old_ref >> 32, 1);
+    assert_eq!(old_pair_b >> 32, 1);
+    assert_eq!(cur_ref >> 32, 2);
+    assert_eq!(older_ref >> 32, 2);
+    // Order within a layer is preserved in the low 32 bits.
+    assert!(cur_ref < older_ref);
+}

@@ -14,6 +14,7 @@ use std::{
 use unbound_yaml::{Document, Guid, Map, Value};
 
 const PREFAB_INSTANCE: i32 = 1001;
+const MONO_BEHAVIOUR: i32 = 114;
 const TRANSFORM: i32 = 4;
 const RECT_TRANSFORM: i32 = 224;
 /// File ids of a prefab instance's objects: `(instance id ^ source id) & ID_MASK` when
@@ -355,6 +356,13 @@ pub const MISSING_PREFAB_ROOT: &str = "m_UnboundMissingPrefabRoot";
 /// `[DisallowMultipleComponent]` components added over a prefab (Unity 6000.0.71f1,
 /// tests/projects/prefabdupcomp).
 pub const ADDED_COMPONENT_LAYERS: &str = "m_UnboundAddedComponentLayers";
+/// The Unbound-only field on a flattened `MonoBehaviour` recording the `PrefabInstance` override
+/// layer and modification order (`(layer << 32) | pos`) for each modified `propertyPath`, so the
+/// managed reader applies `[FormerlySerializedAs]` overrides only when they come from a newer
+/// prefab layer than the current field name (matching Unity 6000.0.71f1, where current-name
+/// overrides take precedence over former-name overrides within the same `PrefabInstance`).
+pub const MODIFICATION_LAYERS: &str = "m_UnboundModificationLayers";
+const MODIFICATION_LAYER_COUNTER: &str = "__layer";
 /// Property paths whose first modification names the instance's root Transform.
 const ROOT_TRANSFORM_PROPERTIES: [&str; 3] = [
     "m_LocalPosition",
@@ -650,6 +658,43 @@ fn apply_modification(body: &mut Value, m: &Value) {
     path::set(body, property, value);
 }
 
+/// Records the prefab override layer and order stamp for `property` on a flattened `MonoBehaviour`.
+fn record_modification_layer(body: &mut Value, property: &str, layer: u64, pos: usize) {
+    let Some(map) = body.as_map_mut() else {
+        return;
+    };
+    if map.get(MODIFICATION_LAYERS).is_none() {
+        map.insert(MODIFICATION_LAYERS, Value::Map(Map::default()));
+    }
+    let Some(layers) = map.get_mut(MODIFICATION_LAYERS) else {
+        return;
+    };
+    let stamp = (layer << 32) | (pos as u64 & 0xffff_ffff);
+    path::set(layers, property, Value::Scalar(stamp.to_string()));
+}
+
+/// Advances and returns the per-object prefab override layer counter stored in
+/// [`MODIFICATION_LAYERS`] once per `apply_instance` pass.
+fn advance_modification_layer(body: &mut Value) -> u64 {
+    let Some(map) = body.as_map_mut() else {
+        return 1;
+    };
+    if map.get(MODIFICATION_LAYERS).is_none() {
+        map.insert(MODIFICATION_LAYERS, Value::Map(Map::default()));
+    }
+    let Some(Value::Map(layers)) = map.get_mut(MODIFICATION_LAYERS) else {
+        return 1;
+    };
+    let next = layers
+        .get(MODIFICATION_LAYER_COUNTER)
+        .and_then(Value::as_i64)
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0)
+        + 1;
+    layers.insert(MODIFICATION_LAYER_COUNTER, Value::Scalar(next.to_string()));
+    next
+}
+
 fn build_file_id_index(objects: &[Document]) -> HashMap<i64, usize> {
     let mut index = HashMap::with_capacity(objects.len());
     for (i, d) in objects.iter().enumerate() {
@@ -746,7 +791,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
         if !resolved.is_empty() && !objects.is_empty() {
             let idx_map = index.get_or_insert_with(|| build_file_id_index(objects));
             let mut sizes: Vec<(usize, i64, &Value)> = Vec::new();
-            let mut others: Vec<(i64, &Value)> = Vec::new();
+            let mut others: Vec<(usize, i64, &str, &Value)> = Vec::new();
             for (pos, (target, property, m)) in resolved.into_iter().enumerate() {
                 if last_by_key.get(&(target, property)) != Some(&pos) {
                     continue;
@@ -754,7 +799,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
                 if path::is_array_size(property) {
                     sizes.push((path::array_depth(property), target, m));
                 } else {
-                    others.push((target, m));
+                    others.push((pos, target, property, m));
                 }
             }
             sizes.sort_by_key(|&(depth, _, _)| depth);
@@ -763,9 +808,16 @@ fn apply_instance<F: Fn(i64) -> i64>(
                     apply_modification(&mut objects[i].body, m);
                 }
             }
-            for (target, m) in others {
+            let mut object_layers: HashMap<usize, u64> = HashMap::new();
+            for (pos, target, property, m) in others {
                 if let Some(&i) = idx_map.get(&target) {
                     apply_modification(&mut objects[i].body, m);
+                    if objects[i].class_id == MONO_BEHAVIOUR {
+                        let layer = *object_layers
+                            .entry(i)
+                            .or_insert_with(|| advance_modification_layer(&mut objects[i].body));
+                        record_modification_layer(&mut objects[i].body, property, layer, pos);
+                    }
                 }
             }
         }

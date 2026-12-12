@@ -106,6 +106,128 @@ namespace UnityEngine.Tests
             Assert.Same(local, reused.m_Ref);
         }
 
+        public class MultiFormer : ScriptableObject
+        {
+            [FormerlySerializedAs("oldFirst")]
+            [FormerlySerializedAs("oldSecond")]
+            public Asset target;
+        }
+
+        public class OtherAsset : ScriptableObject { }
+
+        /// <summary>Within the same PrefabInstance layer, a current-name override takes
+        /// precedence over stale [FormerlySerializedAs] overrides (even if the former-name
+        /// entries appear later in m_Modifications or reference an incompatible type),
+        /// matching Unity 6000.0.71f1.</summary>
+        [Fact]
+        public void SameLayerCurrentNameOverrideBeatsFormerNameOverrides()
+        {
+            var valid = ScriptableObject.CreateInstance<Asset>();
+            var incompatible = ScriptableObject.CreateInstance<OtherAsset>();
+            var host = ScriptableObject.CreateInstance<MultiFormer>();
+            ulong layer1Pos0 = (1UL << 32) | 0UL;
+            ulong layer1Pos1 = (1UL << 32) | 1UL;
+            ulong layer1Pos2 = (1UL << 32) | 2UL;
+            var body = TestYaml.DocumentBody(
+                $"MonoBehaviour:\n"
+                + $"  target: {{fileID: 10}}\n"
+                + $"  oldFirst: {{fileID: 20}}\n"
+                + $"  oldSecond: {{fileID: 20}}\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    __layer: 1\n"
+                + $"    target: {layer1Pos0}\n"
+                + $"    oldFirst: {layer1Pos1}\n"
+                + $"    oldSecond: {layer1Pos2}\n");
+            new YamlReader(new MapResolver((10, valid), (20, incompatible))).ReadScriptObject(host, body);
+            Assert.Same(valid, host.target);
+        }
+
+        /// <summary>Control: when only the former name was overridden in a PrefabInstance layer
+        /// over a base prefab's current-name field (layer 0), the former-name override still wins;
+        /// between two former names in the same layer, the later modification wins.</summary>
+        [Fact]
+        public void NewerLayerFormerNameOverrideStillBeatsBaseAndEarlierLayer()
+        {
+            var baseVal = ScriptableObject.CreateInstance<Asset>();
+            var firstFormer = ScriptableObject.CreateInstance<Asset>();
+            var secondFormer = ScriptableObject.CreateInstance<Asset>();
+            var host = ScriptableObject.CreateInstance<MultiFormer>();
+            ulong layer1Pos0 = (1UL << 32) | 0UL;
+            ulong layer1Pos1 = (1UL << 32) | 1UL;
+            var body = TestYaml.DocumentBody(
+                $"MonoBehaviour:\n"
+                + $"  target: {{fileID: 1}}\n"
+                + $"  oldFirst: {{fileID: 2}}\n"
+                + $"  oldSecond: {{fileID: 3}}\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    __layer: 1\n"
+                + $"    oldFirst: {layer1Pos0}\n"
+                + $"    oldSecond: {layer1Pos1}\n");
+            new YamlReader(new MapResolver((1, baseVal), (2, firstFormer), (3, secondFormer))).ReadScriptObject(host, body);
+            Assert.Same(secondFormer, host.target);
+
+            // Outer layer (2) current-name override beats inner layer (1) former-name override.
+            var outerCurrent = ScriptableObject.CreateInstance<Asset>();
+            ulong layer2Pos0 = (2UL << 32) | 0UL;
+            var nestedBody = TestYaml.DocumentBody(
+                $"MonoBehaviour:\n"
+                + $"  target: {{fileID: 4}}\n"
+                + $"  oldFirst: {{fileID: 2}}\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    __layer: 2\n"
+                + $"    target: {layer2Pos0}\n"
+                + $"    oldFirst: {layer1Pos0}\n");
+            var host2 = ScriptableObject.CreateInstance<MultiFormer>();
+            new YamlReader(new MapResolver((2, firstFormer), (4, outerCurrent))).ReadScriptObject(host2, nestedBody);
+            Assert.Same(outerCurrent, host2.target);
+
+            // Outer layer (2) former-name override beats inner layer (1) current-name override.
+            var outerFormer = ScriptableObject.CreateInstance<Asset>();
+            var nestedReverse = TestYaml.DocumentBody(
+                $"MonoBehaviour:\n"
+                + $"  target: {{fileID: 4}}\n"
+                + $"  oldFirst: {{fileID: 5}}\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    __layer: 2\n"
+                + $"    target: {layer1Pos0}\n"
+                + $"    oldFirst: {layer2Pos0}\n");
+            var host3 = ScriptableObject.CreateInstance<MultiFormer>();
+            new YamlReader(new MapResolver((4, outerCurrent), (5, outerFormer))).ReadScriptObject(host3, nestedReverse);
+            Assert.Same(outerFormer, host3.target);
+        }
+
+        /// <summary>Composite partial overrides resolve member by member against layer stamps.</summary>
+        [Fact]
+        public void CompositeOverridesResolvePerSubfieldLayer()
+        {
+            ulong layer1Pos0 = (1UL << 32) | 0UL;
+            ulong layer1Pos1 = (1UL << 32) | 1UL;
+            ulong layer1Pos2 = (1UL << 32) | 2UL;
+            var asset = Read(
+                $"MonoBehaviour:\n"
+                + $"  pair:\n    a: 10\n    b: 2\n"
+                + $"  oldPair:\n    a: 99\n    b: 5\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    __layer: 1\n"
+                + $"    pair:\n      a: {layer1Pos0}\n"
+                + $"    oldPair:\n      a: {layer1Pos1}\n      b: {layer1Pos2}\n");
+            // pair.a overridden at layer 1 beats oldPair.a at layer 1; oldPair.b at layer 1 beats base pair.b (layer 0).
+            Assert.Equal(10, asset.pair.a);
+            Assert.Equal(5, asset.pair.b);
+        }
+
+        sealed class MapResolver : IReferenceResolver
+        {
+            readonly (long Id, Object Obj)[] m_Entries;
+            public MapResolver(params (long Id, Object Obj)[] entries) => m_Entries = entries;
+            public Object Resolve(ObjectRef reference, Type expected)
+            {
+                foreach (var (id, obj) in m_Entries)
+                    if (id == reference.FileId) return obj;
+                return null;
+            }
+        }
+
         sealed class Refs : IReferenceResolver
         {
             public Object Local, Foreign;
