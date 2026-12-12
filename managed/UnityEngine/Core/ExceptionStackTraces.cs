@@ -141,12 +141,17 @@ namespace Unbound.Runtime
         /// <summary>A source path as the Editor compiled it: in the project's folder for the
         /// project's own sources (a runtime project view resolved), relative to it ("./") for
         /// packages in its package cache (tests/projects/testrunner); other paths as they are.</summary>
-        internal static string AbsoluteSourcePath(string file, string projectFolder)
+        internal static string AbsoluteSourcePath(string file, string projectFolder) =>
+            AbsoluteSourcePathCore(file, projectFolder, MatchingProjectRoots(projectFolder));
+
+        static string AbsoluteSourcePathCore(string file, string projectFolder, ProjectRootsSnapshot roots)
         {
-            string relative = SourcePath(file, projectFolder);
-            if (relative == file.Replace('\\', '/') || Path.IsPathRooted(relative)) return relative;
+            string relative = roots != null ? roots.SourcePathOf(file) : SourcePath(file, projectFolder);
+            string normalized = file.Replace('\\', '/');
+            if (relative == normalized || Path.IsPathRooted(relative)) return relative;
             if (relative.StartsWith(PackageCache, StringComparison.Ordinal)) return "./" + relative;
-            return projectFolder.Replace('\\', '/').TrimEnd('/') + "/" + relative;
+            string logical = roots != null ? roots.Logical : projectFolder.Replace('\\', '/').TrimEnd('/') + "/";
+            return logical + relative;
         }
 
         const string PackageCache = "Library/PackageCache/";
@@ -173,15 +178,14 @@ namespace Unbound.Runtime
         internal static (int Offset, string Document, int Line) UnityPlace(MethodBase method, MethodBase inner, out bool unity)
         {
             unity = false;
-            if (method.Module.Assembly != s_Engine) return default;
-            var frame = method.GetCustomAttribute<Unbound.UnityFrameAttribute>();
+            var frame = UnityFrameOf(method);
             unity = frame != null;
             if (!unity) return default;
             string data = UnityEditor.UnityInstallInfo.DataPath;
             if (string.IsNullOrEmpty(data)) return default;
             string owner = null;
             int count = -1;
-            if (inner != null && inner.Module.Assembly == s_Engine && inner.IsDefined(typeof(Unbound.UnityFrameAttribute), false))
+            if (inner != null && UnityFrameOf(inner) != null)
             {
                 var called = inner is MethodInfo info ? info.GetBaseDefinition() : inner;
                 owner = DefinitionName(called.DeclaringType);
@@ -265,10 +269,84 @@ namespace Unbound.Runtime
             text.Append(')');
         }
 
+        sealed class ProjectRootsSnapshot
+        {
+            internal readonly string ProjectPath;
+            internal readonly string ProjectFolder;
+            internal readonly string Logical;
+            internal readonly string Physical;
+            internal readonly (string Root, string Resolved)[] SourceRoots;
+            internal readonly ConcurrentDictionary<string, string> StackSourceCache = new(StringComparer.Ordinal);
+
+            internal ProjectRootsSnapshot(string projectPath)
+            {
+                ProjectPath = projectPath;
+                Logical = projectPath.Replace('\\', '/').TrimEnd('/') + "/";
+                ProjectFolder = Logical;
+                string physical = null;
+                var roots = new List<(string, string)>(s_SourceRoots.Length);
+                if (Path.IsPathRooted(projectPath) && Directory.Exists(projectPath))
+                {
+                    try
+                    {
+                        physical = ConsoleLogPath.Resolve(projectPath).Replace('\\', '/').TrimEnd('/') + "/";
+                        foreach (string sourceRoot in s_SourceRoots)
+                        {
+                            string directory = Path.Combine(projectPath, sourceRoot);
+                            if (!Directory.Exists(directory)) continue;
+                            string resolved = ConsoleLogPath.Resolve(directory).Replace('\\', '/').TrimEnd('/') + "/";
+                            roots.Add((sourceRoot, resolved));
+                        }
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                Physical = physical;
+                SourceRoots = roots.ToArray();
+            }
+
+            internal string SourcePathOf(string file)
+            {
+                string normalized = file.Replace('\\', '/');
+                if (normalized.StartsWith(Logical, StringComparison.Ordinal)) return normalized.Substring(Logical.Length);
+                if (Physical != null)
+                {
+                    if (normalized.StartsWith(Physical, StringComparison.Ordinal)) return normalized.Substring(Physical.Length);
+                    foreach (var (root, resolved) in SourceRoots)
+                    {
+                        if (normalized.StartsWith(resolved, StringComparison.Ordinal))
+                            return root + "/" + normalized.Substring(resolved.Length);
+                    }
+                }
+                return normalized;
+            }
+        }
+
+        const int MaxStackSourceCacheEntries = 4096;
+        static volatile ProjectRootsSnapshot s_ProjectRoots;
+
+        static ProjectRootsSnapshot CurrentProjectRoots()
+        {
+            string project = ProjectInfo.ProjectPath;
+            if (string.IsNullOrEmpty(project)) return null;
+            var cached = s_ProjectRoots;
+            if (cached != null && string.Equals(cached.ProjectPath, project, StringComparison.Ordinal))
+                return cached;
+            var fresh = new ProjectRootsSnapshot(project);
+            if (fresh.Physical != null)
+                s_ProjectRoots = fresh;
+            return fresh;
+        }
+
+        static ProjectRootsSnapshot MatchingProjectRoots(string project)
+        {
+            if (string.IsNullOrEmpty(project)) return null;
+            var roots = CurrentProjectRoots();
+            return roots != null && string.Equals(project, roots.ProjectPath, StringComparison.Ordinal) ? roots : null;
+        }
+
         /// <summary>The project's folder as Unity removes it from source paths ("" without a project).</summary>
-        internal static string ProjectFolder => string.IsNullOrEmpty(ProjectInfo.ProjectPath)
-            ? ""
-            : ProjectInfo.ProjectPath.Replace('\\', '/').TrimEnd('/') + "/";
+        internal static string ProjectFolder => CurrentProjectRoots()?.ProjectFolder ?? "";
 
         internal static void AppendSource(StringBuilder text, StackFrame frame, string projectFolder)
         {
@@ -286,9 +364,25 @@ namespace Unbound.Runtime
         /// <paramref name="projectFolder"/> (matches tests/projects/appfacts).</summary>
         internal static string StackSourcePath(string file, string projectFolder, string project)
         {
-            string compiled = AbsoluteSourcePath(file, project);
+            var roots = CurrentProjectRoots();
+            if (roots != null && string.Equals(project, roots.ProjectPath, StringComparison.Ordinal)
+                && string.Equals(projectFolder, roots.ProjectFolder, StringComparison.Ordinal))
+            {
+                if (roots.StackSourceCache.TryGetValue(file, out string cached))
+                    return cached;
+                string computed = ComputeStackSourcePath(file, projectFolder, project, roots);
+                if (roots.StackSourceCache.Count < MaxStackSourceCacheEntries)
+                    roots.StackSourceCache.TryAdd(file, computed);
+                return computed;
+            }
+            return ComputeStackSourcePath(file, projectFolder, project, null);
+        }
+
+        static string ComputeStackSourcePath(string file, string projectFolder, string project, ProjectRootsSnapshot roots)
+        {
+            string compiled = AbsoluteSourcePathCore(file, project, roots);
             if (string.IsNullOrEmpty(projectFolder)) return compiled;
-            string prefix = projectFolder.Replace('\\', '/');
+            string prefix = roots != null ? roots.ProjectFolder : projectFolder.Replace('\\', '/');
             return compiled.StartsWith(prefix, StringComparison.Ordinal) ? compiled.Substring(prefix.Length) : compiled;
         }
 
@@ -296,6 +390,9 @@ namespace Unbound.Runtime
 
         internal static string SourcePath(string file, string projectFolder)
         {
+            var roots = CurrentProjectRoots();
+            if (roots != null && string.Equals(projectFolder, roots.ProjectPath, StringComparison.Ordinal))
+                return roots.SourcePathOf(file);
             file = file.Replace('\\', '/');
             if (string.IsNullOrEmpty(projectFolder)) return file;
             string logical = projectFolder.Replace('\\', '/').TrimEnd('/') + "/";

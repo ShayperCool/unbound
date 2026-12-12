@@ -217,6 +217,49 @@ namespace Unbound.Tests
             Assert.Equal("/p/Assets/A.cs", UnityStackTrace.StackSourcePath("/p/Assets/A.cs", "Assets/", "/p"));
         }
 
+        [Fact]
+        public void StackTraceSourceAndMethodCachesTrackProjectSwitchesAndFormatConsistently()
+        {
+            string prevProject = ProjectInfo.ProjectPath;
+            string rootA = Path.Combine(Path.GetTempPath(), "unbound-stack-cache-a-" + Guid.NewGuid().ToString("N"));
+            string rootB = Path.Combine(Path.GetTempPath(), "unbound-stack-cache-b-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(rootA, "Assets"));
+            Directory.CreateDirectory(Path.Combine(rootB, "Assets"));
+            try
+            {
+                ProjectInfo.ProjectPath = rootA;
+                string fileA = Path.Combine(rootA, "Assets", "Foo.cs");
+                string folderA = UnityStackTrace.ProjectFolder;
+                Assert.Equal("Assets/Foo.cs", UnityStackTrace.StackSourcePath(fileA, folderA, rootA));
+                Assert.Equal("Assets/Foo.cs", UnityStackTrace.StackSourcePath(fileA, folderA, rootA));
+                Assert.Equal(folderA + "Assets/Foo.cs", UnityStackTrace.AbsoluteSourcePath(fileA, rootA));
+
+                // Switching project invalidates cached roots snapshot.
+                ProjectInfo.ProjectPath = rootB;
+                string fileB = Path.Combine(rootB, "Assets", "Bar.cs");
+                string folderB = UnityStackTrace.ProjectFolder;
+                Assert.Equal("Assets/Bar.cs", UnityStackTrace.StackSourcePath(fileB, folderB, rootB));
+                Assert.Equal(fileA.Replace('\\', '/'), UnityStackTrace.StackSourcePath(fileA, folderB, rootB));
+
+                // Cached method signature formatting matches repeated calls.
+                var method = typeof(StackTraceUtilityTests).GetMethod(nameof(SampleCachedMethod), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                var sb1 = new System.Text.StringBuilder();
+                var sb2 = new System.Text.StringBuilder();
+                UnityStackTrace.AppendMethod(sb1, method);
+                UnityStackTrace.AppendMethod(sb2, method);
+                Assert.Equal(sb1.ToString(), sb2.ToString());
+                Assert.Contains("StackTraceUtilityTests:SampleCachedMethod", sb1.ToString());
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProject;
+                try { Directory.Delete(rootA, true); } catch { }
+                try { Directory.Delete(rootB, true); } catch { }
+            }
+        }
+
+        static void SampleCachedMethod(int x, string y) { }
+
         static readonly (string Path, string Text)[] EditedSources =
         {
             ("A.cs", "public enum Kind { One, Two }\npublic class Data { public int x; }\n"),

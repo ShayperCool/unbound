@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using UnityEngine;
 
@@ -50,18 +52,37 @@ namespace Unbound.Runtime
             (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string ?? "").Split(Path.PathSeparator,
                 StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
 
+        sealed class BoolBox { internal bool Value; }
+
+        // ConditionalWeakTable keyed by Assembly/MethodBase ensures collectible AssemblyLoadContexts
+        // used by Edit/Play domain reloads are never pinned by stack-trace caches.
+        static readonly ConditionalWeakTable<Assembly, BoolBox> s_IsScriptLogAssembly = new();
+        static readonly ConditionalWeakTable<Assembly, BoolBox> s_IsGameAssembly = new();
+        static readonly ConditionalWeakTable<MethodBase, string> s_MethodSignatures = new();
+        static readonly ConcurrentDictionary<MethodBase, Unbound.UnityFrameAttribute> s_UnityFrameAttrs = new();
+
+        internal static Unbound.UnityFrameAttribute UnityFrameOf(MethodBase method)
+        {
+            if (method == null || method.Module.Assembly != s_Engine) return null;
+            return s_UnityFrameAttrs.GetOrAdd(method, static m => m.GetCustomAttribute<Unbound.UnityFrameAttribute>());
+        }
+
         static bool IsScriptLogFrame(MethodBase method)
         {
             var type = method.DeclaringType;
             if (type == null || type.Name == Lifetime.CallsType) return false;
             var assembly = type.Assembly;
             if (assembly == s_Engine || assembly == s_CoreLib) return false;
-            string path = GameDomain.LoadedFile(assembly) ?? "";
-            if (string.IsNullOrEmpty(path)) return true;
-            var directory = Path.GetDirectoryName(path.AsSpan());
-            return !s_TrustedAssemblyPaths.Contains(path)
-                && !directory.Equals(GameDomain.FrameworkDir.AsSpan(), StringComparison.Ordinal)
-                && !directory.Equals(s_EngineDirectory.AsSpan(), StringComparison.Ordinal);
+            return s_IsScriptLogAssembly.GetValue(assembly, static asm =>
+            {
+                string path = GameDomain.LoadedFile(asm) ?? "";
+                if (string.IsNullOrEmpty(path)) return new BoolBox { Value = true };
+                var directory = Path.GetDirectoryName(path.AsSpan());
+                bool isScript = !s_TrustedAssemblyPaths.Contains(path)
+                    && !directory.Equals(GameDomain.FrameworkDir.AsSpan(), StringComparison.Ordinal)
+                    && !directory.Equals(s_EngineDirectory.AsSpan(), StringComparison.Ordinal);
+                return new BoolBox { Value = isScript };
+            }).Value;
         }
 
         static int FirstLogCaller(StackTrace trace, out MethodBase entry)
@@ -161,8 +182,7 @@ namespace Unbound.Runtime
 
         /// <summary>Whether the frame stands for a Unity method the Editor's native stacks leave out
         /// (<see cref="Unbound.UnityFrameAttribute.Inlined"/>).</summary>
-        internal static bool IsInlined(MethodBase method) =>
-            method.GetCustomAttribute<Unbound.UnityFrameAttribute>()?.Inlined == true;
+        internal static bool IsInlined(MethodBase method) => UnityFrameOf(method)?.Inlined == true;
         static readonly Assembly s_CoreLib = typeof(object).Assembly;
 
         internal static bool IsGameMethod(MethodBase method)
@@ -170,12 +190,28 @@ namespace Unbound.Runtime
             if (method.DeclaringType == null || method.DeclaringType.Name == Unbound.Runtime.Lifetime.CallsType) return false;
             var assembly = method.DeclaringType?.Assembly ?? method.Module.Assembly;
             if (assembly == s_Engine || assembly == s_CoreLib) return false;
-            string name = assembly.GetName().Name ?? "";
-            return !name.StartsWith("Unbound.", StringComparison.Ordinal) && !name.StartsWith("System.", StringComparison.Ordinal)
-                && name != "System" && name != "netstandard" && name != "mscorlib";
+            return s_IsGameAssembly.GetValue(assembly, static asm =>
+            {
+                string name = asm.GetName().Name ?? "";
+                bool isGame = !name.StartsWith("Unbound.", StringComparison.Ordinal)
+                    && !name.StartsWith("System.", StringComparison.Ordinal)
+                    && name != "System" && name != "netstandard" && name != "mscorlib";
+                return new BoolBox { Value = isGame };
+            }).Value;
         }
 
         internal static void AppendMethod(StringBuilder text, MethodBase method)
+        {
+            string formatted = s_MethodSignatures.GetValue(method, static m =>
+            {
+                var sb = new StringBuilder(64);
+                AppendMethodCore(sb, m);
+                return sb.ToString();
+            });
+            text.Append(formatted);
+        }
+
+        static void AppendMethodCore(StringBuilder text, MethodBase method)
         {
             if (method.DeclaringType != null) AppendType(text, method.DeclaringType, definition: true);
             text.Append(':').Append(method.Name);
