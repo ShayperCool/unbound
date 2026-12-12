@@ -33,6 +33,19 @@ namespace Unbound.Runtime
             string section = GetString(args, "section", "all")?.ToLowerInvariant() ?? "all";
             switch (section)
             {
+                case "scriptorder":
+                {
+                    var rows = new JsonArray();
+                    foreach (var script in ProjectBehaviours())
+                    {
+                        rows.Add(new JsonObject
+                        {
+                            ["path"] = AssetDatabase.GetAssetPath(script),
+                            ["order"] = MonoImporter.GetExecutionOrder(script),
+                        });
+                    }
+                    return new JsonObject { ["scriptOrder"] = rows };
+                }
                 case "all":
                     return new JsonObject
                     {
@@ -63,8 +76,46 @@ namespace Unbound.Runtime
                     return res;
                 }
                 default:
-                    throw new McpError("invalid_argument", $"Unknown project_settings section '{section}'. Expected all, buildScenes, tags, layers, player, editor, or asset.");
+                    throw new McpError("invalid_argument", $"Unknown project_settings section '{section}'. Expected all, buildScenes, tags, layers, player, editor, scriptOrder, or asset.");
             }
+        }
+
+        static IEnumerable<MonoScript> ProjectBehaviours()
+        {
+            if (!Compat.MonoShaderImportersMeasured)
+                throw new McpError("unsupported", "Script execution order is unavailable for this Unity release.");
+            foreach (var script in MonoImporter.GetAllRuntimeMonoScripts())
+            {
+                var path = AssetDatabase.GetAssetPath(script);
+                if (path.StartsWith("Assets/", StringComparison.Ordinal)
+                    && path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+                    && script.GetClass() is Type type && type.IsSubclassOf(typeof(MonoBehaviour))
+                    && !type.IsAbstract && !type.ContainsGenericParameters)
+                    yield return script;
+            }
+        }
+
+        static JsonObject SetScriptOrder(JsonElement args)
+        {
+            if (!TryProp(args, "values", out var values) || values.ValueKind != JsonValueKind.Object)
+                throw new McpError("invalid_argument", "Expected values with a script path and integer order.");
+            string path = RequireString(values, "path");
+            if (GetInt(values, "order") is not int order || order < short.MinValue || order > short.MaxValue)
+                throw new McpError("invalid_argument", "Script order must be a signed 16-bit integer.");
+            foreach (var script in ProjectBehaviours())
+            {
+                if (AssetDatabase.GetAssetPath(script) != path) continue;
+                string meta = AssetDatabase.FileOf(path) + ".meta";
+                if (!AssetDatabase.Editable(path) || !File.Exists(meta)
+                    || UnityYamlText.ParseTopLevel(File.ReadAllText(meta)).Get("MonoImporter")?.Kind != YKind.Map)
+                    throw new McpError("invalid_argument", $"No writable MonoImporter settings for '{path}'.");
+                MonoImporter.SetExecutionOrder(script, order);
+                var saved = UnityYamlText.ParseTopLevel(File.ReadAllText(meta)).Get("MonoImporter");
+                if (saved?.Get("executionOrder")?.Text != order.ToString(CultureInfo.InvariantCulture))
+                    throw new McpError("write_failed", $"Could not save script order for '{path}'.");
+                return new JsonObject { ["path"] = path, ["order"] = order };
+            }
+            throw new McpError("not_found", $"No runtime MonoBehaviour script at '{path}'.");
         }
 
         static JsonNode HandleProjectSettingsSet(JsonElement args)
@@ -74,6 +125,8 @@ namespace Unbound.Runtime
             string section = RequireString(args, "section").ToLowerInvariant();
             switch (section)
             {
+                case "scriptorder":
+                    return SetScriptOrder(args);
                 case "buildscenes":
                 {
                     if (!TryProp(args, "values", out var valuesEl))
@@ -220,7 +273,7 @@ namespace Unbound.Runtime
                     return res;
                 }
                 default:
-                    throw new McpError("invalid_argument", $"Unknown project_settings section '{section}'. Expected buildScenes, tags, layers, player, editor, or asset.");
+                    throw new McpError("invalid_argument", $"Unknown project_settings section '{section}'. Expected buildScenes, tags, layers, player, editor, scriptOrder, or asset.");
             }
         }
 

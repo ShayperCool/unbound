@@ -1283,11 +1283,11 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "project_settings_get",
-            "Reads ProjectSettings sections (buildScenes, tags, layers, player, editor, all) or an arbitrary ProjectSettings asset.",
+            "Reads ProjectSettings sections (buildScenes, tags, layers, player, editor, scriptOrder, all) or an arbitrary ProjectSettings asset.",
             json!({
                 "section": {
                     "type": "string",
-                    "enum": ["all", "buildScenes", "tags", "layers", "player", "editor", "asset"],
+                    "enum": ["all", "buildScenes", "tags", "layers", "player", "editor", "scriptOrder", "asset"],
                     "default": "all"
                 },
                 "assetName": { "type": "string", "description": "Settings asset name when section='asset' (e.g. 'TimeManager')." },
@@ -1297,13 +1297,13 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "project_settings_set",
-            "Updates ProjectSettings sections (buildScenes, tags, layers, player, editor, asset) and persists them in Unity YAML format.",
+            "Updates ProjectSettings sections (buildScenes, tags, layers, player, editor, scriptOrder, asset) and persists them in Unity YAML format.",
             json!({
                 "section": {
                     "type": "string",
-                    "enum": ["buildScenes", "tags", "layers", "player", "editor", "asset"]
+                    "enum": ["buildScenes", "tags", "layers", "player", "editor", "scriptOrder", "asset"]
                 },
-                "values": { "description": "Section payload (array/object for buildScenes, {add,remove} for tags, {index: name} for layers, settings object for player/editor)." },
+                "values": { "description": "Section payload (array/object for buildScenes, {add,remove} for tags, {index: name} for layers, settings object for player/editor, {path, order} for scriptOrder)." },
                 "assetName": { "type": "string", "description": "Settings asset name when section='asset'." },
                 "propertyPath": { "type": "string", "description": "Property path when section='asset'." },
                 "value": { "description": "Property value when section='asset'." }

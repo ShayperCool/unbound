@@ -425,6 +425,13 @@ public class McpTestActor : MonoBehaviour
         encoding="utf-8",
     )
 
+    (project_dir / "Assets/Scripts/McpTestActor.cs.meta").write_text(
+        "fileFormatVersion: 2\nguid: 631e521bafc942209c6121fe4ec5748e\n"
+        "MonoImporter:\n  externalObjects: {}\n  serializedVersion: 2\n"
+        "  defaultReferences: []\n  executionOrder: -45\n  icon: {instanceID: 0}\n",
+        encoding="utf-8",
+    )
+
     (project_dir / "Assets/Editor/McpTestMenu.cs").write_text(
         """using UnityEditor;
 using UnityEngine;
@@ -907,6 +914,21 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert any(l["name"] == "McpActors" and l["index"] == 8 for l in ps["layers"])
         assert ps["player"]["productName"] == "McpRoundTripGame"
         assert ps["buildScenes"][0]["path"] == "Assets/Scenes/Main.unity"
+
+        script_path = "Assets/Scripts/McpTestActor.cs"
+        orders = client.call_tool("project_settings_get", {"section": "scriptOrder"})["scriptOrder"]
+        assert {"path": script_path, "order": -45} in orders
+        assert not any(row["path"].startswith("Assets/Editor/") for row in orders)
+        for path, order in ((script_path, 40000), ("Assets/Editor/McpTestMenu.cs", 0)):
+            client.call_tool(
+                "project_settings_set",
+                {"section": "scriptOrder", "values": {"path": path, "order": order}},
+                expect_error=True,
+            )
+        changed_order = {"path": script_path, "order": -176}
+        client.call_tool("project_settings_set", {"section": "scriptOrder", "values": changed_order})
+        assert changed_order in client.call_tool("project_settings_get", {"section": "scriptOrder"})["scriptOrder"]
+        assert "executionOrder: -176" in (project_dir / (script_path + ".meta")).read_text(encoding="utf-8")
 
         # ── Section 4: GameObjects, Transforms, Components, SerializedProperties, Validation, Undo/Redo ──
         print("[4/10] Testing Section 4 (GameObjects, Transforms, Components, Properties, Validation, Undo/Redo)...")
