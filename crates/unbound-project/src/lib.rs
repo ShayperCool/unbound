@@ -1264,8 +1264,8 @@ mod tests {
     fn no_source_names_the_former_directory() {
         const ALLOWED: &[&str] = &[
             "crates/unbound-project/src/lib.rs",
+            "crates/unbound-runtime/src/shader_declarations/tests.rs",
             "crates/unbound-runtime/src/view.rs",
-            "crates/unbound-app/src/shaderlab.rs",
             "crates/unbound/tests/fixture.rs",
             "managed/UnityEngine.Tests/ConsoleLogTests.cs",
             "managed/UnityEngine.Tests/FileUtilDeleteTests.cs",
