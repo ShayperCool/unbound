@@ -273,6 +273,28 @@ namespace Unbound.Runtime
             return InternPropertyIdFast(propertyId);
         }
 
+        internal static uint InternStringForNative(string s) => InternString(s);
+
+        internal static bool CanDirectSubmitNative =>
+            Native.HasSubmitCommandsEx && RenderWorldNative.HasDirectSink;
+
+        internal static bool HasSamePassTags(List<string> tags)
+        {
+            var cur = s_PassTags;
+            if (cur == null || tags == null || cur.Length != tags.Count) return false;
+            for (int i = 0; i < cur.Length; i++)
+                if (!string.Equals(cur[i], tags[i], StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        /// <summary>Updates managed frame-write counters after native <c>DrawTable</c> submitted
+        /// draws directly from Rust to <c>unbound-runtime</c> without buffering into <see cref="s_Buffer"/>.</summary>
+        internal static void RecordDirectNativeDraws(int drawCommands)
+        {
+            s_LastDrawProps = null;
+            if (OnScreen && drawCommands > 0) ScreenWrites += drawCommands;
+        }
+
         static uint InternPropertyId(int propertyId)
         {
             EnsureStreamSync();

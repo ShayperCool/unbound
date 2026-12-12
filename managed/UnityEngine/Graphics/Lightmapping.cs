@@ -884,6 +884,83 @@ namespace UnityEngine
             if (map?.m_ShadowMask != null) properties[s_ShadowMask] = map.m_ShadowMask;
         }
 
+        /// <summary>Populates a zero-allocation <see cref="NativeSlotLighting"/> descriptor for
+        /// <paramref name="renderer"/>'s baked lightmap or light-probe lighting. Returns false when
+        /// the renderer uses realtime lightmaps, custom-provided probes, or a live proxy volume
+        /// (routing that slot to managed fallback).</summary>
+        internal static bool TryFillNativeSlotLighting(
+            Renderer renderer,
+            bool lightmaps,
+            bool probes,
+            bool proxyVolumes,
+            bool isSrp,
+            ref NativeSlotLighting dst)
+        {
+            if (renderer == null) return true;
+            if (lightmaps && IsLightmapIndex(renderer.realtimeLightmapIndex))
+                return false;
+            var map = lightmaps ? LightmapSettings.Of(renderer.lightmapIndex) : null;
+            if (map != null && map.m_Light != null)
+            {
+                bool directional = LightmapSettings.lightmapsMode == LightmapsMode.CombinedDirectional;
+                bool bakedStaticSt = renderer.m_StaticBatchBakedLightmapST
+                    && renderer is MeshRenderer sbMr && sbMr.UsesCombinedStaticMesh(out _);
+                dst.Flags |= RenderWorldNative.SlotLightHasLightmap;
+                if (bakedStaticSt) dst.Flags |= RenderWorldNative.SlotLightBakedStaticSt;
+                if (isSrp) dst.Flags |= RenderWorldNative.SlotLightZeroSh;
+                dst.LightmapIndex = renderer.lightmapIndex;
+                dst.LightmapColor = TextureHandles.Of(map.m_Light);
+                dst.LightmapST = bakedStaticSt ? s_IdentityLightmapSt : renderer.lightmapScaleOffset;
+                dst.LightmapHDR = LightmapSettings.DecodeValues is Vector4 dv ? dv : new Vector4(1f, 1f, 0f, 0f);
+                dst.KeywordBits |= KeywordLightmapOn;
+                if (directional && map.m_Dir != null)
+                {
+                    dst.Flags |= RenderWorldNative.SlotLightDirectional;
+                    dst.LightmapDir = TextureHandles.Of(map.m_Dir);
+                    dst.KeywordBits |= KeywordDirLightmapCombined;
+                }
+                if (map.m_ShadowMask != null)
+                {
+                    dst.Flags |= RenderWorldNative.SlotLightHasShadowmask;
+                    dst.ShadowMask = TextureHandles.Of(map.m_ShadowMask);
+                }
+                return true;
+            }
+            if (!probes) return true;
+            var probeUsage = renderer.lightProbeUsage;
+            if (probeUsage == LightProbeUsage.CustomProvided) return false;
+            if (proxyVolumes && probeUsage == LightProbeUsage.UseProxyVolume && LightProbeProxyVolume.Of(renderer) != null)
+                return false;
+            var renderSet = LightProbes.CurrentRenderSet;
+            if (renderSet.Positions.Length == 0
+                || (probeUsage != LightProbeUsage.BlendProbes && probeUsage != LightProbeUsage.UseProxyVolume))
+                return true;
+            var position = ProbeInterpolationPosition(renderer);
+            bool renderingMeasured = Compat.RenderingMeasured;
+            if (renderingMeasured && renderSet.UseAmbientOutsideBounds(position))
+                return true;
+            int cell = renderer.m_ProbeCell;
+            if (!renderSet.Interpolate(position, ref cell, out var sh, out var occlusion))
+                return true;
+            renderer.m_ProbeCell = cell;
+            KeepOcclusion(renderer, occlusion, position);
+            sh.ShaderConstants(out var ar, out var ag, out var ab, out var br, out var bg, out var bb, out var c);
+            dst.Flags |= RenderWorldNative.SlotLightHasSh;
+            dst.SH[0] = ar;
+            dst.SH[1] = ag;
+            dst.SH[2] = ab;
+            dst.SH[3] = br;
+            dst.SH[4] = bg;
+            dst.SH[5] = bb;
+            dst.SH[6] = c;
+            if (!isSrp && occlusion != Vector4.one)
+            {
+                dst.Flags |= RenderWorldNative.SlotLightHasOcclusion;
+                dst.ProbesOcclusion = occlusion;
+            }
+            return true;
+        }
+
         /// <summary>A BatchRendererGroup draw's lightmap (its command's index, the legacy lightmaps
         /// keyword: URP's GPU Resident Drawer): the textures and keywords of the scene's lightmap
         /// at <paramref name="index"/>; each instance's scale and offset are its own instance data
