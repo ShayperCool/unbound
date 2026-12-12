@@ -1281,7 +1281,7 @@ namespace UnityEditor
             var defines = body.Get("scriptingDefineSymbols");
             if (defines != null && defines.Kind == YKind.Map)
                 for (int i = 0; i < defines.Keys.Length; i++)
-                    s_SetDefines[defines.Keys[i]] = defines.Values[i].AsString();
+                    s_SetDefines[defines.Keys[i]] = defines.Values[i].AsString() ?? "";
             s_ActiveInputHandler = body.Int("activeInputHandler", 0);
             Android.s_BundleVersionCode = body.Int("AndroidBundleVersionCode", 1);
             var buildNum = body.Get("buildNumber")?.Get("iPhone");
@@ -1431,20 +1431,63 @@ namespace UnityEditor
             });
         }
 
-        // Defines set in this session, by named target, as given.
+        // Defines set in this session, by named target.
         static readonly Dictionary<string, string> s_SetDefines = new Dictionary<string, string>();
+        static readonly char[] s_DefineSeparators = { ';', ',', ' ' };
+
+        /// <summary>Splits a scripting-define string on ';', ',', and ' ', dropping empty entries and
+        /// preserving first-seen order without duplicates (matches Unity 6000.0.71f1).</summary>
+        internal static string[] ConvertScriptingDefineStringToArray(string defineString)
+        {
+            if (string.IsNullOrEmpty(defineString)) return Array.Empty<string>();
+            var parts = defineString.Split(s_DefineSeparators, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return Array.Empty<string>();
+            var unique = new HashSet<string>(parts.Length, StringComparer.Ordinal);
+            var ordered = new List<string>(parts.Length);
+            for (int i = 0; i < parts.Length; i++)
+                if (unique.Add(parts[i])) ordered.Add(parts[i]);
+            return ordered.Count == 0 ? Array.Empty<string>() : ordered.ToArray();
+        }
+
+        /// <summary>Joins a scripting-define array into a normalized ';'-separated string (matches
+        /// Unity 6000.0.71f1: throws <see cref="ArgumentNullException"/> on null, splits elements on
+        /// ';', ',', and ' ', drops empty entries, and removes duplicates in order).</summary>
+        internal static string ConvertScriptingDefineArrayToString(string[] defines)
+        {
+            if (defines == null) throw new ArgumentNullException(nameof(defines));
+            if (defines.Length == 0) return "";
+            var unique = new HashSet<string>(defines.Length, StringComparer.Ordinal);
+            var ordered = new List<string>(defines.Length);
+            for (int i = 0; i < defines.Length; i++)
+            {
+                var entry = defines[i];
+                if (string.IsNullOrEmpty(entry)) continue;
+                var parts = entry.Split(s_DefineSeparators, StringSplitOptions.RemoveEmptyEntries);
+                for (int j = 0; j < parts.Length; j++)
+                    if (unique.Add(parts[j])) ordered.Add(parts[j]);
+            }
+            return ordered.Count == 0 ? "" : string.Join(";", ordered);
+        }
 
         /// <summary>A target's scripting defines: as set in this session, else the project's (with the
-        /// ones scripts set in an earlier session of this run).</summary>
+        /// ones scripts set in an earlier session of this run). Never returns null.</summary>
         public static string GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget buildTarget)
         {
             string name = buildTarget.TargetName ?? "";
-            if (s_SetDefines.TryGetValue(name, out var set)) return set;
-            return ProjectInfo.DefinesByGroup.TryGetValue(name, out var defines) ? string.Join(";", defines) : "";
+            if (s_SetDefines.TryGetValue(name, out var set)) return set ?? "";
+            return ProjectInfo.DefinesByGroup.TryGetValue(name, out var defines) && defines != null
+                ? string.Join(";", defines)
+                : "";
         }
+
+        public static void GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget buildTarget, out string[] defines) =>
+            defines = ConvertScriptingDefineStringToArray(GetScriptingDefineSymbols(buildTarget));
 
         [global::System.@ObsoleteAttribute("Use GetScriptingDefineSymbols(NamedBuildTarget buildTarget) instead")] public static string GetScriptingDefineSymbolsForGroup(BuildTargetGroup targetGroup) =>
             GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(targetGroup));
+
+        [global::System.@ObsoleteAttribute("Use GetScriptingDefineSymbols(NamedBuildTarget buildTarget, out string[] defines) instead")] public static void GetScriptingDefineSymbolsForGroup(BuildTargetGroup targetGroup, out string[] defines) =>
+            defines = ConvertScriptingDefineStringToArray(GetScriptingDefineSymbolsForGroup(targetGroup));
 
         /// <summary>A target's scripting defines (saved into ProjectSettings.asset in Edit mode as
         /// the Editor saves settings; a restarted session keeps them). New defines for the active target compile the scripts with them and
@@ -1454,7 +1497,8 @@ namespace UnityEditor
         {
             string name = buildTarget.TargetName ?? "";
             string before = GetScriptingDefineSymbols(buildTarget);
-            s_SetDefines[name] = defines ?? "";
+            string normalized = string.IsNullOrEmpty(defines) ? "" : string.Join(";", ConvertScriptingDefineStringToArray(defines));
+            s_SetDefines[name] = normalized;
             // Saved into ProjectSettings.asset as the Editor saves settings (SettingsAssets.Edit).
             SettingsAssets.Edit("ProjectSettings", body =>
             {
@@ -1462,24 +1506,34 @@ namespace UnityEditor
                 if (map == null || map.Kind != YKind.Map) return;
                 map.Flow = false;
                 map.Raw = null;
-                SettingsAssets.SetInOrdinalOrder(map, name, YText.Scalar(UnityYamlWriter.Scalar(defines ?? "")));
+                SettingsAssets.SetInOrdinalOrder(map, name, YText.Scalar(UnityYamlWriter.Scalar(normalized)));
             });
-            Native.Call("scripting-defines", System.Text.Json.JsonSerializer.Serialize(new { group = name, defines = defines ?? "" }));
+            Native.Call("scripting-defines", System.Text.Json.JsonSerializer.Serialize(new { group = name, defines = normalized }));
             bool active = name == UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(EditorUserBuildSettingsInfo.ActiveGroup).TargetName;
-            if (active && !SameDefines(before, defines)) Native.Call("request-script-compilation", "{}");
+            if (active && !SameDefines(before, normalized)) Native.Call("request-script-compilation", "{}");
         }
 
-        /// <summary>Whether two define lists hold the same defines in the same order (separated by
-        /// ';', trimmed, empty ones dropped, as compilations read them).</summary>
-        static bool SameDefines(string a, string b)
+        public static void SetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget buildTarget, string[] defines)
         {
-            static IEnumerable<string> Defines(string s) =>
-                (s ?? "").Split(';').Select(d => d.Trim()).Where(d => d.Length != 0);
-            return Defines(a).SequenceEqual(Defines(b), StringComparer.Ordinal);
+            if (defines == null) throw new ArgumentNullException(nameof(defines));
+            SetScriptingDefineSymbols(buildTarget, ConvertScriptingDefineArrayToString(defines));
         }
+
+        /// <summary>Whether two define lists hold the same defines in the same order.</summary>
+        static bool SameDefines(string a, string b) =>
+            ConvertScriptingDefineStringToArray(a).SequenceEqual(ConvertScriptingDefineStringToArray(b), StringComparer.Ordinal);
 
         [global::System.@ObsoleteAttribute("Use SetScriptingDefineSymbols(NamedBuildTarget buildTarget, string defines) instead")] public static void SetScriptingDefineSymbolsForGroup(BuildTargetGroup targetGroup, string defines) =>
             SetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(targetGroup), defines);
+
+        [global::System.@ObsoleteAttribute("Use SetScriptingDefineSymbols(NamedBuildTarget buildTarget, string[] defines) instead")] public static void SetScriptingDefineSymbolsForGroup(BuildTargetGroup targetGroup, string[] defines) =>
+            SetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(targetGroup), defines);
+
+        internal static string GetScriptingDefineSymbols_Internal(PlayerSettings instance, string buildTargetName) =>
+            GetScriptingDefineSymbols(new UnityEditor.Build.NamedBuildTarget(buildTargetName ?? ""));
+
+        internal static void SetScriptingDefineSymbols_Internal(PlayerSettings instance, string buildTargetName, string defines) =>
+            SetScriptingDefineSymbols(new UnityEditor.Build.NamedBuildTarget(buildTargetName ?? ""), defines);
 
         public partial class Android
         {
