@@ -17,9 +17,8 @@ namespace Unbound.Compiler;
 /// </summary>
 static class FinalizerGuard
 {
-    internal static SyntaxTree Parse(SourceText text, CSharpParseOptions options, string path, bool engineReferences)
+    internal static SyntaxTree Parse(SourceText text, CSharpParseOptions options, string path)
     {
-        _ = engineReferences;
         var tree = CSharpSyntaxTree.ParseText(text, options, path);
         if (!text.ToString().Contains('~')) return tree;
         var finalizers = tree.GetRoot().DescendantNodes().OfType<DestructorDeclarationSyntax>().ToList();

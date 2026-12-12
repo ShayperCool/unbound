@@ -585,6 +585,12 @@ namespace UnityEngine.SceneManagement
         /// progress advance through the scene operation queue like SceneManager.LoadSceneAsync.</summary>
         internal static LoadResult LoadPathAsync(string path, LoadSceneParameters parameters)
         {
+            if (string.IsNullOrEmpty(path)
+                || (SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments && !SceneAssetExists(path)))
+            {
+                SceneLoadErrors.Name(path, async: true);
+                return default;
+            }
             Unbound.Runtime.Trace.Scenes($"load scene '{path}' ({parameters.loadSceneMode}, async)");
             var data = SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, -1);
             CreateLocalPhysics(data, parameters.localPhysicsMode);

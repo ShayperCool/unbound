@@ -140,10 +140,34 @@ namespace UnityEngine.Tests
                 SceneRegistry.Loaded.Add(initial);
                 SceneRegistry.Active = initial;
 
-                SceneLoader.DocumentReader = _ => new List<YDocument>();
+                // Control: outside Play mode, LoadSceneAsyncInPlayMode throws InvalidOperationException.
+                if (EditorSession.IsPlaying)
+                {
+                    EditorSession.BeginLeavingPlayMode();
+                    EditorSession.EndLeavingPlayMode();
+                }
+                Assert.Throws<InvalidOperationException>(() =>
+                    EditorSceneManager.LoadSceneAsyncInPlayMode(
+                        "Assets/Scenes/ByPath.unity",
+                        new LoadSceneParameters(LoadSceneMode.Additive)));
+
                 EditorSession.BeginEnteringPlayMode();
                 EditorSession.EndEnteringPlayMode();
 
+                // Control: null, empty, and missing paths with the native document reader return null
+                // without queuing or unloading the active scene.
+                SceneLoader.DocumentReader = Native.LoadDocuments;
+                Assert.Null(EditorSceneManager.LoadSceneAsyncInPlayMode(null, new LoadSceneParameters(LoadSceneMode.Single)));
+                Assert.Null(EditorSceneManager.LoadSceneAsyncInPlayMode("", new LoadSceneParameters(LoadSceneMode.Single)));
+                Assert.Null(EditorSceneManager.LoadSceneAsyncInPlayMode("Assets/Scenes/DoesNotExist.unity", new LoadSceneParameters(LoadSceneMode.Single)));
+                StepFrame();
+                StepFrame();
+                Assert.Equal("Boot", SceneManager.GetActiveScene().name);
+                Assert.Single(SceneRegistry.Loaded);
+
+                SceneLoader.DocumentReader = _ => new List<YDocument>();
+
+                // Additive path load honors allowSceneActivation = false -> 0.9f -> 1.0f.
                 var op = EditorSceneManager.LoadSceneAsyncInPlayMode(
                     "Assets/Scenes/ByPath.unity",
                     new LoadSceneParameters(LoadSceneMode.Additive));
@@ -167,6 +191,30 @@ namespace UnityEngine.Tests
                 Assert.Equal(1f, op.progress);
                 Assert.True(completed);
                 Assert.Contains(SceneRegistry.Loaded, s => s.Name == "ByPath" && s.BuildIndex == -1 && s.IsLoaded);
+
+                // Control: Single path load also holds at 0.9f without replacing the active scene
+                // until allowSceneActivation becomes true.
+                var single = EditorSceneManager.LoadSceneAsyncInPlayMode(
+                    "Assets/Scenes/SingleByPath.unity",
+                    new LoadSceneParameters(LoadSceneMode.Single));
+                Assert.NotNull(single);
+                single.allowSceneActivation = false;
+                bool singleCompleted = false;
+                single.completed += _ => singleCompleted = true;
+
+                for (int i = 0; i < 6 && single.progress < 0.9f; i++) StepFrame();
+                Assert.Equal(0.9f, single.progress);
+                Assert.False(single.isDone);
+                Assert.False(singleCompleted);
+                Assert.Equal("Boot", SceneManager.GetActiveScene().name);
+
+                single.allowSceneActivation = true;
+                for (int i = 0; i < 4 && !single.isDone; i++) StepFrame();
+                Assert.True(single.isDone);
+                Assert.Equal(1f, single.progress);
+                Assert.True(singleCompleted);
+                Assert.Equal("SingleByPath", SceneManager.GetActiveScene().name);
+                Assert.Equal(-1, SceneManager.GetActiveScene().buildIndex);
             }
             finally
             {
@@ -364,7 +412,8 @@ namespace UnityEngine.Tests
         [Fact]
         public void SetAndGetScriptingDefineSymbols_ParsesNormalizesDeduplicatesAndRoundTrips()
         {
-            var prev = PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Android);
+            string androidKey = NamedBuildTarget.Android.TargetName;
+            bool hadOverride = PlayerSettings.s_SetDefines.TryGetValue(androidKey, out var prevOverride);
             try
             {
                 // String overload: normalizes ';', ',', ' ', trims blanks, preserves first-seen order without duplicates.
@@ -407,8 +456,8 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                try { PlayerSettings.SetScriptingDefineSymbols(NamedBuildTarget.Android, prev); }
-                catch (InvalidOperationException) when (!Native.IsReady) { }
+                if (hadOverride) PlayerSettings.s_SetDefines[androidKey] = prevOverride;
+                else PlayerSettings.s_SetDefines.Remove(androidKey);
             }
         }
     }

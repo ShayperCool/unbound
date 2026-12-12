@@ -467,7 +467,7 @@ public sealed partial class CompilerService
             if (source.File.Tree != null) return;
             var bytes = File.ReadAllBytes(source.Path);
             var text = SourceText.From(bytes, bytes.Length, Encoding.UTF8, SourceHashAlgorithm.Sha256, throwIfBinaryDetected: false, canBeEmbedded: true);
-            source.File.Tree = FinalizerGuard.Parse(text, state.ParseOptions!, source.Path, !spec.NoEngineReferences);
+            source.File.Tree = FinalizerGuard.Parse(text, state.ParseOptions!, source.Path);
         });
         var trees = sources.Select(s => s.File.Tree!).ToList();
         var options = CommandLine(spec, request).Compilation;
@@ -693,7 +693,7 @@ public sealed partial class CompilerService
             if (!File.Exists(stored)) { missing = true; return; }
             var bytes = File.ReadAllBytes(stored);
             var text = SourceText.From(bytes, bytes.Length, Encoding.UTF8, SourceHashAlgorithm.Sha256, throwIfBinaryDetected: false, canBeEmbedded: true);
-            trees[i] = FinalizerGuard.Parse(text, parseOptions, path, !spec.NoEngineReferences);
+            trees[i] = FinalizerGuard.Parse(text, parseOptions, path);
         });
         if (missing) return null;
         var compilation = CSharpCompilation.Create(spec.Name, trees, references, commandLine.Compilation);

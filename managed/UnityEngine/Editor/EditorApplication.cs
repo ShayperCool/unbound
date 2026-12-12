@@ -1432,7 +1432,7 @@ namespace UnityEditor
         }
 
         // Defines set in this session, by named target.
-        static readonly Dictionary<string, string> s_SetDefines = new Dictionary<string, string>();
+        internal static readonly Dictionary<string, string> s_SetDefines = new Dictionary<string, string>();
         static readonly char[] s_DefineSeparators = { ';', ',', ' ' };
 
         /// <summary>Splits a scripting-define string on ';', ',', and ' ', dropping empty entries and
