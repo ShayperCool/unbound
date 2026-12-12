@@ -555,6 +555,7 @@ pub struct EditorState {
     pub hierarchy_dirty: bool,
     pub hierarchy_cache_version: u64,
     pub hierarchy_expanded_version: u64,
+    pub(crate) hierarchy_flat_cache: crate::panels::hierarchy::HierarchyFlatCache,
 
     // Inspector
     pub inspector_lock: bool,
@@ -585,6 +586,7 @@ pub struct EditorState {
     pub project_current_folder: String,
     pub project_expanded_folders: HashSet<String>,
     pub project_expanded_version: u64,
+    pub(crate) project_one_col_cache: crate::panels::project::OneColumnFlatCache,
     pub project_search: String,
     pub project_type_filter: String,
     pub project_icon_size: f32,
@@ -768,6 +770,7 @@ impl EditorState {
             hierarchy_dirty: true,
             hierarchy_cache_version: 0,
             hierarchy_expanded_version: 0,
+            hierarchy_flat_cache: crate::panels::hierarchy::HierarchyFlatCache::default(),
             inspector_lock: false,
             inspector_locked_id: None,
             inspected_transform: None,
@@ -794,6 +797,7 @@ impl EditorState {
             project_current_folder: "Assets".into(),
             project_expanded_folders: expanded_folders,
             project_expanded_version: 0,
+            project_one_col_cache: crate::panels::project::OneColumnFlatCache::default(),
             project_search: String::new(),
             project_type_filter: String::new(),
             project_icon_size: 52.0,

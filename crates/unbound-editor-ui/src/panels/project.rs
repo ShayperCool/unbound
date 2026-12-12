@@ -109,9 +109,107 @@ impl ParsedSearchQuery {
 }
 
 /// Cached pre-sorted folder/file adjacency for zero-scan O(visible) `OneColumn` tree drawing.
-struct OneColumnTreeIndex {
+pub(crate) struct OneColumnTreeIndex {
     subfolders: BTreeMap<String, Vec<String>>,
     files: BTreeMap<String, Vec<AssetEntry>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OneColFlatKey {
+    assets_cache_version: u64,
+    expanded_version: u64,
+    assets_len: usize,
+    expanded_len: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum OneColFlatRow {
+    Folder {
+        path: String,
+        depth: usize,
+        has_children: bool,
+        is_expanded: bool,
+    },
+    File {
+        entry: AssetEntry,
+        depth: usize,
+    },
+}
+
+/// Cached flattened row table for the One-Column Project tree, enabling O(visible) `show_rows`
+/// rendering with zero per-frame tree traversal when unchanged.
+#[derive(Default)]
+pub(crate) struct OneColumnFlatCache {
+    key: Option<OneColFlatKey>,
+    pub(crate) rows: Vec<OneColFlatRow>,
+    pub(crate) rebuild_count: u64,
+}
+
+impl OneColumnFlatCache {
+    pub(crate) fn ensure_fresh(
+        &mut self,
+        index: &OneColumnTreeIndex,
+        folder_children: &BTreeMap<String, Vec<String>>,
+        assets: &[AssetEntry],
+        assets_cache_version: u64,
+        expanded: &HashSet<String>,
+        expanded_version: u64,
+    ) {
+        let key = OneColFlatKey {
+            assets_cache_version,
+            expanded_version,
+            assets_len: assets.len(),
+            expanded_len: expanded.len(),
+        };
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        self.rows.clear();
+        let roots = project_roots(folder_children, assets);
+        for root in roots {
+            append_one_col_flat_rows(root, 0, index, expanded, &mut self.rows);
+        }
+        self.key = Some(key);
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
+    }
+}
+
+fn append_one_col_flat_rows(
+    folder_path: &str,
+    depth: usize,
+    index: &OneColumnTreeIndex,
+    expanded: &HashSet<String>,
+    out: &mut Vec<OneColFlatRow>,
+) {
+    let child_folders = index
+        .subfolders
+        .get(folder_path)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let child_files = index
+        .files
+        .get(folder_path)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_children = !child_folders.is_empty() || !child_files.is_empty();
+    let is_expanded = expanded.contains(folder_path);
+    out.push(OneColFlatRow::Folder {
+        path: folder_path.to_string(),
+        depth,
+        has_children,
+        is_expanded,
+    });
+    if has_children && is_expanded {
+        for sub in child_folders {
+            append_one_col_flat_rows(sub, depth + 1, index, expanded, out);
+        }
+        for file in child_files {
+            out.push(OneColFlatRow::File {
+                entry: file.clone(),
+                depth: depth + 1,
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,7 +613,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 favorite_display_name(&state.project_current_folder)
                             });
                             let icon_kind = if let Some(p) = active_path {
-                                if let Some(entry) = state.assets.iter().find(|a| a.path == p) {
+                                if let Some(entry) = state.find_asset_by_path(p) {
                                     classify_asset_icon(
                                         &entry.asset_type,
                                         &entry.path,
@@ -635,9 +733,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     {
         let label = drag_path.rsplit('/').next().unwrap_or(drag_path);
         let drag_icon = state
-            .assets
-            .iter()
-            .find(|a| a.path == drag_path)
+            .find_asset_by_path(drag_path)
             .map(|a| classify_asset_icon(&a.asset_type, &a.path, a.is_folder))
             .unwrap_or_else(|| {
                 if state.project_folder_children.contains_key(drag_path) {
@@ -817,127 +913,21 @@ fn show_two_column_body(
             }
 
             let panel_rect = ui.available_rect_before_wrap();
-            egui::ScrollArea::vertical()
+            let scroll = egui::ScrollArea::vertical()
                 .id_salt("project_content_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if visible_entries.is_empty() {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            let msg = if search_active {
-                                "No matching assets"
-                            } else {
-                                "This folder is empty"
-                            };
-                            ui.label(egui::RichText::new(msg).size(11.5).color(theme.text_3));
-                        });
-                    } else if is_list_mode {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        let sel_path = state.selected_asset_path.as_deref();
-                        for (idx, asset) in visible_entries.iter().enumerate() {
-                            let is_selected = sel_path == Some(asset.path.as_str());
-                            let is_drop_target = asset.is_folder
-                                && active_drag
-                                    .is_some_and(|src| can_move_asset_into(src, &asset.path));
-                            let resp = paint_list_row(
-                                ui,
-                                theme,
-                                asset,
-                                idx,
-                                is_selected,
-                                search_active,
-                                is_drop_target,
-                                rename_state,
-                                actions,
-                            );
-                            if resp.hovered() {
-                                *hovered_this_frame = Some(asset.path.clone());
-                            }
-                            if is_drop_target && resp.hovered() && pointer_released {
-                                if let Some(src) = active_drag {
-                                    actions.push(ProjectAction::MoveAsset {
-                                        source_path: src.to_string(),
-                                        target_folder: asset.path.clone(),
-                                    });
-                                    *consumed_asset_drop = true;
-                                }
-                            }
-                            let is_renaming = rename_state
-                                .as_ref()
-                                .is_some_and(|r| r.source_path == asset.path);
-                            if !is_renaming {
-                                handle_asset_interactions(
-                                    &resp,
-                                    asset,
-                                    create_target_folder,
-                                    &state.project_favorites,
-                                    search_active,
-                                    false,
-                                    actions,
-                                    new_drag_asset,
-                                );
-                            }
-                        }
-                    } else {
-                        // Tight, dense icon tile grid with zero horizontal overflow.
-                        let s = state.project_icon_size;
-                        let gap = 5.0;
-                        let avail_w = (ui.available_width() - 2.0).max(48.0);
-                        let base_tile_w = (s + 33.).clamp(48.0, avail_w);
-                        let cols =
-                            (((avail_w + gap) / (base_tile_w + gap)).floor() as usize).max(1);
-                        let max_col_w =
-                            (avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
-                        let tile_w = base_tile_w.min(max_col_w).max(40.0);
-                        let tile_h = (s - 8.).max(24.) + TILE_LABEL_H + TILE_PAD * 2.0 + 13.;
-                        let sel_path = state.selected_asset_path.as_deref();
+                .auto_shrink([false, false]);
 
-                        ui.spacing_mut().item_spacing = vec2(gap, gap);
-                        for chunk in visible_entries.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for asset in chunk {
-                                    let is_selected = sel_path == Some(asset.path.as_str());
-                                    let is_drop_target = asset.is_folder
-                                        && active_drag.is_some_and(|src| {
-                                            can_move_asset_into(src, &asset.path)
-                                        });
-                                    let resp = paint_dense_tile(
-                                        ui,
-                                        theme,
-                                        asset,
-                                        vec2(tile_w, tile_h),
-                                        is_selected,
-                                        is_drop_target,
-                                    );
-                                    if resp.hovered() {
-                                        *hovered_this_frame = Some(asset.path.clone());
-                                    }
-                                    if is_drop_target && resp.hovered() && pointer_released {
-                                        if let Some(src) = active_drag {
-                                            actions.push(ProjectAction::MoveAsset {
-                                                source_path: src.to_string(),
-                                                target_folder: asset.path.clone(),
-                                            });
-                                            *consumed_asset_drop = true;
-                                        }
-                                    }
-                                    handle_asset_interactions(
-                                        &resp,
-                                        asset,
-                                        create_target_folder,
-                                        &state.project_favorites,
-                                        search_active,
-                                        false,
-                                        actions,
-                                        new_drag_asset,
-                                    );
-                                }
-                            });
-                        }
-                    }
-
-                    // Background context menu below items
+            if visible_entries.is_empty() {
+                scroll.show(ui, |ui| {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        let msg = if search_active {
+                            "No matching assets"
+                        } else {
+                            "This folder is empty"
+                        };
+                        ui.label(egui::RichText::new(msg).size(11.5).color(theme.text_3));
+                    });
                     let rem_h = (panel_rect.bottom() - ui.cursor().top()).max(36.0);
                     let (_, bg_resp) = ui.allocate_exact_size(
                         vec2(ui.available_width().max(1.0), rem_h),
@@ -954,7 +944,179 @@ fn show_two_column_body(
                         }
                     });
                 });
+            } else if is_list_mode {
+                let total_rows = visible_entries.len();
+                let sel_path = state.selected_asset_path.as_deref();
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let scroll_out = scroll.show_rows(ui, LIST_ROW_H, total_rows, |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for idx in row_range {
+                        let asset = &visible_entries[idx];
+                        let is_selected = sel_path == Some(asset.path.as_str());
+                        let is_drop_target = asset.is_folder
+                            && active_drag.is_some_and(|src| can_move_asset_into(src, &asset.path));
+                        let resp = paint_list_row(
+                            ui,
+                            theme,
+                            asset,
+                            idx,
+                            is_selected,
+                            search_active,
+                            is_drop_target,
+                            rename_state,
+                            actions,
+                        );
+                        if resp.hovered() {
+                            *hovered_this_frame = Some(asset.path.clone());
+                        }
+                        if is_drop_target && resp.hovered() && pointer_released {
+                            if let Some(src) = active_drag {
+                                actions.push(ProjectAction::MoveAsset {
+                                    source_path: src.to_string(),
+                                    target_folder: asset.path.clone(),
+                                });
+                                *consumed_asset_drop = true;
+                            }
+                        }
+                        let is_renaming = rename_state
+                            .as_ref()
+                            .is_some_and(|r| r.source_path == asset.path);
+                        if !is_renaming {
+                            handle_asset_interactions(
+                                &resp,
+                                asset,
+                                create_target_folder,
+                                &state.project_favorites,
+                                search_active,
+                                false,
+                                actions,
+                                new_drag_asset,
+                            );
+                        }
+                    }
+                });
+                paint_project_empty_context_menu(
+                    ui,
+                    panel_rect,
+                    (total_rows as f32) * LIST_ROW_H - scroll_out.state.clamped_offset().y,
+                    "project_list_bg_ctx",
+                    create_target_folder,
+                    false,
+                    actions,
+                );
+            } else {
+                // Virtualized tight, dense icon tile grid with zero horizontal overflow.
+                let s = state.project_icon_size;
+                let gap = 5.0;
+                let avail_w = (panel_rect.width() - 12.0).max(48.0);
+                let base_tile_w = (s + 33.).clamp(48.0, avail_w);
+                let cols = (((avail_w + gap) / (base_tile_w + gap)).floor() as usize).max(1);
+                let max_col_w = (avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
+                let tile_w = base_tile_w.min(max_col_w).max(40.0);
+                let tile_h = (s - 8.).max(24.) + TILE_LABEL_H + TILE_PAD * 2.0 + 13.;
+                let num_rows = visible_entries.len().div_ceil(cols);
+                let sel_path = state.selected_asset_path.as_deref();
+
+                ui.spacing_mut().item_spacing = vec2(gap, gap);
+                let scroll_out = scroll.show_rows(ui, tile_h, num_rows, |ui, row_range| {
+                    ui.spacing_mut().item_spacing = vec2(gap, gap);
+                    for row_idx in row_range {
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(visible_entries.len());
+                        let chunk = &visible_entries[start..end];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for asset in chunk {
+                                let is_selected = sel_path == Some(asset.path.as_str());
+                                let is_drop_target = asset.is_folder
+                                    && active_drag
+                                        .is_some_and(|src| can_move_asset_into(src, &asset.path));
+                                let resp = paint_dense_tile(
+                                    ui,
+                                    theme,
+                                    asset,
+                                    vec2(tile_w, tile_h),
+                                    is_selected,
+                                    is_drop_target,
+                                );
+                                if resp.hovered() {
+                                    *hovered_this_frame = Some(asset.path.clone());
+                                }
+                                if is_drop_target && resp.hovered() && pointer_released {
+                                    if let Some(src) = active_drag {
+                                        actions.push(ProjectAction::MoveAsset {
+                                            source_path: src.to_string(),
+                                            target_folder: asset.path.clone(),
+                                        });
+                                        *consumed_asset_drop = true;
+                                    }
+                                }
+                                handle_asset_interactions(
+                                    &resp,
+                                    asset,
+                                    create_target_folder,
+                                    &state.project_favorites,
+                                    search_active,
+                                    false,
+                                    actions,
+                                    new_drag_asset,
+                                );
+                            }
+                        });
+                    }
+                });
+                let total_h = (num_rows as f32) * (tile_h + gap);
+                paint_project_empty_context_menu(
+                    ui,
+                    panel_rect,
+                    total_h - scroll_out.state.clamped_offset().y,
+                    "project_grid_bg_ctx",
+                    create_target_folder,
+                    false,
+                    actions,
+                );
+            }
         });
+}
+
+fn paint_project_empty_context_menu(
+    ui: &mut Ui,
+    panel_rect: Rect,
+    content_height_visible: f32,
+    id_salt: &str,
+    create_target_folder: &str,
+    include_expand_collapse: bool,
+    actions: &mut Vec<ProjectAction>,
+) {
+    let bottom_of_content = panel_rect.top() + content_height_visible.max(0.0);
+    if bottom_of_content < panel_rect.bottom() - 2.0 {
+        let empty_rect = Rect::from_min_max(
+            pos2(panel_rect.left(), bottom_of_content.max(panel_rect.top())),
+            panel_rect.max,
+        );
+        let bg_resp = ui.interact(empty_rect, ui.scope_id().with(id_salt), Sense::click());
+        bg_resp.context_menu(|ui| {
+            ui.menu_button("Create", |ui| {
+                show_create_asset_menu(ui, create_target_folder, actions);
+            });
+            if include_expand_collapse {
+                ui.separator();
+                if ui.button("Expand All Folders").clicked() {
+                    actions.push(ProjectAction::ExpandAllFolders);
+                    ui.close();
+                }
+                if ui.button("Collapse All Folders").clicked() {
+                    actions.push(ProjectAction::CollapseAllFolders);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Refresh").clicked() {
+                actions.push(ProjectAction::RefreshAssets);
+                ui.close();
+            }
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -992,25 +1154,46 @@ fn show_one_column_body(
             }
 
             let panel_rect = ui.available_rect_before_wrap();
-            egui::ScrollArea::vertical()
+            let scroll = egui::ScrollArea::vertical()
                 .id_salt("project_one_col_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
+                .auto_shrink([false, false]);
 
-                    if search_active {
-                        if visible_entries.is_empty() {
-                            ui.add_space(24.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("No matching assets")
-                                        .size(11.5)
-                                        .color(theme.text_3),
-                                );
+            if search_active {
+                if visible_entries.is_empty() {
+                    scroll.show(ui, |ui| {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("No matching assets")
+                                    .size(11.5)
+                                    .color(theme.text_3),
+                            );
+                        });
+                        let rem_h = (panel_rect.bottom() - ui.cursor().top()).max(36.0);
+                        let (_, bg_resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(1.0), rem_h),
+                            Sense::click(),
+                        );
+                        bg_resp.context_menu(|ui| {
+                            ui.menu_button("Create", |ui| {
+                                show_create_asset_menu(ui, create_target_folder, actions);
                             });
-                        } else {
-                            let sel_path = state.selected_asset_path.as_deref();
-                            for (idx, asset) in visible_entries.iter().enumerate() {
+                            ui.separator();
+                            if ui.button("Refresh").clicked() {
+                                actions.push(ProjectAction::RefreshAssets);
+                                ui.close();
+                            }
+                        });
+                    });
+                } else {
+                    let total_rows = visible_entries.len();
+                    let sel_path = state.selected_asset_path.as_deref();
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let scroll_out =
+                        scroll.show_rows(ui, ONE_COL_ROW_H, total_rows, |ui, row_range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for idx in row_range {
+                                let asset = &visible_entries[idx];
                                 let is_selected = sel_path == Some(asset.path.as_str());
                                 let is_drop_target = asset.is_folder
                                     && active_drag
@@ -1053,61 +1236,82 @@ fn show_one_column_body(
                                     );
                                 }
                             }
-                        }
-                    } else {
-                        let roots = project_roots(&state.project_folder_children, &state.assets);
-                        let mut ctx = OneColTreeCtx {
-                            theme,
-                            index,
-                            expanded: &state.project_expanded_folders,
-                            selected_path: state.selected_asset_path.as_deref(),
-                            favorites: &state.project_favorites,
-                            active_drag,
-                            pointer_released,
-                            rename_state,
-                            hovered_this_frame,
-                            actions,
-                            new_drag_asset,
-                            consumed_asset_drop,
-                        };
-                        for root in roots {
-                            draw_one_col_folder_node(ui, root, 0, &mut ctx);
-                        }
-                    }
-
-                    // Background context menu below tree
-                    let rem_h = (panel_rect.bottom() - ui.cursor().top()).max(36.0);
-                    let (_, bg_resp) = ui.allocate_exact_size(
-                        vec2(ui.available_width().max(1.0), rem_h),
-                        Sense::click(),
-                    );
-                    bg_resp.context_menu(|ui| {
-                        ui.menu_button("Create", |ui| {
-                            show_create_asset_menu(ui, create_target_folder, actions);
                         });
-                        ui.separator();
-                        if ui.button("Expand All Folders").clicked() {
-                            actions.push(ProjectAction::ExpandAllFolders);
-                            ui.close();
-                        }
-                        if ui.button("Collapse All Folders").clicked() {
-                            actions.push(ProjectAction::CollapseAllFolders);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Refresh").clicked() {
-                            actions.push(ProjectAction::RefreshAssets);
-                            ui.close();
+                    paint_project_empty_context_menu(
+                        ui,
+                        panel_rect,
+                        (total_rows as f32) * ONE_COL_ROW_H - scroll_out.state.clamped_offset().y,
+                        "project_one_col_search_bg_ctx",
+                        create_target_folder,
+                        true,
+                        actions,
+                    );
+                }
+            } else {
+                state.project_one_col_cache.ensure_fresh(
+                    index,
+                    &state.project_folder_children,
+                    &state.assets,
+                    state.assets_cache_version,
+                    &state.project_expanded_folders,
+                    state.project_expanded_version,
+                );
+                let flat_rows = &state.project_one_col_cache.rows;
+                let total_rows = flat_rows.len();
+                let mut ctx = OneColTreeCtx {
+                    theme,
+                    selected_path: state.selected_asset_path.as_deref(),
+                    favorites: &state.project_favorites,
+                    active_drag,
+                    pointer_released,
+                    rename_state,
+                    hovered_this_frame,
+                    actions,
+                    new_drag_asset,
+                    consumed_asset_drop,
+                };
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let scroll_out =
+                    scroll.show_rows(ui, ONE_COL_ROW_H, total_rows, |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for row_idx in row_range {
+                            match &flat_rows[row_idx] {
+                                OneColFlatRow::Folder {
+                                    path,
+                                    depth,
+                                    has_children,
+                                    is_expanded,
+                                } => {
+                                    draw_one_col_folder_row(
+                                        ui,
+                                        path,
+                                        *depth,
+                                        *has_children,
+                                        *is_expanded,
+                                        &mut ctx,
+                                    );
+                                }
+                                OneColFlatRow::File { entry, depth } => {
+                                    draw_one_col_file_row(ui, entry, *depth, &mut ctx);
+                                }
+                            }
                         }
                     });
-                });
+                paint_project_empty_context_menu(
+                    ui,
+                    panel_rect,
+                    (total_rows as f32) * ONE_COL_ROW_H - scroll_out.state.clamped_offset().y,
+                    "project_one_col_tree_bg_ctx",
+                    create_target_folder,
+                    true,
+                    ctx.actions,
+                );
+            }
         });
 }
 
 struct OneColTreeCtx<'a> {
     theme: &'a Theme,
-    index: &'a OneColumnTreeIndex,
-    expanded: &'a HashSet<String>,
     selected_path: Option<&'a str>,
     favorites: &'a [String],
     active_drag: Option<&'a str>,
@@ -1119,25 +1323,14 @@ struct OneColTreeCtx<'a> {
     consumed_asset_drop: &'a mut bool,
 }
 
-fn draw_one_col_folder_node<'a>(
+fn draw_one_col_folder_row(
     ui: &mut Ui,
     folder_path: &str,
     depth: usize,
-    ctx: &mut OneColTreeCtx<'a>,
+    has_children: bool,
+    is_expanded: bool,
+    ctx: &mut OneColTreeCtx<'_>,
 ) {
-    let index: &'a OneColumnTreeIndex = ctx.index;
-    let child_folders: &'a [String] = index
-        .subfolders
-        .get(folder_path)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let child_files: &'a [AssetEntry] = index
-        .files
-        .get(folder_path)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let has_children = !child_folders.is_empty() || !child_files.is_empty();
-    let is_expanded = ctx.expanded.contains(folder_path);
     let is_selected = ctx.selected_path == Some(folder_path);
     let is_drop_target = ctx
         .active_drag
@@ -1284,15 +1477,6 @@ fn draw_one_col_folder_node<'a>(
         ctx.favorites,
         ctx.actions,
     );
-
-    if has_children && is_expanded {
-        for sub in child_folders {
-            draw_one_col_folder_node(ui, sub, depth + 1, ctx);
-        }
-        for file in child_files {
-            draw_one_col_file_row(ui, file, depth + 1, ctx);
-        }
-    }
 }
 
 fn draw_one_col_file_row(
@@ -1697,7 +1881,9 @@ fn submit_asset_create(
                 false,
                 true,
             );
-            state.project_expanded_folders.insert(folder.to_string());
+            if state.project_expanded_folders.insert(folder.to_string()) {
+                state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
+            }
         }
         "script" => {
             let file_name = if name.ends_with(".cs") {
@@ -2474,21 +2660,25 @@ fn apply_project_action(
     match action {
         ProjectAction::NavigateFolder(folder) => {
             expand_ancestors(&folder, &mut state.project_expanded_folders);
+            state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
             state.project_current_folder = folder;
         }
         ProjectAction::ToggleFolderExpand(folder) => {
             if !state.project_expanded_folders.remove(&folder) {
                 state.project_expanded_folders.insert(folder);
             }
+            state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
         }
         ProjectAction::ExpandAllFolders => {
             for folder in state.project_folder_children.keys() {
                 state.project_expanded_folders.insert(folder.clone());
             }
+            state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
         }
         ProjectAction::CollapseAllFolders => {
             state.project_expanded_folders.clear();
             state.project_expanded_folders.insert("Assets".to_string());
+            state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
         }
         ProjectAction::ToggleFavoriteFolder(folder) => {
             if let Some(pos) = state.project_favorites.iter().position(|f| f == &folder) {
@@ -2511,6 +2701,7 @@ fn apply_project_action(
                 }
                 expand_ancestors(&asset.path, &mut state.project_expanded_folders);
                 state.project_expanded_folders.insert(asset.path.clone());
+                state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
                 state.project_current_folder = asset.path.clone();
                 if state.project_layout == ProjectBrowserLayout::OneColumn {
                     select_asset_for_inspector(&asset.path, state, bridge);
@@ -2643,7 +2834,9 @@ fn apply_project_action(
             if state.selected_asset_path.as_deref() == Some(source_path.as_str()) {
                 state.selected_asset_path = Some(dest_path.clone());
             }
-            state.project_expanded_folders.insert(target_folder);
+            if state.project_expanded_folders.insert(target_folder) {
+                state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
+            }
             bridge.mutate(
                 "asset_move",
                 json!({ "sourcePath": source_path, "destPath": dest_path }),
