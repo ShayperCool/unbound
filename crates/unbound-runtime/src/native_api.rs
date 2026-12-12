@@ -570,6 +570,7 @@ pub struct NativeApi {
 }
 
 pub fn api() -> NativeApi {
+    unbound_world::draw_table::set_direct_stream_sink(Some(submit_direct_world_stream));
     NativeApi {
         version: NATIVE_API_VERSION,
         log,
@@ -2778,8 +2779,44 @@ extern "C" fn jobs_api() -> *const c_void {
     })
 }
 
+fn submit_direct_world_stream_to(
+    backend: &dyn crate::render_protocol::RenderBackend,
+    slice: &[u8],
+) -> u32 {
+    if slice.is_empty() {
+        return 1;
+    }
+    if backend.submit_raw_commands(slice, 0) {
+        return 1;
+    }
+    match crate::render_commands::parse_session(slice, false) {
+        Ok(batch) => {
+            if !batch.is_empty() {
+                backend.submit_commands(batch);
+            }
+            1
+        }
+        Err(e) => {
+            tracing::error!("cannot parse direct world render commands: {e:#}");
+            0
+        }
+    }
+}
+
+extern "C" fn submit_direct_world_stream(bytes: *const u8, len: usize) -> u32 {
+    ffi_guard!("submit_direct_world_stream", 0, {
+        if bytes.is_null() || len == 0 {
+            return 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let backend = state::backend();
+        submit_direct_world_stream_to(backend.as_ref(), slice)
+    })
+}
+
 extern "C" fn world_api() -> *const c_void {
     ffi_guard!("world_api", std::ptr::null(), {
+        unbound_world::draw_table::set_direct_stream_sink(Some(submit_direct_world_stream));
         std::ptr::from_ref(unbound_world::ffi::api()).cast()
     })
 }
@@ -3136,5 +3173,87 @@ mod generated {
         assert_eq!(rc, 0);
         assert_eq!(der_buf.length, (27 * 4) as i64);
         super::free_buffer(der_buf);
+    }
+
+    #[test]
+    fn world_api_installs_direct_stream_sink_and_submits_to_backend() {
+        use crate::render_commands::{Command, CommandBatch};
+        use crate::render_protocol::RenderBackend;
+        use std::sync::Mutex;
+
+        struct CaptureBackend {
+            raw: Mutex<Vec<Vec<u8>>>,
+            batches: Mutex<Vec<usize>>,
+            accept_raw: bool,
+        }
+
+        impl RenderBackend for CaptureBackend {
+            fn upload_mesh(&self, _: u64, _: crate::render_protocol::owned::Mesh) {}
+            fn release_mesh(&self, _: u64) {}
+            fn upload_texture(&self, _: u64, _: crate::render_protocol::owned::Texture) {}
+            fn release_texture(&self, _: u64) {}
+            fn update_material(&self, _: u64, _: crate::render_protocol::owned::Material) {}
+            fn release_material(&self, _: u64) {}
+            fn submit_commands(&self, commands: CommandBatch) {
+                self.batches.lock().unwrap().push(commands.len());
+            }
+
+            fn submit_raw_commands(&self, bytes: &[u8], _end_frames: usize) -> bool {
+                if !self.accept_raw {
+                    return false;
+                }
+                self.raw.lock().unwrap().push(bytes.to_vec());
+                true
+            }
+        }
+
+        // Installing `world_api()` wires the direct Rust-to-Rust stream sink.
+        let world_ptr = super::world_api();
+        assert!(!world_ptr.is_null());
+        assert!(unbound_world::draw_table::has_direct_stream_sink());
+
+        // Build a valid single-Draw stream (134 bytes, no properties).
+        let mut draw_bytes = vec![0u8; 134];
+        draw_bytes[0] = 9; // op::DRAW
+        draw_bytes[1..9].copy_from_slice(&42u64.to_le_bytes()); // mesh
+        draw_bytes[13..21].copy_from_slice(&99u64.to_le_bytes()); // material
+        draw_bytes[21..25].copy_from_slice(&(-3i32).to_le_bytes()); // TAGGED_PASSES
+
+        // 0. Live FFI sink path through `submit_direct_world_stream` (uses NullBackend when uninitialized).
+        assert_eq!(
+            super::submit_direct_world_stream(draw_bytes.as_ptr(), draw_bytes.len()),
+            1
+        );
+
+        // 1. Raw-accepting backend receives exact raw bytes with zero decode on game thread.
+        let raw_backend = CaptureBackend {
+            raw: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+            accept_raw: true,
+        };
+        assert_eq!(
+            super::submit_direct_world_stream_to(&raw_backend, &draw_bytes),
+            1
+        );
+        assert_eq!(raw_backend.raw.lock().unwrap().len(), 1);
+        assert_eq!(raw_backend.raw.lock().unwrap()[0], draw_bytes);
+        assert!(raw_backend.batches.lock().unwrap().is_empty());
+
+        // 2. Non-raw backend parses directly in Rust via persistent SESSION_STRINGS.
+        let parsed_backend = CaptureBackend {
+            raw: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+            accept_raw: false,
+        };
+        assert_eq!(
+            super::submit_direct_world_stream_to(&parsed_backend, &draw_bytes),
+            1
+        );
+        assert_eq!(*parsed_backend.batches.lock().unwrap(), vec![1]);
+        let decoded = crate::render_commands::parse_session(&draw_bytes, false).unwrap();
+        assert!(matches!(
+            decoded[0],
+            Command::Draw(d) if d.mesh == 42 && d.material == 99 && d.pass == -3
+        ));
     }
 }
