@@ -141,6 +141,10 @@ namespace UnityEngine.Tests
                 Assert.False(RenderWorldNative.GatherTransformDispatch(
                     new System.Collections.Generic.List<Component>(), RenderWorldNative.DispatchGlobalTrs,
                     null, null, null, null, null));
+                Assert.False(RenderWorldNative.HasTerrainTrees);
+                Assert.Equal(0u, RenderWorldNative.UpsertTerrainTrees(0, Vector3.zero, Vector3.one, ReadOnlySpan<NativeTerrainTreePartDesc>.Empty, ReadOnlySpan<NativeTerrainTreeInstance>.Empty));
+                RenderWorldNative.DestroyTerrainTrees(1);
+                Assert.False(RenderWorldNative.TryCullTerrainTrees(1, default, out _, out _));
             }
             finally
             {

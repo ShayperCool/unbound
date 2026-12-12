@@ -301,10 +301,11 @@ namespace UnityEngine.Tests
                 tr.CollectTrees(terrain, data, ctx, draws);
                 Assert.Single(draws);
                 Assert.Same(lateMat, draws[0].Material);
+                Assert.Null(draws[0].Renderer);
                 // Negative scale must still yield non-negative AABB extents.
-                Assert.True(draws[0].Renderer.localBounds.extents.x >= 0f);
-                Assert.True(draws[0].Renderer.localBounds.extents.y >= 0f);
-                Assert.True(draws[0].Renderer.localBounds.extents.z >= 0f);
+                Assert.True(draws[0].Bounds.extents.x >= 0f);
+                Assert.True(draws[0].Bounds.extents.y >= 0f);
+                Assert.True(draws[0].Bounds.extents.z >= 0f);
 
                 // Destroying the BillboardAsset suppresses subsequent draws safely.
                 Object.DestroyImmediate(bbAsset);
@@ -380,15 +381,14 @@ namespace UnityEngine.Tests
                 var ctx = new FrameBuilder.CameraContext { Camera = cam, Position = cam.transform.position, Forward = cam.transform.forward };
                 tr.CollectTrees(terrain, data, ctx, draws);
                 Assert.Single(draws);
-                var treeRenderer = Assert.IsType<TreeRenderer>(draws[0].Renderer);
-                Assert.NotNull(treeRenderer.m_SpeedTreeWind);
-
-                using (DrawPropertyPool.Begin())
-                    SpeedTreeWindSystem.Apply(treeRenderer, mat, null);
-                Assert.NotNull(treeRenderer.m_SpeedTreeWind.Local);
+                Assert.Null(draws[0].Renderer);
+                Assert.NotNull(draws[0].Properties);
+                Assert.Equal(1, tr.TerrainWindCountForTest);
+                var terrainWind = tr.GetTerrainWindForTest(0);
+                Assert.NotNull(terrainWind.Local);
 
                 terrain.enabled = false;
-                Assert.Null(treeRenderer.m_SpeedTreeWind.Local);
+                Assert.Null(terrainWind.Local);
             }
             finally
             {

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
+using UnityEngine.Rendering;
 
 namespace UnityEngine
 {
@@ -101,14 +102,12 @@ namespace UnityEngine
         LegacyPrototype[] m_Legacy = Array.Empty<LegacyPrototype>();
         RenderTexture m_Atlas;
         Material m_BillboardMaterial;
-        TreeRenderer m_BillboardRenderer;
         Mesh m_BillboardMesh;
         /// <summary>The camera angles (degrees) the atlas was last drawn from; NaN: not drawn.</summary>
         float m_AtlasPitch = float.NaN, m_AtlasYaw = float.NaN;
         Matrix4x4 m_AtlasCameraToWorld = Matrix4x4.identity;
         readonly Dictionary<int, object> m_BillboardProperties = new Dictionary<int, object>(5);
         readonly BoxedVectors m_BillboardBoxes = new BoxedVectors(5);
-        readonly List<(float Distance, int Index)> m_Billboards = new List<(float, int)>();
         int[] m_BillboardIndexArray = Array.Empty<int>();
         /// <summary>The trees the billboard mesh holds, in its order, and the color space it was
         /// filled in.</summary>
@@ -117,8 +116,6 @@ namespace UnityEngine
         static readonly Vector4[] s_LightDirections = new Vector4[4], s_LightColors = new Vector4[4];
         /// <summary>The tree lights the atlas was last drawn with.</summary>
         readonly Vector4[] m_AtlasLightDirections = new Vector4[4], m_AtlasLightColors = new Vector4[4];
-        static readonly Comparison<(float Distance, int Index)> s_FarFirst =
-            (a, b) => a.Distance != b.Distance ? b.Distance.CompareTo(a.Distance) : a.Index.CompareTo(b.Index);
 
         /// <summary>The legacy prototype of a tree prototype (null when its trees are not legacy).</summary>
         LegacyPrototype LegacyOf(TreePrototype prototype)
@@ -167,36 +164,6 @@ namespace UnityEngine
                 legacy.ImposterMaterials[i] = copy;
             }
             return legacy;
-        }
-
-        /// <summary>A legacy tree's part: its prototype's mesh at the tree's place, unturned (the
-        /// shaders scale it), its color the tree's color times its lightmap color.</summary>
-        TreePart LegacyPart(Terrain terrain, LegacyPrototype legacy, GameObject prefab, TreeInstance tree, Vector3 world, Vector3 origin)
-        {
-            var source = prefab.GetComponent<MeshRenderer>();
-            var renderer = (TreeRenderer)ComponentFactory.Create(typeof(TreeRenderer), terrain.gameObject);
-            renderer.hideFlags = HideFlags.HideAndDontSave;
-            renderer.m_Materials = source.sharedMaterials;
-            renderer.shadowCastingMode = source.shadowCastingMode;
-            renderer.receiveShadows = source.receiveShadows;
-            var scale = new Vector3(legacy.Scale.x * tree.widthScale, legacy.Scale.y * tree.heightScale, legacy.Scale.z * tree.widthScale);
-            var bounds = legacy.Mesh.bounds;
-            renderer.m_LocalBounds = new Bounds(Vector3.Scale(bounds.center, scale) + (world - origin), Vector3.Scale(bounds.size, Abs(scale)));
-            return new TreePart
-            {
-                Renderer = renderer,
-                Mesh = legacy.Mesh,
-                Model = Matrix4x4.Translate(world),
-                Position = world,
-                Shadows = source.shadowCastingMode,
-                Legacy = new LegacyTree
-                {
-                    Prototype = legacy,
-                    WidthScale = tree.widthScale,
-                    HeightScale = tree.heightScale,
-                    Color = Tinted(tree.color, tree.lightmapColor),
-                },
-            };
         }
 
         static Vector3 Abs(Vector3 v) => new Vector3(Mathf.Abs(v.x), Mathf.Abs(v.y), Mathf.Abs(v.z));
@@ -357,21 +324,35 @@ namespace UnityEngine
         }
 
         /// <summary>A legacy tree drawn as its mesh: its scales, color, squash, wind, and bend.</summary>
-        void AddLegacyMesh(in TreePart part, float distance, float start, float fade, Vector3 viewDirection, float offsetFactor,
-            FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+        void AddLegacyMesh(PrototypePart part, int treeIdx, in NativeTerrainTreeVisibleDraw draw, in Bounds worldBounds,
+            float start, float fade, Vector3 viewDirection, float offsetFactor, int layer, uint rlm,
+            FrameBuilder.SortLevel[] groups, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
-            var tree = part.Legacy;
-            var p = tree.Prototype;
+            var p = part.Legacy;
+            if (!m_LegacyStates.TryGetValue(treeIdx, out var tree))
+            {
+                ref readonly var inst = ref m_TreeInstances[treeIdx];
+                tree = new LegacyTree
+                {
+                    Prototype = p,
+                    WidthScale = inst.widthScale,
+                    HeightScale = inst.heightScale,
+                    Color = Tinted(inst.color, inst.lightmapColor),
+                };
+                m_LegacyStates[treeIdx] = tree;
+            }
+            float distance = draw.AcrossDist;
             float fadeFactor = FadeAt(distance, start, fade);
             float squash = (1f - fadeFactor) * FullSquash + fadeFactor;
             var props = tree.Properties;
+            var worldPos = new Vector3(draw.Model.m03, draw.Model.m13, draw.Model.m23);
             if (Compat.RenderingMeasured)
             {
-                // Terrain legacy tree wind AABB is centered at part.Position with extents scaled by
-                // |WidthScale| / |HeightScale| (measured: tests/projects/treewind terrain.offsetBoundsCenter).
+                // Terrain legacy tree wind AABB is centered at the tree's world position with extents
+                // scaled by |WidthScale| / |HeightScale| (measured: tests/projects/treewind terrain.offsetBoundsCenter).
                 float absW = Mathf.Abs(tree.WidthScale);
                 float absH = Mathf.Abs(tree.HeightScale);
-                var treeBounds = new Bounds(part.Position, new Vector3(
+                var treeBounds = new Bounds(worldPos, new Vector3(
                     2f * p.BoundsExtents.x * absW,
                     2f * p.BoundsExtents.y * absH,
                     2f * p.BoundsExtents.z * absW));
@@ -413,17 +394,22 @@ namespace UnityEngine
             }
             props[s_SquashAmount] = tree.SquashBox;
             // A tree squashing into its billboard casts no shadow.
-            part.Renderer.shadowCastingMode = squash < 1f ? Rendering.ShadowCastingMode.Off : part.Shadows;
-            FrameBuilder.AddMeshDraws(part.Renderer, part.Mesh, part.Model, Color.white, camera, into, properties: props);
+            var lighting = squash < 1f ? part.LightingNoShadow : part.Lighting;
+            ulong meshHandle = part.Mesh.SyncFast();
+            EmitTreeMeshDraws(part.Materials, fallbackMaterial: null, part.Mesh, meshHandle,
+                Math.Max(1, part.Mesh.subMeshCount), draw.Model, worldBounds, lighting, part.MotionVectorMode,
+                layer, rlm, groups, props, windEntry: null, fallbackSingleMaterial: false, camera, into);
         }
 
         /// <summary>The billboards of the frame, back to front, in one mesh drawn with
         /// Hidden/TerrainEngine/BillboardTree: each a quad at its tree's place, as wide as its
         /// prototype's billboard and as high as the larger of its width and height, cut from its
         /// atlas cell, colored by the tree's color.</summary>
-        void AddBillboards(Terrain terrain, FrameBuilder.CameraContext camera, float treeDistance, List<FrameBuilder.DrawItem> into)
+        void AddBillboards(Terrain terrain, FrameBuilder.CameraContext camera, float treeDistance,
+            ReadOnlySpan<NativeTerrainLegacyBillboard> billboards, int layer, uint rlm,
+            FrameBuilder.SortLevel[] groups, List<FrameBuilder.DrawItem> into)
         {
-            if (m_Billboards.Count == 0) return;
+            if (billboards.Length == 0) return;
             var cameraObject = camera.Camera;
             var euler = cameraObject != null ? cameraObject.transform.eulerAngles : QuaternionMath.LookRotation(camera.Forward).eulerAngles;
             // Drawn again when the camera turns or the lights it was lit by change (measured: a
@@ -443,14 +429,10 @@ namespace UnityEngine
                 m_BillboardMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
                 m_BillboardMesh = new Mesh { name = "Tree billboards", hideFlags = HideFlags.HideAndDontSave };
                 m_BillboardMesh.MarkDynamic();
-                m_BillboardRenderer = (TreeRenderer)ComponentFactory.Create(typeof(TreeRenderer), terrain.gameObject);
-                m_BillboardRenderer.hideFlags = HideFlags.HideAndDontSave;
-                m_BillboardRenderer.m_Materials = new[] { m_BillboardMaterial };
             }
             m_BillboardMaterial.mainTexture = m_Atlas;
-            m_Billboards.Sort(s_FarFirst);
-            // The mesh changes only with the billboards drawn and their order.
-            if (!SameBillboards()) FillBillboardMesh();
+            // The mesh changes only with the billboards drawn and their order (sorted far-to-near in Rust).
+            if (!SameBillboards(billboards)) FillBillboardMesh(billboards);
             BillboardFactors(m_AtlasPitch, out float angle, out float offset);
             var c2w = m_AtlasCameraToWorld;
             var pos = camera.Position;
@@ -459,33 +441,58 @@ namespace UnityEngine
             m_BillboardProperties[s_BillboardFront] = m_BillboardBoxes.Box(2, new Vector4(-c2w.m02, -c2w.m12, -c2w.m22, 0f));
             m_BillboardProperties[s_BillboardPos] = m_BillboardBoxes.Box(3, new Vector4(pos.x, pos.y, pos.z, angle));
             m_BillboardProperties[s_BillboardDistances] = m_BillboardBoxes.Box(4, new Vector4(treeDistance * treeDistance, 0f, 0f, 0f));
-            m_BillboardRenderer.m_LocalBounds = m_BillboardMesh.bounds;
-            m_BillboardRenderer.m_LocalBounds.center -= terrain.GetPosition();
-            m_BillboardRenderer.renderingLayerMask = renderingLayerMask;
-            FrameBuilder.AddMeshDraws(m_BillboardRenderer, m_BillboardMesh, Matrix4x4.identity, Color.white, camera, into, properties: m_BillboardProperties);
+            var bbBounds = m_BillboardMesh.bounds;
+            if (!FrameBuilder.CollectingListDrops(m_BillboardMaterial))
+            {
+                m_BillboardMaterial.ValidateDeferredEditorForDraw();
+                ulong meshHandle = m_BillboardMesh.SyncFast();
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(m_BillboardMesh, 0, 1, out long tris, out long verts);
+                into.Add(new FrameBuilder.DrawItem
+                {
+                    Mesh = meshHandle,
+                    Submesh = 0,
+                    Triangles = tris,
+                    Vertices = verts,
+                    Material = m_BillboardMaterial,
+                    Model = Matrix4x4.identity,
+                    Color = Color.white,
+                    Queue = m_BillboardMaterial.renderQueue,
+                    Distance = FrameBuilder.Distance(camera, bbBounds.center),
+                    Sequence = FrameBuilder.NextSequence(),
+                    Groups = groups,
+                    Renderer = null,
+                    Lighting = ImmediateLighting.Default,
+                    Bounds = bbBounds,
+                    CullBounds = bbBounds,
+                    Layer = layer,
+                    RenderingLayerMask = rlm,
+                    MotionVectorMode = MotionVectorGenerationMode.Camera,
+                    Properties = m_BillboardProperties,
+                });
+            }
         }
 
         /// <summary>Whether the billboards to draw are the ones the mesh holds, in its order (and
         /// the color space it was filled in); remembers them when not.</summary>
-        bool SameBillboards()
+        bool SameBillboards(ReadOnlySpan<NativeTerrainLegacyBillboard> billboards)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
-            bool same = m_BillboardsLinear == linear && m_BillboardOrder.Count == m_Billboards.Count;
-            for (int i = 0; same && i < m_Billboards.Count; i++) same = m_BillboardOrder[i] == m_Billboards[i].Index;
+            bool same = m_BillboardsLinear == linear && m_BillboardOrder.Count == billboards.Length;
+            for (int i = 0; same && i < billboards.Length; i++) same = m_BillboardOrder[i] == (int)billboards[i].TreeIndex;
             if (same) return true;
             m_BillboardsLinear = linear;
             m_BillboardOrder.Clear();
-            foreach (var (_, index) in m_Billboards) m_BillboardOrder.Add(index);
+            for (int i = 0; i < billboards.Length; i++) m_BillboardOrder.Add((int)billboards[i].TreeIndex);
             return false;
         }
 
         /// <summary>Writes the billboards into the mesh's channel arrays, kept at a capacity
         /// (streamed: only the billboards' share is uploaded), with bounds that hold every
         /// billboard however it turns.</summary>
-        void FillBillboardMesh()
+        void FillBillboardMesh(ReadOnlySpan<NativeTerrainLegacyBillboard> billboards)
         {
             var mesh = m_BillboardMesh;
-            int vertices = m_Billboards.Count * 4, indices = m_Billboards.Count * 6;
+            int vertices = billboards.Length * 4, indices = billboards.Length * 6;
             int length = Mesh.StreamCapacity(mesh.m_Vertices?.Length ?? 0, vertices);
             if (mesh.m_Vertices == null || mesh.m_Vertices.Length != length)
             {
@@ -502,27 +509,29 @@ namespace UnityEngine
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             Vector3 min = Vector3.positiveInfinity, max = Vector3.negativeInfinity;
             int v = 0, k = 0;
-            foreach (var (_, index) in m_Billboards)
+            for (int i = 0; i < billboards.Length; i++)
             {
-                var part = m_Trees[index];
-                var tree = part.Legacy;
-                var p = tree.Prototype;
-                float sx = p.Scale.x * tree.WidthScale, sy = p.Scale.y * tree.HeightScale;
+                ref readonly var bb = ref billboards[i];
+                var part = m_TreeParts[(int)bb.PartIndex];
+                var p = part.Legacy;
+                ref readonly var inst = ref m_TreeInstances[(int)bb.TreeIndex];
+                float sx = p.Scale.x * inst.widthScale, sy = p.Scale.y * inst.heightScale;
                 float larger = Mathf.Max(p.Width, p.Height);
                 float pad = (larger - p.Height) * 0.5f;
                 float halfWidth = p.Width * sx * 0.5f;
                 float bottom = -((p.Height - p.Top) + pad) * sy, top = (p.Top + pad) * sy;
                 float radius = sx * larger * 0.5f;
-                Color32 color = tree.Color;
+                Color32 color = Tinted(inst.color, inst.lightmapColor);
                 if (linear)
                 {
                     var c = ((Color)color).linear;
                     color = new Color32((byte)(Mathf.Clamp01(c.r) * 255f + 0.5f), (byte)(Mathf.Clamp01(c.g) * 255f + 0.5f), (byte)(Mathf.Clamp01(c.b) * 255f + 0.5f), color.a);
                 }
+                var worldPos = bb.WorldPos;
                 for (int corner = 0; corner < 4; corner++)
                 {
                     bool right = (corner & 1) != 0, upper = corner >= 2;
-                    positions[v + corner] = part.Position;
+                    positions[v + corner] = worldPos;
                     colors[v + corner] = color;
                     uv[v + corner] = new Vector4(right ? p.CellX + p.CellWidth : p.CellX, upper ? radius : -radius, 0f, 0f);
                     offsets[v + corner] = new Vector4(right ? halfWidth : -halfWidth, upper ? top : bottom, 0f, 0f);
@@ -537,8 +546,8 @@ namespace UnityEngine
                 // However it turns, the quad stays within its width (across and the push towards
                 // the camera) plus its largest height offset of its place.
                 float reach = 2f * Mathf.Abs(halfWidth) + Mathf.Max(Mathf.Max(Mathf.Abs(bottom), Mathf.Abs(top)), Mathf.Abs(radius));
-                min = Vector3.Min(min, part.Position - new Vector3(reach, reach, reach));
-                max = Vector3.Max(max, part.Position + new Vector3(reach, reach, reach));
+                min = Vector3.Min(min, worldPos - new Vector3(reach, reach, reach));
+                max = Vector3.Max(max, worldPos + new Vector3(reach, reach, reach));
                 v += 4;
                 k += 6;
             }
@@ -560,8 +569,6 @@ namespace UnityEngine
             m_BillboardMaterial = null;
             if (m_BillboardMesh != null) DestroyImmediate(m_BillboardMesh);
             m_BillboardMesh = null;
-            m_BillboardRenderer?.OnEngineDestroy();
-            m_BillboardRenderer = null;
             m_BillboardOrder.Clear();
             m_AtlasPitch = m_AtlasYaw = float.NaN;
         }

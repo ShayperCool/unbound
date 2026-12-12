@@ -1,11 +1,216 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using Unbound.Runtime;
+using UnityEngine.Rendering;
 using Xunit;
 
 namespace UnityEngine.Tests
 {
     /// <summary>The numbers legacy trees and their billboards are drawn with
-    /// (tests/projects/treebillboards).</summary>
+    /// (tests/projects/treebillboards), plus native terrain tree SoA instancing tests.</summary>
     public class TerrainTreeBillboardTests
     {
+        [Fact]
+        public void NativeTerrainTreeStructSizesMatchRustAbi()
+        {
+            Assert.True(RenderWorldNative.HasTerrainTrees);
+            Assert.Equal(200, Unsafe.SizeOf<NativeTerrainTreePartDesc>());
+            Assert.Equal(28, Unsafe.SizeOf<NativeTerrainTreeInstance>());
+            Assert.Equal(56, Unsafe.SizeOf<NativeTerrainTreeCullParams>());
+            Assert.Equal(108, Unsafe.SizeOf<NativeTerrainTreeVisibleDraw>());
+            Assert.Equal(24, Unsafe.SizeOf<NativeTerrainLegacyBillboard>());
+            Assert.Equal(16, Unsafe.SizeOf<NativeTerrainTreeCullCounts>());
+        }
+
+        [Fact]
+        public void NativeTerrainTreesCreateZeroTreeRendererComponentsAndCullBatchAndSyncMutations()
+        {
+            var shader = Shader.Create("Tests/NativeTerrainTree", 2000);
+            var matA = new Material(shader) { name = "TreeMatA" };
+            var matB = new Material(shader) { name = "TreeMatB" };
+            var matLod1 = new Material(shader) { name = "TreeMatLod1" };
+            var meshA = new Mesh
+            {
+                vertices = new[] { new Vector3(-0.5f, 0f, 0f), new Vector3(0.5f, 0f, 0f), new Vector3(0f, 2f, 0f) },
+                triangles = new[] { 0, 1, 2 },
+            };
+            meshA.RecalculateBounds();
+            var meshB = new Mesh
+            {
+                vertices = new[] { new Vector3(-1f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 3f, 0f) },
+                triangles = new[] { 0, 1, 2 },
+            };
+            meshB.RecalculateBounds();
+
+            var prefabA = new GameObject("TreePrefabA") { IsPersistentAsset = true };
+            prefabA.AddComponent<MeshFilter>().sharedMesh = meshA;
+            var mrA = prefabA.AddComponent<MeshRenderer>();
+            mrA.sharedMaterials = new[] { matA };
+            mrA.shadowCastingMode = ShadowCastingMode.Off;
+
+            var prefabB = new GameObject("TreePrefabB") { IsPersistentAsset = true };
+            var lodGroup = prefabB.AddComponent<LODGroup>();
+            var lod0Go = new GameObject("Lod0") { IsPersistentAsset = true };
+            lod0Go.transform.SetParent(prefabB.transform, false);
+            lod0Go.AddComponent<MeshFilter>().sharedMesh = meshB;
+            var mrB0 = lod0Go.AddComponent<MeshRenderer>();
+            mrB0.sharedMaterials = new[] { matB };
+            mrB0.shadowCastingMode = ShadowCastingMode.On;
+
+            var lod1Go = new GameObject("Lod1") { IsPersistentAsset = true };
+            lod1Go.transform.SetParent(prefabB.transform, false);
+            lod1Go.AddComponent<MeshFilter>().sharedMesh = meshA;
+            var mrB1 = lod1Go.AddComponent<MeshRenderer>();
+            mrB1.sharedMaterials = new[] { matLod1 };
+            lodGroup.size = 4f;
+            lodGroup.localReferencePoint = new Vector3(0f, 1.5f, 0f);
+            lodGroup.m_LODs = new[]
+            {
+                new LOD(0.2f, new Renderer[] { mrB0 }),
+                new LOD(0.01f, new Renderer[] { mrB1 }),
+            };
+
+            var data = new TerrainData
+            {
+                heightmapResolution = 33,
+                size = new Vector3(1000f, 50f, 1000f),
+                treePrototypes = new[]
+                {
+                    new TreePrototype { prefab = prefabA },
+                    new TreePrototype { prefab = prefabB },
+                },
+            };
+
+            // Populate 3,000 interleaved trees across both prototypes (20 near LOD0, 20 mid LOD1, 2960 far/culled).
+            var instances = new TreeInstance[3000];
+            for (int i = 0; i < instances.Length; i++)
+            {
+                float x = i < 40 ? 0.005f + (i % 10) * 0.0005f : 0.25f + (i % 700) * 0.001f;
+                float z = i < 20 ? 0.005f : (i < 40 ? 0.045f : 0.25f + (i / 700) * 0.1f);
+                instances[i] = new TreeInstance
+                {
+                    position = new Vector3(x, 0f, z),
+                    widthScale = 1f,
+                    heightScale = 1f,
+                    rotation = (i % 8) * 0.25f,
+                    color = Color.white,
+                    lightmapColor = Color.white,
+                    prototypeIndex = i & 1, // interleaved 0, 1, 0, 1...
+                };
+            }
+            data.SetTreeInstances(instances, false);
+
+            var terrainGo = Terrain.CreateTerrainGameObject(data);
+            terrainGo.layer = 7;
+            var terrain = terrainGo.GetComponent<Terrain>();
+            terrain.treeDistance = 60f;
+            var camGo = new GameObject("TreeTestCam");
+            var cam = camGo.AddComponent<Camera>();
+            cam.fieldOfView = 90f;
+            camGo.transform.position = new Vector3(5f, 2f, 0f);
+
+            try
+            {
+                var tr = terrain.Renderer;
+                tr.renderingLayerMask = 1u << 3;
+                var draws = new List<FrameBuilder.DrawItem>(64);
+                var ctx = new FrameBuilder.CameraContext
+                {
+                    Camera = cam,
+                    Position = camGo.transform.position,
+                    Forward = Vector3.forward,
+                };
+
+                tr.CollectTrees(terrain, data, ctx, draws);
+
+                // 1. ZERO per-tree TreeRenderer components created on the terrain GameObject.
+                Assert.Empty(terrainGo.GetComponents<TreeRenderer>());
+                Assert.Equal(40, draws.Count);
+
+                // 2. Prototype-batched order: all 20 proto A draws first, then 20 proto B draws (10 LOD0 + 10 LOD1).
+                int countA = 0, countB0 = 0, countB1 = 0;
+                int phase = 0;
+                for (int i = 0; i < draws.Count; i++)
+                {
+                    var d = draws[i];
+                    Assert.Null(d.Renderer);
+                    Assert.Equal(7, d.Layer);
+                    Assert.Equal(1u << 3, d.RenderingLayerMask);
+                    if (ReferenceEquals(d.Material, matA))
+                    {
+                        Assert.Equal(0, phase);
+                        Assert.Equal(ShadowCastingMode.Off, d.Lighting.Cast);
+                        countA++;
+                    }
+                    else if (ReferenceEquals(d.Material, matB))
+                    {
+                        Assert.True(phase <= 1);
+                        phase = 1;
+                        Assert.Equal(ShadowCastingMode.On, d.Lighting.Cast);
+                        countB0++;
+                    }
+                    else if (ReferenceEquals(d.Material, matLod1))
+                    {
+                        Assert.True(phase <= 2);
+                        phase = 2;
+                        countB1++;
+                    }
+                    else
+                    {
+                        Assert.Fail($"Unexpected material {d.Material?.name}");
+                    }
+                }
+                Assert.Equal(20, countA);
+                Assert.Equal(10, countB0);
+                Assert.Equal(10, countB1);
+
+                // 3. Steady-state CollectTrees allocates 0 bytes!
+                draws.Clear();
+                tr.CollectTrees(terrain, data, ctx, draws);
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int k = 0; k < 5; k++)
+                {
+                    draws.Clear();
+                    tr.CollectTrees(terrain, data, ctx, draws);
+                }
+                long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(0L, allocAfter - allocBefore);
+
+                // 4. Mutating TerrainData.treeInstances automatically syncs the native store.
+                data.treeInstances = new[]
+                {
+                    new TreeInstance
+                    {
+                        position = new Vector3(0.005f, 0f, 0.005f),
+                        widthScale = 1f,
+                        heightScale = 1f,
+                        rotation = 0f,
+                        color = Color.white,
+                        lightmapColor = Color.white,
+                        prototypeIndex = 0,
+                    },
+                };
+                draws.Clear();
+                tr.CollectTrees(terrain, data, ctx, draws);
+                Assert.Single(draws);
+                Assert.Same(matA, draws[0].Material);
+            }
+            finally
+            {
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(terrainGo);
+                Object.DestroyImmediate(data);
+                Object.DestroyImmediate(prefabA);
+                Object.DestroyImmediate(prefabB);
+                Object.DestroyImmediate(meshA);
+                Object.DestroyImmediate(meshB);
+                Object.DestroyImmediate(matA);
+                Object.DestroyImmediate(matB);
+                Object.DestroyImmediate(matLod1);
+                Object.DestroyImmediate(shader);
+            }
+        }
         [Fact]
         public void TheAtlasTakesTheNearestPowerOfTwo()
         {
