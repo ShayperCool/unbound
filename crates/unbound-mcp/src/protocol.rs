@@ -1,6 +1,10 @@
 use crate::{
+    facade::{
+        META_TOOL_CALL, META_TOOL_SEARCH, McpToolsMode, is_domain_tool, is_registered_tool,
+        resolve_domain_call, search_tools, tools_for_mode, translate_batch_execute_arguments,
+    },
     state::{ConsoleLevel, SessionPhase, SharedState},
-    tools::{DEFAULT_COMMAND_TIMEOUT_MS, all_tools, is_immediate_tool, is_known_tool},
+    tools::{DEFAULT_COMMAND_TIMEOUT_MS, is_immediate_tool},
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -199,6 +203,7 @@ impl McpCommand {
 pub struct Router {
     shared: Arc<SharedState>,
     cmd_tx: Sender<McpCommand>,
+    tools_mode: McpToolsMode,
     initialize_seen: AtomicBool,
     initialized: AtomicBool,
     cancelled_notifications: AtomicU64,
@@ -206,13 +211,26 @@ pub struct Router {
 
 impl Router {
     pub fn new(shared: Arc<SharedState>, cmd_tx: Sender<McpCommand>) -> Self {
+        Self::with_tools_mode(shared, cmd_tx, McpToolsMode::Compact)
+    }
+
+    pub fn with_tools_mode(
+        shared: Arc<SharedState>,
+        cmd_tx: Sender<McpCommand>,
+        tools_mode: McpToolsMode,
+    ) -> Self {
         Self {
             shared,
             cmd_tx,
+            tools_mode,
             initialize_seen: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             cancelled_notifications: AtomicU64::new(0),
         }
+    }
+
+    pub fn tools_mode(&self) -> McpToolsMode {
+        self.tools_mode
     }
 
     pub fn shared(&self) -> &Arc<SharedState> {
@@ -332,7 +350,10 @@ impl Router {
                 Some(JsonRpcResponse::ok(id, json!({})))
             }
             "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
-            "tools/list" => Some(JsonRpcResponse::ok(id, json!({ "tools": all_tools() }))),
+            "tools/list" => Some(JsonRpcResponse::ok(
+                id,
+                json!({ "tools": tools_for_mode(self.tools_mode) }),
+            )),
             "tools/call" => Some(self.handle_tools_call(id, req.params)),
             "resources/list" => Some(self.handle_resources_list(id)),
             "resources/read" => Some(self.handle_resources_read(id, req.params)),
@@ -415,7 +436,7 @@ impl Router {
             );
         };
 
-        if !is_known_tool(name) {
+        if !is_registered_tool(name) {
             return JsonRpcResponse::err(id, INVALID_PARAMS, format!("Unknown tool: {name}"), None);
         }
 
@@ -424,13 +445,135 @@ impl Router {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let output = if is_immediate_tool(name) {
-            self.dispatch_immediate_tool(name, &arguments)
-        } else {
-            self.dispatch_main_thread_tool(name, arguments)
-        };
+        let output = self.dispatch_tool(name, arguments);
 
         JsonRpcResponse::ok(id, output.to_mcp_result())
+    }
+
+    fn dispatch_tool(&self, name: &str, arguments: Value) -> ToolOutput {
+        if name == META_TOOL_SEARCH {
+            return match search_tools(&arguments) {
+                Ok(v) => ToolOutput::Json(v),
+                Err(msg) => ToolOutput::error("invalid_argument", msg, self.shared.phase()),
+            };
+        }
+        if name == META_TOOL_CALL {
+            return self.dispatch_meta_tool_call(arguments);
+        }
+        self.dispatch_resolved_tool(name, arguments)
+    }
+
+    fn dispatch_meta_tool_call(&self, arguments: Value) -> ToolOutput {
+        let phase = self.shared.phase();
+        let Some(obj) = arguments.as_object() else {
+            return ToolOutput::error(
+                "invalid_argument",
+                "tool_call requires a JSON object arguments payload",
+                phase,
+            );
+        };
+
+        let unexpected: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "name" | "arguments"))
+            .collect();
+        if !unexpected.is_empty() {
+            return ToolOutput::error(
+                "invalid_argument",
+                format!(
+                    "Unknown parameter(s) [{}] for 'tool_call'; pass target tool parameters inside 'arguments'.",
+                    unexpected.join(", ")
+                ),
+                phase,
+            );
+        }
+
+        let Some(target_name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolOutput::error(
+                "invalid_argument",
+                "tool_call requires a non-empty string 'name'",
+                phase,
+            );
+        };
+
+        if target_name == META_TOOL_CALL {
+            return ToolOutput::error(
+                "recursive_tool_call",
+                "Recursive 'tool_call' invocations are not allowed.",
+                phase,
+            );
+        }
+
+        if !is_registered_tool(target_name) {
+            return ToolOutput::error(
+                "unknown_tool",
+                format!(
+                    "Unknown tool: {target_name}. Use 'tool_search' to discover available tools."
+                ),
+                phase,
+            );
+        }
+
+        let target_args = match obj.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(Value::Object(map)) => Value::Object(map.clone()),
+            Some(_) => {
+                return ToolOutput::error(
+                    "invalid_argument",
+                    "Parameter 'arguments' for 'tool_call' must be a JSON object.",
+                    phase,
+                );
+            }
+        };
+
+        if target_name == META_TOOL_SEARCH {
+            return match search_tools(&target_args) {
+                Ok(v) => ToolOutput::Json(v),
+                Err(msg) => ToolOutput::error("invalid_argument", msg, self.shared.phase()),
+            };
+        }
+
+        self.dispatch_resolved_tool(target_name, target_args)
+    }
+
+    fn dispatch_resolved_tool(&self, name: &str, arguments: Value) -> ToolOutput {
+        let (resolved_name, resolved_args) = if is_domain_tool(name) {
+            match resolve_domain_call(name, arguments) {
+                Ok((target, forwarded)) => (target, forwarded),
+                Err(msg) => {
+                    return ToolOutput::error("invalid_argument", msg, self.shared.phase());
+                }
+            }
+        } else {
+            (name, arguments)
+        };
+
+        if resolved_name == "batch_execute" {
+            let translated = match translate_batch_execute_arguments(resolved_args) {
+                Ok(v) => v,
+                Err(err) => {
+                    return ToolOutput::Error {
+                        code: err.code.to_string(),
+                        message: err.message,
+                        stack_trace: None,
+                        phase: self.shared.phase().as_str().to_string(),
+                        details: Some(json!({ "index": err.index, "tool": err.tool })),
+                    };
+                }
+            };
+            return self.dispatch_main_thread_tool("batch_execute", translated);
+        }
+
+        if is_immediate_tool(resolved_name) {
+            self.dispatch_immediate_tool(resolved_name, &resolved_args)
+        } else {
+            self.dispatch_main_thread_tool(resolved_name, resolved_args)
+        }
     }
 
     fn dispatch_immediate_tool(&self, name: &str, arguments: &Value) -> ToolOutput {
@@ -976,5 +1119,212 @@ mod tests {
                 .unwrap()
                 .contains("Main")
         );
+    }
+
+    #[test]
+    fn compact_and_full_tools_list_modes() {
+        let (_shared, compact_router, _rx) = test_router();
+        assert_eq!(compact_router.tools_mode(), McpToolsMode::Compact);
+
+        let compact_raw = compact_router
+            .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let compact_val: Value = serde_json::from_str(&compact_raw).unwrap();
+        let compact_tools_arr = compact_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(compact_tools_arr.len(), 17);
+        assert!(compact_tools_arr.len() <= 18);
+        assert!(
+            compact_raw.len() <= 14_336,
+            "compact tools/list JSON-RPC response must be <= 14 KB, got {} bytes",
+            compact_raw.len()
+        );
+        let compact_names: Vec<&str> = compact_tools_arr
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(compact_names.contains(&"tool_search"));
+        assert!(compact_names.contains(&"tool_call"));
+        assert!(compact_names.contains(&"session_status"));
+        assert!(compact_names.contains(&"batch_execute"));
+        assert!(!compact_names.contains(&"navmesh_bake"));
+        assert!(!compact_names.contains(&"terrain_create"));
+
+        let shared_full = Arc::new(SharedState::new());
+        let (tx_full, _rx_full) = mpsc::channel();
+        let full_router = Router::with_tools_mode(shared_full, tx_full, McpToolsMode::Full);
+        assert_eq!(full_router.tools_mode(), McpToolsMode::Full);
+        let full_raw = full_router
+            .handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .unwrap();
+        let full_val: Value = serde_json::from_str(&full_raw).unwrap();
+        let full_tools_arr = full_val["result"]["tools"].as_array().unwrap();
+        assert!(full_tools_arr.len() >= 148 + 11 + 2);
+        assert!(
+            full_raw.len() as f64 / compact_raw.len() as f64 >= 8.0,
+            "expected >8x reduction: compact={} bytes, full={} bytes",
+            compact_raw.len(),
+            full_raw.len()
+        );
+    }
+
+    #[test]
+    fn tool_search_and_tool_call_and_domain_facades_dispatch_cleanly() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Compiling);
+
+        // tool_search works immediately even while compiling.
+        let dir_raw = router
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool_search","arguments":{}}}"#,
+            )
+            .unwrap();
+        let dir_val: Value = serde_json::from_str(&dir_raw).unwrap();
+        assert_eq!(dir_val["result"]["isError"], false);
+        let dir_payload: Value =
+            serde_json::from_str(dir_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dir_payload["mode"], "directory");
+        assert_eq!(dir_payload["totalUnderlyingTools"], 148);
+
+        let search_raw = router
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tool_search","arguments":{"query":"navmesh"}}}"#,
+            )
+            .unwrap();
+        let search_val: Value = serde_json::from_str(&search_raw).unwrap();
+        assert_eq!(search_val["result"]["isError"], false);
+        let search_payload: Value =
+            serde_json::from_str(search_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(search_payload["tools"][0]["name"], "navmesh");
+
+        // tool_call to immediate tool works even while compiling.
+        let status_raw = router
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":"session_status"}}}"#,
+            )
+            .unwrap();
+        let status_val: Value = serde_json::from_str(&status_raw).unwrap();
+        assert_eq!(status_val["result"]["isError"], false);
+        let status_payload: Value =
+            serde_json::from_str(status_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(status_payload["phase"], "compiling");
+
+        // Recursive tool_call must be rejected cleanly.
+        let rec_raw = router
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":"tool_call","arguments":{"name":"session_status"}}}}"#,
+            )
+            .unwrap();
+        let rec_val: Value = serde_json::from_str(&rec_raw).unwrap();
+        assert_eq!(rec_val["result"]["isError"], true);
+        let rec_payload: Value =
+            serde_json::from_str(rec_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(rec_payload["code"], "recursive_tool_call");
+
+        // Unknown tool via tool_call returns structured tool error; unknown direct tool returns INVALID_PARAMS.
+        let unk_via_meta: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":"nonexistent_xyz"}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unk_via_meta["result"]["isError"], true);
+        let unk_payload: Value = serde_json::from_str(
+            unk_via_meta["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unk_payload["code"], "unknown_tool");
+
+        let unk_direct: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nonexistent_xyz"}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unk_direct["error"]["code"], INVALID_PARAMS);
+
+        // Switch to Edit phase and verify main-thread dispatch for:
+        // 1) tool_call -> domain tool
+        // 2) direct domain tool
+        // 3) direct non-eager underlying tool
+        // 4) batch_execute with mixed domain + underlying tools
+        shared.set_phase(SessionPhase::Edit);
+
+        let worker = thread::spawn(move || {
+            let cmd1 = rx.recv().unwrap();
+            assert_eq!(cmd1.tool, "navmesh_bake");
+            assert_eq!(cmd1.arguments["agentRadius"], 0.6);
+            cmd1.send_result(ToolOutput::Json(json!({ "baked": true })));
+
+            let cmd2 = rx.recv().unwrap();
+            assert_eq!(cmd2.tool, "tags_layers_get");
+            cmd2.send_result(ToolOutput::Json(json!({ "tags": ["Untagged"] })));
+
+            let cmd3 = rx.recv().unwrap();
+            assert_eq!(cmd3.tool, "terrain_create");
+            assert_eq!(cmd3.arguments["name"], "Hills");
+            cmd3.send_result(ToolOutput::Json(json!({ "name": "Hills" })));
+
+            let cmd4 = rx.recv().unwrap();
+            assert_eq!(cmd4.tool, "batch_execute");
+            let ops = cmd4.arguments["operations"].as_array().unwrap();
+            assert_eq!(ops.len(), 2);
+            assert_eq!(ops[0]["tool"], "material_create");
+            assert_eq!(ops[0]["arguments"]["path"], "Assets/M.mat");
+            assert_eq!(ops[1]["tool"], "prefab_create");
+            assert_eq!(ops[1]["arguments"]["targetId"], "$0.id");
+            cmd4.send_result(ToolOutput::Json(json!({ "succeeded": 2, "failed": 0 })));
+        });
+
+        let r1: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":"navmesh","arguments":{"action":"bake","params":{"agentRadius":0.6}}}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1["result"]["isError"], false);
+
+        let r2: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"settings","arguments":{"domain":"tags_layers","action":"get"}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r2["result"]["isError"], false);
+
+        let r3: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"terrain_create","arguments":{"name":"Hills"}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r3["result"]["isError"], false);
+
+        let r4: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"batch_execute","arguments":{"operations":[{"tool":"material","arguments":{"action":"create","params":{"path":"Assets/M.mat"}}},{"tool":"prefab","arguments":{"action":"create","params":{"targetId":"$0.id"}}}]}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r4["result"]["isError"], false);
+
+        worker.join().unwrap();
     }
 }

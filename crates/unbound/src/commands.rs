@@ -1954,6 +1954,7 @@ pub struct EditArgs {
     pub mcp_stdio: bool,
     pub mcp_http: Option<String>,
     pub mcp_auth_token: Option<String>,
+    pub mcp_tools: Option<String>,
     pub watch: bool,
     pub fixed_fps: Option<f64>,
     pub player_prefs: Option<PathBuf>,
@@ -2027,6 +2028,11 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         None => None,
     };
 
+    let mcp_tools_env = std::env::var("UNBOUND_MCP_TOOLS").ok();
+    let mcp_tools_mode =
+        unbound_mcp::McpToolsMode::resolve(edit.mcp_tools.as_deref(), mcp_tools_env.as_deref())
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+
     let project = open_in_editor(args)?;
     crate::editor_launch::install(&project.install.editor_executable());
 
@@ -2072,6 +2078,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         }),
         initial_snapshot,
         shutdown_on_stdio_eof: Some(edit.mcp_stdio && http_addr.is_none() && edit.headless),
+        tools_mode: mcp_tools_mode,
     };
     let mcp = unbound_mcp::McpServer::start_with_stdio_file(mcp_config, stdio_out)?;
     if let Some(url) = mcp.http_url() {

@@ -860,7 +860,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
             &[],
         ),
         // ── Section 4: GameObjects, Transforms, Components, Properties & Undo (16) ─────────
-        main_tool(
+        main_tool_with_defs(
             "gameobject_create",
             "Creates an empty or primitive GameObject with optional parent, scene, transform, active state, tag, and layer.",
             json!({
@@ -872,19 +872,23 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 },
                 "parentId": { "type": "string", "description": "Optional parent GameObject handle." },
                 "scene": { "type": "string", "description": "Optional destination scene when parentId is omitted." },
-                "position": vec3_schema(),
-                "localPosition": vec3_schema(),
-                "rotation": quat_schema(),
-                "localRotation": quat_schema(),
-                "eulerAngles": vec3_schema(),
-                "localEulerAngles": vec3_schema(),
-                "localScale": vec3_schema(),
+                "position": { "$ref": "#/$defs/vec3" },
+                "localPosition": { "$ref": "#/$defs/vec3" },
+                "rotation": { "$ref": "#/$defs/quat" },
+                "localRotation": { "$ref": "#/$defs/quat" },
+                "eulerAngles": { "$ref": "#/$defs/vec3" },
+                "localEulerAngles": { "$ref": "#/$defs/vec3" },
+                "localScale": { "$ref": "#/$defs/vec3" },
                 "active": { "type": "boolean" },
                 "tag": { "type": "string" },
                 "layer": layer_schema(),
                 "undoGroupName": { "type": "string" }
             }),
             &[],
+            json!({
+                "vec3": vec3_schema(),
+                "quat": quat_schema()
+            }),
         ),
         main_tool(
             "gameobject_duplicate",

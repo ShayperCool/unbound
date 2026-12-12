@@ -1,3 +1,4 @@
+pub mod facade;
 pub mod http;
 pub mod nunit;
 pub mod protocol;
@@ -5,6 +6,11 @@ pub mod state;
 pub mod stdio;
 pub mod tools;
 
+pub use facade::{
+    EAGER_CORE_TOOL_NAMES, META_TOOL_CALL, META_TOOL_SEARCH, McpToolsMode, compact_tools,
+    domain_tools, full_tools, is_domain_tool, is_meta_tool, is_registered_tool, meta_tools,
+    resolve_domain_call, search_tools, tools_for_mode,
+};
 pub use http::HttpServer;
 pub use nunit::{TestCaseResult, TestRunReport, parse_nunit_xml};
 pub use protocol::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpCommand, Router, ToolOutput};
@@ -39,6 +45,9 @@ pub struct McpConfig {
     pub initial_snapshot: StatusSnapshot,
     /// When `None`, defaults to shutting down on stdio EOF if HTTP is not enabled.
     pub shutdown_on_stdio_eof: Option<bool>,
+    /// Controls whether `tools/list` exposes the compact Progressive Discovery facade (default)
+    /// or the full tool catalog.
+    pub tools_mode: McpToolsMode,
 }
 
 impl McpConfig {
@@ -79,7 +88,11 @@ impl McpServer {
     pub fn start_with_stdio_file(config: McpConfig, stdio_out: Option<File>) -> Result<Self> {
         let shared = Arc::new(SharedState::with_snapshot(config.initial_snapshot));
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let router = Arc::new(Router::new(Arc::clone(&shared), cmd_tx));
+        let router = Arc::new(Router::with_tools_mode(
+            Arc::clone(&shared),
+            cmd_tx,
+            config.tools_mode,
+        ));
 
         let mut http_server = None;
         let mut http_addr = None;

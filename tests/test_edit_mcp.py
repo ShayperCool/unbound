@@ -592,15 +592,44 @@ def check_no_project_pollution(project_dir: Path) -> None:
         )
 
 
-def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None) -> None:
-    temp_root = Path(tempfile.mkdtemp(prefix="unbound-edit-e2e-"))
+def run_compact_mode_e2e(unbound_bin: Path) -> int:
+    """Tests default `compact` MCP Progressive Discovery mode (<=18 tools, <=14 KB,
+    tool_search, tool_call, domain-consolidated facades, and batch_execute translation)."""
+    temp_root = Path(tempfile.mkdtemp(prefix="unbound-edit-compact-e2e-"))
     project_dir = temp_root / "TestProject"
-    scratch_out = temp_root / "out"
-    scratch_out.mkdir(parents=True)
     proc: subprocess.Popen[bytes] | None = None
     try:
         create_test_project(project_dir)
-        print(f"[1/10] Launching `unbound edit --headless --mcp-stdio --mcp-http 127.0.0.1:0` on {project_dir}")
+        print(f"[0/10] Launching default compact mode `unbound edit --headless --mcp-stdio --mcp-http 127.0.0.1:0` on {project_dir}")
+
+        # Invalid --mcp-tools and invalid UNBOUND_MCP_TOOLS must fail fast with a clear error.
+        bad_mode = subprocess.run(
+            [str(unbound_bin), "edit", "-p", str(project_dir), "--headless", "--mcp-tools=bogus"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert bad_mode.returncode != 0, "Expected non-zero exit for --mcp-tools=bogus"
+        assert "compact" in bad_mode.stderr and "full" in bad_mode.stderr, (
+            f"Expected clear error listing compact/full, got: {bad_mode.stderr!r}"
+        )
+
+        bad_env = os.environ.copy()
+        bad_env["UNBOUND_MCP_TOOLS"] = "bogus"
+        bad_env_run = subprocess.run(
+            [str(unbound_bin), "edit", "-p", str(project_dir), "--headless"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=bad_env,
+        )
+        assert bad_env_run.returncode != 0, "Expected non-zero exit for UNBOUND_MCP_TOOLS=bogus"
+        assert "UNBOUND_MCP_TOOLS" in bad_env_run.stderr and "compact" in bad_env_run.stderr, (
+            f"Expected clear UNBOUND_MCP_TOOLS error, got: {bad_env_run.stderr!r}"
+        )
+
+        env = os.environ.copy()
+        env.pop("UNBOUND_MCP_TOOLS", None)
         cmd = [
             str(unbound_bin),
             "edit",
@@ -612,6 +641,236 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
             "--mcp-stdio",
             "--mcp-http",
             "127.0.0.1:0",
+            "--no-watch",
+            "--fixed-fps",
+            "60",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        client = McpStdioClient(proc)
+
+        init = client.request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "e2e-compact", "version": "1.0"},
+            },
+        )
+        assert init["serverInfo"]["name"] == "unbound-edit"
+        client.notify("notifications/initialized")
+        assert client.request("ping") == {}
+
+        # Verify default compact `tools/list` size and contents.
+        tools_list = client.request("tools/list")
+        compact_bytes = len(json.dumps(tools_list, separators=(",", ":")).encode("utf-8"))
+        compact_names = [t["name"] for t in tools_list["tools"]]
+        compact_set = set(compact_names)
+        assert len(compact_names) == 17, f"Expected 17 compact tools, got {len(compact_names)}: {compact_names}"
+        assert len(compact_names) <= 18
+        assert compact_bytes <= 14_336, f"Compact tools/list too large: {compact_bytes} bytes (> 14 KB)"
+        for eager_tool in (
+            "session_status",
+            "scene_hierarchy",
+            "scene_open",
+            "scene_save",
+            "gameobject_create",
+            "gameobject_modify",
+            "property_get",
+            "property_set",
+            "screenshot",
+            "play_enter",
+            "play_stop",
+            "console_read",
+            "scripts_compile",
+            "undo_redo",
+            "batch_execute",
+            "tool_search",
+            "tool_call",
+        ):
+            assert eager_tool in compact_set, f"Missing eager tool '{eager_tool}' in compact tools/list"
+        for deferred_tool in ("navmesh_bake", "terrain_create", "prefab_create", "material_create"):
+            assert deferred_tool not in compact_set, f"Deferred tool '{deferred_tool}' must not be eagerly listed in compact mode"
+        print(f"      Compact tools/list verified: {len(compact_names)} tools, {compact_bytes} bytes.")
+
+        # Verify HTTP transport exposes the exact same compact tools/list.
+        http_url, session_file = client.wait_for_http_session(timeout=60.0)
+        sf_data = json.loads(session_file.read_text(encoding="utf-8"))
+        http_token = sf_data["authToken"]
+        http_init, sid = http_jsonrpc(
+            http_url,
+            "initialize",
+            {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "http-compact", "version": "1"}},
+            req_id=1,
+            auth_token=http_token,
+        )
+        assert http_init["result"]["serverInfo"]["name"] == "unbound-edit"
+        http_list, _ = http_jsonrpc(http_url, "tools/list", req_id=2, session_id=sid, auth_token=http_token)
+        http_names = [t["name"] for t in http_list["result"]["tools"]]
+        assert http_names == compact_names, "HTTP and stdio tools/list must match in compact mode"
+
+        # Verify tool_search directory & keyword search (works immediately, even during Starting).
+        directory = client.call_tool("tool_search", {})
+        assert directory["mode"] == "directory"
+        assert directory["totalUnderlyingTools"] == 148
+        assert directory["totalDomainTools"] == 11
+        domain_ids = {d["domain"] for d in directory["domains"]}
+        for d in ("settings", "prefab", "navmesh", "terrain", "material", "asset", "physics", "audio", "animator", "sprite_2d", "scriptable_object"):
+            assert d in domain_ids, f"Missing domain '{d}' from tool_search directory"
+
+        nav_search = client.call_tool("tool_search", {"query": "navmesh"})
+        assert nav_search["mode"] == "search"
+        nav_names = [t["name"] for t in nav_search["tools"]]
+        assert nav_names[0] == "navmesh", f"Expected 'navmesh' facade first, got {nav_names}"
+        assert "navmesh_bake" in nav_names
+        assert "inputSchema" in nav_search["tools"][0]
+
+        terrain_search = client.call_tool("tool_search", {"query": "terrain"})
+        terrain_names = [t["name"] for t in terrain_search["tools"]]
+        assert terrain_names[0] == "terrain", f"Expected 'terrain' facade first, got {terrain_names}"
+        assert "terrain_create" in terrain_names
+
+        # Wait for Edit phase using `tool_call` on `session_status`.
+        deadline = time.time() + 90.0
+        status = None
+        while time.time() < deadline:
+            status = client.call_tool("tool_call", {"name": "session_status"})
+            if status.get("phase") == "edit":
+                break
+            time.sleep(0.2)
+        assert status and status.get("phase") == "edit", f"Did not reach Edit phase: {status}"
+
+        # Verify tool_call recursion guard and unknown-tool error.
+        rec_err = client.call_tool(
+            "tool_call",
+            {"name": "tool_call", "arguments": {"name": "session_status"}},
+            expect_error=True,
+        )
+        assert rec_err["code"] == "recursive_tool_call"
+        unk_err = client.call_tool(
+            "tool_call",
+            {"name": "totally_unknown_tool"},
+            expect_error=True,
+        )
+        assert unk_err["code"] == "unknown_tool"
+
+        # Verify domain-consolidated facades via BOTH `tool_call` and direct `tools/call`.
+        tags_via_tc = client.call_tool(
+            "tool_call",
+            {"name": "settings", "arguments": {"domain": "tags_layers", "action": "get"}},
+        )
+        assert "tags" in tags_via_tc
+        phys_direct = client.call_tool(
+            "settings",
+            {"domain": "physics", "action": "get", "params": {"mode": "both"}},
+        )
+        assert "gravity" in phys_direct["physics3d"] and "gravity" in phys_direct["physics2d"]
+
+        nav_settings = client.call_tool(
+            "tool_call",
+            {"name": "navmesh", "arguments": {"action": "settings_get"}},
+        )
+        assert len(nav_settings["agents"]) >= 1
+        nav_bad = client.call_tool("navmesh", {"action": "not_an_action"}, expect_error=True)
+        assert nav_bad["code"] == "invalid_argument"
+        assert "bake" in nav_bad["message"]
+
+        shaders = client.call_tool("tool_call", {"name": "material", "arguments": {"action": "shader_list"}})
+        assert "shaders" in shaders
+        mat_created = client.call_tool(
+            "tool_call",
+            {"name": "material", "arguments": {"action": "create", "params": {"path": "Assets/CompactMat.mat", "shader": "Standard"}}},
+        )
+        assert mat_created.get("path") == "Assets/CompactMat.mat"
+        mat_info = client.call_tool("material", {"action": "get", "params": {"path": "Assets/CompactMat.mat"}})
+        assert mat_info.get("path") == "Assets/CompactMat.mat"
+
+        cube = client.call_tool("gameobject_create", {"name": "CompactCube", "primitive": "Cube"})
+        pf_created = client.call_tool(
+            "tool_call",
+            {"name": "prefab", "arguments": {"action": "create", "params": {"gameObjectId": cube["id"], "assetPath": "Assets/CompactCube.prefab"}}},
+        )
+        assert pf_created.get("assetPath") == "Assets/CompactCube.prefab"
+        pf_inst = client.call_tool(
+            "prefab",
+            {"action": "instantiate", "params": {"assetPath": "Assets/CompactCube.prefab", "name": "CompactCubeInst"}},
+        )
+        assert pf_inst.get("name") == "CompactCubeInst"
+
+        terr = client.call_tool(
+            "tool_call",
+            {"name": "terrain", "arguments": {"action": "create", "params": {"name": "CompactTerrain", "assetPath": "Assets/CompactTerrainData.asset"}}},
+        )
+        terr_id = terr.get("gameObjectId") or terr.get("id")
+        assert terr_id, f"Expected terrain id, got {terr}"
+        heights = client.call_tool("terrain", {"action": "heights_get", "params": {"id": terr_id, "includeGrid": False}})
+        assert "max" in heights and "min" in heights
+
+        # Direct non-eager underlying tool call still works in compact mode.
+        direct_tags = client.call_tool("tags_layers_get", {})
+        assert "tags" in direct_tags
+
+        # batch_execute accepts mixed underlying + domain-consolidated tools with $0 interpolation.
+        batch_res = client.call_tool(
+            "batch_execute",
+            {
+                "undoGroupName": "Compact Batch Facade",
+                "operations": [
+                    {"tool": "gameobject_create", "arguments": {"name": "BatchPrefabSrc", "primitive": "Sphere"}},
+                    {"tool": "material", "arguments": {"action": "create", "params": {"path": "Assets/BatchMat.mat", "shader": "Standard"}}},
+                    {"tool": "prefab", "arguments": {"action": "create", "params": {"gameObjectId": "$0.id", "assetPath": "Assets/BatchSrc.prefab"}}},
+                ],
+            },
+        )
+        assert batch_res["succeeded"] == 3 and batch_res["failed"] == 0, f"Batch facade failed: {batch_res}"
+
+        # Close cleanly via tool_call (session_close is non-eager).
+        closed = client.call_tool("tool_call", {"name": "session_close", "arguments": {"discard": True}})
+        assert closed["closed"] is True
+        rc = proc.wait(timeout=15)
+        assert rc == 0, f"Expected clean exit code 0 from compact mode session, got {rc}"
+        proc = None
+        check_no_project_pollution(project_dir)
+        print("      Default compact mode E2E passed (tool_search, tool_call, domain facades, batch_execute)!")
+        return compact_bytes
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def run_e2e(
+    unbound_bin: Path,
+    run_unity_roundtrip: bool,
+    unity_bin: Path | None,
+    compact_bytes: int | None = None,
+) -> None:
+    temp_root = Path(tempfile.mkdtemp(prefix="unbound-edit-e2e-"))
+    project_dir = temp_root / "TestProject"
+    scratch_out = temp_root / "out"
+    scratch_out.mkdir(parents=True)
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        create_test_project(project_dir)
+        print(f"[1/10] Launching `unbound edit --headless --mcp-stdio --mcp-http 127.0.0.1:0 --mcp-tools=full` on {project_dir}")
+        cmd = [
+            str(unbound_bin),
+            "edit",
+            "-p",
+            str(project_dir),
+            "--headless",
+            "--size",
+            "640x360",
+            "--mcp-stdio",
+            "--mcp-http",
+            "127.0.0.1:0",
+            "--mcp-tools=full",
             "--no-watch",
             "--fixed-fps",
             "60",
@@ -637,9 +896,30 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         client.notify("notifications/initialized")
         assert client.request("ping") == {}
         tools_list = client.request("tools/list")
+        full_bytes = len(json.dumps(tools_list, separators=(",", ":")).encode("utf-8"))
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 148, f"Expected 148 tools, got {len(tool_names)}"
+        assert len(tool_names) == 161, f"Expected 161 tools in --mcp-tools=full mode (148 + 11 domain + 2 meta), got {len(tool_names)}"
+        if compact_bytes is not None:
+            ratio = full_bytes / compact_bytes
+            assert ratio >= 8.0, f"Expected >8x compact savings, got compact={compact_bytes}B full={full_bytes}B ({ratio:.2f}x)"
+            print(f"      Full tools/list verified: {len(tool_names)} tools, {full_bytes} bytes ({ratio:.1f}x vs compact).")
+        for domain_or_meta in (
+            "tool_search",
+            "tool_call",
+            "settings",
+            "prefab",
+            "navmesh",
+            "terrain",
+            "animator",
+            "audio",
+            "physics",
+            "material",
+            "asset",
+            "sprite_2d",
+            "scriptable_object",
+        ):
+            assert domain_or_meta in tool_names, f"Missing facade/meta tool {domain_or_meta} from --mcp-tools=full tools/list"
         for required_superpower in (
             "type_inspect",
             "shader_properties_list",
@@ -2816,7 +3096,8 @@ def main() -> int:
             print("Error: --unity-roundtrip requested, but Unity 6000.0.71f1 Editor not found.", file=sys.stderr)
             return 1
 
-    run_e2e(unbound_bin, args.unity_roundtrip, unity_bin)
+    compact_bytes = run_compact_mode_e2e(unbound_bin)
+    run_e2e(unbound_bin, args.unity_roundtrip, unity_bin, compact_bytes=compact_bytes)
     return 0
 
 
