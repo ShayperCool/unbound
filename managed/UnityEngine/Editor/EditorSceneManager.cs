@@ -629,8 +629,9 @@ namespace UnityEditor.SceneManagement
 
         public static AsyncOperation LoadSceneAsyncInPlayMode(string path, LoadSceneParameters parameters)
         {
-            LoadSceneInPlayMode(path, parameters);
-            return AsyncOperation.Completed();
+            if (!UnityEngine.Application.isPlaying) throw new InvalidOperationException("This can only be used during play mode, please use EditorSceneManager.OpenScene() instead.");
+            if (string.IsNullOrEmpty(path)) return null;
+            return SceneManagerInternal.LoadPathAsync(path, parameters).Operation;
         }
     }
 

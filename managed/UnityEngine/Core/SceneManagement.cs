@@ -580,6 +580,19 @@ namespace UnityEngine.SceneManagement
             return QueueLoad(data, parameters, async, sceneManagerLoad: true);
         }
 
+        /// <summary>EditorSceneManager.LoadSceneAsyncInPlayMode: queues an asynchronous load by scene
+        /// asset path (buildIndex -1, as LoadSceneInPlayMode uses) so allowSceneActivation and
+        /// progress advance through the scene operation queue like SceneManager.LoadSceneAsync.</summary>
+        internal static LoadResult LoadPathAsync(string path, LoadSceneParameters parameters)
+        {
+            Unbound.Runtime.Trace.Scenes($"load scene '{path}' ({parameters.loadSceneMode}, async)");
+            var data = SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, -1);
+            CreateLocalPhysics(data, parameters.localPhysicsMode);
+            data.LoadingState = Scene.LoadingState.Loading;
+            s_Requested.Add(data);
+            return QueueLoad(data, parameters, async: true, sceneManagerLoad: true);
+        }
+
         /// <summary>A scene of a loaded AssetBundle: its path and the key its documents load by.</summary>
         internal static LoadResult LoadBundled(string path, string key, LoadSceneParameters parameters, bool async)
         {
