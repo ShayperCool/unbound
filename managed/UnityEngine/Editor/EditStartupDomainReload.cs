@@ -326,6 +326,7 @@ namespace UnityEditor
         internal static void ClearDomainState(AssemblyLoadContext oldContext)
         {
             AssetImporter.EvictDomainImporters(oldContext);
+            ResourcesAPI.ResetForDomainReload();
             AsyncReadbacks.ResetForDomainReload();
             RenderPipelineManager.ResetForDomainReload();
             GraphicsSettings.ResetForDomainReload(oldContext);

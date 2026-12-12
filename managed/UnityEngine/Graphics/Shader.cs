@@ -693,7 +693,9 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ lookup
 
-        public static Shader Find(string name)
+        public static Shader Find(string name) => ResourcesAPI.ActiveAPI.FindShaderByName(name);
+
+        internal static Shader FindInternal(string name)
         {
             if (string.IsNullOrEmpty(name)) return null;
             if (s_ByName.TryGetValue(name, out var cached) && cached) return (Shader)AssetDatabaseRuntime.Reloaded(cached);

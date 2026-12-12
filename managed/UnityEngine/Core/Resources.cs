@@ -44,7 +44,10 @@ namespace UnityEngine
 
         public static T Load<T>(string path) where T : Object => (T)Load(path, typeof(T));
 
-        public static Object Load(string path, Type systemTypeInstance)
+        public static Object Load(string path, Type systemTypeInstance) =>
+            ResourcesAPI.ActiveAPI.Load(path, systemTypeInstance);
+
+        internal static Object LoadInternal(string path, Type systemTypeInstance)
         {
             MainThreadCheck.Check("Load");
             if (systemTypeInstance == null) throw new ArgumentNullException(nameof(systemTypeInstance));
@@ -67,16 +70,22 @@ namespace UnityEngine
 
         public static ResourceRequest LoadAsync<T>(string path) where T : Object => LoadAsync(path, typeof(T));
 
-        public static ResourceRequest LoadAsync(string path, Type type)
+        public static ResourceRequest LoadAsync(string path, Type type) =>
+            ResourcesAPI.ActiveAPI.LoadAsync(path, type);
+
+        internal static ResourceRequest LoadAsyncInternal(string path, Type type)
         {
             var request = new ResourceRequest { m_Path = path, m_Type = type };
-            var asset = Load(path, type);
+            var asset = LoadInternal(path, type);
             AsyncOperation.BindState(request, new ResourceRequestState { Asset = asset });
             AsyncOperations.CompleteAsAssetLoad(request);
             return request;
         }
 
-        public static Object[] LoadAll(string path, Type systemTypeInstance)
+        public static Object[] LoadAll(string path, Type systemTypeInstance) =>
+            ResourcesAPI.ActiveAPI.LoadAll(path, systemTypeInstance);
+
+        internal static Object[] LoadAllInternal(string path, Type systemTypeInstance)
         {
             if (path == null) throw new ArgumentNullException(nameof(path));
             if (systemTypeInstance == null) throw new ArgumentNullException(nameof(systemTypeInstance));
@@ -116,13 +125,25 @@ namespace UnityEngine
             }
         }
 
+        internal static string[] GetAllPathsInternal(string path)
+        {
+            var entries = Find(path, folder: true);
+            if (entries.Count == 0) return Array.Empty<string>();
+            var paths = new string[entries.Count];
+            for (int i = 0; i < entries.Count; i++) paths[i] = entries[i].Path;
+            return paths;
+        }
+
         public static Object[] LoadAll(string path) => LoadAll(path, typeof(Object));
 
-        public static T[] LoadAll<T>(string path) where T : Object
+        public static T[] LoadAll<T>(string path) where T : Object => ConvertObjects<T>(LoadAll(path, typeof(T)));
+
+        internal static T[] ConvertObjects<T>(Object[] rawObjects) where T : Object
         {
-            var all = LoadAll(path, typeof(T));
-            var result = new T[all.Length];
-            for (int i = 0; i < all.Length; i++) result[i] = (T)all[i];
+            if (rawObjects == null) return null;
+            if (rawObjects is T[] typed) return typed;
+            var result = new T[rawObjects.Length];
+            for (int i = 0; i < rawObjects.Length; i++) result[i] = (T)rawObjects[i];
             return result;
         }
 
@@ -147,7 +168,10 @@ namespace UnityEngine
         /// revert/free data unmeasured; Compat retains the previous unmeasured fallback behavior for
         /// non-6000.0 release families.
         /// </summary>
-        public static void UnloadAsset(Object assetToUnload)
+        public static void UnloadAsset(Object assetToUnload) =>
+            ResourcesAPI.ActiveAPI.UnloadAsset(assetToUnload);
+
+        internal static void UnloadAssetInternal(Object assetToUnload)
         {
             if (assetToUnload == null) return;
             const string notIndividual = "UnloadAsset may only be used on individual assets and can not be used on GameObject's / Components / AssetBundles or GameManagers";
@@ -239,15 +263,13 @@ namespace UnityEngine
         }
 
         public static Object[] FindObjectsOfTypeAll(Type type) =>
+            ResourcesAPI.ActiveAPI.FindObjectsOfTypeAll(type);
+
+        internal static Object[] FindObjectsOfTypeAllInternal(Type type) =>
             ObjectErrors.FindTypeIsValid(type) ? ObjectRegistry.TypedArray(type, Loaded(ObjectRegistry.All(type))) : null;
 
-        public static T[] FindObjectsOfTypeAll<T>() where T : Object
-        {
-            var all = Loaded(ObjectRegistry.All(typeof(T)));
-            var result = new T[all.Count];
-            for (int i = 0; i < all.Count; i++) result[i] = (T)all[i];
-            return result;
-        }
+        public static T[] FindObjectsOfTypeAll<T>() where T : Object =>
+            ConvertObjects<T>(FindObjectsOfTypeAll(typeof(T)));
 
         /// <summary>The objects without assets unloaded as unused or via Resources.UnloadAsset
         /// (they are not loaded objects until they are loaded again).</summary>
@@ -276,6 +298,51 @@ namespace UnityEngine
         [Obsolete("Use AssetDatabase.LoadAssetAtPath instead (UnityUpgradable) -> * [UnityEditor] UnityEditor.AssetDatabase.LoadAssetAtPath(*)", true)]
         [Unbound.EditorFaithful("Unity returns null too (obsolete as an error)")]
         public static Object LoadAssetAtPath(string assetPath, Type type) => null;
+    }
+
+    /// <summary>Extensible entry point behind <see cref="Resources"/> and <see cref="Shader.Find"/>
+    /// (matches Unity 6000.0.71f1): setting <see cref="overrideAPI"/> intercepts calls until reset
+    /// to <c>null</c>, while base implementations forward to <see cref="ResourcesAPIInternal"/>.</summary>
+    public partial class ResourcesAPI
+    {
+        static readonly ResourcesAPI s_DefaultAPI = new ResourcesAPI();
+
+        internal static ResourcesAPI ActiveAPI => overrideAPI ?? s_DefaultAPI;
+
+        public static ResourcesAPI overrideAPI { get; set; }
+
+        internal static void ResetForDomainReload() => overrideAPI = null;
+
+        protected internal ResourcesAPI() { }
+
+        protected internal virtual Object[] FindObjectsOfTypeAll(Type systemTypeInstance) =>
+            ResourcesAPIInternal.FindObjectsOfTypeAll(systemTypeInstance);
+
+        protected internal virtual Shader FindShaderByName(string name) =>
+            ResourcesAPIInternal.FindShaderByName(name);
+
+        protected internal virtual Object Load(string path, Type systemTypeInstance) =>
+            ResourcesAPIInternal.Load(path, systemTypeInstance);
+
+        protected internal virtual Object[] LoadAll(string path, Type systemTypeInstance) =>
+            ResourcesAPIInternal.LoadAll(path, systemTypeInstance);
+
+        protected internal virtual ResourceRequest LoadAsync(string path, Type systemTypeInstance) =>
+            ResourcesAPIInternal.LoadAsyncInternal(path, systemTypeInstance);
+
+        protected internal virtual void UnloadAsset(Object assetToUnload) =>
+            ResourcesAPIInternal.UnloadAsset(assetToUnload);
+    }
+
+    internal static partial class ResourcesAPIInternal
+    {
+        public static Object[] FindObjectsOfTypeAll(Type type) => Resources.FindObjectsOfTypeAllInternal(type);
+        public static Shader FindShaderByName(string name) => Shader.FindInternal(name);
+        public static Object Load(string path, Type systemTypeInstance) => Resources.LoadInternal(path, systemTypeInstance);
+        public static Object[] LoadAll(string path, Type systemTypeInstance) => Resources.LoadAllInternal(path, systemTypeInstance);
+        public static string[] GetAllPaths(string path) => Resources.GetAllPathsInternal(path);
+        internal static ResourceRequest LoadAsyncInternal(string path, Type type) => Resources.LoadAsyncInternal(path, type);
+        public static void UnloadAsset(Object assetToUnload) => Resources.UnloadAssetInternal(assetToUnload);
     }
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = Unbound.Runtime.Coroutines.YieldWrapperPacking)]
