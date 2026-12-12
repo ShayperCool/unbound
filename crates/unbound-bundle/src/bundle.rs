@@ -4,7 +4,7 @@
 //! (`bundle:CAB-…` for another bundle file, the built-in files' GUIDs), textures with their pixels
 //! inline and block-compressed formats decoded to RGBA32.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use unbound_yaml::{Map, Value};
 
 use crate::serialized::{External, SerializedFile};
@@ -723,42 +723,145 @@ mod texture_mip_tests {
     }
 }
 
+/// The uncompressed size of each block of a rewritten AssetBundle cache archive.
+const CACHE_BLOCK_SIZE: usize = 128 * 1024;
+/// Block flags: compression (low six bits) and streamed block bit.
+const CACHE_COMPRESSION_MASK: u16 = 0x3f;
+const CACHE_LZ4: u16 = 2;
+const CACHE_STREAMED: u16 = 0x40;
+/// Header flags of a rewritten archive with pure-Rust LZ4 block/directory info:
+/// LZ4 (2), stored together (0x40), after the blocks (0x80).
+pub const CACHE_REWRITTEN_FLAGS_LZ4: u32 = 0x2 | 0x40 | 0x80;
+/// Header flags of a rewritten archive with reference LZ4HC block/directory info:
+/// LZ4HC (3), stored together (0x40), after the blocks (0x80).
+pub const CACHE_REWRITTEN_FLAGS_LZ4HC: u32 = 0x3 | 0x40 | 0x80;
+/// The LZ4HC level of a rewritten archive's block/directory information: the highest.
+#[cfg(feature = "lz4-hc")]
+const CACHE_INFO_LEVEL: i32 = 12;
+/// The hash bytes preceding the block count in UnityFS block information.
+const CACHE_INFO_HASH: usize = 16;
+
+/// Compression backend for rewritten AssetBundle cache archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheCompression {
+    /// Pure-Rust LZ4 (`lz4_flex`) for both content blocks and block/directory info
+    /// (header flags [`CACHE_REWRITTEN_FLAGS_LZ4`]). Used by lightweight/mobile players.
+    Lz4Flex,
+    /// Reference `liblz4` default compression for content blocks and LZ4HC level 12 for
+    /// block/directory info (header flags [`CACHE_REWRITTEN_FLAGS_LZ4HC`]), matching the
+    /// Unity 6000.0.71f1 Editor (`tests/projects/networkcaching`).
+    #[cfg(feature = "lz4-hc")]
+    ReferenceLz4Hc,
+}
+
 /// An archive prepared for the AssetBundle cache.
 pub struct CacheForm {
+    /// The archive the cache stores.
     pub data: Vec<u8>,
+    /// Whether it was rewritten (else it is the download itself).
     pub rewritten: bool,
+    /// The room the cache must have free for it.
     pub required_space: u64,
 }
 
-/// Pure-Rust cache-form conversion (LZ4 when `compress` is true, uncompressed streamed blocks
-/// otherwise), matching desktop `bundle_cache::cache_form` semantics for mobile players.
-pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
-    const CACHE_BLOCK_SIZE: usize = 128 * 1024;
-    const COMPRESSION_MASK: u16 = 0x3f;
-    const LZ4: u16 = 2;
-    const STREAMED: u16 = 0x40;
-    // Block/dir info compressed with LZ4 (2), stored together (0x40), after the blocks (0x80).
-    const REWRITTEN_FLAGS: u32 = 0x2 | 0x40 | 0x80;
-    const INFO_HASH: usize = 16;
+/// Whether an archive with these blocks must be rewritten to be kept LZ4 (`compress`) or
+/// uncompressed.
+fn cache_needs_rewrite(blocks: &[Block], compress: bool) -> bool {
+    // LZ4 (2) and LZ4HC (3).
+    let lz4 = |flags: u16| flags & (CACHE_COMPRESSION_MASK & !1) == CACHE_LZ4;
+    if compress && blocks.iter().any(|b| lz4(b.flags)) {
+        return false;
+    }
+    blocks.iter().any(|b| {
+        let compression = b.flags & CACHE_COMPRESSION_MASK;
+        if b.flags & CACHE_STREAMED != 0 && compression != 0 {
+            return true;
+        }
+        if compress {
+            !lz4(b.flags)
+        } else {
+            compression != 0
+        }
+    })
+}
 
-    let layout = Layout::read(data)?;
-    let lz4 = |flags: u16| flags & (COMPRESSION_MASK & !1) == LZ4;
-    let needs_rewrite = if compress && layout.blocks.iter().any(|b| lz4(b.flags)) {
-        false
-    } else {
-        layout.blocks.iter().any(|b| {
-            let compression = b.flags & COMPRESSION_MASK;
-            if b.flags & STREAMED != 0 && compression != 0 {
-                return true;
-            }
-            if compress {
-                !lz4(b.flags)
-            } else {
-                compression != 0
-            }
-        })
+/// The size of an archive with this layout uncompressed.
+fn cache_uncompressed_size(layout: &Layout) -> u64 {
+    let blocks_info = CACHE_INFO_HASH + 4 + 10 * layout.blocks.len();
+    let directory: usize = 4 + layout
+        .nodes
+        .iter()
+        .map(|n| 8 + 8 + 4 + n.path.len() + 1)
+        .sum::<usize>();
+    let content: u64 = layout.blocks.iter().map(|b| u64::from(b.size)).sum();
+    (layout.header_size + blocks_info + directory) as u64 + content
+}
+
+#[cfg(feature = "lz4-hc")]
+fn lz4_sys_bound(len: usize) -> Result<(i32, usize)> {
+    let len = i32::try_from(len).context("an archive block is too large for LZ4")?;
+    let bound = unsafe { lz4_sys::LZ4_compressBound(len) };
+    anyhow::ensure!(bound > 0, "an archive block is too large for LZ4");
+    Ok((len, bound as usize))
+}
+
+/// Appends `src` compressed as one LZ4 block (the reference library's default compression).
+#[cfg(feature = "lz4-hc")]
+fn lz4_sys_block(src: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let (len, bound) = lz4_sys_bound(src.len())?;
+    let start = out.len();
+    out.resize(start + bound, 0);
+    // SAFETY: `src` has `len` readable bytes and `out[start..]` has `bound` writable bytes.
+    let written = unsafe {
+        lz4_sys::LZ4_compress_default(
+            src.as_ptr().cast(),
+            out[start..].as_mut_ptr().cast(),
+            len,
+            bound as i32,
+        )
     };
-    if !needs_rewrite {
+    anyhow::ensure!(written > 0 || src.is_empty(), "LZ4 compression failed");
+    out.truncate(start + written.max(0) as usize);
+    Ok(())
+}
+
+/// Appends `src` compressed as one LZ4HC block at [`CACHE_INFO_LEVEL`].
+#[cfg(feature = "lz4-hc")]
+fn lz4_sys_hc_block(src: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let (len, bound) = lz4_sys_bound(src.len())?;
+    let start = out.len();
+    out.resize(start + bound, 0);
+    // SAFETY: `src` has `len` readable bytes and `out[start..]` has `bound` writable bytes.
+    let written = unsafe {
+        lz4_sys::LZ4_compress_HC(
+            src.as_ptr().cast(),
+            out[start..].as_mut_ptr().cast(),
+            len,
+            bound as i32,
+            CACHE_INFO_LEVEL,
+        )
+    };
+    anyhow::ensure!(written > 0 || src.is_empty(), "LZ4HC compression failed");
+    out.truncate(start + written.max(0) as usize);
+    Ok(())
+}
+
+/// Pure-Rust cache-form conversion (LZ4 when `compress` is true, uncompressed streamed blocks
+/// otherwise), using [`CacheCompression::Lz4Flex`] for lightweight/mobile players.
+pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
+    cache_form_with(data, compress, CacheCompression::Lz4Flex)
+}
+
+/// Prepares a downloaded AssetBundle archive for the AssetBundle cache using the selected
+/// [`CacheCompression`] backend, keeping LZ4 archives when `compress` is true and uncompressed
+/// archives otherwise.
+pub fn cache_form_with(
+    data: &[u8],
+    compress: bool,
+    compression: CacheCompression,
+) -> Result<CacheForm> {
+    let layout = Layout::read(data)?;
+    if !cache_needs_rewrite(&layout.blocks, compress) {
         return Ok(CacheForm {
             data: data.to_vec(),
             rewritten: false,
@@ -776,17 +879,25 @@ pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
     for chunk in content.chunks(CACHE_BLOCK_SIZE) {
         let start = stored.len();
         if compress {
-            stored.extend_from_slice(&lz4_flex::block::compress(chunk));
+            match compression {
+                CacheCompression::Lz4Flex => {
+                    stored.extend_from_slice(&lz4_flex::block::compress(chunk));
+                }
+                #[cfg(feature = "lz4-hc")]
+                CacheCompression::ReferenceLz4Hc => {
+                    lz4_sys_block(chunk, &mut stored)?;
+                }
+            }
         } else {
             stored.extend_from_slice(chunk);
         }
         blocks.push(Block {
             size: chunk.len() as u32,
             stored: (stored.len() - start) as u32,
-            flags: if compress { LZ4 } else { STREAMED },
+            flags: if compress { CACHE_LZ4 } else { CACHE_STREAMED },
         });
     }
-    let mut info = vec![0u8; INFO_HASH];
+    let mut info = vec![0u8; CACHE_INFO_HASH];
     info.extend((blocks.len() as u32).to_be_bytes());
     for block in &blocks {
         info.extend(block.size.to_be_bytes());
@@ -801,7 +912,15 @@ pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
         info.extend(node.path.as_bytes());
         info.push(0);
     }
-    let packed_info = lz4_flex::block::compress(&info);
+    let (packed_info, rewritten_flags) = match compression {
+        CacheCompression::Lz4Flex => (lz4_flex::block::compress(&info), CACHE_REWRITTEN_FLAGS_LZ4),
+        #[cfg(feature = "lz4-hc")]
+        CacheCompression::ReferenceLz4Hc => {
+            let mut packed = Vec::new();
+            lz4_sys_hc_block(&info, &mut packed)?;
+            (packed, CACHE_REWRITTEN_FLAGS_LZ4HC)
+        }
+    };
 
     let mut out = b"UnityFS\0".to_vec();
     out.extend(layout.version.to_be_bytes());
@@ -813,7 +932,7 @@ pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
     out.extend(0i64.to_be_bytes());
     out.extend((packed_info.len() as u32).to_be_bytes());
     out.extend((info.len() as u32).to_be_bytes());
-    out.extend(REWRITTEN_FLAGS.to_be_bytes());
+    out.extend(rewritten_flags.to_be_bytes());
     if layout.version >= 7 {
         out.resize(out.len().div_ceil(16) * 16, 0);
     }
@@ -822,20 +941,10 @@ pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
     let total = out.len() as i64;
     out[size_at..size_at + 8].copy_from_slice(&total.to_be_bytes());
 
-    let blocks_info = INFO_HASH + 4 + 10 * layout.blocks.len();
-    let directory: usize = 4 + layout
-        .nodes
-        .iter()
-        .map(|n| 8 + 8 + 4 + n.path.len() + 1)
-        .sum::<usize>();
-    let uncompressed_content: u64 = layout.blocks.iter().map(|b| u64::from(b.size)).sum();
-    let required_space =
-        (layout.header_size + blocks_info + directory) as u64 + uncompressed_content;
-
     Ok(CacheForm {
         data: out,
         rewritten: true,
-        required_space,
+        required_space: cache_uncompressed_size(&layout),
     })
 }
 
@@ -1057,5 +1166,45 @@ mod crc_tests {
             assert_eq!(parsed.unity_version, bundle.unity_version);
             same_files(&parsed, &bundle);
         }
+    }
+
+    #[test]
+    fn cache_form_lz4_flex_uses_lz4_info_flags_and_preserves_content() {
+        let body: Vec<u8> = (0..150_000usize).map(|i| ((i * 13) % 251) as u8).collect();
+        let (raw_bundle, _) = archive(&[(&body, 0)], &[(0, body.len(), "CAB-a")]);
+        let kept = cache_form(&raw_bundle, false).unwrap();
+        assert!(!kept.rewritten);
+        assert_eq!(kept.data, raw_bundle);
+        assert_eq!(kept.required_space, raw_bundle.len() as u64);
+
+        let compressed = cache_form(&raw_bundle, true).unwrap();
+        assert!(compressed.rewritten);
+        let flags = u32::from_be_bytes(compressed.data[46..50].try_into().unwrap());
+        assert_eq!(flags, CACHE_REWRITTEN_FLAGS_LZ4);
+        let parsed = Bundle::parse(&compressed.data).unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].data, body);
+
+        let uncompressed = cache_form(&compressed.data, false).unwrap();
+        assert!(uncompressed.rewritten);
+        let flags = u32::from_be_bytes(uncompressed.data[46..50].try_into().unwrap());
+        assert_eq!(flags, CACHE_REWRITTEN_FLAGS_LZ4);
+        let parsed = Bundle::parse(&uncompressed.data).unwrap();
+        assert_eq!(parsed.files[0].data, body);
+    }
+
+    #[cfg(feature = "lz4-hc")]
+    #[test]
+    fn cache_form_reference_lz4hc_uses_lz4hc_info_flags_and_preserves_content() {
+        let body: Vec<u8> = (0..150_000usize).map(|i| ((i * 13) % 251) as u8).collect();
+        let (raw_bundle, _) = archive(&[(&body, 0)], &[(0, body.len(), "CAB-a")]);
+        let compressed =
+            cache_form_with(&raw_bundle, true, CacheCompression::ReferenceLz4Hc).unwrap();
+        assert!(compressed.rewritten);
+        let flags = u32::from_be_bytes(compressed.data[46..50].try_into().unwrap());
+        assert_eq!(flags, CACHE_REWRITTEN_FLAGS_LZ4HC);
+        let parsed = Bundle::parse(&compressed.data).unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].data, body);
     }
 }
