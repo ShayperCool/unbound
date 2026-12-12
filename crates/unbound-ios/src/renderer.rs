@@ -812,7 +812,6 @@ impl IosMetalRenderer {
             u32,
             Vec<(u32, u32, &[u8])>,
         ) = if let Some((fmt, bs, bpb)) = native_fmt {
-            decoded_fallback = None;
             let rows = tex
                 .mips
                 .iter()

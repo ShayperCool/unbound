@@ -389,10 +389,17 @@ pub fn discover_mobile_assets(
 }
 
 /// Computes a deterministic workspace-relative key (always using `/`) for native C/C++ source
-/// fingerprinting so files with identical basenames in different subdirectories never collide.
-pub fn relative_source_hash_key(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.to_string_lossy().replace('\\', "/")
+/// fingerprinting so files with identical basenames in different subdirectories never collide,
+/// and checkouts at different absolute paths share one cache entry even when `mbedtls_root` lives
+/// outside `workspace_root`.
+pub fn relative_source_hash_key(workspace_root: &Path, mbedtls_root: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(mbedtls_root) {
+        format!("mbedtls/{}", rel.to_string_lossy().replace('\\', "/"))
+    } else if let Ok(rel) = path.strip_prefix(workspace_root) {
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        path.to_string_lossy().replace('\\', "/")
+    }
 }
 
 #[cfg(test)]
@@ -402,12 +409,16 @@ mod tests {
     #[test]
     fn relative_source_hash_key_distinguishes_same_basename_in_different_dirs() {
         let root = Path::new("/workspace/unbound");
+        let mbedtls = Path::new("/cache/mbedtls-3.6");
         let a = Path::new("/workspace/unbound/native/physx/source/common/src/Utils.cpp");
         let b = Path::new("/workspace/unbound/native/nvcloth/src/Utils.cpp");
-        let ka = relative_source_hash_key(root, a);
-        let kb = relative_source_hash_key(root, b);
+        let m = Path::new("/cache/mbedtls-3.6/include/ssl.h");
+        let ka = relative_source_hash_key(root, mbedtls, a);
+        let kb = relative_source_hash_key(root, mbedtls, b);
+        let km = relative_source_hash_key(root, mbedtls, m);
         assert_eq!(ka, "native/physx/source/common/src/Utils.cpp");
         assert_eq!(kb, "native/nvcloth/src/Utils.cpp");
+        assert_eq!(km, "mbedtls/include/ssl.h");
         assert_ne!(ka, kb);
     }
 

@@ -2053,15 +2053,11 @@ fn compute_android_physx_fingerprint(
         .chain(sources.headers.iter())
         .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim])
         .map(|path| {
-            // Check mbedtls_root before workspace_root so an mbedtls tree nested inside a test
-            // root or workspace still gets a canonical `mbedtls/` prefix.
-            let rel = if let Ok(rel) = path.strip_prefix(&sources.mbedtls_root) {
-                format!("mbedtls/{}", rel.to_string_lossy().replace('\\', "/"))
-            } else if let Ok(rel) = path.strip_prefix(workspace_root) {
-                rel.to_string_lossy().replace('\\', "/")
-            } else {
-                path.to_string_lossy().replace('\\', "/")
-            };
+            let rel = crate::asset_discovery::relative_source_hash_key(
+                workspace_root,
+                &sources.mbedtls_root,
+                path,
+            );
             (rel, path)
         })
         .collect();
