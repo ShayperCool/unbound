@@ -4,7 +4,7 @@
 //! (`bundle:CAB-…` for another bundle file, the built-in files' GUIDs), textures with their pixels
 //! inline and block-compressed formats decoded to RGBA32.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use unbound_yaml::{Map, Value};
 
 use crate::serialized::{External, SerializedFile};
