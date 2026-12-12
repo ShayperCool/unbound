@@ -564,6 +564,13 @@ impl EditSession {
                         | "asset_reimport"
                         | "prefab_create"
                         | "animator_controller_create"
+                        | "script_create"
+                        | "scriptable_object_create"
+                        | "sprite_atlas_create"
+                        | "sprite_atlas_configure"
+                        | "physics_material_create"
+                        | "material_create"
+                        | "terrain_create"
                         | "asmdef_create"
                 ) && let Some(bridge) = self.gui_bridge.as_ref()
                 {

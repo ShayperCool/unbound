@@ -346,6 +346,14 @@ impl EditorApp {
         if asset_rev != self.state.last_seen_asset_rev {
             self.state.last_seen_asset_rev = asset_rev;
             self.state.assets_dirty = true;
+            if self
+                .state
+                .settings_page
+                .as_ref()
+                .is_some_and(|p| p.key == "scriptOrder")
+            {
+                self.state.settings_page = None;
+            }
         }
 
         if self.state.status.is_playing
