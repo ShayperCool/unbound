@@ -1,8 +1,8 @@
 # Editor window queue
 
 The baseline is Unity 6000.0.71f1 on Linux, in a new project with an empty package manifest.
-Two calls to `Unsupported.GetSubmenus("Window")` in separate batch sessions gave the same
-42 entries before shutdown (both processes crashed during shutdown). Next Window and
+Two fresh batch sessions with `-disableUnityAnalytics` exited cleanly and returned
+identical lists of 42 entries from `Unsupported.GetSubmenus("Window")`. Next Window and
 Previous Window are commands. The other 40 entries are grouped below. Availability also
 depends on modules, packages, the host and the open asset. This is a work list, not a
 claim of parity. Keep the IDs when adding evidence or splitting a row.
@@ -72,8 +72,9 @@ describes integer editing and relative order. The shared command reads and write
 and [SetExecutionOrder](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/MonoImporter.SetExecutionOrder.html).
 The Edit MCP test also checks rejection of editor-only scripts and out-of-range input.
 
-Two independent copies opened in Unity 6000.0.71f1 reported the same saved values before
-both processes crashed during shutdown. Readback covered script order, the two enabled
-scenes in order, a Float parameter, controller layer count, Audio volume, Android version
-code, iOS deployment version, all five define groups and editor reload options. This is
-limited readback evidence. Clean shutdown and mobile packaging remain unverified.
+Two independent copies opened in Unity 6000.0.71f1 with `-disableUnityAnalytics` gave
+identical readbacks and clean exits. Earlier runs with analytics enabled returned the same
+data and crashed at shutdown. Readback covered script order (-176), both enabled scenes
+in order, a Float parameter (2.75), two controller layers, Audio volume (0.375), Android
+version code (33), iOS deployment version (16.0), all five define groups and editor reload
+options. Mobile packaging remains unverified.
