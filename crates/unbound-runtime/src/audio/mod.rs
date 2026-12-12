@@ -288,7 +288,7 @@ struct PublishedSource {
     pitch: f32,
     spatial_blend: f32,
     spatial_blend_scalar: Option<f32>,
-    spatial_blend_curve_2d: bool,
+    spatial_blend_curve_has_3d: bool,
     released: bool,
 }
 
@@ -296,7 +296,7 @@ impl PublishedSource {
     fn is_two_d(&self) -> bool {
         self.spatial_blend <= 0.0
             && self.spatial_blend_scalar.is_none_or(|v| v <= 0.0)
-            && self.spatial_blend_curve_2d
+            && !self.spatial_blend_curve_has_3d
     }
 
     fn as_admission_params(&self) -> SourceParams {
@@ -445,8 +445,12 @@ fn drain_commands_locked(
                         params,
                         output_ring,
                     } => {
-                        if let Some(ring) = output_ring {
-                            mixer.attach_source_output_ring(handle, ring, true);
+                        if let Some(ring) = output_ring
+                            && let Some(unused) =
+                                mixer.attach_source_output_ring(handle, ring, true)
+                            && let Some(retire) = retire
+                        {
+                            retire.push(RetiredPayload::Ring(unused));
                         }
                         let (_, displaced) = mixer.update_source_replacing(handle, params);
                         if let (Some(retire), Some(old_params)) = (retire, displaced) {
@@ -470,7 +474,11 @@ fn drain_commands_locked(
                         mixer.source_set_spatialize(handle, spatialize);
                     }
                     AudioCommand::AttachOutputRing { handle, ring } => {
-                        mixer.attach_source_output_ring(handle, ring, false);
+                        if let Some(unused) = mixer.attach_source_output_ring(handle, ring, false)
+                            && let Some(retire) = retire
+                        {
+                            retire.push(RetiredPayload::Ring(unused));
+                        }
                     }
                     AudioCommand::UpdateGroup {
                         handle,
@@ -1262,12 +1270,12 @@ impl Engine {
                     entry.pitch = src.params.pitch;
                     entry.spatial_blend = src.params.spatial_blend;
                     entry.spatial_blend_scalar = src.params.spatial_blend_scalar;
-                    entry.spatial_blend_curve_2d =
-                        src.params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
+                    entry.spatial_blend_curve_has_3d =
+                        src.params.spatial_blend_curve.iter().any(|v| !(*v <= 0.0));
                     entry.released = false;
                 }
                 if let Some(ring) = ring {
-                    pub_state.source_rings.entry(handle).or_insert(ring);
+                    pub_state.source_rings.insert(handle, ring);
                 }
             }
             let mut scratch = DrainScratch::new();
@@ -1353,16 +1361,28 @@ impl Engine {
             entry.pitch = params.pitch;
             entry.spatial_blend = params.spatial_blend;
             entry.spatial_blend_scalar = params.spatial_blend_scalar;
-            entry.spatial_blend_curve_2d = params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
+            let was_released = entry.released;
+            entry.spatial_blend_curve_has_3d =
+                params.spatial_blend_curve.iter().any(|v| !(*v <= 0.0));
             entry.released = false;
             entry.input_rejected = false;
             let output_ring = if params.has(source_flags::KEEP_OUTPUT)
-                && !pub_state.source_rings.contains_key(&handle)
+                && (was_released || !pub_state.source_rings.contains_key(&handle))
             {
                 let ring = SharedRing::new();
-                pub_state.source_rings.insert(handle, ring.clone());
+                if let Some(old_ring) = pub_state.source_rings.insert(handle, ring.clone())
+                    && in_audio_callback()
+                {
+                    self.retire_queue.push(RetiredPayload::Ring(old_ring));
+                }
                 Some(ring)
             } else {
+                if was_released
+                    && let Some(old_ring) = pub_state.source_rings.remove(&handle)
+                    && in_audio_callback()
+                {
+                    self.retire_queue.push(RetiredPayload::Ring(old_ring));
+                }
                 None
             };
             // Push while holding `published.write()` so PublishedState order == cmd_queue FIFO order.
@@ -1397,8 +1417,8 @@ impl Engine {
                     entry.pitch = src.params.pitch;
                     entry.spatial_blend = src.params.spatial_blend;
                     entry.spatial_blend_scalar = src.params.spatial_blend_scalar;
-                    entry.spatial_blend_curve_2d =
-                        src.params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
+                    entry.spatial_blend_curve_has_3d =
+                        src.params.spatial_blend_curve.iter().any(|v| !(*v <= 0.0));
                 }
             }
             let mut scratch = DrainScratch::new();
@@ -1477,10 +1497,13 @@ impl Engine {
                 .get(&handle)
                 .filter(|e| !e.released)
                 .is_none_or(PublishedSource::is_two_d);
-            if matches!(cmd.kind, command::PLAY | command::SEEK | command::UNPAUSE)
-                && (current_clip != main_clip
-                    || current_two_d != (admission_params.spatial_blend <= 0.0))
-            {
+            let clip_changed = matches!(cmd.kind, command::PLAY | command::SEEK | command::UNPAUSE)
+                && current_clip != main_clip;
+            let two_d_changed = matches!(
+                cmd.kind,
+                command::PLAY | command::PLAY_ONE_SHOT | command::SEEK | command::UNPAUSE
+            ) && current_two_d != (admission_params.spatial_blend <= 0.0);
+            if clip_changed || two_d_changed {
                 drop(pub_state);
                 continue;
             }
@@ -1641,13 +1664,10 @@ impl Engine {
         }
         let ring = {
             let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ring) = pub_state.source_rings.get(&handle) {
-                Some(ring.clone())
-            } else if pub_state.sources.get(&handle).is_some_and(|e| !e.released) {
-                None
-            } else {
+            if !pub_state.sources.get(&handle).is_some_and(|e| !e.released) {
                 return false;
             }
+            pub_state.source_rings.get(&handle).cloned()
         };
         let ring = match ring {
             Some(ring) => ring,
@@ -1656,16 +1676,17 @@ impl Engine {
                 if !pub_state.sources.get(&handle).is_some_and(|e| !e.released) {
                     return false;
                 }
-                let ring = pub_state
-                    .source_rings
-                    .entry(handle)
-                    .or_insert_with(SharedRing::new)
-                    .clone();
-                self.cmd_queue.push(AudioCommand::AttachOutputRing {
-                    handle,
-                    ring: ring.clone(),
-                });
-                ring
+                if let Some(existing) = pub_state.source_rings.get(&handle) {
+                    existing.clone()
+                } else {
+                    let ring = SharedRing::new();
+                    pub_state.source_rings.insert(handle, ring.clone());
+                    self.cmd_queue.push(AudioCommand::AttachOutputRing {
+                        handle,
+                        ring: ring.clone(),
+                    });
+                    ring
+                }
             }
         };
         Mixer::output_data_from_ring(&ring, channel, out, window);
@@ -3371,6 +3392,7 @@ mod tests {
                 SourceParams {
                     clip: 1,
                     volume: 1.0,
+                    flags: source_flags::KEEP_OUTPUT,
                     ..Default::default()
                 },
             ),
@@ -3380,10 +3402,11 @@ mod tests {
         let mut out = vec![0.0f32; 256 * 2];
         render(&mut out, 2);
 
-        // Release source, then immediately query output_data before the next RT drain.
+        // Release source, then immediately query output_data before the next RT drain:
+        // even with a previously installed KEEP_OUTPUT ring, output_data must return false.
         engine.release_source(42);
         let mut probe = [0.0f32; 8];
-        let _ = engine.output_data(42, 0, &mut probe, -1);
+        assert!(!engine.output_data(42, 0, &mut probe, -1));
         render(&mut out, 2);
 
         assert!(engine.mixer().source(42).is_none());

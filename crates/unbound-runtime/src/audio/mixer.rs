@@ -2751,18 +2751,21 @@ impl Mixer {
         handle: u64,
         ring: SharedRing,
         create_if_missing: bool,
-    ) {
+    ) -> Option<SharedRing> {
         if create_if_missing {
             self.prepare_source(handle);
             let source = self.sources.entry(handle).or_default();
             if source.output.is_none() {
                 source.output = Some(ring);
+                return None;
             }
         } else if let Some(source) = self.sources.get_mut(&handle)
             && source.output.is_none()
         {
             source.output = Some(ring);
+            return None;
         }
+        Some(ring)
     }
 
     pub(crate) fn source_output_ring(&self, handle: u64) -> Option<SharedRing> {
