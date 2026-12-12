@@ -1019,7 +1019,8 @@ impl State {
             light_mode: None,
         };
         let Ok(compiler) = self.compiler_mut(inputs) else {
-            return program.code.contains(&format!("Lighting{model}_Deferred"));
+            tracker.cacheable = false;
+            return unbound_shaders::keywords::source_has_deferred_lighting(&program.code, &model);
         };
         match compiler.surface_has_deferred_lighting_with_deps(&p, &model) {
             Ok((has, deps)) => {
@@ -1028,7 +1029,7 @@ impl State {
             }
             Err(_) => {
                 tracker.cacheable = false;
-                program.code.contains(&format!("Lighting{model}_Deferred"))
+                unbound_shaders::keywords::source_has_deferred_lighting(&program.code, &model)
             }
         }
     }

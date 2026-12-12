@@ -536,6 +536,50 @@ pub fn is_builtin_deferred_lighting_model(model: &str) -> bool {
     )
 }
 
+/// Whether `code` mentions `Lighting<model>_Deferred` as a whole identifier outside `//` and
+/// `/* ... */` comments (or `model` is a built-in deferred lighting model).
+pub fn source_has_deferred_lighting(code: &str, model: &str) -> bool {
+    if is_builtin_deferred_lighting_model(model) {
+        return true;
+    }
+    if model.is_empty() {
+        return false;
+    }
+    let needle = format!("Lighting{model}_Deferred");
+    let nb = needle.as_bytes();
+    let bytes = code.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b if is_id(b) => {
+                let start = i;
+                while i < bytes.len() && is_id(bytes[i]) {
+                    i += 1;
+                }
+                if &bytes[start..i] == nb {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// The passes Unity generates for a surface shader with these `#pragma surface` options (the
 /// words after the surface function and lighting model): forward base, forward add (not with
 /// `noforwardadd`), deferred (when the lighting model supports deferred shading, not for blended
@@ -1074,6 +1118,30 @@ mod tests {
                 .any(|k| k.name == "SHADOWS_SHADOWMASK")
         );
         assert!(fwd_nosm.keywords.iter().any(|k| k.name == "LIGHTMAP_ON"));
+
+        // Custom lighting model without Lighting<Model>_Deferred omits Deferred and UNITY_HDR_ON,
+        // while one with Lighting<Model>_Deferred keeps both.
+        let mut no_def = Space::shader();
+        no_def.add_surface_with_deferred(&user, &[], false).unwrap();
+        assert_eq!(surface_passes_for_model(&[], false).len(), 3);
+        assert!(!no_def.keywords.iter().any(|k| k.name == "UNITY_HDR_ON"));
+
+        let mut with_def = Space::shader();
+        with_def
+            .add_surface_with_deferred(&user, &[], true)
+            .unwrap();
+        assert_eq!(surface_passes_for_model(&[], true).len(), 4);
+        assert!(with_def.keywords.iter().any(|k| k.name == "UNITY_HDR_ON"));
+
+        // Whole-identifier comment-aware deferred lookup.
+        assert!(!source_has_deferred_lighting(
+            "// LightingFoo_Deferred\n/* LightingFoo_Deferred */\nhalf4 LightingFoo_DeferredHelper() {}",
+            "Foo"
+        ));
+        assert!(source_has_deferred_lighting(
+            "half4 LightingFoo_Deferred(SurfaceOutput s) { return 0; }",
+            "Foo"
+        ));
     }
 
     #[test]

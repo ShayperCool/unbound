@@ -1294,9 +1294,17 @@ impl ShaderCompiler {
             return Ok((true, precache::Deps::default()));
         }
         let mut deps = precache::DepRecorder::default();
-        let out = self.discover_output_tracked(program, true, Some(&mut deps))?;
-        let needle = format!("Lighting{model}_Deferred");
-        let found = identifier_uses(&out.text, &needle).next().is_some();
+        let variant = targets::Requirements::default().variant(&[], self.settings.device);
+        let defines = self.defines(program, &[], &[], &variant, true, "SHADER_STAGE_VERTEX");
+        let out = self.preprocess_with_options_tracked(
+            program,
+            &defines,
+            true,
+            false,
+            false,
+            Some(&mut deps),
+        )?;
+        let found = keywords::source_has_deferred_lighting(&out.text, model);
         Ok((found, deps.into_deps()))
     }
 
@@ -3157,6 +3165,68 @@ fn skip_ws_and_pp(mut s: &str) -> &str {
     }
 }
 
+/// Advances past an initializer, register/semantic, or array declarator to right after the next
+/// top-level `,` (tracking `()[]{}` nesting and skipping `#...\n` lines and quoted strings).
+fn skip_to_next_comma(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    let mut at_line_start = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if at_line_start && b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\n' => {
+                at_line_start = true;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            b'"' => {
+                at_line_start = false;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                at_line_start = false;
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                at_line_start = false;
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                return Some(&s[i + 1..]);
+            }
+            _ => {
+                at_line_start = false;
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 /// Parses `[uniform] type decl1 [, decl2 ...]` from a raw declaration slice, skipping `#` lines
 /// without heap allocation on non-matching statements. Each simple scalar/vector declarator
 /// (`name [: ...] [= ...]`, excluding arrays and function prototypes) is passed to `emit`.
@@ -3202,46 +3272,16 @@ fn parse_global_decls<'a>(raw: &'a str, mut emit: impl FnMut(&'a str, &'a str)) 
             }
             Some(b':') | Some(b'=') => {
                 emit(ty, name);
-                // Advance past initializer or semantic/register to the next top-level `,`.
-                let mut depth = 0usize;
-                let mut bytes = s.as_bytes().iter().enumerate();
-                let mut next = None;
-                while let Some((idx, &b)) = bytes.next() {
-                    match b {
-                        b'(' | b'[' | b'{' => depth += 1,
-                        b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                        b',' if depth == 0 => {
-                            next = Some(&s[idx + 1..]);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                match next {
+                match skip_to_next_comma(s) {
                     Some(rest) => s = rest,
                     None => return,
                 }
             }
             // Array declarator (`float a[4], b;`): skip this declarator, continue to next `,`.
-            Some(b'[') => {
-                let mut depth = 0usize;
-                let mut next = None;
-                for (idx, &b) in s.as_bytes().iter().enumerate() {
-                    match b {
-                        b'(' | b'[' | b'{' => depth += 1,
-                        b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                        b',' if depth == 0 => {
-                            next = Some(&s[idx + 1..]);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                match next {
-                    Some(rest) => s = rest,
-                    None => return,
-                }
-            }
+            Some(b'[') => match skip_to_next_comma(s) {
+                Some(rest) => s = rest,
+                None => return,
+            },
             // Unexpected trailing tokens before `,` / `:` / `=` (not a simple global declaration).
             _ => return,
         }
@@ -9031,24 +9071,28 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(rewritten.contains("_Tint__unbound.rgb *= _Scale;"));
 
         // Comma-separated global declarations (including multi-line, initializers with commas,
-        // cbuffer lists, and skipping arrays / function prototypes).
+        // `#line` directives with commas/parens in filenames, multiple written declarators in one
+        // statement, cbuffer lists, and skipping arrays / function prototypes).
         let multi_src = "\
             cbuffer UnityPerMaterial {\n\
                 float _CbA, _CbB;\n\
             };\n\
             float _First, _Mutated,\n\
-            #line 42\n\
-            _Arr[4], _Init = float2(1.0, 2.0).x, _Last;\n\
+            #line 42 \"dir,with(punct.hlsl\"\n\
+            _Arr[4], _Init = float2(1.0,\n\
+            #line 44 \"other,file(.hlsl\"\n\
+            2.0).x, _Last;\n\
             float NotAGlobal(float x, float y);\n\
-            void WriteMulti() { _Mutated /= 2.0; _CbB += _First + _Init + _Last; }\n";
+            void WriteMulti() { _Mutated /= 2.0; _Last += 1.0; _CbB += _First + _Init; }\n";
         let multi_out = writable_globals(multi_src);
         assert!(multi_out.contains("static float _Mutated__unbound = _Mutated;"));
+        assert!(multi_out.contains("static float _Last__unbound = _Last;"));
         assert!(multi_out.contains("static float _CbB__unbound = _CbB;"));
         assert!(!multi_out.contains("_First__unbound"));
         assert!(!multi_out.contains("_Arr__unbound"));
         assert!(!multi_out.contains("NotAGlobal__unbound"));
-        assert!(multi_out.contains("_Mutated__unbound /= 2.0;"));
-        assert!(multi_out.contains("_CbB__unbound += _First + _Init + _Last;"));
+        assert!(multi_out.contains("_Mutated__unbound /= 2.0; _Last__unbound += 1.0;"));
+        assert!(multi_out.contains("_CbB__unbound += _First + _Init;"));
 
         // Duplicate overloads with many blank lines and `#line` directives before definitions.
         let blanks = "\n".repeat(500);
@@ -9073,6 +9117,84 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(needs_shaderc_preprocess("#line 5\nfloat x;\n"));
         assert!(needs_shaderc_preprocess("int v = __VERSION__;\n"));
         assert!(needs_shaderc_preprocess("float x = 1 + \\\n2;\n"));
+    }
+
+    #[test]
+    fn surface_has_deferred_lighting_checks_inline_and_included_definitions() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-deferred-model-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inc_dir = dir.join("Includes");
+        std::fs::create_dir_all(&inc_dir).unwrap();
+        for stub in [
+            "HLSLSupport.cginc",
+            "UnityShaderVariables.cginc",
+            "UnityShaderUtilities.cginc",
+        ] {
+            std::fs::write(inc_dir.join(stub), "// stand-in\n").unwrap();
+        }
+        let custom_inc = inc_dir.join("CustomLit.cginc");
+        std::fs::write(
+            &custom_inc,
+            "half4 LightingCustomInc_Deferred(SurfaceOutput s) { return 0; }\n",
+        )
+        .unwrap();
+
+        let settings = Settings {
+            includes: Includes {
+                cg_includes: Some(inc_dir.clone()),
+                ..Includes::default()
+            },
+            ..Settings::default()
+        };
+        let compiler = ShaderCompiler::new(settings).unwrap();
+
+        // Negative control: comments and substring prefix do not count as LightingCustom_Deferred.
+        let prog_no = Program {
+            file: dir.join("NoDeferred.shader"),
+            source: "// LightingCustom_Deferred\n\
+                     half4 LightingCustom_DeferredHelper(SurfaceOutput s) { return 0; }\n\
+                     half4 LightingCustom(SurfaceOutput s, half3 l, half a) { return 0; }\n"
+                .into(),
+            cg: true,
+            light_mode: None,
+        };
+        let (has_no, _) = compiler
+            .surface_has_deferred_lighting_with_deps(&prog_no, "Custom")
+            .unwrap();
+        assert!(!has_no);
+
+        // Positive inline control.
+        let prog_inline = Program {
+            file: dir.join("InlineDeferred.shader"),
+            source: "half4 LightingCustom_Deferred(SurfaceOutput s) { return 0; }\n".into(),
+            cg: true,
+            light_mode: None,
+        };
+        let (has_inline, _) = compiler
+            .surface_has_deferred_lighting_with_deps(&prog_inline, "Custom")
+            .unwrap();
+        assert!(has_inline);
+
+        // Positive #include control with dependency tracking.
+        let prog_inc = Program {
+            file: dir.join("IncDeferred.shader"),
+            source: "#include \"CustomLit.cginc\"\n".into(),
+            cg: true,
+            light_mode: None,
+        };
+        let (has_inc, deps) = compiler
+            .surface_has_deferred_lighting_with_deps(&prog_inc, "CustomInc")
+            .unwrap();
+        assert!(has_inc);
+        assert!(
+            deps.files.iter().any(|f| f.path == custom_inc),
+            "include dependency must be recorded: {deps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

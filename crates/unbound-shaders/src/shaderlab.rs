@@ -2311,11 +2311,7 @@ impl Parser<'_> {
                         if let Some(surface_words) = surface_pragma_words(&program.code) {
                             let model = surface_words.get(1).map(String::as_str).unwrap_or("");
                             let deferred_lighting =
-                                crate::keywords::is_builtin_deferred_lighting_model(model)
-                                    || (!model.is_empty()
-                                        && program
-                                            .code
-                                            .contains(&format!("Lighting{model}_Deferred")));
+                                crate::keywords::source_has_deferred_lighting(&program.code, model);
                             let options: Vec<String> = surface_words.into_iter().skip(2).collect();
                             // Preserve generated passes in their public index space, including
                             // passes that this renderer cannot execute yet.
