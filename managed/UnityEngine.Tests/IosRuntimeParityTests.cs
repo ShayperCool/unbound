@@ -786,9 +786,29 @@ namespace UnityEngine.Tests
         public void RegisterStandaloneScriptPopulatesReverseGuidLookup()
         {
             const string guid = "fedcba9876543210fedcba9876543210";
-            GameDomain.RegisterStandaloneScript(guid, typeof(QuitSpyBehaviour));
-            Assert.Equal(typeof(QuitSpyBehaviour), GameDomain.ResolveScript(guid, 11500000));
-            Assert.Equal(guid, GameDomain.GuidOfScript(typeof(QuitSpyBehaviour)));
+            var type = typeof(QuitSpyBehaviour);
+            var asm = type.Assembly;
+            var flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+            var assemblies = (List<System.Reflection.Assembly>)typeof(GameDomain).GetField("s_Assemblies", flags)!.GetValue(null)!;
+            var byGuid = (Dictionary<string, Type>)typeof(GameDomain).GetField("s_ScriptsByGuid", flags)!.GetValue(null)!;
+            var byScript = (Dictionary<Type, string>)typeof(GameDomain).GetField("s_GuidByScript", flags)!.GetValue(null)!;
+            bool hadAsm = assemblies.Contains(asm);
+            bool hadGuid = byGuid.TryGetValue(guid, out var prevType);
+            bool hadScript = byScript.TryGetValue(type, out var prevGuid);
+            try
+            {
+                GameDomain.RegisterStandaloneScript(guid, type);
+                Assert.Equal(type, GameDomain.ResolveScript(guid, 11500000));
+                Assert.Equal(guid, GameDomain.GuidOfScript(type));
+            }
+            finally
+            {
+                if (hadGuid) byGuid[guid] = prevType!;
+                else byGuid.Remove(guid);
+                if (hadScript) byScript[type] = prevGuid!;
+                else byScript.Remove(type);
+                if (!hadAsm) assemblies.Remove(asm);
+            }
         }
     }
 }
