@@ -279,27 +279,30 @@ namespace Unbound.Runtime
                 GfxStream.Viewport(viewport);
             }
             int mask = camera.cullingMask;
+            var properties = s_DeferredLightProperties;
             foreach (var l in lights)
             {
                 if (l == null || (l.cullingMask & mask) == 0) continue;
                 var kind = LightVolume(l, camera, context, out var volume, out var volumeModel);
-                var properties = new Dictionary<int, object> { [s_LightAsQuad] = kind == VolumeKind.View ? 1f : 0f };
+                properties.Clear();
+                properties.SetFloat(s_LightAsQuad, kind == VolumeKind.View ? 1f : 0f);
                 string keyword = ForwardLights.AddPassProperties(l, 1f, properties);
-                properties[s_LightColorId] = properties[s_LightColor0Id];
+                if (properties.TryGetVector(s_LightColor0Id, out var lightColor0))
+                    properties.SetVector(s_LightColorId, lightColor0);
                 var t = l.transform;
                 var position = t.position;
                 float range = Mathf.Max(l.range, 1e-4f);
-                properties[s_LightPosId] = new Vector4(position.x, position.y, position.z, 1f / (range * range));
+                properties.SetVector(s_LightPosId, new Vector4(position.x, position.y, position.z, 1f / (range * range)));
                 var forwardDirection = t.forward;
-                properties[s_LightDirId] = new Vector4(forwardDirection.x, forwardDirection.y, forwardDirection.z, 0f);
-                if (keyword is "POINT" or "POINT_COOKIE" or "SPOT") properties[s_LightTextureB0Id] = ForwardLights.Attenuation;
+                properties.SetVector(s_LightDirId, new Vector4(forwardDirection.x, forwardDirection.y, forwardDirection.z, 0f));
+                if (keyword is "POINT" or "POINT_COOKIE" or "SPOT") properties.SetTexture(s_LightTextureB0Id, ForwardLights.Attenuation);
                 string shadowKeyword = null, softKeyword = null;
                 if (l == ForwardLights.Main)
                 {
                     if (s_ScreenShadows)
                     {
                         shadowKeyword = "SHADOWS_SCREEN";
-                        properties[s_ShadowMapTextureId] = s_ScreenShadowMask;
+                        properties.SetTexture(s_ShadowMapTextureId, s_ScreenShadowMask);
                     }
                 }
                 else AddPassShadow(l, true, properties, out shadowKeyword, out softKeyword);
@@ -315,7 +318,7 @@ namespace Unbound.Runtime
                 {
                     GfxStream.StateOverride(s_LightStencil);
                     Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-                    GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, properties: properties);
+                    GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, extraProperties: properties);
                 }
                 else
                 {
@@ -324,12 +327,12 @@ namespace Unbound.Runtime
                     {
                         GfxStream.StateOverride(s_VolumeMark);
                         Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
-                        GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, properties: properties);
+                        GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
                         GfxStream.StateOverride(s_VolumeMarked);
                     }
                     else GfxStream.StateOverride(VolumeState(kind, LightmapModeForRender(l)));
                     Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
-                    GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, properties: properties);
+                    GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
                 }
                 if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, false);
                 if (softKeyword != null) GfxStream.Keyword(softKeyword, false);

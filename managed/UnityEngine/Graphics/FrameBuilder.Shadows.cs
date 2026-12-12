@@ -569,8 +569,18 @@ namespace Unbound.Runtime
         internal static bool HasScreenShadowsForTests => s_ScreenShadows;
         internal static void RenderShadowsForTests(Camera camera, CameraContext context, int width, int height, bool deferred = false) =>
             RenderShadows(camera, context, width, height, deferred);
-        internal static void AddPassShadowForTests(Light light, bool receives, Dictionary<int, object> properties, out string keyword, out string softKeyword) =>
-            AddPassShadow(light, receives, properties, out keyword, out softKeyword);
+        static readonly DrawPropertyBuffer s_AddPassShadowTestScratch = new DrawPropertyBuffer(8);
+        static readonly Vector4[] s_ShadowOffsetsScratch = new Vector4[4];
+
+        internal static void AddPassShadowForTests(Light light, bool receives, Dictionary<int, object> properties, out string keyword, out string softKeyword)
+        {
+            s_AddPassShadowTestScratch.Clear();
+            AddPassShadow(light, receives, s_AddPassShadowTestScratch, out keyword, out softKeyword);
+            s_AddPassShadowTestScratch.CopyTo(properties);
+            if (properties.TryGetValue(s_ShadowOffsetsId, out var offsets) && ReferenceEquals(offsets, s_ShadowOffsetsScratch))
+                properties[s_ShadowOffsetsId] = (Vector4[])s_ShadowOffsetsScratch.Clone();
+            s_AddPassShadowTestScratch.Clear();
+        }
         internal static void ReleaseShadowTemporariesForTests() => ReleaseShadowTemporaries();
 
         internal static bool BuiltinSeesShadowSplit(in DrawItem source, in ShadowSplitData split)
@@ -874,32 +884,37 @@ namespace Unbound.Runtime
 
         /// <summary>A ForwardAdd draw's shadow of its light: the light's shadow map and variables,
         /// and the keywords that sample it.</summary>
-        static void AddPassShadow(Light light, bool receives, Dictionary<int, object> properties, out string keyword, out string softKeyword)
+        static void AddPassShadow(Light light, bool receives, DrawPropertyBuffer properties, out string keyword, out string softKeyword)
         {
             keyword = softKeyword = null;
             if (!receives || !s_LightShadows.TryGetValue(light, out var shadow)) return;
-            properties[s_ShadowMapTextureId] = shadow.Map;
-            properties[s_LightShadowDataId] = shadow.Data;
+            properties.SetTexture(s_ShadowMapTextureId, shadow.Map);
+            properties.SetVector(s_LightShadowDataId, shadow.Data);
             if (shadow.Screen)
             {
                 if (shadow.HasWorldToShadow)
-                    properties[s_WorldToShadowId] = shadow.WorldToShadow;
+                    properties.SetMatrixArray(s_WorldToShadowId, shadow.WorldToShadow);
                 keyword = "SHADOWS_SCREEN";
                 return;
             }
             if (shadow.Cube)
             {
-                properties[s_LightPositionRangeId] = shadow.PositionRange;
-                properties[s_LightProjectionParamsId] = shadow.ProjectionParams;
+                properties.SetVector(s_LightPositionRangeId, shadow.PositionRange);
+                properties.SetVector(s_LightProjectionParamsId, shadow.ProjectionParams);
                 keyword = "SHADOWS_CUBE";
                 if (shadow.Soft) softKeyword = "SHADOWS_SOFT";
                 return;
             }
-            properties[s_WorldToShadowId] = shadow.WorldToShadow;
+            properties.SetMatrixArray(s_WorldToShadowId, shadow.WorldToShadow);
             keyword = "SHADOWS_DEPTH";
             if (!shadow.Soft) return;
             float h = 0.5f / shadow.Map.width;
-            properties[s_ShadowOffsetsId] = new[] { new Vector4(-h, -h, 0f, 0f), new Vector4(h, -h, 0f, 0f), new Vector4(-h, h, 0f, 0f), new Vector4(h, h, 0f, 0f) };
+            var offsets = s_ShadowOffsetsScratch;
+            offsets[0] = new Vector4(-h, -h, 0f, 0f);
+            offsets[1] = new Vector4(h, -h, 0f, 0f);
+            offsets[2] = new Vector4(-h, h, 0f, 0f);
+            offsets[3] = new Vector4(h, h, 0f, 0f);
+            properties.SetVectorArray(s_ShadowOffsetsId, offsets);
             softKeyword = "SHADOWS_SOFT";
         }
 

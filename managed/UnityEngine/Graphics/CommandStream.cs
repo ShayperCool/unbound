@@ -1407,6 +1407,7 @@ namespace Unbound.Runtime
             internal uint Components;
             internal float[] Array;
             internal Vector4[] VectorArray;
+            internal Matrix4x4[] MatrixArray;
             /// <summary>A shared array (<see cref="SharedArrayKind"/>): defined in the stream, or
             /// referenced when it is already (decided when written: resolving can hand over).</summary>
             internal SharedArray Shared;
@@ -1438,7 +1439,60 @@ namespace Unbound.Runtime
 
         static readonly List<PropertyValue> s_Properties = new List<PropertyValue>();
 
-        static void Resolve(Dictionary<int, object> properties)
+        static void ResolveTypedBuffer(DrawPropertyBuffer buffer, int command, PendingMotion motion, uint propCount, bool deduplicate)
+        {
+            var entries = buffer.Entries;
+            for (int i = 0; i < entries.Length; i++)
+            {
+                ref readonly var e = ref entries[i];
+                if (command >= 0 && e.PropertyId == s_BaseCommandId) continue;
+                if (IsMotionValue(motion, e.PropertyId)) continue;
+                if ((uint)e.PropertyId >= propCount) continue;
+                var value = new PropertyValue { PropertyId = e.PropertyId, Kind = e.Kind };
+                switch (e.Kind)
+                {
+                    case FloatKind: value.Vector = new Vector4(e.Float, 0, 0, 0); break;
+                    case IntKind: value.Int = e.Int; break;
+                    case VectorKind: value.Vector = e.Vector; break;
+                    case MatrixKind: value.Matrix = e.Matrix; break;
+                    case TextureKind: value.Texture = TextureHandles.Of(e.Texture); break;
+                    case ArrayKind:
+                        if (e.VectorArray != null)
+                        {
+                            value.Components = 4;
+                            value.VectorArray = e.VectorArray;
+                        }
+                        else if (e.MatrixArray != null)
+                        {
+                            value.Components = 16;
+                            value.MatrixArray = e.MatrixArray;
+                        }
+                        else continue;
+                        break;
+                    default: continue;
+                }
+                if (deduplicate)
+                {
+                    bool replaced = false;
+                    for (int j = 0; j < s_Properties.Count; j++)
+                    {
+                        if (s_Properties[j].PropertyId == value.PropertyId)
+                        {
+                            s_Properties[j] = value;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) s_Properties.Add(value);
+                }
+                else
+                {
+                    s_Properties.Add(value);
+                }
+            }
+        }
+
+        static void Resolve(Dictionary<int, object> properties, DrawPropertyBuffer typedProperties = null, DrawPropertyBuffer extraProperties = null)
         {
             s_Properties.Clear();
             // An indirect draw's command index wins over a block's value of the same name.
@@ -1461,9 +1515,9 @@ namespace Unbound.Runtime
                 s_Properties.Add(new PropertyValue { PropertyId = s_ForceNoMotionId, Kind = FloatKind, Vector = s_MotionParams });
                 s_Properties.Add(new PropertyValue { PropertyId = s_MotionVectorDepthBiasId, Kind = FloatKind });
             }
+            uint propCount = (uint)Shader.PropertyCount;
             if (properties != null)
             {
-                uint propCount = (uint)Shader.PropertyCount;
                 foreach (var p in properties)
                 {
                     if (command >= 0 && p.Key == s_BaseCommandId) continue;
@@ -1483,6 +1537,7 @@ namespace Unbound.Runtime
                         case GraphicsBufferHandle h: value.Kind = BufferKind; value.Texture = h.value; break;
                         case SharedArray shared: value.Kind = SharedArrayKind; value.Shared = shared; break;
                         case Vector4[] vs: value.Kind = ArrayKind; value.Components = 4; value.VectorArray = vs; break;
+                        case Matrix4x4[] ms: value.Kind = ArrayKind; value.Components = 16; value.MatrixArray = ms; break;
                         default:
                             if (!ArrayData(p.Value, out value.Components, out value.Array)) continue;
                             value.Kind = ArrayKind;
@@ -1491,6 +1546,10 @@ namespace Unbound.Runtime
                     s_Properties.Add(value);
                 }
             }
+            if (typedProperties != null && typedProperties.Count > 0)
+                ResolveTypedBuffer(typedProperties, command, motion, propCount, deduplicate: s_Properties.Count > 0);
+            if (extraProperties != null && extraProperties.Count > 0)
+                ResolveTypedBuffer(extraProperties, command, motion, propCount, deduplicate: s_Properties.Count > 0);
         }
 
         /// <summary>A mesh's submesh with a material: <paramref name="pass"/> <see cref="ForwardPasses"/>
@@ -1501,10 +1560,13 @@ namespace Unbound.Runtime
 
         internal static void Draw(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model, Color color,
             ulong mainTexture = 0, Rect? clip = null, Dictionary<int, object> properties = null, bool rawWinding = false, bool flipWinding = false,
-            DrawTint tint = DrawTint.None, bool immutableProperties = false)
+            DrawTint tint = DrawTint.None, bool immutableProperties = false,
+            DrawPropertyBuffer typedProperties = null, DrawPropertyBuffer extraProperties = null)
         {
             if (s_State.Scissor is Rect scissor) clip = clip.HasValue ? Intersect(clip.Value, scissor) : scissor;
-            bool hasInternalPending = s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None;
+            bool hasTyped = typedProperties != null && typedProperties.Count > 0;
+            bool hasExtra = extraProperties != null && extraProperties.Count > 0;
+            bool hasInternalPending = s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None || hasTyped || hasExtra;
             bool reuseProps = immutableProperties && !hasInternalPending && properties != null && properties.Count > 0
                 && ReferenceEquals(properties, s_LastDrawProps) && properties.Count == s_LastDrawPropsCount;
             Span<PropertyValue> props = default;
@@ -1516,7 +1578,7 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    Resolve(properties);
+                    Resolve(properties, typedProperties, extraProperties);
                     props = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_Properties);
                     // Emit any DefineStringOp records after Resolve (which may trigger a stream flush)
                     // and before DrawOp so all string ids referenced by DrawOp are already defined.
@@ -1651,6 +1713,7 @@ namespace Unbound.Runtime
                     case BufferKind: U64(p.Texture); break;
                     case ArrayKind:
                         if (p.VectorArray != null) Vector4s(p.VectorArray);
+                        else if (p.MatrixArray != null) Matrix4x4s(p.MatrixArray);
                         else Floats(p.Components, p.Array);
                         break;
                     case SharedArrayKind:
@@ -1684,6 +1747,24 @@ namespace Unbound.Runtime
                     f[3] = data[i].w;
                     f += 4;
                 }
+            }
+            s_Length += bytes;
+        }
+
+        /// <summary>A <see cref="Matrix4x4"/> array written directly into the command stream without
+        /// allocating an intermediate <see cref="float"/> array.</summary>
+        static void Matrix4x4s(Matrix4x4[] data)
+        {
+            int count = data.Length * 16;
+            U32(16);
+            U32((uint)count);
+            if (count == 0) return;
+            int bytes = count * 4;
+            Reserve(bytes);
+            fixed (byte* dst = &s_Buffer[s_Length])
+            {
+                for (int i = 0; i < data.Length; i++)
+                    Unsafe.WriteUnaligned(dst + i * 64, data[i]);
             }
             s_Length += bytes;
         }

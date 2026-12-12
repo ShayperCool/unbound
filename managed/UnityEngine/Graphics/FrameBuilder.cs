@@ -445,6 +445,8 @@ namespace Unbound.Runtime
             internal SortLevel[] Groups;
             /// <summary>Per-draw properties (a Graphics.DrawMesh property block); null when none.</summary>
             internal Dictionary<int, object> Properties;
+            /// <summary>Typed unboxed per-draw properties (terrain detail constants, etc.); null when none.</summary>
+            internal DrawPropertyBuffer TypedProperties;
             /// <summary>The renderer the draw is of (null for engine-made draws).</summary>
             internal Renderer Renderer;
             /// <summary>The renderer whose sprite mask interaction the draw follows (renderers drawn
@@ -717,7 +719,8 @@ namespace Unbound.Runtime
         /// <summary>Adds one draw per submesh/material pair of a mesh renderer.</summary>
         internal static void AddMeshDraws(Renderer renderer, Mesh mesh, Matrix4x4 model, Color color, CameraContext camera, List<DrawItem> into, Texture mainTexture = null,
             Dictionary<int, object> properties = null, int firstMaterial = 0, int materialCount = -1, DrawTint tint = DrawTint.None, bool fallbackSingleMaterial = false,
-            DrawSetup? setup = null, int submeshOffset = 0, int submeshLimit = -1, bool staticBatched = false, int[] staticBatchSubmeshes = null)
+            DrawSetup? setup = null, int submeshOffset = 0, int submeshLimit = -1, bool staticBatched = false, int[] staticBatchSubmeshes = null,
+            DrawPropertyBuffer typedProperties = null)
         {
             var materials = renderer.m_Materials;
             int end = materialCount < 0 ? materials.Length : Math.Min(materials.Length, firstMaterial + materialCount);
@@ -855,6 +858,7 @@ namespace Unbound.Runtime
                 dst.Groups = groups;
                 dst.Renderer = renderer;
                 dst.Properties = properties;
+                dst.TypedProperties = typedProperties;
                 dst.Setup = setup;
                 dst.PreFiltered = preFiltered;
             }
@@ -2497,7 +2501,7 @@ namespace Unbound.Runtime
                                 if (probes && !headSbLm && nextSbMr.lightProbeUsage != headSbMr.lightProbeUsage) break;
                                 if (checkWindTrees && (!ReferenceEquals(nextSbWind, headSbWind) || nextSbWindDrawn != headSbWindDrawn || nextSbWindMotion != headSbWindMotion)) break;
                                 if (checkReflectionProbes && !ReflectionProbe.SameProbeBlend(headSbMr, nextSbMr, srp: true)) break;
-                                if (!SameDrawProperties(item.Properties, next.Properties)) break;
+                                if (!SameDrawProperties(item.Properties, next.Properties) || !ReferenceEquals(item.TypedProperties, next.TypedProperties)) break;
                                 batchIndexCount += next.StaticBatchIndexCount;
                                 batchLen++;
                             }
@@ -2606,7 +2610,7 @@ namespace Unbound.Runtime
                                         if (probes && !headLightmapped && nextMr.lightProbeUsage != headMr.lightProbeUsage) break;
                                         if (checkWindTrees && (!ReferenceEquals(nextWind, headWind) || nextWindDrawn != headWindDrawn || nextWindMotion != headWindMotion)) break;
                                         if (checkReflectionProbes && !ReflectionProbe.SameProbeBlend(headMr, nextMr, srp: true)) break;
-                                        if (!SameDrawProperties(item.Properties, next.Properties)) break;
+                                        if (!SameDrawProperties(item.Properties, next.Properties) || !ReferenceEquals(item.TypedProperties, next.TypedProperties)) break;
                                         batchLen++;
                                     }
                                     if (batchLen >= 2)
@@ -3287,7 +3291,7 @@ namespace Unbound.Runtime
                                     break;
                                 if (IsMirrored(in next.Model) != headMirrored || nextMr.renderingLayerMask != headRlm) break;
                                 if (checkWindTrees && (!ReferenceEquals(nextWind, headWind) || nextWindDrawn != headWindDrawn || nextWindMotion != headWindMotion)) break;
-                                if (!SameDrawProperties(item.Properties, next.Properties)) break;
+                                if (!SameDrawProperties(item.Properties, next.Properties) || !ReferenceEquals(item.TypedProperties, next.TypedProperties)) break;
                                 batchLen++;
                             }
                             if (batchLen >= 2)
@@ -4195,7 +4199,7 @@ namespace Unbound.Runtime
         /// <summary>A renderer's built-in forward passes: all of them at once, or one by one
         /// leaving out the LightModes its material disables.</summary>
         static void EmitForward(in DrawItem item, ulong material, bool lightmaps = true, bool probes = true,
-            Dictionary<int, object> extra = null, string extraKeyword = null, string extraKeyword2 = null,
+            DrawPropertyBuffer extra = null, string extraKeyword = null, string extraKeyword2 = null,
             RenderDispatchContext dispatch = RenderDispatchContext.Unknown)
         {
             var info = item.Material.HasDisabledPasses ? ShaderPassInfo.Of(item.Material.shader) : null;
@@ -4282,6 +4286,8 @@ namespace Unbound.Runtime
             return properties;
         }
 
+        static readonly DrawPropertyBuffer s_WindProperties = new DrawPropertyBuffer(32);
+
         static Dictionary<int, object> ApplyRendererLightingCore(Renderer renderer, Material material,
             Dictionary<int, object> properties, ref bool owned, ref uint keywordBits, bool lightmaps, bool probes, bool proxyVolumes, bool srp,
             bool checkReflectionProbes, bool checkWindTrees)
@@ -4296,6 +4302,28 @@ namespace Unbound.Runtime
                     properties = ReflectionProbe.Apply(renderer, properties, ref owned, srp);
                 if (checkWindTrees || renderer is TreeRenderer)
                     properties = SpeedTreeWindSystem.Apply(renderer, material, properties, ref owned);
+            }
+            else if (probes && renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
+            {
+                properties = BakedLighting.Apply(renderer, properties, ref owned, ref keywordBits, lightmaps: false, probes, proxyVolumes);
+            }
+            return properties;
+        }
+
+        static Dictionary<int, object> ApplyRendererLightingCore(Renderer renderer, Material material,
+            Dictionary<int, object> properties, ref DrawPropertyBuffer typedProperties, ref bool owned, ref uint keywordBits,
+            bool lightmaps, bool probes, bool proxyVolumes, bool srp, bool checkReflectionProbes, bool checkWindTrees)
+        {
+            if (IsMeshLike(renderer))
+            {
+                if (lightmaps || probes)
+                    properties = BakedLighting.Apply(renderer, properties, ref owned, ref keywordBits, lightmaps, probes, proxyVolumes);
+                if (s_ShadowmaskLight != null)
+                    properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, ref owned, ref keywordBits);
+                if (checkReflectionProbes)
+                    properties = ReflectionProbe.Apply(renderer, properties, ref owned, srp);
+                if (checkWindTrees || renderer is TreeRenderer)
+                    typedProperties = SpeedTreeWindSystem.ApplyToBuffer(renderer, material, typedProperties, s_WindProperties);
             }
             else if (probes && renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
             {
@@ -4402,12 +4430,13 @@ namespace Unbound.Runtime
                 Describe(item);
                 s_DrawCount++;
                 var properties = item.Properties;
+                var typedProperties = item.TypedProperties;
                 bool owned = false;
                 uint targetBits = keywords.GlobalBits;
                 if (renderer != null)
                 {
                     if (needLighting || renderer is TreeRenderer)
-                        properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref owned, ref targetBits,
+                        properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref typedProperties, ref owned, ref targetBits,
                             lightmaps, probes, proxyVolumes, srp: true, checkReflectionProbes, checkWindTrees);
                     if (rlm != DefaultRenderingLayerMask)
                         properties = WithRenderingLayer(rlm, properties, ref owned, srp: true);
@@ -4448,6 +4477,12 @@ namespace Unbound.Runtime
                 // (The pass count for the render counters, set just before each of the item's draws.)
                 if (hasDots)
                 {
+                    if (typedProperties != null && typedProperties.Count > 0)
+                    {
+                        var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                        typedProperties.CopyTo(merged);
+                        properties = merged;
+                    }
                     ulong dotsSrpKey = srpBatcherSetPass && !masking
                         ? ComputeSrpSetPassKey(effectiveMat, srpPassIndex, (item.Dots.Value.Header.Flags & 1u) != 0, drawMode: 2u) : 0UL;
                     BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes, manageCrossFadeKeyword: false, srpSetPassKey: dotsSrpKey);
@@ -4466,7 +4501,7 @@ namespace Unbound.Runtime
                     }
                     GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, item.MainTexture,
                         item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: flipWinding, tint: item.Tint,
-                        immutableProperties: !owned);
+                        immutableProperties: !owned, typedProperties: typedProperties);
                 }
                 if (profileDraw && passes > 0 && item.Material != null && item.Material.m_Handle == material)
                     item.Material.MarkProfilerDrawEmitted();
@@ -4634,10 +4669,11 @@ namespace Unbound.Runtime
                 Describe(head);
                 s_DrawCount++;
                 var properties = head.Properties;
+                var typedProperties = head.TypedProperties;
                 bool owned = false;
                 uint targetBits = keywords.GlobalBits;
                 if (needLighting)
-                    properties = ApplyRendererLightingCore(renderer, head.Material, properties, ref owned, ref targetBits,
+                    properties = ApplyRendererLightingCore(renderer, head.Material, properties, ref typedProperties, ref owned, ref targetBits,
                         lightmaps, probes, proxyVolumes, srp: true, checkReflectionProbes, checkWindTrees);
                 if (rlm != DefaultRenderingLayerMask)
                     properties = WithRenderingLayer(rlm, properties, ref owned, srp: true);
@@ -4651,7 +4687,7 @@ namespace Unbound.Runtime
                 }
                 GfxStream.DrawIndexRange(firstIndex, indexCount, 0);
                 GfxStream.Draw(head.Mesh, head.Submesh, material, pass, head.Model, head.Color, head.MainTexture,
-                    null, properties, flipWinding: false, tint: DrawTint.None, immutableProperties: !owned);
+                    null, properties, flipWinding: false, tint: DrawTint.None, immutableProperties: !owned, typedProperties: typedProperties);
                 if (profileDraw && passes > 0 && head.Material != null && head.Material.m_Handle == material)
                     head.Material.MarkProfilerDrawEmitted();
             }
@@ -4672,11 +4708,12 @@ namespace Unbound.Runtime
             Describe(head);
             s_DrawCount++;
             var properties = head.Properties;
+            var typedProperties = head.TypedProperties;
             bool owned = false;
             uint targetBits = keywords.GlobalBits;
             var renderer = head.Renderer;
             if (lightmaps || probes || checkReflectionProbes || checkWindTrees || s_ShadowmaskLight != null)
-                properties = ApplyRendererLightingCore(renderer, head.Material, properties, ref owned, ref targetBits,
+                properties = ApplyRendererLightingCore(renderer, head.Material, properties, ref typedProperties, ref owned, ref targetBits,
                     lightmaps, probes, proxyVolumes, srp: true, checkReflectionProbes, checkWindTrees);
             uint rlm = renderer.renderingLayerMask;
             if (rlm != DefaultRenderingLayerMask)
@@ -4688,7 +4725,7 @@ namespace Unbound.Runtime
                 Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(ComputeSrpSetPassKey(effectiveMat, srpPassIndex, IsMirrored(in head.Model), drawMode: 1u));
             GfxStream.InstancedBatch(models, lightmapSts, ReadOnlySpan<Vector2>.Empty, terrainPatchData, stillMotion: stillMotion);
             GfxStream.Draw(head.Mesh, head.Submesh, material, pass, head.Model, head.Color, head.MainTexture,
-                null, properties, flipWinding: false, tint: DrawTint.None, immutableProperties: !owned);
+                null, properties, flipWinding: false, tint: DrawTint.None, immutableProperties: !owned, typedProperties: typedProperties);
             if (profileDraw && passes > 0 && head.Material != null && head.Material.m_Handle == material)
                 head.Material.MarkProfilerDrawEmitted();
         }
@@ -4696,7 +4733,7 @@ namespace Unbound.Runtime
         /// <summary>A draw, with what the baked lighting gives its renderer (lightmap or light
         /// probes, <see cref="BakedLighting.Apply"/>): its keywords are on for the draw alone.</summary>
         static void EmitDraw(in DrawItem item, ulong material, int pass, bool lightmaps = true, bool probes = true,
-            Dictionary<int, object> extra = null, string extraKeyword = null, string extraKeyword2 = null, string extraKeyword3 = null,
+            DrawPropertyBuffer extra = null, string extraKeyword = null, string extraKeyword2 = null, string extraKeyword3 = null,
             RenderDispatchContext dispatch = RenderDispatchContext.Unknown, bool srp = false, bool proxyVolumes = true,
             int passes = 1, bool profileDraw = true, bool reflectionProbes = true)
         {
@@ -4705,6 +4742,7 @@ namespace Unbound.Runtime
             s_DrawCount++;
             s_DrawKeywords.Clear();
             var properties = item.Properties;
+            var typedProperties = item.TypedProperties;
             bool owned = false;
             uint keywordBits = 0;
             var renderer = item.Renderer;
@@ -4713,7 +4751,7 @@ namespace Unbound.Runtime
             if (renderer != null)
             {
                 if (lightmaps || probes || checkProbes || checkWindTrees || renderer is TreeRenderer || s_ShadowmaskLight != null)
-                    properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref owned, ref keywordBits,
+                    properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref typedProperties, ref owned, ref keywordBits,
                         lightmaps, probes, proxyVolumes, srp, checkProbes, checkWindTrees);
             }
             else if (item.Lighting != null)
@@ -4728,12 +4766,6 @@ namespace Unbound.Runtime
             }
             var rlm = renderer != null ? renderer.renderingLayerMask : item.RenderingLayerMask;
             properties = WithRenderingLayer(rlm, properties, ref owned, srp);
-            if (extra != null)
-            {
-                var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
-                foreach (var pair in extra) merged[pair.Key] = pair.Value;
-                properties = merged;
-            }
             if (keywordBits != 0) BakedLighting.AppendKeywordBits(keywordBits, s_DrawKeywords);
             if (extraKeyword != null) s_DrawKeywords.Add(extraKeyword);
             if (extraKeyword2 != null) s_DrawKeywords.Add(extraKeyword2);
@@ -4747,14 +4779,25 @@ namespace Unbound.Runtime
             bool restoreCanvasClip = item.CanvasDraw && Shader.s_GlobalKeywords.Contains("UNITY_UI_CLIP_RECT");
             if (restoreCanvasClip) GfxStream.Keyword("UNITY_UI_CLIP_RECT", false);
             // (The pass count for the render counters, set just before each of the item's draws.)
-            if (item.Dots.HasValue) BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes);
+            if (item.Dots.HasValue)
+            {
+                if ((typedProperties != null && typedProperties.Count > 0) || (extra != null && extra.Count > 0))
+                {
+                    var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                    typedProperties?.CopyTo(merged);
+                    extra?.CopyTo(merged);
+                    properties = merged;
+                }
+                BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes);
+            }
             else
             {
                 Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
                 bool flipWinding = renderer is SkinnedMeshRenderer smr && smr.DrawFlipWinding(item.Model);
                 GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, item.MainTexture,
-                item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: flipWinding, tint: item.Tint);
+                    item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: flipWinding, tint: item.Tint,
+                    typedProperties: typedProperties, extraProperties: extra);
             }
             if (profileDraw && passes > 0 && item.Material != null && item.Material.m_Handle == material) item.Material.MarkProfilerDrawEmitted();
             if (restoreCanvasClip) GfxStream.Keyword("UNITY_UI_CLIP_RECT", true);
@@ -6712,7 +6755,17 @@ namespace Unbound.Runtime
             s_Items.Clear();
         }
 
-        static readonly Dictionary<int, object> s_VertexLitProperties = new Dictionary<int, object>(4);
+        static readonly DrawPropertyBuffer s_VertexLitProperties = new DrawPropertyBuffer(4);
+        static readonly DrawPropertyBuffer s_ForwardBaseExtra = new DrawPropertyBuffer(16);
+        static readonly DrawPropertyBuffer s_ForwardAddExtra = new DrawPropertyBuffer(16);
+        static readonly DrawPropertyBuffer s_DeferredLightProperties = new DrawPropertyBuffer(16);
+        static readonly int s_SHArId = Shader.PropertyToID("unity_SHAr");
+        static readonly int s_SHAgId = Shader.PropertyToID("unity_SHAg");
+        static readonly int s_SHAbId = Shader.PropertyToID("unity_SHAb");
+        static readonly int s_SHBrId = Shader.PropertyToID("unity_SHBr");
+        static readonly int s_SHBgId = Shader.PropertyToID("unity_SHBg");
+        static readonly int s_SHBbId = Shader.PropertyToID("unity_SHBb");
+        static readonly int s_SHCId = Shader.PropertyToID("unity_SHC");
 
         /// <summary><see cref="s_Items"/>[from..to] as draws (sorted). A lit renderer's draw is its
         /// base passes (with its vertex and SH lights), then its ForwardAdd pass once per pixel
@@ -6802,42 +6855,51 @@ namespace Unbound.Runtime
             }
             var baseLight = otherBase ? ForwardLights.BaseLightFor(layer) : main;
             ForwardLights.Classify(bounds, layer, s_ObjectLights, baseLight);
-            Dictionary<int, object> extra = null;
+            DrawPropertyBuffer extra = null;
             string keyword = null;
             if (otherBase)
             {
-                extra = new Dictionary<int, object>();
-                extra[s_OcclusionMaskSelectorId] = ForwardLights.OcclusionMaskSelector(baseLight);
+                extra = s_ForwardBaseExtra;
+                extra.Clear();
+                extra.SetVector(s_OcclusionMaskSelectorId, ForwardLights.OcclusionMaskSelectorVector(baseLight));
                 if (baseLight != null)
                 {
                     var forward = baseLight.transform.forward;
-                    extra[s_WorldSpaceLightPos0Id] = new Vector4(-forward.x, -forward.y, -forward.z, 0f);
-                    extra[s_LightColor0Id] = (Vector4)baseLight.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear) * BakedLighting.ProbeOcclusion(item.Renderer, baseLight);
+                    extra.SetVector(s_WorldSpaceLightPos0Id, new Vector4(-forward.x, -forward.y, -forward.z, 0f));
+                    extra.SetVector(s_LightColor0Id, (Vector4)baseLight.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear) * BakedLighting.ProbeOcclusion(item.Renderer, baseLight));
                 }
                 else
                 {
-                    extra[s_WorldSpaceLightPos0Id] = Vector4.zero;
-                    extra[s_LightColor0Id] = Vector4.zero;
+                    extra.SetVector(s_WorldSpaceLightPos0Id, Vector4.zero);
+                    extra.SetVector(s_LightColor0Id, Vector4.zero);
                 }
             }
             if (s_ObjectLights.Vertex.Count > 0)
             {
-                extra ??= new Dictionary<int, object>();
+                if (extra == null)
+                {
+                    extra = s_ForwardBaseExtra;
+                    extra.Clear();
+                }
                 ForwardLights.VertexLightProperties(s_ObjectLights, extra);
                 keyword = "VERTEXLIGHT_ON";
             }
             if (s_ObjectLights.Spherical.Count > 0)
             {
-                extra ??= new Dictionary<int, object>();
+                if (extra == null)
+                {
+                    extra = s_ForwardBaseExtra;
+                    extra.Clear();
+                }
                 var sh = ForwardLights.WithSphericalLights(RenderSettings.ambientProbe, s_ObjectLights, bounds.center);
                 sh.ShaderConstants(out var ar, out var ag, out var ab, out var br, out var bg, out var bb, out var c);
-                extra[Shader.PropertyToID("unity_SHAr")] = ar;
-                extra[Shader.PropertyToID("unity_SHAg")] = ag;
-                extra[Shader.PropertyToID("unity_SHAb")] = ab;
-                extra[Shader.PropertyToID("unity_SHBr")] = br;
-                extra[Shader.PropertyToID("unity_SHBg")] = bg;
-                extra[Shader.PropertyToID("unity_SHBb")] = bb;
-                extra[Shader.PropertyToID("unity_SHC")] = c;
+                extra.SetVector(s_SHArId, ar);
+                extra.SetVector(s_SHAgId, ag);
+                extra.SetVector(s_SHAbId, ab);
+                extra.SetVector(s_SHBrId, br);
+                extra.SetVector(s_SHBgId, bg);
+                extra.SetVector(s_SHBbId, bb);
+                extra.SetVector(s_SHCId, c);
             }
             s_ShadowmaskLight = baseLight;
             try
@@ -6864,23 +6926,32 @@ namespace Unbound.Runtime
                     EmitForward(item, s_MaterialHandles[i], true, true, extra, keyword, shadowKeyword, dispatch);
                 }
             }
-            finally { s_ShadowmaskLight = null; }
+            finally
+            {
+                s_ShadowmaskLight = null;
+                extra?.Clear();
+            }
             if (s_ObjectLights.Pixel.Count == 0) return;
             int addPass = ForwardAddPass(item.Material.shader);
             if (addPass < 0 || item.Material.PassDisabled("ForwardAdd")) return;
             bool receives = ReceivesShadows(item);
+            var addProperties = s_ForwardAddExtra;
             for (int p = 0; p < s_ObjectLights.Pixel.Count; p++)
             {
                 var light = s_ObjectLights.Pixel[p];
-                var properties = new Dictionary<int, object>();
-                string lightKeyword = ForwardLights.AddPassProperties(light, s_ObjectLights.PixelScale(p), properties);
-                AddPassShadow(light, receives, properties, out var shadowDepth, out var shadowSoft);
+                addProperties.Clear();
+                string lightKeyword = ForwardLights.AddPassProperties(light, s_ObjectLights.PixelScale(p), addProperties);
+                AddPassShadow(light, receives, addProperties, out var shadowDepth, out var shadowSoft);
                 float occlusion = BakedLighting.ProbeOcclusion(item.Renderer, light);
-                if (occlusion != 1f) properties[s_LightColor0Id] = (Vector4)properties[s_LightColor0Id] * occlusion;
+                if (occlusion != 1f) addProperties.ScaleVector(s_LightColor0Id, occlusion);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawLight(light);
                 s_ShadowmaskLight = light;
-                try { EmitDraw(item, s_MaterialHandles[i], addPass, false, false, properties, lightKeyword, shadowDepth, shadowSoft, dispatch); }
-                finally { s_ShadowmaskLight = null; }
+                try { EmitDraw(item, s_MaterialHandles[i], addPass, false, false, addProperties, lightKeyword, shadowDepth, shadowSoft, dispatch); }
+                finally
+                {
+                    s_ShadowmaskLight = null;
+                    addProperties.Clear();
+                }
             }
         }
 

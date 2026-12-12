@@ -28,6 +28,10 @@ namespace UnityEngine
             internal bool? m_SourceTangentChannel;
             internal int m_MaximumLOD = -1;
             internal string m_SourceKey;
+            internal string m_CachedDrawnName;
+            internal string m_CachedDrawnSourceName;
+            internal int m_CachedDrawnLod;
+            internal bool m_HasCachedDrawnName;
             internal Unbound.Runtime.ShaderPassInfo m_PassInfo;
             internal int m_PassInfoLod = int.MinValue;
             internal int m_PassInfoGeneration = -1;
@@ -340,13 +344,24 @@ namespace UnityEngine
 
         /// <summary>The name the renderer knows the shader by: with the maximum LOD when one
         /// applies (<c>Name|lod=N</c>: the first SubShader whose LOD is at most N, SubShaders
-        /// without one being LOD 0, else the fallback's under the same limit).</summary>
+        /// without one being LOD 0, else the fallback's under the same limit). Cached until
+        /// <see cref="EffectiveLOD"/> or <see cref="SourceName"/> changes.</summary>
         internal string DrawnName
         {
             get
             {
                 int lod = EffectiveLOD;
-                return lod == int.MaxValue ? SourceName : SourceName + "|lod=" + lod.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                string source = SourceName;
+                if (lod == int.MaxValue) return source;
+                if (m_State.m_HasCachedDrawnName && m_State.m_CachedDrawnLod == lod
+                    && ReferenceEquals(m_State.m_CachedDrawnSourceName, source))
+                    return m_State.m_CachedDrawnName;
+                string drawn = source + "|lod=" + lod.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                m_State.m_CachedDrawnLod = lod;
+                m_State.m_CachedDrawnSourceName = source;
+                m_State.m_CachedDrawnName = drawn;
+                m_State.m_HasCachedDrawnName = true;
+                return drawn;
             }
         }
 

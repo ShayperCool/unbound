@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.CompilerServices;
 
 namespace UnityEngine
 {
@@ -55,8 +54,8 @@ namespace UnityEngine
             return a;
         }
 
-        /// <summary>The 30 constants as boxed Vector4 values, updated in place each frame.</summary>
-        internal readonly object[] Values = NewValues(ConstantCount);
+        /// <summary>The 30 constants as typed Vector4 values, updated in place each frame.</summary>
+        internal readonly Vector4[] Values = new Vector4[ConstantCount];
 
         /// <summary>A SpeedTree 8 wind starts blowing along +x (its direction and the previous
         /// update's), where a SpeedTree 9 wind starts without one: a wind from the first frame
@@ -68,7 +67,7 @@ namespace UnityEngine
             m_Direction = m_PreviousDirection = Vector3.right;
         }
 
-        internal override object[] Constants => Values;
+        internal override Vector4[] Constants => Values;
 
         /// <summary>Advances the wind to <paramref name="time"/> under the scene's wind (a unit
         /// direction, or zero, and its strength) and updates <see cref="Values"/>.</summary>
@@ -257,6 +256,6 @@ namespace UnityEngine
             return l != 0f ? new Vector4(ax / l, ay / l, az / l, l) : Vector4.zero;
         }
 
-        void Set(int index, Vector4 value) => Unsafe.Unbox<Vector4>(Values[index]) = value;
+        void Set(int index, Vector4 value) => Values[index] = value;
     }
 }

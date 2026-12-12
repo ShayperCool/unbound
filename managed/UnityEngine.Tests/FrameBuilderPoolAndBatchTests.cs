@@ -876,5 +876,141 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(shader);
             }
         }
+
+        [Fact]
+        public void Shader_DrawnName_CachesAndInvalidatesOnLodOrSourceNameChange()
+        {
+            int previousGlobal = Shader.globalMaximumLOD;
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"PoolTest/DrawnNameCache\" { SubShader { LOD 300 Pass { } } }");
+            try
+            {
+                Shader.globalMaximumLOD = int.MaxValue;
+                shader.maximumLOD = -1;
+                Assert.Same(shader.SourceName, shader.DrawnName);
+
+                // Setting maximumLOD caches the concatenated DrawnName without reallocating on repeat reads.
+                shader.maximumLOD = 200;
+                string lod200First = shader.DrawnName;
+                Assert.Equal(shader.SourceName + "|lod=200", lod200First);
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                string lod200Second = shader.DrawnName;
+                Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+                Assert.Same(lod200First, lod200Second);
+
+                // Changing maximumLOD invalidates the cached DrawnName.
+                shader.maximumLOD = 100;
+                string lod100 = shader.DrawnName;
+                Assert.Equal(shader.SourceName + "|lod=100", lod100);
+                Assert.NotSame(lod200First, lod100);
+
+                // Edge case: int.MinValue LOD still caches and invalidates properly.
+                shader.maximumLOD = int.MinValue;
+                string lodMinFirst = shader.DrawnName;
+                Assert.Equal(shader.SourceName + "|lod=" + int.MinValue.ToString(System.Globalization.CultureInfo.InvariantCulture), lodMinFirst);
+                Assert.Same(lodMinFirst, shader.DrawnName);
+
+                // Reverting maximumLOD to -1 follows globalMaximumLOD.
+                shader.maximumLOD = -1;
+                Shader.globalMaximumLOD = 250;
+                string global250 = shader.DrawnName;
+                Assert.Equal(shader.SourceName + "|lod=250", global250);
+                Assert.Same(global250, shader.DrawnName);
+
+                // Changing SourceName (via m_SourceKey) invalidates the cache.
+                shader.m_SourceKey = "PoolTest/DrawnNameCache#0123456789abcdef";
+                string withKey = shader.DrawnName;
+                Assert.Equal("PoolTest/DrawnNameCache#0123456789abcdef|lod=250", withKey);
+                Assert.Same(withKey, shader.DrawnName);
+            }
+            finally
+            {
+                Shader.globalMaximumLOD = previousGlobal;
+                Object.DestroyImmediate(shader);
+            }
+        }
+
+        [Fact]
+        public void DrawPropertyBuffer_TypedStorage_ReusesAndPreservesOverrideSemantics()
+        {
+            int vecId = Shader.PropertyToID("_PoolTestTypedVec");
+            int matId = Shader.PropertyToID("_PoolTestTypedMat");
+            int arrId = Shader.PropertyToID("_PoolTestTypedArr");
+            var buf = new DrawPropertyBuffer(4);
+            var mat = Matrix4x4.Translate(new Vector3(1f, 2f, 3f));
+            var arr = new[] { new Vector4(1f, 2f, 3f, 4f) };
+
+            buf.SetVector(vecId, new Vector4(2f, 4f, 6f, 8f));
+            buf.SetMatrix(matId, in mat);
+            buf.SetVectorArray(arrId, arr);
+
+            // Upsert and scale must not allocate after initial capacity is reserved.
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            buf.SetVector(vecId, new Vector4(4f, 8f, 12f, 16f));
+            buf.ScaleVector(vecId, 0.5f);
+            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+            Assert.Equal(3, buf.Count);
+            Assert.Equal(new Vector4(2f, 4f, 6f, 8f), buf[vecId]);
+
+            var dict = new Dictionary<int, object>();
+            buf.CopyTo(dict);
+            Assert.Equal(new Vector4(2f, 4f, 6f, 8f), (Vector4)dict[vecId]);
+            Assert.Equal(mat, (Matrix4x4)dict[matId]);
+            Assert.Same(arr, dict[arrId]);
+        }
+
+        [Fact]
+        public void SpeedTreeWind_ApplyToBuffer_MatchesDictionaryAndAllocatesNothing()
+        {
+            var go = new GameObject("SpeedTreeZeroAlloc");
+            var mesh = new Mesh { vertices = new[] { Vector3.zero, Vector3.up, Vector3.right }, triangles = new[] { 0, 1, 2 } };
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"PoolTest/SpeedTreeZeroAlloc\" { SubShader { Pass { } } }");
+            var mat = new Material(shader);
+            var windZoneGo = new GameObject("DirWind");
+            var zone = windZoneGo.AddComponent<WindZone>();
+            zone.mode = WindZoneMode.Directional;
+            zone.windMain = 1.5f;
+            var cfg = new SpeedTreeWindConfig9 { doShared = 1 };
+            var asset = new SpeedTreeWindAsset(1, cfg);
+            double prevTime = Time.s_Time;
+            try
+            {
+                go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mr = go.AddComponent<MeshRenderer>();
+                mr.sharedMaterial = mat;
+                var tree = go.AddComponent<Tree>();
+                tree.windAsset = asset;
+
+                Time.s_Time = 1f;
+                SpeedTreeWindSystem.Update();
+                var scratch = new DrawPropertyBuffer(32);
+
+                // Warm up shared buffer and verify values match Dictionary path.
+                var firstBuf = SpeedTreeWindSystem.ApplyToBuffer(mr, mat, null, scratch);
+                Assert.NotNull(firstBuf);
+                bool owned = false;
+                var dictProps = SpeedTreeWindSystem.Apply(mr, mat, null, ref owned);
+                int windVecId = Shader.PropertyToID("_ST_WindVector");
+                Assert.Equal((Vector4)dictProps[windVecId], firstBuf[windVecId]);
+
+                // Subsequent calls within the same wind epoch reuse the cached typed buffer with 0 allocations.
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var secondBuf = SpeedTreeWindSystem.ApplyToBuffer(mr, mat, null, scratch);
+                Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+                Assert.Same(firstBuf, secondBuf);
+            }
+            finally
+            {
+                Time.s_Time = prevTime;
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(windZoneGo);
+                Object.DestroyImmediate(asset);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(mesh);
+                SpeedTreeWindSystem.Update();
+            }
+        }
     }
 }

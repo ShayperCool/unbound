@@ -318,13 +318,16 @@ namespace Unbound.Runtime
         static readonly int s_4LightPosZ0 = Shader.PropertyToID("unity_4LightPosZ0");
         static readonly int s_4LightAtten0 = Shader.PropertyToID("unity_4LightAtten0");
         static readonly int s_LightColor = Shader.PropertyToID("unity_LightColor");
+        static readonly Vector4[] s_VertexLightColors = new Vector4[8];
 
-        /// <summary>The base pass's vertex lights (unity_4Light*, unity_LightColor).</summary>
-        internal static void VertexLightProperties(ObjectLights lights, Dictionary<int, object> into)
+        /// <summary>The base pass's vertex lights (unity_4Light*, unity_LightColor). Reuses a static
+        /// color array (callers serialize synchronously into GfxStream).</summary>
+        internal static void VertexLightProperties(ObjectLights lights, DrawPropertyBuffer into)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             Vector4 x = default, y = default, z = default, atten = default;
-            var colors = new Vector4[8];
+            var colors = s_VertexLightColors;
+            Array.Clear(colors, 0, colors.Length);
             int count = Math.Min(lights.Vertex.Count, 4);
             for (int i = 0; i < count; i++)
             {
@@ -336,11 +339,11 @@ namespace Unbound.Runtime
                 atten[i] = 25f / Mathf.Max(l.range * l.range, 1e-8f);
                 colors[i] = (Vector4)l.FinalColor(linear) * lights.VertexScale(i, count);
             }
-            into[s_4LightPosX0] = x;
-            into[s_4LightPosY0] = y;
-            into[s_4LightPosZ0] = z;
-            into[s_4LightAtten0] = atten;
-            into[s_LightColor] = colors;
+            into.SetVector(s_4LightPosX0, x);
+            into.SetVector(s_4LightPosY0, y);
+            into.SetVector(s_4LightPosZ0, z);
+            into.SetVector(s_4LightAtten0, atten);
+            into.SetVectorArray(s_LightColor, colors);
         }
 
         static readonly int s_WorldSpaceLightPos0 = Shader.PropertyToID("_WorldSpaceLightPos0");
@@ -350,8 +353,10 @@ namespace Unbound.Runtime
         static readonly int s_LightTextureB0 = Shader.PropertyToID("_LightTextureB0");
 
         static readonly int s_OcclusionMaskSelector = Shader.PropertyToID("unity_OcclusionMaskSelector");
-        static readonly object[] s_Selectors =
+        static readonly Vector4[] s_SelectorVectors =
             { new Vector4(1f, 0f, 0f, 0f), new Vector4(0f, 1f, 0f, 0f), new Vector4(0f, 0f, 1f, 0f), new Vector4(0f, 0f, 0f, 1f) };
+        static readonly object[] s_Selectors =
+            { s_SelectorVectors[0], s_SelectorVectors[1], s_SelectorVectors[2], s_SelectorVectors[3] };
 
         /// <summary>unity_OcclusionMaskSelector of a light's passes: its baked occlusion channel,
         /// the first without one (a realtime light, no light; measured in ForwardBase: Unity
@@ -363,34 +368,52 @@ namespace Unbound.Runtime
             return s_Selectors[channel >= 0 && channel < 4 ? channel : 0];
         }
 
+        internal static Vector4 OcclusionMaskSelectorVector(Light l)
+        {
+            int channel = l != null ? l.bakingOutput.occlusionMaskChannel : -1;
+            return s_SelectorVectors[channel >= 0 && channel < 4 ? channel : 0];
+        }
+
+        static readonly DrawPropertyBuffer s_AddPassScratch = new DrawPropertyBuffer(8);
+
         /// <summary>A pixel light's ForwardAdd variables (its colour times <paramref name="scale"/>) and its keyword.</summary>
         internal static string AddPassProperties(Light l, float scale, Dictionary<int, object> into)
         {
+            s_AddPassScratch.Clear();
+            string kw = AddPassProperties(l, scale, s_AddPassScratch);
+            s_AddPassScratch.CopyTo(into);
+            s_AddPassScratch.Clear();
+            return kw;
+        }
+
+        /// <summary>A pixel light's ForwardAdd variables written unboxed into <paramref name="into"/>.</summary>
+        internal static string AddPassProperties(Light l, float scale, DrawPropertyBuffer into)
+        {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             var t = l.transform;
-            into[s_LightColor0] = (Vector4)l.FinalColor(linear) * scale;
-            into[s_OcclusionMaskSelector] = OcclusionMaskSelector(l);
+            into.SetVector(s_LightColor0, (Vector4)l.FinalColor(linear) * scale);
+            into.SetVector(s_OcclusionMaskSelector, OcclusionMaskSelectorVector(l));
             var cookie = l.cookie;
             switch (l.type)
             {
                 case LightType.Directional:
                 {
                     var forward = t.forward;
-                    into[s_WorldSpaceLightPos0] = new Vector4(-forward.x, -forward.y, -forward.z, 0f);
+                    into.SetVector(s_WorldSpaceLightPos0, new Vector4(-forward.x, -forward.y, -forward.z, 0f));
                     if (cookie != null)
                     {
                         float size = Mathf.Max(l.cookieSize, 1e-4f);
-                        into[s_WorldToLight] = Matrix4x4.TRS(new Vector3(0.5f, 0.5f, 0f), Quaternion.identity, new Vector3(1f / size, 1f / size, 1f)) * l.WorldToLocalNoScale;
-                        into[s_LightTexture0] = cookie;
+                        into.SetMatrix(s_WorldToLight, Matrix4x4.TRS(new Vector3(0.5f, 0.5f, 0f), Quaternion.identity, new Vector3(1f / size, 1f / size, 1f)) * l.WorldToLocalNoScale);
+                        into.SetTexture(s_LightTexture0, cookie);
                         return "DIRECTIONAL_COOKIE";
                     }
-                    into[s_WorldToLight] = l.WorldToLocalNoScale;
+                    into.SetMatrix(s_WorldToLight, l.WorldToLocalNoScale);
                     return "DIRECTIONAL";
                 }
                 case LightType.Spot:
                 {
                     var p = t.position;
-                    into[s_WorldSpaceLightPos0] = new Vector4(p.x, p.y, p.z, 1f);
+                    into.SetVector(s_WorldSpaceLightPos0, new Vector4(p.x, p.y, p.z, 1f));
                     float range = Mathf.Max(l.range, 1e-4f);
                     float spread = 2f * Mathf.Tan(l.spotAngle * 0.5f * Mathf.Deg2Rad) / range;
                     var projection = new Matrix4x4(
@@ -398,24 +421,24 @@ namespace Unbound.Runtime
                         new Vector4(0f, 1f / range, 0f, 0f),
                         new Vector4(0f, 0f, 1f / range, spread),
                         new Vector4(0f, 0f, 0f, 0f));
-                    into[s_WorldToLight] = projection * l.WorldToLocalNoScale;
-                    into[s_LightTexture0] = cookie != null ? cookie : SpotCookie;
-                    into[s_LightTextureB0] = Attenuation;
+                    into.SetMatrix(s_WorldToLight, projection * l.WorldToLocalNoScale);
+                    into.SetTexture(s_LightTexture0, cookie != null ? cookie : SpotCookie);
+                    into.SetTexture(s_LightTextureB0, Attenuation);
                     return "SPOT";
                 }
                 default:
                 {
                     var p = t.position;
-                    into[s_WorldSpaceLightPos0] = new Vector4(p.x, p.y, p.z, 1f);
+                    into.SetVector(s_WorldSpaceLightPos0, new Vector4(p.x, p.y, p.z, 1f));
                     float range = Mathf.Max(l.range, 1e-4f);
-                    into[s_WorldToLight] = Matrix4x4.TRS(p, t.rotation, new Vector3(range, range, range)).inverseDoublePrecision;
+                    into.SetMatrix(s_WorldToLight, Matrix4x4.TRS(p, t.rotation, new Vector3(range, range, range)).inverseDoublePrecision);
                     if (cookie != null)
                     {
-                        into[s_LightTexture0] = cookie;
-                        into[s_LightTextureB0] = Attenuation;
+                        into.SetTexture(s_LightTexture0, cookie);
+                        into.SetTexture(s_LightTextureB0, Attenuation);
                         return "POINT_COOKIE";
                     }
-                    into[s_LightTexture0] = Attenuation;
+                    into.SetTexture(s_LightTexture0, Attenuation);
                     return "POINT";
                 }
             }
@@ -435,7 +458,7 @@ namespace Unbound.Runtime
         /// light first, in view space (unity_LightPosition, unity_LightColor, unity_LightAtten:
         /// spot cone cos and its inverse range, 25 / range², range²; unity_SpotDirection).
         /// Reuses static arrays (callers serialize synchronously into GfxStream).</summary>
-        internal static void VertexLitProperties(Bounds bounds, int layer, Matrix4x4 view, Dictionary<int, object> into)
+        internal static void VertexLitProperties(Bounds bounds, int layer, Matrix4x4 view, DrawPropertyBuffer into)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             s_Candidates.Clear();
@@ -477,10 +500,10 @@ namespace Unbound.Runtime
                 }
                 else atten[i] = new Vector4(-1f, 1f, 25f / (range * range), range * range);
             }
-            into[s_LightPosition] = positions;
-            into[s_LightColor] = colors;
-            into[s_LightAtten] = atten;
-            into[s_SpotDirection] = directions;
+            into.SetVectorArray(s_LightPosition, positions);
+            into.SetVectorArray(s_LightColor, colors);
+            into.SetVectorArray(s_LightAtten, atten);
+            into.SetVectorArray(s_SpotDirection, directions);
         }
 
         /// <summary>The ambient probe plus the SH lights, seen from the object's center.</summary>

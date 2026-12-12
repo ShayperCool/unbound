@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
 
@@ -35,8 +34,8 @@ namespace UnityEngine
         /// <summary>The strength the constants and curves take (clamped to [0, 1]).</summary>
         internal float DrawnStrength => Clamp01(m_Strength);
 
-        /// <summary>The wind's shader constants as boxed Vector4 values (current, then history).</summary>
-        internal abstract object[] Constants { get; }
+        /// <summary>The wind's shader constants as typed Vector4 values (current, then history).</summary>
+        internal abstract Vector4[] Constants { get; }
 
         /// <summary>The asset's direction and strength responses.</summary>
         protected abstract void Responses(SpeedTreeWindAsset asset, out float direction, out float strength);
@@ -74,7 +73,7 @@ namespace UnityEngine
         {
             var mine = Constants;
             var theirs = from.Constants;
-            for (int i = 0; i < mine.Length; i++) Unsafe.Unbox<Vector4>(mine[i]) = Unsafe.Unbox<Vector4>(theirs[i]);
+            Array.Copy(theirs, mine, mine.Length);
             if (!sync) return;
             m_Direction = from.m_Direction;
             m_Strength = from.m_Strength;
@@ -238,14 +237,6 @@ namespace UnityEngine
         protected static unsafe float Sample(float* curve, int i0, int i1, float t) => curve[i1] * t + curve[i0] * (1f - t);
 
         protected static float Sample(float[] curve, int i0, int i1, float t) => curve[i1] * t + curve[i0] * (1f - t);
-
-        /// <summary><paramref name="count"/> constants as boxed Vector4 values, updated in place.</summary>
-        internal static object[] NewValues(int count)
-        {
-            var values = new object[count];
-            for (int i = 0; i < values.Length; i++) values[i] = Vector4.zero;
-            return values;
-        }
     }
 
     /// <summary>
@@ -279,16 +270,8 @@ namespace UnityEngine
         readonly float[] m_ReturnStart = { Unset, Unset, Unset, Unset }, m_ReturnEnd = { Unset, Unset, Unset, Unset };
         readonly Vector3[] m_ReturnFrom = new Vector3[4], m_ReturnTo = new Vector3[4];
 
-        /// <summary>The 22 constants as boxed Vector4 values, updated in place each frame (the
-        /// draws take them without boxing anew).</summary>
-        internal readonly object[] Values = NewValues();
-
-        internal static object[] NewValues()
-        {
-            var values = new object[ConstantCount];
-            for (int i = 0; i < values.Length; i++) values[i] = Vector4.zero;
-            return values;
-        }
+        /// <summary>The 22 constants as typed Vector4 values, updated in place each frame.</summary>
+        internal readonly Vector4[] Values = new Vector4[ConstantCount];
 
         /// <summary>Advances the wind to <paramref name="time"/> under the scene's wind (a unit
         /// direction, or zero, and its strength) and updates <see cref="Values"/>.</summary>
@@ -335,7 +318,7 @@ namespace UnityEngine
             Write(HistoryOffset, c, m_PreviousDirection, m_PreviousStrength, m_PreviousNoise);
         }
 
-        internal override object[] Constants => Values;
+        internal override Vector4[] Constants => Values;
 
         protected override void Responses(SpeedTreeWindAsset asset, out float direction, out float strength)
         {
@@ -506,7 +489,7 @@ namespace UnityEngine
             }
         }
 
-        void Set(int index, Vector4 value) => Unsafe.Unbox<Vector4>(Values[index]) = value;
+        void Set(int index, Vector4 value) => Values[index] = value;
     }
 
     /// <summary>
@@ -543,10 +526,10 @@ namespace UnityEngine
         static readonly Dictionary<GameObject, Tree> s_Trees = new Dictionary<GameObject, Tree>();
         /// <summary>The constants of a tree not yet drawn with wind, and the history constants of a
         /// renderer without per-object motion vectors.</summary>
-        static readonly object[] s_Zero = SpeedTreeWindState.NewValues();
+        static readonly Vector4[] s_Zero = new Vector4[SpeedTreeWindState.ConstantCount];
         static readonly int[] s_Ids = Ids();
         static readonly int[] s_Ids8 = Ids8();
-        static readonly object[] s_Zero8 = SpeedTreeWindMotion.NewValues(SpeedTree8WindState.ConstantCount);
+        static readonly Vector4[] s_Zero8 = new Vector4[SpeedTree8WindState.ConstantCount];
         /// <summary>_ST_WindAnimation and its history, the last vectors of the SpeedTree 8 shaders'
         /// SpeedTreeWind buffers, which the wind never writes: once a tree's wind constants are
         /// bound the Unity 6000.0.71f1 Editor's draw reads whatever its engine buffer holds there,
@@ -949,7 +932,7 @@ namespace UnityEngine
                     var eight = WindOf(tree, renderer, tree.windAsset).Constants;
                     int first = history ? SpeedTree8WindState.HistoryOffset : 0;
                     for (int p = 0; p < SpeedTree8WindState.HistoryOffset; p++)
-                        *(Vector4*)(data + buffer.uintParamOffsets[p] + at) = Unsafe.Unbox<Vector4>(eight[first + p]);
+                        *(Vector4*)(data + buffer.uintParamOffsets[p] + at) = eight[first + p];
                     ClearParams(data, buffer, at, SpeedTree8WindState.HistoryOffset);
                     continue;
                 }
@@ -961,7 +944,7 @@ namespace UnityEngine
                 }
                 int from = history ? SpeedTreeWindState.HistoryOffset : 0;
                 for (int p = 0; p < SpeedTreeWindState.HistoryOffset; p++)
-                    *(Vector4*)(data + buffer.uintParamOffsets[p] + at) = Unsafe.Unbox<Vector4>(values[from + p]);
+                    *(Vector4*)(data + buffer.uintParamOffsets[p] + at) = values[from + p];
                 ClearParams(data, buffer, at, SpeedTreeWindState.HistoryOffset);
             }
         }
@@ -1080,15 +1063,69 @@ namespace UnityEngine
             var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
             if (asset.IsSpeedTree8)
             {
-                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) merged[s_Ids8[i]] = values[i];
+                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) merged[s_Ids8[i]] = DrawPropertyPool.Vector4Box(values[i]);
                 if (withHistory)
-                    for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) merged[s_Ids8[i]] = values[i];
+                    for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) merged[s_Ids8[i]] = DrawPropertyPool.Vector4Box(values[i]);
                 return merged;
             }
-            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) merged[s_Ids[i]] = values[i];
+            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) merged[s_Ids[i]] = DrawPropertyPool.Vector4Box(values[i]);
             if (withHistory)
-                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) merged[s_Ids[i]] = values[i];
+                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) merged[s_Ids[i]] = DrawPropertyPool.Vector4Box(values[i]);
             return merged;
+        }
+
+        static DrawPropertyBuffer ApplyTerrainToBuffer(TerrainTreeWind instance, Material material, bool isBillboard,
+            MotionVectorGenerationMode motionVectors, DrawPropertyBuffer current, DrawPropertyBuffer scratch)
+        {
+            if (instance == null || instance.Asset == null) return current;
+            if (!Compat.RenderingMeasured)
+            {
+                Stubs.Ignored("Terrain SpeedTree wind", "Terrain SpeedTree wind binding is unmeasured for this Unity release family");
+                return current;
+            }
+            if (isBillboard) return current;
+            var asset = instance.Asset;
+            if (!asset.IsSpeedTree8 && !s_SpeedTree9TerrainReported)
+            {
+                s_SpeedTree9TerrainReported = true;
+                Stubs.Ignored("SpeedTree 9 wind on Terrain", "Terrain SpeedTree 9 wind binding is unmeasured in Unbound");
+            }
+            if (ShouldDisableTerrainWind(material, asset)) return current;
+
+            SpeedTreeWindMotion wind;
+            if (instance.Local != null)
+            {
+                wind = instance.Local.Wind;
+            }
+            else
+            {
+                var assetWind = AssetWind(asset);
+                var spherical = SphericalWind(instance.WorldBounds);
+                if (spherical.x != 0f || spherical.y != 0f || spherical.z != 0f)
+                {
+                    var local = new LocalWind(asset) { TerrainTree = instance };
+                    instance.Local = local;
+                    s_Locals.Add(local);
+                    var total = new Vector3(s_Directional.x + spherical.x, s_Directional.y + spherical.y, s_Directional.z + spherical.z);
+                    local.Wind.Begin(assetWind, total, asset, assetWind.DrawnStrength != 0f);
+                }
+                wind = assetWind;
+            }
+
+            bool withHistory = motionVectors == MotionVectorGenerationMode.Object;
+            var values = wind.Constants;
+            if (!ReferenceEquals(current, scratch)) scratch.CopyFrom(current);
+            if (asset.IsSpeedTree8)
+            {
+                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) scratch.SetVector(s_Ids8[i], values[i]);
+                if (withHistory)
+                    for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) scratch.SetVector(s_Ids8[i], values[i]);
+                return scratch;
+            }
+            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) scratch.SetVector(s_Ids[i], values[i]);
+            if (withHistory)
+                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) scratch.SetVector(s_Ids[i], values[i]);
+            return scratch;
         }
 
         internal static bool HasWindTrees => s_Trees.Count > 0;
@@ -1099,12 +1136,14 @@ namespace UnityEngine
         static int s_WindEpoch = 1;
         static Dictionary<int, object> s_ZeroProps;
         static Dictionary<int, object> s_Zero8Props;
+        static DrawPropertyBuffer s_ZeroBuffer;
+        static DrawPropertyBuffer s_Zero8Buffer;
 
         static Dictionary<int, object> ZeroProps()
         {
             if (s_ZeroProps != null) return s_ZeroProps;
             var d = new Dictionary<int, object>(s_Ids.Length);
-            for (int i = 0; i < s_Ids.Length; i++) d[s_Ids[i]] = s_Zero[i];
+            for (int i = 0; i < s_Ids.Length; i++) d[s_Ids[i]] = s_ZeroVector;
             return s_ZeroProps = d;
         }
 
@@ -1112,8 +1151,105 @@ namespace UnityEngine
         {
             if (s_Zero8Props != null) return s_Zero8Props;
             var d = new Dictionary<int, object>(s_Ids8.Length);
-            for (int i = 0; i < s_Ids8.Length; i++) d[s_Ids8[i]] = s_Zero8[i];
+            for (int i = 0; i < s_Ids8.Length; i++) d[s_Ids8[i]] = s_ZeroVector;
             return s_Zero8Props = d;
+        }
+
+        static DrawPropertyBuffer ZeroBuffer()
+        {
+            if (s_ZeroBuffer != null) return s_ZeroBuffer;
+            var b = new DrawPropertyBuffer(s_Ids.Length);
+            for (int i = 0; i < s_Ids.Length; i++) b.SetVector(s_Ids[i], Vector4.zero);
+            return s_ZeroBuffer = b;
+        }
+
+        static DrawPropertyBuffer Zero8Buffer()
+        {
+            if (s_Zero8Buffer != null) return s_Zero8Buffer;
+            var b = new DrawPropertyBuffer(s_Ids8.Length);
+            for (int i = 0; i < s_Ids8.Length; i++) b.SetVector(s_Ids8[i], Vector4.zero);
+            return s_Zero8Buffer = b;
+        }
+
+        static DrawPropertyBuffer SharedAssetWindBuffer(SpeedTreeWindAsset asset, bool objectMotion)
+        {
+            int epoch = s_WindEpoch;
+            if (objectMotion)
+            {
+                if (asset.m_SharedWindMotionBuffer != null && asset.m_SharedWindMotionBufferEpoch == epoch)
+                    return asset.m_SharedWindMotionBuffer;
+            }
+            else if (asset.m_SharedWindStaticBuffer != null && asset.m_SharedWindStaticBufferEpoch == epoch)
+            {
+                return asset.m_SharedWindStaticBuffer;
+            }
+
+            if (asset.IsSpeedTree8)
+            {
+                var eight = asset.Wind8.Constants;
+                var past = objectMotion ? eight : s_Zero8;
+                var b = (objectMotion ? asset.m_SharedWindMotionBuffer : asset.m_SharedWindStaticBuffer)
+                    ?? new DrawPropertyBuffer(s_Ids8.Length + 2);
+                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) b.SetVector(s_Ids8[i], eight[i]);
+                for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) b.SetVector(s_Ids8[i], past[i]);
+                b.SetVector(s_Animation8, Vector4.zero);
+                b.SetVector(s_AnimationHistory8, Vector4.zero);
+                if (objectMotion) { asset.m_SharedWindMotionBuffer = b; asset.m_SharedWindMotionBufferEpoch = epoch; }
+                else { asset.m_SharedWindStaticBuffer = b; asset.m_SharedWindStaticBufferEpoch = epoch; }
+                return b;
+            }
+            else
+            {
+                var values = asset.Wind.Constants;
+                var history = objectMotion ? values : s_Zero;
+                var b = (objectMotion ? asset.m_SharedWindMotionBuffer : asset.m_SharedWindStaticBuffer)
+                    ?? new DrawPropertyBuffer(s_Ids.Length);
+                for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) b.SetVector(s_Ids[i], values[i]);
+                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) b.SetVector(s_Ids[i], history[i]);
+                if (objectMotion) { asset.m_SharedWindMotionBuffer = b; asset.m_SharedWindMotionBufferEpoch = epoch; }
+                else { asset.m_SharedWindStaticBuffer = b; asset.m_SharedWindStaticBufferEpoch = epoch; }
+                return b;
+            }
+        }
+
+        /// <summary>Applies SpeedTree wind constants directly into a reusable typed
+        /// <see cref="DrawPropertyBuffer"/> without Dictionary or Vector4 boxing allocations.</summary>
+        internal static DrawPropertyBuffer ApplyToBuffer(Renderer renderer, Material material, DrawPropertyBuffer current, DrawPropertyBuffer scratch)
+        {
+            if (renderer is TreeRenderer terrainTree && terrainTree.m_SpeedTreeWind != null)
+                return ApplyTerrainToBuffer(terrainTree.m_SpeedTreeWind, material, terrainTree.m_IsBillboard,
+                    terrainTree.m_MotionVectorGenerationMode, current, scratch);
+            if (Compat.RenderingMeasured && renderer is not MeshRenderer) return current;
+            if (s_Trees.Count == 0 || !s_Trees.TryGetValue(renderer.m_GameObject, out var tree)) return current;
+            var asset = tree.windAsset;
+            if (asset == null) return current;
+            if (s_AnyWind) tree.m_DrawnWithWind = true;
+            if ((current == null || current.Count == 0) && tree.m_LocalWind == null && !s_AnySpherical)
+            {
+                if (!tree.m_DrawnWithWind)
+                    return asset.IsSpeedTree8 ? Zero8Buffer() : ZeroBuffer();
+                return SharedAssetWindBuffer(asset, renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object);
+            }
+            if (!ReferenceEquals(current, scratch)) scratch.CopyFrom(current);
+            if (asset.IsSpeedTree8)
+            {
+                var eight = tree.m_DrawnWithWind ? WindOf(tree, renderer, asset).Constants : s_Zero8;
+                var past = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object ? eight : s_Zero8;
+                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) scratch.SetVector(s_Ids8[i], eight[i]);
+                for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) scratch.SetVector(s_Ids8[i], past[i]);
+                if (tree.m_DrawnWithWind)
+                {
+                    scratch.SetVector(s_Animation8, Vector4.zero);
+                    scratch.SetVector(s_AnimationHistory8, Vector4.zero);
+                }
+                return scratch;
+            }
+            var wind = WindOf(tree, renderer, asset);
+            var values = tree.m_DrawnWithWind ? wind.Constants : s_Zero;
+            var history = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object ? values : s_Zero;
+            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) scratch.SetVector(s_Ids[i], values[i]);
+            for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) scratch.SetVector(s_Ids[i], history[i]);
+            return scratch;
         }
 
         /// <summary>Returns true when <paramref name="renderer"/>'s SpeedTree wind uniforms are
@@ -1220,8 +1356,8 @@ namespace UnityEngine
                 var eight = tree.m_DrawnWithWind ? WindOf(tree, renderer, asset).Constants : s_Zero8;
                 var past = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object ? eight : s_Zero8;
                 var with8 = DrawPropertyPool.EnsureMutable(properties, ref owned);
-                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) with8[s_Ids8[i]] = eight[i];
-                for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) with8[s_Ids8[i]] = past[i];
+                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) with8[s_Ids8[i]] = DrawPropertyPool.Vector4Box(eight[i]);
+                for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) with8[s_Ids8[i]] = DrawPropertyPool.Vector4Box(past[i]);
                 if (tree.m_DrawnWithWind)
                 {
                     with8[s_Animation8] = s_ZeroVector;
@@ -1233,8 +1369,8 @@ namespace UnityEngine
             var values = tree.m_DrawnWithWind ? wind.Constants : s_Zero;
             var history = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object ? values : s_Zero;
             var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
-            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) merged[s_Ids[i]] = values[i];
-            for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) merged[s_Ids[i]] = history[i];
+            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) merged[s_Ids[i]] = DrawPropertyPool.Vector4Box(values[i]);
+            for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) merged[s_Ids[i]] = DrawPropertyPool.Vector4Box(history[i]);
             return merged;
         }
     }

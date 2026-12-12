@@ -21,6 +21,10 @@ namespace UnityEngine
         internal System.Collections.Generic.Dictionary<int, object> m_SharedWindMotionProps;
         internal int m_SharedWindStaticEpoch;
         internal int m_SharedWindMotionEpoch;
+        internal DrawPropertyBuffer m_SharedWindStaticBuffer;
+        internal DrawPropertyBuffer m_SharedWindMotionBuffer;
+        internal int m_SharedWindStaticBufferEpoch;
+        internal int m_SharedWindMotionBufferEpoch;
 
         internal SpeedTreeWindAsset(int version, SpeedTreeWindConfig9 config)
         {

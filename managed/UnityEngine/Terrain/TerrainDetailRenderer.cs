@@ -84,12 +84,10 @@ namespace UnityEngine
         /// draws in a frame add it once is not measured).</summary>
         float m_WavePhase;
         int m_WaveFrame = -1;
-        /// <summary>The detail shaders' constants, the draws' own values: one set for each time the
-        /// details are collected in a frame (a camera rendering twice in a frame from two places
-        /// needs two), reused from frame to frame: each holds its vectors in boxes of its own, written
-        /// in place (the command stream reads a draw's values as the draw is written, within the
-        /// frame, and every collection in a frame has its own set).</summary>
-        readonly List<Dictionary<int, object>> m_DetailValues = new List<Dictionary<int, object>>();
+        /// <summary>The detail shaders' constants, the draws' own values: one reusable typed buffer
+        /// for each time the details are collected in a frame (a camera rendering twice in a frame
+        /// from two places needs two), reused from frame to frame without boxing.</summary>
+        readonly List<DrawPropertyBuffer> m_DetailValues = new List<DrawPropertyBuffer>();
         int m_DetailValuesUsed, m_DetailValuesFrame = -1;
 
         void CollectDetails(Terrain terrain, TerrainData data, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
@@ -111,7 +109,7 @@ namespace UnityEngine
                     if (renderer == null) continue;
                     // As the trees: the terrain renderer's rendering layers (unmeasured).
                     renderer.renderingLayerMask = renderingLayerMask;
-                    FrameBuilder.AddMeshDraws(renderer, patch.Meshes[kind], Matrix4x4.Translate(origin), Color.white, camera, into, properties: values);
+                    FrameBuilder.AddMeshDraws(renderer, patch.Meshes[kind], Matrix4x4.Translate(origin), Color.white, camera, into, typedProperties: values);
                 }
             }
             foreach (var detail in m_InstancedDetails)
@@ -124,8 +122,8 @@ namespace UnityEngine
 
         /// <summary>The detail shaders' constants for one collection of the details in this frame
         /// (the waving phase, the detail distance squared, the camera's place and axes, the tint):
-        /// the frame's next set, its values written into its own boxes.</summary>
-        internal Dictionary<int, object> DetailValues(int frame, TerrainData data, Vector3 origin, FrameBuilder.CameraContext camera, float phase, float squared)
+        /// the frame's next reusable typed buffer, updated in place without boxing.</summary>
+        internal DrawPropertyBuffer DetailValues(int frame, TerrainData data, Vector3 origin, FrameBuilder.CameraContext camera, float phase, float squared)
         {
             var cam = camera.Camera;
             var right = cam != null ? cam.transform.right : Vector3.right;
@@ -136,28 +134,19 @@ namespace UnityEngine
                 m_DetailValuesUsed = 0;
             }
             if (m_DetailValuesUsed == m_DetailValues.Count)
-            {
-                var added = new Dictionary<int, object>();
-                foreach (int id in s_DetailValueIds) added[id] = Vector4.zero;
-                m_DetailValues.Add(added);
-            }
+                m_DetailValues.Add(new DrawPropertyBuffer(5));
             var values = m_DetailValues[m_DetailValuesUsed++];
             // (phase, wavingGrassSpeed × 0.4, wavingGrassAmount × 6, the detail distance squared)
             // (matches the Unity 6000.0.71f1 Editor, tests/projects/grass `Waving`).
-            Write(values, s_WaveAndDistanceId, new Vector4(phase, data.wavingGrassSpeed * WaveSizeScale, data.wavingGrassAmount * WaveAmountScale, squared));
+            values.SetVector(s_WaveAndDistanceId, new Vector4(phase, data.wavingGrassSpeed * WaveSizeScale, data.wavingGrassAmount * WaveAmountScale, squared));
             var relative = camera.Position - origin;
-            Write(values, s_CameraPositionId, new Vector4(relative.x, relative.y, relative.z, 1f / squared));
-            Write(values, s_CameraRightId, right);
-            Write(values, s_CameraUpId, up);
+            values.SetVector(s_CameraPositionId, new Vector4(relative.x, relative.y, relative.z, 1f / squared));
+            values.SetVector(s_CameraRightId, right);
+            values.SetVector(s_CameraUpId, up);
             // The tint is a colour: linear in a linear-space project.
-            Write(values, s_WavingTintId, QualitySettings.activeColorSpace == ColorSpace.Linear ? data.wavingGrassTint.linear : data.wavingGrassTint);
+            values.SetVector(s_WavingTintId, QualitySettings.activeColorSpace == ColorSpace.Linear ? data.wavingGrassTint.linear : data.wavingGrassTint);
             return values;
         }
-
-        static readonly int[] s_DetailValueIds = { s_WaveAndDistanceId, s_CameraPositionId, s_CameraRightId, s_CameraUpId, s_WavingTintId };
-
-        static void Write(Dictionary<int, object> values, int id, Vector4 value) =>
-            System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(values[id]) = value;
 
         const float WavePhaseRate = 0.05f, WaveSizeScale = 0.4f, WaveAmountScale = 6f;
 

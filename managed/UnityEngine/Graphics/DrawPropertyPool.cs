@@ -151,6 +151,195 @@ namespace Unbound.Runtime
         }
     }
 
+    /// <summary>A flat, reusable typed shader property buffer holding unboxed float, int, Vector4,
+    /// Matrix4x4, Texture, and Vector4[] values for per-draw overrides without Dictionary or
+    /// value-type boxing allocations.</summary>
+    internal sealed class DrawPropertyBuffer
+    {
+        internal struct Entry
+        {
+            internal int PropertyId;
+            internal byte Kind;
+            internal float Float;
+            internal int Int;
+            internal UnityEngine.Vector4 Vector;
+            internal UnityEngine.Matrix4x4 Matrix;
+            internal UnityEngine.Texture Texture;
+            internal UnityEngine.Vector4[] VectorArray;
+            internal UnityEngine.Matrix4x4[] MatrixArray;
+        }
+
+        Entry[] m_Entries;
+        int m_Count;
+
+        internal DrawPropertyBuffer(int initialCapacity = 16)
+        {
+            m_Entries = new Entry[Math.Max(initialCapacity, 4)];
+        }
+
+        internal int Count => m_Count;
+        internal ReadOnlySpan<Entry> Entries => new ReadOnlySpan<Entry>(m_Entries, 0, m_Count);
+
+        internal void Clear()
+        {
+            for (int i = 0; i < m_Count; i++)
+            {
+                m_Entries[i].Texture = null;
+                m_Entries[i].VectorArray = null;
+                m_Entries[i].MatrixArray = null;
+            }
+            m_Count = 0;
+        }
+
+        int FindOrAdd(int propertyId)
+        {
+            for (int i = 0; i < m_Count; i++)
+                if (m_Entries[i].PropertyId == propertyId) return i;
+            if (m_Count == m_Entries.Length)
+                Array.Resize(ref m_Entries, m_Entries.Length * 2);
+            int idx = m_Count++;
+            m_Entries[idx] = new Entry { PropertyId = propertyId };
+            return idx;
+        }
+
+        internal void SetFloat(int propertyId, float value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.FloatKind;
+            e.Float = value;
+            e.Texture = null;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+        }
+
+        internal void SetInt(int propertyId, int value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.IntKind;
+            e.Int = value;
+            e.Texture = null;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+        }
+
+        internal void SetVector(int propertyId, UnityEngine.Vector4 value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.VectorKind;
+            e.Vector = value;
+            e.Texture = null;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+        }
+
+        internal void SetMatrix(int propertyId, in UnityEngine.Matrix4x4 value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.MatrixKind;
+            e.Matrix = value;
+            e.Texture = null;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+        }
+
+        internal void SetTexture(int propertyId, UnityEngine.Texture value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.TextureKind;
+            e.Texture = value;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+        }
+
+        internal void SetVectorArray(int propertyId, UnityEngine.Vector4[] value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.ArrayKind;
+            e.VectorArray = value;
+            e.MatrixArray = null;
+            e.Texture = null;
+        }
+
+        internal void SetMatrixArray(int propertyId, UnityEngine.Matrix4x4[] value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.ArrayKind;
+            e.MatrixArray = value;
+            e.VectorArray = null;
+            e.Texture = null;
+        }
+
+        internal UnityEngine.Vector4 this[int propertyId]
+        {
+            get
+            {
+                for (int i = 0; i < m_Count; i++)
+                    if (m_Entries[i].PropertyId == propertyId) return m_Entries[i].Vector;
+                throw new KeyNotFoundException($"Property ID {propertyId} not found in DrawPropertyBuffer.");
+            }
+        }
+
+        internal bool TryGetVector(int propertyId, out UnityEngine.Vector4 value)
+        {
+            for (int i = 0; i < m_Count; i++)
+            {
+                if (m_Entries[i].PropertyId == propertyId && m_Entries[i].Kind == GfxStream.VectorKind)
+                {
+                    value = m_Entries[i].Vector;
+                    return true;
+                }
+            }
+            value = default;
+            return false;
+        }
+
+        internal void ScaleVector(int propertyId, float scale)
+        {
+            for (int i = 0; i < m_Count; i++)
+            {
+                if (m_Entries[i].PropertyId == propertyId && m_Entries[i].Kind == GfxStream.VectorKind)
+                {
+                    m_Entries[i].Vector *= scale;
+                    return;
+                }
+            }
+        }
+
+        internal void CopyFrom(DrawPropertyBuffer source)
+        {
+            Clear();
+            if (source == null || source.m_Count == 0) return;
+            if (m_Entries.Length < source.m_Count)
+                m_Entries = new Entry[source.m_Count];
+            Array.Copy(source.m_Entries, 0, m_Entries, 0, source.m_Count);
+            m_Count = source.m_Count;
+        }
+
+        internal void CopyTo(Dictionary<int, object> into)
+        {
+            for (int i = 0; i < m_Count; i++)
+            {
+                ref readonly var e = ref m_Entries[i];
+                switch (e.Kind)
+                {
+                    case GfxStream.FloatKind: into[e.PropertyId] = e.Float; break;
+                    case GfxStream.IntKind: into[e.PropertyId] = e.Int; break;
+                    case GfxStream.VectorKind: into[e.PropertyId] = e.Vector; break;
+                    case GfxStream.MatrixKind: into[e.PropertyId] = e.Matrix; break;
+                    case GfxStream.TextureKind: into[e.PropertyId] = e.Texture; break;
+                    case GfxStream.ArrayKind: into[e.PropertyId] = e.VectorArray != null ? (object)e.VectorArray : e.MatrixArray; break;
+                }
+            }
+        }
+    }
+
     /// <summary>Whether values are the same bit for bit (-0 is not 0, a NaN is itself): what a
     /// cache of values passed on unchanged compares.</summary>
     internal static class FloatBits
