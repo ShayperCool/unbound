@@ -3883,4 +3883,72 @@ mod tests {
         assert_eq!(cur.len(), 1);
         assert_eq!(cur[0].path, "Assets/SubA/Hero.prefab");
     }
+
+    #[test]
+    fn large_project_one_column_cache_avoids_rebuilds_and_lookup_is_indexed() {
+        let mut state = EditorState::new(crate::theme::ThemePreset::Noir);
+        let mut assets = Vec::with_capacity(2500);
+        for d in 0..25 {
+            let folder = format!("Assets/Zone_{d:02}");
+            assets.push(make_entry(&folder, "DefaultAsset", true));
+            for f in 0..99 {
+                assets.push(make_entry(
+                    &format!("{folder}/Asset_{f:03}.prefab"),
+                    "UnityEngine.GameObject",
+                    false,
+                ));
+            }
+        }
+        state.assets = assets;
+        state.rebuild_asset_index();
+        state.project_folder_children = build_folder_tree(&state.assets);
+        state.assets_cache_version = 1;
+        state.project_expanded_folders.insert("Assets".into());
+        for d in 0..25 {
+            state
+                .project_expanded_folders
+                .insert(format!("Assets/Zone_{d:02}"));
+        }
+        state.project_expanded_version = 1;
+
+        let index = build_one_column_index(&state.assets, &state.project_folder_children);
+        for _ in 0..5 {
+            state.project_one_col_cache.ensure_fresh(
+                &index,
+                &state.project_folder_children,
+                &state.assets,
+                state.assets_cache_version,
+                &state.project_expanded_folders,
+                state.project_expanded_version,
+            );
+        }
+        // Assets root + 25 zone folders + 25*99 files = 2501 rows, rebuilt once.
+        assert_eq!(state.project_one_col_cache.rebuild_count, 1);
+        assert_eq!(state.project_one_col_cache.rows.len(), 2501);
+
+        // Collapsing one folder bumps expanded_version and shrinks visible row count cleanly.
+        state.project_expanded_folders.remove("Assets/Zone_00");
+        state.project_expanded_version += 1;
+        state.project_one_col_cache.ensure_fresh(
+            &index,
+            &state.project_folder_children,
+            &state.assets,
+            state.assets_cache_version,
+            &state.project_expanded_folders,
+            state.project_expanded_version,
+        );
+        assert_eq!(state.project_one_col_cache.rebuild_count, 2);
+        assert_eq!(state.project_one_col_cache.rows.len(), 2501 - 99);
+
+        // O(1) indexed asset lookup matches exact asset entry.
+        let found = state
+            .find_asset_by_path("Assets/Zone_24/Asset_098.prefab")
+            .expect("indexed lookup");
+        assert_eq!(found.name, "Asset_098.prefab");
+        assert!(
+            state
+                .find_asset_by_path("Assets/DoesNotExist.mat")
+                .is_none()
+        );
+    }
 }

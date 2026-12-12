@@ -322,3 +322,68 @@ impl EditorBridge {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn coalesce_mutate_replaces_pending_writes_and_preserves_refresh_flags() {
+        let bridge = EditorBridge::new(Arc::new(SharedState::new()));
+        for i in 0..60 {
+            bridge.coalesce_mutate(
+                "transform_set",
+                "tf::pos::go1",
+                json!({ "id": "go1", "localPosition": [i as f32, 0.0, 0.0] }),
+                "Move Transform",
+                false,
+                i == 10,
+                false,
+            );
+        }
+        bridge.coalesce_mutate(
+            "transform_set",
+            "tf::rot::go1",
+            json!({ "id": "go1", "localEulerAngles": [0.0, 45.0, 0.0] }),
+            "Rotate Transform",
+            false,
+            false,
+            false,
+        );
+
+        let first = bridge.pop_request().expect("coalesced pos request");
+        assert_eq!(first.tool, "transform_set");
+        assert_eq!(first.arguments["localPosition"], json!([59.0, 0.0, 0.0]));
+        assert!(matches!(
+            first.tag,
+            RequestTag::Action {
+                refresh_hierarchy: false,
+                refresh_inspector: true,
+                refresh_assets: false,
+                ..
+            }
+        ));
+
+        let second = bridge.pop_request().expect("separate key rot request");
+        assert_eq!(
+            second.arguments["localEulerAngles"],
+            json!([0.0, 45.0, 0.0])
+        );
+        assert!(bridge.pop_request().is_none());
+    }
+
+    #[test]
+    fn inspector_revision_does_not_bump_structural_mutation_revision() {
+        let bridge = EditorBridge::new(Arc::new(SharedState::new()));
+        let m0 = bridge.mutation_revision();
+        let i0 = bridge.inspector_revision();
+        bridge.bump_inspector_revision();
+        assert_eq!(bridge.mutation_revision(), m0);
+        assert_eq!(bridge.inspector_revision(), i0 + 1);
+
+        bridge.bump_mutation_revision();
+        assert_eq!(bridge.mutation_revision(), m0 + 1);
+        assert_eq!(bridge.inspector_revision(), i0 + 2);
+    }
+}

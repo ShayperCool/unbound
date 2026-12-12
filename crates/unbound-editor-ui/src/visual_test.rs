@@ -794,3 +794,147 @@ fn script_order_reads_late_entries_and_commits_the_selected_path() {
     );
     assert!(app.bridge.pop_request().is_none());
 }
+
+#[test]
+fn retina_hidpi_viewport_routing_preserves_picking_and_gizmo_coordinates() {
+    let vp_logical = egui::Rect::from_min_size(egui::pos2(240.0, 88.0), egui::vec2(820.0, 520.0));
+
+    // Standard 1.0x display
+    let (rect_1x, tex_1x) = compute_viewport_routing_rect(vp_logical, 1.0);
+    assert_eq!(rect_1x, [240.0, 88.0, 820.0, 520.0]);
+    assert_eq!(tex_1x, (820, 520));
+
+    // macOS Retina 2.0x display: physical origin & size scale by 2.0x exactly.
+    let (rect_2x, tex_2x) = compute_viewport_routing_rect(vp_logical, 2.0);
+    assert_eq!(rect_2x, [480.0, 176.0, 1640.0, 1040.0]);
+    assert_eq!(tex_2x, (1640, 1040));
+
+    // Verify picking coordinate remap at Retina 2.0x maps viewport center -> exact texture center.
+    let click_logical = vp_logical.center();
+    let click_phys_x = click_logical.x * 2.0;
+    let click_phys_y = click_logical.y * 2.0;
+    let sx = tex_2x.0 as f32 / rect_2x[2];
+    let sy = tex_2x.1 as f32 / rect_2x[3];
+    let engine_x = (click_phys_x - rect_2x[0]) * sx;
+    let engine_y = (click_phys_y - rect_2x[1]) * sy;
+    assert!((engine_x - tex_2x.0 as f32 * 0.5).abs() < 1e-3);
+    assert!((engine_y - tex_2x.1 as f32 * 0.5).abs() < 1e-3);
+
+    // 5K Retina (>4096 px physical width): GPU texture clamps to 4096, while viewport_rect_px
+    // keeps unclamped physical width (4400) so picking at the right edge maps to 4096, not off-screen.
+    let wide_5k = egui::Rect::from_min_size(egui::pos2(100.0, 60.0), egui::vec2(2200.0, 1200.0));
+    let (rect_5k, tex_5k) = compute_viewport_routing_rect(wide_5k, 2.0);
+    assert_eq!(tex_5k, (4096, 2400));
+    assert_eq!(rect_5k, [200.0, 120.0, 4400.0, 2400.0]);
+    let right_edge_phys = wide_5k.right() * 2.0;
+    let mapped_right = (right_edge_phys - rect_5k[0]) * (tex_5k.0 as f32 / rect_5k[2]);
+    assert!((mapped_right - 4096.0).abs() < 1e-3);
+
+    // Invalid / non-finite scale safely falls back to 1.0x.
+    let (rect_nan, tex_nan) = compute_viewport_routing_rect(vp_logical, f32::NAN);
+    assert_eq!(rect_nan, rect_1x);
+    assert_eq!(tex_nan, tex_1x);
+}
+
+#[test]
+fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    shared.update_snapshot(|snap| {
+        snap.open_scenes = json!([{ "name": "DemoScene", "isActive": true, "isDirty": true }]);
+    });
+    let bridge = EditorBridge::new(shared);
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Calling sync_from_shared_and_bridge(false) (as viewport_routing does before Frame 1 /
+    // when macOS Metal surface is occluded) immediately enqueues initial hierarchy & asset loads
+    // and populates active_scene_label() from StatusSnapshot before SceneTree arrives.
+    app.sync_from_shared_and_bridge(false);
+    assert_eq!(app.state.active_scene_label(), "DemoScene*");
+
+    let mut initial_tools = Vec::new();
+    while let Some(req) = bridge.pop_request() {
+        initial_tools.push(req.tool);
+    }
+    assert!(initial_tools.contains(&"scene_hierarchy".to_string()));
+    assert!(initial_tools.contains(&"asset_list".to_string()));
+
+    // Inspector-only revision (e.g. transform_set / property_set) refreshes Inspector without
+    // triggering a full scene_hierarchy JSON dump.
+    bridge.shared().update_snapshot(|snap| {
+        snap.active_selection_id = Some("go:1".into());
+        snap.selected_ids = vec!["go:1".into()];
+    });
+    app.state.hierarchy_dirty = false;
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_request().is_some() {}
+
+    app.state.hierarchy_dirty = false;
+    app.state.inspector_dirty = false;
+    bridge.bump_inspector_revision();
+    app.sync_from_shared_and_bridge(false);
+    let mut after_insp = Vec::new();
+    while let Some(req) = bridge.pop_request() {
+        after_insp.push(req.tool);
+    }
+    assert!(after_insp.contains(&"transform_get".to_string()));
+    assert!(!after_insp.contains(&"scene_hierarchy".to_string()));
+}
+
+#[test]
+fn virtualized_large_hierarchy_and_project_render_without_rebuilding_each_frame() {
+    let mut app = fixture();
+    let mut roots = Vec::with_capacity(1500);
+    for i in 0..1500 {
+        roots.push(GameObjectNode {
+            id: format!("go:{i}"),
+            name: format!("Actor_{i:04}"),
+            active_self: true,
+            active_in_hierarchy: true,
+            ..Default::default()
+        });
+    }
+    app.state.scenes = vec![SceneTree {
+        name: "Stress".into(),
+        path: "Assets/Stress.unity".into(),
+        is_loaded: true,
+        is_active: true,
+        roots,
+        ..Default::default()
+    }];
+    app.state.hierarchy_cache_version += 1;
+
+    let mut assets = Vec::with_capacity(1500);
+    for i in 0..1500 {
+        assets.push(AssetEntry {
+            path: format!("Assets/Props/Prop_{i:04}.prefab"),
+            name: format!("Prop_{i:04}.prefab"),
+            asset_type: "UnityEngine.GameObject".into(),
+            short_type: "Prefab".into(),
+            parent_folder: "Assets/Props".into(),
+            ..Default::default()
+        });
+    }
+    app.state.assets = assets;
+    app.state.rebuild_asset_index();
+    app.state.project_folder_children = build_project_folder_children(&app.state.assets);
+    app.state.assets_cache_version += 1;
+    app.state.project_layout = crate::state::ProjectBrowserLayout::OneColumn;
+    app.state
+        .project_expanded_folders
+        .insert("Assets/Props".into());
+    app.state.project_expanded_version += 1;
+
+    // Render 5 steady frames: both Hierarchy and Project caches build once and stay warm.
+    for _ in 0..5 {
+        let mut out = app.ui_frame(input(2));
+        out.textures_delta.clear();
+    }
+    assert_eq!(app.state.hierarchy_flat_cache.rebuild_count, 1);
+    assert_eq!(app.state.hierarchy_flat_cache.rows.len(), 1501);
+    assert_eq!(app.state.project_one_col_cache.rebuild_count, 1);
+    assert_eq!(app.state.project_one_col_cache.rows.len(), 1502);
+}

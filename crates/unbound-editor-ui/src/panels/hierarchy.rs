@@ -1810,3 +1810,76 @@ fn sanitize_filename(name: &str) -> String {
         trimmed.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_go(id: &str, name: &str, children: Vec<GameObjectNode>) -> GameObjectNode {
+        GameObjectNode {
+            id: id.into(),
+            name: name.into(),
+            active_self: true,
+            active_in_hierarchy: true,
+            children,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn large_hierarchy_cache_avoids_per_frame_rebuilds_and_filters_linearly() {
+        let mut roots = Vec::with_capacity(50);
+        for g in 0..50 {
+            let children: Vec<GameObjectNode> = (0..49)
+                .map(|c| {
+                    let name = if g == 42 && c == 37 {
+                        "SpecialBeaconTarget".to_string()
+                    } else {
+                        format!("Prop_{g}_{c}")
+                    };
+                    make_go(&format!("go:{g}:{c}"), &name, Vec::new())
+                })
+                .collect();
+            roots.push(make_go(
+                &format!("grp:{g}"),
+                &format!("Group_{g}"),
+                children,
+            ));
+        }
+        let scenes = vec![SceneTree {
+            name: "HugeScene".into(),
+            path: "Assets/HugeScene.unity".into(),
+            is_loaded: true,
+            is_active: true,
+            roots,
+            ..Default::default()
+        }];
+        let mut expanded = HashSet::new();
+        for g in 0..50 {
+            expanded.insert(format!("grp:{g}"));
+        }
+
+        let mut cache = HierarchyFlatCache::default();
+        for _ in 0..5 {
+            cache.ensure_fresh(&scenes, 1, &expanded, 1, "");
+        }
+        // 1 scene header + 50 groups + 50*49 children = 2501 rows, built exactly once.
+        assert_eq!(cache.rebuild_count, 1);
+        assert_eq!(cache.rows.len(), 2501);
+        assert_eq!(cache.visible_ids.len(), 2500);
+
+        // Search query invalidates once and returns scene header + ancestor group + matching leaf.
+        for _ in 0..5 {
+            cache.ensure_fresh(&scenes, 1, &expanded, 1, "specialbeacon");
+        }
+        assert_eq!(cache.rebuild_count, 2);
+        assert_eq!(cache.rows.len(), 3);
+        assert_eq!(cache.visible_ids, vec!["grp:42", "go:42:37"]);
+
+        // Clearing search and collapsing one group invalidates via expanded_version.
+        expanded.remove("grp:0");
+        cache.ensure_fresh(&scenes, 1, &expanded, 2, "");
+        assert_eq!(cache.rebuild_count, 3);
+        assert_eq!(cache.rows.len(), 2501 - 49);
+    }
+}
