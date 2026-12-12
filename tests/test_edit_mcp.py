@@ -2745,13 +2745,26 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         shutil.rmtree(temp_root, ignore_errors=True)
 
 
+def default_unbound_path() -> Path:
+    for env_key in ("UNBOUND", "UNBOUND_CLI"):
+        val = os.environ.get(env_key)
+        if val:
+            return Path(val)
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if target_dir:
+        candidate = Path(target_dir) / "release" / "unbound"
+        if candidate.exists():
+            return candidate
+    return Path("target/release/unbound")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="E2E test suite for `unbound edit` MCP mode")
     parser.add_argument(
         "--unbound",
         type=Path,
-        default=Path("target/release/unbound"),
-        help="Path to the compiled `unbound` binary",
+        default=None,
+        help="Path to the compiled `unbound` binary (defaults to $UNBOUND, $UNBOUND_CLI, $CARGO_TARGET_DIR/release/unbound, or target/release/unbound)",
     )
     parser.add_argument(
         "--unity-roundtrip",
@@ -2766,7 +2779,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    unbound_bin = args.unbound.resolve()
+    unbound_bin = (args.unbound if args.unbound is not None else default_unbound_path()).resolve()
     if not unbound_bin.exists():
         print(f"Error: unbound binary not found at {unbound_bin}", file=sys.stderr)
         return 1
