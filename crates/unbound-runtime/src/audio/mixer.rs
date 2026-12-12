@@ -1451,7 +1451,40 @@ impl ClipStore {
         (true, None)
     }
 
-    pub fn clip_data(&mut self, handle: u64, offset: usize, data: &mut [f32], write: bool) -> bool {
+    /// Read-only `GetData` under a shared read lock (concurrent with the audio render thread).
+    pub fn clip_data_read(&self, handle: u64, offset: usize, data: &mut [f32]) -> bool {
+        let Some(clip) = self.clips.get(&handle) else {
+            return false;
+        };
+        if clip.stream {
+            return false;
+        }
+        if let Some(pcm16) = self.clip_pcm16.get(&handle) {
+            let total = pcm16.len();
+            if total == 0 {
+                return false;
+            }
+            let start = (offset % clip.frames.max(1)) * clip.channels;
+            for (i, value) in data.iter_mut().enumerate() {
+                let at = (start + i) % total;
+                *value = (pcm16[at] as f32) * PCM16_INV_SCALE;
+            }
+            return true;
+        }
+        let total = clip.samples.len();
+        if total == 0 {
+            return false;
+        }
+        let start = (offset % clip.frames.max(1)) * clip.channels;
+        for (i, value) in data.iter_mut().enumerate() {
+            let at = (start + i) % total;
+            *value = clip.samples[at];
+        }
+        true
+    }
+
+    /// Mutable `SetData` under an exclusive write lock.
+    pub fn clip_data_write(&mut self, handle: u64, offset: usize, data: &[f32]) -> bool {
         let Some(clip) = self.clips.get_mut(&handle) else {
             return false;
         };
@@ -1464,40 +1497,28 @@ impl ClipStore {
                 return false;
             }
             let start = (offset % clip.frames.max(1)) * clip.channels;
-            if write {
-                if data.iter().all(|&v| f32_to_exact_pcm16(v).is_some()) {
-                    for (i, &value) in data.iter().enumerate() {
-                        let at = (start + i) % total;
-                        pcm16[at] = f32_to_exact_pcm16(value).unwrap();
-                    }
-                    return true;
-                }
-                let promoted: Vec<f32> = pcm16
-                    .iter()
-                    .map(|&s| (s as f32) * PCM16_INV_SCALE)
-                    .collect();
-                self.clip_pcm16.remove(&handle);
-                clip.samples = promoted;
-            } else {
-                for (i, value) in data.iter_mut().enumerate() {
+            if data.iter().all(|&v| f32_to_exact_pcm16(v).is_some()) {
+                for (i, &value) in data.iter().enumerate() {
                     let at = (start + i) % total;
-                    *value = (pcm16[at] as f32) * PCM16_INV_SCALE;
+                    pcm16[at] = f32_to_exact_pcm16(value).unwrap();
                 }
                 return true;
             }
+            let promoted: Vec<f32> = pcm16
+                .iter()
+                .map(|&s| (s as f32) * PCM16_INV_SCALE)
+                .collect();
+            self.clip_pcm16.remove(&handle);
+            clip.samples = promoted;
         }
         let total = clip.samples.len();
         if total == 0 {
             return false;
         }
         let start = (offset % clip.frames.max(1)) * clip.channels;
-        for (i, value) in data.iter_mut().enumerate() {
+        for (i, &value) in data.iter().enumerate() {
             let at = (start + i) % total;
-            if write {
-                clip.samples[at] = *value;
-            } else {
-                *value = clip.samples[at];
-            }
+            clip.samples[at] = value;
         }
         true
     }
@@ -1536,6 +1557,17 @@ impl Ring {
             *value = self.data[frame * 2 + channel.min(1)];
         }
     }
+}
+
+/// Snapshot of one live source exported from [`Mixer`] without holding [`ClipStore`] across
+/// `PublishedState` locks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PublishedSourceSnapshot {
+    pub handle: u64,
+    pub state: AudioSourceState,
+    pub active_main_clip: u64,
+    pub active_multichannel_one_shot: bool,
+    pub input_rejected: bool,
 }
 
 /// Leaf-locked recent stereo output ring, shared between the audio thread and `GetOutputData`.
@@ -2714,10 +2746,21 @@ impl Mixer {
         self.listener_output_wanted.clone()
     }
 
-    pub(crate) fn attach_source_output_ring(&mut self, handle: u64, ring: SharedRing) {
-        self.prepare_source(handle);
-        let source = self.sources.entry(handle).or_default();
-        if source.output.is_none() {
+    pub(crate) fn attach_source_output_ring(
+        &mut self,
+        handle: u64,
+        ring: SharedRing,
+        create_if_missing: bool,
+    ) {
+        if create_if_missing {
+            self.prepare_source(handle);
+            let source = self.sources.entry(handle).or_default();
+            if source.output.is_none() {
+                source.output = Some(ring);
+            }
+        } else if let Some(source) = self.sources.get_mut(&handle)
+            && source.output.is_none()
+        {
             source.output = Some(ring);
         }
     }
@@ -2730,11 +2773,26 @@ impl Mixer {
         out.extend(self.completed_stream_tokens.drain(..));
     }
 
-    /// Publishes every live source's state without allocating.
-    pub(crate) fn write_source_states(&self, out: &mut impl FnMut(u64, AudioSourceState)) {
+    /// Snapshots every live source's state and active-voice multichannel metadata into `out`
+    /// under `clip_store.read()`, releasing `clip_store` before returning so callers never nest
+    /// `PublishedState` and `ClipStore`.
+    pub(crate) fn snapshot_source_states(&self, out: &mut Vec<PublishedSourceSnapshot>) {
+        out.clear();
         let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
         for (&handle, source) in &self.sources {
-            out(handle, self.source_state_with_clips(source, &store.clips));
+            let state = self.source_state_with_clips(source, &store.clips);
+            let active_main_clip = source.main.as_ref().map_or(0, |v| v.clip);
+            let active_multichannel_one_shot = source
+                .one_shots
+                .iter()
+                .any(|v| store.clips.get(&v.clip).is_some_and(|c| c.channels > 2));
+            out.push(PublishedSourceSnapshot {
+                handle,
+                state,
+                active_main_clip,
+                active_multichannel_one_shot,
+                input_rejected: source.input_rejected,
+            });
         }
     }
 
@@ -2852,10 +2910,17 @@ impl Mixer {
     /// `GetData`/`SetData`: `data.len()` samples from frame `offset` on, wrapping around the end
     /// of the clip. False for a missing or streamed clip.
     pub fn clip_data(&mut self, handle: u64, offset: usize, data: &mut [f32], write: bool) -> bool {
-        self.clip_store
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clip_data(handle, offset, data, write)
+        if write {
+            self.clip_store
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clip_data_write(handle, offset, data)
+        } else {
+            self.clip_store
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clip_data_read(handle, offset, data)
+        }
     }
 
     // ------------------------------------------------------------------ sources
@@ -2866,7 +2931,17 @@ impl Mixer {
         self.voice_priority.reserve(additional);
     }
 
-    pub fn update_source(&mut self, handle: u64, mut params: SourceParams) -> i32 {
+    pub fn update_source(&mut self, handle: u64, params: SourceParams) -> i32 {
+        self.update_source_replacing(handle, params).0
+    }
+
+    /// Updates a source and returns any replaced [`SourceParams`] whose heap allocations the
+    /// real-time audio thread should retire off-thread instead of dropping inline.
+    pub(crate) fn update_source_replacing(
+        &mut self,
+        handle: u64,
+        mut params: SourceParams,
+    ) -> (i32, Option<SourceParams>) {
         self.prepare_source(handle);
         let rate = self.config.sample_rate;
         let source = self.sources.entry(handle).or_default();
@@ -2930,7 +3005,13 @@ impl Mixer {
             &self.config,
             params.has(source_flags::SURROUND_EFFECTS),
         );
-        source.params = params;
+        let previous_params = std::mem::replace(&mut source.params, params);
+        let retired_params = (!previous_params.filters.is_empty()
+            || !previous_params.rolloff_curve.is_empty()
+            || !previous_params.spatial_blend_curve.is_empty()
+            || !previous_params.spread_curve.is_empty()
+            || previous_params.filters_rejected.is_some())
+        .then_some(previous_params);
         source.cached_spatial_epoch = 0;
         if source.params.has(source_flags::SPATIALIZE) {
             source.attach_spatializer(self.plugins.active_spatializer(), &self.config);
@@ -3015,7 +3096,7 @@ impl Mixer {
                 );
             }
         }
-        if rejected { INPUT_UNSUPPORTED } else { 0 }
+        (if rejected { INPUT_UNSUPPORTED } else { 0 }, retired_params)
     }
 
     /// The listener's components from the frame packet: an unchanged list keeps the chain and
@@ -3026,22 +3107,37 @@ impl Mixer {
         transitions: bool,
         surround: bool,
     ) {
+        let _ = self.update_listener_filters_replacing(
+            filters.map_err(|e| format!("{e:#}")),
+            transitions,
+            surround,
+        );
+    }
+
+    /// Like [`Self::update_listener_filters`], returning any unused or displaced heap buffer so
+    /// the real-time audio thread can retire it off-thread.
+    pub(crate) fn update_listener_filters_replacing(
+        &mut self,
+        filters: Result<Vec<AudioFilterDescriptor>, String>,
+        transitions: bool,
+        surround: bool,
+    ) -> Option<Result<Vec<AudioFilterDescriptor>, String>> {
         let filters = match filters {
             Ok(filters) => filters,
             Err(error) => {
                 if !self.listener_rejected {
-                    tracing::error!("AudioListener filter components rejected: {error:#}");
+                    tracing::error!("AudioListener filter components rejected: {error}");
                 }
                 self.listener_rejected = true;
                 self.listener_filters.clear();
                 self.listener_chain = FilterChain::default();
                 self.listener_lanes.clear();
-                return;
+                return Some(Err(error));
             }
         };
         self.listener_rejected = false;
         if filters == self.listener_filters {
-            return;
+            return (filters.capacity() > 0).then_some(Ok(filters));
         }
         let rate = self.config.sample_rate;
         if let Err(error) =
@@ -3076,10 +3172,11 @@ impl Mixer {
             &self.config,
             surround,
         );
-        self.listener_filters = filters;
+        let displaced = std::mem::replace(&mut self.listener_filters, filters);
         for filter in &mut self.listener_filters {
             filter.stage &= !filter_stage::HISTORY_COMMANDS;
         }
+        (displaced.capacity() > 0).then_some(Ok(displaced))
     }
 
     /// The reverb zones from the frame packet: none (kind 0) removes the zone reverb; the same
@@ -3145,11 +3242,15 @@ impl Mixer {
     }
 
     pub fn release_source(&mut self, handle: u64) {
-        if let Some(source) = self.sources.remove(&handle) {
-            self.tracked_stream_tokens = self
-                .tracked_stream_tokens
-                .saturating_sub(source.tracked_stream_tokens());
-        }
+        let _ = self.release_source_returning(handle);
+    }
+
+    pub(crate) fn release_source_returning(&mut self, handle: u64) -> Option<Source> {
+        let source = self.sources.remove(&handle)?;
+        self.tracked_stream_tokens = self
+            .tracked_stream_tokens
+            .saturating_sub(source.tracked_stream_tokens());
+        Some(source)
     }
 
     pub fn source(&self, handle: u64) -> Option<&Source> {
