@@ -504,6 +504,15 @@ pub fn parse_api_list(hex: &str) -> Option<Vec<i32>> {
         .collect()
 }
 
+/// Decodes an unsigned shared-exponent RGB9E5 texel (`R9G9B9E5_UFLOAT`) into linear RGB floats.
+#[inline]
+pub fn decode_rgb9e5(v: u32) -> [f32; 3] {
+    const EXPONENT_BIAS: i32 = 15;
+    const MANTISSA_BITS: i32 = 9;
+    let scale = 2f32.powi((v >> 27) as i32 - EXPONENT_BIAS - MANTISSA_BITS);
+    [v & 0x1FF, (v >> 9) & 0x1FF, (v >> 18) & 0x1FF].map(|m| m as f32 * scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +640,23 @@ mod tests {
                 && !Metal.copies_rg8_srgb_converted()
         );
         assert_eq!(GraphicsDevice::from_device_type(17), Some(OpenGLCore));
+    }
+
+    #[test]
+    fn decode_rgb9e5_matches_shared_exponent_layout() {
+        assert_eq!(decode_rgb9e5(0), [0.0, 0.0, 0.0]);
+        // Exponent 15 (bias), scale = 2^(15 - 15 - 9) = 1/512; mantissa 256 -> 0.5.
+        assert_eq!(
+            decode_rgb9e5((15 << 27) | 256 | (128 << 9) | (64 << 18)),
+            [0.5, 0.25, 0.125]
+        );
+        // Exponent 16, scale = 1/256; mantissa 256 -> 1.0, channel isolation check.
+        assert_eq!(decode_rgb9e5((16 << 27) | 256), [1.0, 0.0, 0.0]);
+        assert_eq!(decode_rgb9e5((16 << 27) | (256 << 9)), [0.0, 1.0, 0.0]);
+        assert_eq!(decode_rgb9e5((16 << 27) | (256 << 18)), [0.0, 0.0, 1.0]);
+        // Minimum exponent (e = 0): scale = 2^-24, mantissa 1 -> 2^-24.
+        assert_eq!(decode_rgb9e5(1), [2f32.powi(-24), 0.0, 0.0]);
+        // Maximum representable value (e = 31, mantissa = 511): 511 * 2^(31 - 24) = 65408.0.
+        assert_eq!(decode_rgb9e5(u32::MAX), [65408.0, 65408.0, 65408.0]);
     }
 }

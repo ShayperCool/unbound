@@ -122,7 +122,7 @@ pub(super) fn decode_texture_readback(data: &[u8], p: &TextureDecodeParams) -> O
             }
             wgpu::TextureFormat::Rgb9e5Ufloat => {
                 for pixel in line.as_chunks::<4>().0 {
-                    let rgb = unbound_gi::solver::decode_rgb9e5(u32::from_le_bytes(*pixel));
+                    let rgb = unbound_compat::decode_rgb9e5(u32::from_le_bytes(*pixel));
                     for v in [rgb[0], rgb[1], rgb[2], 1.0] {
                         if float {
                             out.extend_from_slice(&v.to_le_bytes());

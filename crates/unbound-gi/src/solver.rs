@@ -253,10 +253,7 @@ pub fn encode_rgb9e5(rgb: [f32; 3]) -> u32 {
     m[0] | (m[1] << 9) | (m[2] << 18) | ((exponent as u32) << 27)
 }
 
-pub fn decode_rgb9e5(v: u32) -> [f32; 3] {
-    let scale = 2f32.powi((v >> 27) as i32 - 15 - 9);
-    [v & 0x1FF, (v >> 9) & 0x1FF, (v >> 18) & 0x1FF].map(|m| m as f32 * scale)
-}
+pub use unbound_compat::decode_rgb9e5;
 
 /// Where a transport dependency's values come from.
 #[derive(Debug, Clone, Copy, PartialEq)]
