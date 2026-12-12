@@ -19,7 +19,7 @@ pub use unbound_mobile_runtime::render_state::{
     DRAW_MODE_PACKED_UI, DRAW_MODE_PREMUL_2D, DRAW_MODE_SKYBOX_6SIDED, DRAW_MODE_SKYBOX_PANORAMIC,
     DRAW_MODE_SKYBOX_PROCEDURAL, DRAW_MODE_TMP_SDF, DRAW_MODE_UNLIT_2D, FALLBACK_MOBILE_LIT3D_WGSL,
     FALLBACK_MOBILE_SHADOW_WGSL, FALLBACK_MOBILE_UBER_WGSL, MOBILE_UBER_WGSL_HEADER,
-    MobileVertex as IosVertex, draw_state, load_mobile_uber_wgsl,
+    MobileVertex as IosVertex, draw_state,
 };
 
 /// Single renderable 3D mesh, 2D sprite, particle, trail, line, Spine, or uGUI draw item.

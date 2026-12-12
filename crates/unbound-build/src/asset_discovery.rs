@@ -146,6 +146,9 @@ fn should_scan_body_for_guids(path: &Path) -> bool {
                 | "rendertexture"
                 | "flare"
                 | "guiskin"
+                | "fontsettings"
+                | "cubemap"
+                | "mask"
                 | "terrainlayer"
                 | "playable"
                 | "signal"
@@ -432,5 +435,117 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].to_string(), "aabbccdd11223344556677889900aabb");
         assert_eq!(out[1].to_string(), "0123456789abcdef0123456789abcdef");
+    }
+
+    #[test]
+    fn should_scan_body_includes_fontsettings_cubemap_and_mask() {
+        for ext in ["fontsettings", "cubemap", "mask", "FONTSETTINGS", "Cubemap"] {
+            let p = Path::new("Assets/Test").with_extension(ext);
+            assert!(
+                should_scan_body_for_guids(&p),
+                "expected {ext} to be scanned for transitive YAML GUID references"
+            );
+        }
+    }
+
+    #[test]
+    fn transitive_discovery_follows_fontsettings_and_cubemap_references() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_asset_discovery_font_cubemap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let scene_guid = "10000000000000000000000000000001";
+        let font_guid = "20000000000000000000000000000002";
+        let font_tex_guid = "30000000000000000000000000000003";
+        let cubemap_guid = "40000000000000000000000000000004";
+        let face_tex_guid = "50000000000000000000000000000005";
+
+        let write_asset = |rel: &str, guid: &str, body: &[u8]| {
+            let p = assets.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.meta", p.display())),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+
+        write_asset(
+            "Main.unity",
+            scene_guid,
+            format!(
+                "m_Font: {{fileID: 12800000, guid: {font_guid}, type: 2}}\n\
+                 m_Cubemap: {{fileID: 8900000, guid: {cubemap_guid}, type: 2}}\n"
+            )
+            .as_bytes(),
+        );
+        write_asset(
+            "Custom.fontsettings",
+            font_guid,
+            format!("m_Texture: {{fileID: 2800000, guid: {font_tex_guid}, type: 3}}\n").as_bytes(),
+        );
+        write_asset("FontAtlas.png", font_tex_guid, b"png");
+        write_asset(
+            "Sky.cubemap",
+            cubemap_guid,
+            format!("m_SourceTextures: [{{fileID: 2800000, guid: {face_tex_guid}, type: 3}}]\n")
+                .as_bytes(),
+        );
+        write_asset("SkyFace.png", face_tex_guid, b"png");
+        write_asset(
+            "Unreferenced.png",
+            "60000000000000000000000000000006",
+            b"png",
+        );
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).unwrap();
+        let asset_db = project.asset_db();
+        let discovered = discover_mobile_assets(
+            &project,
+            &asset_db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: false,
+                seed_streaming_assets: false,
+                seed_project_settings: false,
+            },
+        );
+        let reachable = discovered.reachable_files.as_ref().unwrap();
+        let assets_canon = project.root.join("Assets");
+        assert!(
+            reachable.contains(&assets_canon.join("FontAtlas.png")),
+            "expected FontAtlas.png referenced from .fontsettings to be reachable (got {reachable:?})"
+        );
+        assert!(
+            reachable.contains(&assets_canon.join("SkyFace.png")),
+            "expected SkyFace.png referenced from .cubemap to be reachable (got {reachable:?})"
+        );
+        assert!(
+            !reachable.contains(&assets_canon.join("Unreferenced.png")),
+            "control: unreferenced texture must not be marked reachable"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

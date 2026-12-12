@@ -1518,7 +1518,8 @@ impl AndroidRenderer {
                             UtexFormat::Rgba8 => false,
                         };
                     if gpu_supported
-                        && blocks.len() == format.expected_byte_len(upload.width, upload.height)
+                        && format.checked_expected_byte_len(upload.width, upload.height)
+                            == Some(blocks.len())
                     {
                         let wgpu_fmt = match (format, use_srgb) {
                             (UtexFormat::Etc2Rgb8, true) => wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
@@ -1562,6 +1563,7 @@ impl AndroidRenderer {
                             upload.width,
                             upload.height,
                             wgpu_fmt,
+                            bd,
                             format.bytes_per_block(),
                             blocks,
                         )
@@ -2418,6 +2420,28 @@ fn create_gpu_texture(
     }
 }
 
+fn compressed_upload_layout(
+    width: u32,
+    height: u32,
+    block_dim: u32,
+    bytes_per_block: u32,
+) -> (wgpu::Extent3d, u32, u32) {
+    let bd = block_dim.max(1);
+    let aligned_w = width.max(bd).div_ceil(bd) * bd;
+    let aligned_h = height.max(bd).div_ceil(bd) * bd;
+    let blocks_x = aligned_w / bd;
+    let blocks_y = aligned_h / bd;
+    (
+        wgpu::Extent3d {
+            width: aligned_w,
+            height: aligned_h,
+            depth_or_array_layers: 1,
+        },
+        blocks_x * bytes_per_block,
+        blocks_y,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_gpu_texture_compressed(
     device: &wgpu::Device,
@@ -2427,16 +2451,12 @@ fn create_gpu_texture_compressed(
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+    block_dim: u32,
     bytes_per_block: u32,
     blocks: &[u8],
 ) -> GpuTexture {
-    let size = wgpu::Extent3d {
-        width: width.max(4),
-        height: height.max(4),
-        depth_or_array_layers: 1,
-    };
-    let blocks_x = size.width / 4;
-    let blocks_y = size.height / 4;
+    let (size, bytes_per_row, rows_per_image) =
+        compressed_upload_layout(width, height, block_dim, bytes_per_block);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("unbound-android-tex-compressed"),
         size,
@@ -2457,8 +2477,8 @@ fn create_gpu_texture_compressed(
         blocks,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(blocks_x * bytes_per_block),
-            rows_per_image: Some(blocks_y),
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(rows_per_image),
         },
         size,
     );
@@ -2763,4 +2783,30 @@ pub fn register_vulkan_texture(
             mip_count: texture.mip_level_count() as i32,
         },
     );
+}
+
+#[cfg(test)]
+mod compressed_layout_tests {
+    use super::compressed_upload_layout;
+    use unbound_bundle::utex::UtexFormat;
+
+    #[test]
+    fn compressed_upload_layout_matches_4x4_6x6_and_8x8_block_dimensions() {
+        for (fmt, w, h) in [
+            (UtexFormat::Etc2Rgb8, 8, 8),
+            (UtexFormat::Etc2Rgba8, 12, 8),
+            (UtexFormat::Astc4x4, 8, 12),
+            (UtexFormat::Astc6x6, 12, 12),
+            (UtexFormat::Astc8x8, 16, 16),
+        ] {
+            let (extent, bpr, rpi) =
+                compressed_upload_layout(w, h, fmt.block_dim(), fmt.bytes_per_block());
+            assert_eq!((extent.width, extent.height), (w, h));
+            assert_eq!(
+                (bpr as usize) * (rpi as usize),
+                fmt.checked_expected_byte_len(w, h).unwrap(),
+                "layout bytes must match packed payload for {fmt:?} {w}x{h}"
+            );
+        }
+    }
 }

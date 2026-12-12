@@ -106,11 +106,21 @@ impl UtexFormat {
         }
     }
 
+    /// Computes the exact expected payload length in bytes for a single mip of `(width, height)`,
+    /// returning `None` on arithmetic overflow.
+    pub fn checked_expected_byte_len(self, width: u32, height: u32) -> Option<usize> {
+        let bd = u64::from(self.block_dim());
+        let bx = u64::from(width.max(1)).div_ceil(bd);
+        let by = u64::from(height.max(1)).div_ceil(bd);
+        let bytes = bx
+            .checked_mul(by)?
+            .checked_mul(u64::from(self.bytes_per_block()))?;
+        usize::try_from(bytes).ok()
+    }
+
     pub fn expected_byte_len(self, width: u32, height: u32) -> usize {
-        let bx = (width.max(1) as usize).div_ceil(self.block_dim() as usize);
-        let by = (height.max(1) as usize).div_ceil(self.block_dim() as usize);
-        bx.saturating_mul(by)
-            .saturating_mul(self.bytes_per_block() as usize)
+        self.checked_expected_byte_len(width, height)
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -197,13 +207,17 @@ pub fn encode_mips<T: AsRef<[u8]>>(
         );
     }
 
-    let mut payload_total = 0usize;
+    let mut total_size = HEADER_LEN;
     for (level, (mw, mh, data)) in mips.iter().enumerate() {
         if *mw == 0 || *mh == 0 {
             bail!("cannot encode empty .utex mip {level} ({mw}x{mh})");
         }
         let bytes = data.as_ref();
-        let expected = format.expected_byte_len(*mw, *mh);
+        let expected = format
+            .checked_expected_byte_len(*mw, *mh)
+            .with_context(|| {
+                format!(".utex mip {level} byte length overflow for {format:?} {mw}x{mh}")
+            })?;
         if bytes.len() != expected {
             bail!(
                 ".utex mip {level} length mismatch for {format:?} {mw}x{mh}: got {}, expected {expected}",
@@ -214,13 +228,13 @@ pub fn encode_mips<T: AsRef<[u8]>>(
             .len()
             .try_into()
             .context(".utex mip payload exceeds 4 GiB")?;
-        payload_total = payload_total
+        total_size = total_size
             .checked_add(MIP_HEADER_LEN)
             .and_then(|n| n.checked_add(bytes.len()))
             .context(".utex total size overflow")?;
     }
 
-    let mut out = Vec::with_capacity(HEADER_LEN + payload_total);
+    let mut out = Vec::with_capacity(total_size);
     out.extend_from_slice(UTEX_MAGIC);
     out.extend_from_slice(&UTEX_FORMAT_VERSION.to_le_bytes());
     out.push(format as u8);
@@ -292,7 +306,9 @@ pub fn decode(bytes: &[u8]) -> Result<UtexImage> {
         if level == 0 && (mw != width || mh != height) {
             bail!(".utex base mip dimensions {mw}x{mh} do not match header {width}x{height}");
         }
-        let expected = format.expected_byte_len(mw, mh);
+        let expected = format.checked_expected_byte_len(mw, mh).with_context(|| {
+            format!(".utex mip {level} byte length overflow for {format:?} {mw}x{mh}")
+        })?;
         if data_len != expected {
             bail!(
                 ".utex mip {level} payload length {data_len} does not match {format:?} {mw}x{mh} (expected {expected})"
@@ -337,7 +353,9 @@ pub fn decode_to_rgba8(
     if w == 0 || h == 0 {
         bail!("empty texture dimensions {w}x{h}");
     }
-    let expected = format.expected_byte_len(width, height);
+    let expected = format
+        .checked_expected_byte_len(width, height)
+        .with_context(|| format!("{format:?} byte length overflow for {w}x{h}"))?;
     if blocks.len() < expected {
         bail!(
             "truncated {format:?} blocks for {w}x{h}: got {} bytes, need {expected}",
@@ -467,5 +485,11 @@ mod tests {
         assert!(decode(&raw).is_err());
         assert!(decode_to_rgba8(UtexFormat::Etc2Rgb8, 8, 8, &[0u8; 4]).is_err());
         assert!(decode_to_rgba8(UtexFormat::Etc2Rgba8, u32::MAX, u32::MAX, &[]).is_err());
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(
+            UtexFormat::Rgba8.checked_expected_byte_len(65536, 65536),
+            None
+        );
+        assert!(encode(UtexFormat::Rgba8, true, u32::MAX, u32::MAX, &[]).is_err());
     }
 }

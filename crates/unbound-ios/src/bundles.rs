@@ -74,7 +74,7 @@ mod tests {
     }
 
     #[test]
-    fn model_messages_and_umdl_validation_contracts() {
+    fn model_messages_and_umesh_validation_contracts() {
         let msg = handle_native_call("model-messages", r#"{"guid":"abc"}"#).unwrap();
         let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert!(val.is_object());
