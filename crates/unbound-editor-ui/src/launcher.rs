@@ -2780,6 +2780,20 @@ impl ApplicationHandler for LauncherWindowApp {
                 }
                 self.next_repaint = Some(Instant::now());
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(w), Some(gpu)) = (self.window.as_ref(), self.gpu.as_mut()) {
+                    let size = w.inner_size();
+                    if size.width > 0
+                        && size.height > 0
+                        && (gpu.config.width != size.width || gpu.config.height != size.height)
+                    {
+                        gpu.config.width = size.width;
+                        gpu.config.height = size.height;
+                        gpu.surface.configure(&gpu.device, &gpu.config);
+                    }
+                }
+                self.next_repaint = Some(Instant::now());
+            }
             WindowEvent::RedrawRequested => {
                 self.render_frame(event_loop);
             }

@@ -61,6 +61,8 @@ pub struct EditSession {
     pending: Option<PendingOp>,
     should_quit: bool,
     last_play_state_flags: u8,
+    last_edit_mouse_buttons: u32,
+    last_edit_interaction_sync: Instant,
     gui_bridge: Option<Arc<EditorBridge>>,
     in_flight_gui: Vec<(String, RequestTag, Receiver<ToolOutput>)>,
     _headless_renderer: Option<unbound_app::HeadlessRenderer>,
@@ -92,6 +94,8 @@ impl EditSession {
             pending: None,
             should_quit: false,
             last_play_state_flags: 0,
+            last_edit_mouse_buttons: 0,
+            last_edit_interaction_sync: Instant::now() - Duration::from_secs(1),
             gui_bridge,
             in_flight_gui: Vec::new(),
             _headless_renderer: headless_renderer,
@@ -469,7 +473,21 @@ impl EditSession {
             }
             _ => {
                 let out = self.exec_managed_tool(&tool, &arguments);
-                let is_scene_mutation = matches!(
+                let is_inspector_only_mutation = matches!(
+                    tool.as_str(),
+                    "transform_set"
+                        | "rect_transform_set"
+                        | "property_set"
+                        | "material_set"
+                        | "light_configure"
+                        | "camera_configure"
+                        | "audio_source_set"
+                        | "collider_configure"
+                        | "rigidbody_configure"
+                        | "particle_system_set"
+                        | "component_copy_values"
+                );
+                let is_structural_mutation = matches!(
                     tool.as_str(),
                     "play_pause"
                         | "play_resume"
@@ -483,18 +501,14 @@ impl EditSession {
                         | "editor_selection_set"
                         | "undo"
                         | "redo"
-                        | "undo_begin_group"
-                        | "undo_end_group"
                         | "gameobject_create"
                         | "gameobject_delete"
                         | "gameobject_duplicate"
                         | "gameobject_modify"
-                        | "transform_set"
                         | "component_add"
                         | "component_remove"
                         | "component_set_enabled"
                         | "component_reorder"
-                        | "property_set"
                         | "prefab_instantiate"
                         | "prefab_create"
                         | "asset_property_set"
@@ -503,18 +517,15 @@ impl EditSession {
                         | "sprite_slice_set"
                         | "batch_execute"
                         | "ui_create"
-                        | "rect_transform_set"
                         | "render_settings_set"
                         | "tilemap_create"
                         | "tilemap_set_tiles"
-                        | "particle_system_set"
                         | "physics_settings_set"
                         | "asmdef_create"
                         | "tags_layers_set"
                         | "build_settings_set"
                         | "quality_settings_set"
                         | "player_settings_set"
-                        | "audio_source_set"
                         | "audio_import_set"
                         | "prefab_override_apply"
                         | "prefab_override_revert"
@@ -525,24 +536,23 @@ impl EditSession {
                         | "scriptable_object_create"
                         | "scriptable_object_set"
                         | "material_create"
-                        | "material_set"
-                        | "light_configure"
-                        | "camera_configure"
                         | "undo_redo"
                         | "terrain_create"
                         | "terrain_heights_set"
                         | "terrain_layers_set"
-                        | "collider_configure"
-                        | "rigidbody_configure"
                         | "physics_material_create"
-                        | "component_copy_values"
                         | "sprite_atlas_create"
                         | "sprite_atlas_configure"
                 );
+                let is_scene_mutation = is_structural_mutation || is_inspector_only_mutation;
                 let is_status_sync_only =
                     matches!(
                         tool.as_str(),
-                        "editor_camera_set" | "editor_camera_focus" | "editor_tool_set"
+                        "editor_camera_set"
+                            | "editor_camera_focus"
+                            | "editor_tool_set"
+                            | "undo_begin_group"
+                            | "undo_end_group"
                     ) || (matches!(
                         self.mcp.shared().phase(),
                         SessionPhase::Play | SessionPhase::Paused
@@ -551,8 +561,12 @@ impl EditSession {
                 if is_scene_mutation || is_status_sync_only {
                     self.sync_status_from_managed();
                 }
-                if is_scene_mutation && let Some(bridge) = self.gui_bridge.as_ref() {
-                    bridge.bump_mutation_revision();
+                if let Some(bridge) = self.gui_bridge.as_ref() {
+                    if is_structural_mutation {
+                        bridge.bump_mutation_revision();
+                    } else if is_inspector_only_mutation {
+                        bridge.bump_inspector_revision();
+                    }
                 }
                 if matches!(
                     tool.as_str(),
@@ -1561,6 +1575,28 @@ impl unbound_app::FrameDriver for EditSession {
         }
         self.advance_pending_after_frame();
         self.sync_play_state_from_atomic();
+
+        // Keep GUI camera orientation gizmo, Scene View picking, and Inspector Transform in sync
+        // with interactive Edit-mode viewport navigation & 3D gizmo drags — zero overhead when idle.
+        if self.gui_bridge.is_some() && self.mcp.shared().phase() == SessionPhase::Edit {
+            let buttons = input.mouse_buttons;
+            let released = self.last_edit_mouse_buttons != 0 && buttons == 0;
+            let active_nav =
+                buttons != 0 || input.scroll_x.abs() > 1e-4 || input.scroll_y.abs() > 1e-4;
+            if released
+                || (active_nav
+                    && self.last_edit_interaction_sync.elapsed() >= Duration::from_millis(33))
+            {
+                self.last_edit_interaction_sync = Instant::now();
+                self.sync_status_from_managed();
+                if released && let Some(bridge) = self.gui_bridge.as_ref() {
+                    bridge.bump_inspector_revision();
+                }
+            }
+            self.last_edit_mouse_buttons = buttons;
+        } else {
+            self.last_edit_mouse_buttons = 0;
+        }
         !self.should_quit && !self.mcp.shared().is_shutdown_requested()
     }
 

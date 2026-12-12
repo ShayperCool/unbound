@@ -79,6 +79,7 @@ pub struct GuiToolRequest {
     pub arguments: Value,
     pub tag: RequestTag,
     pub is_mutation: bool,
+    pub coalesce_key: Option<String>,
 }
 
 /// Completed tool response returned to `EditorApp` after `EditSession` executes it.
@@ -95,6 +96,7 @@ pub struct EditorBridge {
     pending_requests: Mutex<VecDeque<GuiToolRequest>>,
     pending_responses: Mutex<VecDeque<GuiToolResponse>>,
     mutation_revision: AtomicU64,
+    inspector_revision: AtomicU64,
     asset_revision: AtomicU64,
     settings_changed: AtomicBool,
     animator_changed: AtomicBool,
@@ -107,6 +109,7 @@ impl EditorBridge {
             pending_requests: Mutex::new(VecDeque::new()),
             pending_responses: Mutex::new(VecDeque::new()),
             mutation_revision: AtomicU64::new(1),
+            inspector_revision: AtomicU64::new(1),
             asset_revision: AtomicU64::new(1),
             settings_changed: AtomicBool::new(false),
             animator_changed: AtomicBool::new(false),
@@ -118,13 +121,25 @@ impl EditorBridge {
     }
 
     /// Monotonic counter incremented whenever either the GUI OR an external MCP client mutates
-    /// the scene, selection, transform, component, or settings.
+    /// structural scene state (hierarchy, scenes, undo/redo, batch, settings).
     pub fn mutation_revision(&self) -> u64 {
         self.mutation_revision.load(Ordering::Acquire)
     }
 
     pub fn bump_mutation_revision(&self) {
         self.mutation_revision.fetch_add(1, Ordering::AcqRel);
+        self.inspector_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Monotonic counter incremented for Inspector-only mutations (transforms, properties,
+    /// material/light/camera/physics tweaks) so they refresh Inspector without forcing a
+    /// full `scene_hierarchy` JSON dump.
+    pub fn inspector_revision(&self) -> u64 {
+        self.inspector_revision.load(Ordering::Acquire)
+    }
+
+    pub fn bump_inspector_revision(&self) {
+        self.inspector_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Monotonic counter incremented when assets change (watcher, `asset_*` calls, refresh).
@@ -181,6 +196,7 @@ impl EditorBridge {
             arguments,
             tag,
             is_mutation: false,
+            coalesce_key: None,
         });
     }
 
@@ -208,6 +224,59 @@ impl EditorBridge {
                 refresh_assets,
             },
             is_mutation: true,
+            coalesce_key: None,
+        });
+    }
+
+    /// Enqueues a mutating tool request, replacing any un-popped request with the same
+    /// `(tool, coalesce_key)` so 60 FPS interactive drags never accumulate stale queued writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn coalesce_mutate(
+        &self,
+        tool: impl Into<String>,
+        coalesce_key: impl Into<String>,
+        arguments: Value,
+        label: impl Into<String>,
+        refresh_hierarchy: bool,
+        refresh_inspector: bool,
+        refresh_assets: bool,
+    ) {
+        let tool = tool.into();
+        let key = coalesce_key.into();
+        let mut q = self
+            .pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = q
+            .iter_mut()
+            .rev()
+            .find(|req| req.tool == tool && req.coalesce_key.as_deref() == Some(key.as_str()))
+        {
+            existing.arguments = arguments;
+            if let RequestTag::Action {
+                refresh_hierarchy: rh,
+                refresh_inspector: ri,
+                refresh_assets: ra,
+                ..
+            } = &mut existing.tag
+            {
+                *rh |= refresh_hierarchy;
+                *ri |= refresh_inspector;
+                *ra |= refresh_assets;
+            }
+            return;
+        }
+        q.push_back(GuiToolRequest {
+            tool,
+            arguments,
+            tag: RequestTag::Action {
+                label: label.into(),
+                refresh_hierarchy,
+                refresh_inspector,
+                refresh_assets,
+            },
+            is_mutation: true,
+            coalesce_key: Some(key),
         });
     }
 
@@ -222,6 +291,7 @@ impl EditorBridge {
             arguments,
             tag,
             is_mutation: true,
+            coalesce_key: None,
         });
     }
 

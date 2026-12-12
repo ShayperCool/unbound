@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::Instant,
 };
 use unbound_mcp::{ConsoleCounts, ConsoleEntry, StatusSnapshot};
@@ -463,6 +464,13 @@ pub struct AudioMixerGroup {
     pub pitch: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct LiveDragUndoState {
+    pub key: String,
+    pub undo_group_open: bool,
+    pub last_preview_sent: Instant,
+}
+
 /// Complete persistent state of the native Unbound Editor GUI.
 pub struct EditorState {
     // Theme & Visuals
@@ -473,6 +481,7 @@ pub struct EditorState {
     // Live Engine Snapshot
     pub status: StatusSnapshot,
     pub last_seen_mutation_rev: u64,
+    pub last_seen_inspector_rev: u64,
     pub last_seen_asset_rev: u64,
     pub last_seen_generation: u64,
     pub last_play_refresh: Instant,
@@ -544,11 +553,14 @@ pub struct EditorState {
     pub hierarchy_rename: Option<(String, String)>,
     pub hierarchy_drag_id: Option<String>,
     pub hierarchy_dirty: bool,
+    pub hierarchy_cache_version: u64,
+    pub hierarchy_expanded_version: u64,
 
     // Inspector
     pub inspector_lock: bool,
     pub inspector_locked_id: Option<String>,
     pub inspected_transform: Option<TransformData>,
+    pub active_live_drag: Option<LiveDragUndoState>,
     pub inspected_component_props: HashMap<String, Vec<SerializedProp>>,
     pub inspected_custom_gui: HashMap<String, GuiStreamSnapshot>,
     pub inspected_prefab_overrides: Option<PrefabOverridesData>,
@@ -572,6 +584,7 @@ pub struct EditorState {
     pub project_search_scope: ProjectSearchScope,
     pub project_current_folder: String,
     pub project_expanded_folders: HashSet<String>,
+    pub project_expanded_version: u64,
     pub project_search: String,
     pub project_type_filter: String,
     pub project_icon_size: f32,
@@ -647,9 +660,10 @@ pub struct EditorState {
 
     // Dynamic [MenuItem] & Custom EditorWindows
     pub dynamic_menus: Vec<DynamicMenuItem>,
-    pub dynamic_menus_by_root: BTreeMap<String, Vec<DynamicMenuItem>>,
+    pub dynamic_menus_by_root: Arc<BTreeMap<String, Vec<DynamicMenuItem>>>,
     pub dynamic_menus_dirty: bool,
     pub project_folder_children: BTreeMap<String, Vec<String>>,
+    pub assets_by_path: HashMap<String, usize>,
     pub assets_cache_version: u64,
     pub custom_windows: Vec<CustomWindowEntry>,
     pub custom_window_foldouts: HashMap<String, bool>,
@@ -686,6 +700,7 @@ impl EditorState {
                 .to_string(),
             status: StatusSnapshot::default(),
             last_seen_mutation_rev: 0,
+            last_seen_inspector_rev: 0,
             last_seen_asset_rev: 0,
             last_seen_generation: 0,
             last_play_refresh: now,
@@ -751,9 +766,12 @@ impl EditorState {
             hierarchy_rename: None,
             hierarchy_drag_id: None,
             hierarchy_dirty: true,
+            hierarchy_cache_version: 0,
+            hierarchy_expanded_version: 0,
             inspector_lock: false,
             inspector_locked_id: None,
             inspected_transform: None,
+            active_live_drag: None,
             inspected_component_props: HashMap::new(),
             inspected_custom_gui: HashMap::new(),
             inspected_prefab_overrides: None,
@@ -775,6 +793,7 @@ impl EditorState {
             project_search_scope: ProjectSearchScope::All,
             project_current_folder: "Assets".into(),
             project_expanded_folders: expanded_folders,
+            project_expanded_version: 0,
             project_search: String::new(),
             project_type_filter: String::new(),
             project_icon_size: 52.0,
@@ -873,9 +892,10 @@ impl EditorState {
             frame_debugger_enabled: false,
             frame_debugger_selected_pass: 0,
             dynamic_menus: Vec::new(),
-            dynamic_menus_by_root: BTreeMap::new(),
+            dynamic_menus_by_root: Arc::new(BTreeMap::new()),
             dynamic_menus_dirty: true,
             project_folder_children: BTreeMap::new(),
+            assets_by_path: HashMap::new(),
             assets_cache_version: 0,
             custom_windows: Vec::new(),
             custom_window_foldouts: HashMap::new(),
@@ -930,14 +950,39 @@ impl EditorState {
         let mut ancestors = Vec::new();
         for scene in &self.scenes {
             if find_path(&scene.roots, target_id, &mut ancestors) {
+                let mut changed = false;
                 for anc in ancestors {
-                    self.hierarchy_expanded.insert(anc);
+                    changed |= self.hierarchy_expanded.insert(anc);
+                }
+                if changed {
+                    self.hierarchy_expanded_version =
+                        self.hierarchy_expanded_version.wrapping_add(1);
                 }
                 self.hierarchy_scroll_to_id = Some(target_id.to_string());
                 return true;
             }
         }
         false
+    }
+
+    /// O(1) asset lookup by Unity asset path using the cached index built on `AssetList` refresh.
+    pub fn find_asset_by_path(&self, path: &str) -> Option<&AssetEntry> {
+        if let Some(&idx) = self.assets_by_path.get(path)
+            && let Some(entry) = self.assets.get(idx)
+            && entry.path == path
+        {
+            return Some(entry);
+        }
+        self.assets.iter().find(|a| a.path == path)
+    }
+
+    /// Rebuilds `assets_by_path` from `self.assets` (call once after replacing `self.assets`).
+    pub fn rebuild_asset_index(&mut self) {
+        self.assets_by_path.clear();
+        self.assets_by_path.reserve(self.assets.len());
+        for (idx, asset) in self.assets.iter().enumerate() {
+            self.assets_by_path.insert(asset.path.clone(), idx);
+        }
     }
 
     /// Finds a GameObject node by its MCP handle ID anywhere in the cached scene hierarchy.
@@ -999,6 +1044,19 @@ impl EditorState {
                 format!("{}*", scene.name)
             } else {
                 scene.name.clone()
+            }
+        } else if let Some(arr) = self.status.open_scenes.as_array()
+            && let Some(scene) = arr
+                .iter()
+                .find(|s| s.get("isActive").and_then(|v| v.as_bool()) == Some(true))
+                .or_else(|| arr.first())
+            && let Some(name) = scene.get("name").and_then(|v| v.as_str())
+            && !name.is_empty()
+        {
+            if scene.get("isDirty").and_then(|v| v.as_bool()) == Some(true) {
+                format!("{name}*")
+            } else {
+                name.to_string()
             }
         } else {
             "Untitled".into()
