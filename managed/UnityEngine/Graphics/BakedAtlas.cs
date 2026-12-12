@@ -712,7 +712,7 @@ namespace UnityEngine
                 if (light.cookie != null && !cookies)
                     warn("light-cookie:" + path + fileId, $"{path}: '{light.name}' has a cookie, which Unbound's integration does not apply: not measured.");
                 else if (light.cookie != null)
-                    cookie = Cookie(light, kind, path, fileId, warn, blob);
+                    cookie = CookieWithBlob(light, kind, path, fileId, warn, blob);
                 // An area light is baked (the Editor offers no other mode); a mixed one is not
                 // measured.
                 if (kind >= 3 && light.lightmapBakeType != LightmapBakeType.Baked)
@@ -772,7 +772,10 @@ namespace UnityEngine
         /// said, where the bake does not apply it here: a cookie of an area light, a texture of
         /// another kind than the light takes (a 2D cookie for a spot or directional light, a cube
         /// for a point light), wrap modes that differ along its two axes.</summary>
-        static object Cookie(Light light, int kind, string path, long fileId, Action<string, string> warn, Native.BinaryBlobWriter blob)
+        static object Cookie(Light light, int kind, string path, long fileId, Action<string, string> warn) =>
+            CookieWithBlob(light, kind, path, fileId, warn, null);
+
+        static object CookieWithBlob(Light light, int kind, string path, long fileId, Action<string, string> warn, Native.BinaryBlobWriter blob)
         {
             byte[] alpha;
             int width, height, slices;
