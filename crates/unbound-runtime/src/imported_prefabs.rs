@@ -61,6 +61,7 @@ pub fn documents(guid: Guid) -> Result<Vec<Document>> {
 /// loads.
 static POSTPROCESS_MODELS: AtomicBool = AtomicBool::new(false);
 static POSTPROCESS_PREFABS: AtomicBool = AtomicBool::new(false);
+static POSTPROCESS_ASSEMBLIES_HASH: RwLock<String> = RwLock::new(String::new());
 
 /// Whether prefab import postprocessors (`OnPostprocessPrefab`) are active in this session.
 pub fn postprocesses_prefabs() -> bool {
@@ -86,14 +87,40 @@ pub fn postprocesses_file(file: &Path) -> bool {
     }
 }
 
-/// Sets which imports the postprocessors change; true when that differs from before (expanded
-/// prefabs are then stale).
+/// Sets which imports the postprocessors change; returns true when that differs from before.
 pub fn set_postprocessing(models: bool, prefabs: bool) -> bool {
+    set_postprocessing_with_hash(models, prefabs, None)
+}
+
+/// Sets which imports the postprocessors change and the active assemblies content hash;
+/// returns true when that differs from before (expanded prefabs are then stale).
+pub fn set_postprocessing_with_hash(
+    models: bool,
+    prefabs: bool,
+    assemblies_hash: Option<&str>,
+) -> bool {
     let before = (
         POSTPROCESS_MODELS.swap(models, Ordering::SeqCst),
         POSTPROCESS_PREFABS.swap(prefabs, Ordering::SeqCst),
     );
-    before != (models, prefabs)
+    let mut hash_changed = false;
+    if let Some(hash) = assemblies_hash {
+        let mut guard = POSTPROCESS_ASSEMBLIES_HASH.write().unwrap();
+        if *guard != hash {
+            guard.clear();
+            guard.push_str(hash);
+            hash_changed = true;
+        }
+    }
+    before != (models, prefabs) || hash_changed
+}
+
+/// Stable cache key describing the active postprocessor hooks and loaded script assemblies.
+pub fn postprocessing_key() -> String {
+    let models = POSTPROCESS_MODELS.load(Ordering::SeqCst);
+    let prefabs = POSTPROCESS_PREFABS.load(Ordering::SeqCst);
+    let hash = POSTPROCESS_ASSEMBLIES_HASH.read().unwrap();
+    format!("{}:{}:{}", u8::from(models), u8::from(prefabs), *hash)
 }
 
 /// The documents of a prefab source after the managed engine's import postprocessors, from its

@@ -77,6 +77,15 @@ pub struct RuntimeState {
     pub unity_data: PathBuf,
     /// The asset database; editor APIs that create, move or delete assets update it.
     db: RwLock<Arc<AssetDb>>,
+    /// Lazily computed blake3 fingerprint of non-folder `(path, guid)` entries in `db`, cleared
+    /// whenever `db` mutates, so cached scenes referencing model prefabs invalidate if any asset
+    /// (such as an external `.mat` resolved by `models::documents`) is added, removed, or renamed.
+    db_fingerprint: RwLock<Option<[u8; 32]>>,
+    /// Per-session nonce tagging on-disk session-scoped `yaml-docs-session` blobs so scenes
+    /// expanded with active postprocessors/scripted importers reuse their flattened `UYB2` across
+    /// `Edit -> Play -> Edit` in the same session without skipping first-load postprocessing in
+    /// fresh processes or retaining extra RAM.
+    session_nonce: u64,
     loader: DocumentLoader<Locator>,
     /// Lowercased path below a `Resources` folder, without extension → assets.
     resources: RwLock<HashMap<String, Vec<Guid>>>,
@@ -563,6 +572,30 @@ impl RuntimeState {
         }
         self.meta_summaries.write_or_recover().clear();
         self.yaml_main_ids.write_or_recover().clear();
+        *self.db_fingerprint.write_or_recover() = None;
+    }
+
+    fn db_fingerprint(&self) -> [u8; 32] {
+        if let Some(fp) = *self.db_fingerprint.read_or_recover() {
+            return fp;
+        }
+        let db = self.db();
+        let mut entries: Vec<(&str, u128)> = db
+            .iter()
+            .filter(|a| !a.is_folder)
+            .map(|a| (a.path.as_str(), a.guid.0))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"unbound-db-fp-v1\0");
+        for (path, guid) in entries {
+            hasher.update(&(path.len() as u32).to_le_bytes());
+            hasher.update(path.as_bytes());
+            hasher.update(&guid.to_le_bytes());
+        }
+        let fp = *hasher.finalize().as_bytes();
+        *self.db_fingerprint.write_or_recover() = Some(fp);
+        fp
     }
 
     /// The asset path (`Assets/...`, `Packages/<name>/...`) of a file or folder of the project's
@@ -1080,6 +1113,8 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         )
         .with_mode_2d(project.settings.tier_defaults.mode_2d),
         db: RwLock::new(db),
+        db_fingerprint: RwLock::new(None),
+        session_nonce: next_session_nonce(),
         loader: DocumentLoader::new(locator)
             .with_synthesizer(Box::new(|guid, file| {
                 let is_model = file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -2618,9 +2653,15 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             struct Request {
                 models: bool,
                 prefabs: bool,
+                #[serde(default)]
+                assemblies_hash: Option<String>,
             }
             let r: Request = serde_json::from_str(request)?;
-            if crate::imported_prefabs::set_postprocessing(r.models, r.prefabs) {
+            if crate::imported_prefabs::set_postprocessing_with_hash(
+                r.models,
+                r.prefabs,
+                r.assemblies_hash.as_deref(),
+            ) {
                 s.loader.invalidate(None);
                 s.scene_prefetch.lock_or_recover().clear(0);
             }
@@ -3422,10 +3463,27 @@ fn load_binary_asset_documents(cache: &AssetCache, file: &Path) -> Result<Vec<u8
 /// Cache kind for pre-flattened YAML scenes, prefabs, and large `.asset` documents encoded as
 /// `YBinary`.
 const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
+/// Session-scoped on-disk cache kind for scenes whose prefab/model dependencies invoke active
+/// postprocessors or scripted importers; overwritten per file path and validated by
+/// `session_nonce` + `postprocess_key` + `root_hash` + dep hashes so zero extra RAM is retained
+/// and fresh processes always run first-load postprocessors.
+const YAML_DOCS_SESSION_CACHE_KIND: &str = "yaml-docs-session";
 /// Bump whenever [`CachedYamlDocs`] layout, flattening output, or invalidation rules change.
-const YAML_DOCS_FORMAT_VERSION: u32 = 3;
+const YAML_DOCS_FORMAT_VERSION: u32 = 5;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
 const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
+
+fn next_session_nonce() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let mixed = nanos ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (seq << 32);
+    if mixed == 0 { 1 } else { mixed }
+}
 
 #[derive(Serialize, Deserialize)]
 enum CachedYamlDep {
@@ -3434,6 +3492,19 @@ enum CachedYamlDep {
         path: PathBuf,
         hash: [u8; 32],
     },
+    Model {
+        guid: u128,
+        path: PathBuf,
+        hash: [u8; 32],
+        meta_hash: Option<[u8; 32]>,
+    },
+    SessionFile {
+        guid: u128,
+        path: PathBuf,
+        hash: [u8; 32],
+        meta_hash: Option<[u8; 32]>,
+        was_scripted: bool,
+    },
     Missing {
         guid: u128,
     },
@@ -3441,8 +3512,29 @@ enum CachedYamlDep {
 
 #[derive(Serialize, Deserialize)]
 struct CachedYamlDocs {
+    root_hash: [u8; 32],
     deps: Vec<CachedYamlDep>,
+    /// Present when `deps` includes at least one [`CachedYamlDep::Model`] or
+    /// [`CachedYamlDep::SessionFile`]: captures the `ModelImporter` options key and `AssetDb`
+    /// fingerprint used when synthesizing prefab documents.
+    model_options_key: Option<String>,
+    db_fingerprint: Option<[u8; 32]>,
+    /// Present for session-scoped entries (`YAML_DOCS_SESSION_CACHE_KIND`).
+    session_nonce: Option<u64>,
+    postprocess_key: Option<String>,
     encoded: RawBytes,
+}
+
+fn yaml_docs_session_cache_key(file: &Path) -> String {
+    // Canonicalize so the project view symlink path (`<UnboundDir>/View/Assets/...`) and the
+    // real project path (`<ProjectRoot>/Assets/...`) share one session cache slot on Cycle 1.
+    let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-yaml-docs-session\0");
+    hasher.update(&YAML_DOCS_FORMAT_VERSION.to_le_bytes());
+    hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 fn should_cache_yaml_file(file: &Path) -> bool {
@@ -3473,9 +3565,14 @@ fn yaml_docs_cache_key_with_version_and_identity(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"unbound-yaml-docs\0");
     hasher.update(&unbound_assets::IMPORTER_FORMAT_VERSION.to_le_bytes());
+    hasher.update(
+        &<unbound_assets::ModelImporter as unbound_assets::Importer>::VERSION.to_le_bytes(),
+    );
     hasher.update(&format_version.to_le_bytes());
     hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
     hasher.update(source_identity.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(unbound_source_identity::ASSET_IMPORTERS.as_bytes());
     hasher.update(b"\0");
     let is_prefab = file
         .extension()
@@ -3489,8 +3586,43 @@ fn yaml_docs_cache_key_with_version_and_identity(
     hasher.finalize().to_hex().to_string()
 }
 
-fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep]) -> bool {
-    if !deps.is_empty() && crate::imported_prefabs::postprocesses_prefabs() {
+fn cached_yaml_docs_valid(
+    s: &RuntimeState,
+    cached: &CachedYamlDocs,
+    expected_root_hash: &[u8; 32],
+) -> bool {
+    if cached.root_hash != *expected_root_hash {
+        return false;
+    }
+    if !cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC) {
+        return false;
+    }
+    if let Some(nonce) = cached.session_nonce
+        && nonce != s.session_nonce
+    {
+        return false;
+    }
+    if let Some(expected_pp) = &cached.postprocess_key
+        && crate::imported_prefabs::postprocessing_key() != *expected_pp
+    {
+        return false;
+    }
+    if let Some(expected_opts) = &cached.model_options_key {
+        use unbound_assets::Importer;
+        if s.model_importer.options_key() != *expected_opts {
+            return false;
+        }
+    }
+    if let Some(expected_fp) = cached.db_fingerprint
+        && s.db_fingerprint() != expected_fp
+    {
+        return false;
+    }
+    cached_yaml_deps_valid(s, &cached.deps, cached.session_nonce.is_some())
+}
+
+fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep], session_scoped: bool) -> bool {
+    if !session_scoped && !deps.is_empty() && crate::imported_prefabs::postprocesses_prefabs() {
         return false;
     }
     let db = s.db();
@@ -3510,6 +3642,61 @@ fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep]) -> bool {
                     return false;
                 }
             }
+            CachedYamlDep::Model {
+                guid,
+                path,
+                hash,
+                meta_hash,
+            } => {
+                if !session_scoped && crate::imported_prefabs::postprocesses_file(path) {
+                    return false;
+                }
+                let Some(asset) = db.by_guid(Guid(*guid)) else {
+                    return false;
+                };
+                if asset.file != *path {
+                    return false;
+                }
+                if effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some() {
+                    return false;
+                }
+                if s.imports.content_hash_of(path).ok().as_ref() != Some(hash) {
+                    return false;
+                }
+                let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+                if s.imports.content_hash_of(&meta_path).ok() != *meta_hash {
+                    return false;
+                }
+            }
+            CachedYamlDep::SessionFile {
+                guid,
+                path,
+                hash,
+                meta_hash,
+                was_scripted,
+            } => {
+                if !session_scoped {
+                    return false;
+                }
+                let Some(asset) = db.by_guid(Guid(*guid)) else {
+                    return false;
+                };
+                if asset.file != *path {
+                    return false;
+                }
+                if effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some()
+                    != *was_scripted
+                {
+                    return false;
+                }
+                if s.imports.content_hash_of(path).ok().as_ref() != Some(hash) {
+                    return false;
+                }
+                let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+                if s.imports.content_hash_of(&meta_path).ok() != *meta_hash {
+                    return false;
+                }
+            }
             CachedYamlDep::Missing { guid } => {
                 if db.by_guid(Guid(*guid)).is_some() {
                     return false;
@@ -3520,12 +3707,15 @@ fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep]) -> bool {
     true
 }
 
-fn build_cacheable_yaml_deps(s: &RuntimeState, deps: &[Guid]) -> Option<Vec<CachedYamlDep>> {
-    if !deps.is_empty() && crate::imported_prefabs::postprocesses_prefabs() {
-        return None;
-    }
+fn build_cacheable_yaml_deps(
+    s: &RuntimeState,
+    deps: &[Guid],
+) -> Option<(Vec<CachedYamlDep>, bool, bool)> {
+    let pp_prefabs = crate::imported_prefabs::postprocesses_prefabs();
     let db = s.db();
     let mut out = Vec::with_capacity(deps.len());
+    let mut has_model_or_session = false;
+    let mut needs_session_scope = false;
     for &guid in deps {
         if s.loader.is_prefab_missing(guid) {
             return None;
@@ -3533,24 +3723,99 @@ fn build_cacheable_yaml_deps(s: &RuntimeState, deps: &[Guid]) -> Option<Vec<Cach
         match db.by_guid(guid) {
             None => out.push(CachedYamlDep::Missing { guid: guid.0 }),
             Some(asset) => {
+                let is_scripted =
+                    effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
                 let is_plain_prefab = asset
                     .file
                     .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
-                    && effective_scripted_importer(s, Some(&asset.path), &asset.file).is_none();
-                if !is_plain_prefab {
-                    return None;
+                    .is_some_and(|e| e.eq_ignore_ascii_case("prefab"));
+                if is_plain_prefab && !is_scripted && !pp_prefabs {
+                    let hash = s.imports.content_hash_of(&asset.file).ok()?;
+                    out.push(CachedYamlDep::Prefab {
+                        guid: guid.0,
+                        path: asset.file.clone(),
+                        hash,
+                    });
+                    continue;
                 }
+                let is_model = asset
+                    .file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        unbound_assets::model::EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())
+                    });
+                if is_model
+                    && !is_scripted
+                    && !crate::imported_prefabs::postprocesses_file(&asset.file)
+                {
+                    let hash = s.imports.content_hash_of(&asset.file).ok()?;
+                    let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    let meta_hash = s.imports.content_hash_of(&meta_path).ok();
+                    has_model_or_session = true;
+                    out.push(CachedYamlDep::Model {
+                        guid: guid.0,
+                        path: asset.file.clone(),
+                        hash,
+                        meta_hash,
+                    });
+                    continue;
+                }
+                // Postprocessed prefabs/models and scripted-importer prefabs are cached in the
+                // session-scoped on-disk cache (`YAML_DOCS_SESSION_CACHE_KIND`) keyed by
+                // `session_nonce` + `postprocess_key` + `db_fingerprint` + dep hashes.
                 let hash = s.imports.content_hash_of(&asset.file).ok()?;
-                out.push(CachedYamlDep::Prefab {
+                let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+                let meta_hash = s.imports.content_hash_of(&meta_path).ok();
+                has_model_or_session = true;
+                needs_session_scope = true;
+                out.push(CachedYamlDep::SessionFile {
                     guid: guid.0,
                     path: asset.file.clone(),
                     hash,
+                    meta_hash,
+                    was_scripted: is_scripted,
                 });
             }
         }
     }
-    Some(out)
+    Some((out, has_model_or_session, needs_session_scope))
+}
+
+fn write_cached_yaml_docs(
+    s: &RuntimeState,
+    file: &Path,
+    cache_key: &str,
+    root_hash: [u8; 32],
+    deps: &[Guid],
+    encoded: &[u8],
+) {
+    let Some((cached_deps, has_model_or_session, needs_session_scope)) =
+        build_cacheable_yaml_deps(s, deps)
+    else {
+        return;
+    };
+    use unbound_assets::Importer;
+    let (kind, blob_key) = if needs_session_scope {
+        (
+            YAML_DOCS_SESSION_CACHE_KIND,
+            yaml_docs_session_cache_key(file),
+        )
+    } else {
+        (YAML_DOCS_CACHE_KIND, cache_key.to_string())
+    };
+    let entry = CachedYamlDocs {
+        root_hash,
+        deps: cached_deps,
+        model_options_key: has_model_or_session.then(|| s.model_importer.options_key()),
+        db_fingerprint: has_model_or_session.then(|| s.db_fingerprint()),
+        session_nonce: needs_session_scope.then_some(s.session_nonce),
+        postprocess_key: needs_session_scope.then(crate::imported_prefabs::postprocessing_key),
+        encoded: RawBytes(encoded.to_vec()),
+    };
+    if let Err(e) = s.imports.put_keyed_blob(kind, &blob_key, &entry) {
+        tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
+    }
 }
 
 fn build_prefetched_doc_deps(
@@ -3673,8 +3938,7 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
         && let Ok(cached) = s
             .imports
             .get_blob::<CachedYamlDocs>(YAML_DOCS_CACHE_KIND, key)
-        && cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
-        && cached_yaml_deps_valid(s, &cached.deps)
+        && cached_yaml_docs_valid(s, &cached, &root_hash)
     {
         let deps = cached
             .deps
@@ -3691,6 +3955,31 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
                         was_scripted: false,
                     }
                 }
+                CachedYamlDep::Model {
+                    guid,
+                    path,
+                    hash,
+                    meta_hash,
+                } => PrefetchedDocDep::File {
+                    guid: Guid(guid),
+                    path,
+                    hash,
+                    meta_hash,
+                    was_scripted: false,
+                },
+                CachedYamlDep::SessionFile {
+                    guid,
+                    path,
+                    hash,
+                    meta_hash,
+                    was_scripted,
+                } => PrefetchedDocDep::File {
+                    guid: Guid(guid),
+                    path,
+                    hash,
+                    meta_hash,
+                    was_scripted,
+                },
                 CachedYamlDep::Missing { guid } => PrefetchedDocDep::Missing { guid: Guid(guid) },
             })
             .collect();
@@ -3719,15 +4008,8 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
     let encoded = unbound_scene::encode_documents(&docs);
     if let Some(key) = &cache_key
         && !docs.is_empty()
-        && let Some(cached_deps) = build_cacheable_yaml_deps(s, &deps)
     {
-        let entry = CachedYamlDocs {
-            deps: cached_deps,
-            encoded: RawBytes(encoded.clone()),
-        };
-        if let Err(e) = s.imports.put_keyed_blob(YAML_DOCS_CACHE_KIND, key, &entry) {
-            tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
-        }
+        write_cached_yaml_docs(s, file, key, root_hash, &deps, &encoded);
     }
     if let Some(prefetched_deps) = build_prefetched_doc_deps(s, &deps) {
         s.scene_prefetch.lock_or_recover().insert_documents(
@@ -4291,13 +4573,23 @@ fn load_yaml_documents_cached_inner(
         None
     };
     if let Some(key) = &cache_key
-        && let Ok(cached) = s
+        && let Some(rh) = root_hash
+    {
+        if let Ok(cached) = s
             .imports
             .get_blob::<CachedYamlDocs>(YAML_DOCS_CACHE_KIND, key)
-        && cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
-        && cached_yaml_deps_valid(s, &cached.deps)
-    {
-        return Ok(Some(cached.encoded.0));
+            && cached_yaml_docs_valid(s, &cached, &rh)
+        {
+            return Ok(Some(cached.encoded.0));
+        }
+        let session_key = yaml_docs_session_cache_key(file);
+        if let Ok(cached) = s
+            .imports
+            .get_blob::<CachedYamlDocs>(YAML_DOCS_SESSION_CACHE_KIND, &session_key)
+            && cached_yaml_docs_valid(s, &cached, &rh)
+        {
+            return Ok(Some(cached.encoded.0));
+        }
     }
     let (docs, deps) = if off_main {
         let Some(pair) = s
@@ -4315,15 +4607,9 @@ fn load_yaml_documents_cached_inner(
     let encoded = unbound_scene::encode_documents(&docs);
     if let Some(key) = &cache_key
         && !docs.is_empty()
-        && let Some(cached_deps) = build_cacheable_yaml_deps(s, &deps)
+        && let Some(rh) = root_hash
     {
-        let entry = CachedYamlDocs {
-            deps: cached_deps,
-            encoded: RawBytes(encoded.clone()),
-        };
-        if let Err(e) = s.imports.put_keyed_blob(YAML_DOCS_CACHE_KIND, key, &entry) {
-            tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
-        }
+        write_cached_yaml_docs(s, file, key, rh, &deps, &encoded);
     }
     Ok(Some(encoded))
 }
@@ -7852,6 +8138,8 @@ mod tests {
             font_colr_native_hinting: true,
             new_meta: unbound_assets::new_meta::MetaContext::default(),
             db: RwLock::new(db),
+            db_fingerprint: RwLock::new(None),
+            session_nonce: next_session_nonce(),
             loader: DocumentLoader::new(Box::new(|_| None)),
             resources: RwLock::new(resources),
             texture_mip_biases: Default::default(),
@@ -8773,5 +9061,95 @@ mod tests {
             super::yaml_docs_cache_key(prefab_a, &hash_a),
             super::yaml_docs_cache_key(prefab_b, &hash_a)
         );
+    }
+
+    #[test]
+    fn yaml_docs_session_cache_validates_nonce_postprocess_key_and_db_fingerprint() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-yaml-session-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let scene_file = assets.join("Test.unity");
+        std::fs::write(&scene_file, "%YAML 1.1\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_dir = dir.join("ViewAssets");
+            std::os::unix::fs::symlink(&assets, &link_dir).unwrap();
+            let linked_scene = link_dir.join("Test.unity");
+            assert_eq!(
+                super::yaml_docs_session_cache_key(&scene_file),
+                super::yaml_docs_session_cache_key(&linked_scene)
+            );
+        }
+
+        let state = test_runtime_state(&dir, false);
+        let fp_before = state.db_fingerprint();
+        let root_hash = *blake3::hash(b"scene-v1").as_bytes();
+        let valid_blob = super::CachedYamlDocs {
+            root_hash,
+            deps: Vec::new(),
+            model_options_key: None,
+            db_fingerprint: Some(fp_before),
+            session_nonce: Some(state.session_nonce),
+            postprocess_key: Some(crate::imported_prefabs::postprocessing_key()),
+            encoded: super::RawBytes(unbound_scene::BINARY_MAGIC.to_vec()),
+        };
+        assert!(super::cached_yaml_docs_valid(
+            &state,
+            &valid_blob,
+            &root_hash
+        ));
+
+        let wrong_nonce = super::CachedYamlDocs {
+            session_nonce: Some(state.session_nonce.wrapping_add(1)),
+            ..valid_blob
+        };
+        assert!(!super::cached_yaml_docs_valid(
+            &state,
+            &wrong_nonce,
+            &root_hash
+        ));
+
+        let wrong_pp = super::CachedYamlDocs {
+            session_nonce: Some(state.session_nonce),
+            postprocess_key: Some("stale:pp:hash".to_string()),
+            ..wrong_nonce
+        };
+        assert!(!super::cached_yaml_docs_valid(
+            &state, &wrong_pp, &root_hash
+        ));
+
+        // Mutating AssetDb invalidates the cached db_fingerprint.
+        let added_mat = assets.join("New.mat");
+        std::fs::write(&added_mat, "%YAML 1.1\n").unwrap();
+        state.update_db(false, |db| {
+            db.insert(unbound_project::assetdb::Asset {
+                guid: Guid(0x1234_5678),
+                path: "Assets/New.mat".into(),
+                file: added_mat.clone(),
+                is_folder: false,
+                labels: Vec::new(),
+                importer: None,
+                bundle: Default::default(),
+            });
+        });
+        assert_ne!(fp_before, state.db_fingerprint());
+
+        let stale_fp = super::CachedYamlDocs {
+            postprocess_key: Some(crate::imported_prefabs::postprocessing_key()),
+            ..wrong_pp
+        };
+        assert!(!super::cached_yaml_docs_valid(
+            &state, &stale_fp, &root_hash
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
