@@ -17,7 +17,7 @@ use crate::scopes::{Kind, Token, edit, matching, text, tokens};
 use std::collections::{BTreeSet, HashSet};
 
 /// Maximum number of synthetic wrapper overloads generated for one function name.
-const MAX_WRAPPERS_PER_NAME: usize = 64;
+const MAX_WRAPPERS_PER_NAME: usize = 256;
 
 /// Words that cannot start a function return type at top level.
 const NON_FUNC_LEADERS: &[&str] = &[
@@ -398,8 +398,10 @@ fn collect_functions(source: &str, toks: &[Token], targets: &HashSet<&str>) -> V
     decls
 }
 
-/// Generates widened-dimension tuples for a parameter list: single-parameter widenings first,
-/// then multi-parameter widenings up to `limit`.
+/// Generates widened-dimension tuples for a parameter list in true BFS order by number of widened
+/// parameters (`k = 1, 2, ...`), emitting uniform-width combinations before mixed-width ones at
+/// each `k >= 2` so wide-arity functions with paired vector arguments (e.g. two `float3`s passed
+/// to `float` parameters) are reached before the cap.
 fn widened_tuples(params: &[Param], limit: usize) -> Vec<Vec<Option<u8>>> {
     let trunc_indices: Vec<(usize, u8)> = params
         .iter()
@@ -424,38 +426,113 @@ fn widened_tuples(params: &[Param], limit: usize) -> Vec<Vec<Option<u8>>> {
     if trunc_indices.len() == 1 {
         return out;
     }
-    // Phase 2: multi-parameter widenings (BFS by number of widened params >= 2).
-    let mut cur = vec![None; params.len()];
-    fn recurse(
-        pos: usize,
-        widened_count: usize,
+
+    // Choose exact subsets of `k` truncatable parameter positions in lexicographic order.
+    fn choose_positions(
+        start: usize,
+        need: usize,
+        n: usize,
+        picked: &mut Vec<usize>,
+        emit: &mut impl FnMut(&[usize]) -> bool,
+    ) -> bool {
+        if need == 0 {
+            return emit(picked);
+        }
+        for p in start..=(n - need) {
+            picked.push(p);
+            let cont = choose_positions(p + 1, need - 1, n, picked, emit);
+            picked.pop();
+            if !cont {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Fill mixed-width assignments for a chosen subset of positions (skipping all-equal widths,
+    // which were already emitted in the uniform-width pass for this `k`).
+    fn emit_mixed_widths(
+        slot: usize,
+        picked: &[usize],
         trunc_indices: &[(usize, u8)],
         cur: &mut [Option<u8>],
+        first_dim: Option<u8>,
+        all_same: bool,
         out: &mut Vec<Vec<Option<u8>>>,
         limit: usize,
-    ) {
+    ) -> bool {
         if out.len() >= limit {
-            return;
+            return false;
         }
-        if pos == trunc_indices.len() {
-            if widened_count >= 2 {
+        if slot == picked.len() {
+            if !all_same {
                 out.push(cur.to_vec());
             }
-            return;
+            return out.len() < limit;
         }
-        let (idx, dim) = trunc_indices[pos];
-        cur[idx] = None;
-        recurse(pos + 1, widened_count, trunc_indices, cur, out, limit);
+        let (idx, dim) = trunc_indices[picked[slot]];
         for new_dim in (dim + 1)..=4 {
             cur[idx] = Some(new_dim);
-            recurse(pos + 1, widened_count + 1, trunc_indices, cur, out, limit);
-            if out.len() >= limit {
-                break;
+            let (fd, same) = match first_dim {
+                None => (Some(new_dim), true),
+                Some(d) => (Some(d), all_same && d == new_dim),
+            };
+            let cont =
+                emit_mixed_widths(slot + 1, picked, trunc_indices, cur, fd, same, out, limit);
+            if !cont {
+                cur[idx] = None;
+                return false;
             }
         }
         cur[idx] = None;
+        true
     }
-    recurse(0, 0, &trunc_indices, &mut cur, &mut out, limit);
+
+    // Phase 2: BFS by number of widened parameters `k = 2..=trunc_indices.len()`.
+    let mut picked = Vec::with_capacity(trunc_indices.len());
+    let mut cur = vec![None; params.len()];
+    for k in 2..=trunc_indices.len() {
+        // First: all-equal widened width (e.g. `(float3, float3)`) for each subset of size `k`.
+        let cont = choose_positions(0, k, trunc_indices.len(), &mut picked, &mut |sub| {
+            let min_width = sub
+                .iter()
+                .map(|&p| trunc_indices[p].1 + 1)
+                .max()
+                .unwrap_or(2);
+            for w in min_width..=4 {
+                for &p in sub {
+                    cur[trunc_indices[p].0] = Some(w);
+                }
+                out.push(cur.clone());
+                for &p in sub {
+                    cur[trunc_indices[p].0] = None;
+                }
+                if out.len() >= limit {
+                    return false;
+                }
+            }
+            true
+        });
+        if !cont {
+            break;
+        }
+        // Second: mixed-width assignments for each subset of size `k`.
+        let cont = choose_positions(0, k, trunc_indices.len(), &mut picked, &mut |sub| {
+            emit_mixed_widths(
+                0,
+                sub,
+                &trunc_indices,
+                &mut cur,
+                None,
+                true,
+                &mut out,
+                limit,
+            )
+        });
+        if !cont {
+            break;
+        }
+    }
     out
 }
 
@@ -705,5 +782,29 @@ float2 UnpackUV(float uv) {
         assert_eq!(names, vec!["UnpackUV"]);
         let rewritten = add_truncating_overloads(source, &names);
         compile_hlsl(&rewritten, "vert").unwrap();
+    }
+
+    #[test]
+    fn wide_arity_paired_truncation_uses_bfs_within_cap() {
+        let source = r#"
+struct RampInfo { float offset; float4 color; };
+float4 EvalRamp(float ndotl, RampInfo info, float rmin, float rmax, float occ, float occScale) {
+    float t = saturate((ndotl - rmin) / max(0.001, rmax - rmin));
+    return float4(info.color.rgb * t * (occ * occScale + info.offset), 1.0);
+}
+float4 frag(float4 p : SV_POSITION) : SV_Target {
+    RampInfo ri;
+    ri.offset = 0.1;
+    ri.color = float4(1, 0.5, 0.25, 1);
+    float3 rmin = float3(0.0, 0.0, 0.0);
+    float3 rmax = float3(1.0, 1.0, 1.0);
+    return EvalRamp(0.5, ri, rmin, rmax, 1.0, 0.5);
+}
+"#;
+        let err = compile_hlsl(source, "frag").unwrap_err();
+        let names = missing_overload_names(&err);
+        assert_eq!(names, vec!["EvalRamp"]);
+        let rewritten = add_truncating_overloads(source, &names);
+        compile_hlsl(&rewritten, "frag").unwrap();
     }
 }

@@ -2309,11 +2309,21 @@ impl Parser<'_> {
                         self.includes.push(b);
                     } else if let Some(mut program) = self.program(b) {
                         if let Some(surface_words) = surface_pragma_words(&program.code) {
+                            let model = surface_words.get(1).map(String::as_str).unwrap_or("");
+                            let deferred_lighting =
+                                crate::keywords::is_builtin_deferred_lighting_model(model)
+                                    || (!model.is_empty()
+                                        && program
+                                            .code
+                                            .contains(&format!("Lighting{model}_Deferred")));
                             let options: Vec<String> = surface_words.into_iter().skip(2).collect();
                             // Preserve generated passes in their public index space, including
                             // passes that this renderer cannot execute yet.
                             program.surface = true;
-                            for generated in crate::keywords::surface_passes(&options) {
+                            for generated in crate::keywords::surface_passes_for_model(
+                                &options,
+                                deferred_lighting,
+                            ) {
                                 let mut states = match generated.light_mode {
                                     "ForwardBase" => surface_states(&program.code),
                                     "ForwardAdd" => {

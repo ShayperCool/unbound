@@ -105,7 +105,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 3;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 4;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -996,6 +996,39 @@ impl State {
             Err(e) => {
                 tracker.cacheable = false;
                 Err(Err(e))
+            }
+        }
+    }
+
+    fn surface_deferred_lighting_tracked(
+        &mut self,
+        inputs: &Inputs,
+        program: &unbound_shaders::shaderlab::PassProgram,
+        tracker: &mut EvalTracker,
+    ) -> bool {
+        let Some(model) = surface_model(&program.code) else {
+            return true;
+        };
+        if unbound_shaders::keywords::is_builtin_deferred_lighting_model(&model) {
+            return true;
+        }
+        let p = unbound_shaders::Program {
+            file: program.file.clone(),
+            source: program.code.clone(),
+            cg: program.cg,
+            light_mode: None,
+        };
+        let Ok(compiler) = self.compiler_mut(inputs) else {
+            return program.code.contains(&format!("Lighting{model}_Deferred"));
+        };
+        match compiler.surface_has_deferred_lighting_with_deps(&p, &model) {
+            Ok((has, deps)) => {
+                tracker.deps.merge(&deps);
+                has
+            }
+            Err(_) => {
+                tracker.cacheable = false;
+                program.code.contains(&format!("Lighting{model}_Deferred"))
             }
         }
     }
@@ -2209,7 +2242,12 @@ impl State {
                     if !surface_done {
                         surface_done = true;
                         let surface_instancing = instancing(&program.code, true);
-                        for generated in unbound_shaders::keywords::surface_passes(&options) {
+                        let deferred_lighting =
+                            self.surface_deferred_lighting_tracked(inputs, program, tracker);
+                        for generated in unbound_shaders::keywords::surface_passes_for_model(
+                            &options,
+                            deferred_lighting,
+                        ) {
                             let tags = one_tag("LightMode", generated.light_mode);
                             passes.push(pass_json(
                                 generated.name,
@@ -2468,7 +2506,13 @@ impl State {
                     )?;
                     let added = if program.surface {
                         surface_done = true;
-                        space.add_surface(&pragmas, &surface_options(&program.code))
+                        let deferred_lighting =
+                            self.surface_deferred_lighting_tracked(inputs, program, tracker);
+                        space.add_surface_with_deferred(
+                            &pragmas,
+                            &surface_options(&program.code),
+                            deferred_lighting,
+                        )
                     } else {
                         space.add_program(&pragmas)
                     };
@@ -2514,6 +2558,20 @@ fn pass_effective_light_mode(pass: &PassInfo) -> Option<String> {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
         .map(|(_, v)| v.clone())
+}
+
+/// A surface program's `#pragma surface` lighting model name (the 2nd word after `surface`,
+/// ignoring `//` and `/* ... */` comments).
+fn surface_model(code: &str) -> Option<String> {
+    blank_comments(code).lines().find_map(|line| {
+        let rest = line.trim().strip_prefix('#')?.trim_start();
+        let mut words = rest.split_whitespace();
+        if words.next()? != "pragma" || words.next()? != "surface" {
+            return None;
+        }
+        words.next()?;
+        words.next().map(String::from)
+    })
 }
 
 /// A surface program's `#pragma surface` options: the words after its function and lighting

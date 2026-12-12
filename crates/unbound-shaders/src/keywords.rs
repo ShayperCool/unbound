@@ -174,11 +174,22 @@ fn declared(pragmas: &[Pragma], placeholders: bool) -> Result<Vec<Declaration>> 
                 out.push(d);
             }
             "multi_compile_particles" => out.push(set(&["SOFTPARTICLES_ON"], Group::Builtin)),
-            "multi_compile_fwdbase" | "multi_compile_fwdbasealpha" => {
+            "multi_compile_fwdbase"
+            | "multi_compile_fwdbasealpha"
+            | "multi_compile_fwdbase_fullshadows" => {
                 let mut d = light(&FWDBASE);
                 for option in rest {
                     match option.as_str() {
                         "nodirlightmap" => d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED"),
+                        "noshadowmask" => d.keywords.retain(|k| k != "SHADOWS_SHADOWMASK"),
+                        "nolightmap" => {
+                            d.keywords.retain(|k| k != "LIGHTMAP_ON");
+                            move_keyword_after(
+                                &mut d.keywords,
+                                "LIGHTMAP_SHADOW_MIXING",
+                                "SHADOWS_SCREEN",
+                            );
+                        }
                         _ => bail!("multi_compile_fwdbase option `{option}` is not measured"),
                     }
                 }
@@ -362,15 +373,30 @@ impl Space {
     /// The passes Unity generates for a surface shader ([`surface_passes`]): each has the
     /// program's own declarations and those of its kind of pass.
     pub fn add_surface(&mut self, pragmas: &[Pragma], options: &[String]) -> Result<()> {
+        self.add_surface_with_deferred(pragmas, options, true)
+    }
+
+    /// Like [`Space::add_surface`], passing whether the lighting model supports Deferred shading
+    /// (built-in models or a custom `Lighting<Model>_Deferred` function; otherwise Unity omits the
+    /// Deferred pass and its `UNITY_HDR_ON` keyword).
+    pub fn add_surface_with_deferred(
+        &mut self,
+        pragmas: &[Pragma],
+        options: &[String],
+        deferred_lighting: bool,
+    ) -> Result<()> {
         if let Some(option) = options.iter().find(|o| !is_measured_surface_option(o)) {
             bail!("surface shader option `{option}` is not measured");
         }
         let own = declarations(pragmas)?;
         let has = |w: &str| options.iter().any(|o| o == w);
-        // `alpha:fade` disables shadow reception on both forward passes (matches the Unity
-        // 6000.0.71f1 Editor, tests/projects/surfaceshaderoptions).
-        let no_shadow = has("alpha:fade");
-        let no_dir_lightmap = has("nodirlightmap");
+        // `alpha:fade` and `alpha:blend` disable shadow reception on both forward passes (matches
+        // the Unity 6000.0.71f1 Editor, tests/projects/surfaceshaderoptions).
+        let no_shadow = has("alpha:fade") || has("alpha:blend");
+        let no_lightmap = has("nolightmap");
+        let no_dyn_lightmap = has("nodynlightmap") || no_lightmap;
+        let no_dir_lightmap = has("nodirlightmap") || no_lightmap;
+        let no_shadowmask = no_shadow || no_lightmap;
         let builtins = |instancing: bool, fog: bool| {
             let mut d = Vec::new();
             if instancing && !has("noinstancing") {
@@ -381,18 +407,31 @@ impl Space {
             }
             d
         };
-        for pass in surface_passes(options) {
+        for pass in surface_passes_for_model(options, deferred_lighting) {
             let mut list = own.clone();
             match pass.light_mode {
                 "ForwardBase" => {
                     list.extend(builtins(true, true));
                     let mut d = set(&FWDBASE, Group::LightPass);
                     if no_shadow {
-                        d.keywords
-                            .retain(|k| k != "SHADOWS_SHADOWMASK" && k != "SHADOWS_SCREEN");
+                        d.keywords.retain(|k| k != "SHADOWS_SCREEN");
+                    }
+                    if no_shadowmask {
+                        d.keywords.retain(|k| k != "SHADOWS_SHADOWMASK");
+                    }
+                    if no_dyn_lightmap {
+                        d.keywords.retain(|k| k != "DYNAMICLIGHTMAP_ON");
                     }
                     if no_dir_lightmap {
                         d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED");
+                    }
+                    if no_lightmap {
+                        d.keywords.retain(|k| k != "LIGHTMAP_ON");
+                        move_keyword_after(
+                            &mut d.keywords,
+                            "LIGHTMAP_SHADOW_MIXING",
+                            "SHADOWS_SCREEN",
+                        );
                     }
                     if has("novertexlights") {
                         d.keywords.retain(|k| k != "VERTEXLIGHT_ON");
@@ -410,8 +449,17 @@ impl Space {
                 "Deferred" => {
                     list.extend(builtins(true, false));
                     let mut d = set(&PREPASSFINAL, Group::LightPass);
+                    if no_shadowmask {
+                        d.keywords.retain(|k| k != "SHADOWS_SHADOWMASK");
+                    }
+                    if no_dyn_lightmap {
+                        d.keywords.retain(|k| k != "DYNAMICLIGHTMAP_ON");
+                    }
                     if no_dir_lightmap {
                         d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED");
+                    }
+                    if no_lightmap {
+                        d.keywords.retain(|k| k != "LIGHTMAP_ON");
                     }
                     list.push(d);
                 }
@@ -428,13 +476,48 @@ impl Space {
     }
 }
 
+/// Moves `moved` to immediately after `anchor` when both are present in `keywords` (e.g.
+/// `LIGHTMAP_SHADOW_MIXING` moves after `SHADOWS_SCREEN` when `nolightmap` omits `LIGHTMAP_ON`,
+/// matching the Unity 6000.0.71f1 Editor, `tests/projects/surfaceshaderoptions`).
+fn move_keyword_after(keywords: &mut Vec<String>, moved: &str, anchor: &str) {
+    let Some(from) = keywords.iter().position(|k| k == moved) else {
+        return;
+    };
+    if !keywords.iter().any(|k| k == anchor) {
+        return;
+    }
+    let item = keywords.remove(from);
+    if let Some(after) = keywords.iter().position(|k| k == anchor) {
+        keywords.insert(after + 1, item);
+    } else {
+        keywords.push(item);
+    }
+}
+
 /// Whether `#pragma surface` option `option` has its `keywordSpace` measured against Unity
 /// 6000.0.71f1 (`tests/projects/surfaceshaderoptions`).
 pub fn is_measured_surface_option(option: &str) -> bool {
     matches!(
         option,
-        "nofog" | "fullforwardshadows" | "nodirlightmap" | "alpha:fade" | "noforwardadd"
-    )
+        "nofog"
+            | "fullforwardshadows"
+            | "nodirlightmap"
+            | "nolightmap"
+            | "nodynlightmap"
+            | "alpha:fade"
+            | "alpha:blend"
+            | "noforwardadd"
+            | "keepalpha"
+            | "addshadow"
+            | "novertexlights"
+            | "halfasview"
+            | "interpolateview"
+    ) || option
+        .strip_prefix("alphatest:")
+        .is_some_and(|v| !v.is_empty())
+        || option
+            .strip_prefix("vertex:")
+            .is_some_and(|v| !v.is_empty())
 }
 
 /// A pass Unity generates for a surface shader.
@@ -444,15 +527,31 @@ pub struct SurfacePass {
     pub light_mode: &'static str,
 }
 
+/// Built-in Unity lighting models that define a `Lighting<Model>_Deferred` function in
+/// `Lighting.cginc` / `UnityPBSLighting.cginc`.
+pub fn is_builtin_deferred_lighting_model(model: &str) -> bool {
+    matches!(
+        model,
+        "Lambert" | "BlinnPhong" | "Standard" | "StandardSpecular"
+    )
+}
+
 /// The passes Unity generates for a surface shader with these `#pragma surface` options (the
 /// words after the surface function and lighting model): forward base, forward add (not with
-/// `noforwardadd`), deferred (not for blended or decal surfaces, nor with
-/// `exclude_path:deferred`), a shadow caster with `addshadow`, then meta (not with `nometa`).
+/// `noforwardadd`), deferred (when the lighting model supports deferred shading, not for blended
+/// or decal surfaces, nor with `exclude_path:deferred`; `keepalpha` alone still generates
+/// Deferred), a shadow caster with `addshadow`, then meta (not with `nometa` or `nolightmap`).
 pub fn surface_passes(options: &[String]) -> Vec<SurfacePass> {
+    surface_passes_for_model(options, true)
+}
+
+/// Like [`surface_passes`], taking whether the surface shader's lighting model supports Deferred
+/// shading (`Lighting<Model>_Deferred`).
+pub fn surface_passes_for_model(options: &[String], deferred_lighting: bool) -> Vec<SurfacePass> {
     let has = |w: &str| options.iter().any(|o| o == w);
-    let blended = options.iter().any(|o| {
-        o == "alpha" || o.starts_with("alpha:") || o.starts_with("decal:") || o == "keepalpha"
-    });
+    let blended = options
+        .iter()
+        .any(|o| o == "alpha" || o.starts_with("alpha:") || o.starts_with("decal:"));
     let mut passes = Vec::new();
     if !has("exclude_path:forward") {
         passes.push(SurfacePass {
@@ -466,7 +565,7 @@ pub fn surface_passes(options: &[String]) -> Vec<SurfacePass> {
             });
         }
     }
-    if !blended && !has("exclude_path:deferred") {
+    if deferred_lighting && !blended && !has("exclude_path:deferred") {
         passes.push(SurfacePass {
             name: "DEFERRED",
             light_mode: "Deferred",
@@ -478,7 +577,7 @@ pub fn surface_passes(options: &[String]) -> Vec<SurfacePass> {
             light_mode: "ShadowCaster",
         });
     }
-    if !has("nometa") {
+    if !has("nometa") && !has("nolightmap") {
         passes.push(SurfacePass {
             name: "Meta",
             light_mode: "Meta",
@@ -872,6 +971,109 @@ mod tests {
                 "UNITY_HDR_ON",
             ]
         );
+
+        // Newly measured surface options: alphatest:_Cutoff, vertex:vert, keepalpha, nolightmap,
+        // nodynlightmap, alpha:blend, addshadow, novertexlights, halfasview, interpolateview.
+        let (plain_passes, plain_kws) = run(&[]);
+        for same_as_plain in [
+            "alphatest:_Cutoff",
+            "vertex:vert",
+            "keepalpha",
+            "halfasview",
+            "interpolateview",
+        ] {
+            let (p, k) = run(&[same_as_plain]);
+            assert_eq!(p, plain_passes, "{same_as_plain}");
+            assert_eq!(k, plain_kws, "{same_as_plain}");
+        }
+
+        let (passes, kws) = run(&["nolightmap"]);
+        assert_eq!(passes, 3);
+        assert_eq!(
+            kws,
+            [
+                "SURF_GLOBAL",
+                "INSTANCING_ON",
+                "FOG_LINEAR",
+                "FOG_EXP",
+                "FOG_EXP2",
+                "SURF_LOCAL",
+                "DIRECTIONAL",
+                "LIGHTPROBE_SH",
+                "SHADOWS_SCREEN",
+                "LIGHTMAP_SHADOW_MIXING",
+                "VERTEXLIGHT_ON",
+                "POINT",
+                "SPOT",
+                "POINT_COOKIE",
+                "DIRECTIONAL_COOKIE",
+                "UNITY_HDR_ON",
+            ]
+        );
+
+        let (passes, kws) = run(&["nodynlightmap"]);
+        assert_eq!(passes, 4);
+        assert!(!kws.iter().any(|k| k == "DYNAMICLIGHTMAP_ON"));
+        assert!(kws.iter().any(|k| k == "LIGHTMAP_ON"));
+        assert!(kws.iter().any(|k| k == "EDITOR_VISUALIZATION"));
+
+        let (passes_blend, kws_blend) = run(&["alpha:blend"]);
+        let (passes_fade, kws_fade) = run(&["alpha:fade"]);
+        assert_eq!(passes_blend, passes_fade);
+        assert_eq!(kws_blend, kws_fade);
+
+        let (passes, kws) = run(&["addshadow"]);
+        assert_eq!(passes, 5);
+        assert_eq!(
+            &kws[kws.len() - 4..],
+            [
+                "UNITY_HDR_ON",
+                "SHADOWS_DEPTH",
+                "SHADOWS_CUBE",
+                "EDITOR_VISUALIZATION",
+            ]
+        );
+
+        let (passes, kws) = run(&["novertexlights"]);
+        assert_eq!(passes, 4);
+        assert!(!kws.iter().any(|k| k == "VERTEXLIGHT_ON"));
+
+        // Direct multi_compile_fwdbase_fullshadows and multi_compile_fwdbase nolightmap/noshadowmask.
+        let mut fwd_full = Space::shader();
+        fwd_full
+            .add_program(&pragmas("#pragma multi_compile_fwdbase_fullshadows"))
+            .unwrap();
+        assert_eq!(names(&fwd_full.keywords)[4..], FWDBASE);
+
+        let mut fwd_nolm = Space::shader();
+        fwd_nolm
+            .add_program(&pragmas("#pragma multi_compile_fwdbase nolightmap"))
+            .unwrap();
+        assert_eq!(
+            names(&fwd_nolm.keywords)[4..],
+            [
+                "DIRECTIONAL",
+                "LIGHTPROBE_SH",
+                "SHADOWS_SHADOWMASK",
+                "DYNAMICLIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "SHADOWS_SCREEN",
+                "LIGHTMAP_SHADOW_MIXING",
+                "VERTEXLIGHT_ON",
+            ]
+        );
+
+        let mut fwd_nosm = Space::shader();
+        fwd_nosm
+            .add_program(&pragmas("#pragma multi_compile_fwdbase noshadowmask"))
+            .unwrap();
+        assert!(
+            !fwd_nosm
+                .keywords
+                .iter()
+                .any(|k| k.name == "SHADOWS_SHADOWMASK")
+        );
+        assert!(fwd_nosm.keywords.iter().any(|k| k.name == "LIGHTMAP_ON"));
     }
 
     #[test]
@@ -884,25 +1086,23 @@ mod tests {
         );
         for option in [
             "noinstancing",
-            "nolightmap",
             "noshadow",
-            "keepalpha",
             "alpha:premul",
+            "dualforward",
+            "alphatest:",
+            "vertex:",
         ] {
-            assert!(space.add_surface(&[], &[option.to_string()]).is_err());
+            assert!(
+                space.add_surface(&[], &[option.to_string()]).is_err(),
+                "{option}"
+            );
         }
         assert_eq!(space.keywords.len(), STEREO.len());
     }
 
     #[test]
     fn unmeasured_fwdbase_options_never_publish_a_partial_set() {
-        for option in [
-            "nolightmap",
-            "nodynlightmap",
-            "noshadow",
-            "novertexlight",
-            "other",
-        ] {
+        for option in ["nodynlightmap", "noshadow", "novertexlight", "other"] {
             let mut space = Space::shader();
             assert!(
                 space

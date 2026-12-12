@@ -30,7 +30,21 @@ public class UitkProbe : MonoBehaviour
         "Probe/SurfCombined",
         "Probe/SurfStandardAlphaFade",
         "Probe/SurfNoFwdAdd",
+        "Probe/SurfAlphaTest",
+        "Probe/SurfVertexMod",
+        "Probe/SurfKeepAlpha",
+        "Probe/SurfNoLightmap",
+        "Probe/SurfNoDynLightmap",
+        "Probe/SurfAlphaBlend",
+        "Probe/SurfAddShadow",
+        "Probe/SurfNoVertexLights",
+        "Probe/SurfHalfAsView",
+        "Probe/SurfInterpolateView",
+        "Probe/SurfCustomModel",
         "Probe/FwdbaseNoDirLightmap",
+        "Probe/FwdbaseFullShadows",
+        "Probe/FwdbaseNoLightmap",
+        "Probe/FwdbaseNoShadowMask",
         "Probe/PrepassNoDirLightmap",
     };
 
@@ -189,6 +203,24 @@ public class UitkProbe : MonoBehaviour
         // 4. Combined all-4 control: fog ON (green), 50% alpha red over blue background -> unfogged + alpha-blended.
         RenderSettings.fog = true;
         RecordColor("render.combined", Sample("Probe/SurfCombined", new Color(1f, 0f, 0f, 0.5f)));
+
+        // 5. alphatest:_Cutoff control: fog off, below cutoff discards to blue background, above renders red.
+        RenderSettings.fog = false;
+        RecordColor("render.alphatest.discard", Sample("Probe/SurfAlphaTest", new Color(1f, 0f, 0f, 0.25f)));
+        RecordColor("render.alphatest.keep", Sample("Probe/SurfAlphaTest", new Color(1f, 0f, 0f, 0.75f)));
+
+        // 6. vertex:vert modifier control: custom Input.vTint = (0, 1, 0) turns white albedo green.
+        RecordColor("render.vertexmod", Sample("Probe/SurfVertexMod", new Color(1f, 1f, 1f, 1f)));
+
+        // 7. keepalpha control: opaque SurfPlain outputs a=1, SurfKeepAlpha preserves a=0.5.
+        RecordColorRgba("render.keepalpha.plain", Sample("Probe/SurfPlain", new Color(1f, 0f, 0f, 0.5f)));
+        RecordColorRgba("render.keepalpha.keep", Sample("Probe/SurfKeepAlpha", new Color(1f, 0f, 0f, 0.5f)));
+
+        // 8. alpha:blend control: 50% alpha red over blue background.
+        RecordColor("render.alphablend", Sample("Probe/SurfAlphaBlend", new Color(1f, 0f, 0f, 0.5f)));
+
+        // 9. nolightmap rendering sanity control.
+        RecordColor("render.nolightmap", Sample("Probe/SurfNoLightmap", new Color(1f, 1f, 1f, 1f)));
     }
 
     void RecordColor(string prefix, Color c)
@@ -196,6 +228,14 @@ public class UitkProbe : MonoBehaviour
         RecordNum($"{prefix}.r", c.r);
         RecordNum($"{prefix}.g", c.g);
         RecordNum($"{prefix}.b", c.b);
+    }
+
+    void RecordColorRgba(string prefix, Color c)
+    {
+        RecordNum($"{prefix}.r", c.r);
+        RecordNum($"{prefix}.g", c.g);
+        RecordNum($"{prefix}.b", c.b);
+        RecordNum($"{prefix}.a", c.a);
     }
 
     void RecordStr(string k, string v) =>

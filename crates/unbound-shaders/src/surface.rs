@@ -47,6 +47,8 @@ pub(crate) struct Surface {
     half_as_view: bool,
     full_forward_shadows: bool,
     dir_lightmap: bool,
+    lightmap: bool,
+    dyn_lightmap: bool,
 }
 
 impl Surface {
@@ -71,6 +73,8 @@ impl Surface {
             half_as_view: false,
             full_forward_shadows: false,
             dir_lightmap: true,
+            lightmap: true,
+            dyn_lightmap: true,
         };
         for option in options {
             let (name, value) = match option.split_once(':') {
@@ -97,6 +101,12 @@ impl Surface {
                 ("halfasview", None) => s.half_as_view = true,
                 ("fullforwardshadows", None) => s.full_forward_shadows = true,
                 ("nodirlightmap", None) => s.dir_lightmap = false,
+                ("nolightmap", None) => {
+                    s.lightmap = false;
+                    s.dyn_lightmap = false;
+                    s.dir_lightmap = false;
+                }
+                ("nodynlightmap", None) => s.dyn_lightmap = false,
                 ("tessellate", _) => {
                     bail!("#pragma surface {option}: surface shader tessellation is not supported")
                 }
@@ -165,6 +175,12 @@ impl Surface {
             if self.alpha != Alpha::Opaque {
                 pragma.push_str(" noshadow");
             }
+            if !self.lightmap {
+                pragma.push_str(" nolightmap noshadowmask");
+            }
+            if !self.dyn_lightmap {
+                pragma.push_str(" nodynlightmap");
+            }
             if !self.dir_lightmap {
                 pragma.push_str(" nodirlightmap");
             }
@@ -188,6 +204,12 @@ impl Surface {
         }
         if !self.ambient {
             line("#undef LIGHTPROBE_SH");
+        }
+        if !self.lightmap {
+            line("#undef LIGHTMAP_ON");
+        }
+        if !self.dyn_lightmap {
+            line("#undef DYNAMICLIGHTMAP_ON");
         }
         if !self.dir_lightmap {
             line("#undef DIRLIGHTMAP_COMBINED");

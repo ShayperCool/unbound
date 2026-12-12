@@ -1006,7 +1006,7 @@ fn fallback_keywords_follow_the_shaders_own() {
 fn surface_options_and_fog_are_not_partial_known_spaces() {
     let scratch = Scratch::new("decl-unsupported-space");
     scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
-    scratch.write("Assets/Surface.shader", "Shader \"Tests/SurfaceOptions\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert nolightmap\nENDCG } }");
+    scratch.write("Assets/Surface.shader", "Shader \"Tests/SurfaceOptions\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert dualforward\nENDCG } }");
     scratch.write(
         "Assets/Fog.shader",
         r#"Shader "Tests/Fog" { SubShader { Fog { Mode Off } Pass { Color (1,1,1,1) } } }"#,
@@ -2203,7 +2203,7 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
                 Tags { "Custom"="D3D" }
                 CGPROGRAM
                 #pragma only_renderers d3d11
-                #pragma surface surf Lambert nolightmap
+                #pragma surface surf Lambert dualforward
                 struct Input { float2 uv; };
                 void surf(Input i, inout SurfaceOutput o) {}
                 ENDCG
@@ -2587,7 +2587,7 @@ fn mixed_srp_subshader_separates_runtime_and_serialized_passes() {
                 Tags { "Custom"="UnsupBadSurf" }
                 CGPROGRAM
                 #pragma only_renderers d3d11
-                #pragma surface surf Lambert nolightmap
+                #pragma surface surf Lambert dualforward
                 struct Input { float2 uv; };
                 void surf(Input i, inout SurfaceOutput o) {}
                 ENDCG
@@ -2707,7 +2707,7 @@ fn mixed_srp_subshader_separates_runtime_and_serialized_passes() {
         bad_drop["reason"]
             .as_str()
             .unwrap_or("")
-            .contains("surface shader option `nolightmap` is not measured"),
+            .contains("surface shader option `dualforward` is not measured"),
         "{bad_drop}"
     );
 

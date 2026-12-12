@@ -45,7 +45,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 91;
+pub const FORMAT_VERSION: u32 = 92;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -525,18 +525,28 @@ impl Pragmas {
                 "multi_compile_particles" => {
                     p.keyword_sets.push((words(&["SOFTPARTICLES_ON"]), true))
                 }
-                "multi_compile_fwdbase" | "multi_compile_fwdbasealpha" => {
+                "multi_compile_fwdbase"
+                | "multi_compile_fwdbasealpha"
+                | "multi_compile_fwdbase_fullshadows" => {
                     // The main directional light, ambient from light probes or a lightmap
                     // (directional or not), and point lights lit per vertex when the renderer
                     // has them.
                     // A renderer with a realtime lightmap alone (DYNAMICLIGHTMAP_ON) samples no
                     // light probes; one with both lightmaps draws with both keywords.
                     p.keyword_sets.push((words(&["DIRECTIONAL"]), false));
-                    p.keyword_sets.push((
-                        words(&["LIGHTPROBE_SH", "LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON"]),
-                        false,
-                    ));
-                    p.keyword_sets.push((words(&["DYNAMICLIGHTMAP_ON"]), true));
+                    let no_lightmap = rest.iter().any(|w| w == "nolightmap");
+                    let no_dyn_lightmap = rest.iter().any(|w| w == "nodynlightmap");
+                    let mut gi_set = vec!["LIGHTPROBE_SH".to_string()];
+                    if !no_lightmap {
+                        gi_set.push("LIGHTMAP_ON".to_string());
+                    }
+                    if !no_dyn_lightmap {
+                        gi_set.push("DYNAMICLIGHTMAP_ON".to_string());
+                    }
+                    p.keyword_sets.push((gi_set, false));
+                    if !no_dyn_lightmap {
+                        p.keyword_sets.push((words(&["DYNAMICLIGHTMAP_ON"]), true));
+                    }
                     if !rest.iter().any(|w| w == "nodirlightmap") {
                         p.keyword_sets
                             .push((words(&["DIRLIGHTMAP_COMBINED"]), true));
@@ -547,7 +557,9 @@ impl Pragmas {
                     // The main light's shadows, collected in screen space, and shadowmask.
                     if !rest.iter().any(|w| w == "noshadow") {
                         p.keyword_sets.push((words(&["SHADOWS_SCREEN"]), true));
-                        p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
+                        if !rest.iter().any(|w| w == "noshadowmask") {
+                            p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
+                        }
                     }
                     p.keyword_sets
                         .push((words(&["LIGHTMAP_SHADOW_MIXING"]), true));
@@ -1268,6 +1280,24 @@ impl ShaderCompiler {
         let entry = (pragmas, deps);
         self.pragma_lines.insert(program.clone(), entry.clone());
         Ok(entry)
+    }
+
+    /// Whether a surface shader's lighting model supports Deferred shading (built-in lighting
+    /// models or a `Lighting<Model>_Deferred` function in the preprocessed program), along with
+    /// the include dependencies read to decide it.
+    pub fn surface_has_deferred_lighting_with_deps(
+        &self,
+        program: &Program,
+        model: &str,
+    ) -> Result<(bool, precache::Deps)> {
+        if keywords::is_builtin_deferred_lighting_model(model) {
+            return Ok((true, precache::Deps::default()));
+        }
+        let mut deps = precache::DepRecorder::default();
+        let out = self.discover_output_tracked(program, true, Some(&mut deps))?;
+        let needle = format!("Lighting{model}_Deferred");
+        let found = identifier_uses(&out.text, &needle).next().is_some();
+        Ok((found, deps.into_deps()))
     }
 
     /// A program's active `#pragma` lines under its own `#pragma target`: read with the default
@@ -3112,55 +3142,110 @@ fn scan_ident_uses<'a>(text: &'a str, mut f: impl FnMut(&'a str, usize, usize)) 
     }
 }
 
-/// Parses `[uniform] type name [: ... | = ...]` from a raw declaration slice, skipping `#` lines
-/// without heap allocation on non-matching statements.
-fn parse_global_decl(raw: &str) -> Option<(&str, &str)> {
-    let mut words = [""; 2];
-    let mut count = 0usize;
-    'lines: for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        // Stop at the first `:` or `=` across non-preprocessor lines.
-        let part = match trimmed.find([':', '=']) {
-            Some(pos) => {
-                let before = &trimmed[..pos];
-                if before.contains(['(', '[']) {
-                    return None;
-                }
-                for w in before.split_whitespace() {
-                    if w == "uniform" {
-                        continue;
-                    }
-                    if count == 2 {
-                        return None;
-                    }
-                    words[count] = w;
-                    count += 1;
-                }
-                break 'lines;
+/// Skips leading whitespace and `#...` preprocessor lines, returning the remaining slice.
+fn skip_ws_and_pp(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with('#') {
+            match s.find('\n') {
+                Some(nl) => s = &s[nl + 1..],
+                None => return "",
             }
-            None => trimmed,
-        };
-        if part.contains(['(', '[']) {
-            return None;
-        }
-        for w in part.split_whitespace() {
-            if w == "uniform" {
-                continue;
-            }
-            if count == 2 {
-                return None;
-            }
-            words[count] = w;
-            count += 1;
+        } else {
+            return s;
         }
     }
-    if count == 2 && is_type_name(words[0]) && words[1].bytes().all(is_ident_byte) {
-        Some((words[0], words[1]))
-    } else {
-        None
+}
+
+/// Parses `[uniform] type decl1 [, decl2 ...]` from a raw declaration slice, skipping `#` lines
+/// without heap allocation on non-matching statements. Each simple scalar/vector declarator
+/// (`name [: ...] [= ...]`, excluding arrays and function prototypes) is passed to `emit`.
+fn parse_global_decls<'a>(raw: &'a str, mut emit: impl FnMut(&'a str, &'a str)) {
+    let mut s = skip_ws_and_pp(raw);
+    let ty;
+    loop {
+        let len = s.bytes().take_while(|&b| is_ident_byte(b)).count();
+        if len == 0 {
+            return;
+        }
+        let word = &s[..len];
+        s = skip_ws_and_pp(&s[len..]);
+        if word == "uniform" {
+            continue;
+        }
+        ty = word;
+        break;
+    }
+    if !is_type_name(ty) {
+        return;
+    }
+    let mut first = true;
+    while !s.is_empty() {
+        s = skip_ws_and_pp(s);
+        let len = s.bytes().take_while(|&b| is_ident_byte(b)).count();
+        if len == 0 {
+            return;
+        }
+        let name = &s[..len];
+        s = skip_ws_and_pp(&s[len..]);
+        match s.as_bytes().first() {
+            // Function declaration (`float Foo(...)`): not a variable declaration at all.
+            Some(b'(') if first => return,
+            // Simple declarator ended by `;` (end of slice), `,`, `:`, or `=`.
+            None => {
+                emit(ty, name);
+                return;
+            }
+            Some(b',') => {
+                emit(ty, name);
+                s = &s[1..];
+            }
+            Some(b':') | Some(b'=') => {
+                emit(ty, name);
+                // Advance past initializer or semantic/register to the next top-level `,`.
+                let mut depth = 0usize;
+                let mut bytes = s.as_bytes().iter().enumerate();
+                let mut next = None;
+                while let Some((idx, &b)) = bytes.next() {
+                    match b {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                        b',' if depth == 0 => {
+                            next = Some(&s[idx + 1..]);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                match next {
+                    Some(rest) => s = rest,
+                    None => return,
+                }
+            }
+            // Array declarator (`float a[4], b;`): skip this declarator, continue to next `,`.
+            Some(b'[') => {
+                let mut depth = 0usize;
+                let mut next = None;
+                for (idx, &b) in s.as_bytes().iter().enumerate() {
+                    match b {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                        b',' if depth == 0 => {
+                            next = Some(&s[idx + 1..]);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                match next {
+                    Some(rest) => s = rest,
+                    None => return,
+                }
+            }
+            // Unexpected trailing tokens before `,` / `:` / `=` (not a simple global declaration).
+            _ => return,
+        }
+        first = false;
     }
 }
 
@@ -3214,14 +3299,14 @@ fn writable_globals_cow(source: &str) -> std::borrow::Cow<'_, str> {
                 }
             }
             b';' => {
-                if (depth == 0 || (depth == 1 && in_cbuffer))
-                    && let Some((ty, name)) = parse_global_decl(&source[start..i])
-                {
-                    if depth == 0 {
-                        globals.push((ty, name, i + 1));
-                    } else {
-                        cbuffer_members.push((ty, name));
-                    }
+                if depth == 0 || (depth == 1 && in_cbuffer) {
+                    parse_global_decls(&source[start..i], |ty, name| {
+                        if depth == 0 {
+                            globals.push((ty, name, i + 1));
+                        } else {
+                            cbuffer_members.push((ty, name));
+                        }
+                    });
                 }
                 start = i + 1;
             }
@@ -8944,6 +9029,26 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(!rewritten.contains("_Scale__unbound"));
         assert!(!rewritten.contains("_Unused__unbound"));
         assert!(rewritten.contains("_Tint__unbound.rgb *= _Scale;"));
+
+        // Comma-separated global declarations (including multi-line, initializers with commas,
+        // cbuffer lists, and skipping arrays / function prototypes).
+        let multi_src = "\
+            cbuffer UnityPerMaterial {\n\
+                float _CbA, _CbB;\n\
+            };\n\
+            float _First, _Mutated,\n\
+            #line 42\n\
+            _Arr[4], _Init = float2(1.0, 2.0).x, _Last;\n\
+            float NotAGlobal(float x, float y);\n\
+            void WriteMulti() { _Mutated /= 2.0; _CbB += _First + _Init + _Last; }\n";
+        let multi_out = writable_globals(multi_src);
+        assert!(multi_out.contains("static float _Mutated__unbound = _Mutated;"));
+        assert!(multi_out.contains("static float _CbB__unbound = _CbB;"));
+        assert!(!multi_out.contains("_First__unbound"));
+        assert!(!multi_out.contains("_Arr__unbound"));
+        assert!(!multi_out.contains("NotAGlobal__unbound"));
+        assert!(multi_out.contains("_Mutated__unbound /= 2.0;"));
+        assert!(multi_out.contains("_CbB__unbound += _First + _Init + _Last;"));
 
         // Duplicate overloads with many blank lines and `#line` directives before definitions.
         let blanks = "\n".repeat(500);

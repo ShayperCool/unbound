@@ -1,20 +1,30 @@
 # Surface shader options
 
 Unity 6000.0.71f1 reference probe for `#pragma surface` options (`nofog`, `fullforwardshadows`,
-`nodirlightmap`, `alpha:fade`, `noforwardadd`) and `multi_compile_fwdbase` /
-`multi_compile_prepassfinal` with `nodirlightmap`.
+`nodirlightmap`, `nolightmap`, `nodynlightmap`, `alpha:fade`, `alpha:blend`, `noforwardadd`,
+`alphatest:<var>`, `vertex:<fn>`, `keepalpha`, `addshadow`, `novertexlights`, `halfasview`,
+`interpolateview`) and `multi_compile_fwdbase` (`nodirlightmap`, `nolightmap`, `noshadowmask`),
+`multi_compile_fwdbase_fullshadows`, and `multi_compile_prepassfinal` (`nodirlightmap`).
 
 ## Controls
 
 - `Probe/SurfPlain` (no options) vs `Probe/SurfNoFog`, `Probe/SurfFullFwdShadows`,
   `Probe/SurfNoDirLightmap`, `Probe/SurfAlphaFade`, `Probe/SurfAlphaFadeFullShadows`,
-  `Probe/SurfCombined`, `Probe/SurfStandardAlphaFade`, `Probe/SurfNoFwdAdd`.
-- Direct `#pragma multi_compile_fwdbase nodirlightmap` and
+  `Probe/SurfCombined`, `Probe/SurfStandardAlphaFade`, `Probe/SurfNoFwdAdd`,
+  `Probe/SurfAlphaTest`, `Probe/SurfVertexMod`, `Probe/SurfKeepAlpha`, `Probe/SurfNoLightmap`,
+  `Probe/SurfNoDynLightmap`, `Probe/SurfAlphaBlend`, `Probe/SurfAddShadow`,
+  `Probe/SurfNoVertexLights`, `Probe/SurfHalfAsView`, `Probe/SurfInterpolateView`,
+  `Probe/SurfCustomModel` (custom lighting model without `Lighting<Model>_Deferred`).
+- Direct `#pragma multi_compile_fwdbase nodirlightmap`, `#pragma multi_compile_fwdbase_fullshadows`,
+  `#pragma multi_compile_fwdbase nolightmap`, `#pragma multi_compile_fwdbase noshadowmask`, and
   `#pragma multi_compile_prepassfinal nodirlightmap`.
 - Rendered GPU controls comparing `SurfPlain` vs `SurfNoFog` under linear fog, `SurfPlain` vs
-  `SurfAlphaFade` / `SurfStandardAlphaFade` at 50% alpha over a blue background, `SurfCombined`
-  under fog with alpha blending (numeric channel tolerance `0.02`), and unshadowed compile/render
-  sanity checks for `SurfNoDirLightmap` / `SurfFullFwdShadows` (`SurfNoFwdAdd` is metadata-only).
+  `SurfAlphaFade` / `SurfStandardAlphaFade` / `SurfAlphaBlend` at 50% alpha over a blue background,
+  `SurfCombined` under fog with alpha blending, `SurfAlphaTest` below/above `_Cutoff`,
+  `SurfVertexMod` custom vertex-to-surface tint, `SurfPlain` vs `SurfKeepAlpha` output alpha
+  channel (numeric channel tolerance `0.02`), and unshadowed compile/render sanity checks for
+  `SurfNoDirLightmap`, `SurfFullFwdShadows`, and `SurfNoLightmap` (other metadata-only controls
+  verify pass lists and keyword spaces).
 
 ## Running
 
