@@ -754,3 +754,43 @@ fn external_edits_are_coalesced_and_only_refresh_affected_windows() {
         RequestTag::AnimatorController { .. }
     ));
 }
+
+#[test]
+fn script_order_reads_late_entries_and_commits_the_selected_path() {
+    use crate::state::ProjectSettingsSection;
+    let mut app = profile_fixture(EditorTab::ProjectSettings);
+    app.state.settings_active_section = ProjectSettingsSection::ScriptExecutionOrder;
+    stable_frame(&mut app);
+    let req = app.bridge.pop_request().unwrap();
+    assert_eq!(req.arguments, json!({"section":"scriptOrder"}));
+    assert!(app.bridge.pop_request().is_none());
+    let mut rows: Vec<_> = (0..120)
+        .map(|i| json!({"path":format!("Assets/Script{i}.cs"),"order":0}))
+        .collect();
+    rows.push(json!({"path":"Assets/Gameplay/Script0.cs","order":-45}));
+    app.apply_response(GuiToolResponse {
+        tool: req.tool,
+        tag: req.tag,
+        output: ToolOutput::Json(json!({"scriptOrder":rows})),
+    });
+    let out = stable_frame(&mut app);
+    let rect = label_rect(&out, "-45");
+    interact_at(&mut app, rect.center());
+    let mut raw = input(2);
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    });
+    app.ui_frame(raw).textures_delta.clear();
+    type_and_commit(&mut app, "-176");
+    let edit = app.bridge.pop_request().unwrap();
+    assert_eq!(edit.tool, "project_settings_set");
+    assert_eq!(
+        edit.arguments,
+        json!({"section":"scriptOrder","values":{"path":"Assets/Gameplay/Script0.cs","order":-176}})
+    );
+    assert!(app.bridge.pop_request().is_none());
+}

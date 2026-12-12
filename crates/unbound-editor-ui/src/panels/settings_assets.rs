@@ -19,6 +19,7 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
     let section = s.settings_active_section;
     let key = match section {
         Section::Editor => "editor",
+        Section::ScriptExecutionOrder => "scriptOrder",
         Section::Time => "TimeManager",
         Section::Audio => "AudioManager",
         Section::Player => "PlayerSettings",
@@ -30,8 +31,8 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
         _ => return,
     };
     if !s.settings_page.as_ref().is_some_and(|p| p.key == key) {
-        let args = if key == "editor" {
-            json!({"section":"editor"})
+        let args = if matches!(key, "editor" | "scriptOrder") {
+            json!({"section":key})
         } else {
             json!({"section":"asset","assetName":key})
         };
@@ -52,6 +53,7 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
     let page = Fields { key, t, b, data };
     ui.push_id(key, |ui| match section {
         Section::Editor => page.editor(ui),
+        Section::ScriptExecutionOrder => page.script_order(ui, &mut s.script_search),
         Section::Player => page.player(ui, &s.build_selected_platform),
         Section::Time => page.time(ui),
         Section::Audio => page.card(
@@ -364,5 +366,71 @@ fn valid(path: &str, v: &Value) -> bool {
         k if k.ends_with(".cost") => n >= 1.,
         k if k.contains(".Array.data[") => true,
         _ => n > 0.,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ScriptSearch {
+    query: String,
+    pub matches: Option<Vec<usize>>,
+    invalid_order: bool,
+}
+
+impl Fields<'_> {
+    fn script_order(&self, ui: &mut Ui, search: &mut ScriptSearch) {
+        let Some(rows) = self.data.as_array() else {
+            return;
+        };
+        settings_card(ui, self.t, "Runtime MonoBehaviours", |ui| {
+            if widgets::search_field(ui, self.t, &mut search.query, "Find script by name or path") {
+                search.matches = None;
+                search.invalid_order = false;
+            }
+            let matches = search.matches.get_or_insert_with(|| {
+                let filter = search.query.trim().to_ascii_lowercase();
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| {
+                        let path = row["path"].as_str()?;
+                        (filter.is_empty() || path.to_ascii_lowercase().contains(&filter))
+                            .then_some(i)
+                    })
+                    .collect()
+            });
+            if matches.is_empty() {
+                ui.label(if rows.is_empty() {
+                    "No runtime behaviours in Assets."
+                } else {
+                    "No matching scripts."
+                });
+                return;
+            }
+            if search.invalid_order {
+                ui.colored_label(self.t.sem_warn, "Enter an integer from -32768 to 32767.");
+            } else {
+                ui.label("Lower values run first. Enter 0 to restore the default.");
+            }
+            let max_height = (ui.clip_rect().height() - 160.).max(120.);
+            egui::ScrollArea::vertical()
+                .id_salt(("script_rows",&search.query))
+                .max_height(max_height)
+                .show_rows(ui, crate::theme::FIELD_HEIGHT, matches.len(), |ui, range| {
+                    for &index in &matches[range] {
+                        let row = &rows[index];
+                        let (Some(path), Some(order)) = (row["path"].as_str(), row["order"].as_i64()) else { continue };
+                        let name = path.strip_prefix("Assets/").unwrap_or(path);
+                        let Some(text) = commit_text_row(ui,self.t,path,name,&order.to_string()) else {continue};
+                        let value = text.trim().parse::<i16>();
+                        search.invalid_order = value.is_err();
+                        if let Ok(order) = value {
+                            self.b.mutate_tagged(
+                                "project_settings_set",
+                                json!({"section": self.key, "values": {"path":path, "order":order}}),
+                                RequestTag::SettingsWritten(self.key),
+                            );
+                        }
+                    }
+                });
+        });
     }
 }

@@ -172,10 +172,8 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         ProjectSettingsSection::Graphics => {
                             show_graphics(ui, state, bridge, &theme);
                         }
-                        ProjectSettingsSection::ScriptExecutionOrder => {
-                            show_script_execution_order(ui, state, bridge, &theme);
-                        }
-                        ProjectSettingsSection::Editor
+                        ProjectSettingsSection::ScriptExecutionOrder
+                        | ProjectSettingsSection::Editor
                         | ProjectSettingsSection::Time
                         | ProjectSettingsSection::Audio
                         | ProjectSettingsSection::Memory
@@ -1691,81 +1689,6 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                     }
                 });
             }
-        }
-    });
-}
-
-// ── Script Execution Order ───────────────────────────────────────────────────────────────────────
-
-fn show_script_execution_order(
-    ui: &mut Ui,
-    state: &mut EditorState,
-    bridge: &EditorBridge,
-    theme: &Theme,
-) {
-    section_heading(
-        ui,
-        theme,
-        "Script Execution Order",
-        "Set MonoImporter execution order offsets for project C# MonoBehaviour scripts.",
-    );
-
-    let scripts: Vec<(String, String)> = state
-        .assets
-        .iter()
-        .filter(|a| !a.is_folder && a.path.to_ascii_lowercase().ends_with(".cs"))
-        .map(|a| (a.name.clone(), a.path.clone()))
-        .take(100)
-        .collect();
-
-    settings_card(ui, theme, "Project Scripts", |ui| {
-        if scripts.is_empty() {
-            ui.label(
-                RichText::new("No C# scripts found in Assets/.")
-                    .size(11.0)
-                    .color(theme.text_3),
-            );
-            return;
-        }
-        for (name, path) in &scripts {
-            let order_id = egui::Id::NULL.with(("ps_seo_order", path));
-            let mut order = ui.data_mut(|d| d.get_temp::<i32>(order_id).unwrap_or(0));
-            ui.horizontal(|ui| {
-                widgets::icon_widget(ui, 12.0, IconKind::Script, theme.text_2);
-                ui.add_sized(
-                    vec2(180.0, 20.0),
-                    egui::Label::new(RichText::new(name).size(11.0).color(theme.text)).truncate(),
-                )
-                .on_hover_text(path);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Apply").clicked() {
-                        bridge.mutate(
-                            "importer_set",
-                            json!({
-                                "path": path,
-                                "propertyPath": "executionOrder",
-                                "value": order,
-                                "reimport": false,
-                            }),
-                            format!("Set Execution Order {name}"),
-                            false,
-                            false,
-                            false,
-                        );
-                        state.toast(format!("Set execution order of {name} to {order}"));
-                    }
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut order)
-                                .speed(10)
-                                .range(-32000..=32000),
-                        )
-                        .changed()
-                    {
-                        ui.data_mut(|d| d.insert_temp(order_id, order));
-                    }
-                });
-            });
         }
     });
 }

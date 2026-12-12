@@ -620,6 +620,7 @@ pub struct EditorState {
     pub build_job: Option<crate::build_job::Job>,
     pub build_scene_search: String,
     pub settings_search: String,
+    pub(crate) script_search: crate::panels::settings_assets::ScriptSearch,
     pub(crate) settings_page: Option<crate::panels::settings_assets::Page>,
 
     // Standard Unity Windows (Animation, Animator, Audio Mixer, Navigation, Profiler, Frame Debugger)
@@ -820,6 +821,7 @@ impl EditorState {
             } else {
                 "Linux".into()
             },
+            script_search: Default::default(),
             settings_page: None,
             animation_clip_path: String::new(),
             animation_clip_raw: Value::Null,

@@ -690,6 +690,15 @@ impl EditorApp {
                         val.get("editor")
                             .cloned()
                             .ok_or_else(|| "Editor settings unavailable".to_string())
+                    } else if key == "scriptOrder" {
+                        let mut data = val;
+                        if let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut) {
+                            rows.sort_by_key(|row| row["order"].as_i64());
+                            self.state.script_search.matches = None;
+                            Ok(data[key].take())
+                        } else {
+                            Err("Script order unavailable".into())
+                        }
                     } else if let Some(props) = val.get("properties").and_then(Value::as_array) {
                         let mut map = serde_json::Map::new();
                         for p in props {
