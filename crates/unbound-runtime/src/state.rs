@@ -5566,7 +5566,7 @@ impl RuntimeState {
 /// The name a ShaderLab file declares: `Shader "Group/Name"` (case-insensitive, after any BOM,
 /// comments, or leading include blocks).
 fn declared_shader_name(text: &str) -> Option<&str> {
-    unbound_assets::shader_tags::declared_shader_name(text)
+    unbound_shaders::shader_tags::declared_shader_name(text)
 }
 
 /// Whether the project renders in gamma color space (ProjectSettings' m_ActiveColorSpace 0, the

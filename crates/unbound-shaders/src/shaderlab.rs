@@ -3,11 +3,19 @@
 //! one's render states (Blend, BlendOp, ZWrite, ZTest, Cull, ColorMask, Offset, Stencil, Tags),
 //! its program (CG/HLSL, a surface shader's, or the fixed-function commands). State values may be
 //! literals or `[_Property]` references, resolved per material.
+pub use crate::fixed::{ColorValue, FixedFunction, LightingMaterial, TextureStage};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
-pub use unbound_shaders::fixed::{ColorValue, FixedFunction, LightingMaterial, TextureStage};
+
+/// Release-family ShaderLab selection rules (pass-exclusion, negative-LOD, and canonical tags),
+/// selected by the compatibility profile (`unbound_compat::ShaderKeywordRules`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionRules {
+    /// Unity 6000.0 measured selection and pass-exclusion rules.
+    Unity6000_0,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -531,7 +539,7 @@ impl ProgramStage {
     }
 
     /// Whether the Editor's device runs the stage (None: not measured).
-    pub fn editor_runs(self, device: unbound_compat::GraphicsDevice) -> Option<bool> {
+    pub fn editor_runs(self, device: unbound_graphics::GraphicsDevice) -> Option<bool> {
         match self {
             Self::Geometry => device.editor_runs_geometry_stages(),
             Self::Hull | Self::Domain => device.editor_runs_tessellation_stages(),
@@ -879,7 +887,7 @@ pub struct ShaderLab {
     /// The `.shader` file.
     pub path: PathBuf,
     /// Whether this shader uses the Unity 6000.0 measured SubShader selection and pass-exclusion
-    /// rules (`unbound_compat::ShaderKeywordRules::for_release`). Unmeasured release families
+    /// rules ([`SelectionRules`]). Unmeasured release families
     /// retain the earlier unmeasured behavior.
     pub measured_selection: bool,
 }
@@ -993,7 +1001,7 @@ impl ShaderLab {
         &self,
         pipeline: &str,
         selection: &Selection,
-        device: unbound_compat::GraphicsDevice,
+        device: unbound_graphics::GraphicsDevice,
     ) -> Option<Substitution> {
         self.substitution_with(pipeline, selection, &|stage| stage.editor_runs(device))
     }
@@ -1107,28 +1115,23 @@ impl ShaderLab {
         Self::parse_file_for(
             source,
             path,
-            unbound_runtime::graphics_device::get().pragma_renderer(),
+            unbound_graphics::current_device().pragma_renderer(),
         )
     }
 
     /// [`ShaderLab::parse_file`] for the device whose renderer pragma name is `renderer`.
     pub fn parse_file_for(source: &str, path: &Path, renderer: &str) -> Option<ShaderLab> {
-        Self::parse_file_for_rules(
-            source,
-            path,
-            renderer,
-            Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
-        )
+        Self::parse_file_for_rules(source, path, renderer, Some(SelectionRules::Unity6000_0))
     }
 
-    /// [`ShaderLab::parse_file_for`] gated by `rules` (`unbound_compat::ShaderKeywordRules::for_release`):
+    /// [`ShaderLab::parse_file_for`] gated by `rules` ([`SelectionRules`]):
     /// measured families apply the 6000.0 pass-exclusion and negative-LOD rules; `None` keeps the
     /// prior unmeasured behavior.
     pub fn parse_file_for_rules(
         source: &str,
         path: &Path,
         renderer: &str,
-        rules: Option<unbound_compat::ShaderKeywordRules>,
+        rules: Option<SelectionRules>,
     ) -> Option<ShaderLab> {
         let measured_selection = rules.is_some();
         let (text, blocks) = strip_blocks(source);
@@ -1913,7 +1916,7 @@ impl SubShader {
 
     /// Whether the Editor's `device` runs it as far as its geometry and tessellation stages go
     /// (None: not measured); one without them runs.
-    pub fn device_runs(&self, device: unbound_compat::GraphicsDevice) -> Option<bool> {
+    pub fn device_runs(&self, device: unbound_graphics::GraphicsDevice) -> Option<bool> {
         self.editor_runs(&|stage| stage.editor_runs(device))
     }
 
@@ -1978,7 +1981,7 @@ impl Substitution {
         &self,
         shader: &str,
         pipeline: Option<&str>,
-        device: unbound_compat::GraphicsDevice,
+        device: unbound_graphics::GraphicsDevice,
     ) -> String {
         let pick = |i: Option<usize>| match i {
             Some(i) => format!("SubShader {i}"),
@@ -2310,7 +2313,7 @@ impl Parser<'_> {
                             // Preserve generated passes in their public index space, including
                             // passes that this renderer cannot execute yet.
                             program.surface = true;
-                            for generated in unbound_shaders::keywords::surface_passes(&options) {
+                            for generated in crate::keywords::surface_passes(&options) {
                                 let mut states = match generated.light_mode {
                                     "ForwardBase" => surface_states(&program.code),
                                     "ForwardAdd" => {
@@ -2795,7 +2798,10 @@ pub struct ShaderIndex {
     /// Graph's: `Library/Unbound/GeneratedShaders`), with the modification time last scanned.
     live: Vec<(PathBuf, Option<std::time::SystemTime>)>,
     /// Compatibility rules for the project's Unity release (`None` for unmeasured families).
-    rules: Option<unbound_compat::ShaderKeywordRules>,
+    rules: Option<SelectionRules>,
+    /// Recognizes a project's per-project Unbound directory (`unbound_project::is_unbound_dir`)
+    /// so its [`GENERATED_SHADERS`] child is scanned and refreshed as a live generated root.
+    is_unbound_dir: Option<fn(&Path) -> bool>,
 }
 
 /// The substitution warnings given so far: each once per process (a shader is loaded again for
@@ -2820,21 +2826,16 @@ fn warn_substitution_once(message: &str) {
 
 /// The folder of Unbound's project directory where the managed side writes the ShaderLab source
 /// importers generate (`ShaderUtil.CreateShaderAsset`).
-const GENERATED_SHADERS: &str = "GeneratedShaders";
+pub const GENERATED_SHADERS: &str = "GeneratedShaders";
 
-/// That folder for a project root.
-pub fn generated_shaders(project_root: &Path) -> PathBuf {
-    unbound_project::unbound_dir(project_root).join(GENERATED_SHADERS)
+/// That folder inside Unbound's per-project directory (`unbound_project::unbound_dir`).
+pub fn generated_shaders_in(unbound_dir: &Path) -> PathBuf {
+    unbound_dir.join(GENERATED_SHADERS)
 }
 
-/// Whether a shader root is a project's folder of generated shaders: that folder of Unbound's
-/// directory, wherever the directory was asked to be.
-fn is_generated_shaders(root: &Path) -> bool {
-    generated_shaders_of(root, unbound_project::is_unbound_dir)
-}
-
-/// [`is_generated_shaders`] for a way to know Unbound's directory.
-fn generated_shaders_of(root: &Path, is_unbound_dir: impl Fn(&Path) -> bool) -> bool {
+/// Whether `root` is a project's folder of generated shaders under an Unbound directory
+/// recognized by `is_unbound_dir`.
+pub fn is_generated_shaders_of(root: &Path, is_unbound_dir: impl Fn(&Path) -> bool) -> bool {
     root.file_name().is_some_and(|n| n == GENERATED_SHADERS)
         && root.parent().is_some_and(is_unbound_dir)
 }
@@ -2843,21 +2844,29 @@ impl ShaderIndex {
     /// Indexes every `.shader` file below the roots (an earlier root's shader wins a name) using
     /// the measured Unity 6000.0 selection rules.
     pub fn scan(roots: &[PathBuf]) -> ShaderIndex {
-        Self::scan_for(roots, Some(unbound_compat::ShaderKeywordRules::Unity6000_0))
+        Self::scan_with(roots, Some(SelectionRules::Unity6000_0), None)
     }
 
     /// Indexes every `.shader` file below the roots under `rules` (`None` preserves unmeasured
     /// release-family behavior).
-    pub fn scan_for(
+    pub fn scan_for(roots: &[PathBuf], rules: Option<SelectionRules>) -> ShaderIndex {
+        Self::scan_with(roots, rules, None)
+    }
+
+    /// Indexes every `.shader` file below the roots under `rules`, treating any root matching
+    /// [`is_generated_shaders_of`] with `is_unbound_dir` as a live generated-shaders directory.
+    pub fn scan_with(
         roots: &[PathBuf],
-        rules: Option<unbound_compat::ShaderKeywordRules>,
+        rules: Option<SelectionRules>,
+        is_unbound_dir: Option<fn(&Path) -> bool>,
     ) -> ShaderIndex {
         let mut index = ShaderIndex {
             rules,
+            is_unbound_dir,
             ..Default::default()
         };
         for root in roots {
-            if is_generated_shaders(root) {
+            if index.is_generated_root(root) {
                 index.scan_generated(root);
                 index.live.push((root.clone(), modified(root)));
             } else {
@@ -2866,6 +2875,11 @@ impl ShaderIndex {
         }
         tracing::debug!("indexed {} project shaders", index.files.len());
         index
+    }
+
+    fn is_generated_root(&self, root: &Path) -> bool {
+        self.is_unbound_dir
+            .is_some_and(|check| is_generated_shaders_of(root, check))
     }
 
     /// Indexes the generated shaders below `dir`: each by the keyed name its file declares, and
@@ -2959,12 +2973,13 @@ impl ShaderIndex {
             pipeline: String::new(),
             live: self.live.clone(),
             rules: self.rules,
+            is_unbound_dir: self.is_unbound_dir,
         };
         // Refresh live GeneratedShaders roots before scanning lower-priority extra roots so a
         // newly generated shader takes precedence over a same-named shader in extra_roots.
         index.rescan_live();
         for root in extra_roots {
-            if is_generated_shaders(root) {
+            if index.is_generated_root(root) {
                 index.scan_generated(root);
                 index.live.push((root.clone(), modified(root)));
             } else {
@@ -3066,7 +3081,7 @@ impl ShaderIndex {
             .get(base)
             .or_else(|| generated_base(base).and_then(|plain| self.files.get(plain)))
             .or_else(|| self.files.get(&format!("Legacy Shaders/{base}")))?;
-        let renderer = unbound_runtime::graphics_device::get().pragma_renderer();
+        let renderer = unbound_graphics::current_device().pragma_renderer();
         let mut lab = self.load_raw_parsed(path, renderer)?;
         // Found by its content key: known by that name (what the renderer reports drawing).
         if lab.name != base && generated_base(base) == Some(lab.name.as_str()) {
@@ -3076,7 +3091,7 @@ impl ShaderIndex {
             self.filter_use_pass_siblings(&mut lab, renderer, depth);
         }
         lab.select_with(&self.pipeline, &selection);
-        let device = unbound_runtime::graphics_device::get();
+        let device = unbound_graphics::current_device();
         if let Some(substitution) = lab.substitution(&self.pipeline, &selection, device) {
             warn_substitution_once(&substitution.message(&lab.name, Some(&self.pipeline), device));
         }
@@ -3228,7 +3243,7 @@ impl ShaderIndex {
     /// `device`, under the built-in pipeline and each pipeline a SubShader is tagged for: one
     /// warning text each, sorted, and whether the Editor's pick is not measured (what `unbound
     /// doctor` lists).
-    pub fn substitutions(&self, device: unbound_compat::GraphicsDevice) -> Vec<(String, bool)> {
+    pub fn substitutions(&self, device: unbound_graphics::GraphicsDevice) -> Vec<(String, bool)> {
         let mut paths: Vec<&PathBuf> = self.files.values().collect();
         paths.sort();
         paths.dedup();
@@ -3414,7 +3429,7 @@ pub fn generated_base(name: &str) -> Option<&str> {
 
 /// The `Shader "Name"` declaration of a file (case-insensitive).
 fn shader_name(text: &str) -> Option<String> {
-    unbound_assets::shader_tags::declared_shader_name(text).map(str::to_string)
+    crate::shader_tags::declared_shader_name(text).map(str::to_string)
 }
 
 /// The render pipelines' own shader tags (URP's and HDRP's `renderPipelineShaderTag`). The
@@ -3730,49 +3745,48 @@ mod tests {
     /// by the default name: only then is it scanned by key and scanned again as shaders arrive.
     #[test]
     fn the_generated_shaders_root_follows_the_place_of_unbounds_directory() {
-        use unbound_project::is_unbound_dir_at;
-        let default = |dir: &Path| is_unbound_dir_at(dir, None);
-        let outside = |dir: &Path| is_unbound_dir_at(dir, Some(Path::new("/elsewhere/data")));
-        let nested = |dir: &Path| is_unbound_dir_at(dir, Some(Path::new("Build/Data")));
-        assert!(generated_shaders_of(
-            Path::new("/p/Library/Unbound/GeneratedShaders"),
+        let default = |dir: &Path| dir.ends_with(Path::new("UnboundData"));
+        let outside = |dir: &Path| dir == Path::new("/elsewhere/data");
+        let nested = |dir: &Path| dir.ends_with(Path::new("Build/Data"));
+        assert!(is_generated_shaders_of(
+            Path::new("/p/UnboundData/GeneratedShaders"),
             default
         ));
-        assert!(!generated_shaders_of(
-            Path::new("/p/Other/Unbound/GeneratedShaders"),
+        assert!(!is_generated_shaders_of(
+            Path::new("/p/Other/GeneratedShaders"),
             default
         ));
-        assert!(!generated_shaders_of(
-            Path::new("/p/LibraryUnbound/GeneratedShaders"),
-            default
-        ));
-        assert!(!generated_shaders_of(
+        assert!(!is_generated_shaders_of(
             Path::new("/p/Assets/GeneratedShaders"),
             default
         ));
-        assert!(generated_shaders_of(
+        assert!(is_generated_shaders_of(
             Path::new("/elsewhere/data/GeneratedShaders"),
             outside
         ));
-        assert!(!generated_shaders_of(
-            Path::new("/p/Library/Unbound/GeneratedShaders"),
+        assert!(!is_generated_shaders_of(
+            Path::new("/p/UnboundData/GeneratedShaders"),
             outside
         ));
-        assert!(generated_shaders_of(
+        assert!(is_generated_shaders_of(
             Path::new("/p/Build/Data/GeneratedShaders"),
             nested
         ));
-        assert!(!generated_shaders_of(
+        assert!(!is_generated_shaders_of(
             Path::new("/p/Build/Data/Other"),
             nested
         ));
+    }
+
+    fn test_unbound_dir(dir: &Path) -> bool {
+        dir.file_name().is_some_and(|n| n == "UnboundData")
     }
 
     #[test]
     fn generated_shaders_answer_to_their_key_and_their_newest_plain_name() {
         let root =
             std::env::temp_dir().join(format!("unbound-generated-index-{}", std::process::id()));
-        let generated = generated_shaders(&root);
+        let generated = generated_shaders_in(&root.join("UnboundData"));
         let assets = root.join("Assets");
         std::fs::create_dir_all(&generated).unwrap();
         std::fs::create_dir_all(&assets).unwrap();
@@ -3799,7 +3813,11 @@ mod tests {
             "Shader Graphs/Mine#00000000000000aa",
         );
         write(&assets, "mine.shader", "Shader Graphs/Mine");
-        let mut index = ShaderIndex::scan(&[assets.clone(), generated.clone()]);
+        let mut index = ShaderIndex::scan_with(
+            &[assets.clone(), generated.clone()],
+            Some(SelectionRules::Unity6000_0),
+            Some(test_unbound_dir),
+        );
         // Each keyed source answers to its own name, also with a selection after it.
         assert_eq!(index.files[a], generated.join("a.shader"));
         assert_eq!(index.files[b], generated.join("b.shader"));
@@ -4217,7 +4235,7 @@ Pass { Name "TAIL" }
         let dir = std::env::temp_dir().join(format!("unbound-usepass-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // The tests run for the OS's default device (OpenGL Core on Linux, Metal on macOS).
-        let renderer = unbound_runtime::graphics_device::get().pragma_renderer();
+        let renderer = unbound_graphics::current_device().pragma_renderer();
         std::fs::write(
             dir.join("Source.shader"),
             format!(
@@ -4515,7 +4533,7 @@ Pass { Name "TAIL" }
     /// while Metal still substitutes and reports unmeasured picks.
     #[test]
     fn a_subshader_passed_over_for_its_stage_is_a_substitution() {
-        use unbound_compat::GraphicsDevice::{Metal, OpenGLCore, Vulkan};
+        use unbound_graphics::GraphicsDevice::{Metal, OpenGLCore, Vulkan};
         let source = |stage: &str| {
             format!(
                 "Shader \"Tests/Stage\" {{ \
@@ -4652,7 +4670,7 @@ Pass { Name "TAIL" }
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
-        let device = unbound_runtime::graphics_device::get();
+        let device = unbound_graphics::current_device();
         let mut selected_pass = String::new();
         tracing::subscriber::with_default(subscriber, || {
             let mut index = ShaderIndex::scan(std::slice::from_ref(&dir));
@@ -4673,7 +4691,7 @@ Pass { Name "TAIL" }
             .lines()
             .filter(|l| l.contains("Tests/WarnedOnce"))
             .collect();
-        if device == unbound_compat::GraphicsDevice::Metal {
+        if device == unbound_graphics::GraphicsDevice::Metal {
             assert_eq!(selected_pass, "Fallback");
             assert_eq!(warned.len(), 1, "{text}");
             assert!(warned[0].contains("WARN"), "{text}");
@@ -4725,16 +4743,16 @@ Pass { Name "TAIL" }
         let index = ShaderIndex::scan(std::slice::from_ref(&dir));
         assert!(
             index
-                .substitutions(unbound_compat::GraphicsDevice::OpenGLCore)
+                .substitutions(unbound_graphics::GraphicsDevice::OpenGLCore)
                 .is_empty()
         );
         assert!(
             index
-                .substitutions(unbound_compat::GraphicsDevice::Vulkan)
+                .substitutions(unbound_graphics::GraphicsDevice::Vulkan)
                 .is_empty()
         );
         let listed: Vec<String> = index
-            .substitutions(unbound_compat::GraphicsDevice::Metal)
+            .substitutions(unbound_graphics::GraphicsDevice::Metal)
             .into_iter()
             .map(|(message, unmeasured)| {
                 assert!(unmeasured);
@@ -4942,7 +4960,7 @@ Pass { Name "TAIL" }
                 .as_nanos()
         ));
         let proj = dir.join("proj");
-        let generated = unbound_project::unbound_dir(&dir).join(GENERATED_SHADERS);
+        let generated = generated_shaders_in(&dir.join("UnboundData"));
         let extra = dir.join("extra");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::create_dir_all(&generated).unwrap();
@@ -4973,7 +4991,11 @@ Pass { Name "TAIL" }
         )
         .unwrap();
 
-        let mut base = ShaderIndex::scan(&[proj.clone(), generated.clone()]);
+        let mut base = ShaderIndex::scan_with(
+            &[proj.clone(), generated.clone()],
+            Some(SelectionRules::Unity6000_0),
+            Some(test_unbound_dir),
+        );
         assert_eq!(base.live.len(), 1);
         // Simulate a newly written shader appearing in the live GeneratedShaders root after the
         // initial project scan, before `clone_scanned_with_extra_roots` adds lower-priority roots.

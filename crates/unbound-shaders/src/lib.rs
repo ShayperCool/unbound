@@ -11,7 +11,11 @@
 pub mod compute;
 pub mod fixed;
 pub mod keywords;
+mod material_props;
+pub mod materials;
 pub mod preprocess;
+pub mod shader_tags;
+pub mod shaderlab;
 pub mod stages;
 
 mod buffer_members;

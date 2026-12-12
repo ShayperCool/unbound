@@ -66,7 +66,7 @@ fn inputs(
     Inputs {
         project_roots: vec![
             scratch.0.join("Assets"),
-            unbound_app::shaderlab::generated_shaders(&scratch.0),
+            unbound_runtime::shader_declarations::generated_shaders(&scratch.0),
         ],
         settings: unbound_shaders::Settings {
             includes: unbound_shaders::Includes {

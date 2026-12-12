@@ -155,7 +155,7 @@ fn shader_setup(
     let mut project_roots = vec![project.assets.clone()];
     project_roots.extend(project.packages.iter().map(|p| p.root.clone()));
     // ShaderLab that importers generate (Shader Graph) while the game runs.
-    let generated = unbound_app::shaderlab::generated_shaders(&project.root);
+    let generated = unbound_runtime::shader_declarations::generated_shaders(&project.root);
     let _ = std::fs::create_dir_all(&generated);
     project_roots.push(generated);
     let mut cg_includes = project.install.data.join("CGIncludes");
@@ -292,7 +292,9 @@ fn install_shader_declarations(project: &Project, target: &str) {
     let mut project_roots = vec![project.assets.clone()];
     project_roots.extend(project.packages.iter().map(|p| p.root.clone()));
     // Scanned only; the renderer's setup creates it.
-    project_roots.push(unbound_app::shaderlab::generated_shaders(&project.root));
+    project_roots.push(unbound_runtime::shader_declarations::generated_shaders(
+        &project.root,
+    ));
     let install = project.install.clone();
     let version_txt = project.root.join("ProjectSettings/ProjectVersion.txt");
     let inputs = crate::declarations::Inputs {
@@ -328,20 +330,38 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
     let (settings, project_roots, builtin_roots) = shader_setup(&project, &args.target);
-    let rules = unbound_compat::ShaderKeywordRules::for_release(project.version);
+    let rules = unbound_runtime::shader_declarations::selection_rules(
+        unbound_compat::ShaderKeywordRules::for_release(project.version),
+    );
     let names = if builtin {
-        let mut all = unbound_app::shaderlab::ShaderIndex::scan_for(&project_roots, rules).names();
-        all.extend(unbound_app::shaderlab::ShaderIndex::scan_for(&builtin_roots, rules).names());
+        let mut all = unbound_shaders::shaderlab::ShaderIndex::scan_with(
+            &project_roots,
+            rules,
+            Some(unbound_project::is_unbound_dir),
+        )
+        .names();
+        all.extend(
+            unbound_shaders::shaderlab::ShaderIndex::scan_for(&builtin_roots, rules).names(),
+        );
         all.sort();
         all.dedup();
         all
     } else {
-        unbound_app::shaderlab::ShaderIndex::scan_for(&project_roots, rules).names()
+        unbound_shaders::shaderlab::ShaderIndex::scan_with(
+            &project_roots,
+            rules,
+            Some(unbound_project::is_unbound_dir),
+        )
+        .names()
     };
     let mut roots = project_roots;
     roots.extend(builtin_roots);
-    let index = unbound_app::shaderlab::ShaderIndex::scan_for(&roots, rules);
-    let mut resolver = unbound_app::materials::Resolver::new(index);
+    let index = unbound_shaders::shaderlab::ShaderIndex::scan_with(
+        &roots,
+        rules,
+        Some(unbound_project::is_unbound_dir),
+    );
+    let mut resolver = unbound_shaders::materials::Resolver::new(index);
     let mut compiler = unbound_shaders::ShaderCompiler::new(settings)?;
     let (mut good, mut bad) = (0, 0);
     for name in &names {
@@ -379,7 +399,7 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
 /// (which copy the framebuffer rather than running a shader program).
 fn compile_resolved_passes(
     compiler: &mut unbound_shaders::ShaderCompiler,
-    resolved: &unbound_app::materials::ResolvedMaterial,
+    resolved: &unbound_shaders::materials::ResolvedMaterial,
 ) -> (Vec<String>, Vec<String>) {
     let mut summary = Vec::new();
     let mut failures = Vec::new();
@@ -2454,12 +2474,12 @@ mod stub_generation_tests {
 "#,
         )
         .unwrap();
-        let index = unbound_app::shaderlab::ShaderIndex::scan_for(
+        let index = unbound_shaders::shaderlab::ShaderIndex::scan_for(
             std::slice::from_ref(&dir),
-            Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
+            Some(unbound_shaders::shaderlab::SelectionRules::Unity6000_0),
         );
-        let mut resolver = unbound_app::materials::Resolver::new(index);
-        let material = unbound_runtime::render_protocol::owned::Material {
+        let mut resolver = unbound_shaders::materials::Resolver::new(index);
+        let material = unbound_shaders::materials::Material {
             shader: "Tests/GrabPassZero".into(),
             ..Default::default()
         };
