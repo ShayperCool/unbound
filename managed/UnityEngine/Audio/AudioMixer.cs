@@ -37,7 +37,7 @@ namespace UnityEngine.Audio
         internal readonly Dictionary<string, float> m_Defaults = new Dictionary<string, float>();
         internal readonly List<AudioMixerGroup> m_Groups = new List<AudioMixerGroup>();
         readonly Dictionary<AudioMixerEffectController, AudioMixerGroup> m_EffectGroups = new Dictionary<AudioMixerEffectController, AudioMixerGroup>();
-        bool m_Built;
+        volatile bool m_Built;
         internal readonly HashSet<string> m_PendingClears = new HashSet<string>(StringComparer.Ordinal);
         readonly Dictionary<string, float> m_SubmittedOverrides = new Dictionary<string, float>(StringComparer.Ordinal);
         Dictionary<string, float> m_InstantTarget;
@@ -78,12 +78,15 @@ namespace UnityEngine.Audio
             get => m_UpdateMode;
             set
             {
-                if (m_To != null)
-                    foreach (var guid in m_TimedSidechainParameters)
-                        if (!HasOverride(guid) && m_To.TryGetValue(guid, out var target)
-                            && target != SnapshotValue(guid) && !SupportsTimedSidechain(guid, m_TransitionTypes, value))
-                            throw new NotSupportedException("AudioMixer updateMode would enable an unmeasured timed sidechain transition");
-                m_UpdateMode = value;
+                lock (m_ParamLock)
+                {
+                    if (m_To != null)
+                        foreach (var guid in m_TimedSidechainParameters)
+                            if (!HasOverrideLocked(guid) && m_To.TryGetValue(guid, out var target)
+                                && target != SnapshotValueLocked(guid) && !SupportsTimedSidechain(guid, m_TransitionTypes, value))
+                                throw new NotSupportedException("AudioMixer updateMode would enable an unmeasured timed sidechain transition");
+                    m_UpdateMode = value;
+                }
             }
         }
 
@@ -135,64 +138,67 @@ namespace UnityEngine.Audio
             if (snapshots == null || weights == null) throw new ArgumentNullException(snapshots == null ? nameof(snapshots) : nameof(weights));
             if (snapshots.Length != weights.Length) throw new ArgumentException("Snapshots and weights arrays must be of the same length");
             Build();
-            // Re-selecting the same snapshot changes the duration without restarting progress.
-            // Unity 6000.0.71f1, tests/projects/mixerduck. Weighted mixes always start anew.
-            if (Compat.MixerSnapshotProgressMeasured && selectedSnapshot != null && selectedSnapshot == m_SelectedSnapshot)
+            lock (m_ParamLock)
             {
-                m_Duration = timeToReach;
-                return;
-            }
-            var target = new Dictionary<string, float>(m_Defaults);
-            var types = new Dictionary<string, int>();
-            float total = 0f;
-            for (int i = 0; i < snapshots.Length; i++)
-                if (snapshots[i] != null) total += Mathf.Max(0f, weights[i]);
-            if (total <= 0f) return;
-            var keys = new List<string>(m_Defaults.Keys);
-            foreach (var snapshot in snapshots)
-                if (snapshot != null)
-                    foreach (var key in snapshot.m_Values.Keys)
-                        if (!target.ContainsKey(key)) { target[key] = 0f; keys.Add(key); }
-            foreach (var key in keys)
-            {
-                float sum = 0f;
-                for (int i = 0; i < snapshots.Length; i++)
+                // Re-selecting the same snapshot changes the duration without restarting progress.
+                // Unity 6000.0.71f1, tests/projects/mixerduck. Weighted mixes always start anew.
+                if (Compat.MixerSnapshotProgressMeasured && selectedSnapshot != null && selectedSnapshot == m_SelectedSnapshot)
                 {
-                    var snapshot = snapshots[i];
-                    if (snapshot == null) continue;
-                    float w = Mathf.Max(0f, weights[i]) / total;
-                    sum += w * snapshot.ValueOf(key, m_Defaults);
-                    if (useOverrides && !types.ContainsKey(key) && snapshot.m_TransitionTypes.TryGetValue(key, out var type)) types[key] = type;
+                    m_Duration = timeToReach;
+                    return;
                 }
-                target[key] = sum;
-            }
-            if (timeToReach <= 0f)
-            {
+                var target = new Dictionary<string, float>(m_Defaults);
+                var types = new Dictionary<string, int>();
+                float total = 0f;
+                for (int i = 0; i < snapshots.Length; i++)
+                    if (snapshots[i] != null) total += Mathf.Max(0f, weights[i]);
+                if (total <= 0f) return;
+                var keys = new List<string>(m_Defaults.Keys);
+                foreach (var snapshot in snapshots)
+                    if (snapshot != null)
+                        foreach (var key in snapshot.m_Values.Keys)
+                            if (!target.ContainsKey(key)) { target[key] = 0f; keys.Add(key); }
+                foreach (var key in keys)
+                {
+                    float sum = 0f;
+                    for (int i = 0; i < snapshots.Length; i++)
+                    {
+                        var snapshot = snapshots[i];
+                        if (snapshot == null) continue;
+                        float w = Mathf.Max(0f, weights[i]) / total;
+                        sum += w * snapshot.ValueOf(key, m_Defaults);
+                        if (useOverrides && !types.ContainsKey(key) && snapshot.m_TransitionTypes.TryGetValue(key, out var type)) types[key] = type;
+                    }
+                    target[key] = sum;
+                }
+                if (timeToReach <= 0f)
+                {
+                    m_SelectedSnapshot = selectedSnapshot;
+                    m_InstantTarget = target;
+                    m_To = null;
+                    return;
+                }
+                // Validate every changing sidechain before scheduling anything. Exposed overrides
+                // keep their values; ClearFloat checks again before releasing one.
+                var changingSidechains = new HashSet<string>();
+                foreach (var group in m_Groups)
+                    foreach (var effect in group.m_Effects)
+                        effect.CollectTimedSidechainChanges(this, target, snapshots, weights, changingSidechains);
+                foreach (var guid in changingSidechains)
+                    if (!HasOverrideLocked(guid) && !SupportsTimedSidechain(guid, types, m_UpdateMode))
+                        throw new NotSupportedException("AudioMixer timed snapshot changes to Send levels or Duck Volume parameters require measured timed transitions");
                 m_SelectedSnapshot = selectedSnapshot;
-                m_InstantTarget = target;
-                m_To = null;
-                return;
+                m_TimedSidechainParameters = changingSidechains;
+                m_InstantTarget = null;
+                m_From = new Dictionary<string, float>(m_Values);
+                if (Compat.MixerSnapshotProgressMeasured)
+                    foreach (var pair in m_SubmittedOverrides) m_From[pair.Key] = pair.Value;
+                m_To = target;
+                m_TransitionTypes = types;
+                m_Duration = timeToReach;
+                m_Elapsed = 0f;
+                m_Progress = 0f;
             }
-            // Validate every changing sidechain before scheduling anything. Exposed overrides
-            // keep their values; ClearFloat checks again before releasing one.
-            var changingSidechains = new HashSet<string>();
-            foreach (var group in m_Groups)
-                foreach (var effect in group.m_Effects)
-                    effect.CollectTimedSidechainChanges(this, target, snapshots, weights, changingSidechains);
-            foreach (var guid in changingSidechains)
-                if (!HasOverride(guid) && !SupportsTimedSidechain(guid, types, m_UpdateMode))
-                    throw new NotSupportedException("AudioMixer timed snapshot changes to Send levels or Duck Volume parameters require measured timed transitions");
-            m_SelectedSnapshot = selectedSnapshot;
-            m_TimedSidechainParameters = changingSidechains;
-            m_InstantTarget = null;
-            m_From = new Dictionary<string, float>(m_Values);
-            if (Compat.MixerSnapshotProgressMeasured)
-                foreach (var pair in m_SubmittedOverrides) m_From[pair.Key] = pair.Value;
-            m_To = target;
-            m_TransitionTypes = types;
-            m_Duration = timeToReach;
-            m_Elapsed = 0f;
-            m_Progress = 0f;
         }
 
         public bool SetFloat(string name, float value)
@@ -216,12 +222,12 @@ namespace UnityEngine.Audio
         {
             Build();
             if (name == null || !m_Exposed.TryGetValue(name, out var guid)) return false;
-            if (m_To != null && m_TimedSidechainParameters.Contains(guid)
-                && !SupportsTimedSidechain(guid, m_TransitionTypes, m_UpdateMode)
-                && m_To.TryGetValue(guid, out var target) && target != SnapshotValue(guid))
-                throw new NotSupportedException("AudioMixer ClearFloat would enable an unmeasured timed snapshot change to a Send level or Duck Volume parameter");
             lock (m_ParamLock)
             {
+                if (m_To != null && m_TimedSidechainParameters.Contains(guid)
+                    && !SupportsTimedSidechain(guid, m_TransitionTypes, m_UpdateMode)
+                    && m_To.TryGetValue(guid, out var target) && target != SnapshotValueLocked(guid))
+                    throw new NotSupportedException("AudioMixer ClearFloat would enable an unmeasured timed snapshot change to a Send level or Duck Volume parameter");
                 m_PendingClears.Add(guid);
             }
             return true;
@@ -276,8 +282,10 @@ namespace UnityEngine.Audio
 
         internal bool HasOverride(string guid)
         {
-            lock (m_ParamLock) return m_Overrides.ContainsKey(guid) && !m_PendingClears.Contains(guid);
+            lock (m_ParamLock) return HasOverrideLocked(guid);
         }
+
+        bool HasOverrideLocked(string guid) => m_Overrides.ContainsKey(guid) && !m_PendingClears.Contains(guid);
 
         internal bool HasDspOverride(string guid)
         {
@@ -286,9 +294,11 @@ namespace UnityEngine.Audio
 
         internal float SnapshotValue(string guid)
         {
-            lock (m_ParamLock)
-                return m_Values.TryGetValue(guid, out var value) ? value : m_Defaults.TryGetValue(guid, out value) ? value : 0f;
+            lock (m_ParamLock) return SnapshotValueLocked(guid);
         }
+
+        float SnapshotValueLocked(string guid) =>
+            m_Values.TryGetValue(guid, out var value) ? value : m_Defaults.TryGetValue(guid, out value) ? value : 0f;
 
         /// <summary>A parameter's current value.</summary>
         internal float Value(string guid)
@@ -415,18 +425,22 @@ namespace UnityEngine.Audio
         internal void Build()
         {
             if (m_Built) return;
-            m_Built = true;
-            m_Groups.Clear();
-            m_EffectGroups.Clear();
-            m_Defaults.Clear();
-            if (m_MasterGroup != null) Collect(m_MasterGroup, null);
-            m_Values.Clear();
-            // The Editor resumes its saved snapshot selection when entering Play mode.
-            // tests/projects/mixersuspend distinguishes that selection from the start snapshot.
-            var initial = Compat.MixerSnapshotSelectionMeasured ? m_TargetSnapshot ?? m_StartSnapshot : m_StartSnapshot;
-            m_SelectedSnapshot = initial;
-            if (initial != null)
-                foreach (var pair in initial.m_Values) m_Values[pair.Key] = pair.Value;
+            lock (m_ParamLock)
+            {
+                if (m_Built) return;
+                m_Groups.Clear();
+                m_EffectGroups.Clear();
+                m_Defaults.Clear();
+                if (m_MasterGroup != null) Collect(m_MasterGroup, null);
+                m_Values.Clear();
+                // The Editor resumes its saved snapshot selection when entering Play mode.
+                // tests/projects/mixersuspend distinguishes that selection from the start snapshot.
+                var initial = Compat.MixerSnapshotSelectionMeasured ? m_TargetSnapshot ?? m_StartSnapshot : m_StartSnapshot;
+                m_SelectedSnapshot = initial;
+                if (initial != null)
+                    foreach (var pair in initial.m_Values) m_Values[pair.Key] = pair.Value;
+                m_Built = true;
+            }
         }
 
         internal void ActivateGroups()
