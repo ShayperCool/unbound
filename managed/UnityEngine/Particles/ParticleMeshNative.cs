@@ -199,7 +199,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ParticleMeshApi
     {
-        internal const uint CurrentVersion = 1;
+        internal const uint CurrentVersion = 2;
 
         internal uint Version;
         internal uint BuildConfigSize;
@@ -235,6 +235,36 @@ namespace Unbound.Runtime
             GradientColorKey*, uint, GradientAlphaKey*, uint,
             byte*,
             NativeParticleMeshOutputs*, NativeParticleMeshResult*, uint> BuildTrails;
+        internal delegate* unmanaged[Cdecl]<ulong> BufferCreate;
+        internal delegate* unmanaged[Cdecl]<ulong, void> BufferDestroy;
+        internal delegate* unmanaged[Cdecl]<
+            ulong, uint, uint, byte,
+            ParticleSystem.Particle*, uint, NativeParticleBuildConfig*,
+            NativeParticleCurve*, uint, NativeParticleKeyframe*, uint,
+            NativeParticleGradient*, uint, GradientColorKey*, uint, GradientAlphaKey*, uint,
+            Vector4*, uint, byte*,
+            Vector4*, uint, Vector4*, uint,
+            NativeParticleMeshResult*, uint> BuildQuadsNative;
+        internal delegate* unmanaged[Cdecl]<
+            ulong, uint, uint, byte,
+            ParticleSystem.Particle*, uint, NativeParticleBuildConfig*,
+            NativeParticleCurve*, uint, NativeParticleKeyframe*, uint,
+            NativeParticleGradient*, uint, GradientColorKey*, uint, GradientAlphaKey*, uint,
+            Vector4*, uint, byte*,
+            Vector4*, uint, Vector4*, uint,
+            NativeSourceMesh*, uint,
+            NativeParticleMeshResult*, uint> BuildMeshesNative;
+        internal delegate* unmanaged[Cdecl]<
+            ulong, uint, uint, byte,
+            NativeTrailInput*, uint,
+            Vector3*, uint, float*, uint,
+            float*, Color32*, uint,
+            NativeTrailBuildConfig*,
+            NativeParticleKeyframe*, uint,
+            GradientColorKey*, uint, GradientAlphaKey*, uint,
+            byte*,
+            NativeParticleMeshResult*, uint> BuildTrailsNative;
+        internal delegate* unmanaged[Cdecl]<void> ResetBuffers;
     }
 
     /// <summary>
@@ -305,6 +335,7 @@ namespace Unbound.Runtime
         internal const int MeshGradientSlots = 4;
 
         static ParticleMeshApi* s_Api;
+        static long s_BufferResetEpoch;
 
         // Reusable thread-local packing scratch buffers (zero steady-state GC alloc).
         [ThreadStatic] static NativeParticleGradient[] t_Gradients;
@@ -328,8 +359,37 @@ namespace Unbound.Runtime
         [ThreadStatic] static float[] t_RibbonWidths;
         [ThreadStatic] static Color32[] t_RibbonColors;
 
+        internal static long BufferResetEpoch => System.Threading.Volatile.Read(ref s_BufferResetEpoch);
         internal static bool HasNative => s_Api != null;
-        internal static bool Enabled => s_Api != null && !ParticleNative.ForceManagedMeshFallback;
+        internal static bool Enabled => s_Api != null;
+        internal static bool HasNativeBuffers =>
+            Enabled
+            && s_Api->BufferCreate != null
+            && s_Api->BuildQuadsNative != null
+            && s_Api->BuildMeshesNative != null
+            && s_Api->BuildTrailsNative != null;
+
+        internal static ulong CreateBuffer()
+        {
+            var api = s_Api;
+            if (!HasNativeBuffers || api == null || api->BufferCreate == null) return 0;
+            return api->BufferCreate();
+        }
+
+        internal static void DestroyBuffer(ulong id)
+        {
+            var api = s_Api;
+            if (id == 0 || api == null || api->BufferDestroy == null) return;
+            api->BufferDestroy(id);
+        }
+
+        internal static void ResetBuffers()
+        {
+            System.Threading.Interlocked.Increment(ref s_BufferResetEpoch);
+            var api = s_Api;
+            if (api == null || api->ResetBuffers == null) return;
+            api->ResetBuffers();
+        }
 
         internal static void Install(void* table)
         {
@@ -483,10 +543,7 @@ namespace Unbound.Runtime
                 var s = streams[i];
                 int si = (int)s;
                 if (si < 0 || si > (int)ParticleSystemVertexStream.MeshAxisOfRotation)
-                {
-                    fastDefaultUv = false;
-                    return false;
-                }
+                    throw new NotSupportedException($"Unbound: {s} is not supported in particle vertex streams.");
                 streamIds[i] = (byte)si;
                 if (s == ParticleSystemVertexStream.Position || s == ParticleSystemVertexStream.Normal
                     || s == ParticleSystemVertexStream.Tangent || s == ParticleSystemVertexStream.Color)
@@ -542,8 +599,7 @@ namespace Unbound.Runtime
                         onlySingleUv = false;
                         break;
                     default:
-                        fastDefaultUv = false;
-                        return false;
+                        throw new NotSupportedException($"Unbound: {s} is not supported in trail vertex streams.");
                 }
             }
             fastDefaultUv = onlySingleUv;
@@ -1224,6 +1280,420 @@ namespace Unbound.Runtime
                     akPtr, (uint)alphaKeyCount,
                     stPtr,
                     &outs, &res);
+                result = res;
+                return ok != 0;
+            }
+        }
+
+        internal static bool TryBuildQuadsNative(
+            ulong bufferId,
+            int neededVerts,
+            int neededIndices,
+            byte uvChannelMask,
+            ParticleSystem.Particle[] particles,
+            int count,
+            in NativeParticleBuildConfig config,
+            NativeParticleCurve[] curves,
+            NativeParticleKeyframe[] keys,
+            int keyCount,
+            NativeParticleGradient[] gradients,
+            GradientColorKey[] colorKeys,
+            int colorKeyCount,
+            GradientAlphaKey[] alphaKeys,
+            int alphaKeyCount,
+            Vector4[] spriteRects,
+            int spriteRectCount,
+            byte[] streamIds,
+            Vector4[] custom1,
+            Vector4[] custom2,
+            out NativeParticleMeshResult result)
+        {
+            result = default;
+            if (!HasNativeBuffers || bufferId == 0 || s_Api->BuildQuadsNative == null) return false;
+            if (!ValidateParticleBuildInputs(particles, count, in config, curves, keys, keyCount,
+                gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount, spriteRects, spriteRectCount, streamIds))
+                return false;
+
+            var cfg = config;
+            fixed (ParticleSystem.Particle* pPtr = particles)
+            fixed (NativeParticleCurve* cPtr = curves)
+            fixed (NativeParticleKeyframe* kPtr = keyCount > 0 ? keys : null)
+            fixed (NativeParticleGradient* gPtr = gradients)
+            fixed (GradientColorKey* ckPtr = colorKeyCount > 0 ? colorKeys : null)
+            fixed (GradientAlphaKey* akPtr = alphaKeyCount > 0 ? alphaKeys : null)
+            fixed (Vector4* srPtr = spriteRectCount > 0 ? spriteRects : null)
+            fixed (byte* stPtr = streamIds)
+            fixed (Vector4* c1Ptr = custom1)
+            fixed (Vector4* c2Ptr = custom2)
+            {
+                NativeParticleMeshResult res = default;
+                uint ok = s_Api->BuildQuadsNative(
+                    bufferId, (uint)neededVerts, (uint)neededIndices, uvChannelMask,
+                    pPtr, (uint)count, &cfg,
+                    cPtr, MeshCurveSlots, kPtr, (uint)keyCount,
+                    gPtr, MeshGradientSlots, ckPtr, (uint)colorKeyCount, akPtr, (uint)alphaKeyCount,
+                    srPtr, (uint)spriteRectCount, stPtr,
+                    c1Ptr, custom1 != null ? (uint)custom1.Length : 0u,
+                    c2Ptr, custom2 != null ? (uint)custom2.Length : 0u,
+                    &res);
+                result = res;
+                return ok != 0;
+            }
+        }
+
+        internal static bool TryBuildMeshesNative(
+            ulong bufferId,
+            int neededVerts,
+            int neededIndices,
+            byte uvChannelMask,
+            ParticleSystem.Particle[] particles,
+            int count,
+            in NativeParticleBuildConfig config,
+            NativeParticleCurve[] curves,
+            NativeParticleKeyframe[] keys,
+            int keyCount,
+            NativeParticleGradient[] gradients,
+            GradientColorKey[] colorKeys,
+            int colorKeyCount,
+            GradientAlphaKey[] alphaKeys,
+            int alphaKeyCount,
+            Vector4[] spriteRects,
+            int spriteRectCount,
+            byte[] streamIds,
+            Vector4[] custom1,
+            Vector4[] custom2,
+            List<Mesh> liveMeshes,
+            out NativeParticleMeshResult result)
+        {
+            result = default;
+            if (!HasNativeBuffers || bufferId == 0 || s_Api->BuildMeshesNative == null || liveMeshes == null || liveMeshes.Count == 0) return false;
+            if (!ValidateParticleBuildInputs(particles, count, in config, curves, keys, keyCount,
+                gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount, spriteRects, spriteRectCount, streamIds))
+                return false;
+
+            var cfg = config;
+            int meshCount = liveMeshes.Count;
+            if (meshCount == 1)
+            {
+                var m = liveMeshes[0];
+                m.EnsureModelLoaded();
+                int idxCount = CountTriangleIndices(m, out bool singleFlat);
+                int[] srcIndices;
+                if (singleFlat)
+                    srcIndices = m.m_SubMeshes[0].Indices;
+                else
+                {
+                    srcIndices = Ensure(ref t_FlatMeshIndices, idxCount, 64);
+                    int off = 0;
+                    FlattenTriangleIndices(m, srcIndices, ref off);
+                }
+                var smVerts = m.m_Vertices;
+                var smNorms = m.m_Normals;
+                var smTans = m.m_Tangents;
+                var smCols = m.m_Colors;
+                var smUv0 = m.m_UVs[0];
+                var smUv1 = m.m_UVs[1];
+                var smUv2 = m.m_UVs[2];
+                var smUv3 = m.m_UVs[3];
+                var bsize = m.bounds.size;
+
+                fixed (Vector3* svPtr = smVerts)
+                fixed (Vector3* snPtr = smNorms)
+                fixed (Vector4* stnPtr = smTans)
+                fixed (Color32* scPtr = smCols)
+                fixed (Vector4* su0Ptr = smUv0)
+                fixed (Vector4* su1Ptr = smUv1)
+                fixed (Vector4* su2Ptr = smUv2)
+                fixed (Vector4* su3Ptr = smUv3)
+                fixed (int* siPtr = srcIndices)
+                {
+                    var sm = new NativeSourceMesh
+                    {
+                        Vertices = svPtr,
+                        Normals = snPtr,
+                        Tangents = stnPtr,
+                        Colors = scPtr,
+                        Uv0 = su0Ptr,
+                        Uv1 = su1Ptr,
+                        Uv2 = su2Ptr,
+                        Uv3 = su3Ptr,
+                        UvLen0 = smUv0 != null ? (uint)smUv0.Length : 0u,
+                        UvLen1 = smUv1 != null ? (uint)smUv1.Length : 0u,
+                        UvLen2 = smUv2 != null ? (uint)smUv2.Length : 0u,
+                        UvLen3 = smUv3 != null ? (uint)smUv3.Length : 0u,
+                        Indices = siPtr,
+                        VertexCount = smVerts != null ? (uint)smVerts.Length : 0u,
+                        NormalCount = smNorms != null ? (uint)smNorms.Length : 0u,
+                        TangentCount = smTans != null ? (uint)smTans.Length : 0u,
+                        ColorCount = smCols != null ? (uint)smCols.Length : 0u,
+                        IndexCount = (uint)idxCount,
+                        BoundsSize = bsize,
+                    };
+                    return InvokeBuildMeshesNative(
+                        bufferId, neededVerts, neededIndices, uvChannelMask,
+                        particles, count, in cfg, curves, keys, keyCount,
+                        gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount,
+                        spriteRects, spriteRectCount, streamIds, custom1, custom2,
+                        &sm, 1, out result);
+                }
+            }
+
+            long totalV = 0, totalN = 0, totalT = 0, totalC = 0, totalI = 0;
+            long totalU0 = 0, totalU1 = 0, totalU2 = 0, totalU3 = 0;
+            for (int mi = 0; mi < meshCount; mi++)
+            {
+                var m = liveMeshes[mi];
+                m.EnsureModelLoaded();
+                totalV += m.m_Vertices.Length;
+                if (m.m_Normals != null) totalN += m.m_Normals.Length;
+                if (m.m_Tangents != null) totalT += m.m_Tangents.Length;
+                if (m.m_Colors != null) totalC += m.m_Colors.Length;
+                if (m.m_UVs[0] != null) totalU0 += m.m_UVs[0].Length;
+                if (m.m_UVs[1] != null) totalU1 += m.m_UVs[1].Length;
+                if (m.m_UVs[2] != null) totalU2 += m.m_UVs[2].Length;
+                if (m.m_UVs[3] != null) totalU3 += m.m_UVs[3].Length;
+                if (m.m_Vertices.Length > 0) totalI += CountTriangleIndices(m, out _);
+            }
+            if (totalV > Array.MaxLength || totalI > Array.MaxLength) return false;
+
+            var descs = Ensure(ref t_SourceMeshes, meshCount, 8);
+            var pv = Ensure(ref t_PackMeshVerts, (int)totalV, 64);
+            var pn = totalN > 0 ? Ensure(ref t_PackMeshNormals, (int)totalN, 64) : null;
+            var pt = totalT > 0 ? Ensure(ref t_PackMeshTangents, (int)totalT, 64) : null;
+            var pc = totalC > 0 ? Ensure(ref t_PackMeshColors, (int)totalC, 64) : null;
+            var pu0 = totalU0 > 0 ? Ensure(ref t_PackMeshUv0, (int)totalU0, 64) : null;
+            var pu1 = totalU1 > 0 ? Ensure(ref t_PackMeshUv1, (int)totalU1, 64) : null;
+            var pu2 = totalU2 > 0 ? Ensure(ref t_PackMeshUv2, (int)totalU2, 64) : null;
+            var pu3 = totalU3 > 0 ? Ensure(ref t_PackMeshUv3, (int)totalU3, 64) : null;
+            var pi = totalI > 0 ? Ensure(ref t_FlatMeshIndices, (int)totalI, 64) : null;
+
+            fixed (Vector3* pvPtr = pv)
+            fixed (Vector3* pnPtr = pn)
+            fixed (Vector4* ptPtr = pt)
+            fixed (Color32* pcPtr = pc)
+            fixed (Vector4* pu0Ptr = pu0)
+            fixed (Vector4* pu1Ptr = pu1)
+            fixed (Vector4* pu2Ptr = pu2)
+            fixed (Vector4* pu3Ptr = pu3)
+            fixed (int* piPtr = pi)
+            fixed (NativeSourceMesh* descPtr = descs)
+            {
+                int ov = 0, on = 0, ot = 0, oc = 0, oi = 0;
+                int ou0 = 0, ou1 = 0, ou2 = 0, ou3 = 0;
+                for (int mi = 0; mi < meshCount; mi++)
+                {
+                    var m = liveMeshes[mi];
+                    int vl = m.m_Vertices.Length;
+                    Array.Copy(m.m_Vertices, 0, pv, ov, vl);
+                    int nl = m.m_Normals != null ? m.m_Normals.Length : 0;
+                    if (nl > 0) Array.Copy(m.m_Normals, 0, pn, on, nl);
+                    int tl = m.m_Tangents != null ? m.m_Tangents.Length : 0;
+                    if (tl > 0) Array.Copy(m.m_Tangents, 0, pt, ot, tl);
+                    int cl = m.m_Colors != null ? m.m_Colors.Length : 0;
+                    if (cl > 0) Array.Copy(m.m_Colors, 0, pc, oc, cl);
+                    int u0l = m.m_UVs[0] != null ? m.m_UVs[0].Length : 0;
+                    if (u0l > 0) Array.Copy(m.m_UVs[0], 0, pu0, ou0, u0l);
+                    int u1l = m.m_UVs[1] != null ? m.m_UVs[1].Length : 0;
+                    if (u1l > 0) Array.Copy(m.m_UVs[1], 0, pu1, ou1, u1l);
+                    int u2l = m.m_UVs[2] != null ? m.m_UVs[2].Length : 0;
+                    if (u2l > 0) Array.Copy(m.m_UVs[2], 0, pu2, ou2, u2l);
+                    int u3l = m.m_UVs[3] != null ? m.m_UVs[3].Length : 0;
+                    if (u3l > 0) Array.Copy(m.m_UVs[3], 0, pu3, ou3, u3l);
+                    int idxStart = oi;
+                    if (vl > 0 && pi != null) FlattenTriangleIndices(m, pi, ref oi);
+                    int il = oi - idxStart;
+
+                    descs[mi] = new NativeSourceMesh
+                    {
+                        Vertices = vl > 0 ? pvPtr + ov : null,
+                        Normals = nl > 0 ? pnPtr + on : null,
+                        Tangents = tl > 0 ? ptPtr + ot : null,
+                        Colors = cl > 0 ? pcPtr + oc : null,
+                        Uv0 = u0l > 0 ? pu0Ptr + ou0 : null,
+                        Uv1 = u1l > 0 ? pu1Ptr + ou1 : null,
+                        Uv2 = u2l > 0 ? pu2Ptr + ou2 : null,
+                        Uv3 = u3l > 0 ? pu3Ptr + ou3 : null,
+                        UvLen0 = (uint)u0l,
+                        UvLen1 = (uint)u1l,
+                        UvLen2 = (uint)u2l,
+                        UvLen3 = (uint)u3l,
+                        Indices = il > 0 ? piPtr + idxStart : null,
+                        VertexCount = (uint)vl,
+                        NormalCount = (uint)nl,
+                        TangentCount = (uint)tl,
+                        ColorCount = (uint)cl,
+                        IndexCount = (uint)il,
+                        BoundsSize = m.bounds.size,
+                    };
+                    ov += vl; on += nl; ot += tl; oc += cl;
+                    ou0 += u0l; ou1 += u1l; ou2 += u2l; ou3 += u3l;
+                }
+                return InvokeBuildMeshesNative(
+                    bufferId, neededVerts, neededIndices, uvChannelMask,
+                    particles, count, in cfg, curves, keys, keyCount,
+                    gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount,
+                    spriteRects, spriteRectCount, streamIds, custom1, custom2,
+                    descPtr, (uint)meshCount, out result);
+            }
+        }
+
+        static bool InvokeBuildMeshesNative(
+            ulong bufferId,
+            int neededVerts,
+            int neededIndices,
+            byte uvChannelMask,
+            ParticleSystem.Particle[] particles,
+            int count,
+            in NativeParticleBuildConfig config,
+            NativeParticleCurve[] curves,
+            NativeParticleKeyframe[] keys,
+            int keyCount,
+            NativeParticleGradient[] gradients,
+            GradientColorKey[] colorKeys,
+            int colorKeyCount,
+            GradientAlphaKey[] alphaKeys,
+            int alphaKeyCount,
+            Vector4[] spriteRects,
+            int spriteRectCount,
+            byte[] streamIds,
+            Vector4[] custom1,
+            Vector4[] custom2,
+            NativeSourceMesh* sourceMeshes,
+            uint sourceMeshCount,
+            out NativeParticleMeshResult result)
+        {
+            var cfg = config;
+            fixed (ParticleSystem.Particle* pPtr = particles)
+            fixed (NativeParticleCurve* cPtr = curves)
+            fixed (NativeParticleKeyframe* kPtr = keyCount > 0 ? keys : null)
+            fixed (NativeParticleGradient* gPtr = gradients)
+            fixed (GradientColorKey* ckPtr = colorKeyCount > 0 ? colorKeys : null)
+            fixed (GradientAlphaKey* akPtr = alphaKeyCount > 0 ? alphaKeys : null)
+            fixed (Vector4* srPtr = spriteRectCount > 0 ? spriteRects : null)
+            fixed (byte* stPtr = streamIds)
+            fixed (Vector4* c1Ptr = custom1)
+            fixed (Vector4* c2Ptr = custom2)
+            {
+                NativeParticleMeshResult res = default;
+                uint ok = s_Api->BuildMeshesNative(
+                    bufferId, (uint)neededVerts, (uint)neededIndices, uvChannelMask,
+                    pPtr, (uint)count, &cfg,
+                    cPtr, MeshCurveSlots, kPtr, (uint)keyCount,
+                    gPtr, MeshGradientSlots, ckPtr, (uint)colorKeyCount, akPtr, (uint)alphaKeyCount,
+                    srPtr, (uint)spriteRectCount, stPtr,
+                    c1Ptr, custom1 != null ? (uint)custom1.Length : 0u,
+                    c2Ptr, custom2 != null ? (uint)custom2.Length : 0u,
+                    sourceMeshes, sourceMeshCount,
+                    &res);
+                result = res;
+                return ok != 0;
+            }
+        }
+
+        internal static bool TryBuildTrailsNative(
+            ulong bufferId,
+            int neededVerts,
+            int neededIndices,
+            byte uvChannelMask,
+            List<ParticleSystem.Trail> drawTrails,
+            in NativeTrailBuildConfig config,
+            NativeParticleKeyframe[] keys,
+            int keyCount,
+            GradientColorKey[] colorKeys,
+            int colorKeyCount,
+            GradientAlphaKey[] alphaKeys,
+            int alphaKeyCount,
+            byte[] streamIds,
+            out NativeParticleMeshResult result)
+        {
+            result = default;
+            if (!HasNativeBuffers || bufferId == 0 || s_Api->BuildTrailsNative == null || drawTrails == null) return false;
+            if (keyCount < 0 || (keyCount > 0 && (keys == null || keyCount > keys.Length))) return false;
+            if (colorKeyCount < 0 || (colorKeyCount > 0 && (colorKeys == null || colorKeyCount > colorKeys.Length))) return false;
+            if (alphaKeyCount < 0 || (alphaKeyCount > 0 && (alphaKeys == null || alphaKeyCount > alphaKeys.Length))) return false;
+            if (config.StreamCount > 0 && (streamIds == null || streamIds.Length < config.StreamCount)) return false;
+            int trailCount = drawTrails.Count;
+            if (trailCount == 0) return true;
+
+            long totalPoints = 0;
+            long totalRibbon = 0;
+            for (int i = 0; i < trailCount; i++)
+            {
+                var tr = drawTrails[i];
+                int pc = tr.Points.Count;
+                totalPoints += pc;
+                if (tr.Ribbon) totalRibbon += pc;
+            }
+            if (totalPoints == 0) return true;
+            if (totalPoints > Array.MaxLength || totalRibbon > Array.MaxLength) return false;
+
+            var inputs = Ensure(ref t_TrailInputs, trailCount, 16);
+            var pts = Ensure(ref t_TrailPoints, (int)totalPoints, 64);
+            var times = Ensure(ref t_TrailTimes, (int)totalPoints, 64);
+            var rw = totalRibbon > 0 ? Ensure(ref t_RibbonWidths, (int)totalRibbon, 64) : null;
+            var rc = totalRibbon > 0 ? Ensure(ref t_RibbonColors, (int)totalRibbon, 64) : null;
+
+            int ptOff = 0;
+            int ribOff = 0;
+            for (int i = 0; i < trailCount; i++)
+            {
+                var tr = drawTrails[i];
+                int pc = tr.Points.Count;
+                uint flags = 0;
+                if (tr.Ribbon) flags |= TrailInputRibbon;
+                if (tr.Orphan) flags |= TrailInputOrphan;
+                inputs[i] = new NativeTrailInput
+                {
+                    Head = tr.Head,
+                    Width = tr.Width,
+                    Color = tr.Color,
+                    Lifetime = tr.Lifetime,
+                    HeadTime = tr.HeadTime,
+                    WidthRandom = tr.WidthRandom,
+                    ColorRandom = tr.ColorRandom,
+                    PointOffset = (uint)ptOff,
+                    PointCount = (uint)pc,
+                    RibbonOffset = (uint)ribOff,
+                    Flags = flags,
+                };
+                if (pc > 0)
+                {
+                    CollectionsMarshal.AsSpan(tr.Points).CopyTo(pts.AsSpan(ptOff, pc));
+                    CollectionsMarshal.AsSpan(tr.Times).CopyTo(times.AsSpan(ptOff, pc));
+                    ptOff += pc;
+                    if (tr.Ribbon)
+                    {
+                        CollectionsMarshal.AsSpan(tr.Widths).CopyTo(rw.AsSpan(ribOff, pc));
+                        CollectionsMarshal.AsSpan(tr.Colors).CopyTo(rc.AsSpan(ribOff, pc));
+                        ribOff += pc;
+                    }
+                }
+            }
+
+            var cfg = config;
+            fixed (NativeTrailInput* inPtr = inputs)
+            fixed (Vector3* ptPtr = pts)
+            fixed (float* tmPtr = times)
+            fixed (float* rwPtr = rw)
+            fixed (Color32* rcPtr = rc)
+            fixed (NativeParticleKeyframe* kPtr = keyCount > 0 ? keys : null)
+            fixed (GradientColorKey* ckPtr = colorKeyCount > 0 ? colorKeys : null)
+            fixed (GradientAlphaKey* akPtr = alphaKeyCount > 0 ? alphaKeys : null)
+            fixed (byte* stPtr = streamIds)
+            {
+                NativeParticleMeshResult res = default;
+                uint ok = s_Api->BuildTrailsNative(
+                    bufferId, (uint)neededVerts, (uint)neededIndices, uvChannelMask,
+                    inPtr, (uint)trailCount,
+                    ptPtr, (uint)ptOff,
+                    tmPtr, (uint)ptOff,
+                    rwPtr, rcPtr, (uint)ribOff,
+                    &cfg,
+                    kPtr, (uint)keyCount,
+                    ckPtr, (uint)colorKeyCount,
+                    akPtr, (uint)alphaKeyCount,
+                    stPtr,
+                    &res);
                 result = res;
                 return ok != 0;
             }

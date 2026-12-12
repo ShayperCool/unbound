@@ -176,7 +176,6 @@ namespace Unbound.Runtime
         static ParticleApi* s_Api;
         // Internal test toggles to compare native Rust kernels against the managed reference paths.
         internal static bool ForceManagedFallback;
-        internal static bool ForceManagedMeshFallback;
 
         [ThreadStatic] static NativeParticleCurve[] t_Curves;
         [ThreadStatic] static NativeParticleKeyframe[] t_Keys;

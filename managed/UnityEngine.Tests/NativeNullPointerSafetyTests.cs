@@ -218,6 +218,10 @@ namespace UnityEngine.Tests
                     TrailInputSize = (uint)Unsafe.SizeOf<NativeTrailInput>(),
                 };
                 ParticleMeshNative.Install(&partial);
+                Assert.False(ParticleMeshNative.HasNativeBuffers);
+                Assert.Equal(0UL, ParticleMeshNative.CreateBuffer());
+                ParticleMeshNative.DestroyBuffer(1);
+                ParticleMeshNative.ResetBuffers();
                 var particles = new ParticleSystem.Particle[2];
                 var order = new int[2];
                 var view = default(ParticleSystemRenderer.View);
@@ -230,6 +234,11 @@ namespace UnityEngine.Tests
                     new Vector3[8], null, null, null,
                     null, null, null, null, null, null, null, null,
                     new int[12], null, null, null, out _));
+                Assert.False(ParticleMeshNative.TryBuildQuadsNative(
+                    1, 8, 12, 1, particles, 2, default,
+                    new NativeParticleCurve[ParticleMeshNative.MeshCurveSlots], null, 0,
+                    new NativeParticleGradient[ParticleMeshNative.MeshGradientSlots], null, 0, null, 0,
+                    null, 0, null, null, null, out _));
                 var mesh = new Mesh();
                 try
                 {
@@ -244,6 +253,12 @@ namespace UnityEngine.Tests
                         new Vector3[6], null, null, null,
                         null, null, null, null, null, null, null, null,
                         new int[6], null, null, null, null, out _));
+                    Assert.False(ParticleMeshNative.TryBuildMeshesNative(
+                        1, 6, 6, 1, particles, 2, default,
+                        new NativeParticleCurve[ParticleMeshNative.MeshCurveSlots], null, 0,
+                        new NativeParticleGradient[ParticleMeshNative.MeshGradientSlots], null, 0, null, 0,
+                        null, 0, null, null, null,
+                        new System.Collections.Generic.List<Mesh> { mesh }, out _));
                 }
                 finally { UnityEngine.Object.DestroyImmediate(mesh); }
                 var trails = new System.Collections.Generic.List<ParticleSystem.Trail> { new ParticleSystem.Trail() };
@@ -252,6 +267,8 @@ namespace UnityEngine.Tests
                     new Vector3[4], null, null, null,
                     null, null, null, null, null, null, null, null,
                     new int[6], out _));
+                Assert.False(ParticleMeshNative.TryBuildTrailsNative(
+                    1, 4, 6, 1, trails, default, null, 0, null, 0, null, 0, null, out _));
             }
             finally
             {

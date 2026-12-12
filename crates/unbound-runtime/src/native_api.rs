@@ -11,8 +11,8 @@ use crate::{
     plugin_api,
     realtime_gi::{GiFrame, GiLight},
     render_protocol::{
-        ExternalTextureInfo, ImportedTextureInfo, MaterialPacket, MeshPacket, TexturePacket,
-        TextureReadOptions, Vector3, Vector4, commands, handle, owned,
+        ExternalTextureInfo, ImportedTextureInfo, MaterialPacket, MeshPacket, SubMeshPacket,
+        TexturePacket, TextureReadOptions, Vector3, Vector4, commands, handle, owned,
     },
     state,
 };
@@ -2011,9 +2011,92 @@ extern "C" fn upload_mesh(handle: u64, mesh: *const MeshPacket) {
             upload_mesh_deformed_native_inner(handle, output_id);
             return;
         }
+        if packet.submesh_count == crate::render_protocol::MESH_PACKET_PARTICLE_NATIVE {
+            let buffer_id =
+                (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
+            upload_particle_mesh_native_inner(handle, buffer_id);
+            return;
+        }
         let mesh = unsafe { owned::Mesh::from_packet(packet) };
         state::backend().upload_mesh(handle, mesh);
     })
+}
+
+fn upload_particle_mesh_native_inner(handle: u64, buffer_id: u64) {
+    if handle == 0 || buffer_id == 0 {
+        return;
+    }
+    let mesh = unbound_world::particle_mesh::with_native_mesh(buffer_id, |snap| {
+        const INV_255: f32 = 1.0 / 255.0;
+        let positions: Vec<Vector3> = snap
+            .positions
+            .iter()
+            .map(|p| Vector3 {
+                x: p[0],
+                y: p[1],
+                z: p[2],
+            })
+            .collect();
+        let normals: Vec<Vector3> = snap
+            .normals
+            .iter()
+            .map(|n| Vector3 {
+                x: n[0],
+                y: n[1],
+                z: n[2],
+            })
+            .collect();
+        let tangents: Vec<Vector4> = snap
+            .tangents
+            .iter()
+            .map(|t| Vector4 {
+                x: t[0],
+                y: t[1],
+                z: t[2],
+                w: t[3],
+            })
+            .collect();
+        let colors: Vec<Vector4> = snap
+            .colors
+            .iter()
+            .map(|c| Vector4 {
+                x: c[0] as f32 * INV_255,
+                y: c[1] as f32 * INV_255,
+                z: c[2] as f32 * INV_255,
+                w: c[3] as f32 * INV_255,
+            })
+            .collect();
+        let uv: [Vec<Vector4>; 8] = std::array::from_fn(|ch| {
+            snap.uvs[ch]
+                .iter()
+                .map(|u| Vector4 {
+                    x: u[0],
+                    y: u[1],
+                    z: u[2],
+                    w: u[3],
+                })
+                .collect()
+        });
+        let indices: Vec<u32> = snap.indices.iter().map(|&i| i as u32).collect();
+        let submeshes = vec![SubMeshPacket {
+            index_start: 0,
+            index_count: snap.index_count as i32,
+            topology: 0,
+            base_vertex: 0,
+        }];
+        owned::Mesh {
+            positions,
+            normals,
+            tangents,
+            colors,
+            uv,
+            indices,
+            submeshes,
+        }
+    });
+    if let Some(mesh) = mesh {
+        state::backend().upload_mesh(handle, mesh);
+    }
 }
 
 fn upload_mesh_deformed_native_inner(handle: u64, skin_output_id: u64) {
