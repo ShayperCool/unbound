@@ -25,7 +25,6 @@ unbound-compat = { path = "crates/unbound-compat" }
 unbound-graphics = { path = "crates/unbound-graphics" }
 unbound-yaml = { path = "crates/unbound-yaml" }
 unbound-project = { path = "crates/unbound-project" }
-unbound-cache = { path = "crates/unbound-cache" }
 unbound-assets = { path = "crates/unbound-assets" }
 unbound-build = { path = "crates/unbound-build" }
 unbound-bundle = { path = "crates/unbound-bundle" }
