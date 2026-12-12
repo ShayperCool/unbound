@@ -277,6 +277,7 @@ namespace Unbound.Runtime
             internal readonly string Physical;
             internal readonly (string Root, string Resolved)[] SourceRoots;
             internal readonly ConcurrentDictionary<string, string> StackSourceCache = new(StringComparer.Ordinal);
+            internal int StackSourceCacheCount;
 
             internal ProjectRootsSnapshot(string projectPath)
             {
@@ -371,8 +372,9 @@ namespace Unbound.Runtime
                 if (roots.StackSourceCache.TryGetValue(file, out string cached))
                     return cached;
                 string computed = ComputeStackSourcePath(file, projectFolder, project, roots);
-                if (roots.StackSourceCache.Count < MaxStackSourceCacheEntries)
-                    roots.StackSourceCache.TryAdd(file, computed);
+                if (System.Threading.Volatile.Read(ref roots.StackSourceCacheCount) < MaxStackSourceCacheEntries
+                    && roots.StackSourceCache.TryAdd(file, computed))
+                    System.Threading.Interlocked.Increment(ref roots.StackSourceCacheCount);
                 return computed;
             }
             return ComputeStackSourcePath(file, projectFolder, project, null);

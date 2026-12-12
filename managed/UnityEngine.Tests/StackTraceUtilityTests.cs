@@ -373,4 +373,43 @@ namespace Unbound.Tests
             Assert.False(pdb.CallSite(typeof(StackTraceUtilityTests).FullName, nameof(CallsCallee), 0, "Absent", out _, out _));
         }
     }
+
+    [Collection(UnityEngine.Tests.CollectibleContexts.Name)]
+    public sealed class CollectibleStackTraceCacheTests
+    {
+        public sealed class CollectibleAsset : ScriptableObject
+        {
+            public static void InvokeStack() => StackTraceUtility.ExtractStackTrace();
+        }
+
+        [Fact]
+        public void StackTraceCachesDoNotPinCollectibleAssemblyLoadContexts()
+        {
+            UnityEngine.Tests.CollectibleContexts.Use("stack-trace reflection caches", context =>
+            {
+                using var image = File.OpenRead(typeof(CollectibleAsset).Assembly.Location);
+                var asm = context.LoadFromStream(image);
+                var scriptType = asm.GetType(typeof(CollectibleAsset).FullName, throwOnError: true);
+                var scriptMethod = scriptType.GetMethod(nameof(CollectibleAsset.InvokeStack), System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+
+                // Exercise script-method and assembly classification caches.
+                Assert.True(UnityStackTrace.IsGameMethod(scriptMethod));
+                var sb = new System.Text.StringBuilder();
+                UnityStackTrace.AppendMethod(sb, scriptMethod);
+                Assert.Contains("CollectibleAsset:InvokeStack", sb.ToString());
+
+                // Exercise UnityFrameOf on closed generic UnityEngine methods instantiated with
+                // a collectible script type (their MethodBase.Module.Assembly is still UnityEngine).
+                var createInstance = typeof(ScriptableObject)
+                    .GetMethod(nameof(ScriptableObject.CreateInstance), 1, Type.EmptyTypes)
+                    .MakeGenericMethod(scriptType);
+                Assert.Null(UnityStackTrace.UnityFrameOf(createInstance));
+
+                var getComponent = typeof(GameObject)
+                    .GetMethod(nameof(GameObject.GetComponent), 1, Type.EmptyTypes)
+                    .MakeGenericMethod(scriptType);
+                Assert.Null(UnityStackTrace.UnityFrameOf(getComponent));
+            });
+        }
+    }
 }

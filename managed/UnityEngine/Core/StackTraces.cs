@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -53,18 +52,20 @@ namespace Unbound.Runtime
                 StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
 
         sealed class BoolBox { internal bool Value; }
+        sealed class UnityFrameBox { internal Unbound.UnityFrameAttribute Value; }
 
         // ConditionalWeakTable keyed by Assembly/MethodBase ensures collectible AssemblyLoadContexts
-        // used by Edit/Play domain reloads are never pinned by stack-trace caches.
+        // used by Edit/Play domain reloads are never pinned by stack-trace caches, including closed
+        // generic UnityEngine methods instantiated with collectible script types.
         static readonly ConditionalWeakTable<Assembly, BoolBox> s_IsScriptLogAssembly = new();
         static readonly ConditionalWeakTable<Assembly, BoolBox> s_IsGameAssembly = new();
         static readonly ConditionalWeakTable<MethodBase, string> s_MethodSignatures = new();
-        static readonly ConcurrentDictionary<MethodBase, Unbound.UnityFrameAttribute> s_UnityFrameAttrs = new();
+        static readonly ConditionalWeakTable<MethodBase, UnityFrameBox> s_UnityFrameAttrs = new();
 
         internal static Unbound.UnityFrameAttribute UnityFrameOf(MethodBase method)
         {
             if (method == null || method.Module.Assembly != s_Engine) return null;
-            return s_UnityFrameAttrs.GetOrAdd(method, static m => m.GetCustomAttribute<Unbound.UnityFrameAttribute>());
+            return s_UnityFrameAttrs.GetValue(method, static m => new UnityFrameBox { Value = m.GetCustomAttribute<Unbound.UnityFrameAttribute>() }).Value;
         }
 
         static bool IsScriptLogFrame(MethodBase method)
