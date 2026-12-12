@@ -882,7 +882,7 @@ namespace Unbound.Runtime
 
         static readonly ConcurrentDictionary<ulong, Action<float[], int>[]> s_Filters = new ConcurrentDictionary<ulong, Action<float[], int>[]>();
         static readonly ConcurrentDictionary<uint, Action<float[], int>[]> s_ListenerPlans = new();
-        static readonly uint[] s_RetiringListenerPlans = new uint[4];
+        static readonly uint[] s_RetiringListenerPlans = new uint[32];
         static int s_RetiringPlanSlot;
         static Action<float[], int>[] s_ListenerPlanScripts;
         static uint s_ListenerPlanGeneration, s_InstalledListenerPlan;
@@ -1099,6 +1099,16 @@ namespace Unbound.Runtime
             if (!asyncDevice)
             {
                 if (toRetire != 0) s_ListenerPlans.TryRemove(toRetire, out _);
+                for (int i = 0; i < s_RetiringListenerPlans.Length; i++)
+                {
+                    uint retained = s_RetiringListenerPlans[i];
+                    if (retained != 0)
+                    {
+                        s_RetiringListenerPlans[i] = 0;
+                        if (retained != plan) s_ListenerPlans.TryRemove(retained, out _);
+                    }
+                }
+                s_RetiringPlanSlot = 0;
             }
             else
             {
