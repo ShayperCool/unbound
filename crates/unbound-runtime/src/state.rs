@@ -157,6 +157,11 @@ pub struct RuntimeState {
     /// Textures scripts generated (TextureGenerator.GenerateTexture) by their `generated:` key:
     /// they have no file to import again, so their texels stay until the texture is destroyed.
     generated: RwLock<HashMap<String, Arc<unbound_assets::texture::ImportedTexture>>>,
+    /// Lazy shader/compute declaration and pass resolver configured for the running session.
+    shader_declarations: RwLock<Option<Arc<crate::shader_declarations::ShaderDeclarations>>>,
+    /// Active `Shader.globalRenderPipeline` tag tracked from submitted render commands so
+    /// host-side `shader-passes` queries match the renderer without blocking on the render thread.
+    render_pipeline: RwLock<String>,
 }
 
 /// The key prefix of a texture a script generated: `generated:` and a GUID's 32 hex digits.
@@ -1159,6 +1164,8 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         atlas_pack_lock: Mutex::new(()),
         atlases: RwLock::new(None),
         traced_texels: std::sync::Mutex::new(None),
+        shader_declarations: RwLock::new(None),
+        render_pipeline: RwLock::new(String::new()),
     };
     if STATE.set(state).is_err() {
         bail!("the runtime state is already initialized");
@@ -1639,17 +1646,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             crate::bundles::close(r.id);
             Ok("{}".into())
         }
-        // What shaders declare, from the host's provider (with or without a renderer).
-        "shader-declarations" => crate::shader_declarations::shader_request(request),
-        "compute-declarations" => crate::shader_declarations::compute_request(request),
-        "shader-list" => crate::shader_declarations::all_shaders_request(),
-        "shader-messages" => crate::shader_declarations::shader_messages_request(request),
-        "compute-messages" => crate::shader_declarations::compute_messages_request(request),
+        // What shaders declare, served directly by `RuntimeState` (with or without a renderer).
+        "shader-declarations" => s.shader_declarations_req()?.shader_request(request),
+        "compute-declarations" => s.shader_declarations_req()?.compute_request(request),
+        "shader-list" => Ok(s.shader_declarations_req()?.all_shaders()),
+        "shader-messages" => s.shader_declarations_req()?.shader_messages_request(request),
+        "compute-messages" => s.shader_declarations_req()?.compute_messages_request(request),
         "graphics-fence" => backend()
             .graphics_fence(request == "insert")
             .map(|sequence| sequence.to_string())
             .map_err(|e| anyhow::anyhow!("{e}")),
-        "shader-passes" => dispatch_shader_passes(backend().as_ref(), request),
+        "shader-passes" => dispatch_shader_passes(s, backend().as_ref(), request),
         "shader-warmup" => backend()
             .shader_warmup(serde_json::from_str(request)?)
             .map_err(|e| anyhow::anyhow!("{e}")),
@@ -1662,7 +1669,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 keywords: Vec<String>,
             }
             let r: Request = serde_json::from_str(request)?;
-            dispatch_compute_kernel_threads(backend().as_ref(), &r.file, &r.kernel, &r.keywords)
+            dispatch_compute_kernel_threads(s, backend().as_ref(), &r.file, &r.kernel, &r.keywords)
         }
         "asset-info" => {
             let r: AssetInfoRequest = serde_json::from_str(request)?;
@@ -5460,25 +5467,48 @@ fn listed_kind(asset: &unbound_project::assetdb::Asset) -> &'static str {
     asset_kind(&asset.path)
 }
 
-fn dispatch_shader_passes(b: &dyn RenderBackend, request: &str) -> Result<String> {
+/// Configures lazy shader declarations for `project` and build `target` on the runtime state.
+/// Reads nothing from disk until a query asks for it.
+pub fn configure_shader_declarations(project: &Project, target: &str) {
+    let decls = Arc::new(crate::shader_declarations::ShaderDeclarations::for_project(
+        project, target,
+    ));
+    state().set_shader_declarations(Some(decls));
+}
+
+/// Records the active `Shader.globalRenderPipeline` tag submitted on the render command stream so
+/// host-side `shader-passes` queries match the renderer without blocking on the render thread.
+pub(crate) fn set_render_pipeline(tag: &str) {
+    if let Some(s) = STATE.get() {
+        s.set_render_pipeline_tag(tag);
+    }
+}
+
+fn dispatch_shader_passes(
+    s: &RuntimeState,
+    b: &dyn RenderBackend,
+    request: &str,
+) -> Result<String> {
     if !b.is_null()
-        && let Some(answer) = crate::shader_declarations::shader_passes_request(request)
+        && let Some(decls) = s.shader_declarations()
     {
-        Ok(answer)
+        let pipeline = s.render_pipeline_tag();
+        Ok(decls.shader_passes(request, &pipeline))
     } else {
         b.shader_passes(request).map_err(|e| anyhow::anyhow!("{e}"))
     }
 }
 
 fn dispatch_compute_kernel_threads(
+    s: &RuntimeState,
     b: &dyn RenderBackend,
     file: &str,
     kernel: &str,
     keywords: &[String],
 ) -> Result<String> {
     let threads = if !b.is_null()
-        && let Some(res) =
-            crate::shader_declarations::compute_kernel_threads_request(file, kernel, keywords)
+        && let Some(decls) = s.shader_declarations()
+        && let Some(res) = decls.compute_kernel_threads(file, kernel, keywords)
     {
         res.map_err(|e| anyhow::anyhow!("{e}"))?
     } else {
@@ -5490,8 +5520,9 @@ fn dispatch_compute_kernel_threads(
 
 /// Installs the renderer that executes the managed side's render protocol.
 pub fn set_backend(backend: Arc<dyn RenderBackend>) {
-    *state().backend.write_or_recover() = backend;
-    crate::shader_declarations::set_render_pipeline("");
+    let s = state();
+    *s.backend.write_or_recover() = backend;
+    s.set_render_pipeline_tag("");
 }
 
 pub fn backend() -> Arc<dyn RenderBackend> {
@@ -5502,6 +5533,36 @@ pub fn backend() -> Arc<dyn RenderBackend> {
 }
 
 impl RuntimeState {
+    fn set_shader_declarations(
+        &self,
+        decls: Option<Arc<crate::shader_declarations::ShaderDeclarations>>,
+    ) {
+        *self.shader_declarations.write_or_recover() = decls;
+        self.set_render_pipeline_tag("");
+    }
+
+    fn shader_declarations(&self) -> Option<Arc<crate::shader_declarations::ShaderDeclarations>> {
+        self.shader_declarations.read_or_recover().clone()
+    }
+
+    fn shader_declarations_req(
+        &self,
+    ) -> Result<Arc<crate::shader_declarations::ShaderDeclarations>> {
+        self.shader_declarations()
+            .ok_or_else(|| anyhow::anyhow!(crate::shader_declarations::UNAVAILABLE))
+    }
+
+    fn set_render_pipeline_tag(&self, tag: &str) {
+        let mut guard = self.render_pipeline.write_or_recover();
+        if guard.as_str() != tag {
+            guard.clear();
+            guard.push_str(tag);
+        }
+    }
+
+    fn render_pipeline_tag(&self) -> String {
+        self.render_pipeline.read_or_recover().clone()
+    }
     /// The project shader declaring `Shader "name"`, found by scanning `.shader` files once.
     /// The source of the built-in shader with this declared name.
     fn builtin_shader_file(&self, name: &str) -> Option<PathBuf> {
@@ -7743,6 +7804,8 @@ mod tests {
             atlas_pack_lock: Mutex::new(()),
             atlases: RwLock::new(None),
             traced_texels: std::sync::Mutex::new(None),
+            shader_declarations: RwLock::new(None),
+            render_pipeline: RwLock::new(String::new()),
         }
     }
 
@@ -7920,81 +7983,138 @@ mod tests {
             }
         }
 
-        struct TestProvider;
-        impl crate::shader_declarations::Provider for TestProvider {
-            fn shader(&self, _name: &str) -> String {
-                "{}".into()
-            }
-            fn compute(&self, _file: &str) -> String {
-                "{}".into()
-            }
-            fn shader_passes(&self, shader: &str, pipeline: &str) -> Option<String> {
-                Some(format!(
-                    "{{\"from\":\"provider\",\"shader\":\"{shader}\",\"pipeline\":\"{pipeline}\"}}"
-                ))
-            }
-            fn compute_kernel_threads(
-                &self,
-                _file: &str,
-                _kernel: &str,
-                _keywords: &[String],
-            ) -> Option<std::result::Result<[u32; 3], String>> {
-                Some(Ok([8, 4, 2]))
-            }
-        }
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-shader-dispatch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        let cg_includes = dir.join("CGIncludes");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&cg_includes).unwrap();
+        std::fs::write(cg_includes.join("UnityCG.cginc"), "").unwrap();
+        std::fs::write(
+            assets.join("Dispatch.shader"),
+            r#"Shader "Tests/Dispatch" {
+                SubShader {
+                    Tags { "RenderPipeline" = "UniversalPipeline" }
+                    Pass { Name "URPPass" Tags { "LightMode" = "UniversalForward" } }
+                }
+                SubShader {
+                    Pass { Name "BuiltinPass" Tags { "LightMode" = "ForwardBase" } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let compute_path = assets.join("Dispatch.compute");
+        std::fs::write(
+            &compute_path,
+            "#pragma kernel CSMain\n[numthreads(8, 4, 2)]\nvoid CSMain(uint3 id : SV_DispatchThreadID) {}\n",
+        )
+        .unwrap();
 
-        let _turn = crate::shader_declarations::TEST_SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::shader_declarations::set_provider(Some(Arc::new(TestProvider)));
-        crate::shader_declarations::set_render_pipeline("UniversalPipeline");
+        let state = test_runtime_state(&dir, true);
+        // Without shader declarations configured, declaration requests fail with UNAVAILABLE.
+        let err = state.shader_declarations_req().err().unwrap();
+        assert!(format!("{err:#}").contains(crate::shader_declarations::UNAVAILABLE));
 
-        // Headless (`NullBackend`) must still return "no renderer" even when a provider is installed.
+        let decls = Arc::new(crate::shader_declarations::ShaderDeclarations::new(
+            crate::shader_declarations::Inputs {
+                project_roots: vec![assets.clone()],
+                settings: unbound_shaders::Settings {
+                    includes: unbound_shaders::Includes {
+                        project: dir.clone(),
+                        ..Default::default()
+                    },
+                    unity_version: 6000071,
+                    ..Default::default()
+                },
+                install_cg_includes: dir.join("CGIncludes"),
+                unity_data: dir.join("UnityData"),
+                cache_root: dir.join("cache"),
+                declarations_cache_dir: None,
+                rules: Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
+                release: "6000.0.71f1".into(),
+                builtin_sources: Arc::new(|| anyhow::bail!("offline")),
+            },
+        ));
+        assert!(decls.shader_request("{}").is_err());
+
+        state.set_shader_declarations(Some(decls.clone()));
+        state.set_render_pipeline_tag("UniversalPipeline");
+
+        // Headless (`NullBackend`) must still return "no renderer" even when declarations are installed.
         let null = NullBackend;
         assert!(
-            dispatch_shader_passes(&null, "Standard")
+            dispatch_shader_passes(&state, &null, "Tests/Dispatch")
                 .unwrap_err()
                 .to_string()
                 .contains("no renderer")
         );
         assert!(
-            dispatch_compute_kernel_threads(&null, "a.compute", "CSMain", &[])
-                .unwrap_err()
-                .to_string()
-                .contains("no renderer")
+            dispatch_compute_kernel_threads(
+                &state,
+                &null,
+                compute_path.to_str().unwrap(),
+                "CSMain",
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("no renderer")
         );
 
-        // Non-null renderer routes through provider with tracked pipeline tag.
+        // Non-null renderer routes through ShaderDeclarations with tracked pipeline tag.
         let renderer = MockRenderer;
+        let urp: serde_json::Value = serde_json::from_str(
+            &dispatch_shader_passes(&state, &renderer, "Tests/Dispatch").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(urp["passes"][0]["name"], "URPPass");
         assert_eq!(
-            dispatch_shader_passes(&renderer, "Standard").unwrap(),
-            r#"{"from":"provider","shader":"Standard","pipeline":"UniversalPipeline"}"#
-        );
-        assert_eq!(
-            dispatch_compute_kernel_threads(&renderer, "a.compute", "CSMain", &[]).unwrap(),
+            dispatch_compute_kernel_threads(
+                &state,
+                &renderer,
+                compute_path.to_str().unwrap(),
+                "CSMain",
+                &[]
+            )
+            .unwrap(),
             r#"{"x":8,"y":4,"z":2}"#
         );
 
-        // Removing provider falls back to backend.
-        crate::shader_declarations::set_provider(None);
+        // Removing declarations falls back to backend.
+        state.set_shader_declarations(None);
         assert_eq!(
-            dispatch_shader_passes(&renderer, "Standard").unwrap(),
-            r#"{"from":"backend","shader":"Standard"}"#
+            dispatch_shader_passes(&state, &renderer, "Tests/Dispatch").unwrap(),
+            r#"{"from":"backend","shader":"Tests/Dispatch"}"#
         );
         assert_eq!(
-            dispatch_compute_kernel_threads(&renderer, "a.compute", "CSMain", &[]).unwrap(),
+            dispatch_compute_kernel_threads(
+                &state,
+                &renderer,
+                compute_path.to_str().unwrap(),
+                "CSMain",
+                &[]
+            )
+            .unwrap(),
             r#"{"x":1,"y":1,"z":1}"#
         );
 
-        // Resetting pipeline clears previous tag.
-        crate::shader_declarations::set_provider(Some(Arc::new(TestProvider)));
-        crate::shader_declarations::set_render_pipeline("HDRenderPipeline");
-        crate::shader_declarations::set_render_pipeline("");
-        assert_eq!(
-            dispatch_shader_passes(&renderer, "Standard").unwrap(),
-            r#"{"from":"provider","shader":"Standard","pipeline":""}"#
-        );
-        crate::shader_declarations::set_provider(None);
+        // Resetting pipeline clears previous tag so built-in SubShader is selected.
+        state.set_shader_declarations(Some(decls));
+        state.set_render_pipeline_tag("HDRenderPipeline");
+        state.set_render_pipeline_tag("");
+        let builtin: serde_json::Value = serde_json::from_str(
+            &dispatch_shader_passes(&state, &renderer, "Tests/Dispatch").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(builtin["passes"][0]["name"], "BuiltinPass");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

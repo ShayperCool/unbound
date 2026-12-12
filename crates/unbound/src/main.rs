@@ -4,7 +4,6 @@ mod build_android_gradle;
 mod build_ios;
 mod build_ios_assets;
 mod commands;
-mod declarations;
 mod doctor;
 mod edit_session;
 mod editor_launch;

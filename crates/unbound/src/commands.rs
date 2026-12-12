@@ -199,32 +199,7 @@ fn shader_settings(
     cg_includes: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
 ) -> unbound_shaders::Settings {
-    let v = project.version;
-    unbound_shaders::Settings {
-        includes: unbound_shaders::Includes {
-            project: project.root.clone(),
-            packages: project
-                .packages
-                .iter()
-                .map(|p| (p.name.clone(), p.root.clone()))
-                .collect(),
-            cg_includes,
-        },
-        // `UNITY_VERSION`: the release's numbers written one after another (6000.0.71: 6000071).
-        unity_version: format!("{}{}{}", v.major, v.minor, v.patch)
-            .parse()
-            .unwrap_or(0),
-        cache_dir,
-        platform_defines: project
-            .settings
-            .shader_defines(target, unbound_runtime::graphics_device::get())
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        device: unbound_runtime::graphics_device::get(),
-        opengl_shading_language: unbound_runtime::graphics_device::get()
-            .drawn_by_opengl(unbound_compat::HostOs::current()),
-    }
+    unbound_runtime::shader_declarations::shader_settings(project, target, cg_includes, cache_dir)
 }
 
 /// Chooses the run's graphics device once, before anything compiles shaders or draws (see
@@ -283,47 +258,6 @@ fn choose_graphics_device(
         None => tracing::info!("graphics device: {device}"),
     }
     Ok(device)
-}
-
-/// Installs the provider of what shaders declare (`Shader.subshaderCount`, keyword spaces), with
-/// or without a renderer. Nothing is read, downloaded or created here: the provider reads only
-/// what a question needs, when it is asked (see [`crate::declarations`]).
-fn install_shader_declarations(project: &Project, target: &str) {
-    let mut project_roots = vec![project.assets.clone()];
-    project_roots.extend(project.packages.iter().map(|p| p.root.clone()));
-    // Scanned only; the renderer's setup creates it.
-    project_roots.push(unbound_runtime::shader_declarations::generated_shaders(
-        &project.root,
-    ));
-    let install = project.install.clone();
-    let version_txt = project.root.join("ProjectSettings/ProjectVersion.txt");
-    let inputs = crate::declarations::Inputs {
-        project_roots,
-        settings: shader_settings(
-            project,
-            target,
-            None,
-            Some(unbound_project::cache_root().join("shaders")),
-        ),
-        install_cg_includes: project.install.data.join("CGIncludes"),
-        unity_data: project.install.data.clone(),
-        cache_root: unbound_project::cache_root(),
-        declarations_cache_dir: Some(project.unbound_dir().join("shader-declarations")),
-        rules: project.profile.shader_keyword_rules(),
-        release: project.version.to_string(),
-        builtin_sources: std::sync::Arc::new(move || {
-            let txt = std::fs::read_to_string(&version_txt).ok();
-            let builtin =
-                unbound_project::builtin_shaders::BuiltinShaders::find(&install, txt.as_deref())?;
-            Ok(crate::declarations::BuiltinSources {
-                cg_includes: builtin.cg_includes(),
-                shader_roots: builtin.shader_roots(),
-            })
-        }),
-    };
-    unbound_runtime::shader_declarations::set_provider(Some(std::sync::Arc::new(
-        crate::declarations::Provider::new(inputs),
-    )));
 }
 
 pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
@@ -1552,7 +1486,6 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         .iter()
         .any(|a| a.trim_start_matches('-') == "force-gfx-mt");
     choose_graphics_device(&project, forced, test.graphics, force_gfx_mt)?;
-    install_shader_declarations(&project, &args.target);
     let exit = if test.graphics {
         // In a window, as a run: the renderer is installed before the session starts.
         unbound_app::initialize_display();
@@ -1843,7 +1776,6 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         run.headless.is_none(),
         run.force_gfx_mt,
     )?;
-    install_shader_declarations(&project, &args.target);
     unbound_app::initialize_display();
     if run.headless.is_none()
         && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0)
@@ -2141,7 +2073,6 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             "headless edit mode could not start GPU device ({e:#}); continuing without GPU screenshots"
         );
     }
-    install_shader_declarations(&project, &args.target);
     unbound_app::initialize_display();
     if !edit.headless
         && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0)
