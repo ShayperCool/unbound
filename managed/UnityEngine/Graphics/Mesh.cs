@@ -29,6 +29,72 @@ namespace UnityEngine
         int m_FullUploadedVertexCount = -1;
         bool m_DeformedOnlyDirty;
 
+        // Retained native skinning source handle (owned by this Mesh, synced lazily on m_DeformVersion).
+        internal ulong m_NativeSkinSourceId;
+        int m_NativeSkinSourceDeformVersion = -1;
+        long m_NativeSkinSourceResetEpoch = -1;
+
+        // Non-owning reference to the active native deformed output buffer produced by SkinnedMeshRenderer.
+        // While m_NativeSkinReadbackPending is true, Sync() uploads directly from Rust with zero C# copies;
+        // any CPU readback lazily hydrates m_Vertices / m_Normals / m_Tangents via EnsureNativeSkinReadback().
+        internal ulong m_NativeSkinOutputId;
+        internal bool m_NativeSkinReadbackPending;
+        int m_NativeSkinVertexCount;
+        bool m_NativeSkinHasNormals;
+        bool m_NativeSkinHasTangents;
+
+        internal ulong SyncNativeSkinSource()
+        {
+            EnsureModelLoaded();
+            if (!SkinningNative.HasRetained) return 0;
+            long epoch = SkinningNative.RetainedResetEpoch;
+            if (m_NativeSkinSourceId != 0
+                && m_NativeSkinSourceDeformVersion == m_DeformVersion
+                && m_NativeSkinSourceResetEpoch == epoch)
+            {
+                return m_NativeSkinSourceId;
+            }
+            ulong existing = m_NativeSkinSourceResetEpoch == epoch ? m_NativeSkinSourceId : 0;
+            ulong updated = SkinningNative.UpsertSource(existing, this);
+            if (updated != 0)
+            {
+                m_NativeSkinSourceId = updated;
+                m_NativeSkinSourceDeformVersion = m_DeformVersion;
+                m_NativeSkinSourceResetEpoch = epoch;
+            }
+            return updated;
+        }
+
+        internal void EnsureNativeSkinReadback()
+        {
+            if (!m_NativeSkinReadbackPending) return;
+            m_NativeSkinReadbackPending = false;
+            ulong outputId = m_NativeSkinOutputId;
+            int vc = m_NativeSkinVertexCount;
+            if (outputId == 0) return;
+            if (vc <= 0)
+            {
+                m_Vertices = Array.Empty<Vector3>();
+                m_Normals = m_NativeSkinHasNormals ? Array.Empty<Vector3>() : null;
+                m_Tangents = m_NativeSkinHasTangents ? Array.Empty<Vector4>() : null;
+                return;
+            }
+            if (m_Vertices == null || m_Vertices.Length != vc) m_Vertices = new Vector3[vc];
+            if (m_NativeSkinHasNormals)
+            {
+                if (m_Normals == null || m_Normals.Length != vc) m_Normals = new Vector3[vc];
+            }
+            else m_Normals = null;
+            if (m_NativeSkinHasTangents)
+            {
+                if (m_Tangents == null || m_Tangents.Length != vc) m_Tangents = new Vector4[vc];
+            }
+            else m_Tangents = null;
+            SkinningNative.TryReadbackOutput(
+                outputId, vc, m_NativeSkinHasNormals, m_NativeSkinHasTangents,
+                m_Vertices, m_Normals, m_Tangents, out _);
+        }
+
         internal void MarkIndicesDirtyForFullUpload()
         {
             m_Dirty = true;
@@ -236,6 +302,7 @@ namespace UnityEngine
                 for (int i = 0; i < m_SubMeshes.Count; i++) m_SubMeshes[i].StreamIndexCount = -1;
             }
             m_Dirty = true; m_DeformedOnlyDirty = false; m_GraphicsBuffersDirty = true;
+            if (vertices) m_NativeSkinReadbackPending = false;
             if (m_UsedByMeshFilter) s_AnyVersion++;
             m_GraphicsVerticesDirty |= vertices; m_GraphicsDirtyIndices |= indices;
             if (vertices) m_DeformVersion++;
@@ -300,7 +367,9 @@ namespace UnityEngine
         {
             public void Dispose() => s_EngineReads--;
         }
-        public int vertexCount => m_DeferredModel ? m_DeferredVertexCount : m_Vertices.Length;
+        public int vertexCount => m_DeferredModel
+            ? m_DeferredVertexCount
+            : (m_NativeSkinReadbackPending ? m_NativeSkinVertexCount : m_Vertices.Length);
         /// <summary>Changing the format sets subMeshCount to one and clears the index buffer
         /// (documented, 6000.0 Mesh.indexFormat). Assigning the current format is not a change and
         /// keeps the indices (Unity's handling of it is unmeasured).</summary>
@@ -514,6 +583,52 @@ namespace UnityEngine
             if (tangents != null || m_PackedChannels?[(int)VertexAttribute.Tangent] != null)
                 InvalidatePackedChannel(VertexAttribute.Tangent);
             Changed(indices: false);
+            m_DeformedOnlyDirty = canPartial;
+        }
+
+        /// <summary>Records a natively deformed skinning output without copying vertices back into
+        /// managed C# arrays. <see cref="Sync"/> uploads directly from native memory when the mesh
+        /// already has its static channels uploaded; CPU reads lazily hydrate via
+        /// <see cref="EnsureNativeSkinReadback"/>.</summary>
+        internal void AdoptNativeDeformedGeometry(ulong outputId, int vertexCount, bool hasNormals, bool hasTangents, Bounds bounds)
+        {
+            if (m_DeferredModel) EnsureModelLoaded();
+            int prevCount = m_NativeSkinReadbackPending ? m_NativeSkinVertexCount : m_Vertices.Length;
+            bool resized = prevCount != vertexCount;
+            bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == vertexCount && vertexCount > 0;
+            if (resized)
+            {
+                InvalidateBlendShapeBuffers();
+                ResizeVertexChannel(ref m_Colors, vertexCount, ref m_CachedColors);
+                ChangeBoneWeightVertexCount(vertexCount);
+                ResizeVertexChannel(ref m_BoneWeights, vertexCount);
+                for (int channel = 0; channel < m_UVs.Length; channel++)
+                {
+                    if (m_CachedUVs != null) ResizeVertexChannel(ref m_UVs[channel], vertexCount, ref m_CachedUVs[channel]);
+                    else ResizeVertexChannel(ref m_UVs[channel], vertexCount);
+                }
+                ResizePackedChannels(vertexCount);
+            }
+            m_HasPositionChannel = true;
+            m_PositionsVersion++;
+            if (m_Layout != null && !LayoutHas(VertexAttribute.Position))
+            {
+                Array.Resize(ref m_Layout, m_Layout.Length + 1);
+                m_Layout[m_Layout.Length - 1] = new VertexAttributeDescriptor(VertexAttribute.Position);
+            }
+            m_Bounds = bounds;
+            MarkBoundsChanged(invalidateDynamicSync: m_UsedByMeshFilter);
+            InvalidatePackedChannel(VertexAttribute.Position);
+            if (hasNormals || m_PackedChannels?[(int)VertexAttribute.Normal] != null)
+                InvalidatePackedChannel(VertexAttribute.Normal);
+            if (hasTangents || m_PackedChannels?[(int)VertexAttribute.Tangent] != null)
+                InvalidatePackedChannel(VertexAttribute.Tangent);
+            Changed(indices: false);
+            m_NativeSkinOutputId = outputId;
+            m_NativeSkinVertexCount = vertexCount;
+            m_NativeSkinHasNormals = hasNormals;
+            m_NativeSkinHasTangents = hasTangents;
+            m_NativeSkinReadbackPending = true;
             m_DeformedOnlyDirty = canPartial;
         }
 
@@ -2115,6 +2230,24 @@ namespace UnityEngine
                 }
             }
             bool streaming = m_StreamVertexCount >= 0;
+            if (m_NativeSkinReadbackPending
+                && m_DeformedOnlyDirty
+                && !streaming
+                && m_FullUploadedVertexCount == m_NativeSkinVertexCount
+                && m_NativeSkinVertexCount > 0
+                && !HasGraphicsBufferSync
+                && Native.HasUploadMeshDeformedNative)
+            {
+                if (m_Handle == 0) m_Handle = RenderHandles.Next();
+                m_Dirty = false;
+                m_DeformedOnlyDirty = false;
+                m_SyncVersion++;
+                Native.UploadMeshDeformedNative(m_Handle, m_NativeSkinOutputId);
+                SyncGraphicsBinding();
+                return m_Handle;
+            }
+            if (m_NativeSkinReadbackPending)
+                EnsureNativeSkinReadback();
             int count = streaming ? m_StreamVertexCount : m_Vertices.Length;
             if (m_Dirty)
             {
@@ -2510,6 +2643,14 @@ namespace UnityEngine
             ReleaseGraphicsBufferOwner();
             Native.ReleaseMesh(m_Handle);
             m_Handle = 0;
+            if (m_NativeSkinSourceId != 0)
+            {
+                if (m_NativeSkinSourceResetEpoch == SkinningNative.RetainedResetEpoch)
+                    SkinningNative.DestroySource(m_NativeSkinSourceId);
+                m_NativeSkinSourceId = 0;
+            }
+            m_NativeSkinOutputId = 0;
+            m_NativeSkinReadbackPending = false;
             m_FullUploadedVertexCount = -1;
             m_DeformedOnlyDirty = false;
         }

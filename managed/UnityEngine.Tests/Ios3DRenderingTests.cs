@@ -196,6 +196,7 @@ namespace UnityEngine.Tests
 
             Assert.NotNull(deformed);
             Assert.NotSame(mesh, deformed);
+            deformed.EnsureNativeSkinReadback();
             Assert.Equal(3, deformed.m_Vertices.Length);
             Assert.Equal(3, deformed.m_Normals.Length);
 
@@ -218,6 +219,7 @@ namespace UnityEngine.Tests
             bone1Go.transform.localRotation = Quaternion.Euler(0f, 0f, -90f);
             SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(batch));
             var deformed2 = smr.DrawGeometry(out var drawModel2);
+            deformed2.EnsureNativeSkinReadback();
             Vector3 tipWorld2 = drawModel2.MultiplyPoint3x4(deformed2.m_Vertices[2]);
             Assert.InRange(tipWorld2.x, 0.95f, 1.05f);
             Assert.True(deformed2.m_PositionsVersion > verBefore);

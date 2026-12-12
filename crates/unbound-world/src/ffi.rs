@@ -300,7 +300,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
 
 #[cold]
 #[inline(never)]
-fn log_ffi_panic(name: &'static str, payload: &(dyn std::any::Any + Send)) {
+pub(crate) fn log_ffi_panic(name: &'static str, payload: &(dyn std::any::Any + Send)) {
     let message = panic_payload_message(payload);
     let _ = std::io::Write::write_fmt(
         &mut std::io::stderr(),
@@ -319,6 +319,7 @@ macro_rules! ffi_guard {
         }
     };
 }
+pub(crate) use ffi_guard;
 
 /// Returns the static `WorldApi` table when loaded as a shared library (e.g. managed tests).
 #[unsafe(no_mangle)]

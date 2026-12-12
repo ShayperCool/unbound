@@ -907,6 +907,41 @@ namespace Unbound.Runtime
             fn(handle, mesh);
         }
 
+        internal const int MeshPacketDeformedNative = -2;
+        internal const int MeshPacketParticleNative = -3;
+
+        internal static bool HasUploadMeshDeformedNative => s_Ready && s_Api.UploadMesh != null;
+
+        internal static void UploadMeshDeformedNative(ulong handle, ulong skinOutputId)
+        {
+            var fn = s_Api.UploadMesh;
+            if (!s_Ready || handle == 0 || skinOutputId == 0 || fn == null) return;
+            GfxStream.FlushForMesh(handle);
+            var packet = new MeshPacket
+            {
+                VertexCount = unchecked((int)(uint)skinOutputId),
+                IndexCount = unchecked((int)(uint)(skinOutputId >> 32)),
+                SubmeshCount = MeshPacketDeformedNative,
+            };
+            fn(handle, &packet);
+        }
+
+        internal static bool HasUploadParticleMeshNative => s_Ready && s_Api.UploadMesh != null;
+
+        internal static void UploadParticleMeshNative(ulong handle, ulong particleBufferId)
+        {
+            var fn = s_Api.UploadMesh;
+            if (!s_Ready || handle == 0 || particleBufferId == 0 || fn == null) return;
+            GfxStream.FlushForMesh(handle);
+            var packet = new MeshPacket
+            {
+                VertexCount = unchecked((int)(uint)particleBufferId),
+                IndexCount = unchecked((int)(uint)(particleBufferId >> 32)),
+                SubmeshCount = MeshPacketParticleNative,
+            };
+            fn(handle, &packet);
+        }
+
         internal static bool UploadModelMesh(ulong handle, string guid, int index)
         {
             if (!s_Ready || s_Api.Call == null) return false;

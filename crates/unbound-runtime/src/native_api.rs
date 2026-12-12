@@ -12,7 +12,7 @@ use crate::{
     realtime_gi::{GiFrame, GiLight},
     render_protocol::{
         ExternalTextureInfo, ImportedTextureInfo, MaterialPacket, MeshPacket, TexturePacket,
-        TextureReadOptions, commands, handle, owned,
+        TextureReadOptions, Vector3, Vector4, commands, handle, owned,
     },
     state,
 };
@@ -2005,9 +2005,53 @@ extern "C" fn upload_mesh(handle: u64, mesh: *const MeshPacket) {
             state::backend().upload_mesh_deformed(handle, positions, normals, tangents);
             return;
         }
+        if packet.submesh_count == crate::render_protocol::MESH_PACKET_DEFORMED_NATIVE {
+            let output_id =
+                (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
+            upload_mesh_deformed_native_inner(handle, output_id);
+            return;
+        }
         let mesh = unsafe { owned::Mesh::from_packet(packet) };
         state::backend().upload_mesh(handle, mesh);
     })
+}
+
+fn upload_mesh_deformed_native_inner(handle: u64, skin_output_id: u64) {
+    if handle == 0 || skin_output_id == 0 {
+        return;
+    }
+    let payload =
+        unbound_world::skinning::with_deformed_output(skin_output_id, |pos, norm, tan| {
+            let positions: Vec<Vector3> = pos
+                .iter()
+                .map(|p| Vector3 {
+                    x: p[0],
+                    y: p[1],
+                    z: p[2],
+                })
+                .collect();
+            let normals: Vec<Vector3> = norm
+                .iter()
+                .map(|n| Vector3 {
+                    x: n[0],
+                    y: n[1],
+                    z: n[2],
+                })
+                .collect();
+            let tangents: Vec<Vector4> = tan
+                .iter()
+                .map(|t| Vector4 {
+                    x: t[0],
+                    y: t[1],
+                    z: t[2],
+                    w: t[3],
+                })
+                .collect();
+            (positions, normals, tangents)
+        });
+    if let Some((positions, normals, tangents)) = payload {
+        state::backend().upload_mesh_deformed(handle, positions, normals, tangents);
+    }
 }
 
 #[inline]

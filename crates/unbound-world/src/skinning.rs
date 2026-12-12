@@ -12,10 +12,14 @@
 //! - Chunked parallel fan-out over `unbound-jobs` above `PARALLEL_VERTEX_THRESHOLD` and
 //!   single-dispatch multi-mesh `skin_batch` to avoid thread-pool wakeup overhead on small meshes.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use crate::ffi::ffi_guard;
 use crate::hierarchy::{self, NODE_FLAG_ALIVE, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader};
 
 /// Version of [`SkinningApi`]; both Rust and managed sides verify this before installing.
-pub const SKINNING_API_VERSION: u32 = 1;
+pub const SKINNING_API_VERSION: u32 = 2;
 
 /// Vertex chunk size sized to keep positions + normals + tangents (~20 KiB) resident in L1d cache.
 const CHUNK_VERTS: usize = 512;
@@ -35,6 +39,10 @@ pub const SKIN_FLAG_VARIABLE_WEIGHTS: u32 = 1 << 1;
 pub const SKIN_FLAG_SAME_NORMAL_MAT: u32 = 1 << 2;
 pub const SKIN_FLAG_COMPUTE_BOUNDS: u32 = 1 << 3;
 pub const SKIN_FLAG_FORCE_SINGLE_THREAD: u32 = 1 << 4;
+pub const SKIN_FLAG_CLAMP_BLEND_WEIGHTS: u32 = 1 << 5;
+
+/// Flags for [`NativeSkinSourceDesc::flags`].
+pub const SKIN_SOURCE_FLAG_VARIABLE_WEIGHTS: u32 = 1 << 0;
 
 /// Fixed 4-bone influence matching `UnityEngine.BoneWeight` (32 bytes).
 #[repr(C)]
@@ -142,6 +150,71 @@ pub struct NativeSkinJob {
 unsafe impl Send for NativeSkinJob {}
 unsafe impl Sync for NativeSkinJob {}
 
+/// One blend-shape frame uploaded into a retained native skin source mesh.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSkinSourceBlendFrame {
+    pub weight: f32,
+    pub verts_len: u32,
+    pub norms_len: u32,
+    pub tans_len: u32,
+    pub verts: *const [f32; 3],
+    pub norms: *const [f32; 3],
+    pub tans: *const [f32; 3],
+}
+
+/// Immutable/versioned bind-pose mesh description uploaded once per source mesh.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSkinSourceDesc {
+    pub vertex_count: u32,
+    pub flags: u32,
+    pub positions: *const [f32; 3],
+    pub normals: *const [f32; 3],
+    pub tangents: *const [f32; 4],
+    pub fixed_weights: *const NativeBoneWeight,
+    pub fixed_weights_len: u32,
+    pub var_counts_len: u32,
+    pub var_counts: *const u8,
+    pub var_offsets: *const i32,
+    pub var_offsets_len: u32,
+    pub var_influences_len: u32,
+    pub var_influences: *const NativeBoneWeight1,
+    pub blend_shape_frame_counts: *const u32,
+    pub blend_shape_count: u32,
+    pub blend_frame_total: u32,
+    pub blend_frames: *const NativeSkinSourceBlendFrame,
+}
+
+/// Retained deformation job referencing native source & output buffers with zero managed array pins.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeRetainedSkinJob {
+    pub source_id: u64,
+    pub output_id: u64,
+    pub flags: u32,
+    pub max_bones: u32,
+    pub bone_count: u32,
+    pub blend_weight_count: u32,
+    pub matrices: *const [f32; 16],
+    pub normal_matrices: *const [f32; 16],
+    pub blend_weights: *const f32,
+    pub fallback: [f32; 16],
+    pub normal_fallback: [f32; 16],
+    pub out_bounds: *mut NativeSkinBounds,
+}
+
+/// Summary of a native deformed output buffer returned by readback.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeSkinOutputInfo {
+    pub vertex_count: u32,
+    pub has_normals: u32,
+    pub has_tangents: u32,
+    pub _pad: u32,
+    pub bounds: NativeSkinBounds,
+}
+
 /// C API table for native skinning (`WorldApi.skinning_api`).
 #[repr(C)]
 pub struct SkinningApi {
@@ -152,6 +225,10 @@ pub struct SkinningApi {
     pub blend_term_size: u32,
     pub skin_job_size: u32,
     pub bounds_size: u32,
+    pub retained_job_size: u32,
+    pub source_desc_size: u32,
+    pub source_blend_frame_size: u32,
+    pub output_info_size: u32,
     pub _pad: u32,
 
     /// Assembles bone skin matrices directly from `TransformWorld` headers/slots + bindposes.
@@ -217,6 +294,38 @@ pub struct SkinningApi {
         out_bounds: *mut NativeSkinBounds,
         force_single_thread: i32,
     ),
+
+    /// Creates or updates a retained bind-pose source mesh in native memory.
+    pub source_upsert: extern "C" fn(id: u64, desc: *const NativeSkinSourceDesc) -> u64,
+
+    /// Destroys a retained source mesh handle.
+    pub source_destroy: extern "C" fn(id: u64),
+
+    /// Allocates a reusable native deformed output buffer handle.
+    pub output_create: extern "C" fn() -> u64,
+
+    /// Destroys a reusable native deformed output buffer handle.
+    pub output_destroy: extern "C" fn(id: u64),
+
+    /// Skins one retained job directly from `source_id` into `output_id` (returns 1 on success).
+    pub skin_mesh_retained: extern "C" fn(job: *const NativeRetainedSkinJob) -> i32,
+
+    /// Skins a batch of retained jobs in one parallel dispatch (returns 1 on success).
+    pub skin_batch_retained:
+        extern "C" fn(jobs: *const NativeRetainedSkinJob, job_count: u32) -> i32,
+
+    /// Copies a native deformed output buffer into caller-provided arrays on lazy CPU readback.
+    pub output_readback: extern "C" fn(
+        output_id: u64,
+        dst_positions: *mut [f32; 3],
+        dst_normals: *mut [f32; 3],
+        dst_tangents: *mut [f32; 4],
+        vertex_capacity: u32,
+        out_info: *mut NativeSkinOutputInfo,
+    ) -> i32,
+
+    /// Drops all retained skin source and output buffers (clean teardown/reset).
+    pub reset_retained: extern "C" fn(),
 }
 
 static SKINNING_API: SkinningApi = SkinningApi {
@@ -227,6 +336,10 @@ static SKINNING_API: SkinningApi = SkinningApi {
     blend_term_size: size_of::<NativeBlendShapeTerm>() as u32,
     skin_job_size: size_of::<NativeSkinJob>() as u32,
     bounds_size: size_of::<NativeSkinBounds>() as u32,
+    retained_job_size: size_of::<NativeRetainedSkinJob>() as u32,
+    source_desc_size: size_of::<NativeSkinSourceDesc>() as u32,
+    source_blend_frame_size: size_of::<NativeSkinSourceBlendFrame>() as u32,
+    output_info_size: size_of::<NativeSkinOutputInfo>() as u32,
     _pad: 0,
     assemble_bone_matrices_from_transforms: ffi_assemble_bone_matrices_from_transforms,
     assemble_bone_matrices_from_skeleton: ffi_assemble_bone_matrices_from_skeleton,
@@ -234,6 +347,14 @@ static SKINNING_API: SkinningApi = SkinningApi {
     skin_batch: ffi_skin_batch,
     apply_blend_shapes: ffi_apply_blend_shapes,
     transform_vertices: ffi_transform_vertices,
+    source_upsert: ffi_source_upsert,
+    source_destroy: ffi_source_destroy,
+    output_create: ffi_output_create,
+    output_destroy: ffi_output_destroy,
+    skin_mesh_retained: ffi_skin_mesh_retained,
+    skin_batch_retained: ffi_skin_batch_retained,
+    output_readback: ffi_output_readback,
+    reset_retained: ffi_reset_retained,
 };
 
 pub fn api() -> &'static SkinningApi {
@@ -2814,6 +2935,602 @@ pub unsafe fn transform_vertices(
 }
 
 // ---------------------------------------------------------------------------
+// Retained Native Source & Deformed Output Store
+// ---------------------------------------------------------------------------
+
+struct RetainedBlendShapeFrame {
+    weight: f32,
+    verts: Vec<[f32; 3]>,
+    norms: Vec<[f32; 3]>,
+    tans: Vec<[f32; 3]>,
+}
+
+struct RetainedBlendShape {
+    frames: Vec<RetainedBlendShapeFrame>,
+}
+
+struct NativeSkinSource {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    tangents: Vec<[f32; 4]>,
+    fixed_weights: Vec<NativeBoneWeight>,
+    var_counts: Vec<u8>,
+    var_offsets: Vec<i32>,
+    var_influences: Vec<NativeBoneWeight1>,
+    has_variable_weights: bool,
+    blend_shapes: Vec<RetainedBlendShape>,
+}
+
+struct NativeSkinOutput {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    tangents: Vec<[f32; 4]>,
+    bounds: NativeSkinBounds,
+}
+
+impl NativeSkinOutput {
+    fn new() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            bounds: NativeSkinBounds::default(),
+        }
+    }
+
+    fn prepare_for_source(&mut self, src: &NativeSkinSource) {
+        let vc = src.positions.len();
+        self.positions.resize(vc, [0.0; 3]);
+        if src.normals.len() == vc && vc > 0 {
+            self.normals.resize(vc, [0.0; 3]);
+        } else {
+            self.normals.clear();
+        }
+        if src.tangents.len() == vc && vc > 0 {
+            self.tangents.resize(vc, [0.0; 4]);
+        } else {
+            self.tangents.clear();
+        }
+        self.bounds = NativeSkinBounds::default();
+    }
+}
+
+struct SkinStore {
+    next_source_id: u64,
+    next_output_id: u64,
+    sources: HashMap<u64, NativeSkinSource>,
+    outputs: HashMap<u64, NativeSkinOutput>,
+    // Reusable scratch vectors for zero-allocation steady-state batch skinning.
+    scratch_jobs: Vec<NativeSkinJob>,
+    scratch_terms: Vec<NativeBlendShapeTerm>,
+    scratch_term_ranges: Vec<(usize, usize)>,
+    scratch_bounds: Vec<NativeSkinBounds>,
+    scratch_output_ids: Vec<u64>,
+    scratch_out_ptrs: Vec<*mut NativeSkinBounds>,
+}
+
+// SAFETY: `scratch_out_ptrs` is cleared before releasing the `Mutex` guard and never read across calls.
+unsafe impl Send for SkinStore {}
+
+impl SkinStore {
+    fn new() -> Self {
+        Self {
+            next_source_id: 1,
+            next_output_id: 1,
+            sources: HashMap::new(),
+            outputs: HashMap::new(),
+            scratch_jobs: Vec::new(),
+            scratch_terms: Vec::new(),
+            scratch_term_ranges: Vec::new(),
+            scratch_bounds: Vec::new(),
+            scratch_output_ids: Vec::new(),
+            scratch_out_ptrs: Vec::new(),
+        }
+    }
+}
+
+static SKIN_STORE: OnceLock<Mutex<SkinStore>> = OnceLock::new();
+
+fn skin_store() -> &'static Mutex<SkinStore> {
+    SKIN_STORE.get_or_init(|| Mutex::new(SkinStore::new()))
+}
+
+#[inline]
+fn unity_max(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else if b >= a {
+        b
+    } else {
+        a
+    }
+}
+
+#[inline]
+fn unity_min(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else if b <= a {
+        b
+    } else {
+        a
+    }
+}
+
+#[inline]
+fn unity_clamp01(v: f32) -> f32 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Resolves active blend-shape terms directly from a retained [`NativeSkinSource`] into `out_terms`,
+/// matching `Mesh.ResolveBlendShapeTerms` bit-for-bit.
+fn resolve_retained_blend_terms(
+    src: &NativeSkinSource,
+    weights: &[f32],
+    clamp_weights: bool,
+    need_normals: bool,
+    need_tangents: bool,
+    out_terms: &mut Vec<NativeBlendShapeTerm>,
+) -> usize {
+    let vertex_count = src.positions.len();
+    let shape_count = src.blend_shapes.len().min(weights.len());
+    if shape_count == 0 || vertex_count == 0 {
+        return 0;
+    }
+    let start_len = out_terms.len();
+    for s in 0..shape_count {
+        let raw_w = weights[s];
+        let w = if clamp_weights {
+            unity_max(raw_w, 0.0)
+        } else {
+            raw_w
+        };
+        let frames = &src.blend_shapes[s].frames;
+        if frames.is_empty() || frames[0].verts.len() != vertex_count {
+            continue;
+        }
+        let first = &frames[0];
+        let last = &frames[frames.len() - 1];
+        let multi_from_negative = frames.len() > 1 && first.weight < 0.0;
+        if w == 0.0 && !multi_from_negative {
+            continue;
+        }
+        let make_single = |f: &RetainedBlendShapeFrame, wt: f32| NativeBlendShapeTerm {
+            verts_a: f.verts.as_ptr(),
+            verts_a_len: f.verts.len() as u32,
+            _pad0: 0,
+            verts_b: std::ptr::null(),
+            verts_b_len: 0,
+            _pad1: 0,
+            norms_a: if need_normals && !f.norms.is_empty() {
+                f.norms.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            norms_a_len: if need_normals {
+                f.norms.len() as u32
+            } else {
+                0
+            },
+            _pad2: 0,
+            norms_b: std::ptr::null(),
+            norms_b_len: 0,
+            _pad3: 0,
+            tans_a: if need_tangents && !f.tans.is_empty() {
+                f.tans.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            tans_a_len: if need_tangents {
+                f.tans.len() as u32
+            } else {
+                0
+            },
+            _pad4: 0,
+            tans_b: std::ptr::null(),
+            tans_b_len: 0,
+            _pad5: 0,
+            weight_a: wt,
+            weight_b: 0.0,
+        };
+        if frames.len() == 1 || w <= first.weight {
+            if first.weight != 0.0 {
+                let mut t = w / first.weight;
+                if clamp_weights {
+                    t = unity_clamp01(t);
+                }
+                out_terms.push(make_single(first, t));
+            }
+            continue;
+        }
+        if w >= last.weight {
+            let before = frames[frames.len() - 2].weight;
+            let mut t = (w - before) / (last.weight - before);
+            if clamp_weights {
+                t = unity_min(t, 1.0);
+            }
+            out_terms.push(make_single(last, t));
+            continue;
+        }
+        let mut j = 0usize;
+        while j + 1 < frames.len() && frames[j + 1].weight < w {
+            j += 1;
+        }
+        if j + 1 >= frames.len() {
+            continue;
+        }
+        let fa = &frames[j];
+        let fb = &frames[j + 1];
+        let u = (w - fa.weight) / (fb.weight - fa.weight);
+        out_terms.push(NativeBlendShapeTerm {
+            verts_a: fa.verts.as_ptr(),
+            verts_a_len: fa.verts.len() as u32,
+            _pad0: 0,
+            verts_b: fb.verts.as_ptr(),
+            verts_b_len: fb.verts.len() as u32,
+            _pad1: 0,
+            norms_a: if need_normals && !fa.norms.is_empty() {
+                fa.norms.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            norms_a_len: if need_normals {
+                fa.norms.len() as u32
+            } else {
+                0
+            },
+            _pad2: 0,
+            norms_b: if need_normals && !fb.norms.is_empty() {
+                fb.norms.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            norms_b_len: if need_normals {
+                fb.norms.len() as u32
+            } else {
+                0
+            },
+            _pad3: 0,
+            tans_a: if need_tangents && !fa.tans.is_empty() {
+                fa.tans.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            tans_a_len: if need_tangents {
+                fa.tans.len() as u32
+            } else {
+                0
+            },
+            _pad4: 0,
+            tans_b: if need_tangents && !fb.tans.is_empty() {
+                fb.tans.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            tans_b_len: if need_tangents {
+                fb.tans.len() as u32
+            } else {
+                0
+            },
+            _pad5: 0,
+            weight_a: 1.0 - u,
+            weight_b: u,
+        });
+    }
+    out_terms.len() - start_len
+}
+
+unsafe fn copy_slice<T: Copy>(ptr: *const T, len: usize, dst: &mut Vec<T>) {
+    dst.clear();
+    if !ptr.is_null() && len > 0 {
+        dst.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
+    }
+}
+
+unsafe fn upsert_source_inner(id: u64, desc: &NativeSkinSourceDesc) -> u64 {
+    let mut store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+    let target_id = if id != 0 && store.sources.contains_key(&id) {
+        id
+    } else {
+        let new_id = store.next_source_id;
+        store.next_source_id = store.next_source_id.wrapping_add(1).max(1);
+        new_id
+    };
+    let src = store
+        .sources
+        .entry(target_id)
+        .or_insert_with(|| NativeSkinSource {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            fixed_weights: Vec::new(),
+            var_counts: Vec::new(),
+            var_offsets: Vec::new(),
+            var_influences: Vec::new(),
+            has_variable_weights: false,
+            blend_shapes: Vec::new(),
+        });
+
+    let vc = desc.vertex_count as usize;
+    unsafe {
+        copy_slice(desc.positions, vc, &mut src.positions);
+        copy_slice(desc.normals, vc, &mut src.normals);
+        copy_slice(desc.tangents, vc, &mut src.tangents);
+        src.has_variable_weights = (desc.flags & SKIN_SOURCE_FLAG_VARIABLE_WEIGHTS) != 0;
+        if src.has_variable_weights {
+            src.fixed_weights.clear();
+            copy_slice(
+                desc.var_counts,
+                desc.var_counts_len as usize,
+                &mut src.var_counts,
+            );
+            copy_slice(
+                desc.var_offsets,
+                desc.var_offsets_len as usize,
+                &mut src.var_offsets,
+            );
+            copy_slice(
+                desc.var_influences,
+                desc.var_influences_len as usize,
+                &mut src.var_influences,
+            );
+        } else {
+            src.var_counts.clear();
+            src.var_offsets.clear();
+            src.var_influences.clear();
+            copy_slice(
+                desc.fixed_weights,
+                desc.fixed_weights_len as usize,
+                &mut src.fixed_weights,
+            );
+        }
+
+        src.blend_shapes.clear();
+        let shape_count = desc.blend_shape_count as usize;
+        let frame_total = desc.blend_frame_total as usize;
+        if shape_count > 0
+            && !desc.blend_shape_frame_counts.is_null()
+            && !desc.blend_frames.is_null()
+        {
+            let counts = std::slice::from_raw_parts(desc.blend_shape_frame_counts, shape_count);
+            let all_frames = std::slice::from_raw_parts(desc.blend_frames, frame_total);
+            let mut cursor = 0usize;
+            src.blend_shapes.reserve(shape_count);
+            for &fc in counts {
+                let fc = fc as usize;
+                let mut frames = Vec::with_capacity(fc);
+                for _ in 0..fc {
+                    if cursor >= all_frames.len() {
+                        break;
+                    }
+                    let f = &all_frames[cursor];
+                    cursor += 1;
+                    let mut verts = Vec::new();
+                    let mut norms = Vec::new();
+                    let mut tans = Vec::new();
+                    copy_slice(f.verts, f.verts_len as usize, &mut verts);
+                    copy_slice(f.norms, f.norms_len as usize, &mut norms);
+                    copy_slice(f.tans, f.tans_len as usize, &mut tans);
+                    frames.push(RetainedBlendShapeFrame {
+                        weight: f.weight,
+                        verts,
+                        norms,
+                        tans,
+                    });
+                }
+                src.blend_shapes.push(RetainedBlendShape { frames });
+            }
+        }
+    }
+    target_id
+}
+
+unsafe fn execute_retained_batch(jobs: &[NativeRetainedSkinJob]) -> bool {
+    if jobs.is_empty() {
+        return true;
+    }
+    let mut store_guard = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+    let store = &mut *store_guard;
+    store.scratch_jobs.clear();
+    store.scratch_terms.clear();
+    store.scratch_term_ranges.clear();
+    store.scratch_bounds.clear();
+    store.scratch_output_ids.clear();
+    store.scratch_out_ptrs.clear();
+
+    let n = jobs.len();
+    store.scratch_jobs.reserve(n);
+    store.scratch_term_ranges.reserve(n);
+    store.scratch_bounds.resize(n, NativeSkinBounds::default());
+    store.scratch_output_ids.reserve(n);
+    store.scratch_out_ptrs.reserve(n);
+
+    let mut duplicate_output = false;
+    for (idx, rj) in jobs.iter().enumerate() {
+        let Some(src) = store.sources.get(&rj.source_id) else {
+            store.scratch_out_ptrs.clear();
+            return false;
+        };
+        let Some(dst) = store.outputs.get_mut(&rj.output_id) else {
+            store.scratch_out_ptrs.clear();
+            return false;
+        };
+        if !duplicate_output && store.scratch_output_ids.contains(&rj.output_id) {
+            duplicate_output = true;
+        }
+        store.scratch_output_ids.push(rj.output_id);
+        store.scratch_out_ptrs.push(rj.out_bounds);
+
+        dst.prepare_for_source(src);
+        let vc = src.positions.len();
+        let has_normals = dst.normals.len() == vc && vc > 0;
+        let has_tangents = dst.tangents.len() == vc && vc > 0;
+
+        let weights_slice = if !rj.blend_weights.is_null() && rj.blend_weight_count > 0 {
+            unsafe { std::slice::from_raw_parts(rj.blend_weights, rj.blend_weight_count as usize) }
+        } else {
+            &[]
+        };
+        let term_start = store.scratch_terms.len();
+        let term_count = resolve_retained_blend_terms(
+            src,
+            weights_slice,
+            (rj.flags & SKIN_FLAG_CLAMP_BLEND_WEIGHTS) != 0,
+            has_normals,
+            has_tangents,
+            &mut store.scratch_terms,
+        );
+        store.scratch_term_ranges.push((term_start, term_count));
+
+        let is_skinned = (rj.flags & SKIN_FLAG_IS_SKINNED) != 0;
+        let variable = is_skinned && src.has_variable_weights;
+        let mut flags = (rj.flags & !SKIN_FLAG_VARIABLE_WEIGHTS) | SKIN_FLAG_COMPUTE_BOUNDS;
+        if variable {
+            flags |= SKIN_FLAG_VARIABLE_WEIGHTS;
+        }
+
+        let job = NativeSkinJob {
+            vertex_count: vc as u32,
+            flags,
+            max_bones: rj.max_bones,
+            bone_count: rj.bone_count,
+            src_positions: if vc > 0 {
+                src.positions.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            dst_positions: if vc > 0 {
+                dst.positions.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            src_normals: if has_normals {
+                src.normals.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            dst_normals: if has_normals {
+                dst.normals.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            src_tangents: if has_tangents {
+                src.tangents.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            dst_tangents: if has_tangents {
+                dst.tangents.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            fixed_weights: if is_skinned && !variable && src.fixed_weights.len() >= vc {
+                src.fixed_weights.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            var_counts: if variable && !src.var_counts.is_empty() {
+                src.var_counts.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            var_counts_len: if variable {
+                src.var_counts.len() as u32
+            } else {
+                0
+            },
+            var_influences_len: if variable {
+                src.var_influences.len() as u32
+            } else {
+                0
+            },
+            var_offsets: if variable && !src.var_offsets.is_empty() {
+                src.var_offsets.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            var_influences: if variable && !src.var_influences.is_empty() {
+                src.var_influences.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            matrices: rj.matrices,
+            normal_matrices: rj.normal_matrices,
+            fallback: rj.fallback,
+            normal_fallback: rj.normal_fallback,
+            blend_terms: std::ptr::null(),
+            blend_term_count: term_count as u32,
+            _pad: 0,
+            out_bounds: unsafe { store.scratch_bounds.as_mut_ptr().add(idx) },
+        };
+        store.scratch_jobs.push(job);
+    }
+
+    // Patch `blend_terms` pointers after `scratch_terms` has finished growing.
+    let terms_base = store.scratch_terms.as_ptr();
+    for (idx, &(term_start, term_count)) in store.scratch_term_ranges.iter().enumerate() {
+        if term_count > 0 {
+            store.scratch_jobs[idx].blend_terms = unsafe { terms_base.add(term_start) };
+        }
+    }
+
+    if duplicate_output {
+        for job in &store.scratch_jobs {
+            unsafe { skin_mesh(job) };
+        }
+    } else {
+        unsafe { skin_batch(&store.scratch_jobs) };
+    }
+
+    for idx in 0..n {
+        let bounds = store.scratch_bounds[idx];
+        let out_id = store.scratch_output_ids[idx];
+        if let Some(dst) = store.outputs.get_mut(&out_id) {
+            dst.bounds = bounds;
+        }
+        let out_ptr = store.scratch_out_ptrs[idx];
+        if !out_ptr.is_null() {
+            unsafe { *out_ptr = bounds };
+        }
+    }
+    store.scratch_out_ptrs.clear();
+    true
+}
+
+/// Grants `unbound-runtime` zero-copy read access to a retained deformed output buffer so
+/// `upload_mesh_deformed_native` can forward it straight to the render backend without managed copies.
+pub fn with_deformed_output<R>(
+    output_id: u64,
+    f: impl FnOnce(&[[f32; 3]], &[[f32; 3]], &[[f32; 4]]) -> R,
+) -> Option<R> {
+    if output_id == 0 {
+        return None;
+    }
+    let store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+    let output = store.outputs.get(&output_id)?;
+    Some(f(&output.positions, &output.normals, &output.tangents))
+}
+
+/// Drops all retained native skinning sources and outputs (called on engine/test reset).
+pub fn reset_retained_store() {
+    let mut store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+    store.sources.clear();
+    store.outputs.clear();
+    store.scratch_jobs.clear();
+    store.scratch_terms.clear();
+    store.scratch_term_ranges.clear();
+    store.scratch_bounds.clear();
+    store.scratch_output_ids.clear();
+    store.scratch_out_ptrs.clear();
+}
+
+// ---------------------------------------------------------------------------
 // FFI Entry Points
 // ---------------------------------------------------------------------------
 
@@ -2830,24 +3547,26 @@ extern "C" fn ffi_assemble_bone_matrices_from_transforms(
     out_normal_matrices: *mut [f32; 16],
     check_changed: i32,
 ) -> i32 {
-    unsafe {
-        if assemble_bone_matrices_from_transforms(
-            bones,
-            bindposes,
-            bone_count,
-            renderer_to_world,
-            to_root,
-            normal_to_root,
-            measured_transform != 0,
-            out_matrices,
-            out_normal_matrices,
-            check_changed != 0,
-        ) {
-            1
-        } else {
-            0
+    ffi_guard!("skin_assemble_bone_matrices_from_transforms", 1, {
+        unsafe {
+            if assemble_bone_matrices_from_transforms(
+                bones,
+                bindposes,
+                bone_count,
+                renderer_to_world,
+                to_root,
+                normal_to_root,
+                measured_transform != 0,
+                out_matrices,
+                out_normal_matrices,
+                check_changed != 0,
+            ) {
+                1
+            } else {
+                0
+            }
         }
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2865,41 +3584,47 @@ extern "C" fn ffi_assemble_bone_matrices_from_skeleton(
     out_normal_matrices: *mut [f32; 16],
     check_changed: i32,
 ) -> i32 {
-    unsafe {
-        if assemble_bone_matrices_from_skeleton(
-            skeleton_matrices,
-            skeleton_count,
-            skin_nodes,
-            bindposes,
-            bone_count,
-            to_world,
-            renderer_to_world,
-            to_root,
-            normal_to_root,
-            out_matrices,
-            out_normal_matrices,
-            check_changed != 0,
-        ) {
-            1
-        } else {
-            0
+    ffi_guard!("skin_assemble_bone_matrices_from_skeleton", 1, {
+        unsafe {
+            if assemble_bone_matrices_from_skeleton(
+                skeleton_matrices,
+                skeleton_count,
+                skin_nodes,
+                bindposes,
+                bone_count,
+                to_world,
+                renderer_to_world,
+                to_root,
+                normal_to_root,
+                out_matrices,
+                out_normal_matrices,
+                check_changed != 0,
+            ) {
+                1
+            } else {
+                0
+            }
         }
-    }
+    })
 }
 
 extern "C" fn ffi_skin_mesh(job: *const NativeSkinJob) {
-    if job.is_null() {
-        return;
-    }
-    unsafe { skin_mesh(&*job) };
+    ffi_guard!("skin_mesh", (), {
+        if job.is_null() {
+            return;
+        }
+        unsafe { skin_mesh(&*job) };
+    })
 }
 
 extern "C" fn ffi_skin_batch(jobs: *const NativeSkinJob, job_count: u32) {
-    if jobs.is_null() || job_count == 0 {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(jobs, job_count as usize) };
-    unsafe { skin_batch(slice) };
+    ffi_guard!("skin_batch", (), {
+        if jobs.is_null() || job_count == 0 {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(jobs, job_count as usize) };
+        unsafe { skin_batch(slice) };
+    })
 }
 
 extern "C" fn ffi_apply_blend_shapes(
@@ -2911,51 +3636,53 @@ extern "C" fn ffi_apply_blend_shapes(
     term_count: u32,
     force_single_thread: i32,
 ) {
-    let count = vertex_count as usize;
-    if count == 0 || dst_positions.is_null() || terms.is_null() || term_count == 0 {
-        return;
-    }
-    let term_slice = unsafe { std::slice::from_raw_parts(terms, term_count as usize) };
-    let use_avx2 = cpu_has_avx2();
-    let num_chunks = count.div_ceil(CHUNK_VERTS);
-    if force_single_thread != 0 || count < PARALLEL_VERTEX_THRESHOLD || num_chunks <= 1 {
-        unsafe {
-            apply_blend_terms_range(
-                0,
-                count,
-                dst_positions,
-                dst_normals,
-                dst_tangents,
-                term_slice,
-                use_avx2,
-            );
+    ffi_guard!("skin_apply_blend_shapes", (), {
+        let count = vertex_count as usize;
+        if count == 0 || dst_positions.is_null() || terms.is_null() || term_count == 0 {
+            return;
         }
-    } else {
-        #[derive(Clone, Copy)]
-        struct BlendPtrs {
-            dp: *mut [f32; 3],
-            dn: *mut [f32; 3],
-            dt: *mut [f32; 4],
-            terms: *const NativeBlendShapeTerm,
-            term_count: usize,
+        let term_slice = unsafe { std::slice::from_raw_parts(terms, term_count as usize) };
+        let use_avx2 = cpu_has_avx2();
+        let num_chunks = count.div_ceil(CHUNK_VERTS);
+        if force_single_thread != 0 || count < PARALLEL_VERTEX_THRESHOLD || num_chunks <= 1 {
+            unsafe {
+                apply_blend_terms_range(
+                    0,
+                    count,
+                    dst_positions,
+                    dst_normals,
+                    dst_tangents,
+                    term_slice,
+                    use_avx2,
+                );
+            }
+        } else {
+            #[derive(Clone, Copy)]
+            struct BlendPtrs {
+                dp: *mut [f32; 3],
+                dn: *mut [f32; 3],
+                dt: *mut [f32; 4],
+                terms: *const NativeBlendShapeTerm,
+                term_count: usize,
+            }
+            unsafe impl Send for BlendPtrs {}
+            unsafe impl Sync for BlendPtrs {}
+            let ptrs = BlendPtrs {
+                dp: dst_positions,
+                dn: dst_normals,
+                dt: dst_tangents,
+                terms,
+                term_count: term_count as usize,
+            };
+            unbound_jobs::parallel_for(num_chunks, |c| {
+                let p = ptrs;
+                let start = c * CHUNK_VERTS;
+                let end = (start + CHUNK_VERTS).min(count);
+                let ts = unsafe { std::slice::from_raw_parts(p.terms, p.term_count) };
+                unsafe { apply_blend_terms_range(start, end, p.dp, p.dn, p.dt, ts, use_avx2) };
+            });
         }
-        unsafe impl Send for BlendPtrs {}
-        unsafe impl Sync for BlendPtrs {}
-        let ptrs = BlendPtrs {
-            dp: dst_positions,
-            dn: dst_normals,
-            dt: dst_tangents,
-            terms,
-            term_count: term_count as usize,
-        };
-        unbound_jobs::parallel_for(num_chunks, |c| {
-            let p = ptrs;
-            let start = c * CHUNK_VERTS;
-            let end = (start + CHUNK_VERTS).min(count);
-            let ts = unsafe { std::slice::from_raw_parts(p.terms, p.term_count) };
-            unsafe { apply_blend_terms_range(start, end, p.dp, p.dn, p.dt, ts, use_avx2) };
-        });
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2971,21 +3698,154 @@ extern "C" fn ffi_transform_vertices(
     out_bounds: *mut NativeSkinBounds,
     force_single_thread: i32,
 ) {
-    if matrix.is_null() {
-        return;
-    }
-    unsafe {
-        transform_vertices(
-            vertex_count,
-            &*matrix,
-            src_positions,
-            dst_positions,
-            src_normals,
-            dst_normals,
-            src_tangents,
-            dst_tangents,
-            out_bounds,
-            force_single_thread != 0,
-        );
-    }
+    ffi_guard!("skin_transform_vertices", (), {
+        if matrix.is_null() {
+            return;
+        }
+        unsafe {
+            transform_vertices(
+                vertex_count,
+                &*matrix,
+                src_positions,
+                dst_positions,
+                src_normals,
+                dst_normals,
+                src_tangents,
+                dst_tangents,
+                out_bounds,
+                force_single_thread != 0,
+            );
+        }
+    })
+}
+
+extern "C" fn ffi_source_upsert(id: u64, desc: *const NativeSkinSourceDesc) -> u64 {
+    ffi_guard!("skin_source_upsert", 0, {
+        if desc.is_null() {
+            return 0;
+        }
+        unsafe { upsert_source_inner(id, &*desc) }
+    })
+}
+
+extern "C" fn ffi_source_destroy(id: u64) {
+    ffi_guard!("skin_source_destroy", (), {
+        if id == 0 {
+            return;
+        }
+        let mut store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+        store.sources.remove(&id);
+    })
+}
+
+extern "C" fn ffi_output_create() -> u64 {
+    ffi_guard!("skin_output_create", 0, {
+        let mut store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+        let id = store.next_output_id;
+        store.next_output_id = store.next_output_id.wrapping_add(1).max(1);
+        store.outputs.insert(id, NativeSkinOutput::new());
+        id
+    })
+}
+
+extern "C" fn ffi_output_destroy(id: u64) {
+    ffi_guard!("skin_output_destroy", (), {
+        if id == 0 {
+            return;
+        }
+        let mut store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+        store.outputs.remove(&id);
+    })
+}
+
+extern "C" fn ffi_skin_mesh_retained(job: *const NativeRetainedSkinJob) -> i32 {
+    ffi_guard!("skin_mesh_retained", 0, {
+        if job.is_null() {
+            return 0;
+        }
+        let slice = unsafe { std::slice::from_ref(&*job) };
+        if unsafe { execute_retained_batch(slice) } {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+extern "C" fn ffi_skin_batch_retained(jobs: *const NativeRetainedSkinJob, job_count: u32) -> i32 {
+    ffi_guard!("skin_batch_retained", 0, {
+        if job_count == 0 {
+            return 1;
+        }
+        if jobs.is_null() {
+            return 0;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(jobs, job_count as usize) };
+        if unsafe { execute_retained_batch(slice) } {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+extern "C" fn ffi_output_readback(
+    output_id: u64,
+    dst_positions: *mut [f32; 3],
+    dst_normals: *mut [f32; 3],
+    dst_tangents: *mut [f32; 4],
+    vertex_capacity: u32,
+    out_info: *mut NativeSkinOutputInfo,
+) -> i32 {
+    ffi_guard!("skin_output_readback", 0, {
+        if output_id == 0 {
+            return 0;
+        }
+        let store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(output) = store.outputs.get(&output_id) else {
+            return 0;
+        };
+        let vc = output.positions.len();
+        let has_normals = output.normals.len() == vc && vc > 0;
+        let has_tangents = output.tangents.len() == vc && vc > 0;
+        if !out_info.is_null() {
+            unsafe {
+                *out_info = NativeSkinOutputInfo {
+                    vertex_count: vc as u32,
+                    has_normals: u32::from(has_normals),
+                    has_tangents: u32::from(has_tangents),
+                    _pad: 0,
+                    bounds: output.bounds,
+                };
+            }
+        }
+        let cap = vertex_capacity as usize;
+        if vc > 0 {
+            if cap < vc {
+                return 0;
+            }
+            if !dst_positions.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(output.positions.as_ptr(), dst_positions, vc);
+                }
+            }
+            if has_normals && !dst_normals.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(output.normals.as_ptr(), dst_normals, vc);
+                }
+            }
+            if has_tangents && !dst_tangents.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(output.tangents.as_ptr(), dst_tangents, vc);
+                }
+            }
+        }
+        1
+    })
+}
+
+extern "C" fn ffi_reset_retained() {
+    ffi_guard!("skin_reset_retained", (), {
+        reset_retained_store();
+    })
 }
