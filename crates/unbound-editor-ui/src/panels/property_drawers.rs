@@ -2545,6 +2545,164 @@ fn extract_gradient_stops(v: &Value) -> Vec<(f32, [f32; 4])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use unbound_mcp::SharedState;
+
+    #[test]
+    fn live_drag_coalesces_into_single_undo_group_and_commits_on_release() {
+        let bridge = EditorBridge::new(Arc::new(SharedState::new()));
+        let mut drag_state: Option<LiveDragUndoState> = None;
+
+        // Control 1: pressing and releasing without changing value emits zero requests.
+        commit_coalesced_edit(
+            &mut drag_state,
+            &bridge,
+            "tf::pos::go1",
+            "Move Transform",
+            "transform_set",
+            json!({ "id": "go1", "localPosition": [0.0, 0.0, 0.0] }),
+            DragChange {
+                changed: false,
+                dragging: true,
+                stopped: false,
+            },
+            false,
+            true,
+            false,
+        );
+        commit_coalesced_edit(
+            &mut drag_state,
+            &bridge,
+            "tf::pos::go1",
+            "Move Transform",
+            "transform_set",
+            json!({ "id": "go1", "localPosition": [0.0, 0.0, 0.0] }),
+            DragChange {
+                changed: false,
+                dragging: false,
+                stopped: true,
+            },
+            false,
+            true,
+            false,
+        );
+        assert!(bridge.pop_request().is_none());
+        assert!(drag_state.is_none());
+
+        // 10 rapid drag frames -> 1 undo_begin_group + coalesced preview (no hierarchy/inspector spam).
+        for step in 1..=10 {
+            commit_coalesced_edit(
+                &mut drag_state,
+                &bridge,
+                "tf::pos::go1",
+                "Move Transform",
+                "transform_set",
+                json!({ "id": "go1", "localPosition": [step as f32, 0.0, 0.0] }),
+                DragChange {
+                    changed: true,
+                    dragging: true,
+                    stopped: false,
+                },
+                false,
+                true,
+                false,
+            );
+        }
+        assert!(drag_state.as_ref().is_some_and(|d| d.undo_group_open));
+
+        // Release on final value (even with changed=false on release frame) commits final value + 1 undo_end_group.
+        commit_coalesced_edit(
+            &mut drag_state,
+            &bridge,
+            "tf::pos::go1",
+            "Move Transform",
+            "transform_set",
+            json!({ "id": "go1", "localPosition": [10.0, 0.0, 0.0] }),
+            DragChange {
+                changed: false,
+                dragging: false,
+                stopped: true,
+            },
+            false,
+            true,
+            false,
+        );
+        assert!(drag_state.is_none());
+
+        let mut drained = Vec::new();
+        while let Some(req) = bridge.pop_request() {
+            drained.push(req);
+        }
+        let tools: Vec<&str> = drained.iter().map(|r| r.tool.as_str()).collect();
+        assert_eq!(
+            tools,
+            vec!["undo_begin_group", "transform_set", "undo_end_group"]
+        );
+        assert_eq!(drained[0].arguments["name"], "Move Transform");
+        assert_eq!(
+            drained[1].arguments["localPosition"],
+            json!([10.0, 0.0, 0.0])
+        );
+        assert!(matches!(
+            drained[1].tag,
+            RequestTag::Action {
+                refresh_hierarchy: false,
+                refresh_inspector: true,
+                ..
+            }
+        ));
+        assert_eq!(drained[2].arguments["collapse"], json!(true));
+
+        // Control 2: discrete edit (typing + Enter) commits immediately without undo_begin_group.
+        commit_coalesced_edit(
+            &mut drag_state,
+            &bridge,
+            "tf::pos::go1",
+            "Move Transform",
+            "transform_set",
+            json!({ "id": "go1", "localPosition": [25.0, 0.0, 0.0] }),
+            DragChange {
+                changed: true,
+                dragging: false,
+                stopped: false,
+            },
+            false,
+            true,
+            false,
+        );
+        let discrete = bridge.pop_request().expect("discrete commit");
+        assert_eq!(discrete.tool, "transform_set");
+        assert_eq!(discrete.arguments["localPosition"], json!([25.0, 0.0, 0.0]));
+        assert!(bridge.pop_request().is_none());
+
+        // Control 3: abandoned drag closes open undo group when pointer is released elsewhere.
+        commit_coalesced_edit(
+            &mut drag_state,
+            &bridge,
+            "tf::rot::go1",
+            "Rotate Transform",
+            "transform_set",
+            json!({ "id": "go1", "localEulerAngles": [0.0, 30.0, 0.0] }),
+            DragChange {
+                changed: true,
+                dragging: true,
+                stopped: false,
+            },
+            false,
+            true,
+            false,
+        );
+        finish_live_drag_if_pointer_up(&mut drag_state, false, &bridge);
+        assert!(drag_state.is_none());
+        let mut after_abandon = Vec::new();
+        while let Some(req) = bridge.pop_request() {
+            after_abandon.push(req.tool);
+        }
+        assert_eq!(
+            after_abandon,
+            vec!["undo_begin_group", "transform_set", "undo_end_group"]
+        );
+    }
 
     #[test]
     fn compound_value_parsers_handle_arrays_and_objects() {
