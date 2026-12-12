@@ -4148,7 +4148,7 @@ struct XcodeProjectSpec<'a> {
 // Native iOS PhysX 4.1 + NvCloth 1.1 + libtess2 + Mbed TLS Static Library Builder
 // =============================================================================
 
-const IOS_PHYSX_CACHE_VERSION: u32 = 2;
+const IOS_PHYSX_CACHE_VERSION: u32 = 3;
 
 fn collect_dirs_recursive_ios(dir: &Path, into: &mut Vec<PathBuf>) -> Result<()> {
     into.push(dir.to_path_buf());
@@ -4201,6 +4201,7 @@ struct IosPhysxSources {
     physx_sources: Vec<PathBuf>,
     nvcloth_includes: Vec<PathBuf>,
     nvcloth_sources: Vec<PathBuf>,
+    mbedtls_root: PathBuf,
     mbedtls_includes: Vec<PathBuf>,
     mbedtls_sources: Vec<PathBuf>,
     tess_includes: Vec<PathBuf>,
@@ -4278,6 +4279,7 @@ fn gather_ios_physx_sources(workspace_root: &Path) -> Result<IosPhysxSources> {
         physx_sources,
         nvcloth_includes,
         nvcloth_sources,
+        mbedtls_root: mbedtls,
         mbedtls_includes,
         mbedtls_sources,
         tess_includes,
@@ -4306,18 +4308,27 @@ fn compute_ios_physx_fingerprint(
     hasher.update(clang_version.as_bytes());
     hasher.update(b"\0");
 
-    let all_files = sources
+    let mut entries: Vec<(String, &PathBuf)> = sources
         .physx_sources
         .iter()
         .chain(sources.nvcloth_sources.iter())
         .chain(sources.mbedtls_sources.iter())
         .chain(sources.tess_sources.iter())
         .chain(sources.headers.iter())
-        .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim]);
-    for path in all_files {
+        .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim])
+        .map(|path| {
+            let rel = crate::asset_discovery::relative_source_hash_key(
+                repo_root,
+                &sources.mbedtls_root,
+                path,
+            );
+            (rel, path)
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, path) in entries {
         let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let rel = crate::asset_discovery::relative_source_hash_key(repo_root, path);
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
         hasher.update(&meta.len().to_le_bytes());
