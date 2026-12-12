@@ -183,7 +183,10 @@ def engine(label):
     project = project_at(out)
     command = [str(HEAVY), '--kind', 'engine-gpu', 'timeout', '900', cli(), 'run', '-p', str(project),
                '--no-watch', '--frames', '4000', '--size', '640x480']
-    env = {**refresh_display_env(os.environ, default_display=':0'), **environment(out)}
+    prefs_dir = out/'editor-prefs'
+    prefs_dir.mkdir(parents=True, exist_ok=True)
+    env = {**refresh_display_env(os.environ, default_display=':0'), **environment(out),
+           'UNBOUND_EDITOR_PREFS': str(prefs_dir)}
     with (out/'engine.log').open('w') as log:
         code = subprocess.run(command, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     print('engine exit', code, 'log', out/'engine.log')
