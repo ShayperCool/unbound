@@ -370,43 +370,51 @@ pub(crate) extern "C" fn rw_terrain_trees_upsert(
             &[]
         };
 
-        // Group parts by proto_index so each prototype has a contiguous slice in `sorted_parts`.
-        let max_proto = in_parts
-            .iter()
-            .map(|p| p.proto_index as usize + 1)
-            .max()
-            .unwrap_or(0);
-
-        let mut sorted_parts: Vec<PrototypePartData> = Vec::with_capacity(in_parts.len());
-        let mut proto_ranges = vec![(0u32, 0u32); max_proto];
-
-        for proto in 0..max_proto {
-            let start = sorted_parts.len() as u32;
-            for p in in_parts {
-                if p.proto_index as usize == proto {
-                    sorted_parts.push(PrototypePartData {
-                        proto_index: p.proto_index,
-                        part_index: p.part_index,
-                        flags: p.flags,
-                        lod_levels_mask: p.lod_levels_mask,
-                        lod_count: p.lod_count,
-                        lod_forced: p.lod_forced,
-                        lod_size: p.lod_size,
-                        lod_local_ref: p.lod_local_ref,
-                        root_matrix: trs_quat_scale_zero_pos(p.root_rot, p.root_scale),
-                        root_scale: p.root_scale,
-                        part_to_root: p.part_to_root,
-                        mesh_bounds_center: p.mesh_bounds_center,
-                        mesh_bounds_extents: p.mesh_bounds_extents,
-                        bb_width: p.bb_width,
-                        bb_height: p.bb_height,
-                        bb_bottom: p.bb_bottom,
-                        lod_thresholds: p.lod_thresholds,
-                    });
-                }
+        // Cap prototype indices to guard against malformed FFI payloads causing unbounded allocations.
+        const MAX_TERRAIN_TREE_PROTOTYPES: u32 = 65_536;
+        let mut max_proto = 0usize;
+        for p in in_parts {
+            if p.proto_index >= MAX_TERRAIN_TREE_PROTOTYPES {
+                return 0;
             }
-            let end = sorted_parts.len() as u32;
-            proto_ranges[proto] = (start, end);
+            max_proto = max_proto.max(p.proto_index as usize + 1);
+        }
+
+        // Convert and sort parts in O(P log P), then compute per-prototype ranges in one O(P) pass.
+        let mut sorted_parts: Vec<PrototypePartData> = Vec::with_capacity(in_parts.len());
+        for p in in_parts {
+            sorted_parts.push(PrototypePartData {
+                proto_index: p.proto_index,
+                part_index: p.part_index,
+                flags: p.flags,
+                lod_levels_mask: p.lod_levels_mask,
+                lod_count: p.lod_count,
+                lod_forced: p.lod_forced,
+                lod_size: p.lod_size,
+                lod_local_ref: p.lod_local_ref,
+                root_matrix: trs_quat_scale_zero_pos(p.root_rot, p.root_scale),
+                root_scale: p.root_scale,
+                part_to_root: p.part_to_root,
+                mesh_bounds_center: p.mesh_bounds_center,
+                mesh_bounds_extents: p.mesh_bounds_extents,
+                bb_width: p.bb_width,
+                bb_height: p.bb_height,
+                bb_bottom: p.bb_bottom,
+                lod_thresholds: p.lod_thresholds,
+            });
+        }
+        sorted_parts.sort_unstable_by_key(|p| (p.proto_index, p.part_index));
+
+        let mut proto_ranges = vec![(0u32, 0u32); max_proto];
+        let mut cursor = 0usize;
+        while cursor < sorted_parts.len() {
+            let proto = sorted_parts[cursor].proto_index as usize;
+            let start = cursor as u32;
+            while cursor < sorted_parts.len() && sorted_parts[cursor].proto_index as usize == proto
+            {
+                cursor += 1;
+            }
+            proto_ranges[proto] = (start, cursor as u32);
         }
 
         // Build compact SoA columns for all tree instances whose prototype has at least one part.
@@ -894,5 +902,49 @@ mod tests {
         assert_eq!(bbs[1].tree_index, 4);
 
         rw_terrain_trees_destroy(handle);
+    }
+
+    #[test]
+    fn terrain_trees_abi_sizes_and_malformed_proto_index_guard() {
+        assert_eq!(std::mem::size_of::<NativeTerrainTreePartDesc>(), 200);
+        assert_eq!(std::mem::size_of::<NativeTerrainTreeInstance>(), 28);
+        assert_eq!(std::mem::size_of::<NativeTerrainTreeCullParams>(), 56);
+        assert_eq!(std::mem::size_of::<NativeTerrainTreeVisibleDraw>(), 108);
+        assert_eq!(std::mem::size_of::<NativeTerrainLegacyBillboard>(), 24);
+        assert_eq!(std::mem::size_of::<NativeTerrainTreeCullCounts>(), 16);
+
+        let bad_part = NativeTerrainTreePartDesc {
+            proto_index: u32::MAX,
+            part_index: 0,
+            flags: 0,
+            lod_levels_mask: 0,
+            lod_count: 0,
+            lod_forced: -1,
+            lod_size: 0.0,
+            lod_local_ref: [0.0; 3],
+            root_rot: [0.0, 0.0, 0.0, 1.0],
+            root_scale: [1.0; 3],
+            part_to_root: identity_mat(),
+            mesh_bounds_center: [0.0; 3],
+            mesh_bounds_extents: [0.0; 3],
+            bb_width: 0.0,
+            bb_height: 0.0,
+            bb_bottom: 0.0,
+            lod_thresholds: [0.0; 8],
+        };
+        let origin = [0.0_f32; 3];
+        let size = [100.0_f32; 3];
+        assert_eq!(
+            rw_terrain_trees_upsert(
+                0,
+                origin.as_ptr(),
+                size.as_ptr(),
+                &bad_part,
+                1,
+                std::ptr::null(),
+                0
+            ),
+            0
+        );
     }
 }

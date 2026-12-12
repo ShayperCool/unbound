@@ -150,7 +150,6 @@ namespace UnityEngine
         sealed class TreeWindEntry
         {
             internal SpeedTreeWindSystem.TerrainTreeWind Wind;
-            internal readonly Dictionary<int, object> Properties = new Dictionary<int, object>(32);
         }
 
         readonly struct BillboardMeshKey : IEquatable<BillboardMeshKey>
@@ -182,6 +181,8 @@ namespace UnityEngine
         int m_NativeTreesEpoch = -1;
         readonly List<SpeedTreeWindSystem.TerrainTreeWind> m_TerrainWinds = new List<SpeedTreeWindSystem.TerrainTreeWind>();
         Dictionary<int, TreeWindEntry> m_TreeWindsByTree;
+        readonly List<Dictionary<int, object>> m_WindPropsPool = new List<Dictionary<int, object>>();
+        int m_WindPropsPoolCursor;
         readonly Dictionary<int, TreeInstanceProps> m_TreePropStates = new Dictionary<int, TreeInstanceProps>();
         readonly Dictionary<int, LegacyTree> m_LegacyStates = new Dictionary<int, LegacyTree>();
         readonly Dictionary<BillboardMeshKey, Mesh> m_BillboardMeshCache = new Dictionary<BillboardMeshKey, Mesh>();
@@ -240,6 +241,7 @@ namespace UnityEngine
             int layer = terrain.gameObject.layer;
             uint rlm = renderingLayerMask;
             var groups = FrameBuilder.GroupsOf(this, camera);
+            m_WindPropsPoolCursor = 0;
             int lastPartIdx = -1;
             ulong cachedMeshHandle = 0;
             int cachedSubmeshes = 1;
@@ -342,7 +344,21 @@ namespace UnityEngine
             return bbMesh;
         }
 
-        static void EmitTreeMeshDraws(
+        Dictionary<int, object> RentWindPropsDict()
+        {
+            int idx = m_WindPropsPoolCursor++;
+            if (idx < m_WindPropsPool.Count)
+            {
+                var d = m_WindPropsPool[idx];
+                d.Clear();
+                return d;
+            }
+            var created = new Dictionary<int, object>(32);
+            m_WindPropsPool.Add(created);
+            return created;
+        }
+
+        void EmitTreeMeshDraws(
             Material[] materials,
             Material fallbackMaterial,
             Mesh mesh,
@@ -380,8 +396,7 @@ namespace UnityEngine
                 var drawProps = properties;
                 if (windEntry != null)
                 {
-                    var windDict = windEntry.Properties;
-                    windDict.Clear();
+                    var windDict = RentWindPropsDict();
                     if (drawProps != null)
                         foreach (var kv in drawProps) windDict[kv.Key] = kv.Value;
                     bool owned = true;
@@ -431,9 +446,11 @@ namespace UnityEngine
             m_TreeInstances = Array.Empty<TreeInstance>();
             if (m_NativeTreesHandle != 0)
             {
-                RenderWorldNative.DestroyTerrainTrees(m_NativeTreesHandle);
+                if (m_NativeTreesEpoch == RenderWorldNative.ResetEpoch)
+                    RenderWorldNative.DestroyTerrainTrees(m_NativeTreesHandle);
                 m_NativeTreesHandle = 0;
             }
+            m_NativeTreesEpoch = -1;
         }
 
         struct PrototypeWindCache

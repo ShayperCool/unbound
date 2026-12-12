@@ -683,4 +683,13 @@ mod tests {
         assert_eq!((ranges[0].offset, ranges[0].count), (0, 1));
         assert_eq!((ranges[1].offset, ranges[1].count), (1, 2));
     }
+
+    #[test]
+    fn light_indexing_abi_sizes_match_csharp() {
+        assert_eq!(std::mem::size_of::<NativePreparedLight>(), 216);
+        assert_eq!(std::mem::size_of::<NativeLightObject>(), 32);
+        assert_eq!(std::mem::size_of::<NativeObjectIndexRange>(), 8);
+        assert_eq!(std::mem::size_of::<NativePreparedProbe>(), 28);
+        assert_eq!(std::mem::size_of::<NativeProbeObject>(), 24);
+    }
 }

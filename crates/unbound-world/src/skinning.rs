@@ -12,7 +12,7 @@
 //! - Chunked parallel fan-out over `unbound-jobs` above `PARALLEL_VERTEX_THRESHOLD` and
 //!   single-dispatch multi-mesh `skin_batch` to avoid thread-pool wakeup overhead on small meshes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::ffi::ffi_guard;
@@ -3006,6 +3006,7 @@ struct SkinStore {
     scratch_term_ranges: Vec<(usize, usize)>,
     scratch_bounds: Vec<NativeSkinBounds>,
     scratch_output_ids: Vec<u64>,
+    scratch_output_seen: HashSet<u64>,
     scratch_out_ptrs: Vec<*mut NativeSkinBounds>,
 }
 
@@ -3024,6 +3025,7 @@ impl SkinStore {
             scratch_term_ranges: Vec::new(),
             scratch_bounds: Vec::new(),
             scratch_output_ids: Vec::new(),
+            scratch_output_seen: HashSet::new(),
             scratch_out_ptrs: Vec::new(),
         }
     }
@@ -3037,24 +3039,12 @@ fn skin_store() -> &'static Mutex<SkinStore> {
 
 #[inline]
 fn unity_max(a: f32, b: f32) -> f32 {
-    if a > b {
-        a
-    } else if b >= a {
-        b
-    } else {
-        a
-    }
+    if a > b { a } else { b }
 }
 
 #[inline]
 fn unity_min(a: f32, b: f32) -> f32 {
-    if a < b {
-        a
-    } else if b <= a {
-        b
-    } else {
-        a
-    }
+    if a < b { a } else { b }
 }
 
 #[inline]
@@ -3331,12 +3321,165 @@ unsafe fn upsert_source_inner(id: u64, desc: &NativeSkinSourceDesc) -> u64 {
     target_id
 }
 
+fn build_retained_native_job(
+    rj: &NativeRetainedSkinJob,
+    src: &NativeSkinSource,
+    dst: &mut NativeSkinOutput,
+    term_count: usize,
+    out_bounds: *mut NativeSkinBounds,
+) -> NativeSkinJob {
+    dst.prepare_for_source(src);
+    let vc = src.positions.len();
+    let has_normals = dst.normals.len() == vc && vc > 0;
+    let has_tangents = dst.tangents.len() == vc && vc > 0;
+
+    let is_skinned = (rj.flags & SKIN_FLAG_IS_SKINNED) != 0;
+    let variable = is_skinned && src.has_variable_weights;
+    let var_len = if variable {
+        src.var_counts.len().min(src.var_offsets.len())
+    } else {
+        0
+    };
+    let mut flags = (rj.flags & !SKIN_FLAG_VARIABLE_WEIGHTS) | SKIN_FLAG_COMPUTE_BOUNDS;
+    if variable {
+        flags |= SKIN_FLAG_VARIABLE_WEIGHTS;
+    }
+
+    NativeSkinJob {
+        vertex_count: vc as u32,
+        flags,
+        max_bones: rj.max_bones,
+        bone_count: rj.bone_count,
+        src_positions: if vc > 0 {
+            src.positions.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        dst_positions: if vc > 0 {
+            dst.positions.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        },
+        src_normals: if has_normals {
+            src.normals.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        dst_normals: if has_normals {
+            dst.normals.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        },
+        src_tangents: if has_tangents {
+            src.tangents.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        dst_tangents: if has_tangents {
+            dst.tangents.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        },
+        fixed_weights: if is_skinned && !variable && src.fixed_weights.len() >= vc {
+            src.fixed_weights.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        var_counts: if var_len > 0 {
+            src.var_counts.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        var_counts_len: var_len as u32,
+        var_influences_len: if var_len > 0 {
+            src.var_influences.len() as u32
+        } else {
+            0
+        },
+        var_offsets: if var_len > 0 {
+            src.var_offsets.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        var_influences: if var_len > 0 && !src.var_influences.is_empty() {
+            src.var_influences.as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        matrices: rj.matrices,
+        normal_matrices: rj.normal_matrices,
+        fallback: rj.fallback,
+        normal_fallback: rj.normal_fallback,
+        blend_terms: std::ptr::null(),
+        blend_term_count: term_count as u32,
+        _pad: 0,
+        out_bounds,
+    }
+}
+
 unsafe fn execute_retained_batch(jobs: &[NativeRetainedSkinJob]) -> bool {
     if jobs.is_empty() {
         return true;
     }
     let mut store_guard = skin_store().lock().unwrap_or_else(|e| e.into_inner());
     let store = &mut *store_guard;
+
+    // Validate all handles and detect duplicate outputs in O(n) BEFORE capturing any output pointers.
+    store.scratch_output_seen.clear();
+    let mut duplicate_output = false;
+    for rj in jobs {
+        if !store.sources.contains_key(&rj.source_id) || !store.outputs.contains_key(&rj.output_id)
+        {
+            return false;
+        }
+        if !store.scratch_output_seen.insert(rj.output_id) {
+            duplicate_output = true;
+        }
+    }
+
+    if duplicate_output {
+        // Prepare and execute each job one at a time so reallocating a shared output for a
+        // later job can never dangle pointers cached by an earlier job.
+        for rj in jobs {
+            store.scratch_terms.clear();
+            let Some(src) = store.sources.get(&rj.source_id) else {
+                return false;
+            };
+            let Some(dst) = store.outputs.get_mut(&rj.output_id) else {
+                return false;
+            };
+            let vc = src.positions.len();
+            let has_normals = src.normals.len() == vc && vc > 0;
+            let has_tangents = src.tangents.len() == vc && vc > 0;
+            let weights_slice = if !rj.blend_weights.is_null() && rj.blend_weight_count > 0 {
+                unsafe {
+                    std::slice::from_raw_parts(rj.blend_weights, rj.blend_weight_count as usize)
+                }
+            } else {
+                &[]
+            };
+            let term_count = resolve_retained_blend_terms(
+                src,
+                weights_slice,
+                (rj.flags & SKIN_FLAG_CLAMP_BLEND_WEIGHTS) != 0,
+                has_normals,
+                has_tangents,
+                &mut store.scratch_terms,
+            );
+            let mut bounds = NativeSkinBounds::default();
+            let mut job = build_retained_native_job(rj, src, dst, term_count, &mut bounds);
+            if term_count > 0 {
+                job.blend_terms = store.scratch_terms.as_ptr();
+            }
+            unsafe { skin_mesh(&job) };
+            dst.bounds = bounds;
+            if !rj.out_bounds.is_null() {
+                unsafe { *rj.out_bounds = bounds };
+            }
+        }
+        return true;
+    }
+
     store.scratch_jobs.clear();
     store.scratch_terms.clear();
     store.scratch_term_ranges.clear();
@@ -3351,7 +3494,6 @@ unsafe fn execute_retained_batch(jobs: &[NativeRetainedSkinJob]) -> bool {
     store.scratch_output_ids.reserve(n);
     store.scratch_out_ptrs.reserve(n);
 
-    let mut duplicate_output = false;
     for (idx, rj) in jobs.iter().enumerate() {
         let Some(src) = store.sources.get(&rj.source_id) else {
             store.scratch_out_ptrs.clear();
@@ -3361,16 +3503,12 @@ unsafe fn execute_retained_batch(jobs: &[NativeRetainedSkinJob]) -> bool {
             store.scratch_out_ptrs.clear();
             return false;
         };
-        if !duplicate_output && store.scratch_output_ids.contains(&rj.output_id) {
-            duplicate_output = true;
-        }
         store.scratch_output_ids.push(rj.output_id);
         store.scratch_out_ptrs.push(rj.out_bounds);
 
-        dst.prepare_for_source(src);
         let vc = src.positions.len();
-        let has_normals = dst.normals.len() == vc && vc > 0;
-        let has_tangents = dst.tangents.len() == vc && vc > 0;
+        let has_normals = src.normals.len() == vc && vc > 0;
+        let has_tangents = src.tangents.len() == vc && vc > 0;
 
         let weights_slice = if !rj.blend_weights.is_null() && rj.blend_weight_count > 0 {
             unsafe { std::slice::from_raw_parts(rj.blend_weights, rj.blend_weight_count as usize) }
@@ -3388,87 +3526,8 @@ unsafe fn execute_retained_batch(jobs: &[NativeRetainedSkinJob]) -> bool {
         );
         store.scratch_term_ranges.push((term_start, term_count));
 
-        let is_skinned = (rj.flags & SKIN_FLAG_IS_SKINNED) != 0;
-        let variable = is_skinned && src.has_variable_weights;
-        let mut flags = (rj.flags & !SKIN_FLAG_VARIABLE_WEIGHTS) | SKIN_FLAG_COMPUTE_BOUNDS;
-        if variable {
-            flags |= SKIN_FLAG_VARIABLE_WEIGHTS;
-        }
-
-        let job = NativeSkinJob {
-            vertex_count: vc as u32,
-            flags,
-            max_bones: rj.max_bones,
-            bone_count: rj.bone_count,
-            src_positions: if vc > 0 {
-                src.positions.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            dst_positions: if vc > 0 {
-                dst.positions.as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            },
-            src_normals: if has_normals {
-                src.normals.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            dst_normals: if has_normals {
-                dst.normals.as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            },
-            src_tangents: if has_tangents {
-                src.tangents.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            dst_tangents: if has_tangents {
-                dst.tangents.as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            },
-            fixed_weights: if is_skinned && !variable && src.fixed_weights.len() >= vc {
-                src.fixed_weights.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            var_counts: if variable && !src.var_counts.is_empty() {
-                src.var_counts.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            var_counts_len: if variable {
-                src.var_counts.len() as u32
-            } else {
-                0
-            },
-            var_influences_len: if variable {
-                src.var_influences.len() as u32
-            } else {
-                0
-            },
-            var_offsets: if variable && !src.var_offsets.is_empty() {
-                src.var_offsets.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            var_influences: if variable && !src.var_influences.is_empty() {
-                src.var_influences.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            matrices: rj.matrices,
-            normal_matrices: rj.normal_matrices,
-            fallback: rj.fallback,
-            normal_fallback: rj.normal_fallback,
-            blend_terms: std::ptr::null(),
-            blend_term_count: term_count as u32,
-            _pad: 0,
-            out_bounds: unsafe { store.scratch_bounds.as_mut_ptr().add(idx) },
-        };
+        let out_bounds_ptr = unsafe { store.scratch_bounds.as_mut_ptr().add(idx) };
+        let job = build_retained_native_job(rj, src, dst, term_count, out_bounds_ptr);
         store.scratch_jobs.push(job);
     }
 
@@ -3480,13 +3539,7 @@ unsafe fn execute_retained_batch(jobs: &[NativeRetainedSkinJob]) -> bool {
         }
     }
 
-    if duplicate_output {
-        for job in &store.scratch_jobs {
-            unsafe { skin_mesh(job) };
-        }
-    } else {
-        unsafe { skin_batch(&store.scratch_jobs) };
-    }
+    unsafe { skin_batch(&store.scratch_jobs) };
 
     for idx in 0..n {
         let bounds = store.scratch_bounds[idx];
@@ -3848,4 +3901,138 @@ extern "C" fn ffi_reset_retained() {
     ffi_guard!("skin_reset_retained", (), {
         reset_retained_store();
     })
+}
+
+#[cfg(test)]
+mod retained_safety_tests {
+    use super::*;
+
+    fn identity_mat() -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+
+    #[test]
+    fn unity_min_max_match_csharp_mathf_on_nan() {
+        assert_eq!(unity_max(f32::NAN, 0.0), 0.0);
+        assert_eq!(unity_min(f32::NAN, 1.0), 1.0);
+        assert_eq!(unity_max(2.0, 1.0), 2.0);
+        assert_eq!(unity_min(0.25, 1.0), 0.25);
+    }
+
+    #[test]
+    fn retained_batch_duplicate_output_with_growing_source_and_clamped_nan_blend_weight_is_safe() {
+        let small_pos = [[1.0_f32, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let large_pos = vec![[3.0_f32, 1.0, 0.0]; 64];
+        let delta_pos = vec![[10.0_f32, 0.0, 0.0]; 64];
+        let frame_counts = [1u32];
+        let frames = [NativeSkinSourceBlendFrame {
+            weight: 100.0,
+            verts_len: delta_pos.len() as u32,
+            norms_len: 0,
+            tans_len: 0,
+            verts: delta_pos.as_ptr(),
+            norms: std::ptr::null(),
+            tans: std::ptr::null(),
+        }];
+
+        let src_small_desc = NativeSkinSourceDesc {
+            vertex_count: small_pos.len() as u32,
+            flags: 0,
+            positions: small_pos.as_ptr(),
+            normals: std::ptr::null(),
+            tangents: std::ptr::null(),
+            fixed_weights: std::ptr::null(),
+            fixed_weights_len: 0,
+            var_counts: std::ptr::null(),
+            var_counts_len: 0,
+            var_offsets: std::ptr::null(),
+            var_offsets_len: 0,
+            var_influences: std::ptr::null(),
+            var_influences_len: 0,
+            blend_shape_count: 0,
+            blend_shape_frame_counts: std::ptr::null(),
+            blend_frames: std::ptr::null(),
+            blend_frame_total: 0,
+        };
+        let src_large_desc = NativeSkinSourceDesc {
+            vertex_count: large_pos.len() as u32,
+            flags: 0,
+            positions: large_pos.as_ptr(),
+            normals: std::ptr::null(),
+            tangents: std::ptr::null(),
+            fixed_weights: std::ptr::null(),
+            fixed_weights_len: 0,
+            var_counts: std::ptr::null(),
+            var_counts_len: 0,
+            var_offsets: std::ptr::null(),
+            var_offsets_len: 0,
+            var_influences: std::ptr::null(),
+            var_influences_len: 0,
+            blend_shape_count: 1,
+            blend_shape_frame_counts: frame_counts.as_ptr(),
+            blend_frames: frames.as_ptr(),
+            blend_frame_total: 1,
+        };
+
+        let src_small = ffi_source_upsert(0, &src_small_desc);
+        let src_large = ffi_source_upsert(0, &src_large_desc);
+        let out_id = ffi_output_create();
+        assert_ne!(src_small, 0);
+        assert_ne!(src_large, 0);
+        assert_ne!(out_id, 0);
+
+        let fallback = identity_mat();
+        let nan_weight = [f32::NAN];
+        let mut b0 = NativeSkinBounds::default();
+        let mut b1 = NativeSkinBounds::default();
+
+        // Two jobs sharing the exact same `output_id` where job 1 grows the output buffer
+        // beyond job 0's capacity, AND passes a clamped NaN blend weight.
+        let batch = [
+            NativeRetainedSkinJob {
+                source_id: src_small,
+                output_id: out_id,
+                flags: SKIN_FLAG_SAME_NORMAL_MAT,
+                max_bones: 4,
+                bone_count: 0,
+                blend_weight_count: 0,
+                matrices: std::ptr::null(),
+                normal_matrices: std::ptr::null(),
+                fallback,
+                normal_fallback: fallback,
+                blend_weights: std::ptr::null(),
+                out_bounds: &mut b0,
+            },
+            NativeRetainedSkinJob {
+                source_id: src_large,
+                output_id: out_id,
+                flags: SKIN_FLAG_SAME_NORMAL_MAT | SKIN_FLAG_CLAMP_BLEND_WEIGHTS,
+                max_bones: 4,
+                bone_count: 0,
+                blend_weight_count: 1,
+                matrices: std::ptr::null(),
+                normal_matrices: std::ptr::null(),
+                fallback,
+                normal_fallback: fallback,
+                blend_weights: nan_weight.as_ptr(),
+                out_bounds: &mut b1,
+            },
+        ];
+
+        assert_eq!(ffi_skin_batch_retained(batch.as_ptr(), 2), 1);
+        assert!((b0.min[0] - 1.0).abs() < 1e-5);
+        assert!((b0.max[0] - 2.0).abs() < 1e-5);
+        // Clamped NaN blend weight must yield finite base positions [3, 1, 0], NOT NaN!
+        assert!((b1.min[0] - 3.0).abs() < 1e-5);
+        assert!((b1.max[0] - 3.0).abs() < 1e-5);
+
+        ffi_output_destroy(out_id);
+        ffi_source_destroy(src_small);
+        ffi_source_destroy(src_large);
+    }
 }

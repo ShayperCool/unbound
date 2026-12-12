@@ -202,7 +202,6 @@ namespace Unbound.Runtime
 
     /// <summary>
     /// Managed bridge to native SIMD + parallel skinning kernels in <c>crates/unbound-world</c>.
-    /// Falls back transparently to the managed implementation when no native table is installed.
     /// </summary>
     internal static unsafe class SkinningNative
     {
@@ -219,8 +218,7 @@ namespace Unbound.Runtime
 
         internal static long RetainedResetEpoch => System.Threading.Volatile.Read(ref s_RetainedResetEpoch);
 
-        // Internal test toggles for differential native vs single-thread checks.
-        internal static bool ForceManagedFallback;
+        // Internal test toggle for differential parallel vs single-thread checks.
         internal static bool ForceSingleThread;
 
         [ThreadStatic] static ManagedBlendShapeTerm[] t_ManagedTerms;
@@ -230,7 +228,7 @@ namespace Unbound.Runtime
         [ThreadStatic] static NativeSkinSourceBlendFrame[] t_BlendFrames;
 
         internal static bool HasNative => s_Api != null;
-        internal static bool Enabled => s_Api != null && !ForceManagedFallback;
+        internal static bool Enabled => s_Api != null;
         internal static bool HasBatch => Enabled && s_Api->SkinBatch != null;
         internal static bool HasRetained =>
             Enabled

@@ -1581,8 +1581,6 @@ namespace Unbound.Runtime
         static readonly Dictionary<IntPtr, CullingData> s_Results = new Dictionary<IntPtr, CullingData>();
         static int s_Next;
 
-        static readonly List<LightImportance.Candidate> s_IndexCandidates = new List<LightImportance.Candidate>();
-        static readonly Dictionary<uint, (int Offset, int Count)> s_InstancedLightRanges = new Dictionary<uint, (int, int)>();
         static readonly Dictionary<uint, int> s_InstancedLightObjectSlot = new Dictionary<uint, int>();
         static int[] s_CombinedIndices = Array.Empty<int>();
         static NativePreparedLight[] s_NativeLights = new NativePreparedLight[64];
@@ -1659,74 +1657,11 @@ namespace Unbound.Runtime
             data.LightInLightmap.Clear();
             data.RendererLightRanges.Clear();
             data.QueuedLightRanges.Clear();
-            int visibleCount = data.Visible.Count;
             var prepared = EnsurePreparedLights(data, out bool hasSubtractiveLight);
             bool hasLights = prepared.Length > 0;
-            if (RenderWorldNative.HasLightIndexing)
-            {
-                EnsureLightIndicesNative(data, prepared, hasLights, hasSubtractiveLight);
-                data.LightIndicesBuilt = true;
-                return;
-            }
-            var candidates = s_IndexCandidates;
-            for (int rIdx = 0; rIdx < visibleCount; rIdx++)
-            {
-                var r = data.Visible[rIdx];
-                if (!r || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
-                int offset = data.LightIndices.Count;
-                if (hasLights)
-                {
-                    if (hasSubtractiveLight && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE)
-                        Stubs.Ignored("CullingResults.lightIndexCount(subtractive lightmap)", "is unmeasured for lightmapped renderers under Subtractive mixed lighting");
-                    var bounds = r.BoundsFast;
-                    FrameBuilder.CollectLightCandidatesPrepared(prepared, in bounds, r.m_GameObject.m_Layer, lightmapped: false, candidates);
-                    for (int i = 0; i < candidates.Count; i++)
-                    {
-                        int rawIdx = candidates[i].Index;
-                        int mapped = data.MapLightIndex(rawIdx);
-                        if (mapped >= 0)
-                        {
-                            data.LightIndices.Add(mapped);
-                            if (hasSubtractiveLight) data.LightInLightmap.Add(FrameBuilder.InLightmap(data.Lights[rawIdx].light) ? (byte)1 : (byte)0);
-                        }
-                    }
-                }
-                data.RendererLightRanges[r] = (offset, data.LightIndices.Count - offset);
-            }
-            int queuedCount = data.QueuedVisible.Count;
-            s_InstancedLightRanges.Clear();
-            for (int qIdx = 0; qIdx < queuedCount; qIdx++)
-            {
-                var q = data.QueuedVisible[qIdx];
-                if (q.Lighting.Cast == ShadowCastingMode.ShadowsOnly) continue;
-                uint instCall = q.Setup?.MeshInstanceCall ?? 0;
-                if (instCall != 0 && s_InstancedLightRanges.TryGetValue(instCall, out var shared))
-                {
-                    data.QueuedLightRanges[qIdx] = shared;
-                    continue;
-                }
-                int offset = data.LightIndices.Count;
-                if (hasLights)
-                {
-                    var bounds = q.WorldBounds ?? FrameBuilder.WorldBounds(q.Mesh.bounds, q.Matrix);
-                    FrameBuilder.CollectLightCandidatesPrepared(prepared, in bounds, q.Layer, lightmapped: false, candidates);
-                    for (int i = 0; i < candidates.Count; i++)
-                    {
-                        int rawIdx = candidates[i].Index;
-                        int mapped = data.MapLightIndex(rawIdx);
-                        if (mapped >= 0)
-                        {
-                            data.LightIndices.Add(mapped);
-                            if (hasSubtractiveLight) data.LightInLightmap.Add(FrameBuilder.InLightmap(data.Lights[rawIdx].light) ? (byte)1 : (byte)0);
-                        }
-                    }
-                }
-                var range = (offset, data.LightIndices.Count - offset);
-                data.QueuedLightRanges[qIdx] = range;
-                if (instCall != 0) s_InstancedLightRanges[instCall] = range;
-            }
-            s_InstancedLightRanges.Clear();
-            candidates.Clear();
+            if (!RenderWorldNative.HasLightIndexing)
+                throw new InvalidOperationException("Unbound: native light indexing is not available.");
+            EnsureLightIndicesNative(data, prepared, hasLights, hasSubtractiveLight);
             data.LightIndicesBuilt = true;
         }
 
@@ -1903,28 +1838,9 @@ namespace Unbound.Runtime
             int probeCount = data.Probes.IsCreated ? data.Probes.Length : 0;
             if (probeCount > 0)
             {
-                if (RenderWorldNative.HasLightIndexing)
-                {
-                    EnsureProbeIndicesNative(data, probeCount);
-                    data.ProbeIndicesBuilt = true;
-                    return;
-                }
-                int visibleCount = data.Visible.Count;
-                for (int rIdx = 0; rIdx < visibleCount; rIdx++)
-                {
-                    var r = data.Visible[rIdx];
-                    if (!r || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly || r.reflectionProbeUsage == ReflectionProbeUsage.Off) continue;
-                    var probeBounds = r.probeAnchor is { } anchor && anchor
-                        ? new Bounds(anchor.position, Vector3.zero)
-                        : r.bounds;
-                    for (int i = 0; i < probeCount; i++)
-                    {
-                        int mapped = data.MapProbeIndex(i);
-                        if (mapped < 0) continue;
-                        if (ReflectionProbe.Touches(data.Probes[i].bounds, probeBounds))
-                            data.ProbeIndices.Add(mapped);
-                    }
-                }
+                if (!RenderWorldNative.HasLightIndexing)
+                    throw new InvalidOperationException("Unbound: native reflection probe indexing is not available.");
+                EnsureProbeIndicesNative(data, probeCount);
             }
             data.ProbeIndicesBuilt = true;
         }
@@ -2584,8 +2500,8 @@ namespace Unbound.Runtime
             s_LocalLights.Clear();
             s_Probes.Clear();
             s_AnchoredProbes.Clear();
-            s_IndexCandidates.Clear();
-            s_InstancedLightRanges.Clear();
+            s_InstancedLightObjectSlot.Clear();
+            Array.Clear(s_NativeLightRenderers, 0, s_NativeLightRenderers.Length);
         }
     }
 

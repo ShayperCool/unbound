@@ -403,5 +403,79 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(shader);
             }
         }
+
+        [Fact]
+        public void MultiSubmeshSpeedTreeDoesNotClobberWindPropertiesAcrossSubmeshes()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var shader = Shader.Create("Tests/TerrainMultiSubmeshWind", 2000);
+            var matWind = new Material(shader);
+            matWind.SetFloat("_WindQuality", 4f);
+            var matNoWind = new Material(shader);
+            matNoWind.SetFloat("_WindQuality", 0f);
+            var mesh = new Mesh
+            {
+                vertices = new[] { new Vector3(-1f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 4f, 0f) },
+                subMeshCount = 2,
+            };
+            mesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+            mesh.SetTriangles(new[] { 0, 1, 2 }, 1);
+            mesh.RecalculateBounds();
+            var asset = new SpeedTreeWindAsset(MakeConfig8());
+
+            var prefab = new GameObject("MultiSubmeshTreePrefab") { IsPersistentAsset = true };
+            prefab.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var mr = prefab.AddComponent<MeshRenderer>();
+            mr.sharedMaterials = new[] { matWind, matNoWind };
+            prefab.AddComponent<Tree>().windAsset = asset;
+
+            var data = new TerrainData
+            {
+                heightmapResolution = 33,
+                size = new Vector3(100f, 10f, 100f),
+                treePrototypes = new[] { new TreePrototype { prefab = prefab } },
+                treeInstances = new[]
+                {
+                    new TreeInstance
+                    {
+                        position = new Vector3(0.5f, 0f, 0.5f),
+                        widthScale = 1f,
+                        heightScale = 1f,
+                        rotation = 0f,
+                        color = Color.white,
+                        lightmapColor = Color.white,
+                        prototypeIndex = 0,
+                    },
+                },
+            };
+            var terrainGo = Terrain.CreateTerrainGameObject(data);
+            var terrain = terrainGo.GetComponent<Terrain>();
+            var camGo = new GameObject("MultiSubmeshCam");
+            var cam = camGo.AddComponent<Camera>();
+            camGo.transform.position = new Vector3(50f, 2f, 40f);
+            try
+            {
+                var tr = terrain.Renderer;
+                var draws = new List<FrameBuilder.DrawItem>();
+                var ctx = new FrameBuilder.CameraContext { Camera = cam, Position = cam.transform.position, Forward = cam.transform.forward };
+                tr.CollectTrees(terrain, data, ctx, draws);
+                Assert.Equal(2, draws.Count);
+                Assert.NotNull(draws[0].Properties);
+                Assert.NotEmpty(draws[0].Properties);
+                Assert.Null(draws[1].Properties);
+            }
+            finally
+            {
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(terrainGo);
+                Object.DestroyImmediate(data);
+                Object.DestroyImmediate(prefab);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(asset);
+                Object.DestroyImmediate(matWind);
+                Object.DestroyImmediate(matNoWind);
+                Object.DestroyImmediate(shader);
+            }
+        }
     }
 }

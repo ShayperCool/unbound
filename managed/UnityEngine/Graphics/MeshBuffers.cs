@@ -76,9 +76,14 @@ namespace UnityEngine
             }
             switch (attr)
             {
-                case VertexAttribute.Position: return m_Layout != null ? LayoutHas(attr) : m_HasPositionChannel || m_Vertices.Length > 0;
-                case VertexAttribute.Normal: return m_Normals != null;
-                case VertexAttribute.Tangent: return m_Tangents != null;
+                case VertexAttribute.Position:
+                    return m_Layout != null
+                        ? LayoutHas(attr)
+                        : m_HasPositionChannel || m_Vertices.Length > 0 || (m_NativeSkinReadbackPending && m_NativeSkinVertexCount > 0);
+                case VertexAttribute.Normal:
+                    return m_NativeSkinReadbackPending ? m_NativeSkinHasNormals : m_Normals != null;
+                case VertexAttribute.Tangent:
+                    return m_NativeSkinReadbackPending ? m_NativeSkinHasTangents : m_Tangents != null;
                 case VertexAttribute.Color: return m_Colors != null;
                 case VertexAttribute.BlendWeight:
                     if (m_Layout == null && m_RuntimeSkinLayout == SkinWeights.OneBone) return false;
