@@ -37,7 +37,7 @@ claim of parity. Keep the IDs when adding evidence or splitting a row.
 | ID | Entry | State and next acceptance check |
 |---|---|---|
 | EW18 | File / Build Profiles, Build And Run | Partial. Edit the global scene list and five target groups. Launch Android APK/AAB and macOS-hosted iOS builds through the CLI. Build options are session-only. Verify packaged artifacts on configured hosts. Named profile assets, per-profile scene overrides, active-target switching, device install and launch require separate checks. |
-| EW19 | Edit / Project Settings | Partial Tags and Layers, Physics, Physics 2D, Quality, Graphics, Player, Time, Audio, Editor and Script Execution Order. Also covers existing Input axes, Memory, Navigation areas, VFX and part of Version Control. Verify script order readback. Add remaining fields, Package Manager, Preset Manager, Scene Templates, Services, Text, XR and installed providers where available. |
+| EW19 | Edit / Project Settings | Partial Tags and Layers, Physics, Physics 2D, Quality, Graphics, Player, Time, Audio, Editor and Script Execution Order. Also covers existing Input axes, Memory, Navigation areas, VFX and part of Version Control. Runtime behaviour order supports path search and numeric edits. Drag reordering remains open. Add remaining fields, Package Manager, Preset Manager, Scene Templates, Services, Text, XR and installed providers where available. |
 | EW20 | Edit / Preferences, Shortcuts | Theme only. Add editor, external tool and navigation preferences. Verify shortcut conflicts, profiles, saving and restoring. |
 | EW21 | File / New Scene, Save As Scene Template, Assets / Import Package, Export Package | Open dialogs and previews. Check cancellation and project writes. |
 | EW22 | Inspector and asset-specific windows | Partial object picker and component menu. Verify importer tabs, preview, material, texture, model, avatar, curve, gradient, color, preset and layer pickers. |
@@ -65,5 +65,15 @@ A separate two-scene Unity 6000.0.71f1 project was reopened in Unbound after cha
 order and inclusion, all five define groups, Android version code, iOS deployment version,
 Audio volume, rational timestep, editor reload flags and a memory allocator size. A controller
 round trip checked a state move, a Float default and a transition between two new states on
-the second layer. These checks establish persistence in Unbound. They do not establish full
-Unity interchange or an installed mobile toolchain.
+the second layer. A separate script order check changed a runtime behaviour from -45 to -176 and read it
+back after restarting. The [Unity 6 manual](https://docs.unity3d.com/6000.0/Documentation/Manual/class-MonoManager.html)
+describes integer editing and relative order. The shared command reads and writes via
+[GetExecutionOrder](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/MonoImporter.GetExecutionOrder.html)
+and [SetExecutionOrder](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/MonoImporter.SetExecutionOrder.html).
+The Edit MCP test also checks rejection of editor-only scripts and out-of-range input.
+
+Two independent copies opened in Unity 6000.0.71f1 reported the same saved values before
+both processes crashed during shutdown. Readback covered script order, the two enabled
+scenes in order, a Float parameter, controller layer count, Audio volume, Android version
+code, iOS deployment version, all five define groups and editor reload options. This is
+limited readback evidence. Clean shutdown and mobile packaging remain unverified.
