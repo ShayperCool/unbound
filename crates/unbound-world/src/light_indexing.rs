@@ -66,11 +66,11 @@ pub struct NativeProbeObject {
 }
 
 #[derive(Clone, Copy)]
-struct LightCandidate {
-    mapped_index: i32,
-    in_lightmap: u8,
-    importance: f32,
-    order: u32,
+pub(crate) struct LightCandidate {
+    pub(crate) mapped_index: i32,
+    pub(crate) in_lightmap: u8,
+    pub(crate) importance: f32,
+    pub(crate) order: u32,
 }
 
 struct LightIndexScratch {
@@ -126,7 +126,7 @@ fn inside_prepared(c: [f32; 3], e: [f32; 3], n: [f32; 3], a: [f32; 3], d: f32) -
 }
 
 #[inline(always)]
-fn reaches_prepared(light: &NativePreparedLight, c: [f32; 3], e: [f32; 3]) -> bool {
+pub(crate) fn reaches_prepared(light: &NativePreparedLight, c: [f32; 3], e: [f32; 3]) -> bool {
     if light.light_type == LIGHT_TYPE_DIRECTIONAL {
         return true;
     }
@@ -176,7 +176,7 @@ fn reaches_prepared(light: &NativePreparedLight, c: [f32; 3], e: [f32; 3]) -> bo
 }
 
 #[inline(always)]
-fn importance_prepared(light: &NativePreparedLight, c: [f32; 3]) -> f32 {
+pub(crate) fn importance_prepared(light: &NativePreparedLight, c: [f32; 3]) -> f32 {
     if light.light_type == LIGHT_TYPE_DIRECTIONAL {
         return light.directional_importance;
     }
@@ -189,7 +189,7 @@ fn importance_prepared(light: &NativePreparedLight, c: [f32; 3]) -> f32 {
 
 /// Exact match to C# `float.CompareTo`: `NaN < any non-NaN`, `-0.0 == +0.0`.
 #[inline(always)]
-fn cmp_f32_csharp(a: f32, b: f32) -> Ordering {
+pub(crate) fn cmp_f32_csharp(a: f32, b: f32) -> Ordering {
     if a < b {
         Ordering::Less
     } else if a > b {
@@ -219,7 +219,7 @@ fn compare_candidates(a: &LightCandidate, b: &LightCandidate) -> Ordering {
 }
 
 #[inline]
-fn sort_candidates(candidates: &mut [LightCandidate]) {
+pub(crate) fn sort_candidates(candidates: &mut [LightCandidate]) {
     let n = candidates.len();
     if n <= 1 {
         return;

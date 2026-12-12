@@ -3,7 +3,8 @@
 
 use crate::bvh::{BVH_THRESHOLD, RendererBvh};
 use crate::hierarchy::{
-    self, HIERARCHY_FLAG_HAS_RENDER_LINK, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
+    self, HIERARCHY_FLAG_HAS_RENDER_LINK, HIERARCHY_FLAG_RELEASED, NODE_FLAG_ALIVE,
+    NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
 };
 use crate::math;
 use std::ptr;
@@ -72,6 +73,223 @@ pub struct NativeLodParams {
     pub _pad: i32,
 }
 
+/// Active `SortingGroup` descriptor synced into `RenderWorld::sorting_groups`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSortingGroupDesc {
+    pub transform_header: *mut TransformHierarchyHeader,
+    pub instance_id: i32,
+    pub sorting_layer_id: i32,
+    pub sorting_layer_value: i32,
+    pub sorting_order: i32,
+    pub parent_group_slot: i32,
+    pub transform_slot: u32,
+    pub fallback_pos: [f32; 3],
+    pub sort_at_root: u8,
+    pub enabled: u8,
+    pub _pad: [u8; 2],
+}
+
+impl Default for NativeSortingGroupDesc {
+    fn default() -> Self {
+        Self {
+            transform_header: ptr::null_mut(),
+            instance_id: 0,
+            sorting_layer_id: 0,
+            sorting_layer_value: 0,
+            sorting_order: 0,
+            parent_group_slot: -1,
+            transform_slot: 0,
+            fallback_pos: [0.0; 3],
+            sort_at_root: 0,
+            enabled: 0,
+            _pad: [0; 2],
+        }
+    }
+}
+
+/// One resolved sorting-group level in a draw's outermost-first sort chain (matches
+/// `FrameBuilder.SortLevel`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeSortLevel {
+    pub id: i32,
+    pub sorting_layer: i32,
+    pub sorting_order: i32,
+    pub distance: f32,
+}
+
+/// Dense table of active `SortingGroup`s with zero-allocation per-pass chain evaluation.
+#[derive(Default)]
+pub struct SortingGroupTable {
+    pub groups: Vec<NativeSortingGroupDesc>,
+    pub distances: Vec<f32>,
+    pub level_ranges: Vec<(u32, u16)>,
+    pub levels: Vec<NativeSortLevel>,
+    pub outermost_layer_values: Vec<i32>,
+    chain_scratch: Vec<NativeSortLevel>,
+}
+
+// SAFETY: lives inside `RenderWorld` behind its global `Mutex`.
+unsafe impl Send for SortingGroupTable {}
+
+impl SortingGroupTable {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.groups.clear();
+        self.distances.clear();
+        self.level_ranges.clear();
+        self.levels.clear();
+        self.outermost_layer_values.clear();
+        self.chain_scratch.clear();
+    }
+
+    pub fn sync(&mut self, groups: &[NativeSortingGroupDesc]) {
+        self.groups.clear();
+        self.groups.extend_from_slice(groups);
+        for g in &self.groups {
+            mark_header_has_render_link(g.transform_header);
+        }
+        self.distances.resize(self.groups.len(), 0.0);
+        self.level_ranges.resize(self.groups.len(), (0, 0));
+        self.outermost_layer_values.resize(self.groups.len(), 0);
+        self.levels.clear();
+    }
+
+    pub fn scrub_transform_header(&mut self, header: *mut TransformHierarchyHeader) {
+        for g in &mut self.groups {
+            if g.transform_header == header {
+                g.transform_header = ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn scrub_all_transform_headers(&mut self) {
+        for g in &mut self.groups {
+            g.transform_header = ptr::null_mut();
+        }
+    }
+
+    /// Evaluates world positions and distances for all active sorting groups and builds their
+    /// outermost-first `NativeSortLevel` chains once per camera pass (zero allocations).
+    pub fn prepare_for_camera(
+        &mut self,
+        cam_pos: [f32; 3],
+        cam_axis: [f32; 3],
+        axis_mode: u8,
+        transform_measured: bool,
+    ) {
+        let count = self.groups.len();
+        self.levels.clear();
+        if count == 0 {
+            return;
+        }
+        self.distances.resize(count, 0.0);
+        self.level_ranges.resize(count, (0, 0));
+        self.outermost_layer_values.resize(count, 0);
+
+        for i in 0..count {
+            let g = self.groups[i];
+            if g.enabled == 0 {
+                self.distances[i] = 0.0;
+                continue;
+            }
+            let pos = if !g.transform_header.is_null() {
+                // SAFETY: `transform_header` is scrubbed before destruction.
+                unsafe {
+                    let h = &mut *g.transform_header;
+                    if (h.flags & HIERARCHY_FLAG_RELEASED) == 0 && g.transform_slot < h.count {
+                        let ts = g.transform_slot as usize;
+                        let nf = *h.node_flags.add(ts);
+                        if (nf & NODE_FLAG_ALIVE) != 0 {
+                            if (nf & NODE_FLAG_WORLD_DIRTY) != 0 {
+                                hierarchy::ensure_world(h, g.transform_slot, transform_measured);
+                            }
+                            let m = *h.local_to_world.add(ts);
+                            [m[12], m[13], m[14]]
+                        } else {
+                            g.fallback_pos
+                        }
+                    } else {
+                        g.fallback_pos
+                    }
+                }
+            } else {
+                g.fallback_pos
+            };
+            let dx = pos[0] - cam_pos[0];
+            let dy = pos[1] - cam_pos[1];
+            let dz = pos[2] - cam_pos[2];
+            self.distances[i] = if axis_mode != 0 {
+                dx * cam_axis[0] + dy * cam_axis[1] + dz * cam_axis[2]
+            } else {
+                dx * dx + dy * dy + dz * dz
+            };
+        }
+
+        // Build outermost-first chains (stopping at `sort_at_root` or root, guarded against cycles).
+        for i in 0..count {
+            self.chain_scratch.clear();
+            let mut cur = i as i32;
+            let mut hops = 0usize;
+            while cur >= 0 && (cur as usize) < count && hops < 64 {
+                let idx = cur as usize;
+                let g = self.groups[idx];
+                if g.enabled != 0 {
+                    self.chain_scratch.push(NativeSortLevel {
+                        id: g.instance_id,
+                        sorting_layer: g.sorting_layer_value,
+                        sorting_order: g.sorting_order,
+                        distance: self.distances[idx],
+                    });
+                    if g.sort_at_root != 0 {
+                        break;
+                    }
+                }
+                cur = g.parent_group_slot;
+                hops += 1;
+            }
+            if self.chain_scratch.is_empty() {
+                self.level_ranges[i] = (0, 0);
+                self.outermost_layer_values[i] = self.groups[i].sorting_layer_value;
+            } else {
+                let start = self.levels.len() as u32;
+                let len = self.chain_scratch.len().min(u16::MAX as usize) as u16;
+                // Reverse to outermost-first order matching `FrameBuilder.GroupsOf`.
+                for lvl in self.chain_scratch.iter().rev() {
+                    self.levels.push(*lvl);
+                }
+                self.level_ranges[i] = (start, len);
+                self.outermost_layer_values[i] = self.levels[start as usize].sorting_layer;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn level_range(&self, group_slot: i32) -> (u32, u16) {
+        if group_slot >= 0 && (group_slot as usize) < self.level_ranges.len() {
+            self.level_ranges[group_slot as usize]
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline]
+    pub fn outermost_layer_value(&self, group_slot: i32, fallback_layer: i32) -> i32 {
+        if group_slot >= 0 && (group_slot as usize) < self.outermost_layer_values.len() {
+            let (_, len) = self.level_ranges[group_slot as usize];
+            if len > 0 {
+                return self.outermost_layer_values[group_slot as usize];
+            }
+        }
+        fallback_layer
+    }
+}
+
 /// Order-preserving tombstoned dense SoA renderer table mirroring `RenderRegistry.Renderers` 1:1.
 #[derive(Default)]
 pub struct RendererTable {
@@ -81,6 +299,9 @@ pub struct RendererTable {
     pub shadow_modes: Vec<u8>,
     pub rendering_layer_masks: Vec<u32>,
     pub sorting_layer_values: Vec<i16>,
+    pub sorting_orders: Vec<i32>,
+    pub renderer_priorities: Vec<i32>,
+    pub sorting_group_slots: Vec<i32>,
     pub lod_group_slots: Vec<i32>,
     pub lod_level_masks: Vec<u32>,
     pub rendered_frames: Vec<i32>,
@@ -156,12 +377,16 @@ pub struct LodGroupTable {
 
 unsafe impl Send for LodGroupTable {}
 
-/// Global native `RenderWorld` holding renderer, LOD, and per-pass draw tables.
+/// Global native `RenderWorld` holding renderer, LOD, sorting-group, and per-pass draw tables.
 #[derive(Default)]
 pub struct RenderWorld {
     pub renderers: RendererTable,
     pub lod_groups: LodGroupTable,
+    pub sorting_groups: SortingGroupTable,
     pub draw_tables: Vec<crate::draw_table::DrawTable>,
+    pub draw_string_ids: crate::draw_table::NativeDrawStringIds,
+    pub per_object_lights: crate::draw_table::PerObjectLightStore,
+    pub builtin_lights: crate::draw_table::BuiltinLightStore,
 }
 
 impl RenderWorld {
@@ -227,6 +452,7 @@ pub fn scrub_transform_header(header: *mut TransformHierarchyHeader) {
             *h = ptr::null_mut();
         }
     }
+    rw.sorting_groups.scrub_transform_header(header);
     for dt in &mut rw.draw_tables {
         dt.scrub_transform_header(header);
     }
@@ -259,6 +485,7 @@ pub fn scrub_all_transform_headers() {
     for h in rw.lod_groups.transform_headers.iter_mut() {
         *h = ptr::null_mut();
     }
+    rw.sorting_groups.scrub_all_transform_headers();
     rw.clear_all_draw_tables();
 }
 
@@ -275,6 +502,9 @@ impl RendererTable {
         self.shadow_modes.clear();
         self.rendering_layer_masks.clear();
         self.sorting_layer_values.clear();
+        self.sorting_orders.clear();
+        self.renderer_priorities.clear();
+        self.sorting_group_slots.clear();
         self.lod_group_slots.clear();
         self.lod_level_masks.clear();
         self.rendered_frames.clear();
@@ -331,6 +561,9 @@ impl RendererTable {
         self.shadow_modes.push(shadow_mode & 3);
         self.rendering_layer_masks.push(rendering_layer_mask);
         self.sorting_layer_values.push(sorting_layer_value);
+        self.sorting_orders.push(0);
+        self.renderer_priorities.push(0);
+        self.sorting_group_slots.push(-1);
         self.lod_group_slots.push(lod_group_slot);
         self.lod_level_masks.push(lod_level_mask);
         self.rendered_frames.push(rendered_frame);
@@ -385,6 +618,9 @@ impl RendererTable {
                 self.shadow_modes[to] = self.shadow_modes[i];
                 self.rendering_layer_masks[to] = self.rendering_layer_masks[i];
                 self.sorting_layer_values[to] = self.sorting_layer_values[i];
+                self.sorting_orders[to] = self.sorting_orders[i];
+                self.renderer_priorities[to] = self.renderer_priorities[i];
+                self.sorting_group_slots[to] = self.sorting_group_slots[i];
                 self.lod_group_slots[to] = self.lod_group_slots[i];
                 self.lod_level_masks[to] = self.lod_level_masks[i];
                 self.rendered_frames[to] = self.rendered_frames[i];
@@ -411,6 +647,9 @@ impl RendererTable {
         self.shadow_modes.truncate(to);
         self.rendering_layer_masks.truncate(to);
         self.sorting_layer_values.truncate(to);
+        self.sorting_orders.truncate(to);
+        self.renderer_priorities.truncate(to);
+        self.sorting_group_slots.truncate(to);
         self.lod_group_slots.truncate(to);
         self.lod_level_masks.truncate(to);
         self.rendered_frames.truncate(to);
@@ -590,6 +829,33 @@ impl RendererTable {
         self.sorting_layer_values[s] = sorting_layer_value;
         self.lod_group_slots[s] = lod_group_slot;
         self.lod_level_masks[s] = lod_level_mask;
+    }
+
+    /// Updates a renderer's sorting order, renderer priority, and enclosing sorting-group slot.
+    pub fn set_sorting(
+        &mut self,
+        slot: u32,
+        sorting_order: i32,
+        renderer_priority: i32,
+        sorting_group_slot: i32,
+    ) {
+        let s = slot as usize;
+        if s >= self.flags.len() || (self.flags[s] & RENDERER_FLAG_ALIVE) == 0 {
+            return;
+        }
+        self.sorting_orders[s] = sorting_order;
+        self.renderer_priorities[s] = renderer_priority;
+        self.sorting_group_slots[s] = sorting_group_slot;
+    }
+
+    /// Bulk-updates enclosing sorting-group slots for all live renderers (zero allocations).
+    pub fn set_sorting_group_slots(&mut self, slots: &[i32]) {
+        let n = self.sorting_group_slots.len();
+        let copy = n.min(slots.len());
+        self.sorting_group_slots[..copy].copy_from_slice(&slots[..copy]);
+        if copy < n {
+            self.sorting_group_slots[copy..n].fill(-1);
+        }
     }
 
     /// Mirrors managed `m_IsVisible` and `m_RenderedFrame` into native state.

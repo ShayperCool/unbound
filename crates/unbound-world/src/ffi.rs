@@ -6,8 +6,8 @@ use crate::culling::{
     SrpCullParams,
 };
 use crate::draw_table::{
-    self, NativeDrawEntry, NativeShadowEmitParams, NativeShadowEmitResult, NativeSortKey,
-    NativeVisibleEmitParams,
+    self, NativeBuiltinLight, NativeDrawEntry, NativeDrawStringIds, NativeShadowEmitParams,
+    NativeShadowEmitResult, NativeSlotLighting, NativeSortKey, NativeVisibleEmitParams,
 };
 use crate::hierarchy::{self, TransformHierarchyHeader};
 use crate::light_indexing::{
@@ -16,7 +16,7 @@ use crate::light_indexing::{
 };
 use crate::math;
 use crate::particles::{self, ParticleApi};
-use crate::render_world;
+use crate::render_world::{self, NativeSortLevel, NativeSortingGroupDesc};
 use crate::skinning::{self, SkinningApi};
 use crate::terrain_trees::{
     self, NativeTerrainLegacyBillboard, NativeTerrainTreeCullCounts, NativeTerrainTreeCullParams,
@@ -28,7 +28,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 6;
+pub const RENDER_WORLD_API_VERSION: u32 = 7;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -192,7 +192,7 @@ pub struct RenderWorldApi {
         extern "C" fn(*const f32, *const f32, *const f32, i32, *mut f32, *mut f32),
     pub reset_all: extern "C" fn(),
 
-    // Version 4: Multi-table native SoA 3D draw tables (shadow + non-shadow visible passes).
+    // Version 4..7: Multi-table native SoA 3D & Built-in RP draw tables with direct submission.
     pub draw_table_reset: extern "C" fn(u32, u32),
     pub draw_table_update_material_handle: extern "C" fn(u32, u32, u64),
     pub draw_table_set_slot: extern "C" fn(
@@ -205,11 +205,13 @@ pub struct RenderWorldApi {
         i32,
         *const NativeDrawEntry,
         u32,
+        *const NativeSlotLighting,
         i32,
         i32,
         i32,
         i32,
         u32,
+        f32,
         *mut i64,
     ),
     pub draw_table_cull_and_emit_shadow_split: extern "C" fn(
@@ -229,6 +231,8 @@ pub struct RenderWorldApi {
         u32,
         *const NativeShadowEmitParams,
         *const NativeSortKey,
+        u32,
+        *const NativeSortLevel,
         u32,
         *mut NativeShadowEmitResult,
     ),
@@ -279,6 +283,31 @@ pub struct RenderWorldApi {
         u32,
         *mut u32,
     ) -> u32,
+
+    // Version 7: Direct Rust-to-Rust stream submission, SortingGroups, PerObjectData & Built-in RP.
+    pub draw_table_has_direct_sink: extern "C" fn() -> u32,
+    pub draw_table_submit_segment: extern "C" fn(u32, u32) -> u32,
+    pub draw_table_set_string_ids: extern "C" fn(*const NativeDrawStringIds),
+    pub draw_table_set_per_object_lights: extern "C" fn(
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const NativePreparedLight,
+        u32,
+        *const i32,
+        u32,
+        *const u8,
+        *const NativeObjectIndexRange,
+        u32,
+    ),
+    pub draw_table_set_builtin_lights:
+        extern "C" fn(i32, i32, *const f32, *const NativeBuiltinLight, u32),
+    pub draw_table_sort_keys:
+        extern "C" fn(*mut NativeSortKey, u32, *const NativeSortLevel, u32, u32),
+    pub sorting_groups_sync: extern "C" fn(*const NativeSortingGroupDesc, u32, *const i32, u32),
+    pub renderer_set_sorting: extern "C" fn(u32, i32, i32, i32),
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -318,6 +347,14 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     terrain_trees_cull: terrain_trees::rw_terrain_trees_cull,
     assign_object_lights: light_indexing::rw_assign_object_lights,
     assign_object_probes: light_indexing::rw_assign_object_probes,
+    draw_table_has_direct_sink: rw_draw_table_has_direct_sink,
+    draw_table_submit_segment: rw_draw_table_submit_segment,
+    draw_table_set_string_ids: rw_draw_table_set_string_ids,
+    draw_table_set_per_object_lights: rw_draw_table_set_per_object_lights,
+    draw_table_set_builtin_lights: rw_draw_table_set_builtin_lights,
+    draw_table_sort_keys: rw_draw_table_sort_keys,
+    sorting_groups_sync: rw_sorting_groups_sync,
+    renderer_set_sorting: rw_renderer_set_sorting,
 };
 
 static API: WorldApi = WorldApi {
@@ -1192,6 +1229,9 @@ extern "C" fn rw_reset_all() {
         render_world::with_render_world(|rw| {
             rw.renderers.clear();
             rw.lod_groups.clear();
+            rw.sorting_groups.clear();
+            rw.per_object_lights.clear();
+            rw.builtin_lights.clear();
             rw.clear_all_draw_tables();
         });
         terrain_trees::reset_all();
@@ -1229,11 +1269,13 @@ extern "C" fn rw_draw_table_set_slot(
     model_version: i32,
     entries: *const NativeDrawEntry,
     entry_count: u32,
+    lighting: *const NativeSlotLighting,
     append_keys: i32,
     range_low: i32,
     range_high: i32,
     use_queue: i32,
     dist_bucket_key: u32,
+    exact_distance: f32,
     sequence: *mut i64,
 ) {
     ffi_guard!("rw_draw_table_set_slot", (), {
@@ -1242,12 +1284,28 @@ extern "C" fn rw_draw_table_set_slot(
         } else {
             unsafe { std::slice::from_raw_parts(entries, entry_count as usize) }
         };
+        let lighting_opt = if lighting.is_null() {
+            None
+        } else {
+            Some(unsafe { &*lighting })
+        };
         let mut seq = if sequence.is_null() {
             0
         } else {
             unsafe { *sequence }
         };
         render_world::with_render_world(|rw| {
+            let gslot = rw
+                .renderers
+                .sorting_group_slots
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(-1);
+            let (gl_start, gl_count) = if gslot >= 0 {
+                rw.sorting_groups.level_range(gslot)
+            } else {
+                (0, 0)
+            };
             rw.draw_table_mut(table_id).set_slot(
                 slot,
                 stamp,
@@ -1256,11 +1314,15 @@ extern "C" fn rw_draw_table_set_slot(
                 model_slot,
                 model_version,
                 slice,
+                lighting_opt,
                 append_keys != 0,
                 range_low,
                 range_high,
                 use_queue != 0,
                 dist_bucket_key,
+                exact_distance,
+                gl_start,
+                gl_count,
                 &mut seq,
             );
         });
@@ -1337,6 +1399,8 @@ extern "C" fn rw_draw_table_sort_and_emit_mixed(
     emit_params: *const NativeShadowEmitParams,
     fallback_keys: *const NativeSortKey,
     fallback_key_count: u32,
+    fallback_group_levels: *const NativeSortLevel,
+    fallback_group_level_count: u32,
     out_result: *mut NativeShadowEmitResult,
 ) {
     ffi_guard!(
@@ -1355,8 +1419,18 @@ extern "C" fn rw_draw_table_sort_and_emit_mixed(
             } else {
                 unsafe { std::slice::from_raw_parts(fallback_keys, fallback_key_count as usize) }
             };
+            let fb_levels = if fallback_group_levels.is_null() || fallback_group_level_count == 0 {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        fallback_group_levels,
+                        fallback_group_level_count as usize,
+                    )
+                }
+            };
             let res = render_world::with_render_world(|rw| unsafe {
-                draw_table::sort_and_emit_mixed(rw, table_id, &*emit_params, fb)
+                draw_table::sort_and_emit_mixed(rw, table_id, &*emit_params, fb, fb_levels)
             });
             unsafe {
                 *out_result = res;
@@ -1365,10 +1439,180 @@ extern "C" fn rw_draw_table_sort_and_emit_mixed(
     )
 }
 
+extern "C" fn rw_draw_table_has_direct_sink() -> u32 {
+    ffi_guard!("rw_draw_table_has_direct_sink", 0, {
+        u32::from(draw_table::has_direct_stream_sink())
+    })
+}
+
+extern "C" fn rw_draw_table_submit_segment(table_id: u32, seg_idx: u32) -> u32 {
+    ffi_guard!("rw_draw_table_submit_segment", 0, {
+        render_world::with_render_world(|rw| {
+            let idx = (table_id as usize).min(draw_table::MAX_DRAW_TABLES - 1);
+            let Some(dt) = rw.draw_tables.get(idx) else {
+                return 0;
+            };
+            u32::from(dt.submit_segment(seg_idx as usize))
+        })
+    })
+}
+
+extern "C" fn rw_draw_table_set_string_ids(ids: *const NativeDrawStringIds) {
+    ffi_guard!("rw_draw_table_set_string_ids", (), {
+        if ids.is_null() {
+            return;
+        }
+        let val = unsafe { *ids };
+        render_world::with_render_world(|rw| {
+            rw.draw_string_ids = val;
+        });
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rw_draw_table_set_per_object_lights(
+    enabled: i32,
+    lightmaps_enabled: i32,
+    has_subtractive_light: i32,
+    main_light_culling_mask: i32,
+    main_light_in_lightmap: i32,
+    lights: *const NativePreparedLight,
+    light_count: u32,
+    culling_indices: *const i32,
+    culling_index_count: u32,
+    culling_in_lightmap: *const u8,
+    slot_ranges: *const NativeObjectIndexRange,
+    slot_range_count: u32,
+) {
+    ffi_guard!("rw_draw_table_set_per_object_lights", (), {
+        let lights_slice = if lights.is_null() || light_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(lights, light_count as usize) }
+        };
+        let idx_slice = if culling_indices.is_null() || culling_index_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(culling_indices, culling_index_count as usize) }
+        };
+        let in_lm_slice = if culling_in_lightmap.is_null() || culling_index_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(culling_in_lightmap, culling_index_count as usize) }
+        };
+        let ranges_slice = if slot_ranges.is_null() || slot_range_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(slot_ranges, slot_range_count as usize) }
+        };
+        render_world::with_render_world(|rw| {
+            rw.per_object_lights.set(
+                enabled != 0,
+                lightmaps_enabled != 0,
+                has_subtractive_light != 0,
+                main_light_culling_mask,
+                main_light_in_lightmap != 0,
+                lights_slice,
+                idx_slice,
+                in_lm_slice,
+                ranges_slice,
+            );
+        });
+    })
+}
+
+extern "C" fn rw_draw_table_set_builtin_lights(
+    pixel_light_count: i32,
+    screen_shadows: i32,
+    ambient_sh: *const f32,
+    lights: *const NativeBuiltinLight,
+    light_count: u32,
+) {
+    ffi_guard!("rw_draw_table_set_builtin_lights", (), {
+        let mut sh = [[0.0f32; 4]; 7];
+        if !ambient_sh.is_null() {
+            unsafe {
+                for row in 0..7 {
+                    for col in 0..4 {
+                        sh[row][col] = *ambient_sh.add(row * 4 + col);
+                    }
+                }
+            }
+        }
+        let lights_slice = if lights.is_null() || light_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(lights, light_count as usize) }
+        };
+        render_world::with_render_world(|rw| {
+            rw.builtin_lights
+                .set(pixel_light_count, screen_shadows != 0, sh, lights_slice);
+        });
+    })
+}
+
+extern "C" fn rw_draw_table_sort_keys(
+    keys: *mut NativeSortKey,
+    key_count: u32,
+    group_levels: *const NativeSortLevel,
+    group_level_count: u32,
+    criteria: u32,
+) {
+    ffi_guard!("rw_draw_table_sort_keys", (), {
+        if keys.is_null() || key_count <= 1 {
+            return;
+        }
+        let key_slice = unsafe { std::slice::from_raw_parts_mut(keys, key_count as usize) };
+        let levels = if group_levels.is_null() || group_level_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(group_levels, group_level_count as usize) }
+        };
+        draw_table::sort_keys_in_place(key_slice, levels, criteria);
+    })
+}
+
+extern "C" fn rw_sorting_groups_sync(
+    groups: *const NativeSortingGroupDesc,
+    group_count: u32,
+    renderer_group_slots: *const i32,
+    renderer_count: u32,
+) {
+    ffi_guard!("rw_sorting_groups_sync", (), {
+        let g_slice = if groups.is_null() || group_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(groups, group_count as usize) }
+        };
+        let r_slice = if renderer_group_slots.is_null() || renderer_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(renderer_group_slots, renderer_count as usize) }
+        };
+        render_world::with_render_world(|rw| {
+            rw.sorting_groups.sync(g_slice);
+            rw.renderers.set_sorting_group_slots(r_slice);
+        });
+    })
+}
+
+extern "C" fn rw_renderer_set_sorting(
+    slot: u32,
+    sorting_order: i32,
+    renderer_priority: i32,
+    sorting_group_slot: i32,
+) {
+    ffi_guard!("rw_renderer_set_sorting", (), {
+        render_world::with_render_world(|rw| {
+            rw.renderers
+                .set_sorting(slot, sorting_order, renderer_priority, sorting_group_slot);
+            rw.invalidate_draw_slot_all(slot as usize);
+        });
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn ffi_guard_catches_panics_and_returns_sentinel() {
         extern "C" fn panicking_slot() -> u32 {
