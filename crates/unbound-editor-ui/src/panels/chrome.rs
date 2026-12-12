@@ -155,7 +155,17 @@ pub fn show_menu_bar(
                         }
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Delete", "Del", !state.selected_ids.is_empty()) {
+                    let delete_shortcut = if cfg!(target_os = "macos") {
+                        "Cmd+Backspace"
+                    } else {
+                        "Del"
+                    };
+                    if menu_item_shortcut(
+                        ui,
+                        "Delete",
+                        delete_shortcut,
+                        !state.selected_ids.is_empty(),
+                    ) {
                         for id in state.selected_ids.clone() {
                             bridge.mutate(
                                 "gameobject_delete",

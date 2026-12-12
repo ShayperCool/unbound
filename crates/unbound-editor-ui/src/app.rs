@@ -58,8 +58,38 @@ pub struct EditorApp {
     native_shortcuts_synced: bool,
     maximized_for_play: bool,
     rmb_held: bool,
+    was_viewport_dragging: bool,
     frame_counter: u64,
     reopen_launcher_flag: Arc<AtomicBool>,
+}
+
+/// Converts a logical `egui::Rect` into:
+/// 1. Unclamped physical window-relative pixel rect `[x, y, width, height]` for exact mouse
+///    picking and 3D gizmo hit-testing at any Retina `scale_factor` / zoom level (even when
+///    the physical viewport exceeds the 4096 px GPU texture clamp).
+/// 2. Clamped GPU render target dimensions `(width, height)` in `[64, 4096]`.
+pub(crate) fn compute_viewport_routing_rect(
+    logical_rect: egui::Rect,
+    pixels_per_point: f32,
+) -> ([f32; 4], (u32, u32)) {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let raw_w = (logical_rect.width() * ppp).max(1.0);
+    let raw_h = (logical_rect.height() * ppp).max(1.0);
+    let tex_w = raw_w.round().clamp(64.0, 4096.0) as u32;
+    let tex_h = raw_h.round().clamp(64.0, 4096.0) as u32;
+    (
+        [
+            logical_rect.min.x * ppp,
+            logical_rect.min.y * ppp,
+            raw_w,
+            raw_h,
+        ],
+        (tex_w, tex_h),
+    )
 }
 
 impl EditorApp {
@@ -91,8 +121,23 @@ impl EditorApp {
             native_shortcuts_synced: false,
             maximized_for_play: false,
             rmb_held: false,
+            was_viewport_dragging: false,
             frame_counter: 0,
             reopen_launcher_flag,
+        }
+    }
+
+    fn effective_pixels_per_point(&self, window: &Window) -> f32 {
+        let ctx_ppp = self.ctx.pixels_per_point();
+        if ctx_ppp.is_finite() && ctx_ppp > 0.0 {
+            ctx_ppp
+        } else {
+            let win_scale = window.scale_factor() as f32;
+            if win_scale.is_finite() && win_scale > 0.0 {
+                win_scale
+            } else {
+                1.0
+            }
         }
     }
 
@@ -163,7 +208,7 @@ impl EditorApp {
         Some((&target.view, target.size, target.format, target.egui_id))
     }
 
-    fn sync_from_shared_and_bridge(&mut self) {
+    fn sync_from_shared_and_bridge(&mut self, record_frame_timing: bool) {
         if let Some(job) = &mut self.state.build_job
             && job.update()
         {
@@ -174,16 +219,19 @@ impl EditorApp {
             };
             self.state.toast(msg);
         }
-        self.frame_counter = self.frame_counter.wrapping_add(1);
         let now = Instant::now();
-        let dt_ms = now
-            .saturating_duration_since(self.state.last_frame_instant)
-            .as_secs_f32()
-            * 1000.0;
-        self.state.last_frame_instant = now;
-        if dt_ms > 0.05 && dt_ms < 500.0 {
-            self.state.frame_ms_smoothed = self.state.frame_ms_smoothed * 0.9 + dt_ms * 0.1;
-            self.state.fps_smoothed = (1000.0 / self.state.frame_ms_smoothed.max(0.1)).min(999.0);
+        if record_frame_timing {
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+            let dt_ms = now
+                .saturating_duration_since(self.state.last_frame_instant)
+                .as_secs_f32()
+                * 1000.0;
+            self.state.last_frame_instant = now;
+            if dt_ms > 0.05 && dt_ms < 500.0 {
+                self.state.frame_ms_smoothed = self.state.frame_ms_smoothed * 0.9 + dt_ms * 0.1;
+                self.state.fps_smoothed =
+                    (1000.0 / self.state.frame_ms_smoothed.max(0.1)).min(999.0);
+            }
         }
 
         // 1. Read live engine StatusSnapshot from SharedState (cheap RwLock clone).
@@ -335,13 +383,29 @@ impl EditorApp {
         }
         self.response_scratch = responses;
 
-        // 4. Trigger dirty refreshes (event-driven by mutation_revision, asset_revision, or throttled Play tick).
+        // 4. Trigger dirty refreshes (event-driven by mutation_revision, inspector_revision,
+        // asset_revision, or throttled Play tick).
+        let live_dragging = self.state.active_live_drag.is_some();
         let mut_rev = self.bridge.mutation_revision();
         if mut_rev != self.state.last_seen_mutation_rev {
             self.state.last_seen_mutation_rev = mut_rev;
             self.state.hierarchy_dirty = true;
+            if !live_dragging {
+                self.state.inspector_dirty = true;
+            }
+        }
+        let insp_rev = self.bridge.inspector_revision();
+        if insp_rev != self.state.last_seen_inspector_rev {
+            self.state.last_seen_inspector_rev = insp_rev;
+            if !live_dragging {
+                self.state.inspector_dirty = true;
+            }
+        }
+        if self.was_viewport_dragging && !self.state.viewport_pointer_dragging {
+            // Refresh Inspector transform immediately after a Scene View 3D gizmo drag release.
             self.state.inspector_dirty = true;
         }
+        self.was_viewport_dragging = self.state.viewport_pointer_dragging;
         let asset_rev = self.bridge.asset_revision();
         if asset_rev != self.state.last_seen_asset_rev {
             self.state.last_seen_asset_rev = asset_rev;
@@ -590,6 +654,8 @@ impl EditorApp {
                 let was_empty = self.state.scenes.is_empty();
                 self.state.search_cache = None;
                 self.state.scenes = parse_scenes(&val);
+                self.state.hierarchy_cache_version =
+                    self.state.hierarchy_cache_version.wrapping_add(1);
                 if was_empty {
                     // Start with the scene roots. Selection reveals only the ancestors it needs.
                     if let Some(selected) = self.state.active_selection_id.clone() {
@@ -657,6 +723,7 @@ impl EditorApp {
             RequestTag::AssetList => {
                 self.state.search_cache = None;
                 self.state.assets = parse_assets(&val);
+                self.state.rebuild_asset_index();
                 self.state.project_folder_children =
                     build_project_folder_children(&self.state.assets);
                 self.state.assets_cache_version = self.state.assets_cache_version.wrapping_add(1);
@@ -805,7 +872,7 @@ impl EditorApp {
                 self.state.search_cache = None;
                 self.state.dynamic_menus = parse_dynamic_menus(&val);
                 self.state.dynamic_menus_by_root =
-                    group_dynamic_menus_by_root(&self.state.dynamic_menus);
+                    Arc::new(group_dynamic_menus_by_root(&self.state.dynamic_menus));
             }
             RequestTag::CustomWindowsList => {
                 if let Some(arr) = val.get("windows").and_then(|v| v.as_array()) {
@@ -1159,7 +1226,11 @@ impl EditorTabViewer<'_> {
             Project => panels::project::panel_menu(ui, self.state, self.bridge),
             Hierarchy => {
                 if ui.button("Collapse All").clicked() {
-                    self.state.hierarchy_expanded.clear();
+                    if !self.state.hierarchy_expanded.is_empty() {
+                        self.state.hierarchy_expanded.clear();
+                        self.state.hierarchy_expanded_version =
+                            self.state.hierarchy_expanded_version.wrapping_add(1);
+                    }
                     ui.close();
                 }
                 if ui.button("Refresh Hierarchy").clicked() {
@@ -1596,18 +1667,19 @@ impl EditorOverlay for EditorApp {
     }
 
     fn viewport_routing(&mut self, window: &Window) -> OverlayViewportRouting {
-        let scale = window.scale_factor().max(1.0) as f32;
+        // Pump shared status & bridge requests BEFORE EditSession::frame() runs so Frame 1 and
+        // occluded macOS Metal spaces populate Hierarchy/Project/Inspector without waiting for a
+        // visible swapchain present.
+        self.sync_from_shared_and_bridge(false);
+
+        let ppp = self.effective_pixels_per_point(window);
         let active_rect = match self.state.active_viewport_kind {
             ActiveViewportKind::Scene => self.state.scene_viewport_rect,
             ActiveViewportKind::Game => self.state.game_viewport_rect,
         };
         let (vp_rect_px, vp_size_px) = if let Some(r) = active_rect {
-            let w = (r.width() * scale).round().clamp(64.0, 4096.0) as u32;
-            let h = (r.height() * scale).round().clamp(64.0, 4096.0) as u32;
-            (
-                Some([r.min.x * scale, r.min.y * scale, w as f32, h as f32]),
-                (w, h),
-            )
+            let (rect_px, tex_size) = compute_viewport_routing_rect(r, ppp);
+            (Some(rect_px), tex_size)
         } else {
             let sz = window.inner_size();
             (None, (sz.width.max(64), sz.height.max(64)))
@@ -1656,7 +1728,7 @@ impl EditorOverlay for EditorApp {
         self.state.native_render_stats = ctx.render_stats;
         self.state.native_game_stats = ctx.game_render_stats;
         self.state.cursor_locked = ctx.cursor_locked;
-        self.sync_from_shared_and_bridge();
+        self.sync_from_shared_and_bridge(true);
 
         if self.state.theme_dirty {
             self.state.theme.apply_to_egui(&self.ctx);
@@ -1665,16 +1737,14 @@ impl EditorOverlay for EditorApp {
 
         // 1. Blit separate Scene View and Game View GPU frames into dedicated persistent egui
         // viewport textures so Scene View never displays Game View / Play Mode UI and vice versa.
-        let scale = ctx.window.scale_factor().max(1.0) as f32;
+        // Skip hidden viewports once initialized so switching tabs never thrashes GPU allocations.
+        let ppp = self.effective_pixels_per_point(ctx.window);
+        let scene_visible = self.state.scene_viewport_rect.is_some();
+        let game_visible = self.state.game_viewport_rect.is_some();
         let scene_desired = self
             .state
             .scene_viewport_rect
-            .map(|r| {
-                (
-                    (r.width() * scale).round().clamp(64.0, 4096.0) as u32,
-                    (r.height() * scale).round().clamp(64.0, 4096.0) as u32,
-                )
-            })
+            .map(|r| compute_viewport_routing_rect(r, ppp).1)
             .unwrap_or_else(|| {
                 if ctx.scene_frame_size.0 >= 64 && ctx.scene_frame_size.1 >= 64 {
                     ctx.scene_frame_size
@@ -1685,12 +1755,7 @@ impl EditorOverlay for EditorApp {
         let game_desired = self
             .state
             .game_viewport_rect
-            .map(|r| {
-                (
-                    (r.width() * scale).round().clamp(64.0, 4096.0) as u32,
-                    (r.height() * scale).round().clamp(64.0, 4096.0) as u32,
-                )
-            })
+            .map(|r| compute_viewport_routing_rect(r, ppp).1)
             .unwrap_or_else(|| {
                 if ctx.game_frame_size.0 >= 64 && ctx.game_frame_size.1 >= 64 {
                     ctx.game_frame_size
@@ -1707,6 +1772,7 @@ impl EditorOverlay for EditorApp {
 
         if let Some(renderer) = self.renderer.as_mut() {
             if ctx.has_scene_frame
+                && (scene_visible || self.scene_viewport_target.is_none())
                 && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
                     Self::ensure_named_viewport_target(
                         renderer,
@@ -1723,6 +1789,7 @@ impl EditorOverlay for EditorApp {
                 self.state.viewport_texture_size = vp_size;
             }
             if ctx.has_game_frame
+                && (game_visible || self.game_viewport_target.is_none())
                 && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
                     Self::ensure_named_viewport_target(
                         renderer,

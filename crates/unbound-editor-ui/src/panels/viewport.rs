@@ -186,8 +186,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     |ui| {
                         ui.set_min_width(195.0);
                         let mut changed = false;
+                        let snap_label =
+                            format!("Grid Snapping ({})", crate::shortcuts::cmd_label());
                         changed |= ui
-                            .checkbox(&mut state.scene_snap_enabled, "Grid Snapping (Ctrl)")
+                            .checkbox(&mut state.scene_snap_enabled, snap_label)
                             .changed();
                         ui.separator();
                         ui.horizontal(|ui| {

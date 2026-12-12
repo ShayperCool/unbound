@@ -130,7 +130,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                     ui,
                                     &theme,
                                     &mut state.console_search,
-                                    "Search Console...",
+                                    "Search",
                                 );
                             },
                         );
