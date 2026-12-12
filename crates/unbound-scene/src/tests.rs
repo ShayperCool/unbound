@@ -2132,12 +2132,13 @@ PrefabInstance:
     assert!(go.body.get(crate::MODIFICATION_LAYERS).is_none());
 
     let mb = docs.iter().find(|d| d.class_id == 114).unwrap();
-    let layers = mb
+    let fields = mb
         .body
         .get(crate::MODIFICATION_LAYERS)
+        .and_then(|l| l.get("fields"))
         .expect("modified MonoBehaviour must record modification layers");
     let stamp = |path: &str| -> u64 {
-        crate::path::get(layers, path)
+        crate::path::get(fields, path)
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap()
@@ -2153,4 +2154,148 @@ PrefabInstance:
     assert_eq!(older_ref >> 32, 2);
     // Order within a layer is preserved in the low 32 bits.
     assert!(cur_ref < older_ref);
+}
+
+#[test]
+fn flatten_records_array_element_and_composite_array_modification_layers() {
+    let base_guid = Guid::parse("0000000000000000000000000000d011").unwrap();
+    let variant_guid = Guid::parse("0000000000000000000000000000d012").unwrap();
+    let base = "\
+%YAML 1.1
+--- !u!1 &10
+GameObject:
+  m_Name: Root
+  m_Component:
+  - component: {fileID: 11}
+  - component: {fileID: 12}
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 0}
+  m_Children: []
+--- !u!114 &12
+MonoBehaviour:
+  m_GameObject: {fileID: 10}
+  __layer: 0
+  list:
+  - 1
+  - 2
+  - 3
+  entries:
+  - target: {fileID: 1}
+  - target: {fileID: 2}
+";
+    let variant = format!(
+        "\
+%YAML 1.1
+--- !u!1001 &200
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: 12, guid: {base_guid}, type: 3}}
+      propertyPath: oldList.Array.size
+      value: 2
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 12, guid: {base_guid}, type: 3}}
+      propertyPath: oldList.Array.data[1]
+      value: 9
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 12, guid: {base_guid}, type: 3}}
+      propertyPath: entries.Array.data[0].target
+      value: 
+      objectReference: {{fileID: 10}}
+    - target: {{fileID: 12, guid: {base_guid}, type: 3}}
+      propertyPath: entries.Array.data[0].oldTarget
+      value: 
+      objectReference: {{fileID: 20}}
+    - target: {{fileID: 12, guid: {base_guid}, type: 3}}
+      propertyPath: __layer
+      value: 7
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {base_guid}, type: 3}}
+"
+    );
+    let variant_mb = 200 ^ 12;
+    let scene = format!(
+        "\
+%YAML 1.1
+--- !u!1001 &300
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: {variant_mb}, guid: {variant_guid}, type: 3}}
+      propertyPath: oldList.Array.size
+      value: 1
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: {variant_mb}, guid: {variant_guid}, type: 3}}
+      propertyPath: entries.Array.data[1].oldTarget
+      value: 
+      objectReference: {{fileID: 30}}
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {variant_guid}, type: 3}}
+"
+    );
+    let source = Fixture(HashMap::from([
+        (base_guid, parse_documents(base).unwrap()),
+        (variant_guid, parse_documents(&variant).unwrap()),
+    ]));
+
+    // Layer 1 alone: renamed array element stamp and nested composite-array stamps are recorded.
+    let v_docs = flatten(
+        &parse_documents(&variant).unwrap(),
+        &source,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let v_mb = v_docs.iter().find(|d| d.class_id == 114).unwrap();
+    let v_fields = v_mb
+        .body
+        .get(crate::MODIFICATION_LAYERS)
+        .and_then(|l| l.get("fields"))
+        .unwrap();
+    let v_old_list = v_fields.get("oldList").and_then(Value::as_seq).unwrap();
+    assert_eq!(v_old_list.len(), 2);
+    assert!(matches!(v_old_list[0], Value::Null));
+    let old_list_1: u64 = v_old_list[1].as_str().unwrap().parse().unwrap();
+    assert_eq!(old_list_1 >> 32, 1);
+
+    let e0_target: u64 = crate::path::get(v_fields, "entries.Array.data[0].target")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let e0_old: u64 = crate::path::get(v_fields, "entries.Array.data[0].oldTarget")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(e0_target >> 32, 1);
+    assert_eq!(e0_old >> 32, 1);
+    assert!(e0_target < e0_old);
+
+    // A script field named `__layer` does not collide with the layer counter.
+    let user_layer_field: u64 = crate::path::get(v_fields, "__layer")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(user_layer_field >> 32, 1);
+
+    // Layer 2 shrinks oldList to 1 (truncating stale stamp at index 1) and stamps entries[1].oldTarget at layer 2.
+    let s_docs = flatten(&parse_documents(&scene).unwrap(), &source, &mut Vec::new()).unwrap();
+    let s_mb = s_docs.iter().find(|d| d.class_id == 114).unwrap();
+    let s_layers = s_mb.body.get(crate::MODIFICATION_LAYERS).unwrap();
+    assert_eq!(s_layers.get("layer").and_then(Value::as_i64), Some(2));
+    let s_fields = s_layers.get("fields").unwrap();
+    let s_old_list = s_fields.get("oldList").and_then(Value::as_seq).unwrap();
+    assert_eq!(s_old_list.len(), 1);
+    let e1_old: u64 = crate::path::get(s_fields, "entries.Array.data[1].oldTarget")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(e1_old >> 32, 2);
 }

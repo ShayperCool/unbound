@@ -173,17 +173,32 @@ fn ensure_seq(node: &mut Value) -> &mut Vec<Value> {
 /// ignoring negative or non-integer sizes; out-of-bounds `Array.data[i]` paths are ignored without
 /// growing the array, matching Unity 6000.0.71f1 (`tests/projects/prefabarrayoverride`).
 pub fn set(root: &mut Value, path: &str, value: Value) {
+    set_inner(root, path, value, false);
+}
+
+/// Like [`set`], returning `true` when the path resolved and wrote a value (or resized an array).
+pub(crate) fn set_applied(root: &mut Value, path: &str, value: Value) -> bool {
+    set_inner(root, path, value, false)
+}
+
+/// Like [`set`], but creates and grows intermediate `Value::Seq` slots (filled with `Value::Null`)
+/// when traversing `Array.data[i]` indices. Used for parallel modification-layer stamp trees.
+pub(crate) fn set_creating_seqs(root: &mut Value, path: &str, value: Value) -> bool {
+    set_inner(root, path, value, true)
+}
+
+fn set_inner(root: &mut Value, path: &str, value: Value, create_seqs: bool) -> bool {
     if !path.contains('.') && path != "Array" && !path.starts_with("managedReferences[") {
         ensure_map(root).insert(path, value);
-        return;
+        return true;
     }
     let Some(steps) = parse(path) else {
-        return;
+        return false;
     };
     let size_value = if matches!(steps.last(), Some(Step::Size)) {
         match value.as_i64().filter(|&n| n >= 0) {
             Some(n) => Some(n as usize),
-            None => return,
+            None => return false,
         }
     } else {
         None
@@ -194,17 +209,17 @@ pub fn set(root: &mut Value, path: &str, value: Value) {
         match step {
             Step::Size => {
                 let Some(size) = size_value else {
-                    return;
+                    return false;
                 };
                 if let Some(ops) = hex_ops_mut(node) {
                     let mut op = Map::default();
                     op.0.push(("size".into(), Value::Scalar(size.to_string())));
                     ops.push(Value::Map(op));
-                    return;
+                    return true;
                 }
                 let seq = ensure_seq(node);
                 seq.resize(size, Value::Null);
-                return;
+                return true;
             }
             Step::Key(key) => {
                 let map = ensure_map(node);
@@ -213,10 +228,15 @@ pub fn set(root: &mut Value, path: &str, value: Value) {
                     Some(idx) => idx,
                     None => {
                         if matches!(steps.get(i + 1), Some(Step::Index(_))) {
-                            return;
+                            if !create_seqs {
+                                return false;
+                            }
+                            map.0.push(((*key).to_string(), Value::Seq(Vec::new())));
+                            map.0.len() - 1
+                        } else {
+                            map.0.push(((*key).to_string(), Value::Null));
+                            map.0.len() - 1
                         }
-                        map.0.push(((*key).to_string(), Value::Null));
-                        map.0.len() - 1
                     }
                 };
                 node = &mut map.0[idx].1;
@@ -227,26 +247,35 @@ pub fn set(root: &mut Value, path: &str, value: Value) {
                     op.0.push(("index".into(), Value::Scalar(index.to_string())));
                     op.0.push(("value".into(), value));
                     ops.push(Value::Map(op));
-                    return;
+                    return true;
                 }
-                let Value::Seq(seq) = node else {
-                    return;
-                };
-                if *index >= seq.len() {
-                    return;
+                if create_seqs {
+                    let seq = ensure_seq(node);
+                    if *index >= seq.len() {
+                        seq.resize(*index + 1, Value::Null);
+                    }
+                    node = &mut seq[*index];
+                } else {
+                    let Value::Seq(seq) = node else {
+                        return false;
+                    };
+                    if *index >= seq.len() {
+                        return false;
+                    }
+                    node = &mut seq[*index];
                 }
-                node = &mut seq[*index];
             }
             Step::ManagedReference(rid) => match managed_data_mut(node, *rid) {
                 Some(data) => node = data,
-                None => return,
+                None => return false,
             },
         }
         if last {
             *node = value;
-            return;
+            return true;
         }
     }
+    false
 }
 
 #[cfg(test)]

@@ -134,10 +134,11 @@ namespace UnityEngine.Tests
                 + $"  oldFirst: {{fileID: 20}}\n"
                 + $"  oldSecond: {{fileID: 20}}\n"
                 + $"  {PrefabLinks.ModificationLayers}:\n"
-                + $"    __layer: 1\n"
-                + $"    target: {layer1Pos0}\n"
-                + $"    oldFirst: {layer1Pos1}\n"
-                + $"    oldSecond: {layer1Pos2}\n");
+                + $"    layer: 1\n"
+                + $"    fields:\n"
+                + $"      target: {layer1Pos0}\n"
+                + $"      oldFirst: {layer1Pos1}\n"
+                + $"      oldSecond: {layer1Pos2}\n");
             new YamlReader(new MapResolver((10, valid), (20, incompatible))).ReadScriptObject(host, body);
             Assert.Same(valid, host.target);
         }
@@ -160,9 +161,10 @@ namespace UnityEngine.Tests
                 + $"  oldFirst: {{fileID: 2}}\n"
                 + $"  oldSecond: {{fileID: 3}}\n"
                 + $"  {PrefabLinks.ModificationLayers}:\n"
-                + $"    __layer: 1\n"
-                + $"    oldFirst: {layer1Pos0}\n"
-                + $"    oldSecond: {layer1Pos1}\n");
+                + $"    layer: 1\n"
+                + $"    fields:\n"
+                + $"      oldFirst: {layer1Pos0}\n"
+                + $"      oldSecond: {layer1Pos1}\n");
             new YamlReader(new MapResolver((1, baseVal), (2, firstFormer), (3, secondFormer))).ReadScriptObject(host, body);
             Assert.Same(secondFormer, host.target);
 
@@ -174,9 +176,10 @@ namespace UnityEngine.Tests
                 + $"  target: {{fileID: 4}}\n"
                 + $"  oldFirst: {{fileID: 2}}\n"
                 + $"  {PrefabLinks.ModificationLayers}:\n"
-                + $"    __layer: 2\n"
-                + $"    target: {layer2Pos0}\n"
-                + $"    oldFirst: {layer1Pos0}\n");
+                + $"    layer: 2\n"
+                + $"    fields:\n"
+                + $"      target: {layer2Pos0}\n"
+                + $"      oldFirst: {layer1Pos0}\n");
             var host2 = ScriptableObject.CreateInstance<MultiFormer>();
             new YamlReader(new MapResolver((2, firstFormer), (4, outerCurrent))).ReadScriptObject(host2, nestedBody);
             Assert.Same(outerCurrent, host2.target);
@@ -188,9 +191,10 @@ namespace UnityEngine.Tests
                 + $"  target: {{fileID: 4}}\n"
                 + $"  oldFirst: {{fileID: 5}}\n"
                 + $"  {PrefabLinks.ModificationLayers}:\n"
-                + $"    __layer: 2\n"
-                + $"    target: {layer1Pos0}\n"
-                + $"    oldFirst: {layer2Pos0}\n");
+                + $"    layer: 2\n"
+                + $"    fields:\n"
+                + $"      target: {layer1Pos0}\n"
+                + $"      oldFirst: {layer2Pos0}\n");
             var host3 = ScriptableObject.CreateInstance<MultiFormer>();
             new YamlReader(new MapResolver((4, outerCurrent), (5, outerFormer))).ReadScriptObject(host3, nestedReverse);
             Assert.Same(outerFormer, host3.target);
@@ -208,12 +212,75 @@ namespace UnityEngine.Tests
                 + $"  pair:\n    a: 10\n    b: 2\n"
                 + $"  oldPair:\n    a: 99\n    b: 5\n"
                 + $"  {PrefabLinks.ModificationLayers}:\n"
-                + $"    __layer: 1\n"
-                + $"    pair:\n      a: {layer1Pos0}\n"
-                + $"    oldPair:\n      a: {layer1Pos1}\n      b: {layer1Pos2}\n");
+                + $"    layer: 1\n"
+                + $"    fields:\n"
+                + $"      pair:\n        a: {layer1Pos0}\n"
+                + $"      oldPair:\n        a: {layer1Pos1}\n        b: {layer1Pos2}\n");
             // pair.a overridden at layer 1 beats oldPair.a at layer 1; oldPair.b at layer 1 beats base pair.b (layer 0).
             Assert.Equal(10, asset.pair.a);
             Assert.Equal(5, asset.pair.b);
+        }
+
+        [Serializable]
+        public class Entry
+        {
+            [FormerlySerializedAs("oldTarget")] public Asset target;
+        }
+
+        public class CompositeArrayHost : ScriptableObject
+        {
+            public Entry[] entries;
+        }
+
+        /// <summary>Renamed array element overrides with modification layer stamps keep untouched
+        /// base elements and apply the newer-layer former-name element override.</summary>
+        [Fact]
+        public void StampedRenamedArrayElementOverrideAppliesOverBase()
+        {
+            ulong layer1Pos0 = (1UL << 32) | 0UL;
+            var body = TestYaml.DocumentBody(
+                $"MonoBehaviour:\n"
+                + $"  list:\n  - 1\n  - 2\n  - 3\n"
+                + $"  oldList:\n  - 0\n  - 9\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    layer: 1\n"
+                + $"    fields:\n"
+                + $"      oldList:\n      - 0\n      - {layer1Pos0}\n");
+            body.Get("oldList").Items[0] = YNode.Null;
+            body.Get(PrefabLinks.ModificationLayers).Get("fields").Get("oldList").Items[0] = YNode.Null;
+            var asset = ScriptableObject.CreateInstance<Asset>();
+            new YamlReader(null).ReadScriptObject(asset, body);
+            Assert.Equal(new[] { 1, 9, 3 }, asset.list);
+        }
+
+        /// <summary>Same-layer current-name precedence and newer-layer former-name overrides work
+        /// element by element inside arrays of composites.</summary>
+        [Fact]
+        public void CompositeArrayElementsResolveFormerNamePrecedencePerLayer()
+        {
+            var baseA = ScriptableObject.CreateInstance<Asset>();
+            var cur0 = ScriptableObject.CreateInstance<Asset>();
+            var stale0 = ScriptableObject.CreateInstance<OtherAsset>();
+            var former1 = ScriptableObject.CreateInstance<Asset>();
+            ulong layer1Pos0 = (1UL << 32) | 0UL;
+            ulong layer1Pos1 = (1UL << 32) | 1UL;
+            ulong layer2Pos0 = (2UL << 32) | 0UL;
+            var body = TestYaml.DocumentBody(
+                $"MonoBehaviour:\n"
+                + $"  entries:\n"
+                + $"  - target: {{fileID: 10}}\n    oldTarget: {{fileID: 20}}\n"
+                + $"  - target: {{fileID: 1}}\n    oldTarget: {{fileID: 30}}\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    layer: 2\n"
+                + $"    fields:\n"
+                + $"      entries:\n"
+                + $"      - target: {layer1Pos0}\n        oldTarget: {layer1Pos1}\n"
+                + $"      - oldTarget: {layer2Pos0}\n");
+            var host = ScriptableObject.CreateInstance<CompositeArrayHost>();
+            new YamlReader(new MapResolver((1, baseA), (10, cur0), (20, stale0), (30, former1))).ReadScriptObject(host, body);
+            Assert.Equal(2, host.entries.Length);
+            Assert.Same(cur0, host.entries[0].target);
+            Assert.Same(former1, host.entries[1].target);
         }
 
         sealed class MapResolver : IReferenceResolver

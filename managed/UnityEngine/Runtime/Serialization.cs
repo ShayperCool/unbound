@@ -328,7 +328,7 @@ namespace Unbound.Runtime
             m_ManagedReferences = null;
             m_Callbacks.Clear();
             m_Script = target.GetType().Name;
-            try { ReadFields(target, target.GetType(), body, 0, modLayers: body.Get(PrefabLinks.ModificationLayers)); }
+            try { ReadFields(target, target.GetType(), body, 0, modLayers: body.Get(PrefabLinks.ModificationLayers)?.Get("fields")); }
             finally { m_Script = null; }
             if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
             foreach (var callback in m_Callbacks)
