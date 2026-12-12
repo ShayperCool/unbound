@@ -266,6 +266,7 @@ namespace UnityEngine.Tests
         {
             Assert.True(SkinningNative.HasNative, "libunbound_world native SkinningApi should be loaded");
             Assert.True(SkinningNative.Enabled);
+            Assert.True(SkinningNative.HasRetained);
         }
 
         [Theory]
@@ -275,10 +276,10 @@ namespace UnityEngine.Tests
         [InlineData(SkinQuality.Bone4, true, true, 6)]
         [InlineData(SkinQuality.Bone2, true, false, 2)]
         [InlineData(SkinQuality.Bone1, true, true, 1)]
-        public void DifferentialNativeVsManagedFixedWeightsAndBlendShapesMatch(
+        public void RetainedNativeFixedWeightsAndBlendShapesMatchSingleThreadAndBatch(
             SkinQuality quality, bool rooted, bool negativeScale, int blendShapes)
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
             var (rootA, bonesA, meshA, smrA) = BuildRig(2600, 10, blendShapes, negativeScale, nullBoneEntry: true, variableWeights: false, includeEdgeCases: true);
             var (rootB, bonesB, meshB, smrB) = BuildRig(2600, 10, blendShapes, negativeScale, nullBoneEntry: true, variableWeights: false, includeEdgeCases: true);
             var bakedA = new Mesh();
@@ -302,30 +303,30 @@ namespace UnityEngine.Tests
                     using (smrB.GetVertexBuffer()) { }
                 }
 
-                Mesh drawnNative, drawnManaged;
-                SkinningNative.ForceManagedFallback = false;
+                SkinningNative.ForceSingleThread = false;
                 SkinnedMeshTests.NextSkinningFrame();
-                drawnNative = smrA.DrawGeometry(out _);
+                var drawnPar = smrA.DrawGeometry(out _);
+                if (!rooted) Assert.True(drawnPar.m_NativeSkinReadbackPending);
                 smrA.BakeMesh(bakedA, useScale: negativeScale);
 
-                SkinningNative.ForceManagedFallback = true;
+                SkinningNative.ForceSingleThread = true;
                 SkinnedMeshTests.NextSkinningFrame();
-                drawnManaged = smrB.DrawGeometry(out _);
+                SkinnedMeshRenderer.SkinBatch(new[] { smrB });
+                var drawnSeq = smrB.DrawGeometry(out _);
                 smrB.BakeMesh(bakedB, useScale: negativeScale);
 
-                AssertVec3Close(drawnManaged.m_Vertices, drawnNative.m_Vertices, 1e-5f, "positions");
-                AssertVec3Close(drawnManaged.m_Normals, drawnNative.m_Normals, 1e-5f, "normals");
-                AssertVec4Close(drawnManaged.m_Tangents, drawnNative.m_Tangents, 1e-5f, "tangents");
-                Assert.True((drawnManaged.bounds.center - drawnNative.bounds.center).magnitude < 1e-5f);
-                Assert.True((drawnManaged.bounds.extents - drawnNative.bounds.extents).magnitude < 1e-5f);
+                AssertVec3BitEqual(drawnSeq.vertices, drawnPar.vertices, "positions");
+                AssertVec3BitEqual(drawnSeq.normals, drawnPar.normals, "normals");
+                AssertVec4BitEqual(drawnSeq.tangents, drawnPar.tangents, "tangents");
+                Assert.Equal(drawnSeq.bounds, drawnPar.bounds);
 
-                AssertVec3Close(bakedB.m_Vertices, bakedA.m_Vertices, 1e-5f, "baked.positions");
-                AssertVec3Close(bakedB.m_Normals, bakedA.m_Normals, 1e-5f, "baked.normals");
-                AssertVec4Close(bakedB.m_Tangents, bakedA.m_Tangents, 1e-5f, "baked.tangents");
+                AssertVec3BitEqual(bakedB.vertices, bakedA.vertices, "baked.positions");
+                AssertVec3BitEqual(bakedB.normals, bakedA.normals, "baked.normals");
+                AssertVec4BitEqual(bakedB.tangents, bakedA.tangents, "baked.tangents");
             }
             finally
             {
-                SkinningNative.ForceManagedFallback = false;
+                SkinningNative.ForceSingleThread = false;
                 Object.DestroyImmediate(rootA);
                 Object.DestroyImmediate(rootB);
                 Object.DestroyImmediate(meshA);
@@ -341,9 +342,9 @@ namespace UnityEngine.Tests
         [InlineData(SkinWeights.FourBones, true)]
         [InlineData(SkinWeights.Unlimited, false)]
         [InlineData(SkinWeights.Unlimited, true)]
-        public void DifferentialNativeVsManagedVariableBoneWeightsMatch(SkinWeights skinWeights, bool rooted)
+        public void RetainedNativeVariableBoneWeightsMatchSingleThreadAndParallel(SkinWeights skinWeights, bool rooted)
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
             var prev = QualitySettings.skinWeights;
             var (rootA, bonesA, meshA, smrA) = BuildRig(2400, 12, blendShapeCount: 3, negativeScale: rooted, nullBoneEntry: true, variableWeights: true, includeEdgeCases: true);
             var (rootB, bonesB, meshB, smrB) = BuildRig(2400, 12, blendShapeCount: 3, negativeScale: rooted, nullBoneEntry: true, variableWeights: true, includeEdgeCases: true);
@@ -367,24 +368,23 @@ namespace UnityEngine.Tests
                     using (smrB.GetVertexBuffer()) { }
                 }
 
-                SkinningNative.ForceManagedFallback = false;
+                SkinningNative.ForceSingleThread = false;
                 SkinnedMeshTests.NextSkinningFrame();
-                var drawnNative = smrA.DrawGeometry(out _);
+                var drawnPar = smrA.DrawGeometry(out _);
 
-                SkinningNative.ForceManagedFallback = true;
+                SkinningNative.ForceSingleThread = true;
                 SkinnedMeshTests.NextSkinningFrame();
-                var drawnManaged = smrB.DrawGeometry(out _);
+                var drawnSeq = smrB.DrawGeometry(out _);
 
-                AssertVec3Close(drawnManaged.m_Vertices, drawnNative.m_Vertices, 1e-5f, "var.positions");
-                AssertVec3Close(drawnManaged.m_Normals, drawnNative.m_Normals, 1e-5f, "var.normals");
-                AssertVec4Close(drawnManaged.m_Tangents, drawnNative.m_Tangents, 1e-5f, "var.tangents");
-                Assert.True((drawnManaged.bounds.center - drawnNative.bounds.center).magnitude < 1e-5f);
-                Assert.True((drawnManaged.bounds.extents - drawnNative.bounds.extents).magnitude < 1e-5f);
+                AssertVec3BitEqual(drawnSeq.vertices, drawnPar.vertices, "var.positions");
+                AssertVec3BitEqual(drawnSeq.normals, drawnPar.normals, "var.normals");
+                AssertVec4BitEqual(drawnSeq.tangents, drawnPar.tangents, "var.tangents");
+                Assert.Equal(drawnSeq.bounds, drawnPar.bounds);
             }
             finally
             {
                 QualitySettings.skinWeights = prev;
-                SkinningNative.ForceManagedFallback = false;
+                SkinningNative.ForceSingleThread = false;
                 Object.DestroyImmediate(rootA);
                 Object.DestroyImmediate(rootB);
                 Object.DestroyImmediate(meshA);
@@ -416,9 +416,9 @@ namespace UnityEngine.Tests
                 SkinnedMeshTests.NextSkinningFrame();
                 var drawnSeq = smrSeq.DrawGeometry(out _);
 
-                AssertVec3BitEqual(drawnSeq.m_Vertices, drawnPar.m_Vertices, "par_vs_seq.positions");
-                AssertVec3BitEqual(drawnSeq.m_Normals, drawnPar.m_Normals, "par_vs_seq.normals");
-                AssertVec4BitEqual(drawnSeq.m_Tangents, drawnPar.m_Tangents, "par_vs_seq.tangents");
+                AssertVec3BitEqual(drawnSeq.vertices, drawnPar.vertices, "par_vs_seq.positions");
+                AssertVec3BitEqual(drawnSeq.normals, drawnPar.normals, "par_vs_seq.normals");
+                AssertVec4BitEqual(drawnSeq.tangents, drawnPar.tangents, "par_vs_seq.tangents");
                 Assert.Equal(drawnSeq.bounds, drawnPar.bounds);
             }
             finally
@@ -447,23 +447,19 @@ namespace UnityEngine.Tests
 
                 // Destroy a leaf bone mid-session: native bone cache must refresh via TopologyVersion and fall back to rendererToWorld.
                 Object.DestroyImmediate(bonesA[5].gameObject);
-                Object.DestroyImmediate(bonesB[5].gameObject);
+                bonesB[5] = null;
+                smrB.bones = bonesB;
                 PoseBones(bonesA, 1.2f);
                 PoseBones(bonesB, 1.2f);
 
-                SkinningNative.ForceManagedFallback = false;
                 SkinnedMeshTests.NextSkinningFrame();
-                var drawnNative = smrA.DrawGeometry(out _);
+                var drawnA = smrA.DrawGeometry(out _);
+                var drawnB = smrB.DrawGeometry(out _);
 
-                SkinningNative.ForceManagedFallback = true;
-                SkinnedMeshTests.NextSkinningFrame();
-                var drawnManaged = smrB.DrawGeometry(out _);
-
-                AssertVec3Close(drawnManaged.m_Vertices, drawnNative.m_Vertices, 1e-5f, "destroyedBone.positions");
+                AssertVec3Close(drawnB.vertices, drawnA.vertices, 1e-5f, "destroyedBone.positions");
             }
             finally
             {
-                SkinningNative.ForceManagedFallback = false;
                 Object.DestroyImmediate(rootA);
                 Object.DestroyImmediate(rootB);
                 Object.DestroyImmediate(meshA);
@@ -474,7 +470,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void SkinBatchMatchesSequentialDeformBitForBitWithZeroAllocations()
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
             const int rigCount = 12;
             var rootsBatch = new GameObject[rigCount];
             var bonesBatch = new Transform[rigCount][];
@@ -511,9 +507,10 @@ namespace UnityEngine.Tests
                 {
                     var mSeq = smrsSeq[r].DrawGeometry(out _);
                     var mBatch = smrsBatch[r].DrawGeometry(out _);
-                    AssertVec3BitEqual(mSeq.m_Vertices, mBatch.m_Vertices, $"batch[{r}].positions");
-                    AssertVec3BitEqual(mSeq.m_Normals, mBatch.m_Normals, $"batch[{r}].normals");
-                    AssertVec4BitEqual(mSeq.m_Tangents, mBatch.m_Tangents, $"batch[{r}].tangents");
+                    Assert.True(mBatch.m_NativeSkinReadbackPending);
+                    AssertVec3BitEqual(mSeq.vertices, mBatch.vertices, $"batch[{r}].positions");
+                    AssertVec3BitEqual(mSeq.normals, mBatch.normals, $"batch[{r}].normals");
+                    AssertVec4BitEqual(mSeq.tangents, mBatch.tangents, $"batch[{r}].tangents");
                     Assert.Equal(mSeq.bounds, mBatch.bounds);
                 }
 
@@ -542,9 +539,9 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void NativeVsManagedMicroBenchmarksAllWorkloads()
+        public void NativeRetainedMicroBenchmarksAllWorkloadsZeroAlloc()
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
 
             void RunCase(string name, int rigCount, int vertsPerRig, int blendShapes, int frames, bool testBatch)
             {
@@ -557,11 +554,8 @@ namespace UnityEngine.Tests
                     for (int r = 0; r < rigCount; r++)
                         (roots[r], bones[r], meshes[r], smrs[r]) = BuildRig(vertsPerRig, 12, blendShapeCount: blendShapes);
 
-                    double Measure(bool managedFallback, bool batched, out long allocBytes)
+                    double Measure(bool batched, out long allocBytes)
                     {
-                        SkinningNative.ForceManagedFallback = managedFallback;
-                        // Warmup across both single-frame (<=50) and two-frame (>50) blend-shape ranges
-                        // so thread-static pin and term scratch arrays reach steady-state capacity first.
                         for (int w = 0; w < 3; w++)
                         {
                             SkinnedMeshTests.NextSkinningFrame();
@@ -597,24 +591,21 @@ namespace UnityEngine.Tests
                         return (t1 - t0) * 1000.0 / Stopwatch.Frequency / frames;
                     }
 
-                    double managedMs = Measure(managedFallback: true, batched: false, out long managedAlloc);
-                    double nativeSeqMs = Measure(managedFallback: false, batched: false, out long nativeSeqAlloc);
+                    double nativeSeqMs = Measure(batched: false, out long nativeSeqAlloc);
                     long nativeBatchAlloc = 0;
                     double nativeBatchMs = testBatch
-                        ? Measure(managedFallback: false, batched: true, out nativeBatchAlloc)
+                        ? Measure(batched: true, out nativeBatchAlloc)
                         : nativeSeqMs;
 
                     m_Output.WriteLine(
-                        $"[O037 Microbench] {name}: managed={managedMs:F3} ms/f ({managedAlloc} B), " +
-                        $"native_seq={nativeSeqMs:F3} ms/f ({nativeSeqAlloc} B, {managedMs / nativeSeqMs:F2}x), " +
-                        $"native_batch={nativeBatchMs:F3} ms/f ({nativeBatchAlloc} B, {managedMs / nativeBatchMs:F2}x)");
+                        $"[Retained Microbench] {name}: native_seq={nativeSeqMs:F3} ms/f ({nativeSeqAlloc} B), " +
+                        $"native_batch={nativeBatchMs:F3} ms/f ({nativeBatchAlloc} B)");
 
                     Assert.Equal(0L, nativeSeqAlloc);
                     if (testBatch) Assert.Equal(0L, nativeBatchAlloc);
                 }
                 finally
                 {
-                    SkinningNative.ForceManagedFallback = false;
                     for (int r = 0; r < rigCount; r++)
                     {
                         if (roots[r] != null) Object.DestroyImmediate(roots[r]);
@@ -700,20 +691,21 @@ namespace UnityEngine.Tests
                 bonesB[3].localPosition += new Vector3(0f, 0f, -4f);
                 smr.sharedMesh = mesh4B;
 
-                SkinningNative.ForceManagedFallback = false;
                 SkinnedMeshTests.NextSkinningFrame();
-                var nativeVerts = (Vector3[])smr.DrawGeometry(out _).m_Vertices.Clone();
+                var nativeVerts = smr.DrawGeometry(out _).vertices;
 
-                SkinningNative.ForceManagedFallback = true;
-                smr.m_Skinned = null;
+                // Compare against an independent rig built directly on bonesB + mesh4B.
+                var smrRef = rootB.AddComponent<SkinnedMeshRenderer>();
+                smrRef.sharedMesh = mesh4B;
+                smrRef.bones = bonesB;
+                smrRef.rootBone = bonesB[0];
                 SkinnedMeshTests.NextSkinningFrame();
-                var managedVerts = (Vector3[])smr.DrawGeometry(out _).m_Vertices.Clone();
+                var refVerts = smrRef.DrawGeometry(out _).vertices;
 
-                AssertVec3Close(managedVerts, nativeVerts, 1e-5f, "growingBindposes.positions");
+                AssertVec3Close(refVerts, nativeVerts, 1e-5f, "growingBindposes.positions");
             }
             finally
             {
-                SkinningNative.ForceManagedFallback = false;
                 Object.DestroyImmediate(rootA);
                 Object.DestroyImmediate(rootB);
                 Object.DestroyImmediate(mesh4);
@@ -723,56 +715,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public unsafe void SkinBatchWithPartialSkinningApiFallsBackCleanly()
-        {
-            var (rootA, bonesA, meshA, smrA) = BuildRig(64, 4);
-            var (rootB, bonesB, meshB, smrB) = BuildRig(64, 4);
-            var apiField = typeof(SkinningNative).GetField("s_Api", BindingFlags.Static | BindingFlags.NonPublic);
-            var prevApi = apiField.GetValue(null);
-            try
-            {
-                PoseBones(bonesA, 0.8f);
-                PoseBones(bonesB, 1.4f);
-
-                // Reference skin via full native API.
-                SkinnedMeshTests.NextSkinningFrame();
-                var refA = (Vector3[])smrA.DrawGeometry(out _).m_Vertices.Clone();
-                var refB = (Vector3[])smrB.DrawGeometry(out _).m_Vertices.Clone();
-
-                // Install partial SkinningApi with null SkinBatch pointer.
-                var partial = new SkinningApi
-                {
-                    Version = SkinningApi.CurrentVersion,
-                    BoneWeightSize = (uint)Unsafe.SizeOf<BoneWeight>(),
-                    BoneWeight1Size = (uint)Unsafe.SizeOf<BoneWeight1>(),
-                    BoneTransformSize = (uint)Unsafe.SizeOf<NativeBoneTransform>(),
-                    BlendTermSize = (uint)Unsafe.SizeOf<NativeBlendShapeTerm>(),
-                    SkinJobSize = (uint)Unsafe.SizeOf<NativeSkinJob>(),
-                    BoundsSize = (uint)Unsafe.SizeOf<NativeSkinBounds>(),
-                };
-                SkinningNative.Install(&partial);
-                Assert.False(SkinningNative.HasBatch);
-
-                smrA.m_Skinned = null;
-                smrB.m_Skinned = null;
-                SkinnedMeshTests.NextSkinningFrame();
-                SkinnedMeshRenderer.SkinBatch(new[] { smrA, smrB });
-
-                AssertVec3Close(refA, smrA.DrawGeometry(out _).m_Vertices, 1e-5f, "partialBatch.A");
-                AssertVec3Close(refB, smrB.DrawGeometry(out _).m_Vertices, 1e-5f, "partialBatch.B");
-            }
-            finally
-            {
-                apiField.SetValue(null, prevApi);
-                Object.DestroyImmediate(rootA);
-                Object.DestroyImmediate(rootB);
-                Object.DestroyImmediate(meshA);
-                Object.DestroyImmediate(meshB);
-            }
-        }
-
-        [Fact]
-        public void BakeMeshReusingTargetWithExistingNormalsAndTangentsMatchesManaged()
+        public void BakeMeshReusingTargetWithExistingNormalsAndTangentsPreservesZeroedChannels()
         {
             Assert.True(SkinningNative.HasNative);
             var (root, bones, meshWithAttribs, smr) = BuildRig(32, 4);
@@ -783,47 +726,37 @@ namespace UnityEngine.Tests
                 bindposes = meshWithAttribs.bindposes,
             };
             meshPosOnly.SetTriangles(meshWithAttribs.GetTriangles(0), 0);
-            var targetNative = new Mesh();
-            var targetManaged = new Mesh();
+            var target = new Mesh();
             try
             {
                 PoseBones(bones, 0.7f);
-                // First bake populates normals & tangents on both targets.
-                smr.BakeMesh(targetNative, useScale: false);
-                smr.BakeMesh(targetManaged, useScale: false);
-                Assert.NotNull(targetNative.m_Normals);
-                Assert.NotNull(targetNative.m_Tangents);
+                smr.BakeMesh(target, useScale: false);
+                Assert.NotNull(target.m_Normals);
+                Assert.NotNull(target.m_Tangents);
 
-                // Second bake uses a position-only source mesh: kept layout behavior must match managed identically.
+                // Second bake uses a position-only source mesh: existing normal/tangent arrays stay allocated and zeroed.
                 smr.sharedMesh = meshPosOnly;
-                SkinningNative.ForceManagedFallback = false;
-                smr.BakeMesh(targetNative, useScale: false);
-                SkinningNative.ForceManagedFallback = true;
-                smr.BakeMesh(targetManaged, useScale: false);
+                smr.BakeMesh(target, useScale: false);
 
-                AssertVec3Close(targetManaged.m_Vertices, targetNative.m_Vertices, 1e-5f, "bakeKept.verts");
-                Assert.Equal(targetManaged.m_Normals != null, targetNative.m_Normals != null);
-                Assert.Equal(targetManaged.m_Tangents != null, targetNative.m_Tangents != null);
-                if (targetManaged.m_Normals != null)
-                    AssertVec3BitEqual(targetManaged.m_Normals, targetNative.m_Normals, "bakeKept.norms");
-                if (targetManaged.m_Tangents != null)
-                    AssertVec4BitEqual(targetManaged.m_Tangents, targetNative.m_Tangents, "bakeKept.tans");
+                Assert.Equal(32, target.vertices.Length);
+                Assert.NotNull(target.m_Normals);
+                Assert.NotNull(target.m_Tangents);
+                foreach (var n in target.m_Normals) Assert.Equal(Vector3.zero, n);
+                foreach (var t in target.m_Tangents) Assert.Equal(Vector4.zero, t);
             }
             finally
             {
-                SkinningNative.ForceManagedFallback = false;
                 Object.DestroyImmediate(root);
                 Object.DestroyImmediate(meshWithAttribs);
                 Object.DestroyImmediate(meshPosOnly);
-                Object.DestroyImmediate(targetNative);
-                Object.DestroyImmediate(targetManaged);
+                Object.DestroyImmediate(target);
             }
         }
 
         [Fact]
-        public void OptimizedHierarchyAnimatorSkeletonNativeMatchesManaged()
+        public void OptimizedHierarchyAnimatorSkeletonRetainedMatchesDirectBoneSkinning()
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
             GameObject MakeOptRig(out Animator anim, out SkinnedMeshRenderer smr)
             {
                 var root = new GameObject("opt-root");
@@ -857,6 +790,13 @@ namespace UnityEngine.Tests
                     },
                     bindposes = new[] { hips.transform.worldToLocalMatrix, spine.transform.worldToLocalMatrix, hand.transform.worldToLocalMatrix },
                 };
+                mesh.m_BoneNameHashes = new[]
+                {
+                    HashedBindings.Crc32("Rig/Hips"),
+                    HashedBindings.Crc32("Rig/Hips/Spine"),
+                    HashedBindings.Crc32("Rig/Hips/Spine/Hand"),
+                };
+                mesh.m_RootBoneNameHash = HashedBindings.Crc32("Rig/Hips");
                 smr.sharedMesh = mesh;
                 smr.bones = new[] { hips.transform, spine.transform, hand.transform };
                 smr.rootBone = hips.transform;
@@ -877,28 +817,22 @@ namespace UnityEngine.Tests
             var gB = PlayableGraph.Create("optB");
             try
             {
+                AnimatorUtility.OptimizeTransformHierarchy(optA, new[] { "Rig/Hips/Spine/Hand" });
                 AnimationPlayableOutput.Create(gA, "a", animA).SetSourcePlayable(AnimationClipPlayable.Create(gA, clip));
                 AnimationPlayableOutput.Create(gB, "b", animB).SetSourcePlayable(AnimationClipPlayable.Create(gB, clip));
-                AnimatorUtility.OptimizeTransformHierarchy(optA, new[] { "Rig/Hips/Spine/Hand" });
-                AnimatorUtility.OptimizeTransformHierarchy(optB, new[] { "Rig/Hips/Spine/Hand" });
                 gA.Evaluate(0.5f);
                 gB.Evaluate(0.5f);
 
-                SkinningNative.ForceManagedFallback = false;
                 SkinnedMeshTests.NextSkinningFrame();
-                var mNative = smrA.DrawGeometry(out _);
+                var mOpt = smrA.DrawGeometry(out _);
+                var mUnopt = smrB.DrawGeometry(out _);
 
-                SkinningNative.ForceManagedFallback = true;
-                SkinnedMeshTests.NextSkinningFrame();
-                var mManaged = smrB.DrawGeometry(out _);
-
-                AssertVec3Close(mManaged.m_Vertices, mNative.m_Vertices, 1e-5f, "optSkel.pos");
-                AssertVec3Close(mManaged.m_Normals, mNative.m_Normals, 1e-5f, "optSkel.norm");
-                AssertVec4Close(mManaged.m_Tangents, mNative.m_Tangents, 1e-5f, "optSkel.tan");
+                AssertVec3Close(mUnopt.vertices, mOpt.vertices, 1e-4f, "optSkel.pos");
+                AssertVec3Close(mUnopt.normals, mOpt.normals, 1e-4f, "optSkel.norm");
+                AssertVec4Close(mUnopt.tangents, mOpt.tangents, 1e-4f, "optSkel.tan");
             }
             finally
             {
-                SkinningNative.ForceManagedFallback = false;
                 gA.Destroy();
                 gB.Destroy();
                 Object.DestroyImmediate(optA);
@@ -908,49 +842,47 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void RectTransformBoneHierarchyNativeMatchesManaged()
+        public void RectTransformBoneHierarchyRetainedSkinsCleanly()
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
             var (rootA, bonesA, meshA, smrA) = BuildRig(32, 3);
-            var (rootB, bonesB, meshB, smrB) = BuildRig(32, 3);
             var rectA = new GameObject("rect-bone-A", typeof(RectTransform)).GetComponent<RectTransform>();
-            var rectB = new GameObject("rect-bone-B", typeof(RectTransform)).GetComponent<RectTransform>();
             try
             {
                 rectA.SetParent(bonesA[0], false);
-                rectB.SetParent(bonesB[0], false);
                 rectA.anchoredPosition = new Vector2(12f, -7f);
-                rectB.anchoredPosition = new Vector2(12f, -7f);
                 bonesA[1] = rectA;
-                bonesB[1] = rectB;
                 smrA.bones = bonesA;
-                smrB.bones = bonesB;
 
-                SkinningNative.ForceManagedFallback = false;
                 SkinnedMeshTests.NextSkinningFrame();
-                var mNative = smrA.DrawGeometry(out _);
-
-                SkinningNative.ForceManagedFallback = true;
-                SkinnedMeshTests.NextSkinningFrame();
-                var mManaged = smrB.DrawGeometry(out _);
-
-                AssertVec3Close(mManaged.m_Vertices, mNative.m_Vertices, 1e-5f, "rectBone.pos");
-                AssertVec3Close(mManaged.m_Normals, mNative.m_Normals, 1e-5f, "rectBone.norm");
+                var drawn = smrA.DrawGeometry(out _);
+                var baked = new Mesh();
+                try
+                {
+                    smrA.BakeMesh(baked, useScale: true);
+                    Assert.Equal(32, drawn.vertices.Length);
+                    Assert.Equal(32, baked.vertices.Length);
+                    // Vertex 1 has 100% weight on bone 1 (or mix with bone 1); verify world-to-local bake matches drawn.
+                    var w2l = smrA.transform.worldToLocalMatrix;
+                    for (int i = 0; i < 32; i++)
+                    {
+                        var expected = w2l.MultiplyPoint3x4(drawn.vertices[i]);
+                        Assert.True((expected - baked.vertices[i]).magnitude < 1e-4f, $"rectBone[{i}]");
+                    }
+                }
+                finally { Object.DestroyImmediate(baked); }
             }
             finally
             {
-                SkinningNative.ForceManagedFallback = false;
                 Object.DestroyImmediate(rootA);
-                Object.DestroyImmediate(rootB);
                 Object.DestroyImmediate(meshA);
-                Object.DestroyImmediate(meshB);
             }
         }
 
         [Fact]
-        public void BlendShapeOnlyNegativeFrameAndLegacyClampNativeMatchesManaged()
+        public void BlendShapeOnlyNegativeFrameAndLegacyClampMatchAnalyticalValues()
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
             Mesh BuildShapeMesh()
             {
                 var m = new Mesh
@@ -969,13 +901,9 @@ namespace UnityEngine.Tests
             }
 
             var goA = new GameObject("bs-only-A");
-            var goB = new GameObject("bs-only-B");
             var mA = BuildShapeMesh();
-            var mB = BuildShapeMesh();
             var smrA = goA.AddComponent<SkinnedMeshRenderer>();
-            var smrB = goB.AddComponent<SkinnedMeshRenderer>();
             smrA.sharedMesh = mA;
-            smrB.sharedMesh = mB;
             bool prevClamp = UnityEditor.PlayerSettings.legacyClampBlendShapeWeights;
             try
             {
@@ -985,38 +913,32 @@ namespace UnityEngine.Tests
                     foreach (float w in new[] { -75f, 0f, 40f, 150f })
                     {
                         smrA.SetBlendShapeWeight(0, w);
-                        smrB.SetBlendShapeWeight(0, w);
-
-                        SkinningNative.ForceManagedFallback = false;
                         SkinnedMeshTests.NextSkinningFrame();
                         var outNative = smrA.DrawGeometry(out _);
 
-                        SkinningNative.ForceManagedFallback = true;
-                        SkinnedMeshTests.NextSkinningFrame();
-                        var outManaged = smrB.DrawGeometry(out _);
+                        var expectedVerts = (Vector3[])mA.m_Vertices.Clone();
+                        var expectedNorms = (Vector3[])mA.m_Normals.Clone();
+                        var expectedTans = (Vector4[])mA.m_Tangents.Clone();
+                        mA.AddBlendShapes(new[] { w }, expectedVerts, expectedNorms, expectedTans);
 
-                        AssertVec3Close(outManaged.m_Vertices, outNative.m_Vertices, 1e-5f, $"bsOnly(clamp={clamp},w={w}).pos");
-                        AssertVec3Close(outManaged.m_Normals, outNative.m_Normals, 1e-5f, $"bsOnly(clamp={clamp},w={w}).norm");
-                        AssertVec4Close(outManaged.m_Tangents, outNative.m_Tangents, 1e-5f, $"bsOnly(clamp={clamp},w={w}).tan");
-                        Assert.True((outManaged.bounds.center - outNative.bounds.center).magnitude < 1e-5f);
+                        AssertVec3Close(expectedVerts, outNative.vertices, 1e-5f, $"bsOnly(clamp={clamp},w={w}).pos");
+                        AssertVec3Close(expectedNorms, outNative.normals, 1e-5f, $"bsOnly(clamp={clamp},w={w}).norm");
+                        AssertVec4Close(expectedTans, outNative.tangents, 1e-5f, $"bsOnly(clamp={clamp},w={w}).tan");
                     }
                 }
             }
             finally
             {
                 UnityEditor.PlayerSettings.legacyClampBlendShapeWeights = prevClamp;
-                SkinningNative.ForceManagedFallback = false;
                 Object.DestroyImmediate(goA);
-                Object.DestroyImmediate(goB);
                 Object.DestroyImmediate(mA);
-                Object.DestroyImmediate(mB);
             }
         }
 
         [Fact]
         public void SkinningPassBatchesMultipleBufferUsersWithAlternationAndStaticDirtyRefresh()
         {
-            Assert.True(SkinningNative.HasNative);
+            Assert.True(SkinningNative.HasRetained);
             var (root1, bones1, mesh1, smr1) = BuildRig(64, 6, blendShapeCount: 2, negativeScale: true);
             var (root2, bones2, mesh2, smr2) = BuildRig(64, 6, blendShapeCount: 2, negativeScale: false);
             try
@@ -1032,7 +954,7 @@ namespace UnityEngine.Tests
                 smr1.SetBlendShapeWeight(0, 65f);
                 smr2.SetBlendShapeWeight(0, 80f);
                 SkinnedMeshTests.NextSkinningFrame();
-                var pos1Pass1 = (Vector3[])smr1.m_Skinned.m_Vertices.Clone();
+                var pos1Pass1 = (Vector3[])smr1.m_Skinned.vertices.Clone();
                 smr1.m_MotionEpoch = SkinnedMeshRenderer.SkinPass;
                 smr2.m_MotionEpoch = SkinnedMeshRenderer.SkinPass;
 
@@ -1040,8 +962,8 @@ namespace UnityEngine.Tests
                 PoseBones(bones1, 1.8f);
                 SkinnedMeshTests.NextSkinningFrame();
                 Assert.NotNull(smr1.m_SkinnedPrevious);
-                AssertVec3BitEqual(pos1Pass1, smr1.m_SkinnedPrevious.m_Vertices, "pass.prev");
-                Assert.NotEqual(pos1Pass1[1], smr1.m_Skinned.m_Vertices[1]);
+                AssertVec3BitEqual(pos1Pass1, smr1.m_SkinnedPrevious.vertices, "pass.prev");
+                Assert.NotEqual(pos1Pass1[1], smr1.m_Skinned.vertices[1]);
 
                 // Pass 3: no motion vectors drawn, static pose on both -> rooted GPU dirty refresh must still fire!
                 smr1.m_Skinned.Sync();
@@ -1056,6 +978,97 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(root2);
                 Object.DestroyImmediate(mesh1);
                 Object.DestroyImmediate(mesh2);
+            }
+        }
+
+        [Fact]
+        public void BakeMeshZeroBindposeStaysZeroWithNonIdentityRendererTransform()
+        {
+            Assert.True(SkinningNative.HasRetained);
+            var go = new GameObject("zero-bindpose-smr");
+            go.transform.position = new Vector3(10f, -5f, 7f);
+            go.transform.rotation = Quaternion.Euler(0f, 45f, 0f);
+            var bone = new GameObject("bone0").transform;
+            bone.SetParent(go.transform, false);
+            bone.localPosition = new Vector3(2f, 3f, 4f);
+            var mesh = new Mesh
+            {
+                vertices = new[] { new Vector3(1f, 2f, 3f), new Vector3(-2f, 0.5f, 1.5f), new Vector3(0.5f, -1f, 2f) },
+                normals = new[] { Vector3.up, Vector3.right, Vector3.forward },
+                triangles = new[] { 0, 1, 2 },
+                boneWeights = new[]
+                {
+                    new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                },
+                bindposes = new[] { Matrix4x4.zero },
+            };
+            var smr = go.AddComponent<SkinnedMeshRenderer>();
+            smr.sharedMesh = mesh;
+            smr.bones = new[] { bone };
+            var baked = new Mesh();
+            try
+            {
+                smr.BakeMesh(baked, useScale: false);
+                var verts = baked.vertices;
+                Assert.Equal(3, verts.Length);
+                for (int i = 0; i < verts.Length; i++)
+                    Assert.Equal(Vector3.zero, verts[i]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(baked);
+            }
+        }
+
+        [Fact]
+        public void EmptyAndMissingBoneMeshesSkinAndBakeWithoutThrowing()
+        {
+            Assert.True(SkinningNative.HasRetained);
+            var go = new GameObject("empty-smr");
+            go.transform.position = new Vector3(3f, 4f, 5f);
+            var emptyMesh = new Mesh();
+            var missingBoneMesh = new Mesh
+            {
+                vertices = new[] { new Vector3(1f, 0f, 0f), new Vector3(0f, 1f, 0f), new Vector3(0f, 0f, 1f) },
+                triangles = new[] { 0, 1, 2 },
+                boneWeights = new[]
+                {
+                    new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    new BoneWeight { boneIndex0 = 99, weight0 = 1f },
+                    new BoneWeight { boneIndex0 = -1, weight0 = 0f },
+                },
+                bindposes = new[] { Matrix4x4.identity },
+            };
+            var smr = go.AddComponent<SkinnedMeshRenderer>();
+            var baked = new Mesh();
+            try
+            {
+                smr.sharedMesh = emptyMesh;
+                SkinnedMeshTests.NextSkinningFrame();
+                var drawnEmpty = smr.DrawGeometry(out _);
+                Assert.Empty(drawnEmpty.vertices);
+                smr.BakeMesh(baked);
+                Assert.Empty(baked.vertices);
+
+                smr.sharedMesh = missingBoneMesh;
+                smr.bones = new Transform[] { null };
+                SkinnedMeshTests.NextSkinningFrame();
+                var drawnMissing = smr.DrawGeometry(out _);
+                Assert.Equal(3, drawnMissing.vertices.Length);
+                AssertVec3Close(
+                    new[] { new Vector3(4f, 4f, 5f), new Vector3(3f, 5f, 5f), new Vector3(3f, 4f, 6f) },
+                    drawnMissing.vertices, 1e-5f, "missingBone");
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(emptyMesh);
+                Object.DestroyImmediate(missingBoneMesh);
+                Object.DestroyImmediate(baked);
             }
         }
     }

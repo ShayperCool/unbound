@@ -153,6 +153,7 @@ namespace Unbound.Runtime
             while (s_LeakedHeaders.TryDequeue(out _)) { }
             BumpTopologyVersion();
             RenderWorldNative.ResetAll();
+            SkinningNative.ResetRetained();
             var api = s_Api;
             if (api != null)
                 api->ResetAll();

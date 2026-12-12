@@ -449,6 +449,7 @@ namespace Unbound.MobileHost
                     if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
                     var drawMesh = smr.DrawGeometry(out var drawModel);
                     if (drawMesh == null) continue;
+                    if (drawMesh.m_NativeSkinReadbackPending) drawMesh.EnsureNativeSkinReadback();
                     bool isPacked = backend.IsPackedMesh(drawMesh);
                     if (!isPacked && (drawMesh.m_Vertices == null || drawMesh.m_Vertices.Length == 0)) continue;
                     bool isDeformed = !ReferenceEquals(drawMesh, srcMesh);

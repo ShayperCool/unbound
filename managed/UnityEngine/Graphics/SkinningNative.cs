@@ -84,11 +84,76 @@ namespace Unbound.Runtime
         internal NativeSkinBounds* OutBounds;
     }
 
+    /// <summary>One blend-shape frame uploaded into a retained native skin source mesh.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeSkinSourceBlendFrame
+    {
+        internal float Weight;
+        internal uint VertsLen;
+        internal uint NormsLen;
+        internal uint TansLen;
+        internal Vector3* Verts;
+        internal Vector3* Norms;
+        internal Vector3* Tans;
+    }
+
+    /// <summary>Immutable/versioned bind-pose mesh description uploaded once per source mesh.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeSkinSourceDesc
+    {
+        internal uint VertexCount;
+        internal uint Flags;
+        internal Vector3* Positions;
+        internal Vector3* Normals;
+        internal Vector4* Tangents;
+        internal BoneWeight* FixedWeights;
+        internal uint FixedWeightsLen;
+        internal uint VarCountsLen;
+        internal byte* VarCounts;
+        internal int* VarOffsets;
+        internal uint VarOffsetsLen;
+        internal uint VarInfluencesLen;
+        internal BoneWeight1* VarInfluences;
+        internal uint* BlendShapeFrameCounts;
+        internal uint BlendShapeCount;
+        internal uint BlendFrameTotal;
+        internal NativeSkinSourceBlendFrame* BlendFrames;
+    }
+
+    /// <summary>Retained deformation job referencing native source and output buffers.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeRetainedSkinJob
+    {
+        internal ulong SourceId;
+        internal ulong OutputId;
+        internal uint Flags;
+        internal uint MaxBones;
+        internal uint BoneCount;
+        internal uint BlendWeightCount;
+        internal Matrix4x4* Matrices;
+        internal Matrix4x4* NormalMatrices;
+        internal float* BlendWeights;
+        internal Matrix4x4 Fallback;
+        internal Matrix4x4 NormalFallback;
+        internal NativeSkinBounds* OutBounds;
+    }
+
+    /// <summary>Summary of a native deformed output buffer returned by readback.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeSkinOutputInfo
+    {
+        internal uint VertexCount;
+        internal uint HasNormals;
+        internal uint HasTangents;
+        internal uint Pad;
+        internal NativeSkinBounds Bounds;
+    }
+
     /// <summary>Native skinning C function table (<c>crates/unbound-world/src/skinning.rs</c>).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct SkinningApi
     {
-        internal const uint CurrentVersion = 1;
+        internal const uint CurrentVersion = 2;
 
         internal uint Version;
         internal uint BoneWeightSize;
@@ -97,6 +162,10 @@ namespace Unbound.Runtime
         internal uint BlendTermSize;
         internal uint SkinJobSize;
         internal uint BoundsSize;
+        internal uint RetainedJobSize;
+        internal uint SourceDescSize;
+        internal uint SourceBlendFrameSize;
+        internal uint OutputInfoSize;
         internal uint Pad;
 
         internal delegate* unmanaged[Cdecl]<
@@ -111,6 +180,15 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<NativeSkinJob*, uint, void> SkinBatch;
         internal delegate* unmanaged[Cdecl]<uint, Vector3*, Vector3*, Vector4*, NativeBlendShapeTerm*, uint, int, void> ApplyBlendShapes;
         internal delegate* unmanaged[Cdecl]<uint, Matrix4x4*, Vector3*, Vector3*, Vector3*, Vector3*, Vector4*, Vector4*, NativeSkinBounds*, int, void> TransformVertices;
+
+        internal delegate* unmanaged[Cdecl]<ulong, NativeSkinSourceDesc*, ulong> SourceUpsert;
+        internal delegate* unmanaged[Cdecl]<ulong, void> SourceDestroy;
+        internal delegate* unmanaged[Cdecl]<ulong> OutputCreate;
+        internal delegate* unmanaged[Cdecl]<ulong, void> OutputDestroy;
+        internal delegate* unmanaged[Cdecl]<NativeRetainedSkinJob*, int> SkinMeshRetained;
+        internal delegate* unmanaged[Cdecl]<NativeRetainedSkinJob*, uint, int> SkinBatchRetained;
+        internal delegate* unmanaged[Cdecl]<ulong, Vector3*, Vector3*, Vector4*, uint, NativeSkinOutputInfo*, int> OutputReadback;
+        internal delegate* unmanaged[Cdecl]<void> ResetRetained;
     }
 
     /// <summary>Managed representation of one resolved active blend-shape contribution prior to pinning.</summary>
@@ -133,20 +211,34 @@ namespace Unbound.Runtime
         internal const uint FlagSameNormalMat = 1u << 2;
         internal const uint FlagComputeBounds = 1u << 3;
         internal const uint FlagForceSingleThread = 1u << 4;
+        internal const uint FlagClampBlendWeights = 1u << 5;
+        internal const uint SourceFlagVariableWeights = 1u << 0;
 
         static SkinningApi* s_Api;
+        static long s_RetainedResetEpoch;
 
-        // Internal test toggles for differential native vs managed and parallel vs single-thread checks.
+        internal static long RetainedResetEpoch => System.Threading.Volatile.Read(ref s_RetainedResetEpoch);
+
+        // Internal test toggles for differential native vs single-thread checks.
         internal static bool ForceManagedFallback;
         internal static bool ForceSingleThread;
 
         [ThreadStatic] static ManagedBlendShapeTerm[] t_ManagedTerms;
         [ThreadStatic] static NativeBlendShapeTerm[] t_NativeTerms;
         [ThreadStatic] static GCHandle[] t_Pins;
+        [ThreadStatic] static uint[] t_BlendFrameCounts;
+        [ThreadStatic] static NativeSkinSourceBlendFrame[] t_BlendFrames;
 
         internal static bool HasNative => s_Api != null;
         internal static bool Enabled => s_Api != null && !ForceManagedFallback;
         internal static bool HasBatch => Enabled && s_Api->SkinBatch != null;
+        internal static bool HasRetained =>
+            Enabled
+            && s_Api->SourceUpsert != null
+            && s_Api->OutputCreate != null
+            && s_Api->SkinMeshRetained != null
+            && s_Api->SkinBatchRetained != null
+            && s_Api->OutputReadback != null;
         internal static bool HasTransformVertices => Enabled && s_Api->TransformVertices != null;
 
         internal static void Install(void* table)
@@ -173,6 +265,18 @@ namespace Unbound.Runtime
             int boundsSize = Unsafe.SizeOf<NativeSkinBounds>();
             if (api->BoundsSize != (uint)boundsSize)
                 throw new InvalidOperationException($"native skin bounds size {api->BoundsSize}, managed size is {boundsSize}");
+            int retainedJobSize = Unsafe.SizeOf<NativeRetainedSkinJob>();
+            if (api->RetainedJobSize != (uint)retainedJobSize)
+                throw new InvalidOperationException($"native retained skin job size {api->RetainedJobSize}, managed size is {retainedJobSize}");
+            int sourceDescSize = Unsafe.SizeOf<NativeSkinSourceDesc>();
+            if (api->SourceDescSize != (uint)sourceDescSize)
+                throw new InvalidOperationException($"native skin source desc size {api->SourceDescSize}, managed size is {sourceDescSize}");
+            int sourceFrameSize = Unsafe.SizeOf<NativeSkinSourceBlendFrame>();
+            if (api->SourceBlendFrameSize != (uint)sourceFrameSize)
+                throw new InvalidOperationException($"native skin blend frame size {api->SourceBlendFrameSize}, managed size is {sourceFrameSize}");
+            int outputInfoSize = Unsafe.SizeOf<NativeSkinOutputInfo>();
+            if (api->OutputInfoSize != (uint)outputInfoSize)
+                throw new InvalidOperationException($"native skin output info size {api->OutputInfoSize}, managed size is {outputInfoSize}");
             s_Api = api;
         }
 
@@ -705,6 +809,178 @@ namespace Unbound.Runtime
             }
             bounds = Mesh.BoundsOf(nativeBounds.Min, nativeBounds.Max);
             return true;
+        }
+
+        internal static ulong UpsertSource(ulong existingId, Mesh mesh)
+        {
+            var api = s_Api;
+            if (!HasRetained || api == null || api->SourceUpsert == null || mesh == null)
+                return 0;
+            var positions = mesh.m_Vertices;
+            int vc = positions != null ? positions.Length : 0;
+            var normals = vc > 0 && mesh.m_Normals != null && mesh.m_Normals.Length == vc ? mesh.m_Normals : null;
+            var tangents = vc > 0 && mesh.m_Tangents != null && mesh.m_Tangents.Length == vc ? mesh.m_Tangents : null;
+            var varWeights = mesh.VariableSkinningWeights;
+            var fixedWeights = varWeights == null ? mesh.FixedSkinningWeights : null;
+
+            int shapeCount = mesh.m_BlendShapes.Count;
+            int totalFrames = 0;
+            for (int s = 0; s < shapeCount; s++)
+                totalFrames += mesh.m_BlendShapes[s].Frames.Count;
+
+            uint[] frameCounts = null;
+            NativeSkinSourceBlendFrame[] nativeFrames = null;
+            GCHandle[] pins = null;
+            int pinCount = 0;
+            if (shapeCount > 0 && totalFrames > 0)
+            {
+                if (t_BlendFrameCounts == null || t_BlendFrameCounts.Length < shapeCount)
+                    t_BlendFrameCounts = new uint[Math.Max(shapeCount, 16)];
+                if (t_BlendFrames == null || t_BlendFrames.Length < totalFrames)
+                    t_BlendFrames = new NativeSkinSourceBlendFrame[Math.Max(totalFrames, 16)];
+                frameCounts = t_BlendFrameCounts;
+                nativeFrames = t_BlendFrames;
+                pins = EnsurePins(totalFrames * 3);
+            }
+
+            try
+            {
+                int fCursor = 0;
+                if (frameCounts != null && nativeFrames != null)
+                {
+                    for (int s = 0; s < shapeCount; s++)
+                    {
+                        var frames = mesh.m_BlendShapes[s].Frames;
+                        frameCounts[s] = (uint)frames.Count;
+                        for (int fi = 0; fi < frames.Count; fi++)
+                        {
+                            var f = frames[fi];
+                            nativeFrames[fCursor++] = new NativeSkinSourceBlendFrame
+                            {
+                                Weight = f.Weight,
+                                VertsLen = f.Vertices != null ? (uint)f.Vertices.Length : 0u,
+                                NormsLen = f.Normals != null ? (uint)f.Normals.Length : 0u,
+                                TansLen = f.Tangents != null ? (uint)f.Tangents.Length : 0u,
+                                Verts = PinArray(f.Vertices, ref pins, ref pinCount),
+                                Norms = PinArray(f.Normals, ref pins, ref pinCount),
+                                Tans = PinArray(f.Tangents, ref pins, ref pinCount),
+                            };
+                        }
+                    }
+                }
+
+                fixed (Vector3* pPos = positions)
+                fixed (Vector3* pNorm = normals)
+                fixed (Vector4* pTan = tangents)
+                fixed (BoneWeight* pFixed = fixedWeights)
+                fixed (byte* pVarCounts = varWeights?.Counts)
+                fixed (int* pVarOffsets = varWeights?.Offsets)
+                fixed (BoneWeight1* pVarInf = varWeights?.Weights)
+                fixed (uint* pFrameCounts = frameCounts)
+                fixed (NativeSkinSourceBlendFrame* pFrames = nativeFrames)
+                {
+                    var desc = new NativeSkinSourceDesc
+                    {
+                        VertexCount = (uint)vc,
+                        Flags = varWeights != null ? SourceFlagVariableWeights : 0u,
+                        Positions = pPos,
+                        Normals = pNorm,
+                        Tangents = pTan,
+                        FixedWeights = pFixed,
+                        FixedWeightsLen = fixedWeights != null ? (uint)fixedWeights.Length : 0u,
+                        VarCounts = pVarCounts,
+                        VarCountsLen = varWeights?.Counts != null ? (uint)varWeights.Counts.Length : 0u,
+                        VarOffsets = pVarOffsets,
+                        VarOffsetsLen = varWeights?.Offsets != null ? (uint)varWeights.Offsets.Length : 0u,
+                        VarInfluences = pVarInf,
+                        VarInfluencesLen = varWeights?.Weights != null ? (uint)varWeights.Weights.Length : 0u,
+                        BlendShapeFrameCounts = pFrameCounts,
+                        BlendShapeCount = frameCounts != null ? (uint)shapeCount : 0u,
+                        BlendFrameTotal = nativeFrames != null ? (uint)fCursor : 0u,
+                        BlendFrames = pFrames,
+                    };
+                    return api->SourceUpsert(existingId, &desc);
+                }
+            }
+            finally
+            {
+                if (pinCount > 0) FreePins(pins, pinCount);
+            }
+        }
+
+        internal static void DestroySource(ulong id)
+        {
+            var api = s_Api;
+            if (id == 0 || api == null || api->SourceDestroy == null) return;
+            api->SourceDestroy(id);
+        }
+
+        internal static ulong CreateOutput()
+        {
+            var api = s_Api;
+            if (!HasRetained || api == null || api->OutputCreate == null) return 0;
+            return api->OutputCreate();
+        }
+
+        internal static void DestroyOutput(ulong id)
+        {
+            var api = s_Api;
+            if (id == 0 || api == null || api->OutputDestroy == null) return;
+            api->OutputDestroy(id);
+        }
+
+        internal static bool TrySkinMeshRetained(in NativeRetainedSkinJob job)
+        {
+            var api = s_Api;
+            if (!HasRetained || api == null || api->SkinMeshRetained == null) return false;
+            NativeRetainedSkinJob copy = job;
+            return api->SkinMeshRetained(&copy) != 0;
+        }
+
+        internal static bool TrySkinBatchRetained(NativeRetainedSkinJob[] jobs, int jobCount)
+        {
+            var api = s_Api;
+            if (!HasRetained || api == null || api->SkinBatchRetained == null) return false;
+            if (jobCount <= 0) return true;
+            if (jobs == null || jobs.Length < jobCount) return false;
+            fixed (NativeRetainedSkinJob* pJobs = jobs)
+                return api->SkinBatchRetained(pJobs, (uint)jobCount) != 0;
+        }
+
+        internal static bool TryReadbackOutput(
+            ulong outputId,
+            int vertexCount,
+            bool hasNormals,
+            bool hasTangents,
+            Vector3[] dstPositions,
+            Vector3[] dstNormals,
+            Vector4[] dstTangents,
+            out NativeSkinOutputInfo info)
+        {
+            info = default;
+            var api = s_Api;
+            if (outputId == 0 || api == null || api->OutputReadback == null) return false;
+            if (vertexCount > 0)
+            {
+                if (dstPositions == null || dstPositions.Length < vertexCount) return false;
+                if (hasNormals && (dstNormals == null || dstNormals.Length < vertexCount)) return false;
+                if (hasTangents && (dstTangents == null || dstTangents.Length < vertexCount)) return false;
+            }
+            fixed (Vector3* pPos = dstPositions)
+            fixed (Vector3* pNorm = hasNormals ? dstNormals : null)
+            fixed (Vector4* pTan = hasTangents ? dstTangents : null)
+            fixed (NativeSkinOutputInfo* pInfo = &info)
+            {
+                return api->OutputReadback(outputId, pPos, pNorm, pTan, (uint)vertexCount, pInfo) != 0;
+            }
+        }
+
+        internal static void ResetRetained()
+        {
+            System.Threading.Interlocked.Increment(ref s_RetainedResetEpoch);
+            var api = s_Api;
+            if (api == null || api->ResetRetained == null) return;
+            api->ResetRetained();
         }
     }
 }

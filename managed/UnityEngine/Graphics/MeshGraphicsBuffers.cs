@@ -103,6 +103,7 @@ namespace UnityEngine
         {
             if (!create && m_GraphicsVertexBuffers == null) return;
             if (!m_GraphicsBuffersDirty) return;
+            if (m_NativeSkinReadbackPending) EnsureNativeSkinReadback();
             bool firstData = m_GraphicsData == null;
             var data = m_GraphicsData ??= new MeshDataStore(true);
             bool needIndices = firstData || m_GraphicsDirtyIndices || m_GraphicsIndexBuffer == null;

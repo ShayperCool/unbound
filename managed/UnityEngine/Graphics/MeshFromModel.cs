@@ -135,6 +135,7 @@ namespace UnityEngine
         /// version so lazy hydration is invisible to callers and observers.</summary>
         internal void EnsureModelLoaded()
         {
+            if (m_NativeSkinReadbackPending) EnsureNativeSkinReadback();
             if (!m_DeferredModel || m_LoadingModel) return;
             m_LoadingModel = true;
             bool wasDirty = m_Dirty;

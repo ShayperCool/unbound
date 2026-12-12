@@ -80,6 +80,7 @@ namespace UnityEngine.Tests
             {
                 Time.s_FrameCount++;
                 var drawn = renderer.DrawGeometry(out _);
+                drawn.EnsureNativeSkinReadback();
                 var (positions, normals, tangents) = (drawn.m_Vertices, drawn.m_Normals, drawn.m_Tangents);
                 Assert.Equal(new Vector3(1f, 0f, 0f), positions[1]);
 
@@ -88,6 +89,7 @@ namespace UnityEngine.Tests
                 bone.localRotation = Quaternion.Euler(0f, 0f, 90f);
                 Time.s_FrameCount++;
                 Assert.Same(drawn, renderer.DrawGeometry(out _));
+                drawn.EnsureNativeSkinReadback();
                 Assert.Same(positions, drawn.m_Vertices);
                 Assert.Same(normals, drawn.m_Normals);
                 Assert.Same(tangents, drawn.m_Tangents);

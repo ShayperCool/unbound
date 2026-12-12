@@ -349,33 +349,33 @@ namespace UnityEngine.Tests
                 Assert.False(drawn.m_Dirty);
 
                 // Control 2: Moving a bone invalidates cache and updates vertices.
-                var beforePos = drawn.m_Vertices[1];
+                var beforePos = drawn.vertices[1];
                 bones[1].localPosition += new Vector3(3f, 0f, 0f);
                 SkinnedMeshTests.NextSkinningFrame();
                 Assert.Same(drawn, smr.DrawGeometry(out _));
                 Assert.NotEqual(v0, drawn.m_PositionsVersion);
                 Assert.True(drawn.m_Dirty);
-                Assert.NotEqual(beforePos, drawn.m_Vertices[1]);
+                Assert.NotEqual(beforePos, drawn.vertices[1]);
                 int v1 = drawn.m_PositionsVersion;
                 drawn.m_Dirty = false;
 
                 // Control 3: Changing blendshape weight invalidates cache.
-                var beforeBlend = drawn.m_Vertices[0];
+                var beforeBlend = drawn.vertices[0];
                 smr.SetBlendShapeWeight(0, 75f);
                 SkinnedMeshTests.NextSkinningFrame();
                 smr.DrawGeometry(out _);
                 Assert.NotEqual(v1, drawn.m_PositionsVersion);
-                Assert.NotEqual(beforeBlend, drawn.m_Vertices[0]);
+                Assert.NotEqual(beforeBlend, drawn.vertices[0]);
                 int v2 = drawn.m_PositionsVersion;
                 drawn.m_Dirty = false;
 
                 // Control 4: Changing SkinQuality invalidates cache.
-                var beforeQual = drawn.m_Vertices[3];
+                var beforeQual = drawn.vertices[3];
                 smr.quality = SkinQuality.Bone1;
                 SkinnedMeshTests.NextSkinningFrame();
                 smr.DrawGeometry(out _);
                 Assert.NotEqual(v2, drawn.m_PositionsVersion);
-                Assert.NotEqual(beforeQual, drawn.m_Vertices[3]);
+                Assert.NotEqual(beforeQual, drawn.vertices[3]);
                 int v3 = drawn.m_PositionsVersion;
                 drawn.m_Dirty = false;
 
@@ -411,21 +411,21 @@ namespace UnityEngine.Tests
                 Assert.Same(rootedMesh, smr.DrawGeometry(out _));
                 Assert.Equal(vRoot, rootedMesh.m_PositionsVersion);
                 Assert.True(rootedMesh.HasPendingGraphicsVertexUpload);
-                var beforeRoot = rootedMesh.m_Vertices[0];
+                var beforeRoot = rootedMesh.vertices[0];
                 smr.rootBone = bones[2];
                 SkinnedMeshTests.NextSkinningFrame();
                 smr.DrawGeometry(out _);
-                Assert.NotEqual(beforeRoot, rootedMesh.m_Vertices[0]);
+                Assert.NotEqual(beforeRoot, rootedMesh.vertices[0]);
 
                 // Control 8: Alternating motion vector buffers re-skins cleanly when pose stops moving.
                 smr.m_MotionEpoch = SkinnedMeshRenderer.SkinPass;
                 bones[1].localPosition += new Vector3(1f, 0f, 0f);
                 SkinnedMeshTests.NextSkinningFrame();
-                var posAtMove = smr.m_Skinned.m_Vertices[1];
+                var posAtMove = smr.m_Skinned.vertices[1];
                 smr.m_MotionEpoch = SkinnedMeshRenderer.SkinPass;
                 // No bone movement on next pass, but buffers alternate: new m_Skinned must match posAtMove, not older T-2.
                 SkinnedMeshTests.NextSkinningFrame();
-                Assert.Equal(posAtMove, smr.m_Skinned.m_Vertices[1]);
+                Assert.Equal(posAtMove, smr.m_Skinned.vertices[1]);
 
                 // Control 9: Swapping sharedMesh invalidates cache.
                 smr.sharedMesh = secondMesh;
@@ -526,10 +526,10 @@ namespace UnityEngine.Tests
                     mesh.SetBoneWeights(nc, nw);
                 bones[4].localPosition += new Vector3(10f, 0f, 0f);
                 SkinnedMeshTests.NextSkinningFrame();
-                var unlimitedPos0 = smr.DrawGeometry(out _).m_Vertices[0];
+                var unlimitedPos0 = smr.DrawGeometry(out _).vertices[0];
                 smr.quality = SkinQuality.Bone4;
                 SkinnedMeshTests.NextSkinningFrame();
-                var fourBonePos0 = smr.DrawGeometry(out _).m_Vertices[0];
+                var fourBonePos0 = smr.DrawGeometry(out _).vertices[0];
                 Assert.NotEqual(unlimitedPos0, fourBonePos0);
 
                 // Control: self-bake aliasing guard (BakeMesh into sharedMesh does not crash or corrupt).

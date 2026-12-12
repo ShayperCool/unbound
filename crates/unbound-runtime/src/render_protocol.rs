@@ -306,6 +306,16 @@ pub struct SubMeshPacket {
 /// `positions`, `normals`, and `tangents` for an already-uploaded mesh with identical vertex count.
 pub const MESH_PACKET_DEFORMED_ONLY: i32 = -1;
 
+/// Sentinel `MeshPacket::submesh_count` indicating a direct native deformed-geometry upload from
+/// `unbound-world`'s retained skinning output store, with the 64-bit output ID packed into
+/// `(vertex_count as u32) | ((index_count as u32 as u64) << 32)`.
+pub const MESH_PACKET_DEFORMED_NATIVE: i32 = -2;
+
+/// Sentinel `MeshPacket::submesh_count` indicating a direct native particle/trail mesh upload from
+/// `unbound-world`'s retained particle mesh staging store, with the 64-bit buffer ID packed into
+/// `(vertex_count as u32) | ((index_count as u32 as u64) << 32)`.
+pub const MESH_PACKET_PARTICLE_NATIVE: i32 = -3;
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct MeshPacket {
