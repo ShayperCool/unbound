@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use unbound_runtime::shader_declarations::Provider as _;
+
+type Provider = ShaderDeclarations;
 
 /// A private directory in our cache (never /tmp, never a project's authored files), removed
 /// with everything in it when the test ends.
@@ -64,10 +65,7 @@ fn inputs(
 ) -> Inputs {
     let sources_cg = scratch.0.join("sources/CGIncludes");
     Inputs {
-        project_roots: vec![
-            scratch.0.join("Assets"),
-            unbound_runtime::shader_declarations::generated_shaders(&scratch.0),
-        ],
+        project_roots: vec![scratch.0.join("Assets"), generated_shaders(&scratch.0)],
         settings: unbound_shaders::Settings {
             includes: unbound_shaders::Includes {
                 project: scratch.0.clone(),
@@ -2079,7 +2077,7 @@ fn a_subshader_with_a_geometry_stage_runs_as_the_editors_device_runs_it() {
     assert_eq!(subs.len(), 2);
     // The Editor's OpenGL Core and Vulkan devices run the geometry stage
     // (tests/projects/graphicsgaps select.restricted.SelG); Metal's is not measured.
-    let geometry = match unbound_runtime::graphics_device::get().editor_runs_geometry_stages() {
+    let geometry = match crate::graphics_device::get().editor_runs_geometry_stages() {
         Some(runs) => json!(runs),
         None => Value::Null,
     };
@@ -2986,22 +2984,15 @@ fn shader_passes_and_compute_kernel_threads_disk_cache_hit_and_invalidate() {
 
     // 1. shader-passes cold + warm hit + pipeline separation + file edit invalidation.
     let p1 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
-    let urp1: Value = serde_json::from_str(
-        &p1.shader_passes("Tests/PassShader", "UniversalPipeline")
-            .unwrap(),
-    )
-    .unwrap();
-    let bi1: Value =
-        serde_json::from_str(&p1.shader_passes("Tests/PassShader", "").unwrap()).unwrap();
+    let urp1: Value =
+        serde_json::from_str(&p1.shader_passes("Tests/PassShader", "UniversalPipeline")).unwrap();
+    let bi1: Value = serde_json::from_str(&p1.shader_passes("Tests/PassShader", "")).unwrap();
     assert_eq!(urp1["passes"][0]["name"], "URPPass");
     assert_eq!(bi1["passes"][0]["name"], "BuiltinPass");
 
     let p2 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
-    let urp2: Value = serde_json::from_str(
-        &p2.shader_passes("Tests/PassShader", "UniversalPipeline")
-            .unwrap(),
-    )
-    .unwrap();
+    let urp2: Value =
+        serde_json::from_str(&p2.shader_passes("Tests/PassShader", "UniversalPipeline")).unwrap();
     assert_eq!(urp1, urp2);
 
     // Edit shader pass name -> invalidates disk cache cleanly.
@@ -3015,11 +3006,8 @@ fn shader_passes_and_compute_kernel_threads_disk_cache_hit_and_invalidate() {
         }"#,
     );
     let p3 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
-    let urp3: Value = serde_json::from_str(
-        &p3.shader_passes("Tests/PassShader", "UniversalPipeline")
-            .unwrap(),
-    )
-    .unwrap();
+    let urp3: Value =
+        serde_json::from_str(&p3.shader_passes("Tests/PassShader", "UniversalPipeline")).unwrap();
     assert_eq!(urp3["passes"][0]["name"], "URPPassV2");
 
     // 2. compute-kernel-threads cold + repeated memoization + warm disk hit (0 preprocess) + invalidation.
@@ -3124,8 +3112,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
     // 2. `found: false` and `known: false` are never cached: creating the shader later succeeds.
     let p_miss = make_with_sources("cache-a");
     assert_eq!(ask(&p_miss, "Tests/Later")["found"], false);
-    let sp_miss: Value =
-        serde_json::from_str(&p_miss.shader_passes("Tests/Later", "").unwrap()).unwrap();
+    let sp_miss: Value = serde_json::from_str(&p_miss.shader_passes("Tests/Later", "")).unwrap();
     assert_eq!(sp_miss["known"], false);
 
     scratch.write(
@@ -3136,8 +3123,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
     );
     let p_found = make_with_sources("cache-a");
     assert_eq!(ask(&p_found, "Tests/Later")["found"], true);
-    let sp_found: Value =
-        serde_json::from_str(&p_found.shader_passes("Tests/Later", "").unwrap()).unwrap();
+    let sp_found: Value = serde_json::from_str(&p_found.shader_passes("Tests/Later", "")).unwrap();
     assert_eq!(sp_found["known"], true);
     assert_eq!(sp_found["passes"][0]["name"], "LATER");
 
@@ -3275,8 +3261,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         decl1["subshaders"][0]["passes"].as_array().unwrap().len(),
         1
     );
-    let sp1: Value =
-        serde_json::from_str(&sd1.shader_passes("Tests/SiblingConsumer", "").unwrap()).unwrap();
+    let sp1: Value = serde_json::from_str(&sd1.shader_passes("Tests/SiblingConsumer", "")).unwrap();
     assert_eq!(sp1["passes"].as_array().unwrap().len(), 1);
 
     // Edit donor so its LightMode is no longer dropped as a sibling of ForwardBase.
@@ -3294,8 +3279,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         decl2["subshaders"][0]["passes"].as_array().unwrap().len(),
         2
     );
-    let sp2: Value =
-        serde_json::from_str(&sd2.shader_passes("Tests/SiblingConsumer", "").unwrap()).unwrap();
+    let sp2: Value = serde_json::from_str(&sd2.shader_passes("Tests/SiblingConsumer", "")).unwrap();
     assert_eq!(sp2["passes"].as_array().unwrap().len(), 2);
 
     // Chained 2-hop donor where the intermediate shader has NO excluded passes (`sub.dropped` empty).
@@ -3349,7 +3333,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         1
     );
     let ch_sp1: Value =
-        serde_json::from_str(&ch1.shader_passes("Tests/ChainConsumer", "").unwrap()).unwrap();
+        serde_json::from_str(&ch1.shader_passes("Tests/ChainConsumer", "")).unwrap();
     assert_eq!(ch_sp1["passes"].as_array().unwrap().len(), 1);
 
     // Editing ChainLeaf invalidates BOTH cached declarations and cached shader-passes.
@@ -3371,7 +3355,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         2
     );
     let ch_sp2: Value =
-        serde_json::from_str(&ch2.shader_passes("Tests/ChainConsumer", "").unwrap()).unwrap();
+        serde_json::from_str(&ch2.shader_passes("Tests/ChainConsumer", "")).unwrap();
     assert_eq!(ch_sp2["passes"].as_array().unwrap().len(), 2);
 
     // 7. shader-passes invalidates on Fallback edit, shadowing shader creation/deletion, and
@@ -3390,8 +3374,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         }"#,
     );
     let fb1 = make_with_sources("cache-a");
-    let fb_sp1: Value =
-        serde_json::from_str(&fb1.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    let fb_sp1: Value = serde_json::from_str(&fb1.shader_passes("Tests/FbBase", "")).unwrap();
     assert_eq!(fb_sp1["passes"][0]["name"], "FB_V1");
 
     scratch.write(
@@ -3401,8 +3384,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         }"#,
     );
     let fb2 = make_with_sources("cache-a");
-    let fb_sp2: Value =
-        serde_json::from_str(&fb2.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    let fb_sp2: Value = serde_json::from_str(&fb2.shader_passes("Tests/FbBase", "")).unwrap();
     assert_eq!(fb_sp2["passes"][0]["name"], "FB_V2");
 
     // Higher-priority shadowing shader creation and deletion.
@@ -3413,14 +3395,12 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         }"#,
     );
     let fb3 = make_with_sources("cache-a");
-    let fb_sp3: Value =
-        serde_json::from_str(&fb3.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    let fb_sp3: Value = serde_json::from_str(&fb3.shader_passes("Tests/FbBase", "")).unwrap();
     assert_eq!(fb_sp3["passes"][0]["name"], "SHADOWED");
 
     std::fs::remove_file(&shadow_fb).unwrap();
     let fb4 = make_with_sources("cache-a");
-    let fb_sp4: Value =
-        serde_json::from_str(&fb4.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    let fb_sp4: Value = serde_json::from_str(&fb4.shader_passes("Tests/FbBase", "")).unwrap();
     assert_eq!(fb_sp4["passes"][0]["name"], "FB_V2");
 
     // Corrupt `sp-*.json` recovers cleanly.
@@ -3436,8 +3416,7 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
     }
     assert!(sp_corrupted > 0);
     let fb5 = make_with_sources("cache-a");
-    let fb_sp5: Value =
-        serde_json::from_str(&fb5.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    let fb_sp5: Value = serde_json::from_str(&fb5.shader_passes("Tests/FbBase", "")).unwrap();
     assert_eq!(fb_sp5, fb_sp4);
 
     // 8. Different `cache_root` produces distinct declaration and pass cache keys.
@@ -3453,4 +3432,45 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
         shader_passes_key(&inp_a, "Tests/FbBase", ""),
         shader_passes_key(&inp_b, "Tests/FbBase", "")
     );
+}
+
+#[test]
+fn generated_shaders_root_matches_unbound_project_dir_settings() {
+    use unbound_project::is_unbound_dir_at;
+    use unbound_shaders::shaderlab::is_generated_shaders_of;
+    let default = |dir: &Path| is_unbound_dir_at(dir, None);
+    let outside = |dir: &Path| is_unbound_dir_at(dir, Some(Path::new("/elsewhere/data")));
+    let nested = |dir: &Path| is_unbound_dir_at(dir, Some(Path::new("Build/Data")));
+    assert!(is_generated_shaders_of(
+        Path::new("/p/Library/Unbound/GeneratedShaders"),
+        default
+    ));
+    assert!(!is_generated_shaders_of(
+        Path::new("/p/Other/Unbound/GeneratedShaders"),
+        default
+    ));
+    assert!(!is_generated_shaders_of(
+        Path::new("/p/LibraryUnbound/GeneratedShaders"),
+        default
+    ));
+    assert!(!is_generated_shaders_of(
+        Path::new("/p/Assets/GeneratedShaders"),
+        default
+    ));
+    assert!(is_generated_shaders_of(
+        Path::new("/elsewhere/data/GeneratedShaders"),
+        outside
+    ));
+    assert!(!is_generated_shaders_of(
+        Path::new("/p/Library/Unbound/GeneratedShaders"),
+        outside
+    ));
+    assert!(is_generated_shaders_of(
+        Path::new("/p/Build/Data/GeneratedShaders"),
+        nested
+    ));
+    assert!(!is_generated_shaders_of(
+        Path::new("/p/Build/Data/Other"),
+        nested
+    ));
 }

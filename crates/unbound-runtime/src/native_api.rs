@@ -1496,7 +1496,7 @@ fn submit_commands_inner(bytes: *const u8, length: i64) {
                 commands::Command::RenderPipeline(tag) => Some(tag.as_str()),
                 _ => None,
             }) {
-                crate::shader_declarations::set_render_pipeline(tag);
+                state::set_render_pipeline(tag);
             }
             state::backend().submit_commands(commands);
         }

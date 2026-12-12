@@ -429,6 +429,7 @@ impl Game {
             normal_maps_xyz,
             project.settings.lighting_encodings(&options.target),
         );
+        state::configure_shader_declarations(&project, &options.target);
         if let Some(backend) = backend {
             state::set_backend(backend);
         }

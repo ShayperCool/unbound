@@ -1,6 +1,5 @@
 //! `unbound`: run a Unity project from its sources.
 mod commands;
-mod declarations;
 mod doctor;
 mod edit_session;
 mod editor_launch;
