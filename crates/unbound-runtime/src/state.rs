@@ -5566,6 +5566,9 @@ impl RuntimeState {
     /// The project shader declaring `Shader "name"`, found by scanning `.shader` files once.
     /// The source of the built-in shader with this declared name.
     fn builtin_shader_file(&self, name: &str) -> Option<PathBuf> {
+        if let Some(map) = self.builtin_shaders.read_or_recover().as_ref() {
+            return map.get(name).cloned();
+        }
         let mut index = self.builtin_shaders.write_or_recover();
         let map = index.get_or_insert_with(|| {
             let mut map = HashMap::new();
@@ -5594,6 +5597,9 @@ impl RuntimeState {
     /// `Assets/Shaders/A` of A, B, C and Z, whose GUIDs sort otherwise; Assets against Packages
     /// is not measured).
     fn shader_guid(&self, name: &str) -> Option<Guid> {
+        if let Some(map) = self.shaders.read_or_recover().as_ref() {
+            return map.get(name).copied();
+        }
         let mut index = self.shaders.write_or_recover();
         if index.is_none() {
             let mut first: HashMap<String, (String, Guid)> = HashMap::new();

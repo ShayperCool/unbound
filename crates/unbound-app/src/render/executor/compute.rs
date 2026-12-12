@@ -588,15 +588,16 @@ impl UnityRenderer {
         let counter = match self.buffers.get(&handle).map(|b| b.counter.clone()) {
             Some(Some(counter)) => counter,
             Some(None) => {
-                self.warn_once(format!("nocounter{handle}"), || {
+                self.warn_once(super::WarnKey::One(super::WarnKind::NoCounter, handle), || {
                     format!("buffer {handle} has no counter (not an Append or Counter buffer): its counter value is not set")
                 });
                 return;
             }
             None => {
-                self.warn_once(format!("buf{handle}"), || {
-                    format!("a counter value for unknown buffer {handle}: dropped")
-                });
+                self.warn_once(
+                    super::WarnKey::One(super::WarnKind::UnknownBuffer, handle),
+                    || format!("a counter value for unknown buffer {handle}: dropped"),
+                );
                 return;
             }
         };
@@ -653,7 +654,7 @@ impl UnityRenderer {
         size: u64,
     ) -> Option<BufferCopyOp> {
         let (Some(s), Some(d)) = (self.buffers.get(&source), self.buffers.get(&destination)) else {
-            self.warn_once(format!("copybuf{source}-{destination}"), || {
+            self.warn_once(super::WarnKey::Two(super::WarnKind::CopyBufMissing, source, destination), || {
                 format!("a copy between buffers {source} and {destination}, one of which does not exist: skipped")
             });
             return None;
@@ -661,16 +662,17 @@ impl UnityRenderer {
         if source == destination {
             // Unity copies a buffer onto itself as nothing; wgpu refuses the same buffer twice.
             if source_offset != destination_offset {
-                self.warn_once(format!("copybufself{source}"), || {
+                self.warn_once(super::WarnKey::One(super::WarnKind::CopyBufSelf, source), || {
                     format!("a copy within buffer {source} between different offsets is not supported: skipped")
                 });
             }
             return None;
         }
         let Some(copy_size) = size.checked_add(3).map(|n| n & !3) else {
-            self.warn_once(format!("copybufrange{source}-{destination}"), || {
-                "a buffer copy size exceeds the supported range: skipped".into()
-            });
+            self.warn_once(
+                super::WarnKey::Two(super::WarnKind::CopyBufRange, source, destination),
+                || "a buffer copy size exceeds the supported range: skipped".into(),
+            );
             return None;
         };
         let fits = source_offset
@@ -680,7 +682,7 @@ impl UnityRenderer {
                 .checked_add(copy_size)
                 .is_some_and(|e| e <= d.size);
         if !fits || (source_offset | destination_offset) % 4 != 0 {
-            self.warn_once(format!("copybufrange{source}-{destination}"), || {
+            self.warn_once(super::WarnKey::Two(super::WarnKind::CopyBufRange, source, destination), || {
                 format!("a copy of {size} bytes from buffer {source} at {source_offset} to buffer {destination} at {destination_offset} does not fit or is not 4-byte aligned: skipped")
             });
             return None;
@@ -714,22 +716,23 @@ impl UnityRenderer {
             // OpenGL Core device (`DeviceConventions::copies_unused_counters`).
             Some((Some(_), _)) => return None,
             _ => {
-                self.warn_once(format!("nocounter{source}"), || {
+                self.warn_once(super::WarnKey::One(super::WarnKind::NoCounter, source), || {
                     format!("buffer {source} has no counter (not an Append or Counter buffer): its count is not copied")
                 });
                 return None;
             }
         };
         let Some(d) = self.buffers.get(&destination) else {
-            self.warn_once(format!("buf{destination}"), || {
-                format!("a count copied into unknown buffer {destination}: dropped")
-            });
+            self.warn_once(
+                super::WarnKey::One(super::WarnKind::UnknownBuffer, destination),
+                || format!("a count copied into unknown buffer {destination}: dropped"),
+            );
             return None;
         };
         let destination_buffer = d.buffer.clone();
         let offset = offset as u64;
         if offset + 4 > d.size {
-            self.warn_once(format!("copycount{destination}"), || {
+            self.warn_once(super::WarnKey::One(super::WarnKind::CopyCountRange, destination), || {
                 format!("a count copied into buffer {destination} at byte {offset}, past its end: skipped")
             });
             return None;
@@ -865,9 +868,10 @@ fn main() {
         open: &mut bool,
     ) {
         let Some(b) = self.buffers.get_mut(&handle) else {
-            self.warn_once(format!("buf{handle}"), || {
-                format!("data for unknown buffer {handle}: dropped")
-            });
+            self.warn_once(
+                super::WarnKey::One(super::WarnKind::UnknownBuffer, handle),
+                || format!("data for unknown buffer {handle}: dropped"),
+            );
             return;
         };
         let end = (offset + data.len() as u64).min(b.size);
@@ -876,7 +880,7 @@ fn main() {
         }
         let aligned_offset = (offset / 4) * 4;
         if aligned_offset != offset {
-            self.warn_once(format!("bufalign{handle}"), || {
+            self.warn_once(super::WarnKey::One(super::WarnKind::BufAlign, handle), || {
                 "a buffer write at an offset that is not a multiple of 4 bytes is not supported: dropped".into()
             });
             return;
@@ -1418,7 +1422,14 @@ fn main() {
                             && offset.checked_add(size).is_some_and(|end| end <= b.size)
                     });
                     let Some(buffer) = valid else {
-                        self.warn_once(format!("kconstant{}{}", d.kernel, block.name), || format!("kernel `{}`: constant buffer `{}` is missing, too small, unaligned or lacks Constant usage: the dispatch is skipped", d.kernel, block.name));
+                        self.warn_once(
+                            super::WarnKey::NamedTwo(
+                                super::WarnKind::KernelConstant,
+                                d.kernel,
+                                PropName::intern(&block.name),
+                            ),
+                            || format!("kernel `{}`: constant buffer `{}` is missing, too small, unaligned or lacks Constant usage: the dispatch is skipped", d.kernel, block.name),
+                        );
                         return None;
                     };
                     self.pending_buffer_handles.insert(*handle);
@@ -1460,7 +1471,9 @@ fn main() {
                                     b.counter.clone()
                                 });
                         let Some(counter) = counter else {
-                            self.warn_once(format!("kcount{}{owner}", d.kernel), || {
+                            self.warn_once(
+                                super::WarnKey::NamedTwo(super::WarnKind::KernelCount, d.kernel, owner_prop),
+                                || {
                             format!(
                                 "kernel `{}` uses the counter of buffer `{owner}`, which is not set or not an Append or Counter buffer: the dispatch is skipped",
                                 d.kernel
@@ -1479,7 +1492,13 @@ fn main() {
                             _ => None,
                         };
                         let Some(b) = buf_handle.and_then(|h| self.buffers.get_mut(&h)) else {
-                            self.warn_once(format!("kbuf{}{}", d.kernel, r.name), || {
+                            self.warn_once(
+                                super::WarnKey::NamedTwo(
+                                    super::WarnKind::KernelBuf,
+                                    d.kernel,
+                                    gpu.resource_names[resource_index],
+                                ),
+                                || {
                                 format!(
                                     "kernel `{}`: buffer `{}` is not set: the dispatch is skipped",
                                     d.kernel, r.name
@@ -1516,7 +1535,13 @@ fn main() {
                             };
                             let Some(view) = self.multisampled_view(handle, *dim, kind, space)
                             else {
-                                self.warn_once(format!("kmultisampled{}{}", d.kernel, r.name), || format!(
+                                self.warn_once(
+                                    super::WarnKey::NamedTwo(
+                                        super::WarnKind::KernelMultisampled,
+                                        d.kernel,
+                                        gpu.resource_names[resource_index],
+                                    ),
+                                    || format!(
                                     "kernel `{}`: multisampled texture `{}` requires a compatible 2D bindTextureMS render texture: the dispatch is skipped", d.kernel, r.name));
                                 return None;
                             };
@@ -1539,12 +1564,27 @@ fn main() {
                                 // The far-plane default is 2D or a cube: an array slot without a
                                 // depth texture of its shape is skipped.
                                 None if !matches!(*dim, TextureDim::D2 | TextureDim::Cube) => {
-                                    self.warn_once(format!("kdeptharray{}{}", d.kernel, r.name), || format!("kernel `{}`: depth texture `{}` ({dim:?}) has no depth texture of its shape: the dispatch is skipped", d.kernel, r.name));
+                                    self.warn_once(
+                                        super::WarnKey::NamedTwo(
+                                            super::WarnKind::KernelDepthArray,
+                                            d.kernel,
+                                            gpu.resource_names[resource_index],
+                                        ),
+                                        || format!("kernel `{}`: depth texture `{}` ({dim:?}) has no depth texture of its shape: the dispatch is skipped", d.kernel, r.name),
+                                    );
                                     return None;
                                 }
                                 None => {
                                     if handle != 0 {
-                                        self.warn_once(format!("kdepth{}{}{handle}", d.kernel, r.name), || format!("kernel `{}`: depth texture `{}` is given render texture {handle}, which has no depth buffer of the slot's shape: it reads the far plane", d.kernel, r.name));
+                                        self.warn_once(
+                                            super::WarnKey::NamedTwoHandle(
+                                                super::WarnKind::KernelDepth,
+                                                d.kernel,
+                                                gpu.resource_names[resource_index],
+                                                handle,
+                                            ),
+                                            || format!("kernel `{}`: depth texture `{}` is given render texture {handle}, which has no depth buffer of the slot's shape: it reads the far plane", d.kernel, r.name),
+                                        );
                                     }
                                     (None, self.depth_default(cube_slot))
                                 }
@@ -1596,14 +1636,29 @@ fn main() {
                             )
                         } else {
                             if handle != 0 && (wanted.is_some() || has.is_some()) {
-                                self.warn_once(format!("kint{}{}{handle}", d.kernel, r.name), || format!("kernel `{}`: texture `{}` ({sample}) cannot read render texture {handle} of another texel type: it reads its default", d.kernel, r.name));
+                                self.warn_once(
+                                    super::WarnKey::NamedTwoHandle(
+                                        super::WarnKind::KernelInt,
+                                        d.kernel,
+                                        gpu.resource_names[resource_index],
+                                        handle,
+                                    ),
+                                    || format!("kernel `{}`: texture `{}` ({sample}) cannot read render texture {handle} of another texel type: it reads its default", d.kernel, r.name),
+                                );
                             }
                             let view = match wanted {
                                 Some(w) if *dim == TextureDim::D2 => {
                                     self.integer_default(w == wgpu::TextureSampleType::Sint)
                                 }
                                 Some(_) => {
-                                    self.warn_once(format!("kintdim{}{}", d.kernel, r.name), || format!("kernel `{}`: missing or incompatible integer texture `{}` ({dim:?}): the dispatch is skipped", d.kernel, r.name));
+                                    self.warn_once(
+                                        super::WarnKey::NamedTwo(
+                                            super::WarnKind::KernelIntDim,
+                                            d.kernel,
+                                            gpu.resource_names[resource_index],
+                                        ),
+                                        || format!("kernel `{}`: missing or incompatible integer texture `{}` ({dim:?}): the dispatch is skipped", d.kernel, r.name),
+                                    );
                                     return None;
                                 }
                                 None if *dim == TextureDim::D2 => {
@@ -1623,7 +1678,13 @@ fn main() {
                         };
                         self.mark_pending_texture(handle);
                         let Some(t) = self.textures.get(&handle) else {
-                            self.warn_once(format!("ktex{}{}", d.kernel, r.name), || {
+                            self.warn_once(
+                                super::WarnKey::NamedTwo(
+                                    super::WarnKind::KernelTex,
+                                    d.kernel,
+                                    gpu.resource_names[resource_index],
+                                ),
+                                || {
                             format!(
                                 "kernel `{}`: RW texture `{}` is not set: the dispatch is skipped",
                                 d.kernel, r.name
@@ -1632,7 +1693,7 @@ fn main() {
                             return None;
                         };
                         if !t.random_write {
-                            self.warn_once(format!("kuav{handle}"), || {
+                            self.warn_once(super::WarnKey::One(super::WarnKind::KernelUav, handle), || {
                             format!(
                                 "kernel `{}` writes texture `{}`, which is not a random-write target (RenderTexture.enableRandomWrite): skipped",
                                 d.kernel, r.name
@@ -1648,7 +1709,15 @@ fn main() {
                             TextureDim::D2
                         };
                         if mip < 0 || dimension != *dim || mip as usize >= t.storage_views.len() {
-                            self.warn_once(format!("kuavdim{handle}/{mip}/{dim:?}"), || format!("kernel `{}`: RW texture `{}` has an incompatible dimension or mip {mip}: the dispatch is skipped", d.kernel, r.name));
+                            self.warn_once(
+                                super::WarnKey::Three(
+                                    super::WarnKind::KernelUavDim,
+                                    handle,
+                                    mip as u64,
+                                    *dim as u64,
+                                ),
+                                || format!("kernel `{}`: RW texture `{}` has an incompatible dimension or mip {mip}: the dispatch is skipped", d.kernel, r.name),
+                            );
                             return None;
                         }
                         bound.push((
@@ -1710,7 +1779,7 @@ fn main() {
                                 && texture.is_some()
                             {
                                 self.warn_once(
-                                    super::resources::STORED_DEPTH_WARNING.into(),
+                                    super::WarnKey::Tag(super::WarnKind::StoredDepthCompare),
                                     super::resources::stored_depth_warning,
                                 );
                             }
@@ -1746,7 +1815,7 @@ fn main() {
                             Some((buffer, offset as u64))
                         }
                         _ => {
-                            self.warn_once(format!("kargs{args}"), || {
+                            self.warn_once(super::WarnKey::One(super::WarnKind::KernelArgs, args), || {
                             format!(
                                 "kernel `{}`: the indirect arguments at byte {offset} of buffer {args} do not exist, fit or align to 4 bytes: the dispatch is skipped",
                                 d.kernel

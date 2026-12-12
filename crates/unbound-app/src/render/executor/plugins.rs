@@ -307,9 +307,10 @@ impl UnityRenderer {
         match shared {
             Ok(name) => name as u64,
             Err(reason) => {
-                self.warn_once(format!("plugin-share{handle}{depth}"), || {
-                    format!("texture {handle} is not shared with native plugins: {reason}")
-                });
+                self.warn_once(
+                    super::WarnKey::Two(super::WarnKind::PluginShare, handle, depth as u64),
+                    || format!("texture {handle} is not shared with native plugins: {reason}"),
+                );
                 0
             }
         }
@@ -671,7 +672,7 @@ impl UnityRenderer {
             | PluginCall::CustomBlit { callback, .. } => callback,
         };
         if callback == 0 {
-            self.warn_once("plugin-null".into(), || {
+            self.warn_once(super::WarnKey::Tag(super::WarnKind::PluginNull), || {
                 "a native plugin call without a callback (null) is skipped".into()
             });
             return;
@@ -717,7 +718,7 @@ impl UnityRenderer {
         let context = gl_interop::with(|_| ());
         if let (Err(reason), false) = (&context, matches!(call, PluginCall::TextureUpdate { .. })) {
             let reason = reason.clone();
-            self.warn_once("plugin-context".into(), || {
+            self.warn_once(super::WarnKey::Tag(super::WarnKind::PluginContext), || {
                 format!("native rendering plugin callbacks are skipped: {reason}")
             });
             return;
@@ -780,12 +781,12 @@ impl UnityRenderer {
         let mut bound = None;
         let mut samples = false;
         if color == 0 {
-            self.warn_once("plugin-screen".into(), || {
+            self.warn_once(super::WarnKey::Tag(super::WarnKind::PluginScreen), || {
                 "a native plugin callback while the screen is the target finds no target bound (the screen is not shared with plugins)".into()
             });
         } else if self.state.target.is_none() {
             // Nothing is drawn there either (`resolve_target` said why).
-            self.warn_once(format!("plugin-target-none{color}"), || {
+            self.warn_once(super::WarnKey::One(super::WarnKind::PluginTargetNone, color), || {
                 format!("a native plugin callback finds no target bound: render texture {color} is not a target as it was set (its mip or slice is out of range)")
             });
         } else if self.textures.contains_key(&color) {
@@ -831,7 +832,7 @@ impl UnityRenderer {
                         }
                     });
                 }
-                Err(reason) => self.warn_once(format!("plugin-target{color}"), || {
+                Err(reason) => self.warn_once(super::WarnKey::One(super::WarnKind::PluginTarget, color), || {
                     format!("a native plugin callback finds no target bound: render texture {color} is not shared ({reason})")
                 }),
             }
@@ -926,7 +927,7 @@ impl UnityRenderer {
         }
         if !update_writable(texture.format()) {
             let format = texture.format();
-            self.warn_once(format!("plugin-update-format{format:?}"), || {
+            self.warn_once(super::WarnKey::Format(super::WarnKind::PluginUpdateFormat, format), || {
                 format!(
                     "a plugin texture update of a texture stored as {format:?} is not supported \
                      (8-bit RGBA only): its data is not written"
@@ -949,9 +950,14 @@ impl UnityRenderer {
                 &widened
             }
             other => {
-                self.warn_once(format!("plugin-update-bpp{other}"), || {
-                    format!("a plugin texture update of {other} bytes per pixel is not supported")
-                });
+                self.warn_once(
+                    super::WarnKey::One(super::WarnKind::PluginUpdateBpp, other as u64),
+                    || {
+                        format!(
+                            "a plugin texture update of {other} bytes per pixel is not supported"
+                        )
+                    },
+                );
                 return;
             }
         };

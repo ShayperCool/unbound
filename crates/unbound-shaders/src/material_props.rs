@@ -269,61 +269,36 @@ impl PropertyIndex {
     /// The value of `name` in `properties` (the first one of that name).
     pub fn find_prop<'p>(
         &self,
-        properties: &'p [(String, PropertyValue)],
+        properties: &'p [(PropName, PropertyValue)],
         name: PropName,
     ) -> Option<&'p PropertyValue> {
         let (len, map) = self.0.get_or_init(|| {
             let mut map = rustc_hash::FxHashMap::default();
-            for (i, (n, _)) in properties.iter().enumerate() {
-                map.entry(PropName::intern(n)).or_insert(i as u32);
+            for (i, &(n, _)) in properties.iter().enumerate() {
+                map.entry(n).or_insert(i as u32);
             }
             (properties.len(), map)
         });
-        let name_str = name.as_str();
         if *len == properties.len() {
             return match map.get(&name) {
                 Some(&i) => match properties.get(i as usize) {
-                    Some((n, v)) if n == name_str => Some(v),
-                    _ => properties
-                        .iter()
-                        .find(|(n, _)| n == name_str)
-                        .map(|(_, v)| v),
+                    Some((n, v)) if *n == name => Some(v),
+                    _ => properties.iter().find(|(n, _)| *n == name).map(|(_, v)| v),
                 },
                 None => None,
             };
         }
-        properties
-            .iter()
-            .find(|(n, _)| n == name_str)
-            .map(|(_, v)| v)
+        properties.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
     }
 
     /// The value of `name` in `properties` (the first one of that name).
     pub fn find<'p>(
         &self,
-        properties: &'p [(String, PropertyValue)],
+        properties: &'p [(PropName, PropertyValue)],
         name: &str,
     ) -> Option<&'p PropertyValue> {
-        let (len, map) = self.0.get_or_init(|| {
-            let mut map = rustc_hash::FxHashMap::default();
-            for (i, (n, _)) in properties.iter().enumerate() {
-                map.entry(PropName::intern(n)).or_insert(i as u32);
-            }
-            (properties.len(), map)
-        });
-        if *len == properties.len() {
-            let Some(prop) = PropName::try_get(name) else {
-                return None;
-            };
-            return match map.get(&prop) {
-                Some(&i) => match properties.get(i as usize) {
-                    Some((n, v)) if n == name => Some(v),
-                    _ => properties.iter().find(|(n, _)| n == name).map(|(_, v)| v),
-                },
-                None => None,
-            };
-        }
-        properties.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+        let prop = PropName::try_get(name)?;
+        self.find_prop(properties, prop)
     }
 }
 
@@ -332,7 +307,7 @@ pub struct Material {
     pub shader: String,
     pub render_queue: i32,
     pub keywords: Vec<String>,
-    pub properties: Vec<(String, PropertyValue)>,
+    pub properties: Vec<(PropName, PropertyValue)>,
     /// Where each property is, built on the first lookup (renderers look properties up per
     /// uniform per draw).
     pub index: PropertyIndex,

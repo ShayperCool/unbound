@@ -130,12 +130,22 @@ pub mod handle {
 
     /// A sampled binding's handle: [`DEPTH_ELEMENT`] is allowed, other reserved bits are not.
     pub fn sampled(h: u64, what: &str) -> Result<u64, String> {
+        sampled_with(h, || what)
+    }
+
+    /// Like [`sampled`], formatting the context label lazily only when the handle is invalid.
+    #[inline]
+    pub fn sampled_with<D: std::fmt::Display>(
+        h: u64,
+        what: impl FnOnce() -> D,
+    ) -> Result<u64, String> {
         if h & RESERVED & !DEPTH_ELEMENT != 0 {
             Err(format!(
-                "{what}: texture handle {h:#x} carries unknown element bits"
+                "{}: texture handle {h:#x} carries unknown element bits",
+                what()
             ))
         } else if h == DEPTH_ELEMENT {
-            Err(format!("{what}: a depth element names no texture"))
+            Err(format!("{}: a depth element names no texture", what()))
         } else {
             Ok(h)
         }
@@ -618,8 +628,8 @@ pub mod owned {
     ///
     /// # Safety
     /// As [`Mesh::from_packet`].
-    unsafe fn property(prop: &MaterialProperty) -> (String, PropertyValue) {
-        let name = unsafe { string(prop.name, prop.name_length) }.to_string();
+    unsafe fn property(prop: &MaterialProperty) -> (super::PropName, PropertyValue) {
+        let name = super::PropName::intern(unsafe { string(prop.name, prop.name_length) });
         let v = prop.value;
         let value = match prop.kind {
             0 => PropertyValue::Float(v.x),

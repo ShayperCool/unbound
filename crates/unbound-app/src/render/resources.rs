@@ -480,9 +480,6 @@ pub fn warns_stored_depth_fallback(info: &wgpu::AdapterInfo) -> bool {
     !stored_depth_reads(info) && info.backend != wgpu::Backend::Metal
 }
 
-/// The warning key of a comparison binding that compares where its texture turns comparison off.
-pub const STORED_DEPTH_WARNING: &str = "stored-depth-compare";
-
 /// What an unmeasured device without stored-depth reads ([`warns_stored_depth_fallback`]) does
 /// instead, warned once.
 pub fn stored_depth_warning() -> String {

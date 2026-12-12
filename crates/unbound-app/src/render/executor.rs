@@ -2205,6 +2205,8 @@ pub struct UnityRenderer {
     /// or holding a buffer), mirrored from `globals` to keep per-draw checks allocation-free.
     uav_textures: [u64; 8],
     keywords: Vec<PropName>,
+    /// Reusable scratch buffer for sorting active global keywords before cache lookup.
+    keyword_scratch: Vec<PropName>,
     /// An id of the global keyword set (equal sets, equal ids): what variants are cached by.
     keyword_set: u32,
     keyword_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
@@ -2225,7 +2227,7 @@ pub struct UnityRenderer {
     frame_stats: crate::overlay::RenderStats,
     frame_started: Instant,
     started: Instant,
-    warned: HashSet<String>,
+    warned: rustc_hash::FxHashSet<WarnKey>,
     /// Whether the instances an instance multiplier adds to mesh instancing were warned of
     /// (`multiplied_instances`), and those it does not add past a native batch.
     multiplied_instances_warned: bool,
@@ -2242,6 +2244,101 @@ pub struct UnityRenderer {
     /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
     /// and unmeasured release families keep `mirror_compare`.
     vulkan_strict_shadow_compare: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum WarnKind {
+    ExternalIndices,
+    Feedback,
+    IntAsFloat,
+    DrawCount,
+    DrawUavTex,
+    DrawBuf,
+    DepthElementSlot,
+    StoredDepthCompare,
+    MultisampledSlot,
+    IntegerSlot,
+    IntSign,
+    FeedbackDim,
+    DepthElementMissing,
+    DepthElementNone,
+    DepthElementLayers,
+    CopyDepth,
+    StandInMixed,
+    RtMissing,
+    RtSub,
+    RtDepthOnly,
+    RtNoAttachment,
+    PackedFormat,
+    Mips,
+    StandInExtra,
+    MrtSize,
+    DrawNoTarget,
+    ArgsMissing,
+    ArgsRange,
+    MeshInstanceLayout,
+    MeshInstanceCapacity,
+    MeshMissing,
+    SubmeshRange,
+    MaterialMissing,
+    ShaderPassError,
+    ShaderPassMissing,
+    DotsUnsupported,
+    OutputsFormat,
+    FetchLacks,
+    FetchSlot,
+    FramebufferResolve,
+    CopyMissing,
+    CopyDepthOnly,
+    CopyPacked,
+    CopyRgb16,
+    CopyFormat,
+    CopySlice,
+    CopyBlocks,
+    ReadDepthOnly,
+    NoCounter,
+    UnknownBuffer,
+    CopyBufMissing,
+    CopyBufSelf,
+    CopyBufRange,
+    CopyCountRange,
+    BufAlign,
+    KernelConstant,
+    KernelCount,
+    KernelBuf,
+    KernelMultisampled,
+    KernelDepthArray,
+    KernelDepth,
+    KernelInt,
+    KernelIntDim,
+    KernelTex,
+    KernelUav,
+    KernelUavDim,
+    KernelArgs,
+    PluginShare,
+    PluginNull,
+    PluginContext,
+    PluginScreen,
+    PluginTargetNone,
+    PluginTarget,
+    PluginUpdateFormat,
+    PluginUpdateBpp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum WarnKey {
+    Tag(WarnKind),
+    One(WarnKind, u64),
+    Two(WarnKind, u64, u64),
+    Three(WarnKind, u64, u64, u64),
+    Six(WarnKind, u64, u64, u64, u64, u64, u64),
+    Format(WarnKind, wgpu::TextureFormat),
+    Named(WarnKind, u64, PropName),
+    NamedPair(WarnKind, u64, PropName, u64),
+    NamedTwo(WarnKind, PropName, PropName),
+    NamedTwoHandle(WarnKind, PropName, PropName, u64),
+    NamedIdx(WarnKind, PropName, u64, u64),
+    NamedFormat(WarnKind, PropName, u64, Option<wgpu::TextureFormat>),
 }
 
 impl UnityRenderer {
@@ -2420,6 +2517,7 @@ impl UnityRenderer {
             has_global_shadow_buffer: false,
             uav_textures: [0; 8],
             keywords: Vec::new(),
+            keyword_scratch: Vec::new(),
             keyword_set: 0,
             keyword_sets: Default::default(),
             pass_tags: Vec::new(),
@@ -2464,7 +2562,7 @@ impl UnityRenderer {
             frame_stats: crate::overlay::RenderStats::default(),
             frame_started: Instant::now(),
             started: Instant::now(),
-            warned: HashSet::default(),
+            warned: Default::default(),
             multiplied_instances_warned: false,
             multiplied_past_batch_warned: false,
             traced_frames: 0,
@@ -2597,7 +2695,7 @@ impl UnityRenderer {
         self.textures.insert(handle, gpu);
     }
 
-    fn warn_once(&mut self, key: String, message: impl FnOnce() -> String) {
+    fn warn_once(&mut self, key: WarnKey, message: impl FnOnce() -> String) {
         if self.warned.insert(key) {
             tracing::warn!("{}", message());
         }
@@ -2637,12 +2735,15 @@ impl UnityRenderer {
         if let Some(why) =
             external_index_refusal(source, (size, first, count), shape.base_vertex, &draws)
         {
-            self.warn_once(format!("indices{handle}:{why}"), || {
-                format!(
-                    "a draw's {}-bit indices from buffer {handle}: {why}; skipped",
-                    size * 8
-                )
-            });
+            self.warn_once(
+                WarnKey::Named(WarnKind::ExternalIndices, handle, PropName::intern(why)),
+                || {
+                    format!(
+                        "a draw's {}-bit indices from buffer {handle}: {why}; skipped",
+                        size * 8
+                    )
+                },
+            );
             return None;
         }
         buffer.map(|(b, _)| b)
@@ -3405,7 +3506,7 @@ impl UnityRenderer {
     fn feedback_view(&mut self, handle: u64, space: i32) -> Option<wgpu::TextureView> {
         let t = self.textures.get(&handle)?;
         if t.layers > 1 || t.volume || t.format == 5 {
-            self.warn_once(format!("feedback{handle}"), || {
+            self.warn_once(WarnKey::One(WarnKind::Feedback, handle), || {
                 format!("a draw samples the layered or depth-only render texture {handle} it draws into: the slot reads its default")
             });
             return None;
@@ -3483,7 +3584,9 @@ impl UnityRenderer {
             .is_some_and(|t| resources::is_integer(t.texture.format()));
         if integer {
             let name = name.to_string();
-            self.warn_once(format!("int-as-float{handle}{name}"), || {
+            self.warn_once(
+                WarnKey::Named(WarnKind::IntAsFloat, handle, PropName::intern(&name)),
+                || {
                 format!("texture `{name}` samples floats from the integer render texture {handle}: it reads its default")
             });
         }
@@ -3798,7 +3901,13 @@ impl UnityRenderer {
                         g.counter.is_some()
                     });
                 if !has_counter {
-                    self.warn_once(format!("drawcount{shader}{owner}"), || {
+                    self.warn_once(
+                        WarnKey::NamedTwo(
+                            WarnKind::DrawCount,
+                            PropName::intern(shader),
+                            PropName::intern(owner),
+                        ),
+                        || {
                         format!(
                             "shader `{shader}` uses the counter of buffer `{owner}`, which is not set or not an Append or Counter buffer: the draw is skipped"
                         )
@@ -3856,7 +3965,13 @@ impl UnityRenderer {
                             == Some(st.format.as_str())
                 });
             if !valid {
-                self.warn_once(format!("drawuavtex{shader}{}", st.name), || {
+                self.warn_once(
+                    WarnKey::NamedTwo(
+                        WarnKind::DrawUavTex,
+                        PropName::intern(shader),
+                        PropName::intern(&st.name),
+                    ),
+                    || {
                     format!(
                         "shader `{shader}` writes storage texture `{}` (u{}, format {}), which has no matching random-write render texture bound: the draw is skipped",
                         st.name, st.register, st.format
@@ -3904,7 +4019,13 @@ impl UnityRenderer {
                         let slot = self.buffer_slot_scratch[k];
                         if !slot.counter && slot.handle == 0 {
                             let name = &b.name;
-                            self.warn_once(format!("drawbuf{shader}{name}"), || {
+                            self.warn_once(
+                WarnKey::NamedTwo(
+                    WarnKind::DrawBuf,
+                    PropName::intern(shader),
+                    PropName::intern(name),
+                ),
+                || {
                                 format!(
                                     "shader `{shader}` reads buffer `{name}`, which nothing set: it reads zeros"
                                 )
@@ -3989,11 +4110,18 @@ impl UnityRenderer {
                 suppressed_warning = true;
                 continue;
             }
-            self.warn_once(format!("drawbuf{shader}{name}"), || {
-                format!(
-                    "shader `{shader}` reads buffer `{name}`, which nothing set: it reads zeros"
-                )
-            });
+            self.warn_once(
+                WarnKey::NamedTwo(
+                    WarnKind::DrawBuf,
+                    PropName::intern(shader),
+                    PropName::intern(&name),
+                ),
+                || {
+                    format!(
+                        "shader `{shader}` reads buffer `{name}`, which nothing set: it reads zeros"
+                    )
+                },
+            );
         }
         let missing_warned = !suppressed_warning;
 
@@ -4236,7 +4364,9 @@ impl UnityRenderer {
                     self.depth_element_view(base);
                 } else if !(slot.depth() && entry.is_2d) {
                     let name = name.clone();
-                    self.warn_once(format!("depth-element-slot{id}{name}"), || {
+                    self.warn_once(
+                        WarnKey::Named(WarnKind::DepthElementSlot, id as u64, PropName::intern(&name)),
+                        || {
                         format!(
                             "texture `{name}` samples a render texture's depth element, which its slot ({:?}, {dim:?}) cannot read; the slot reads its default",
                             slot.sample
@@ -4365,7 +4495,7 @@ impl UnityRenderer {
                 if state == Some(false) && slot.inline.is_none() && self.warn_stored_depth_fallback
                 {
                     self.warn_once(
-                        resources::STORED_DEPTH_WARNING.into(),
+                        WarnKey::Tag(WarnKind::StoredDepthCompare),
                         resources::stored_depth_warning,
                     );
                 }
@@ -4380,7 +4510,14 @@ impl UnityRenderer {
                     .filter(|_| !self.drawn_into(h))
                 else {
                     let name = name.clone();
-                    self.warn_once(format!("multisampled-slot{id}{name}{h}"), || format!(
+                    self.warn_once(
+                        WarnKey::NamedPair(
+                            WarnKind::MultisampledSlot,
+                            id as u64,
+                            PropName::intern(&name),
+                            h,
+                        ),
+                        || format!(
                         "multisampled texture `{name}` requires a compatible 2D bindTextureMS render texture distinct from the draw target: the draw is skipped"));
                     return None;
                 };
@@ -4407,7 +4544,14 @@ impl UnityRenderer {
                     || texture.is_some_and(|t| t.layers > 1 || t.volume)
                 {
                     let name = name.clone();
-                    self.warn_once(format!("integer-slot{id}{name}{h}"), || {
+                    self.warn_once(
+                        WarnKey::NamedPair(
+                            WarnKind::IntegerSlot,
+                            id as u64,
+                            PropName::intern(&name),
+                            h,
+                        ),
+                        || {
                         format!("integer texture `{name}` ({dim:?}) of a shader is bound to texture {h}, whose shape or element it cannot read: the draw is skipped")
                     });
                     return None;
@@ -4426,7 +4570,14 @@ impl UnityRenderer {
                             None if same => self.feedback_view(h, space),
                             None => {
                                 let name = name.clone();
-                                self.warn_once(format!("int-sign{id}{name}{h}"), || {
+                                self.warn_once(
+                                    WarnKey::NamedPair(
+                                        WarnKind::IntSign,
+                                        id as u64,
+                                        PropName::intern(&name),
+                                        h,
+                                    ),
+                                    || {
                                     format!("integer texture `{name}` reads the {format:?} render texture {h} of the other signedness: it reads zeros")
                                 });
                                 None
@@ -4541,7 +4692,14 @@ impl UnityRenderer {
             } else if self.drawn_into(h) {
                 samplers.push(self.sampler(key));
                 let name = name.clone();
-                self.warn_once(format!("feedback-dim{id}{name}{h}"), || {
+                self.warn_once(
+                    WarnKey::NamedPair(
+                        WarnKind::FeedbackDim,
+                        id as u64,
+                        PropName::intern(&name),
+                        h,
+                    ),
+                    || {
                     format!("texture `{name}` ({dim:?}) samples render texture {h} while drawing into it: it reads its default")
                 });
                 views.push(self.dim_default(dim, default));
@@ -4777,19 +4935,19 @@ impl UnityRenderer {
     /// passes that draw into it. None (with an error) for a texture without a depth buffer.
     fn depth_element_view(&mut self, handle: u64) -> Option<wgpu::TextureView> {
         let Some(t) = self.textures.get(&handle) else {
-            self.warn_once(format!("depth-element-missing{handle}"), || {
+            self.warn_once(WarnKey::One(WarnKind::DepthElementMissing, handle), || {
                 format!("a draw samples the depth of texture {handle}, which does not exist; the slot reads its default")
             });
             return None;
         };
         if t.depth_sample.is_none() && t.depth_msaa.is_none() {
-            self.warn_once(format!("depth-element-none{handle}"), || {
+            self.warn_once(WarnKey::One(WarnKind::DepthElementNone, handle), || {
                 format!("a draw samples the depth of texture {handle}, which has no depth buffer; the slot reads its default")
             });
             return None;
         }
         if t.layers > 1 || t.volume {
-            self.warn_once(format!("depth-element-layers{handle}"), || {
+            self.warn_once(WarnKey::One(WarnKind::DepthElementLayers, handle), || {
                 format!("a draw samples the depth of layered render texture {handle}, which is not supported; the slot reads its default")
             });
             return None;
@@ -5417,7 +5575,7 @@ impl UnityRenderer {
                 flip,
             }),
             _ => {
-                self.warn_once(format!("copy-depth{source}/{destination}"), || {
+                self.warn_once(WarnKey::Two(WarnKind::CopyDepth, source, destination), || {
                     format!("CopyDepth from {source} to {destination}: both need a depth buffer of one size; skipped")
                 });
                 None
@@ -5788,7 +5946,7 @@ impl UnityRenderer {
         let screen_like = stand_in != 0 && (color == stand_in || depth == stand_in);
         let other_depth = depth != 0 && depth != commands::NO_TEXTURE && depth != stand_in;
         if screen_like && (color != stand_in || other_depth) {
-            self.warn_once("stand-in-mixed".into(), || {
+            self.warn_once(WarnKey::Tag(WarnKind::StandInMixed), || {
                 "a target pairs the screen camera's target with another texture: both are drawn as the screen is stored (unmeasured)".into()
             });
         }
@@ -5810,7 +5968,7 @@ impl UnityRenderer {
             (*self.screen_target(screen_space)).clone()
         } else {
             let Some(t) = self.textures.get_mut(&color).filter(|t| t.render_target) else {
-                self.warn_once(format!("rt{color}"), || {
+                self.warn_once(WarnKey::One(WarnKind::RtMissing, color), || {
                     format!("rendering into texture {color}, which is not a render target: skipped")
                 });
                 return None;
@@ -5821,7 +5979,9 @@ impl UnityRenderer {
                 t.layers
             };
             if mip < 0 || mip as u32 >= t.mip_count || slice < 0 || slice as u32 >= layers {
-                self.warn_once(format!("rt-sub{color}/{mip}/{slice}"), || {
+                self.warn_once(
+                    WarnKey::Three(WarnKind::RtSub, color, mip as u64, slice as u64),
+                    || {
                     format!("render target {color}: mip {mip} / slice {slice} is out of range; draw skipped")
                 });
                 return None;
@@ -5852,7 +6012,7 @@ impl UnityRenderer {
                 None
             };
             if t.depth_only && depth_view.is_none() {
-                self.warn_once(format!("rt-depth-only{color}/{mip}"), || {
+                self.warn_once(WarnKey::Two(WarnKind::RtDepthOnly, color, mip as u64), || {
                     format!("render target {color} is depth-only and has no depth at mip {mip}: draw skipped")
                 });
                 return None;
@@ -5971,7 +6131,7 @@ impl UnityRenderer {
         if target.color.is_none() && target.depth.is_none() {
             // A depth-only target paired with no depth (or a texture without one): nothing to
             // draw into (unmeasured).
-            self.warn_once(format!("rt-no-attachment{color}/{depth}"), || {
+            self.warn_once(WarnKey::Two(WarnKind::RtNoAttachment, color, depth), || {
                 format!("depth-only render target {color} is bound without a depth buffer: draws and clears skipped")
             });
             return None;
@@ -6049,7 +6209,7 @@ impl UnityRenderer {
                 continue;
             };
             if texture.format() != wgpu::TextureFormat::Rgba8Unorm {
-                self.warn_once(format!("packed-format{:?}", texture.format()), || {
+                self.warn_once(WarnKey::Format(WarnKind::PackedFormat, texture.format()), || {
                     "a packed render target is not stored as linear RGBA8: its channel bits are not kept".into()
                 });
                 continue;
@@ -6453,7 +6613,7 @@ impl UnityRenderer {
                         self.process_packed(&mut passes);
                         if let Some(t) = self.textures.get(&texture) {
                             if resources::is_integer(t.texture.format()) {
-                                self.warn_once(format!("mips{texture}"), || format!("GenerateMips cannot filter the integer render texture {texture}: skipped"));
+                                self.warn_once(WarnKey::One(WarnKind::Mips, texture), || format!("GenerateMips cannot filter the integer render texture {texture}: skipped"));
                             } else if t.render_target {
                                 self.pending_texture_storage.insert(t.texture.clone());
                                 passes.push(Op::Mips(
@@ -6463,7 +6623,7 @@ impl UnityRenderer {
                                     t.layers,
                                 ));
                             } else {
-                                self.warn_once(format!("mips{texture}"), || {
+                                self.warn_once(WarnKey::One(WarnKind::Mips, texture), || {
                                     format!(
                                         "GenerateMips requires a render target ({texture}); skipped"
                                     )
@@ -6585,7 +6745,7 @@ impl UnityRenderer {
                         // Further colors are drawn as the first is stored.
                         let stand_in = self.screen_stand_in;
                         if stand_in != 0 && color != stand_in && extra.contains(&stand_in) {
-                            self.warn_once("stand-in-extra".into(), || {
+                            self.warn_once(WarnKey::Tag(WarnKind::StandInExtra), || {
                                 "the screen camera's target is a further color of a target: it is drawn as the first color is stored (unmeasured)".into()
                             });
                         }
@@ -6602,7 +6762,7 @@ impl UnityRenderer {
                                     continue;
                                 };
                                 if t.width != width || t.height != height || t.samples != samples {
-                                    self.warn_once(format!("mrt-size{e}"), || {
+                                    self.warn_once(WarnKey::One(WarnKind::MrtSize, *e), || {
                                         format!("render target {e} differs in size or samples from the first color: not bound")
                                     });
                                     continue;
@@ -6930,10 +7090,18 @@ impl UnityRenderer {
                             _ => false,
                         };
                         if changed {
-                            let mut set = self.keywords.clone();
-                            set.sort_unstable();
-                            let next = self.keyword_sets.len() as u32 + 1;
-                            self.keyword_set = *self.keyword_sets.entry(set).or_insert(next);
+                            self.keyword_scratch.clear();
+                            self.keyword_scratch.extend_from_slice(&self.keywords);
+                            self.keyword_scratch.sort_unstable();
+                            if let Some(&id) =
+                                self.keyword_sets.get(self.keyword_scratch.as_slice())
+                            {
+                                self.keyword_set = id;
+                            } else {
+                                let next = self.keyword_sets.len() as u32 + 1;
+                                self.keyword_sets.insert(self.keyword_scratch.clone(), next);
+                                self.keyword_set = next;
+                            }
                         }
                     }
                     &Command::Clear {
@@ -7354,7 +7522,7 @@ impl UnityRenderer {
                                 self.state.instanced_floats = instanced_floats;
                             }
                             if self.target_handles.0 != commands::NO_TEXTURE {
-                                self.warn_once("draw-no-target".into(), || {
+                                self.warn_once(WarnKey::Tag(WarnKind::DrawNoTarget), || {
                                     "a draw came before any render target was set: skipped".into()
                                 });
                             }
@@ -7580,7 +7748,7 @@ impl UnityRenderer {
                                 })
                                 .flatten();
                             if args != 0 && buffer.is_none() {
-                                self.warn_once(format!("args{args}"), || {
+                                self.warn_once(WarnKey::One(WarnKind::ArgsMissing, args), || {
                                     format!("an indirect draw's arguments buffer {args} does not exist: skipped")
                                 });
                                 self.planned_scratch = planned;
@@ -7590,7 +7758,7 @@ impl UnityRenderer {
                             if let Some(source) = buffer.take() {
                                 let size = if indexed { INDIRECT_ARGS_SLOT } else { 16 };
                                 if draw_offset % 4 != 0 || draw_offset + size > source.size() {
-                                    self.warn_once(format!("args-range{args}-{offset}"), || {
+                                    self.warn_once(WarnKey::Two(WarnKind::ArgsRange, args, offset as u64), || {
                                         format!("an indirect draw's arguments at byte {offset} of buffer {args} are not 4-byte aligned or lie past its end: skipped")
                                     });
                                     self.planned_scratch = planned;
@@ -7732,7 +7900,7 @@ impl UnityRenderer {
                                     {
                                         let program = self.compiled.program(d.program.0);
                                         let Some(stride) = program.mesh_instance_stride else {
-                                            self.warn_once(format!("mesh-instance-layout{}", d.program.0), ||
+                                            self.warn_once(WarnKey::One(WarnKind::MeshInstanceLayout, d.program.0 as u64), ||
                                                 "standalone mesh instancing has an unsupported property type: draw skipped".into());
                                             continue;
                                         };
@@ -7746,7 +7914,7 @@ impl UnityRenderer {
                                             capacity = capacity.min(max);
                                         }
                                         if capacity == 0 {
-                                            self.warn_once(format!("mesh-instance-capacity{}", d.program.0), ||
+                                            self.warn_once(WarnKey::One(WarnKind::MeshInstanceCapacity, d.program.0 as u64), ||
                                                 "standalone mesh instancing property data exceeds a native batch: draw skipped".into());
                                             continue;
                                         }
@@ -8830,7 +8998,7 @@ impl UnityRenderer {
         let space = self.color_space;
         let (tw, th) = (target.width, target.height);
         let Some(mesh) = self.meshes.get(&draw.mesh) else {
-            self.warn_once(format!("mesh{}", draw.mesh), || {
+            self.warn_once(WarnKey::One(WarnKind::MeshMissing, draw.mesh), || {
                 format!("a draw uses unknown mesh {}; skipped", draw.mesh)
             });
             return None;
@@ -8856,12 +9024,15 @@ impl UnityRenderer {
             }
         } else {
             let Some(sub) = mesh.submeshes.get(draw.submesh.max(0) as usize).cloned() else {
-                self.warn_once(format!("sub{}/{}", draw.mesh, draw.submesh), || {
-                    format!(
-                        "a draw uses missing submesh {} of mesh {}; skipped",
-                        draw.submesh, draw.mesh
-                    )
-                });
+                self.warn_once(
+                    WarnKey::Two(WarnKind::SubmeshRange, draw.mesh, draw.submesh as u64),
+                    || {
+                        format!(
+                            "a draw uses missing submesh {} of mesh {}; skipped",
+                            draw.submesh, draw.mesh
+                        )
+                    },
+                );
                 return None;
             };
             if sub.count == 0 {
@@ -8993,9 +9164,10 @@ impl UnityRenderer {
             }
         }
         let Some(material) = self.materials.get(&draw.material) else {
-            self.warn_once(format!("mat{}", draw.material), || {
-                format!("a draw uses unknown material {}; skipped", draw.material)
-            });
+            self.warn_once(
+                WarnKey::One(WarnKind::MaterialMissing, draw.material),
+                || format!("a draw uses unknown material {}; skipped", draw.material),
+            );
             return None;
         };
         let resolved = material.resolved.clone();
@@ -9047,12 +9219,19 @@ impl UnityRenderer {
                         }
                     }
                     for (i, reason) in errors {
-                        self.warn_once(format!("{}#{i}", resolved.shader), || {
-                            format!(
-                                "shader `{}`: pass {i} is not drawn: {reason}",
-                                resolved.shader
-                            )
-                        });
+                        self.warn_once(
+                            WarnKey::Named(
+                                WarnKind::ShaderPassError,
+                                i as u64,
+                                PropName::intern(&resolved.shader),
+                            ),
+                            || {
+                                format!(
+                                    "shader `{}`: pass {i} is not drawn: {reason}",
+                                    resolved.shader
+                                )
+                            },
+                        );
                     }
                     for &i in &chosen_all {
                         pass_indices.push((i, 1));
@@ -9081,23 +9260,37 @@ impl UnityRenderer {
                 Some(Ok(_)) => pass_indices.push((n as usize, explicit_source)),
                 Some(Err(reason)) => {
                     let reason = reason.clone();
-                    self.warn_once(format!("{}#{n}", resolved.shader), || {
-                        format!(
-                            "shader `{}`: pass {n} is not drawn: {reason}",
-                            resolved.shader
-                        )
-                    });
+                    self.warn_once(
+                        WarnKey::Named(
+                            WarnKind::ShaderPassError,
+                            n as u64,
+                            PropName::intern(&resolved.shader),
+                        ),
+                        || {
+                            format!(
+                                "shader `{}`: pass {n} is not drawn: {reason}",
+                                resolved.shader
+                            )
+                        },
+                    );
                     self.pass_indices_scratch = pass_indices;
                     return None;
                 }
                 None => {
-                    self.warn_once(format!("{}#{n}?", resolved.shader), || {
-                        format!(
-                            "shader `{}` has no pass {n} ({} passes): nothing drawn",
-                            resolved.shader,
-                            explicit_all.len()
-                        )
-                    });
+                    self.warn_once(
+                        WarnKey::Named(
+                            WarnKind::ShaderPassMissing,
+                            n as u64,
+                            PropName::intern(&resolved.shader),
+                        ),
+                        || {
+                            format!(
+                                "shader `{}` has no pass {n} ({} passes): nothing drawn",
+                                resolved.shader,
+                                explicit_all.len()
+                            )
+                        },
+                    );
                     self.pass_indices_scratch = pass_indices;
                     return None;
                 }
@@ -9290,7 +9483,9 @@ impl UnityRenderer {
                     {
                         id = None;
                         let shader = resolved.shader.clone();
-                        self.warn_once(format!("dots{shader}#{pass_index}"), || {
+                        self.warn_once(
+                            WarnKey::Named(WarnKind::DotsUnsupported, pass_index as u64, PropName::intern(&shader)),
+                            || {
                             format!(
                                 "shader `{shader}` pass {pass_index} has no DOTS instancing variant: its BatchRendererGroup draws are skipped"
                             )
@@ -9421,7 +9616,12 @@ impl UnityRenderer {
                 Err(why) => {
                     let shader = resolved.shader.clone();
                     self.warn_once(
-                        format!("outputs{shader}#{pass_index}{:?}", key.format),
+                        WarnKey::NamedFormat(
+                            WarnKind::OutputsFormat,
+                            PropName::intern(&shader),
+                            pass_index as u64,
+                            key.format,
+                        ),
                         || format!("shader `{shader}` pass {pass_index} is not drawn: {why}"),
                     );
                     continue;
@@ -9449,7 +9649,14 @@ impl UnityRenderer {
                     .find(|&i| reads & 1 << i != 0 && target.extra.len() < i as usize);
                 if let Some(index) = lacking {
                     let shader = resolved.shader.clone();
-                    self.warn_once(format!("fetchlacks{shader}#{pass_index}/{index}"), || {
+                    self.warn_once(
+                        WarnKey::NamedIdx(
+                            WarnKind::FetchLacks,
+                            PropName::intern(&shader),
+                            pass_index as u64,
+                            index as u64,
+                        ),
+                        || {
                         format!(
                             "shader `{shader}` pass {pass_index} reads color target {index} (framebuffer fetch), which the draw does not have: not drawn"
                         )
@@ -9492,7 +9699,14 @@ impl UnityRenderer {
                             // Not an earlier draw's copy: nothing.
                             self.set_global_texture(name, 0);
                             let shader = resolved.shader.clone();
-                            self.warn_once(format!("fetch{shader}#{pass_index}/{index}"), || {
+                            self.warn_once(
+                                WarnKey::NamedIdx(
+                                    WarnKind::FetchSlot,
+                                    PropName::intern(&shader),
+                                    pass_index as u64,
+                                    index as u64,
+                                ),
+                                || {
                                 format!(
                                     "shader `{shader}` pass {pass_index} reads color target {index} (framebuffer fetch), which has no texture to copy: it reads the default texture"
                                 )
@@ -10412,7 +10626,7 @@ impl UnityRenderer {
                 Some(wgpu::TextureSampleType::Float { .. })
             )
         {
-            self.warn_once(format!("framebuffer-resolve-{destination}"), || {
+            self.warn_once(WarnKey::One(WarnKind::FramebufferResolve, destination), || {
                 format!("ResolveAntiAliasedSurface cannot copy framebuffer color into {format:?}: skipped")
             });
             return None;
@@ -10522,9 +10736,14 @@ impl UnityRenderer {
             }
         };
         let (Some(src), Some(dst)) = (texture(self, source), texture(self, destination)) else {
-            self.warn_once(format!("copy{source}-{destination}"), || {
-                format!("CopyTexture between unknown textures {source} and {destination}: skipped")
-            });
+            self.warn_once(
+                WarnKey::Two(WarnKind::CopyMissing, source, destination),
+                || {
+                    format!(
+                        "CopyTexture between unknown textures {source} and {destination}: skipped"
+                    )
+                },
+            );
             return None;
         };
         let depth_only = |handle| self.textures.get(&handle).is_some_and(|t| t.depth_only);
@@ -10606,7 +10825,7 @@ impl UnityRenderer {
                 });
             }
             // Mixed depth-only and color copy (unmeasured release families): skip loudly.
-            self.warn_once(format!("copy-depth-only{source}-{destination}"), || {
+            self.warn_once(WarnKey::Two(WarnKind::CopyDepthOnly, source, destination), || {
                 format!("CopyTexture from {source} to {destination} involves a depth-only render texture, which has no color image: skipped")
             });
             return None;
@@ -10644,9 +10863,10 @@ impl UnityRenderer {
                 })
                 .flatten();
             let Some(plan) = plan else {
-                self.warn_once(format!("copypacked-{source}-{destination}"), || {
-                    "CopyTexture between differing packed formats: skipped".into()
-                });
+                self.warn_once(
+                    WarnKey::Two(WarnKind::CopyPacked, source, destination),
+                    || "CopyTexture between differing packed formats: skipped".into(),
+                );
                 return None;
             };
             Some(plan)
@@ -10659,9 +10879,10 @@ impl UnityRenderer {
                 .is_some_and(|t| t.format == texture_format::RGB16_SNORM)
         };
         if opaque(source) != opaque(destination) {
-            self.warn_once(format!("copyrgb16-{source}-{destination}"), || {
-                "CopyTexture requires matching three-channel signed formats: skipped".into()
-            });
+            self.warn_once(
+                WarnKey::Two(WarnKind::CopyRgb16, source, destination),
+                || "CopyTexture requires matching three-channel signed formats: skipped".into(),
+            );
             return None;
         }
         // The screen, a grab of it and its stand-in are stored in the screen's channel order.
@@ -10751,7 +10972,7 @@ impl UnityRenderer {
         if (alpha_extract || !raw_copy_compatible(src.format(), dst.format(), exact_bgra))
             && channel_transfer.is_none()
         {
-            self.warn_once(format!("copyfmt{source}-{destination}"), || {
+            self.warn_once(WarnKey::Two(WarnKind::CopyFormat, source, destination), || {
                 format!(
                     "CopyTexture from {:?} to {:?}: the formats differ (Unity needs them compatible): skipped",
                     src.format(),
@@ -10791,9 +11012,18 @@ impl UnityRenderer {
             || destination_slice < 0
             || destination_slice as u32 >= destination_depth
         {
-            self.warn_once(format!("copy-slice{source}/{smip}/{source_slice}-{destination}/{dmip}/{destination_slice}"), || {
-                "CopyTexture element is outside the source or destination mip: skipped".into()
-            });
+            self.warn_once(
+                WarnKey::Six(
+                    WarnKind::CopySlice,
+                    source,
+                    smip as u64,
+                    source_slice as u64,
+                    destination,
+                    dmip as u64,
+                    destination_slice as u64,
+                ),
+                || "CopyTexture element is outside the source or destination mip: skipped".into(),
+            );
             return None;
         }
         let sw = (src.width() >> smip).max(1) as i32;
@@ -10835,7 +11065,7 @@ impl UnityRenderer {
             [dx as u32, dy as u32],
             [w as u32, h as u32],
         ) else {
-            self.warn_once(format!("copy-blocks{source}-{destination}"), || {
+            self.warn_once(WarnKey::Two(WarnKind::CopyBlocks, source, destination), || {
                 "CopyTexture region origins and dimensions must align to the texture's block footprint: skipped".into()
             });
             return None;
@@ -12195,7 +12425,7 @@ impl UnityRenderer {
                 return TextureReadPlan::Immediate(None);
             };
             if gpu.depth_only {
-                self.warn_once(format!("read-depth-only{texture}"), || {
+                self.warn_once(WarnKey::One(WarnKind::ReadDepthOnly, texture), || {
                     format!("reading the pixels of depth-only render texture {texture}, which has no color image (unmeasured): nothing read")
                 });
                 return TextureReadPlan::Immediate(None);
@@ -16206,7 +16436,7 @@ Shader "Tests/SrpCacheBuf" {
             mat_buf_local,
             owned::Material {
                 shader: "Tests/SrpCacheBuf".into(),
-                properties: vec![("_TestBuf".to_string(), owned::PropertyValue::Buffer(buf_2))],
+                properties: vec![("_TestBuf".into(), owned::PropertyValue::Buffer(buf_2))],
                 ..Default::default()
             },
         ));
@@ -16666,5 +16896,81 @@ Shader "Tests/SrpCacheBuf" {
             !renderer.indirect_args.cache.contains_key(&key),
             "recreating a buffer at the same handle must not hit a prior indirect args slot"
         );
+    }
+
+    #[test]
+    fn warn_key_deduplicates_typed_keys_without_collisions() {
+        let mut warned: rustc_hash::FxHashSet<WarnKey> = Default::default();
+        let mut count = 0usize;
+        let mut record = |key: WarnKey| -> usize {
+            if warned.insert(key) {
+                count += 1;
+            }
+            count
+        };
+
+        assert_eq!(record(WarnKey::One(WarnKind::MeshMissing, 42)), 1);
+        assert_eq!(record(WarnKey::One(WarnKind::MeshMissing, 42)), 1);
+
+        // Distinct kind with same handle must not collide.
+        assert_eq!(record(WarnKey::One(WarnKind::MaterialMissing, 42)), 2);
+
+        // Distinct submesh with same mesh handle must not collide.
+        assert_eq!(record(WarnKey::Two(WarnKind::SubmeshRange, 42, 1)), 3);
+        assert_eq!(record(WarnKey::Two(WarnKind::SubmeshRange, 42, 2)), 4);
+        assert_eq!(record(WarnKey::Two(WarnKind::SubmeshRange, 42, 1)), 4);
+
+        // Named keys deduplicate by interned PropName.
+        let shader = PropName::intern("Test/WarnShader");
+        assert_eq!(
+            record(WarnKey::Named(WarnKind::ShaderPassError, 0, shader)),
+            5
+        );
+        assert_eq!(
+            record(WarnKey::Named(WarnKind::ShaderPassError, 0, shader)),
+            5
+        );
+        assert_eq!(
+            record(WarnKey::Named(WarnKind::ShaderPassMissing, 0, shader)),
+            6
+        );
+    }
+
+    #[test]
+    fn keyword_set_scratch_lookup_is_order_independent_and_reuses_ids() {
+        let mut keywords: Vec<PropName> = Vec::new();
+        let mut scratch: Vec<PropName> = Vec::new();
+        let mut sets: rustc_hash::FxHashMap<Vec<PropName>, u32> = Default::default();
+        let mut apply = |name: PropName, on: bool| -> u32 {
+            let present = keywords.iter().position(|k| *k == name);
+            match (present, on) {
+                (None, true) => keywords.push(name),
+                (Some(i), false) => {
+                    keywords.remove(i);
+                }
+                _ => {}
+            }
+            scratch.clear();
+            scratch.extend_from_slice(&keywords);
+            scratch.sort_unstable();
+            if let Some(&id) = sets.get(scratch.as_slice()) {
+                id
+            } else {
+                let next = sets.len() as u32 + 1;
+                sets.insert(scratch.clone(), next);
+                next
+            }
+        };
+
+        let a = PropName::intern("_KW_A");
+        let b = PropName::intern("_KW_B");
+        let id_a = apply(a, true);
+        let id_ab = apply(b, true);
+        let id_b = apply(a, false);
+        let id_ba = apply(a, true);
+        assert_eq!(id_ab, id_ba, "A+B and B+A must resolve to the same set id");
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_a, id_ab);
+        assert_eq!(sets.len(), 3);
     }
 }

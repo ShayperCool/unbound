@@ -5772,6 +5772,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "naga",
+ "rayon",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",

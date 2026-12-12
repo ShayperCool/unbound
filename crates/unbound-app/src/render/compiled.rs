@@ -7122,10 +7122,7 @@ mod tests {
             shader: String::new(),
             render_queue: 2000,
             keywords: Vec::new(),
-            properties: vec![(
-                "_Color".to_string(),
-                PropertyValue::Vector([0.2, 0.3, 0.4, 1.0]),
-            )],
+            properties: vec![("_Color".into(), PropertyValue::Vector([0.2, 0.3, 0.4, 1.0]))],
             index: Default::default(),
         };
         let block = material_block(&program, &plan, &layout, &mat, &lab, false);

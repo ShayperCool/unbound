@@ -1505,8 +1505,8 @@ impl ShaderCompiler {
         );
         let opengl_tex_macros = has_extra_stages && self.settings.opengl_shading_language;
         let (vertex, hull_pp, domain_pp, geometry_pp, fragment) = if !has_extra_stages {
-            let (v_res, f_res) = std::thread::scope(|s| {
-                let vh = s.spawn(|| {
+            let (v_res, f_res) = rayon::join(
+                || {
                     let mut d = precache::DepRecorder::default();
                     let r = self.preprocess_stage_tracked(
                         program,
@@ -1515,17 +1515,18 @@ impl ShaderCompiler {
                         Some(&mut d),
                     );
                     (r, d)
-                });
-                let mut fd = precache::DepRecorder::default();
-                let fr = self.preprocess_stage_tracked(
-                    program,
-                    &fragment_defines,
-                    opengl_tex_macros,
-                    Some(&mut fd),
-                );
-                let (vr, vd) = vh.join().expect("vertex preprocessing thread panicked");
-                ((vr, vd), (fr, fd))
-            });
+                },
+                || {
+                    let mut d = precache::DepRecorder::default();
+                    let r = self.preprocess_stage_tracked(
+                        program,
+                        &fragment_defines,
+                        opengl_tex_macros,
+                        Some(&mut d),
+                    );
+                    (r, d)
+                },
+            );
             let vertex = v_res.0?;
             let fragment = f_res.0?;
             deps.merge(&v_res.1.into_deps());
@@ -1830,24 +1831,24 @@ impl ShaderCompiler {
                 opengl_spv,
             )?
         } else {
-            let (vertex_spv, fragment_spv) = std::thread::scope(|s| {
-                let vh = s.spawn(|| {
+            let (vertex_spv, fragment_spv) = rayon::join(
+                || {
                     self.glslang(
                         &vertex_source,
                         shaderc::ShaderKind::Vertex,
                         &vertex_entry,
                         &program.file,
                     )
-                });
-                let frag = self.glslang(
-                    &fragment_source,
-                    shaderc::ShaderKind::Fragment,
-                    &fragment_entry,
-                    &program.file,
-                );
-                let vert = vh.join().expect("vertex glslang thread panicked");
-                (vert, frag)
-            });
+                },
+                || {
+                    self.glslang(
+                        &fragment_source,
+                        shaderc::ShaderKind::Fragment,
+                        &fragment_entry,
+                        &program.file,
+                    )
+                },
+            );
             let vertex_spv = vertex_spv?;
             let fragment_spv = fragment_spv?;
             fit::fit(

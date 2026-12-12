@@ -916,7 +916,7 @@ mod tests {
             shader: shader.into(),
             render_queue: 3000,
             keywords: Vec::new(),
-            properties: props.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+            properties: props.into_iter().map(|(n, v)| (n.into(), v)).collect(),
             index: Default::default(),
         }
     }

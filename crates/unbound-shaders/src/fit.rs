@@ -2111,11 +2111,7 @@ pub(crate) fn fit(
         Some(_) => Ok(stage.to_vec()),
     };
     let (vertex, fragment) = if named_samplers.is_none() {
-        let (v, f) = std::thread::scope(|s| {
-            let vh = s.spawn(|| own(vertex));
-            let f = own(fragment);
-            (vh.join().expect("vertex samplers thread panicked"), f)
-        });
+        let (v, f) = rayon::join(|| own(vertex), || own(fragment));
         (v?, f?)
     } else {
         (own(vertex)?, own(fragment)?)
@@ -2132,8 +2128,8 @@ pub(crate) fn fit(
         }
         false => HashMap::new(),
     };
-    let (v_parsed, f_parsed) = std::thread::scope(|s| {
-        let vh = s.spawn(|| -> Result<(Scanned, Module)> {
+    let (v_parsed, f_parsed) = rayon::join(
+        || -> Result<(Scanned, Module)> {
             let v = unify_int_signedness(&pad_array_elements(&align_uniform_members(
                 &strip_relaxed_precision(&crate::samplers::one_sampler_per_texture(
                     &vertex, &primary,
@@ -2142,8 +2138,8 @@ pub(crate) fn fit(
             let vertex_scan = scan(&v, Stage::Vertex)?;
             let module = parse(&vertex_scan.words, clip).context("vertex program")?;
             Ok((vertex_scan, module))
-        });
-        let f_res = (|| -> Result<Module> {
+        },
+        || -> Result<Module> {
             let f = front_facing(&unify_int_signedness(&pad_array_elements(
                 &align_uniform_members(&strip_relaxed_precision(
                     &crate::samplers::one_sampler_per_texture(&fragment, &primary)?,
@@ -2152,10 +2148,8 @@ pub(crate) fn fit(
             let mut fragment_scan = scan(&f, Stage::Fragment)?;
             fragment_scan.words = fragment_position_w(&fragment_scan.words)?;
             parse(&fragment_scan.words, clip).context("fragment program")
-        })();
-        let v_res = vh.join().expect("vertex SPIR-V parse thread panicked");
-        (v_res, f_res)
-    });
+        },
+    );
     let (vertex_scan, mut vertex) = v_parsed?;
     let mut fragment = f_parsed?;
     pad_fragment_outputs(&mut fragment);
@@ -2542,19 +2536,18 @@ pub(crate) fn fit(
         _ => layout.bindings.clone(),
     };
 
-    let (v_out, f_out) = std::thread::scope(|s| {
-        let vh = s.spawn(|| -> Result<(String, String)> {
+    let (v_out, f_out) = rayon::join(
+        || -> Result<(String, String)> {
             name_deep_expressions(&mut vertex);
             order_types(&mut vertex);
             to_wgsl_with_entry(&vertex, naga::ShaderStage::Vertex).context("vertex program")
-        });
-        name_deep_expressions(&mut fragment);
-        order_types(&mut fragment);
-        let f_res =
-            to_wgsl_with_entry(&fragment, naga::ShaderStage::Fragment).context("fragment program");
-        let v_res = vh.join().expect("vertex WGSL thread panicked");
-        (v_res, f_res)
-    });
+        },
+        || -> Result<(String, String)> {
+            name_deep_expressions(&mut fragment);
+            order_types(&mut fragment);
+            to_wgsl_with_entry(&fragment, naga::ShaderStage::Fragment).context("fragment program")
+        },
+    );
     let (vertex_wgsl, vertex_entry) = v_out?;
     let (fragment_wgsl, fragment_entry) = f_out?;
     Ok(Compiled {

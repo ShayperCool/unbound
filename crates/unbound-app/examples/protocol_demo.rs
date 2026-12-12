@@ -485,7 +485,7 @@ fn material(shader: &str, keywords: &[&str], props: Vec<(&str, PropertyValue)>) 
         shader: shader.into(),
         render_queue: 3000,
         keywords: keywords.iter().map(|s| s.to_string()).collect(),
-        properties: props.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+        properties: props.into_iter().map(|(n, v)| (n.into(), v)).collect(),
         index: Default::default(),
     }
 }

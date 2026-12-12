@@ -1851,8 +1851,9 @@ extern "C" fn update_material(handle: u64, material: *const MaterialPacket) {
         // A material's texture properties are sampled bindings: they may name an element.
         for (name, value) in &material.properties {
             if let owned::PropertyValue::Texture { handle: h, .. } = value
-                && let Err(error) =
-                    handle::sampled(*h, &format!("material {handle} texture `{name}`"))
+                && let Err(error) = handle::sampled_with(*h, || {
+                    format!("material {handle} texture `{}`", name.as_str())
+                })
             {
                 tracing::error!("{error}; the material update is rejected");
                 return;
