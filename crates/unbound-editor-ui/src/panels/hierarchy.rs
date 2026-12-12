@@ -68,17 +68,27 @@ impl HierarchyFlatCache {
         expanded_version: u64,
         query: &str,
     ) {
+        let scenes_len = scenes.len();
+        let first_scene_roots = scenes.first().map_or(0, |s| s.roots.len());
+        let expanded_len = expanded.len();
+        if let Some(prev) = &self.key
+            && prev.scenes_version == scenes_version
+            && prev.expanded_version == expanded_version
+            && prev.scenes_len == scenes_len
+            && prev.first_scene_roots == first_scene_roots
+            && prev.expanded_len == expanded_len
+            && prev.query == query
+        {
+            return;
+        }
         let key = HierarchyCacheKey {
             scenes_version,
             expanded_version,
-            scenes_len: scenes.len(),
-            first_scene_roots: scenes.first().map_or(0, |s| s.roots.len()),
-            expanded_len: expanded.len(),
+            scenes_len,
+            first_scene_roots,
+            expanded_len,
             query: query.to_string(),
         };
-        if self.key.as_ref() == Some(&key) {
-            return;
-        }
         self.rows.clear();
         self.visible_ids.clear();
         let mut path_stack = Vec::with_capacity(8);
@@ -417,6 +427,9 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     consumed_prefab_drop: &mut consumed_prefab_drop,
                     actions: &mut actions,
                 };
+                // Set item_spacing.y = 0 BEFORE show_rows so ScrollArea's row stride
+                // matches ROW_HEIGHT exactly (scroll_to_row, bottom fill, and rows_bottom).
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let scroll_out = scroll.show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for row_idx in row_range {

@@ -486,6 +486,7 @@ impl EditSession {
                         | "rigidbody_configure"
                         | "particle_system_set"
                         | "component_copy_values"
+                        | "asset_property_set"
                 );
                 let is_structural_mutation = matches!(
                     tool.as_str(),
@@ -511,7 +512,6 @@ impl EditSession {
                         | "component_reorder"
                         | "prefab_instantiate"
                         | "prefab_create"
-                        | "asset_property_set"
                         | "importer_set"
                         | "project_settings_set"
                         | "sprite_slice_set"

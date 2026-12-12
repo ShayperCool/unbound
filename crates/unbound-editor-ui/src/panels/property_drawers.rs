@@ -20,17 +20,26 @@ use std::{
 
 const LIVE_DRAG_PREVIEW_INTERVAL: Duration = Duration::from_millis(40);
 
-/// Closes an active live-drag undo group if one is open (e.g. if pointer was released outside
-/// the widget that started the drag).
-pub fn finish_live_drag_if_pointer_up(
-    active_live_drag: &mut Option<LiveDragUndoState>,
-    pointer_any_down: bool,
-    bridge: &EditorBridge,
-) {
-    if !pointer_any_down
-        && let Some(prev) = active_live_drag.take()
-        && prev.undo_group_open
-    {
+/// Flushes any pending abandoned-drag write (saving dirty assets if needed) and closes an open
+/// live-drag undo group.
+fn close_abandoned_drag(prev: LiveDragUndoState, bridge: &EditorBridge) {
+    if let Some(mut final_args) = prev.pending_abandon_args {
+        if prev.tool == "asset_property_set"
+            && let Some(obj) = final_args.as_object_mut()
+        {
+            obj.insert("save".into(), Value::Bool(true));
+        }
+        bridge.coalesce_mutate(
+            prev.tool,
+            prev.key,
+            final_args,
+            prev.label,
+            prev.refresh_hierarchy,
+            prev.refresh_inspector,
+            prev.refresh_assets,
+        );
+    }
+    if prev.undo_group_open {
         bridge.mutate(
             "undo_end_group",
             json!({ "collapse": true }),
@@ -39,6 +48,18 @@ pub fn finish_live_drag_if_pointer_up(
             true,
             false,
         );
+    }
+}
+
+/// Closes an active live-drag undo group if one is open (e.g. if pointer was released outside
+/// the widget that started the drag).
+pub fn finish_live_drag_if_pointer_up(
+    active_live_drag: &mut Option<LiveDragUndoState>,
+    pointer_any_down: bool,
+    bridge: &EditorBridge,
+) {
+    if !pointer_any_down && let Some(prev) = active_live_drag.take() {
+        close_abandoned_drag(prev, bridge);
     }
 }
 
@@ -65,17 +86,8 @@ pub fn commit_coalesced_edit(
         let now = Instant::now();
         let need_open = active_live_drag.as_ref().is_none_or(|d| d.key != drag_key);
         if need_open {
-            if let Some(prev) = active_live_drag.take()
-                && prev.undo_group_open
-            {
-                bridge.mutate(
-                    "undo_end_group",
-                    json!({ "collapse": true }),
-                    "End Drag Undo",
-                    false,
-                    false,
-                    false,
-                );
+            if let Some(prev) = active_live_drag.take() {
+                close_abandoned_drag(prev, bridge);
             }
             bridge.mutate(
                 "undo_begin_group",
@@ -85,17 +97,36 @@ pub fn commit_coalesced_edit(
                 false,
                 false,
             );
+            let pending_abandon_args = if tool == "asset_property_set" {
+                Some(args.clone())
+            } else {
+                None
+            };
             bridge.coalesce_mutate(tool, drag_key, args, undo_group_name, false, false, false);
             *active_live_drag = Some(LiveDragUndoState {
                 key: drag_key.to_string(),
+                tool: tool.to_string(),
+                label: undo_group_name.to_string(),
                 undo_group_open: true,
                 last_preview_sent: now,
+                pending_abandon_args,
+                refresh_hierarchy,
+                refresh_inspector,
+                refresh_assets,
             });
-        } else if let Some(cur) = active_live_drag.as_mut()
-            && now.saturating_duration_since(cur.last_preview_sent) >= LIVE_DRAG_PREVIEW_INTERVAL
-        {
-            bridge.coalesce_mutate(tool, drag_key, args, undo_group_name, false, false, false);
-            cur.last_preview_sent = now;
+        } else if let Some(cur) = active_live_drag.as_mut() {
+            if now.saturating_duration_since(cur.last_preview_sent) >= LIVE_DRAG_PREVIEW_INTERVAL {
+                cur.pending_abandon_args = if tool == "asset_property_set" {
+                    Some(args.clone())
+                } else {
+                    None
+                };
+                bridge.coalesce_mutate(tool, drag_key, args, undo_group_name, false, false, false);
+                cur.last_preview_sent = now;
+            } else {
+                // Keep the newest throttled value so an abandoned drag never drops the final delta.
+                cur.pending_abandon_args = Some(args);
+            }
         }
         return;
     }
@@ -223,7 +254,7 @@ impl<'a> PropTarget<'a> {
                         "path": asset_path,
                         "propertyPath": prop_path,
                         "value": value,
-                        "save": true,
+                        "save": !change.dragging,
                     }),
                     change,
                     false,
@@ -2702,6 +2733,70 @@ mod tests {
             after_abandon,
             vec!["undo_begin_group", "transform_set", "undo_end_group"]
         );
+
+        // Control 4: Asset property live drags skip disk saves during drag (save=false)
+        // and write to disk (save=true) on release and on abandoned pointer-up.
+        let asset_target = PropTarget::Asset {
+            asset_path: "Assets/Config.asset",
+        };
+        asset_target.commit_coalesced(
+            &mut drag_state,
+            &bridge,
+            "m_Speed",
+            json!(2.0),
+            "Edit m_Speed",
+            DragChange {
+                changed: true,
+                dragging: true,
+                stopped: false,
+            },
+        );
+        let begin_req = bridge.pop_request().expect("asset drag begin");
+        assert_eq!(begin_req.tool, "undo_begin_group");
+        let preview_req = bridge.pop_request().expect("asset drag preview");
+        assert_eq!(preview_req.tool, "asset_property_set");
+        assert_eq!(preview_req.arguments["save"], json!(false));
+
+        asset_target.commit_coalesced(
+            &mut drag_state,
+            &bridge,
+            "m_Speed",
+            json!(5.0),
+            "Edit m_Speed",
+            DragChange {
+                changed: false,
+                dragging: false,
+                stopped: true,
+            },
+        );
+        let commit_req = bridge.pop_request().expect("asset drag release commit");
+        assert_eq!(commit_req.tool, "asset_property_set");
+        assert_eq!(commit_req.arguments["value"], json!(5.0));
+        assert_eq!(commit_req.arguments["save"], json!(true));
+        let end_req = bridge.pop_request().expect("asset drag end");
+        assert_eq!(end_req.tool, "undo_end_group");
+
+        // Abandoned asset drag must still flush save=true before undo_end_group.
+        asset_target.commit_coalesced(
+            &mut drag_state,
+            &bridge,
+            "m_Speed",
+            json!(7.5),
+            "Edit m_Speed",
+            DragChange {
+                changed: true,
+                dragging: true,
+                stopped: false,
+            },
+        );
+        while bridge.pop_request().is_some() {}
+        finish_live_drag_if_pointer_up(&mut drag_state, false, &bridge);
+        let flush_req = bridge.pop_request().expect("abandoned asset save commit");
+        assert_eq!(flush_req.tool, "asset_property_set");
+        assert_eq!(flush_req.arguments["value"], json!(7.5));
+        assert_eq!(flush_req.arguments["save"], json!(true));
+        let abandon_end = bridge.pop_request().expect("abandoned asset end");
+        assert_eq!(abandon_end.tool, "undo_end_group");
     }
 
     #[test]

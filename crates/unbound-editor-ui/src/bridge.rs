@@ -247,24 +247,28 @@ impl EditorBridge {
             .pending_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = q
-            .iter_mut()
-            .rev()
-            .find(|req| req.tool == tool && req.coalesce_key.as_deref() == Some(key.as_str()))
-        {
-            existing.arguments = arguments;
-            if let RequestTag::Action {
-                refresh_hierarchy: rh,
-                refresh_inspector: ri,
-                refresh_assets: ra,
-                ..
-            } = &mut existing.tag
-            {
-                *rh |= refresh_hierarchy;
-                *ri |= refresh_inspector;
-                *ra |= refresh_assets;
+        // Scan backward only up to the nearest non-coalesced barrier (e.g. undo_begin_group,
+        // undo_end_group, undo, redo, scene_save, gameobject_delete) so coalescing never crosses
+        // an Undo group or ordering boundary.
+        for existing in q.iter_mut().rev() {
+            if existing.coalesce_key.is_none() {
+                break;
             }
-            return;
+            if existing.tool == tool && existing.coalesce_key.as_deref() == Some(key.as_str()) {
+                existing.arguments = arguments;
+                if let RequestTag::Action {
+                    refresh_hierarchy: rh,
+                    refresh_inspector: ri,
+                    refresh_assets: ra,
+                    ..
+                } = &mut existing.tag
+                {
+                    *rh |= refresh_hierarchy;
+                    *ri |= refresh_inspector;
+                    *ra |= refresh_assets;
+                }
+                return;
+            }
         }
         q.push_back(GuiToolRequest {
             tool,
@@ -385,5 +389,97 @@ mod tests {
         bridge.bump_mutation_revision();
         assert_eq!(bridge.mutation_revision(), m0 + 1);
         assert_eq!(bridge.inspector_revision(), i0 + 2);
+    }
+
+    #[test]
+    fn coalesce_mutate_does_not_cross_undo_or_non_coalesced_barriers() {
+        let bridge = EditorBridge::new(Arc::new(SharedState::new()));
+        // Drag 1: begin_group -> transform_set(1.0) -> end_group
+        bridge.mutate(
+            "undo_begin_group",
+            json!({ "name": "Move 1" }),
+            "Begin 1",
+            false,
+            false,
+            false,
+        );
+        bridge.coalesce_mutate(
+            "transform_set",
+            "tf::pos::go1",
+            json!({ "id": "go1", "localPosition": [1.0, 0.0, 0.0] }),
+            "Move 1",
+            false,
+            true,
+            false,
+        );
+        bridge.mutate(
+            "undo_end_group",
+            json!({ "collapse": true }),
+            "End 1",
+            false,
+            false,
+            false,
+        );
+        // Drag 2 on the exact same key before EditSession drains Drag 1:
+        bridge.mutate(
+            "undo_begin_group",
+            json!({ "name": "Move 2" }),
+            "Begin 2",
+            false,
+            false,
+            false,
+        );
+        bridge.coalesce_mutate(
+            "transform_set",
+            "tf::pos::go1",
+            json!({ "id": "go1", "localPosition": [2.0, 0.0, 0.0] }),
+            "Move 2",
+            false,
+            false,
+            false,
+        );
+        bridge.coalesce_mutate(
+            "transform_set",
+            "tf::pos::go1",
+            json!({ "id": "go1", "localPosition": [3.0, 0.0, 0.0] }),
+            "Move 2",
+            false,
+            true,
+            false,
+        );
+        bridge.mutate(
+            "undo_end_group",
+            json!({ "collapse": true }),
+            "End 2",
+            false,
+            false,
+            false,
+        );
+
+        let mut drained = Vec::new();
+        while let Some(req) = bridge.pop_request() {
+            drained.push(req);
+        }
+        let tools: Vec<&str> = drained.iter().map(|r| r.tool.as_str()).collect();
+        assert_eq!(
+            tools,
+            vec![
+                "undo_begin_group",
+                "transform_set",
+                "undo_end_group",
+                "undo_begin_group",
+                "transform_set",
+                "undo_end_group",
+            ]
+        );
+        // Drag 1 kept [1.0, 0, 0]; Drag 2 coalesced 2.0 -> 3.0 without crossing the barrier!
+        assert_eq!(
+            drained[1].arguments["localPosition"],
+            json!([1.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            drained[4].arguments["localPosition"],
+            json!([3.0, 0.0, 0.0])
+        );
     }
 }

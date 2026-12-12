@@ -929,12 +929,35 @@ fn virtualized_large_hierarchy_and_project_render_without_rebuilding_each_frame(
     app.state.project_expanded_version += 1;
 
     // Render 5 steady frames: both Hierarchy and Project caches build once and stay warm.
-    for _ in 0..5 {
-        let mut out = app.ui_frame(input(2));
-        out.textures_delta.clear();
+    let mut last_out = app.ui_frame(input(2));
+    last_out.textures_delta.clear();
+    for _ in 0..4 {
+        last_out = app.ui_frame(input(2));
+        last_out.textures_delta.clear();
     }
     assert_eq!(app.state.hierarchy_flat_cache.rebuild_count, 1);
     assert_eq!(app.state.hierarchy_flat_cache.rows.len(), 1501);
     assert_eq!(app.state.project_one_col_cache.rebuild_count, 1);
     assert_eq!(app.state.project_one_col_cache.rows.len(), 1502);
+
+    // Verify Hierarchy show_rows uses exact ROW_HEIGHT (22.0 px) stride without outer spacing drift.
+    let r0 = label_rect(&last_out, "Actor_0000");
+    let r1 = label_rect(&last_out, "Actor_0001");
+    assert!(
+        (r1.center().y - r0.center().y - 22.0).abs() < 0.2,
+        "Hierarchy row stride drifted from ROW_HEIGHT: {}",
+        r1.center().y - r0.center().y
+    );
+
+    // Verify hierarchy_scroll_to_id lands accurately on row 500 in a 1500-row virtualized tree.
+    app.state.hierarchy_scroll_to_id = Some("go:500".into());
+    let mut scrolled = app.ui_frame(input(2));
+    scrolled.textures_delta.clear();
+    let r500 = label_rect(&scrolled, "Actor_0500");
+    let r501 = label_rect(&scrolled, "Actor_0501");
+    assert!(
+        (r501.center().y - r500.center().y - 22.0).abs() < 0.2,
+        "Scrolled Hierarchy row stride drifted from ROW_HEIGHT: {}",
+        r501.center().y - r500.center().y
+    );
 }
