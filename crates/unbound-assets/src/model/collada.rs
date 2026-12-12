@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
     path::Path,
+    rc::Rc,
 };
 
 pub(crate) fn is_dae(source: &Path) -> bool {
@@ -112,6 +113,7 @@ fn parse_asset(root: Node<'_, '_>) -> AssetMeta {
             .and_then(|s| s.trim().parse::<f64>().ok())
         && m.is_finite()
         && m > 0.0
+        && (m * 100.0).is_finite()
     {
         meta.unit_meters = m;
     }
@@ -238,6 +240,7 @@ fn parse_effects(
             if let Some(profile) = child_elem(eff, "profile_COMMON") {
                 let mut surfaces: HashMap<&str, &str> = HashMap::new();
                 let mut samplers: HashMap<&str, &str> = HashMap::new();
+                let mut sampler_images: HashMap<&str, &str> = HashMap::new();
                 for param in profile
                     .children()
                     .filter(|n| n.is_element() && n.tag_name().name() == "newparam")
@@ -250,10 +253,14 @@ fn parse_effects(
                     {
                         surfaces.insert(sid, init.trim());
                     }
-                    if let Some(samp) = child_elem(param, "sampler2D")
-                        && let Some(src) = child_elem(samp, "source").and_then(|n| n.text())
-                    {
-                        samplers.insert(sid, src.trim());
+                    if let Some(samp) = child_elem(param, "sampler2D") {
+                        if let Some(src) = child_elem(samp, "source").and_then(|n| n.text()) {
+                            samplers.insert(sid, src.trim());
+                        } else if let Some(url) =
+                            child_elem(samp, "instance_image").and_then(|n| n.attribute("url"))
+                        {
+                            sampler_images.insert(sid, strip_fragment(url));
+                        }
                     }
                 }
                 if let Some(tech) = child_elem(profile, "technique")
@@ -275,10 +282,15 @@ fn parse_effects(
                         } else if let Some(tex) = child_elem(diff, "texture")
                             && let Some(tex_id) = tex.attribute("texture")
                         {
-                            let resolved = samplers
+                            let resolved = sampler_images
                                 .get(tex_id)
-                                .and_then(|surf| surfaces.get(surf))
                                 .copied()
+                                .or_else(|| {
+                                    samplers
+                                        .get(tex_id)
+                                        .and_then(|surf| surfaces.get(surf))
+                                        .copied()
+                                })
                                 .or_else(|| surfaces.get(tex_id).copied())
                                 .unwrap_or(tex_id);
                             if let Some(path) = images.get(resolved) {
@@ -373,7 +385,7 @@ fn parse_materials(
 }
 
 struct SourceData {
-    values: Vec<f64>,
+    values: Rc<Vec<f64>>,
     offset: usize,
     stride: usize,
     count: usize,
@@ -479,7 +491,8 @@ fn parse_geometries(root: Node<'_, '_>) -> HashMap<String, GeometryDef> {
 
 fn parse_mesh(name: String, mesh: Node<'_, '_>) -> Option<GeometryDef> {
     // 1. Collect all <float_array> elements by id, then <source> accessors by id.
-    let mut arrays: HashMap<String, Vec<f64>> = HashMap::new();
+    let empty_array: Rc<Vec<f64>> = Rc::new(Vec::new());
+    let mut arrays: HashMap<String, Rc<Vec<f64>>> = HashMap::new();
     for src in mesh
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "source")
@@ -487,7 +500,10 @@ fn parse_mesh(name: String, mesh: Node<'_, '_>) -> Option<GeometryDef> {
         if let Some(fa) = child_elem(src, "float_array")
             && let Some(id) = fa.attribute("id")
         {
-            arrays.insert(id.to_string(), parse_floats(fa.text().unwrap_or("")));
+            arrays.insert(
+                id.to_string(),
+                Rc::new(parse_floats(fa.text().unwrap_or(""))),
+            );
         }
     }
 
@@ -524,12 +540,15 @@ fn parse_mesh(name: String, mesh: Node<'_, '_>) -> Option<GeometryDef> {
         } else if let Some(fa) = child_elem(src, "float_array")
             && let Some(fid) = fa.attribute("id")
         {
-            let len = arrays.get(fid).map_or(0, Vec::len);
+            let len = arrays.get(fid).map_or(0, |v| v.len());
             (fid.to_string(), 0, 3, len / 3)
         } else {
             continue;
         };
-        let values = arrays.get(&arr_id).cloned().unwrap_or_default();
+        let values = arrays
+            .get(&arr_id)
+            .cloned()
+            .unwrap_or_else(|| Rc::clone(&empty_array));
         let effective_count = if stride > 0 && values.len() >= offset {
             count.min((values.len() - offset) / stride)
         } else {
@@ -666,18 +685,21 @@ fn parse_mesh(name: String, mesh: Node<'_, '_>) -> Option<GeometryDef> {
         let Some(pos_input) = pos_input else {
             continue;
         };
-        let norm_input = inputs
+        let norm_binding: Option<(usize, &SourceData)> = inputs
             .iter()
-            .find(|i| i.semantic == "NORMAL" && sources.contains_key(&i.source_id));
-        let col_input = inputs
+            .find(|i| i.semantic == "NORMAL")
+            .and_then(|i| sources.get(&i.source_id).map(|s| (i.offset, s)));
+        let col_binding: Option<(usize, &SourceData)> = inputs
             .iter()
-            .find(|i| i.semantic == "COLOR" && sources.contains_key(&i.source_id));
-        let uv_inputs: Vec<Option<&InputBinding>> = uv_set_ids
+            .find(|i| i.semantic == "COLOR")
+            .and_then(|i| sources.get(&i.source_id).map(|s| (i.offset, s)));
+        let uv_bindings: Vec<Option<(usize, &SourceData)>> = uv_set_ids
             .iter()
             .map(|&set| {
-                inputs.iter().find(|i| {
-                    i.semantic == "TEXCOORD" && i.set == set && sources.contains_key(&i.source_id)
-                })
+                inputs
+                    .iter()
+                    .find(|i| i.semantic == "TEXCOORD" && i.set == set)
+                    .and_then(|i| sources.get(&i.source_id).map(|s| (i.offset, s)))
             })
             .collect();
         let material_symbol = prim
@@ -713,34 +735,34 @@ fn parse_mesh(name: String, mesh: Node<'_, '_>) -> Option<GeometryDef> {
                 }
                 pos_indices.push(raw_pos as usize);
                 if has_normals {
-                    let n = norm_input
-                        .and_then(|inp| tuple.get(inp.offset))
-                        .and_then(|&idx| usize::try_from(idx).ok())
-                        .and_then(|idx| {
-                            sources.get(&norm_input?.source_id).map(|s| s.get_vec3(idx))
+                    let n = norm_binding
+                        .and_then(|(off, src)| {
+                            tuple
+                                .get(off)
+                                .and_then(|&idx| usize::try_from(idx).ok())
+                                .map(|idx| src.get_vec3(idx))
                         })
                         .unwrap_or([0.0, 1.0, 0.0]);
                     normals.push(n);
                 }
-                for (ch, uv_inp) in uv_inputs.iter().enumerate() {
-                    let uv = uv_inp
-                        .and_then(|inp| tuple.get(inp.offset).map(|&idx| (inp, idx)))
-                        .and_then(|(inp, idx)| {
-                            usize::try_from(idx)
-                                .ok()
-                                .and_then(|u| sources.get(&inp.source_id).map(|s| s.get_vec2(u)))
+                for (ch, uv_bind) in uv_bindings.iter().enumerate() {
+                    let uv = uv_bind
+                        .and_then(|(off, src)| {
+                            tuple
+                                .get(off)
+                                .and_then(|&idx| usize::try_from(idx).ok())
+                                .map(|idx| src.get_vec2(idx))
                         })
                         .unwrap_or([0.0, 0.0]);
                     uvs[ch].push(uv);
                 }
                 if has_colors {
-                    let c = col_input
-                        .and_then(|inp| tuple.get(inp.offset))
-                        .and_then(|&idx| usize::try_from(idx).ok())
-                        .and_then(|idx| {
-                            sources
-                                .get(&col_input?.source_id)
-                                .map(|s| s.get_color4(idx))
+                    let c = col_binding
+                        .and_then(|(off, src)| {
+                            tuple
+                                .get(off)
+                                .and_then(|&idx| usize::try_from(idx).ok())
+                                .map(|idx| src.get_color4(idx))
                         })
                         .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                     colors.push(c);
@@ -848,8 +870,14 @@ fn parse_mesh(name: String, mesh: Node<'_, '_>) -> Option<GeometryDef> {
     })
 }
 
-fn parse_controllers(root: Node<'_, '_>) -> HashMap<String, String> {
-    let mut raw: HashMap<String, String> = HashMap::new();
+#[derive(Clone)]
+struct ControllerDef {
+    geometry_id: String,
+    bind_shape_matrix: Option<Mat4>,
+}
+
+fn parse_controllers(root: Node<'_, '_>) -> HashMap<String, ControllerDef> {
+    let mut raw: HashMap<String, (String, Option<Mat4>)> = HashMap::new();
     for lib in root
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "library_controllers")
@@ -861,27 +889,55 @@ fn parse_controllers(root: Node<'_, '_>) -> HashMap<String, String> {
             let Some(id) = ctrl.attribute("id") else {
                 continue;
             };
-            let src = child_elem(ctrl, "skin")
-                .or_else(|| child_elem(ctrl, "morph"))
-                .and_then(|el| el.attribute("source"))
-                .map(strip_fragment);
-            if let Some(src) = src {
-                raw.insert(id.to_string(), src.to_string());
+            if let Some(skin) = child_elem(ctrl, "skin") {
+                if let Some(src) = skin.attribute("source").map(strip_fragment) {
+                    let bsm = child_elem(skin, "bind_shape_matrix")
+                        .and_then(|n| n.text())
+                        .and_then(|txt| {
+                            let f = parse_floats(txt);
+                            (f.len() >= 16).then(|| {
+                                [
+                                    [f[0], f[1], f[2], f[3]],
+                                    [f[4], f[5], f[6], f[7]],
+                                    [f[8], f[9], f[10], f[11]],
+                                    [f[12], f[13], f[14], f[15]],
+                                ]
+                            })
+                        });
+                    raw.insert(id.to_string(), (src.to_string(), bsm));
+                }
+            } else if let Some(morph) = child_elem(ctrl, "morph")
+                && let Some(src) = morph.attribute("source").map(strip_fragment)
+            {
+                raw.insert(id.to_string(), (src.to_string(), None));
             }
         }
     }
-    // Resolve chained controllers (e.g. skin referencing morph referencing geometry).
+    // Resolve chained controllers (e.g. skin referencing morph referencing geometry), composing
+    // any bind_shape_matrix encountered along the chain.
     let mut resolved = HashMap::with_capacity(raw.len());
-    for (id, mut target) in raw.clone() {
+    for (id, (mut target, mut bsm)) in raw.clone() {
         let mut seen = HashSet::new();
         seen.insert(id.clone());
-        while let Some(next) = raw.get(&target) {
+        while let Some((next, next_bsm)) = raw.get(&target) {
             if !seen.insert(target.clone()) {
                 break;
             }
+            if let Some(m) = next_bsm {
+                bsm = Some(match bsm {
+                    Some(prev) => mat4_mul(prev, *m),
+                    None => *m,
+                });
+            }
             target = next.clone();
         }
-        resolved.insert(id, target);
+        resolved.insert(
+            id,
+            ControllerDef {
+                geometry_id: target,
+                bind_shape_matrix: bsm,
+            },
+        );
     }
     resolved
 }
@@ -1075,39 +1131,22 @@ fn eval_node_transform(node: Node<'_, '_>) -> ([f64; 3], [f64; 3], [f64; 3]) {
     decompose_trs_xyz(m)
 }
 
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
 /// Decomposes a row-major 4x4 affine matrix `M = T * Rz * Ry * Rx * S` into translation,
 /// FBX `XYZ` Euler rotation in degrees, and scale.
 fn decompose_trs_xyz(m: Mat4) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    if m.iter().flatten().any(|v| !v.is_finite()) {
+        return ([0.0; 3], [0.0; 3], [1.0; 3]);
+    }
     let t = [m[0][3], m[1][3], m[2][3]];
 
     let mut c0 = [m[0][0], m[1][0], m[2][0]];
     let mut c1 = [m[0][1], m[1][1], m[2][1]];
     let c2_raw = [m[0][2], m[1][2], m[2][2]];
 
-    let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    let mut sx = len(c0);
-    let sy = len(c1);
-    let sz = len(c2_raw);
-
-    let det = c0[0] * (c1[1] * c2_raw[2] - c1[2] * c2_raw[1])
-        - c0[1] * (c1[0] * c2_raw[2] - c1[2] * c2_raw[0])
-        + c0[2] * (c1[0] * c2_raw[1] - c1[1] * c2_raw[0]);
-    if det < 0.0 {
-        sx = -sx;
-    }
-
-    if sx.abs() > 1e-12 {
-        c0 = [c0[0] / sx, c0[1] / sx, c0[2] / sx];
-    } else {
-        c0 = [1.0, 0.0, 0.0];
-    }
-    if sy.abs() > 1e-12 {
-        c1 = [c1[0] / sy, c1[1] / sy, c1[2] / sy];
-    } else {
-        c1 = [0.0, 1.0, 0.0];
-    }
-
-    // Orthonormalize (handles mild shear gracefully).
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let cross = |a: [f64; 3], b: [f64; 3]| {
         [
@@ -1116,6 +1155,88 @@ fn decompose_trs_xyz(m: Mat4) -> ([f64; 3], [f64; 3], [f64; 3]) {
             a[0] * b[1] - a[1] * b[0],
         ]
     };
+    let len = |v: [f64; 3]| v[0].hypot(v[1]).hypot(v[2]);
+
+    let mut sx = len(c0);
+    let sy = len(c1);
+    let sz = len(c2_raw);
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() {
+        return (
+            [
+                finite_or(t[0], 0.0),
+                finite_or(t[1], 0.0),
+                finite_or(t[2], 0.0),
+            ],
+            [0.0; 3],
+            [1.0; 3],
+        );
+    }
+
+    let det = c0[0] * (c1[1] * c2_raw[2] - c1[2] * c2_raw[1])
+        - c0[1] * (c1[0] * c2_raw[2] - c1[2] * c2_raw[0])
+        + c0[2] * (c1[0] * c2_raw[1] - c1[1] * c2_raw[0]);
+    if det.is_finite() && det < 0.0 {
+        sx = -sx;
+    }
+
+    let c2_norm = (sz > 1e-12).then(|| [c2_raw[0] / sz, c2_raw[1] / sz, c2_raw[2] / sz]);
+    let has_c0 = sx.abs() > 1e-12;
+    let has_c1 = sy > 1e-12;
+    if has_c0 {
+        c0 = [c0[0] / sx, c0[1] / sx, c0[2] / sx];
+    }
+    if has_c1 {
+        c1 = [c1[0] / sy, c1[1] / sy, c1[2] / sy];
+    }
+
+    let fallback_perp = |axis: [f64; 3]| {
+        let candidate = if axis[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let proj = dot(axis, candidate);
+        let p = [
+            candidate[0] - proj * axis[0],
+            candidate[1] - proj * axis[1],
+            candidate[2] - proj * axis[2],
+        ];
+        let l = len(p);
+        [p[0] / l, p[1] / l, p[2] / l]
+    };
+
+    if !has_c0 {
+        c0 = match (has_c1, c2_norm) {
+            (true, Some(c2n)) => {
+                let cand = cross(c1, c2n);
+                let l = len(cand);
+                if l > 1e-12 {
+                    [cand[0] / l, cand[1] / l, cand[2] / l]
+                } else {
+                    fallback_perp(c1)
+                }
+            }
+            (true, None) => fallback_perp(c1),
+            (false, Some(c2n)) => fallback_perp(c2n),
+            (false, None) => [1.0, 0.0, 0.0],
+        };
+    }
+
+    if !has_c1 {
+        c1 = if let Some(c2n) = c2_norm {
+            let cand = cross(c2n, c0);
+            let l = len(cand);
+            if l > 1e-12 {
+                [cand[0] / l, cand[1] / l, cand[2] / l]
+            } else {
+                fallback_perp(c0)
+            }
+        } else {
+            fallback_perp(c0)
+        };
+    }
+
+    // Orthonormalize (handles mild shear and collinear inputs gracefully).
     let d01 = dot(c0, c1);
     c1 = [
         c1[0] - d01 * c0[0],
@@ -1125,6 +1246,8 @@ fn decompose_trs_xyz(m: Mat4) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let l1 = len(c1);
     if l1 > 1e-12 {
         c1 = [c1[0] / l1, c1[1] / l1, c1[2] / l1];
+    } else {
+        c1 = fallback_perp(c0);
     }
     let c2 = cross(c0, c1);
 
@@ -1135,6 +1258,9 @@ fn decompose_trs_xyz(m: Mat4) -> ([f64; 3], [f64; 3], [f64; 3]) {
     //   r22 = cos(ry) * cos(rx)
     //   r10 = cos(ry) * sin(rz)
     //   r00 = cos(ry) * cos(rz)
+    // At gimbal lock (cos(ry) = 0, setting rz = 0):
+    //   ry = +pi/2 (r20 = -1): r01 = +sin(rx), r11 = cos(rx) -> rx = atan2(+r01, r11)
+    //   ry = -pi/2 (r20 = +1): r01 = -sin(rx), r11 = cos(rx) -> rx = atan2(-r01, r11)
     let r00 = c0[0];
     let r10 = c0[1];
     let r20 = c0[2];
@@ -1148,21 +1274,24 @@ fn decompose_trs_xyz(m: Mat4) -> ([f64; 3], [f64; 3], [f64; 3]) {
         let rx = r21.atan2(r22);
         let rz = r10.atan2(r00);
         (rx, ry, rz)
+    } else if r20 <= -1.0 + 1e-10 {
+        (r01.atan2(r11), std::f64::consts::FRAC_PI_2, 0.0)
     } else {
-        let ry = if r20 <= -1.0 + 1e-10 {
-            std::f64::consts::FRAC_PI_2
-        } else {
-            -std::f64::consts::FRAC_PI_2
-        };
-        let rx = (-r01).atan2(r11);
-        let rz = 0.0;
-        (rx, ry, rz)
+        ((-r01).atan2(r11), -std::f64::consts::FRAC_PI_2, 0.0)
     };
 
     (
-        t,
-        [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
-        [sx, sy, sz],
+        [
+            finite_or(t[0], 0.0),
+            finite_or(t[1], 0.0),
+            finite_or(t[2], 0.0),
+        ],
+        [
+            finite_or(rx.to_degrees(), 0.0),
+            finite_or(ry.to_degrees(), 0.0),
+            finite_or(rz.to_degrees(), 0.0),
+        ],
+        [finite_or(sx, 1.0), finite_or(sy, 1.0), finite_or(sz, 1.0)],
     )
 }
 
@@ -1523,7 +1652,7 @@ impl FbxBuilder {
         node: Node<'a, 'input>,
         parent_id: i64,
         geometries: &HashMap<String, GeometryDef>,
-        controllers: &HashMap<String, String>,
+        controllers: &HashMap<String, ControllerDef>,
         materials: &HashMap<String, MaterialDef>,
         lib_nodes: &HashMap<String, Node<'a, 'input>>,
         visited_instances: &mut HashSet<String>,
@@ -1537,17 +1666,19 @@ impl FbxBuilder {
         let (t, r, s) = eval_node_transform(node);
 
         // Gather geometry/controller instances directly attached to this node.
-        let mut geom_instances: Vec<(&GeometryDef, HashMap<String, String>)> = Vec::new();
+        let mut geom_instances: Vec<(&GeometryDef, HashMap<String, String>, Option<Mat4>)> =
+            Vec::new();
         for child in node.children().filter(|n| n.is_element()) {
-            let geom_id = match child.tag_name().name() {
-                "instance_geometry" => child.attribute("url").map(strip_fragment),
+            let resolved = match child.tag_name().name() {
+                "instance_geometry" => child.attribute("url").map(|u| (strip_fragment(u), None)),
                 "instance_controller" => child
                     .attribute("url")
                     .map(strip_fragment)
-                    .and_then(|cid| controllers.get(cid).map(String::as_str)),
+                    .and_then(|cid| controllers.get(cid))
+                    .map(|c| (c.geometry_id.as_str(), c.bind_shape_matrix)),
                 _ => None,
             };
-            let Some(gid) = geom_id else {
+            let Some((gid, bsm)) = resolved else {
                 continue;
             };
             let Some(geom) = geometries.get(gid) else {
@@ -1569,12 +1700,20 @@ impl FbxBuilder {
                     }
                 }
             }
-            geom_instances.push((geom, bindings));
+            geom_instances.push((geom, bindings, bsm));
         }
+
+        let is_identity_mat = |m: Mat4| {
+            let id = MAT4_IDENTITY;
+            (0..4).all(|r| (0..4).all(|c| (m[r][c] - id[r][c]).abs() <= 1e-10))
+        };
+        let first_needs_child = geom_instances
+            .first()
+            .is_some_and(|(_, _, bsm)| bsm.is_some_and(|m| !is_identity_mat(m)));
 
         let model_id = self.alloc_id();
         self.model_count += 1;
-        let model_kind = if geom_instances.is_empty() {
+        let model_kind = if geom_instances.is_empty() || first_needs_child {
             "Null"
         } else {
             "Mesh"
@@ -1594,23 +1733,29 @@ impl FbxBuilder {
         );
         let _ = writeln!(self.connections, "\tC: \"OO\",{model_id},{parent_id}");
 
-        for (idx, (geom, bindings)) in geom_instances.into_iter().enumerate() {
-            let target_model_id = if idx == 0 {
+        for (idx, (geom, bindings, bsm)) in geom_instances.into_iter().enumerate() {
+            let bsm_transform = bsm.filter(|&m| !is_identity_mat(m));
+            let target_model_id = if idx == 0 && bsm_transform.is_none() {
                 model_id
             } else {
                 let extra_id = self.alloc_id();
                 self.model_count += 1;
                 let extra_name = sanitize_fbx_str(&geom.name);
+                let (et, er, es) = bsm_transform
+                    .map(decompose_trs_xyz)
+                    .unwrap_or(([0.0; 3], [0.0; 3], [1.0; 3]));
                 let _ = writeln!(
                     self.objects,
                     "\tModel: {extra_id}, \"Model::{extra_name}\", \"Mesh\" {{\n\
                      \t\tVersion: 232\n\
                      \t\tProperties70: {{\n\
-                     \t\t\tP: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",0,0,0\n\
-                     \t\t\tP: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,0\n\
-                     \t\t\tP: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",1,1,1\n\
+                     \t\t\tP: \"RotationOrder\", \"enum\", \"\", \"\",0\n\
+                     \t\t\tP: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",{},{},{}\n\
+                     \t\t\tP: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",{},{},{}\n\
+                     \t\t\tP: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",{},{},{}\n\
                      \t\t}}\n\
-                     \t}}"
+                     \t}}",
+                    et[0], et[1], et[2], er[0], er[1], er[2], es[0], es[1], es[2]
                 );
                 let _ = writeln!(self.connections, "\tC: \"OO\",{extra_id},{model_id}");
                 extra_id
@@ -1663,7 +1808,7 @@ impl FbxBuilder {
                 UpAxis::Z => (2, 1, 1, -1, 0, 1),
                 UpAxis::X => (0, 1, 2, 1, 1, -1),
             };
-        let unit_scale_factor = self.asset.unit_meters * 100.0;
+        let unit_scale_factor = finite_or(self.asset.unit_meters * 100.0, 100.0);
         let mut out = String::with_capacity(self.objects.len() + self.connections.len() + 1024);
         let _ = write!(
             out,
@@ -2001,5 +2146,164 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn trs_decomposition_round_trips_gimbal_lock_and_degenerate_scales() {
+        let assert_round_trip = |m: Mat4| {
+            let (t, r, s) = decompose_trs_xyz(m);
+            assert!(
+                t.iter()
+                    .chain(r.iter())
+                    .chain(s.iter())
+                    .all(|v| v.is_finite())
+            );
+            let rx = mat4_rotate_axis_angle(1.0, 0.0, 0.0, r[0]);
+            let ry = mat4_rotate_axis_angle(0.0, 1.0, 0.0, r[1]);
+            let rz = mat4_rotate_axis_angle(0.0, 0.0, 1.0, r[2]);
+            let rebuilt = mat4_mul(
+                mat4_mul(
+                    mat4_translate(t[0], t[1], t[2]),
+                    mat4_mul(rz, mat4_mul(ry, rx)),
+                ),
+                mat4_scale(s[0], s[1], s[2]),
+            );
+            for row in 0..4 {
+                for col in 0..4 {
+                    assert!(
+                        (m[row][col] - rebuilt[row][col]).abs() < 1e-6,
+                        "mismatch at [{row}][{col}]: {} vs {} (r={r:?}, s={s:?})",
+                        m[row][col],
+                        rebuilt[row][col]
+                    );
+                }
+            }
+        };
+
+        // Both gimbal-lock poles (+90 and -90 around Y) with non-zero X and Z rotations.
+        for &ry_deg in &[90.0_f64, -90.0_f64] {
+            for &(rx_deg, rz_deg) in &[(35.0_f64, 0.0_f64), (30.0, 45.0), (-70.0, 20.0)] {
+                let rot = mat4_mul(
+                    mat4_rotate_axis_angle(0.0, 0.0, 1.0, rz_deg),
+                    mat4_mul(
+                        mat4_rotate_axis_angle(0.0, 1.0, 0.0, ry_deg),
+                        mat4_rotate_axis_angle(1.0, 0.0, 0.0, rx_deg),
+                    ),
+                );
+                assert_round_trip(mat4_mul(
+                    mat4_translate(1.0, -2.0, 3.0),
+                    mat4_mul(rot, mat4_scale(1.5, 2.0, 0.5)),
+                ));
+            }
+        }
+
+        // Zero-Y-scaled node rotated 90 degrees around Z (c0 is collinear with +Y).
+        let zero_y = mat4_mul(
+            mat4_rotate_axis_angle(0.0, 0.0, 1.0, 90.0),
+            mat4_scale(2.0, 0.0, 3.0),
+        );
+        assert_round_trip(zero_y);
+
+        // Non-finite matrix entries fall back to finite identity TRS.
+        let mut bad = MAT4_IDENTITY;
+        bad[0][0] = f64::INFINITY;
+        let (t, r, s) = decompose_trs_xyz(bad);
+        assert!(
+            t.iter()
+                .chain(r.iter())
+                .chain(s.iter())
+                .all(|v| v.is_finite())
+        );
+    }
+
+    #[test]
+    fn imports_collada_15_instance_image_skin_bind_shape_and_extreme_unit() {
+        let dae = concat!(
+            r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2008/03/COLLADASchema" version="1.5.0">
+  <asset><unit meter="1e308"/><up_axis>Y_UP</up_axis></asset>
+  <library_images>
+    <image id="img15"><init_from><ref>Textures/C15.png</ref></init_from></image>
+  </library_images>
+  <library_effects>
+    <effect id="fx15">
+      <profile_COMMON>
+        <newparam sid="samp15">
+          <sampler2D><instance_image url="#img15"/></sampler2D>
+        </newparam>
+        <technique sid="common">
+          <lambert><diffuse><texture texture="samp15" texcoord="UV0"/></diffuse></lambert>
+        </technique>
+      </profile_COMMON>
+    </effect>
+  </library_effects>
+  <library_materials>
+    <material id="mat15" name="Mat15"><instance_effect url="#fx15"/></material>
+  </library_materials>
+  <library_geometries>
+    <geometry id="skin_g" name="SkinnedMesh">
+      <mesh>
+        <source id="p"><float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+          <technique_common><accessor source="#pa" count="3" stride="3"/></technique_common></source>
+        <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+        <triangles count="1" material="M15">
+          <input semantic="VERTEX" source="#v" offset="0"/>
+          <p>0 1 2</p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_controllers>
+    <controller id="skin_ctrl">
+      <skin source="#skin_g">
+        <bind_shape_matrix>1 0 0 5  0 1 0 2  0 0 1 0  0 0 0 1</bind_shape_matrix>
+      </skin>
+    </controller>
+  </library_controllers>
+  <library_visual_scenes>
+    <visual_scene id="Scene">
+      <node id="Rigged" name="Rigged">
+        <instance_controller url="#skin_ctrl">
+          <bind_material><technique_common>
+            <instance_material "##,
+            "sym",
+            "bol",
+            r##"="M15" target="#mat15"/>
+          </technique_common></bind_material>
+        </instance_controller>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>"##
+        );
+        let model = ModelImporter::default()
+            .import(Path::new("Assets/C15.dae"), dae.as_bytes(), &Value::Null)
+            .unwrap();
+        assert!(model.read_error.is_none());
+        assert_eq!(model.materials.len(), 1);
+        assert_eq!(
+            model.materials[0]
+                .description
+                .texture("DiffuseColor")
+                .map(|t| t.path.as_str()),
+            Some("Textures/C15.png")
+        );
+        let mesh_node = model
+            .nodes
+            .iter()
+            .find(|n| n.renderer.is_some())
+            .expect("mesh node should exist");
+        // bind_shape_matrix translates by (+5, +2, 0); FBX mirrors X -> (-5, +2, 0).
+        assert!(
+            (mesh_node.position[0] + 5.0).abs() < 1e-4,
+            "{:?}",
+            mesh_node.position
+        );
+        assert!(
+            (mesh_node.position[1] - 2.0).abs() < 1e-4,
+            "{:?}",
+            mesh_node.position
+        );
     }
 }

@@ -474,7 +474,7 @@ pub fn read_documents_from_bytes(file: &std::path::Path, bytes: &[u8]) -> Result
         return unbound_yaml::parse_documents(&text)
             .with_context(|| format!("parsing {}", file.display()));
     }
-    if unbound_bundle::serialized::is_binary(bytes) {
+    if unbound_bundle::serialized::looks_like_binary_header(bytes, bytes.len() as u64) {
         return unbound_bundle::serialized::documents(bytes)
             .with_context(|| format!("reading binary serialized asset {}", file.display()));
     }

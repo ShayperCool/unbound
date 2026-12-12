@@ -97,6 +97,13 @@ pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(node)
 }
 
+fn is_v1_hex_rid(key: &str, rid: i64) -> bool {
+    rid >= 0
+        && key.len() == 8
+        && key.bytes().all(|b| b.is_ascii_hexdigit())
+        && i64::from_str_radix(key, 16).ok() == Some(rid)
+}
+
 fn managed_data(root: &Value, rid: i64) -> Option<&Value> {
     let refs = root.get("references")?;
     if let Some(entries) = refs.get("RefIds").and_then(Value::as_seq) {
@@ -105,10 +112,12 @@ fn managed_data(root: &Value, rid: i64) -> Option<&Value> {
             .find(|entry| entry.get("rid").and_then(Value::as_i64) == Some(rid))?
             .get("data");
     }
-    if rid >= 0 {
-        return refs.get(&format!("{rid:08X}"))?.get("data");
-    }
-    None
+    refs.as_map()?
+        .0
+        .iter()
+        .find(|(k, _)| is_v1_hex_rid(k, rid))?
+        .1
+        .get("data")
 }
 
 fn managed_data_mut(root: &mut Value, rid: i64) -> Option<&mut Value> {
@@ -123,13 +132,12 @@ fn managed_data_mut(root: &mut Value, rid: i64) -> Option<&mut Value> {
             .as_map_mut()?
             .get_mut("data");
     }
-    if rid >= 0 {
-        return refs
-            .get_mut(&format!("{rid:08X}"))?
-            .as_map_mut()?
-            .get_mut("data");
-    }
-    None
+    refs.0
+        .iter_mut()
+        .find(|(k, _)| is_v1_hex_rid(k, rid))?
+        .1
+        .as_map_mut()?
+        .get_mut("data")
 }
 
 /// Parses Unity's prefab-override managed reference type string (`"<assembly> <ns>.<class>"` or
@@ -174,8 +182,10 @@ fn set_managed_reference(root: &mut Value, rid: i64, value: &Value) -> bool {
                 let before = entries.len();
                 entries.retain(|entry| entry.get("rid").and_then(Value::as_i64) != Some(rid));
                 removed = entries.len() != before;
-            } else if rid >= 0 {
-                removed = refs.remove(&format!("{rid:08X}")).is_some();
+            } else {
+                let before = refs.0.len();
+                refs.0.retain(|(k, _)| !is_v1_hex_rid(k, rid));
+                removed = refs.0.len() != before;
             }
         }
         return removed;
@@ -666,5 +676,83 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn managed_references_v1_hex_paths_clear_migration_and_closed_generics() {
+        // Legacy v1 references table keyed by 8-char lowercase hex rid ("0000001a" == 26).
+        let yaml = "\
+references:
+  version: 1
+  0000001a:
+    type: {class: OldEffect, ns: Old.Ns, asm: Old.Asm}
+    data:
+      Strength: 3
+";
+        let mut v = unbound_yaml::parse_value(yaml).unwrap();
+
+        // Reading and updating a field inside a v1 hex entry.
+        assert_eq!(
+            get(&v, "managedReferences[26].Strength").and_then(Value::as_i64),
+            Some(3)
+        );
+        set(
+            &mut v,
+            "managedReferences[26].Strength",
+            Value::Scalar("9".into()),
+        );
+        assert_eq!(
+            get(&v, "managedReferences[26].Strength").and_then(Value::as_i64),
+            Some(9)
+        );
+
+        // Declaring a new entry migrates v1 hex entries into v2 RefIds without losing existing data,
+        // and parses closed-generic managed type specifications accurately.
+        set(
+            &mut v,
+            "managedReferences[99]",
+            Value::Scalar("My.Asm My.Ns.Wrapper`1[[Other.Item, Other.Asm]]".into()),
+        );
+        assert_eq!(
+            get(&v, "managedReferences[26].Strength").and_then(Value::as_i64),
+            Some(9)
+        );
+        let ref_ids = v.path("references.RefIds").and_then(Value::as_seq).unwrap();
+        assert_eq!(ref_ids.len(), 2);
+        let migrated = ref_ids
+            .iter()
+            .find(|e| e.get("rid").and_then(Value::as_i64) == Some(26))
+            .expect("v1 entry should be preserved in v2 RefIds");
+        assert_eq!(
+            migrated.path("type.class").and_then(Value::as_str),
+            Some("OldEffect")
+        );
+        let generic = ref_ids
+            .iter()
+            .find(|e| e.get("rid").and_then(Value::as_i64) == Some(99))
+            .expect("new closed-generic entry should exist");
+        assert_eq!(
+            generic.path("type.asm").and_then(Value::as_str),
+            Some("My.Asm")
+        );
+        assert_eq!(
+            generic.path("type.ns").and_then(Value::as_str),
+            Some("My.Ns")
+        );
+        assert_eq!(
+            generic.path("type.class").and_then(Value::as_str),
+            Some("Wrapper`1[[Other.Item, Other.Asm]]")
+        );
+
+        // Clearing directly on a v1 table removes its hex-keyed entry without migrating.
+        let mut v1_only = unbound_yaml::parse_value(yaml).unwrap();
+        set(
+            &mut v1_only,
+            "managedReferences[26]",
+            Value::Scalar(String::new()),
+        );
+        assert!(get(&v1_only, "managedReferences[26].Strength").is_none());
+        assert!(v1_only.path("references.0000001a").is_none());
+        assert!(v1_only.path("references.RefIds").is_none());
     }
 }
