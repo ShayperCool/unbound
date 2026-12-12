@@ -25,7 +25,7 @@ pub use sort::EditorSort;
 pub use texture::TextureCompressionRules;
 pub use threading::{RenderingThreadingMode, forced_multithreading};
 pub use unbound_graphics::{
-    Conventions, DeviceRequest, GraphicsDevice, HostOs, candidates, forced_by_option,
-    parse_api_list, select as select_device,
+    Conventions, DeviceRequest, GraphicsDevice, HostOs, candidates, decode_rgb9e5,
+    forced_by_option, parse_api_list, select as select_device,
 };
 pub use version::{Stage, UnityVersion};

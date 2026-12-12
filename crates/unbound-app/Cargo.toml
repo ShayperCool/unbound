@@ -12,7 +12,6 @@ anyhow.workspace = true
 tracing.workspace = true
 unbound-runtime.workspace = true
 unbound-compat.workspace = true
-unbound-gi.workspace = true
 unbound-shaders.workspace = true
 unbound-remote.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
