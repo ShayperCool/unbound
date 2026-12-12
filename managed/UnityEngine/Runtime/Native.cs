@@ -229,7 +229,9 @@ namespace Unbound.Runtime
             {
                 if (status != 0)
                 {
-                    var msg = buffer.Length == 0 ? "" : Encoding.UTF8.GetString(buffer.Data, (int)buffer.Length);
+                    var msg = buffer.Length > 0 && buffer.Data != null
+                        ? Encoding.UTF8.GetString(buffer.Data, checked((int)buffer.Length))
+                        : "";
                     throw new InvalidOperationException($"native `{name}` failed: {msg}");
                 }
                 if (buffer.Length <= 0 || buffer.Data == null) return Array.Empty<byte>();
@@ -377,7 +379,9 @@ namespace Unbound.Runtime
                     status = fn(mp, m.Length, rp, r.Length, bp, blob.Length, &jsonBuf, &blobBuf);
                 try
                 {
-                    var text = jsonBuf.Length == 0 ? "" : Encoding.UTF8.GetString(jsonBuf.Data, checked((int)jsonBuf.Length));
+                    var text = jsonBuf.Length > 0 && jsonBuf.Data != null
+                        ? Encoding.UTF8.GetString(jsonBuf.Data, checked((int)jsonBuf.Length))
+                        : "";
                     if (status != 0) throw new InvalidOperationException($"native `{method}` failed: {text}");
                     outBlob = blobBuf.Length > 0 && blobBuf.Data != null
                         ? new ReadOnlySpan<byte>(blobBuf.Data, checked((int)blobBuf.Length)).ToArray()

@@ -548,7 +548,8 @@ const MODE_DIRECT_ACTIVE: u8 = 2;
 struct Backend<R: Rendering> {
     inner: Mutex<Inner<R>>,
     /// Main-thread renderer slot populated once direct mode is active and the render worker has
-    /// been retired (or skipped on install). Never locked while holding `inner`.
+    /// been retired (or skipped during one-time initialization in `install()`). Never acquire
+    /// `inner` while holding `direct_renderer`.
     direct_renderer: Mutex<Option<Box<R>>>,
     /// Monotonic mode state (`MODE_THREADED`, `MODE_DIRECT_PENDING`, `MODE_DIRECT_ACTIVE`).
     /// Once direct mode is enabled (a native plugin loaded, a plugin event was issued, or a native
@@ -773,12 +774,20 @@ impl<R: Rendering> Backend<R> {
             let _ = self.with_direct(|r| r.flush_deferred());
             return;
         }
-        if let Some(worker) = self.worker() {
-            if !worker.flush() {
-                let _ = self.fallback_direct_after_closed(|r| r.flush_deferred());
+        let worker = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    let _ = self.with_direct(|r| r.flush_deferred());
+                    return;
+                }
+                BackendState::Pending | BackendState::Stopped => return,
             }
-        } else if self.is_direct_active() {
-            let _ = self.with_direct(|r| r.flush_deferred());
+        };
+        if !worker.flush() {
+            let _ = self.fallback_direct_after_closed(|r| r.flush_deferred());
         }
     }
 
@@ -1081,7 +1090,8 @@ impl<R: Rendering> Backend<R> {
                 .direct_renderer
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
-            self.inner.lock().unwrap().state = BackendState::Direct;
+            let mut inner = self.inner.lock().unwrap();
+            inner.state = BackendState::Direct;
             self.mode
                 .store(MODE_DIRECT_ACTIVE, std::sync::atomic::Ordering::Release);
         } else {

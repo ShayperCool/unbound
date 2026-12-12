@@ -281,7 +281,14 @@ namespace Unbound.Runtime
             get
             {
                 for (int i = 0; i < m_Count; i++)
-                    if (m_Entries[i].PropertyId == propertyId) return m_Entries[i].Vector;
+                {
+                    if (m_Entries[i].PropertyId == propertyId)
+                    {
+                        if (m_Entries[i].Kind != GfxStream.VectorKind)
+                            throw new InvalidOperationException($"Property ID {propertyId} in DrawPropertyBuffer has kind {m_Entries[i].Kind}, not Vector.");
+                        return m_Entries[i].Vector;
+                    }
+                }
                 throw new KeyNotFoundException($"Property ID {propertyId} not found in DrawPropertyBuffer.");
             }
         }

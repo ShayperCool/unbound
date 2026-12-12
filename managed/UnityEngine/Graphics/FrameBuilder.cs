@@ -4280,35 +4280,26 @@ namespace Unbound.Runtime
         {
             bool owned = false;
             uint bits = 0;
-            properties = ApplyRendererLightingCore(renderer, material, properties, ref owned, ref bits, lightmaps, probes, proxyVolumes, srp,
-                reflectionProbes && ReflectionProbe.HasEnabledProbes, SpeedTreeWindSystem.HasWindTrees);
-            BakedLighting.AppendKeywordBits(bits, keywords);
-            return properties;
+            DrawPropertyBuffer typed = null;
+            try
+            {
+                properties = ApplyRendererLightingCore(renderer, material, properties, ref typed, ref owned, ref bits, lightmaps, probes, proxyVolumes, srp,
+                    reflectionProbes && ReflectionProbe.HasEnabledProbes, SpeedTreeWindSystem.HasWindTrees);
+                if (typed != null && typed.Count > 0)
+                {
+                    properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                    typed.CopyTo(properties);
+                }
+                BakedLighting.AppendKeywordBits(bits, keywords);
+                return properties;
+            }
+            finally
+            {
+                s_WindProperties.Clear();
+            }
         }
 
         static readonly DrawPropertyBuffer s_WindProperties = new DrawPropertyBuffer(32);
-
-        static Dictionary<int, object> ApplyRendererLightingCore(Renderer renderer, Material material,
-            Dictionary<int, object> properties, ref bool owned, ref uint keywordBits, bool lightmaps, bool probes, bool proxyVolumes, bool srp,
-            bool checkReflectionProbes, bool checkWindTrees)
-        {
-            if (IsMeshLike(renderer))
-            {
-                if (lightmaps || probes)
-                    properties = BakedLighting.Apply(renderer, properties, ref owned, ref keywordBits, lightmaps, probes, proxyVolumes);
-                if (s_ShadowmaskLight != null)
-                    properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, ref owned, ref keywordBits);
-                if (checkReflectionProbes)
-                    properties = ReflectionProbe.Apply(renderer, properties, ref owned, srp);
-                if (checkWindTrees || renderer is TreeRenderer)
-                    properties = SpeedTreeWindSystem.Apply(renderer, material, properties, ref owned);
-            }
-            else if (probes && renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
-            {
-                properties = BakedLighting.Apply(renderer, properties, ref owned, ref keywordBits, lightmaps: false, probes, proxyVolumes);
-            }
-            return properties;
-        }
 
         static Dictionary<int, object> ApplyRendererLightingCore(Renderer renderer, Material material,
             Dictionary<int, object> properties, ref DrawPropertyBuffer typedProperties, ref bool owned, ref uint keywordBits,

@@ -63,6 +63,17 @@ namespace UnityEngine.Tests
             Assert.Equal("the native side is not connected", videoEx.Message);
             var genTexEx = Assert.Throws<InvalidOperationException>(() => Native.GenerateTexture(1, "{}", new byte[4]));
             Assert.Equal("the native side is not connected", genTexEx.Message);
+            Assert.False(Native.HasCallBinary);
+            var callBinEx = Assert.Throws<InvalidOperationException>(() => Native.CallBinary("ping", "{}", ReadOnlySpan<byte>.Empty, out _));
+            Assert.Equal("the native side does not support binary calls", callBinEx.Message);
+            var decBlocksEx = Assert.Throws<InvalidOperationException>(() => Native.DecodeBlockTexture(10, 4, 4, new byte[8]));
+            Assert.Equal("the native side is not connected", decBlocksEx.Message);
+            var compBlocksEx = Assert.Throws<InvalidOperationException>(() => Native.CompressBlockTexture(10, 4, 4, new byte[64]));
+            Assert.Equal("the native side is not connected", compBlocksEx.Message);
+            var ltIntEx = Assert.Throws<InvalidOperationException>(() => Native.LightTransportIntegrate(1, 0, new byte[12], ReadOnlySpan<byte>.Empty, false, 1, 1, 0.0001f, false, 0));
+            Assert.Equal("the native side is not connected", ltIntEx.Message);
+            var ltDerEx = Assert.Throws<InvalidOperationException>(() => Native.LightTransportDering(new byte[108]));
+            Assert.Equal("the native side is not connected", ltDerEx.Message);
 
             Native.SubmitCommands(&dummyByte, 1);
             Native.Log(2, "partial-api-null-log-check");

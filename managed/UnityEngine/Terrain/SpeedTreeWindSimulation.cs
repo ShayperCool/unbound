@@ -1020,25 +1020,26 @@ namespace UnityEngine
             return ApplyTerrain(instance, material, isBillboard, motionVectors, properties, ref owned);
         }
 
-        internal static Dictionary<int, object> ApplyTerrain(TerrainTreeWind instance, Material material, bool isBillboard,
-            MotionVectorGenerationMode motionVectors, Dictionary<int, object> properties, ref bool owned)
+        static bool TryResolveTerrainWind(TerrainTreeWind instance, Material material, bool isBillboard,
+            out SpeedTreeWindAsset asset, out SpeedTreeWindMotion wind)
         {
-            if (instance == null || instance.Asset == null) return properties;
+            asset = null;
+            wind = null;
+            if (instance == null || instance.Asset == null) return false;
             if (!Compat.RenderingMeasured)
             {
                 Stubs.Ignored("Terrain SpeedTree wind", "Terrain SpeedTree wind binding is unmeasured for this Unity release family");
-                return properties;
+                return false;
             }
-            if (isBillboard) return properties;
-            var asset = instance.Asset;
+            if (isBillboard) return false;
+            asset = instance.Asset;
             if (!asset.IsSpeedTree8 && !s_SpeedTree9TerrainReported)
             {
                 s_SpeedTree9TerrainReported = true;
                 Stubs.Ignored("SpeedTree 9 wind on Terrain", "Terrain SpeedTree 9 wind binding is unmeasured in Unbound");
             }
-            if (ShouldDisableTerrainWind(material, asset)) return properties;
+            if (ShouldDisableTerrainWind(material, asset)) return false;
 
-            SpeedTreeWindMotion wind;
             if (instance.Local != null)
             {
                 wind = instance.Local.Wind;
@@ -1057,74 +1058,36 @@ namespace UnityEngine
                 }
                 wind = assetWind;
             }
+            return true;
+        }
+
+        internal static Dictionary<int, object> ApplyTerrain(TerrainTreeWind instance, Material material, bool isBillboard,
+            MotionVectorGenerationMode motionVectors, Dictionary<int, object> properties, ref bool owned)
+        {
+            if (!TryResolveTerrainWind(instance, material, isBillboard, out var asset, out var wind)) return properties;
 
             bool withHistory = motionVectors == MotionVectorGenerationMode.Object;
             var values = wind.Constants;
             var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
-            if (asset.IsSpeedTree8)
-            {
-                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) merged[s_Ids8[i]] = DrawPropertyPool.Vector4Box(values[i]);
-                if (withHistory)
-                    for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) merged[s_Ids8[i]] = DrawPropertyPool.Vector4Box(values[i]);
-                return merged;
-            }
-            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) merged[s_Ids[i]] = DrawPropertyPool.Vector4Box(values[i]);
-            if (withHistory)
-                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) merged[s_Ids[i]] = DrawPropertyPool.Vector4Box(values[i]);
+            var ids = asset.IsSpeedTree8 ? s_Ids8 : s_Ids;
+            int historyOffset = asset.IsSpeedTree8 ? SpeedTree8WindState.HistoryOffset : SpeedTreeWindState.HistoryOffset;
+            int count = withHistory ? ids.Length : historyOffset;
+            for (int i = 0; i < count; i++) merged[ids[i]] = DrawPropertyPool.Vector4Box(values[i]);
             return merged;
         }
 
         static DrawPropertyBuffer ApplyTerrainToBuffer(TerrainTreeWind instance, Material material, bool isBillboard,
             MotionVectorGenerationMode motionVectors, DrawPropertyBuffer current, DrawPropertyBuffer scratch)
         {
-            if (instance == null || instance.Asset == null) return current;
-            if (!Compat.RenderingMeasured)
-            {
-                Stubs.Ignored("Terrain SpeedTree wind", "Terrain SpeedTree wind binding is unmeasured for this Unity release family");
-                return current;
-            }
-            if (isBillboard) return current;
-            var asset = instance.Asset;
-            if (!asset.IsSpeedTree8 && !s_SpeedTree9TerrainReported)
-            {
-                s_SpeedTree9TerrainReported = true;
-                Stubs.Ignored("SpeedTree 9 wind on Terrain", "Terrain SpeedTree 9 wind binding is unmeasured in Unbound");
-            }
-            if (ShouldDisableTerrainWind(material, asset)) return current;
-
-            SpeedTreeWindMotion wind;
-            if (instance.Local != null)
-            {
-                wind = instance.Local.Wind;
-            }
-            else
-            {
-                var assetWind = AssetWind(asset);
-                var spherical = SphericalWind(instance.WorldBounds);
-                if (spherical.x != 0f || spherical.y != 0f || spherical.z != 0f)
-                {
-                    var local = new LocalWind(asset) { TerrainTree = instance };
-                    instance.Local = local;
-                    s_Locals.Add(local);
-                    var total = new Vector3(s_Directional.x + spherical.x, s_Directional.y + spherical.y, s_Directional.z + spherical.z);
-                    local.Wind.Begin(assetWind, total, asset, assetWind.DrawnStrength != 0f);
-                }
-                wind = assetWind;
-            }
+            if (!TryResolveTerrainWind(instance, material, isBillboard, out var asset, out var wind)) return current;
 
             bool withHistory = motionVectors == MotionVectorGenerationMode.Object;
             var values = wind.Constants;
             if (!ReferenceEquals(current, scratch)) scratch.CopyFrom(current);
-            if (asset.IsSpeedTree8)
-            {
-                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) scratch.SetVector(s_Ids8[i], values[i]);
-                if (withHistory)
-                    for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) scratch.SetVector(s_Ids8[i], values[i]);
-                return scratch;
-            }
-            for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) scratch.SetVector(s_Ids[i], values[i]);
-            if (withHistory)
-                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) scratch.SetVector(s_Ids[i], values[i]);
+            var ids = asset.IsSpeedTree8 ? s_Ids8 : s_Ids;
+            int historyOffset = asset.IsSpeedTree8 ? SpeedTree8WindState.HistoryOffset : SpeedTreeWindState.HistoryOffset;
+            int count = withHistory ? ids.Length : historyOffset;
+            for (int i = 0; i < count; i++) scratch.SetVector(ids[i], values[i]);
             return scratch;
         }
 

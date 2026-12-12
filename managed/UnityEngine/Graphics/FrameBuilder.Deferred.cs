@@ -280,64 +280,71 @@ namespace Unbound.Runtime
             }
             int mask = camera.cullingMask;
             var properties = s_DeferredLightProperties;
-            foreach (var l in lights)
+            try
             {
-                if (l == null || (l.cullingMask & mask) == 0) continue;
-                var kind = LightVolume(l, camera, context, out var volume, out var volumeModel);
-                properties.Clear();
-                properties.SetFloat(s_LightAsQuad, kind == VolumeKind.View ? 1f : 0f);
-                string keyword = ForwardLights.AddPassProperties(l, 1f, properties);
-                if (properties.TryGetVector(s_LightColor0Id, out var lightColor0))
-                    properties.SetVector(s_LightColorId, lightColor0);
-                var t = l.transform;
-                var position = t.position;
-                float range = Mathf.Max(l.range, 1e-4f);
-                properties.SetVector(s_LightPosId, new Vector4(position.x, position.y, position.z, 1f / (range * range)));
-                var forwardDirection = t.forward;
-                properties.SetVector(s_LightDirId, new Vector4(forwardDirection.x, forwardDirection.y, forwardDirection.z, 0f));
-                if (keyword is "POINT" or "POINT_COOKIE" or "SPOT") properties.SetTexture(s_LightTextureB0Id, ForwardLights.Attenuation);
-                string shadowKeyword = null, softKeyword = null;
-                if (l == ForwardLights.Main)
+                foreach (var l in lights)
                 {
-                    if (s_ScreenShadows)
+                    if (l == null || (l.cullingMask & mask) == 0) continue;
+                    var kind = LightVolume(l, camera, context, out var volume, out var volumeModel);
+                    properties.Clear();
+                    properties.SetFloat(s_LightAsQuad, kind == VolumeKind.View ? 1f : 0f);
+                    string keyword = ForwardLights.AddPassProperties(l, 1f, properties);
+                    if (properties.TryGetVector(s_LightColor0Id, out var lightColor0))
+                        properties.SetVector(s_LightColorId, lightColor0);
+                    var t = l.transform;
+                    var position = t.position;
+                    float range = Mathf.Max(l.range, 1e-4f);
+                    properties.SetVector(s_LightPosId, new Vector4(position.x, position.y, position.z, 1f / (range * range)));
+                    var forwardDirection = t.forward;
+                    properties.SetVector(s_LightDirId, new Vector4(forwardDirection.x, forwardDirection.y, forwardDirection.z, 0f));
+                    if (keyword is "POINT" or "POINT_COOKIE" or "SPOT") properties.SetTexture(s_LightTextureB0Id, ForwardLights.Attenuation);
+                    string shadowKeyword = null, softKeyword = null;
+                    if (l == ForwardLights.Main)
                     {
-                        shadowKeyword = "SHADOWS_SCREEN";
-                        properties.SetTexture(s_ShadowMapTextureId, s_ScreenShadowMask);
+                        if (s_ScreenShadows)
+                        {
+                            shadowKeyword = "SHADOWS_SCREEN";
+                            properties.SetTexture(s_ShadowMapTextureId, s_ScreenShadowMask);
+                        }
                     }
-                }
-                else AddPassShadow(l, true, properties, out shadowKeyword, out softKeyword);
-                foreach (var k in s_DeferredLightKeywords) GfxStream.Keyword(k, k == keyword);
-                if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, true);
-                if (softKeyword != null) GfxStream.Keyword(softKeyword, true);
-                // The light pass keywords of a light mixed with a shadow mask (UnityShadowLibrary.cginc's table).
-                bool masked = shadowmask && BakedLighting.MixesShadowmask(l);
-                bool mixing = masked && QualitySettings.shadowmaskMode == ShadowmaskMode.Shadowmask;
-                if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", true);
-                if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", true);
-                if (kind == VolumeKind.View)
-                {
-                    GfxStream.StateOverride(s_LightStencil);
-                    Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-                    GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, extraProperties: properties);
-                }
-                else
-                {
-                    ulong volumeMesh = volume.Sync();
-                    if (kind == VolumeKind.Marked)
+                    else AddPassShadow(l, true, properties, out shadowKeyword, out softKeyword);
+                    foreach (var k in s_DeferredLightKeywords) GfxStream.Keyword(k, k == keyword);
+                    if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, true);
+                    if (softKeyword != null) GfxStream.Keyword(softKeyword, true);
+                    // The light pass keywords of a light mixed with a shadow mask (UnityShadowLibrary.cginc's table).
+                    bool masked = shadowmask && BakedLighting.MixesShadowmask(l);
+                    bool mixing = masked && QualitySettings.shadowmaskMode == ShadowmaskMode.Shadowmask;
+                    if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", true);
+                    if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", true);
+                    if (kind == VolumeKind.View)
                     {
-                        GfxStream.StateOverride(s_VolumeMark);
+                        GfxStream.StateOverride(s_LightStencil);
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
+                        GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, extraProperties: properties);
+                    }
+                    else
+                    {
+                        ulong volumeMesh = volume.Sync();
+                        if (kind == VolumeKind.Marked)
+                        {
+                            GfxStream.StateOverride(s_VolumeMark);
+                            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
+                            GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
+                            GfxStream.StateOverride(s_VolumeMarked);
+                        }
+                        else GfxStream.StateOverride(VolumeState(kind, LightmapModeForRender(l)));
                         Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
                         GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
-                        GfxStream.StateOverride(s_VolumeMarked);
                     }
-                    else GfxStream.StateOverride(VolumeState(kind, LightmapModeForRender(l)));
-                    Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
-                    GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
+                    if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, false);
+                    if (softKeyword != null) GfxStream.Keyword(softKeyword, false);
+                    if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", false);
+                    if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", false);
                 }
-                if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, false);
-                if (softKeyword != null) GfxStream.Keyword(softKeyword, false);
-                if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", false);
-                if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", false);
+            }
+            finally
+            {
+                properties.Clear();
             }
             if (lights.Count > 0) GfxStream.StateOverride(null);
             foreach (var k in s_DeferredLightKeywords) GfxStream.Keyword(k, false);
