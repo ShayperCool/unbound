@@ -2320,19 +2320,22 @@ impl Parser<'_> {
                                 &options,
                                 deferred_lighting,
                             ) {
-                                let mut states = match generated.light_mode {
+                                let mut pass_states = match generated.light_mode {
                                     "ForwardBase" => surface_states(&program.code),
                                     "ForwardAdd" => {
                                         surface_add_states(&program.code).unwrap_or_default()
                                     }
                                     _ => States::default(),
                                 };
-                                states
+                                pass_states
                                     .tags
                                     .insert("LightMode".into(), generated.light_mode.into());
+                                let own_tags = pass_states.tags.clone();
+                                let merged = states.overlay(&pass_states);
                                 passes.push(PassInfo {
                                     name: generated.name.into(),
-                                    states,
+                                    states: merged,
+                                    own_tags,
                                     program: Some(program.clone()),
                                     ..Default::default()
                                 });
@@ -2352,7 +2355,12 @@ impl Parser<'_> {
                             self.i += 1;
                         }
                     }
-                    "Pass" => passes.push(self.pass()),
+                    "Pass" => {
+                        let mut pass = self.pass();
+                        pass.own_tags = pass.states.tags.clone();
+                        pass.states = states.overlay(&pass.states);
+                        passes.push(pass);
+                    }
                     "UsePass" => {
                         if let Some(Token::Str(target)) = self.peek() {
                             let target = target.clone();
@@ -2386,6 +2394,7 @@ impl Parser<'_> {
                         }
                         passes.push(PassInfo {
                             grab: Some(name.unwrap_or_default()),
+                            states: states.clone(),
                             ..Default::default()
                         });
                     }
@@ -2395,18 +2404,10 @@ impl Parser<'_> {
             }
         }
         self.includes.truncate(scope);
-        // States set after a pass apply to it too: ShaderLab states are SubShader-wide.
+        // SubShader-level render states apply in declaration order to passes that follow them;
+        // each pass already inherited the state active where it was declared.
         sub.tags = states.tags.clone();
-        sub.declared = passes
-            .into_iter()
-            .map(|mut pass| {
-                if pass.use_pass.is_none() {
-                    pass.own_tags = pass.states.tags.clone();
-                    pass.states = states.overlay(&pass.states);
-                }
-                pass
-            })
-            .collect();
+        sub.declared = passes;
         if !self.measured_selection {
             (sub.passes, sub.dropped) = sub
                 .declared

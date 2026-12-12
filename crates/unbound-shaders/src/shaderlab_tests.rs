@@ -1645,3 +1645,103 @@ fn lowercase_and_mixed_case_shaderlab_keywords_parse_and_index() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn subshader_states_apply_in_declaration_order_per_pass() {
+    // Surface program followed by a state change and an explicit Pass (outline + fill pattern):
+    // the state written after the first pass must apply only to subsequent passes.
+    let outline = r#"
+        Shader "Test/SequentialSubShaderState" {
+            SubShader {
+                Tags { "Queue" = "Transparent" }
+                ZWrite Off
+                Cull Front
+                CGPROGRAM
+                #pragma surface surf Lambert vertex:vert
+                struct Input { float2 uv_MainTex; };
+                void vert(inout appdata_full v) {}
+                void surf(Input IN, inout SurfaceOutput o) { o.Albedo = 0; }
+                ENDCG
+                ZWrite On
+                Cull Back
+                Pass {
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                    fixed4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }
+    "#;
+    let lab = ShaderLab::parse(outline).expect("outline shader must parse");
+    assert!(
+        lab.passes.len() >= 2,
+        "surface shader + explicit pass must produce at least 2 passes, got {}",
+        lab.passes.len()
+    );
+    let (last_pass, surface_passes) = lab.passes.split_last().unwrap();
+    for pass in surface_passes {
+        assert_eq!(pass.states.zwrite, Some(Value::Word("Off".into())));
+        assert_eq!(pass.states.cull, Some(Value::Word("Front".into())));
+    }
+    assert_eq!(last_pass.states.zwrite, Some(Value::Word("On".into())));
+    assert_eq!(last_pass.states.cull, Some(Value::Word("Back".into())));
+
+    // Two explicit passes with an intervening SubShader state change + a local pass override
+    // that must not leak into a third pass.
+    let multi = r#"
+        Shader "Test/SequentialExplicitPasses" {
+            SubShader {
+                ZWrite Off
+                Pass {
+                    Cull Front
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                    fixed4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+                ZWrite On
+                Pass {
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                    fixed4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+                Pass {
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                    fixed4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }
+    "#;
+    let multi_lab = ShaderLab::parse(multi).expect("multi-pass shader must parse");
+    assert_eq!(multi_lab.passes.len(), 3);
+    assert_eq!(
+        multi_lab.passes[0].states.zwrite,
+        Some(Value::Word("Off".into()))
+    );
+    assert_eq!(
+        multi_lab.passes[0].states.cull,
+        Some(Value::Word("Front".into()))
+    );
+    assert_eq!(
+        multi_lab.passes[1].states.zwrite,
+        Some(Value::Word("On".into()))
+    );
+    assert_eq!(multi_lab.passes[1].states.cull, None);
+    // Control: the third pass inherits ZWrite On set before pass 1.
+    assert_eq!(
+        multi_lab.passes[2].states.zwrite,
+        Some(Value::Word("On".into()))
+    );
+}
