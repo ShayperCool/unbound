@@ -5,14 +5,154 @@
 use crate::{
     bridge::{EditorBridge, RequestTag},
     state::{
-        AssetEntry, EditorState, ObjectPickerState, PickerTarget, SerializedProp, TransformData,
+        AssetEntry, EditorState, LiveDragUndoState, ObjectPickerState, PickerTarget,
+        SerializedProp, TransformData,
     },
     theme::Theme,
-    widgets::{self, IconKind},
+    widgets::{self, DragChange, IconKind},
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+const LIVE_DRAG_PREVIEW_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Closes an active live-drag undo group if one is open (e.g. if pointer was released outside
+/// the widget that started the drag).
+pub fn finish_live_drag_if_pointer_up(
+    active_live_drag: &mut Option<LiveDragUndoState>,
+    pointer_any_down: bool,
+    bridge: &EditorBridge,
+) {
+    if !pointer_any_down
+        && let Some(prev) = active_live_drag.take()
+        && prev.undo_group_open
+    {
+        bridge.mutate(
+            "undo_end_group",
+            json!({ "collapse": true }),
+            "End Drag Undo",
+            false,
+            true,
+            false,
+        );
+    }
+}
+
+/// Coalesces continuous drag edits into throttled live preview writes inside a single Undo group
+/// and commits the final value + collapsed Undo step on pointer release. Discrete edits (keyboard
+/// entry, checkbox toggles, combo picks) commit immediately as one Undo step.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_coalesced_edit(
+    active_live_drag: &mut Option<LiveDragUndoState>,
+    bridge: &EditorBridge,
+    drag_key: &str,
+    undo_group_name: &str,
+    tool: &str,
+    args: Value,
+    change: DragChange,
+    refresh_hierarchy: bool,
+    refresh_inspector: bool,
+    refresh_assets: bool,
+) {
+    if change.dragging {
+        if !change.changed {
+            return;
+        }
+        let now = Instant::now();
+        let need_open = active_live_drag.as_ref().is_none_or(|d| d.key != drag_key);
+        if need_open {
+            if let Some(prev) = active_live_drag.take()
+                && prev.undo_group_open
+            {
+                bridge.mutate(
+                    "undo_end_group",
+                    json!({ "collapse": true }),
+                    "End Drag Undo",
+                    false,
+                    false,
+                    false,
+                );
+            }
+            bridge.mutate(
+                "undo_begin_group",
+                json!({ "name": undo_group_name }),
+                "Begin Drag Undo",
+                false,
+                false,
+                false,
+            );
+            bridge.coalesce_mutate(tool, drag_key, args, undo_group_name, false, false, false);
+            *active_live_drag = Some(LiveDragUndoState {
+                key: drag_key.to_string(),
+                undo_group_open: true,
+                last_preview_sent: now,
+            });
+        } else if let Some(cur) = active_live_drag.as_mut()
+            && now.saturating_duration_since(cur.last_preview_sent) >= LIVE_DRAG_PREVIEW_INTERVAL
+        {
+            bridge.coalesce_mutate(tool, drag_key, args, undo_group_name, false, false, false);
+            cur.last_preview_sent = now;
+        }
+        return;
+    }
+
+    if change.stopped {
+        let was_active = active_live_drag.as_ref().is_some_and(|d| d.key == drag_key);
+        if was_active || change.changed {
+            bridge.coalesce_mutate(
+                tool,
+                drag_key,
+                args,
+                undo_group_name,
+                refresh_hierarchy,
+                refresh_inspector,
+                refresh_assets,
+            );
+        }
+        if was_active
+            && let Some(prev) = active_live_drag.take()
+            && prev.undo_group_open
+        {
+            bridge.mutate(
+                "undo_end_group",
+                json!({ "collapse": true }),
+                "End Drag Undo",
+                false,
+                false,
+                false,
+            );
+        }
+        return;
+    }
+
+    if change.changed {
+        if active_live_drag.as_ref().is_some_and(|d| d.key == drag_key)
+            && let Some(prev) = active_live_drag.take()
+            && prev.undo_group_open
+        {
+            bridge.mutate(
+                "undo_end_group",
+                json!({ "collapse": true }),
+                "End Drag Undo",
+                false,
+                false,
+                false,
+            );
+        }
+        bridge.mutate(
+            tool,
+            args,
+            undo_group_name,
+            refresh_hierarchy,
+            refresh_inspector,
+            refresh_assets,
+        );
+    }
+}
 
 /// Identifies whether a serialized property edit targets a scene Component/GameObject or an Asset.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +180,57 @@ impl<'a> PropTarget<'a> {
         match self {
             Self::Component { comp_id, .. } => PickerTarget::Component(comp_id.to_string()),
             Self::Asset { asset_path } => PickerTarget::Asset(asset_path.to_string()),
+        }
+    }
+
+    fn commit_coalesced(
+        self,
+        active_live_drag: &mut Option<LiveDragUndoState>,
+        bridge: &EditorBridge,
+        prop_path: &str,
+        value: Value,
+        label: &str,
+        change: DragChange,
+    ) {
+        let drag_key = format!("prop::{}::{prop_path}", self.id_key());
+        match self {
+            Self::Component { comp_id, .. } => {
+                commit_coalesced_edit(
+                    active_live_drag,
+                    bridge,
+                    &drag_key,
+                    label,
+                    "property_set",
+                    json!({
+                        "targetId": comp_id,
+                        "propertyPath": prop_path,
+                        "value": value,
+                    }),
+                    change,
+                    false,
+                    true,
+                    false,
+                );
+            }
+            Self::Asset { asset_path } => {
+                commit_coalesced_edit(
+                    active_live_drag,
+                    bridge,
+                    &drag_key,
+                    label,
+                    "asset_property_set",
+                    json!({
+                        "path": asset_path,
+                        "propertyPath": prop_path,
+                        "value": value,
+                        "save": true,
+                    }),
+                    change,
+                    false,
+                    true,
+                    true,
+                );
+            }
         }
     }
 
@@ -179,9 +370,9 @@ pub fn draw_transform_card(
     let mut toggle_collapse = false;
     let mut reset_action: Option<&'static str> = None;
     let mut revert_prop: Option<&'static str> = None;
-    let mut pos_changed = false;
-    let mut rot_changed = false;
-    let mut scale_changed = false;
+    let mut pos_change = DragChange::default();
+    let mut rot_change = DragChange::default();
+    let mut scale_change = DragChange::default();
 
     let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE.fill(theme.panel).show(ui, |ui| {
@@ -255,8 +446,8 @@ pub fn draw_transform_card(
 
                     let pos_row = ui.scope(|ui| {
                         widgets::property_row(ui, &theme, "Position", pos_overridden, |ui| {
-                            pos_changed =
-                                widgets::vec3_editor(ui, &theme, &mut tf.local_position, 0.05);
+                            pos_change =
+                                widgets::vec3_editor_drag(ui, &theme, &mut tf.local_position, 0.05);
                         });
                     });
                     if pos_overridden {
@@ -270,8 +461,12 @@ pub fn draw_transform_card(
 
                     let rot_row = ui.scope(|ui| {
                         widgets::property_row(ui, &theme, "Rotation", rot_overridden, |ui| {
-                            rot_changed =
-                                widgets::vec3_editor(ui, &theme, &mut tf.local_euler_angles, 0.5);
+                            rot_change = widgets::vec3_editor_drag(
+                                ui,
+                                &theme,
+                                &mut tf.local_euler_angles,
+                                0.5,
+                            );
                         });
                     });
                     if rot_overridden {
@@ -285,8 +480,8 @@ pub fn draw_transform_card(
 
                     let scale_row = ui.scope(|ui| {
                         widgets::property_row(ui, &theme, "Scale", scale_overridden, |ui| {
-                            scale_changed =
-                                widgets::vec3_editor(ui, &theme, &mut tf.local_scale, 0.02);
+                            scale_change =
+                                widgets::vec3_editor_drag(ui, &theme, &mut tf.local_scale, 0.02);
                         });
                     });
                     if scale_overridden {
@@ -402,8 +597,13 @@ pub fn draw_transform_card(
         return;
     }
 
-    if pos_changed {
-        bridge.mutate(
+    if pos_change.changed || pos_change.stopped {
+        let key = format!("tf::pos::{go_id}");
+        commit_coalesced_edit(
+            &mut state.active_live_drag,
+            bridge,
+            &key,
+            "Move Transform",
             "transform_set",
             json!({
                 "id": go_id,
@@ -411,14 +611,19 @@ pub fn draw_transform_card(
                 "localPosition": tf.local_position,
                 "undoGroupName": "Move Transform",
             }),
-            "Edit Position",
+            pos_change,
             false,
             true,
             false,
         );
         state.inspected_transform = Some(tf);
-    } else if rot_changed {
-        bridge.mutate(
+    } else if rot_change.changed || rot_change.stopped {
+        let key = format!("tf::rot::{go_id}");
+        commit_coalesced_edit(
+            &mut state.active_live_drag,
+            bridge,
+            &key,
+            "Rotate Transform",
             "transform_set",
             json!({
                 "id": go_id,
@@ -426,14 +631,19 @@ pub fn draw_transform_card(
                 "localEulerAngles": tf.local_euler_angles,
                 "undoGroupName": "Rotate Transform",
             }),
-            "Edit Rotation",
+            rot_change,
             false,
             true,
             false,
         );
         state.inspected_transform = Some(tf);
-    } else if scale_changed {
-        bridge.mutate(
+    } else if scale_change.changed || scale_change.stopped {
+        let key = format!("tf::scale::{go_id}");
+        commit_coalesced_edit(
+            &mut state.active_live_drag,
+            bridge,
+            &key,
+            "Scale Transform",
             "transform_set",
             json!({
                 "id": go_id,
@@ -441,7 +651,7 @@ pub fn draw_transform_card(
                 "localScale": tf.local_scale,
                 "undoGroupName": "Scale Transform",
             }),
-            "Edit Scale",
+            scale_change,
             false,
             true,
             false,
@@ -461,6 +671,7 @@ pub fn draw_serialized_prop(
     overridden_paths: Option<&HashSet<String>>,
     available_layers: &[(i32, String)],
     object_picker: &mut Option<ObjectPickerState>,
+    active_live_drag: &mut Option<LiveDragUndoState>,
     bridge: &EditorBridge,
 ) {
     let label = pretty_prop_label(&prop.name);
@@ -495,6 +706,7 @@ pub fn draw_serialized_prop(
     }
 
     let mut pending_commit: Option<Value> = None;
+    let mut pending_drag: Option<(Value, DragChange)> = None;
     let mut open_picker = false;
 
     let row_resp = ui.scope(|ui| match prop.property_type.as_str() {
@@ -526,8 +738,12 @@ pub fn draw_serialized_prop(
                             }
                         }
                     });
-                } else if widgets::scalar_drag_i64(ui, theme, &mut v, 1.0).changed() {
-                    pending_commit = Some(json!(v));
+                } else {
+                    let resp = widgets::scalar_drag_i64(ui, theme, &mut v, 1.0);
+                    let change = DragChange::from_response(&resp);
+                    if change.changed || change.stopped {
+                        pending_drag = Some((json!(v), change));
+                    }
                 }
             });
         }
@@ -543,8 +759,9 @@ pub fn draw_serialized_prop(
                 } else {
                     widgets::scalar_drag_f32(ui, theme, &mut v, 0.05, 4)
                 };
-                if resp.changed() {
-                    pending_commit = Some(json!(v));
+                let change = DragChange::from_response(&resp);
+                if change.changed || change.stopped {
+                    pending_drag = Some((json!(v), change));
                 }
             });
         }
@@ -654,53 +871,65 @@ pub fn draw_serialized_prop(
         "Vector2" => {
             let mut v = json_to_vec2(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::vec2_editor(ui, theme, &mut v, 0.05) {
-                    pending_commit = Some(json!({ "x": v[0], "y": v[1] }));
+                let change = widgets::vec2_editor_drag(ui, theme, &mut v, 0.05);
+                if change.changed || change.stopped {
+                    pending_drag = Some((json!({ "x": v[0], "y": v[1] }), change));
                 }
             });
         }
         "Vector2Int" => {
             let mut v = json_to_ivec2(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::vec2_int_editor(ui, theme, &mut v) {
-                    pending_commit = Some(json!({ "x": v[0], "y": v[1] }));
+                let change = widgets::vec2_int_editor_drag(ui, theme, &mut v);
+                if change.changed || change.stopped {
+                    pending_drag = Some((json!({ "x": v[0], "y": v[1] }), change));
                 }
             });
         }
         "Vector3" => {
             let mut v = json_to_vec3(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::vec3_editor(ui, theme, &mut v, 0.05) {
-                    pending_commit = Some(json!({ "x": v[0], "y": v[1], "z": v[2] }));
+                let change = widgets::vec3_editor_drag(ui, theme, &mut v, 0.05);
+                if change.changed || change.stopped {
+                    pending_drag = Some((json!({ "x": v[0], "y": v[1], "z": v[2] }), change));
                 }
             });
         }
         "Vector3Int" => {
             let mut v = json_to_ivec3(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::vec3_int_editor(ui, theme, &mut v) {
-                    pending_commit = Some(json!({ "x": v[0], "y": v[1], "z": v[2] }));
+                let change = widgets::vec3_int_editor_drag(ui, theme, &mut v);
+                if change.changed || change.stopped {
+                    pending_drag = Some((json!({ "x": v[0], "y": v[1], "z": v[2] }), change));
                 }
             });
         }
         "Vector4" | "Quaternion" => {
             let mut v = json_to_vec4(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::vec4_editor(ui, theme, &mut v, 0.05) {
-                    pending_commit = Some(json!({ "x": v[0], "y": v[1], "z": v[2], "w": v[3] }));
+                let change = widgets::vec4_editor_drag(ui, theme, &mut v, 0.05);
+                if change.changed || change.stopped {
+                    pending_drag = Some((
+                        json!({ "x": v[0], "y": v[1], "z": v[2], "w": v[3] }),
+                        change,
+                    ));
                 }
             });
         }
         "Rect" => {
             let mut r = json_to_rect(&prop.value);
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::rect_editor(ui, theme, &mut r, 0.1) {
-                    pending_commit = Some(json!({
-                        "x": r[0],
-                        "y": r[1],
-                        "width": r[2],
-                        "height": r[3],
-                    }));
+                let change = widgets::rect_editor_drag(ui, theme, &mut r, 0.1);
+                if change.changed || change.stopped {
+                    pending_drag = Some((
+                        json!({
+                            "x": r[0],
+                            "y": r[1],
+                            "width": r[2],
+                            "height": r[3],
+                        }),
+                        change,
+                    ));
                 }
             });
         }
@@ -718,13 +947,17 @@ pub fn draw_serialized_prop(
                     .unwrap_or(0) as i32,
             ];
             widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::rect_int_editor(ui, theme, &mut r) {
-                    pending_commit = Some(json!({
-                        "x": r[0],
-                        "y": r[1],
-                        "width": r[2],
-                        "height": r[3],
-                    }));
+                let change = widgets::rect_int_editor_drag(ui, theme, &mut r);
+                if change.changed || change.stopped {
+                    pending_drag = Some((
+                        json!({
+                            "x": r[0],
+                            "y": r[1],
+                            "width": r[2],
+                            "height": r[3],
+                        }),
+                        change,
+                    ));
                 }
             });
         }
@@ -736,7 +969,7 @@ pub fn draw_serialized_prop(
                     .or_else(|| prop.value.get("extents"))
                     .unwrap_or(&Value::Null),
             );
-            let mut changed = false;
+            let mut change = DragChange::default();
             widgets::property_row(ui, theme, &label, overridden, |ui| {
                 let val_w = ui.available_width().max(60.0);
                 ui.vertical(|ui| {
@@ -744,16 +977,19 @@ pub fn draw_serialized_prop(
                     ui.set_max_width(val_w);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(RichText::new("Center").size(10.0).color(theme.text_3));
-                    changed |= widgets::vec3_editor(ui, theme, &mut center, 0.05);
+                    change = change.merge(widgets::vec3_editor_drag(ui, theme, &mut center, 0.05));
                     ui.label(RichText::new("Size").size(10.0).color(theme.text_3));
-                    changed |= widgets::vec3_editor(ui, theme, &mut size, 0.05);
+                    change = change.merge(widgets::vec3_editor_drag(ui, theme, &mut size, 0.05));
                 });
             });
-            if changed {
-                pending_commit = Some(json!({
-                    "center": { "x": center[0], "y": center[1], "z": center[2] },
-                    "size": { "x": size[0], "y": size[1], "z": size[2] },
-                }));
+            if change.changed || change.stopped {
+                pending_drag = Some((
+                    json!({
+                        "center": { "x": center[0], "y": center[1], "z": center[2] },
+                        "size": { "x": size[0], "y": size[1], "z": size[2] },
+                    }),
+                    change,
+                ));
             }
         }
         "BoundsInt" => {
@@ -761,7 +997,7 @@ pub fn draw_serialized_prop(
             let sz_v = prop.value.get("size").unwrap_or(&Value::Null);
             let mut pos = json_to_ivec3(pos_v);
             let mut sz = json_to_ivec3(sz_v);
-            let mut changed = false;
+            let mut change = DragChange::default();
             widgets::property_row(ui, theme, &label, overridden, |ui| {
                 let val_w = ui.available_width().max(60.0);
                 ui.vertical(|ui| {
@@ -769,16 +1005,19 @@ pub fn draw_serialized_prop(
                     ui.set_max_width(val_w);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(RichText::new("Position").size(10.0).color(theme.text_3));
-                    changed |= widgets::vec3_int_editor(ui, theme, &mut pos);
+                    change = change.merge(widgets::vec3_int_editor_drag(ui, theme, &mut pos));
                     ui.label(RichText::new("Size").size(10.0).color(theme.text_3));
-                    changed |= widgets::vec3_int_editor(ui, theme, &mut sz);
+                    change = change.merge(widgets::vec3_int_editor_drag(ui, theme, &mut sz));
                 });
             });
-            if changed {
-                pending_commit = Some(json!({
-                    "position": { "x": pos[0], "y": pos[1], "z": pos[2] },
-                    "size": { "x": sz[0], "y": sz[1], "z": sz[2] },
-                }));
+            if change.changed || change.stopped {
+                pending_drag = Some((
+                    json!({
+                        "position": { "x": pos[0], "y": pos[1], "z": pos[2] },
+                        "size": { "x": sz[0], "y": sz[1], "z": sz[2] },
+                    }),
+                    change,
+                ));
             }
         }
         "Color" => {
@@ -1218,6 +1457,7 @@ pub fn draw_serialized_prop(
                                 overridden_paths,
                                 available_layers,
                                 object_picker,
+                                active_live_drag,
                                 bridge,
                             );
                         }
@@ -1289,7 +1529,17 @@ pub fn draw_serialized_prop(
         );
     }
 
-    if let Some(new_val) = pending_commit {
+    if let Some((new_val, change)) = pending_drag {
+        prop.value = new_val.clone();
+        target.commit_coalesced(
+            active_live_drag,
+            bridge,
+            &prop.property_path,
+            new_val,
+            &format!("Edit {label}"),
+            change,
+        );
+    } else if let Some(new_val) = pending_commit {
         prop.value = new_val.clone();
         target.commit(
             bridge,

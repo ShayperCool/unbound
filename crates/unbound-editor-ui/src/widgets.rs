@@ -538,11 +538,37 @@ fn axis_tag_width(cell_width: f32) -> f32 {
     (cell_width - 38.).clamp(13., 20.)
 }
 
-/// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`).
-/// When `neutral_tag` is `true`, the left tag uses subtle `theme.elevated` fill with `theme.text_2`
-/// text (ideal for `Rect` X/Y/W/H cells).
+/// Drag/edit lifecycle reported by interactive numeric and vector fields so callers can
+/// preview continuously while scrubbing and commit a single Undo group on pointer release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DragChange {
+    pub changed: bool,
+    pub dragging: bool,
+    pub stopped: bool,
+}
+
+impl DragChange {
+    pub fn from_response(resp: &Response) -> Self {
+        Self {
+            changed: resp.changed(),
+            dragging: resp.dragged(),
+            stopped: resp.drag_stopped(),
+        }
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            changed: self.changed || other.changed,
+            dragging: self.dragging || other.dragging,
+            stopped: self.stopped || other.stopped,
+        }
+    }
+}
+
+/// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`)
+/// returning both the widget response and merged axis-tag + drag-value drag lifecycle.
 #[allow(clippy::too_many_arguments)]
-pub fn axis_drag_f32_styled(
+pub fn axis_drag_f32_styled_drag(
     ui: &mut Ui,
     theme: &Theme,
     axis: &str,
@@ -551,7 +577,7 @@ pub fn axis_drag_f32_styled(
     value: &mut f32,
     speed: f64,
     width: f32,
-) -> Response {
+) -> (Response, DragChange) {
     let cell_w = width.max(32.0);
     let total_h = FIELD_HEIGHT;
     let tag_w = axis_tag_width(cell_w);
@@ -606,8 +632,11 @@ pub fn axis_drag_f32_styled(
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     if tag_resp.dragged() {
-        *value += tag_resp.drag_delta().x * (speed as f32);
-        tag_changed = true;
+        let dx = tag_resp.drag_delta().x;
+        if dx.abs() > 0.0 {
+            *value += dx * (speed as f32);
+            tag_changed = true;
+        }
     }
 
     // 3. Borderless DragValue inside remaining width
@@ -648,7 +677,39 @@ pub fn axis_drag_f32_styled(
         egui::StrokeKind::Inside,
     );
 
-    dv_resp
+    let drag = DragChange {
+        changed: dv_resp.changed() || tag_changed,
+        dragging: dv_resp.dragged() || tag_resp.dragged(),
+        stopped: dv_resp.drag_stopped() || tag_resp.drag_stopped(),
+    };
+    (dv_resp, drag)
+}
+
+/// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`).
+/// When `neutral_tag` is `true`, the left tag uses subtle `theme.elevated` fill with `theme.text_2`
+/// text (ideal for `Rect` X/Y/W/H cells).
+#[allow(clippy::too_many_arguments)]
+pub fn axis_drag_f32_styled(
+    ui: &mut Ui,
+    theme: &Theme,
+    axis: &str,
+    axis_color: Color32,
+    neutral_tag: bool,
+    value: &mut f32,
+    speed: f64,
+    width: f32,
+) -> Response {
+    axis_drag_f32_styled_drag(
+        ui,
+        theme,
+        axis,
+        axis_color,
+        neutral_tag,
+        value,
+        speed,
+        width,
+    )
+    .0
 }
 
 /// Unity-style RGB axis-tagged numeric drag-scrub field (`X`, `Y`, `Z`, `W`).
@@ -664,9 +725,10 @@ pub fn axis_drag_f32(
     axis_drag_f32_styled(ui, theme, axis, axis_color, false, value, speed, width)
 }
 
-/// Unified single-bordered `.num-box` + flush `.axis-tag` integer drag-scrub field (`i32`).
+/// Unified single-bordered `.num-box` + flush `.axis-tag` integer drag-scrub field (`i32`)
+/// returning both the widget response and merged axis-tag + drag-value drag lifecycle.
 #[allow(clippy::too_many_arguments)]
-pub fn axis_drag_i32(
+pub fn axis_drag_i32_drag(
     ui: &mut Ui,
     theme: &Theme,
     axis: &str,
@@ -674,7 +736,7 @@ pub fn axis_drag_i32(
     neutral_tag: bool,
     value: &mut i32,
     width: f32,
-) -> Response {
+) -> (Response, DragChange) {
     let cell_w = width.max(32.0);
     let total_h = FIELD_HEIGHT;
     let tag_w = axis_tag_width(cell_w);
@@ -773,7 +835,26 @@ pub fn axis_drag_i32(
         egui::StrokeKind::Inside,
     );
 
-    dv_resp
+    let drag = DragChange {
+        changed: dv_resp.changed() || tag_changed,
+        dragging: dv_resp.dragged() || tag_resp.dragged(),
+        stopped: dv_resp.drag_stopped() || tag_resp.drag_stopped(),
+    };
+    (dv_resp, drag)
+}
+
+/// Unified single-bordered `.num-box` + flush `.axis-tag` integer drag-scrub field (`i32`).
+#[allow(clippy::too_many_arguments)]
+pub fn axis_drag_i32(
+    ui: &mut Ui,
+    theme: &Theme,
+    axis: &str,
+    axis_color: Color32,
+    neutral_tag: bool,
+    value: &mut i32,
+    width: f32,
+) -> Response {
+    axis_drag_i32_drag(ui, theme, axis, axis_color, neutral_tag, value, width).0
 }
 
 /// Sleek single-bordered `.num-box` drag input for scalar `f32` inspector properties.
@@ -868,50 +949,81 @@ pub fn scalar_drag_i64(ui: &mut Ui, theme: &Theme, value: &mut i64, speed: f64) 
     dv_resp
 }
 
-/// Unity-style 3-component `Vector3` field with X red, Y green, Z blue tags.
-pub fn vec3_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> bool {
+/// Unity-style 3-component `Vector3` field returning drag lifecycle for Undo coalescing.
+pub fn vec3_editor_drag(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> DragChange {
     let avail = ui.available_width().max(1.0);
     let gap = if avail >= 180. { 7. } else { 3. };
     let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
-    let mut changed = false;
+    let mut change = DragChange::default();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
-        changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
+        change = change.merge(
+            axis_drag_f32_styled_drag(ui, theme, "X", theme.sem_x, false, &mut v[0], speed, w).1,
+        );
+        change = change.merge(
+            axis_drag_f32_styled_drag(ui, theme, "Y", theme.sem_y, false, &mut v[1], speed, w).1,
+        );
         let last_w = ui.available_width();
-        changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, last_w).changed();
+        change = change.merge(
+            axis_drag_f32_styled_drag(ui, theme, "Z", theme.sem_z, false, &mut v[2], speed, last_w)
+                .1,
+        );
     });
-    changed
+    change
+}
+
+/// Unity-style 3-component `Vector3` field with X red, Y green, Z blue tags.
+pub fn vec3_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 3], speed: f64) -> bool {
+    vec3_editor_drag(ui, theme, v, speed).changed
+}
+
+/// Unity-style 2-component `Vector2` field returning drag lifecycle for Undo coalescing.
+pub fn vec2_editor_drag(ui: &mut Ui, theme: &Theme, v: &mut [f32; 2], speed: f64) -> DragChange {
+    let avail = ui.available_width().max(1.0);
+    let gap = 4.0;
+    let w = ((avail - gap) / 2.0).floor().max(32.0);
+    let mut change = DragChange::default();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        change = change.merge(
+            axis_drag_f32_styled_drag(ui, theme, "X", theme.sem_x, false, &mut v[0], speed, w).1,
+        );
+        change = change.merge(
+            axis_drag_f32_styled_drag(ui, theme, "Y", theme.sem_y, false, &mut v[1], speed, w).1,
+        );
+    });
+    change
 }
 
 /// Unity-style 2-component `Vector2` field with X red, Y green tags.
 pub fn vec2_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 2], speed: f64) -> bool {
-    let avail = ui.available_width().max(1.0);
-    let gap = 4.0;
-    let w = ((avail - gap) / 2.0).floor().max(32.0);
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
-        changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
-    });
-    changed
+    vec2_editor_drag(ui, theme, v, speed).changed
 }
 
-/// Unity-style 4-component `Vector4` / `Quaternion` field with X/Y/Z/W tags (`W` = `#8B5CF6`).
-/// Automatically wraps cleanly into 2 rows of 2 cells when narrow to prevent horizontal overflow.
-pub fn vec4_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 4], speed: f64) -> bool {
+/// Unity-style 4-component `Vector4` / `Quaternion` field returning drag lifecycle for Undo coalescing.
+pub fn vec4_editor_drag(ui: &mut Ui, theme: &Theme, v: &mut [f32; 4], speed: f64) -> DragChange {
     let avail = ui.available_width().max(1.0);
-    let mut changed = false;
+    let mut change = DragChange::default();
     if avail >= 184.0 {
         let gap = 3.0;
         let w = ((avail - gap * 3.0) / 4.0).floor().max(32.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            changed |= axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
-            changed |= axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
-            changed |= axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
-            changed |= axis_drag_f32(ui, theme, "W", SEM_W, &mut v[3], speed, w).changed();
+            change = change.merge(
+                axis_drag_f32_styled_drag(ui, theme, "X", theme.sem_x, false, &mut v[0], speed, w)
+                    .1,
+            );
+            change = change.merge(
+                axis_drag_f32_styled_drag(ui, theme, "Y", theme.sem_y, false, &mut v[1], speed, w)
+                    .1,
+            );
+            change = change.merge(
+                axis_drag_f32_styled_drag(ui, theme, "Z", theme.sem_z, false, &mut v[2], speed, w)
+                    .1,
+            );
+            change = change.merge(
+                axis_drag_f32_styled_drag(ui, theme, "W", SEM_W, false, &mut v[3], speed, w).1,
+            );
         });
     } else {
         let gap = 4.0;
@@ -920,101 +1032,211 @@ pub fn vec4_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 4], speed: f64) -> 
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                changed |=
-                    axis_drag_f32(ui, theme, "X", theme.sem_x, &mut v[0], speed, w).changed();
-                changed |=
-                    axis_drag_f32(ui, theme, "Y", theme.sem_y, &mut v[1], speed, w).changed();
+                change = change.merge(
+                    axis_drag_f32_styled_drag(
+                        ui,
+                        theme,
+                        "X",
+                        theme.sem_x,
+                        false,
+                        &mut v[0],
+                        speed,
+                        w,
+                    )
+                    .1,
+                );
+                change = change.merge(
+                    axis_drag_f32_styled_drag(
+                        ui,
+                        theme,
+                        "Y",
+                        theme.sem_y,
+                        false,
+                        &mut v[1],
+                        speed,
+                        w,
+                    )
+                    .1,
+                );
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                changed |=
-                    axis_drag_f32(ui, theme, "Z", theme.sem_z, &mut v[2], speed, w).changed();
-                changed |= axis_drag_f32(ui, theme, "W", SEM_W, &mut v[3], speed, w).changed();
+                change = change.merge(
+                    axis_drag_f32_styled_drag(
+                        ui,
+                        theme,
+                        "Z",
+                        theme.sem_z,
+                        false,
+                        &mut v[2],
+                        speed,
+                        w,
+                    )
+                    .1,
+                );
+                change = change.merge(
+                    axis_drag_f32_styled_drag(ui, theme, "W", SEM_W, false, &mut v[3], speed, w).1,
+                );
             });
         });
     }
-    changed
+    change
+}
+
+/// Unity-style 4-component `Vector4` / `Quaternion` field with X/Y/Z/W tags (`W` = `#8B5CF6`).
+/// Automatically wraps cleanly into 2 rows of 2 cells when narrow to prevent horizontal overflow.
+pub fn vec4_editor(ui: &mut Ui, theme: &Theme, v: &mut [f32; 4], speed: f64) -> bool {
+    vec4_editor_drag(ui, theme, v, speed).changed
+}
+
+/// Unity-style 2x2 `Rect` field returning drag lifecycle for Undo coalescing.
+pub fn rect_editor_drag(ui: &mut Ui, theme: &Theme, r: &mut [f32; 4], speed: f64) -> DragChange {
+    let avail = ui.available_width().max(1.0);
+    let gap = 4.0;
+    let w = ((avail - gap) / 2.0).floor().max(32.0);
+    let mut change = DragChange::default();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            change = change.merge(
+                axis_drag_f32_styled_drag(
+                    ui,
+                    theme,
+                    "X",
+                    theme.elevated,
+                    true,
+                    &mut r[0],
+                    speed,
+                    w,
+                )
+                .1,
+            );
+            change = change.merge(
+                axis_drag_f32_styled_drag(
+                    ui,
+                    theme,
+                    "Y",
+                    theme.elevated,
+                    true,
+                    &mut r[1],
+                    speed,
+                    w,
+                )
+                .1,
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            change = change.merge(
+                axis_drag_f32_styled_drag(
+                    ui,
+                    theme,
+                    "W",
+                    theme.elevated,
+                    true,
+                    &mut r[2],
+                    speed,
+                    w,
+                )
+                .1,
+            );
+            change = change.merge(
+                axis_drag_f32_styled_drag(
+                    ui,
+                    theme,
+                    "H",
+                    theme.elevated,
+                    true,
+                    &mut r[3],
+                    speed,
+                    w,
+                )
+                .1,
+            );
+        });
+    });
+    change
 }
 
 /// Unity-style 2x2 `Rect` field (`X`/`Y` on row 1, `W`/`H` on row 2) with uniform subtle neutral tags.
 pub fn rect_editor(ui: &mut Ui, theme: &Theme, r: &mut [f32; 4], speed: f64) -> bool {
+    rect_editor_drag(ui, theme, r, speed).changed
+}
+
+/// Unity-style 2-component `Vector2Int` field returning drag lifecycle for Undo coalescing.
+pub fn vec2_int_editor_drag(ui: &mut Ui, theme: &Theme, v: &mut [i32; 2]) -> DragChange {
     let avail = ui.available_width().max(1.0);
     let gap = 4.0;
     let w = ((avail - gap) / 2.0).floor().max(32.0);
-    let mut changed = false;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            changed |=
-                axis_drag_f32_styled(ui, theme, "X", theme.elevated, true, &mut r[0], speed, w)
-                    .changed();
-            changed |=
-                axis_drag_f32_styled(ui, theme, "Y", theme.elevated, true, &mut r[1], speed, w)
-                    .changed();
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            changed |=
-                axis_drag_f32_styled(ui, theme, "W", theme.elevated, true, &mut r[2], speed, w)
-                    .changed();
-            changed |=
-                axis_drag_f32_styled(ui, theme, "H", theme.elevated, true, &mut r[3], speed, w)
-                    .changed();
-        });
+    let mut change = DragChange::default();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        change =
+            change.merge(axis_drag_i32_drag(ui, theme, "X", theme.sem_x, false, &mut v[0], w).1);
+        change =
+            change.merge(axis_drag_i32_drag(ui, theme, "Y", theme.sem_y, false, &mut v[1], w).1);
     });
-    changed
+    change
 }
 
 /// Unity-style 2-component `Vector2Int` field with X red, Y green tags.
 pub fn vec2_int_editor(ui: &mut Ui, theme: &Theme, v: &mut [i32; 2]) -> bool {
+    vec2_int_editor_drag(ui, theme, v).changed
+}
+
+/// Unity-style 3-component `Vector3Int` field returning drag lifecycle for Undo coalescing.
+pub fn vec3_int_editor_drag(ui: &mut Ui, theme: &Theme, v: &mut [i32; 3]) -> DragChange {
     let avail = ui.available_width().max(1.0);
     let gap = 4.0;
-    let w = ((avail - gap) / 2.0).floor().max(32.0);
-    let mut changed = false;
+    let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
+    let mut change = DragChange::default();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        changed |= axis_drag_i32(ui, theme, "X", theme.sem_x, false, &mut v[0], w).changed();
-        changed |= axis_drag_i32(ui, theme, "Y", theme.sem_y, false, &mut v[1], w).changed();
+        change =
+            change.merge(axis_drag_i32_drag(ui, theme, "X", theme.sem_x, false, &mut v[0], w).1);
+        change =
+            change.merge(axis_drag_i32_drag(ui, theme, "Y", theme.sem_y, false, &mut v[1], w).1);
+        change =
+            change.merge(axis_drag_i32_drag(ui, theme, "Z", theme.sem_z, false, &mut v[2], w).1);
     });
-    changed
+    change
 }
 
 /// Unity-style 3-component `Vector3Int` field with X red, Y green, Z blue tags.
 pub fn vec3_int_editor(ui: &mut Ui, theme: &Theme, v: &mut [i32; 3]) -> bool {
-    let avail = ui.available_width().max(1.0);
-    let gap = 4.0;
-    let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        changed |= axis_drag_i32(ui, theme, "X", theme.sem_x, false, &mut v[0], w).changed();
-        changed |= axis_drag_i32(ui, theme, "Y", theme.sem_y, false, &mut v[1], w).changed();
-        changed |= axis_drag_i32(ui, theme, "Z", theme.sem_z, false, &mut v[2], w).changed();
-    });
-    changed
+    vec3_int_editor_drag(ui, theme, v).changed
 }
 
-/// Unity-style 2x2 `RectInt` field (`X`/`Y` on row 1, `W`/`H` on row 2) with uniform subtle neutral tags.
-pub fn rect_int_editor(ui: &mut Ui, theme: &Theme, r: &mut [i32; 4]) -> bool {
+/// Unity-style 2x2 `RectInt` field returning drag lifecycle for Undo coalescing.
+pub fn rect_int_editor_drag(ui: &mut Ui, theme: &Theme, r: &mut [i32; 4]) -> DragChange {
     let avail = ui.available_width().max(1.0);
     let gap = 4.0;
     let w = ((avail - gap) / 2.0).floor().max(32.0);
-    let mut changed = false;
+    let mut change = DragChange::default();
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            changed |= axis_drag_i32(ui, theme, "X", theme.elevated, true, &mut r[0], w).changed();
-            changed |= axis_drag_i32(ui, theme, "Y", theme.elevated, true, &mut r[1], w).changed();
+            change = change
+                .merge(axis_drag_i32_drag(ui, theme, "X", theme.elevated, true, &mut r[0], w).1);
+            change = change
+                .merge(axis_drag_i32_drag(ui, theme, "Y", theme.elevated, true, &mut r[1], w).1);
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            changed |= axis_drag_i32(ui, theme, "W", theme.elevated, true, &mut r[2], w).changed();
-            changed |= axis_drag_i32(ui, theme, "H", theme.elevated, true, &mut r[3], w).changed();
+            change = change
+                .merge(axis_drag_i32_drag(ui, theme, "W", theme.elevated, true, &mut r[2], w).1);
+            change = change
+                .merge(axis_drag_i32_drag(ui, theme, "H", theme.elevated, true, &mut r[3], w).1);
         });
     });
-    changed
+    change
+}
+
+/// Unity-style 2x2 `RectInt` field (`X`/`Y` on row 1, `W`/`H` on row 2) with uniform subtle neutral tags.
+pub fn rect_int_editor(ui: &mut Ui, theme: &Theme, r: &mut [i32; 4]) -> bool {
+    rect_int_editor_drag(ui, theme, r).changed
 }
 
 /// Unity-style 2-column Inspector property row with optional Prefab Override blue bar & bold label.

@@ -1010,6 +1010,7 @@ fn show_component_card(
                                     overridden_paths,
                                     available_layers,
                                     &mut state.object_picker,
+                                    &mut state.active_live_drag,
                                     bridge,
                                 );
                             };
@@ -1500,6 +1501,7 @@ fn show_asset_inspector(
                         None,
                         &available_layers,
                         &mut state.object_picker,
+                        &mut state.active_live_drag,
                         bridge,
                     );
                 }

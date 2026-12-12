@@ -1932,6 +1932,12 @@ impl EditorApp {
                 &self.bridge,
             );
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
+            let pointer_down = egui_ctx.input(|i| i.pointer.any_down());
+            panels::property_drawers::finish_live_drag_if_pointer_up(
+                &mut self.state.active_live_drag,
+                pointer_down,
+                &self.bridge,
+            );
         });
 
         if let Some(action) = dock_action {
