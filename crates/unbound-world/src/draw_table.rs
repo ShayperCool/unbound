@@ -53,6 +53,8 @@ pub const SORT_CRITERIA_OPTIMIZE_STATE_CHANGES: u32 = 16;
 pub const SORT_CRITERIA_CANVAS_ORDER: u32 = 32;
 pub const SORT_CRITERIA_RENDERER_PRIORITY: u32 = 64;
 pub const SORT_MODE_BUILTIN_CAMERA: u32 = 1 << 16;
+/// Skips re-sorting `dt.sort_keys` when re-encoding after a mid-replay stream epoch change.
+pub const SORT_FLAG_SKIP_SORT: u32 = 1 << 30;
 
 // Pass emission modes.
 pub const PASS_MODE_SRP_TAGGED: u8 = 0;
@@ -1516,6 +1518,16 @@ impl DrawTable {
             }
             let ver = *header.versions.add(tslot);
             if ver != meta.model_version {
+                // Moving renderers that blend light probes or reflection probes must re-populate
+                // their cached `NativeSlotLighting` at the new world position.
+                if meta.lighting_index >= 0
+                    && self
+                        .slot_lighting
+                        .get(meta.lighting_index as usize)
+                        .is_some_and(|sl| (sl.flags & SLOT_LIGHT_USES_PROBE_BLENDING) != 0)
+                {
+                    return false;
+                }
                 let model = *header.local_to_world.add(tslot);
                 let mirrored = determinant3(&model) < 0.0;
                 self.slots[slot].model_version = ver;
@@ -1575,10 +1587,12 @@ fn emit_sorted_segments(
         return;
     }
 
+    let skip_sort = (params.sorting_criteria & SORT_FLAG_SKIP_SORT) != 0;
+    let raw_criteria = params.sorting_criteria & !SORT_FLAG_SKIP_SORT;
     // Build effective sorting criteria (backwards-compatible when `sorting_criteria == 0`
     // and legacy `optimize_state != 0` was set).
-    let criteria = if params.sorting_criteria != 0 {
-        params.sorting_criteria
+    let criteria = if raw_criteria != 0 {
+        raw_criteria
     } else if params.optimize_state != 0 {
         let mut c = SORT_CRITERIA_OPTIMIZE_STATE_CHANGES | SORT_CRITERIA_SORTING_LAYER;
         if params.use_queue != 0 {
@@ -1589,7 +1603,7 @@ fn emit_sorted_segments(
         SORT_CRITERIA_NONE
     };
 
-    if key_count > 1 {
+    if !skip_sort && key_count > 1 {
         if criteria == SORT_CRITERIA_NONE {
             // Preserve original collection order when native and fallback draws were collected separately.
             dt.sort_keys.sort_unstable_by_key(|k| k.sequence);
@@ -1809,7 +1823,7 @@ fn emit_sorted_segments(
                 None,
                 head_lighting.as_ref(),
                 need_lightmaps,
-                need_probes && !has_spherical,
+                need_probes,
                 need_reflections,
                 false,
                 if has_vertex {
@@ -1854,7 +1868,8 @@ fn emit_sorted_segments(
                         .get(bl.kw_kind as usize)
                         .copied()
                         .unwrap_or(0);
-                    if kw_id != 0 {
+                    let already_global = ((global_kw_bits >> (16 + bl.kw_kind as u32)) & 1) != 0;
+                    if kw_id != 0 && !already_global {
                         encode_keyword(&mut dt.stream_bytes, kw_id, true);
                     }
                     encode_builtin_forward_add_draw(
@@ -1868,7 +1883,7 @@ fn emit_sorted_segments(
                         scale,
                         &string_ids,
                     );
-                    if kw_id != 0 {
+                    if kw_id != 0 && !already_global {
                         encode_keyword(&mut dt.stream_bytes, kw_id, false);
                     }
                     // Each ForwardAdd light pass uses a distinct pass/light state (matches `RenderStats.NextDrawLight`).
@@ -1884,6 +1899,8 @@ fn emit_sorted_segments(
                         head.vertices,
                         0,
                     );
+                    // Force the next ForwardBase draw on the same material to count a SetPass change.
+                    seg_prev_pass = i32::MIN + 1;
                 }
             }
 
@@ -2368,19 +2385,41 @@ fn lighting_compatible_for_batch(
     }
 }
 
-/// Computes `RenderSettings.ambientProbe` + spherical lights SH constants for Built-in ForwardBase.
+/// Computes `RenderSettings.ambientProbe` + spherical lights SH constants for Built-in ForwardBase,
+/// matching `ForwardLights.WithSphericalLights` + `SphericalHarmonicsL2.AddDirectionalLight` +
+/// `SphericalHarmonicsL2.ShaderConstants` bit-for-bit.
 fn compute_builtin_spherical_sh(
     store: &BuiltinLightStore,
     renderers: &RendererTable,
     slot: usize,
 ) -> [[f32; 4]; 7] {
+    const SH_C0: f32 = 0.282094806432724;
+    const SH_C1: f32 = 0.48860251903533936;
+    const SH_C2: f32 = 1.0925484895706177;
+    const SH_C2Z: f32 = 0.946174681186676;
+    const SH_C2Z_OFFSET: f32 = -0.3333333432674408;
+    const SH_C2XY: f32 = 0.5462742447853088;
+    // pi * 16 / 17 in single precision (matches `SphericalHarmonicsL2.DirectionalIrradianceScale`).
+    const DIR_IRRADIANCE_SCALE: f32 = 2.9567930698394775;
+    const NORM: [f32; 9] = [
+        0.2820947766304016,
+        -0.3257349729537964,
+        0.3257349729537964,
+        -0.3257349729537964,
+        0.27313709259033203,
+        -0.27313709259033203,
+        0.07884789258241653,
+        -0.27313709259033203,
+        0.13656854629516602,
+    ];
+
     let mut sh = store.ambient_sh;
     let center = [
         renderers.world_cx[slot],
         renderers.world_cy[slot],
         renderers.world_cz[slot],
     ];
-    // Add each spherical light's directional SH L0+L1+L2 contribution matching `SphericalHarmonicsL2.AddDirectionalLight`.
+    let mut coeffs = [[0.0f32; 9]; 3];
     for &(l_idx, share) in &store.spherical_indices {
         let bl = &store.lights[l_idx];
         let (dir, atten) = if bl.prepared.light_type == LIGHT_TYPE_DIRECTIONAL {
@@ -2391,43 +2430,53 @@ fn compute_builtin_spherical_sh(
             let dz = bl.prepared.position[2] - center[2];
             let d2 = dx * dx + dy * dy + dz * dz;
             let len = d2.sqrt();
-            let dir = if len > 1e-6 {
+            let dir = if d2 > 1e-12 {
                 [dx / len, dy / len, dz / len]
             } else {
                 [0.0, 1.0, 0.0]
             };
-            let r2 = (bl.range * bl.range).max(1e-8);
-            let a = 1.0 / (1.0 + 25.0 * (d2 / r2));
+            let d = len / bl.range.max(1e-4);
+            let a = 1.0 / (1.0 + 25.0 * d * d);
             (dir, a)
         };
+        // `ForwardLights.WithSphericalLights` calls `AddDirectionalLight(dir, c * atten, 0.5f)`,
+        // where `scale = intensity * 2f = 1f`.
         let scale = share * atten;
         let col = [
-            bl.color[0] * scale,
-            bl.color[1] * scale,
-            bl.color[2] * scale,
+            bl.color[0] * scale * DIR_IRRADIANCE_SCALE,
+            bl.color[1] * scale * DIR_IRRADIANCE_SCALE,
+            bl.color[2] * scale * DIR_IRRADIANCE_SCALE,
         ];
-        // Unity ShaderConstants layout:
-        // SHAr/g/b = (c1*x, c1*y, c1*z, c0 - c2_z)
-        // SHBr/g/b = (c2*x*y, c2*y*z, c2_z*z*z, c2*z*x)
-        // SHC = (c2_x2y2 * (x*x - y*y) * rgb, 1)
         let (x, y, z) = (dir[0], dir[1], dir[2]);
-        const K0: f32 = 0.25;
-        const K1: f32 = 0.5;
-        const K2: f32 = 0.9375;
-        const K2Z: f32 = 0.3125;
-        const K2XY: f32 = 0.46875;
+        let basis = [
+            SH_C0,
+            -y * SH_C1,
+            z * SH_C1,
+            -x * SH_C1,
+            (x * y) * SH_C2,
+            -(y * z) * SH_C2,
+            (z * z + SH_C2Z_OFFSET) * SH_C2Z,
+            -(x * z) * SH_C2,
+            (x * x - y * y) * SH_C2XY,
+        ];
         for ch in 0..3 {
             let c = col[ch];
-            sh[ch][0] += c * K1 * x;
-            sh[ch][1] += c * K1 * y;
-            sh[ch][2] += c * K1 * z;
-            sh[ch][3] += c * (K0 - K2Z);
-            sh[3 + ch][0] += c * K2 * x * y;
-            sh[3 + ch][1] += c * K2 * y * z;
-            sh[3 + ch][2] += c * (3.0 * K2Z) * z * z;
-            sh[3 + ch][3] += c * K2 * z * x;
-            sh[6][ch] += c * K2XY * (x * x - y * y);
+            for b in 0..9 {
+                coeffs[ch][b] += c * (basis[b] * NORM[b]);
+            }
         }
+    }
+    // Fold accumulated L0/L1/L2 coefficients into Unity's `ShaderConstants` layout (`SHA`, `SHB`, `SHC`).
+    for ch in 0..3 {
+        sh[ch][0] += coeffs[ch][3];
+        sh[ch][1] += coeffs[ch][1];
+        sh[ch][2] += coeffs[ch][2];
+        sh[ch][3] += coeffs[ch][0] - coeffs[ch][6];
+        sh[3 + ch][0] += coeffs[ch][4];
+        sh[3 + ch][1] += coeffs[ch][5];
+        sh[3 + ch][2] += 3.0 * coeffs[ch][6];
+        sh[3 + ch][3] += coeffs[ch][7];
+        sh[6][ch] += coeffs[ch][8];
     }
     sh
 }
@@ -3181,7 +3230,7 @@ fn encode_draw_ex(
                 }
             }
         } else if need_probes {
-            if (sl.flags & SLOT_LIGHT_HAS_SH) != 0 {
+            if builtin_sh.is_none() && (sl.flags & SLOT_LIGHT_HAS_SH) != 0 {
                 for k in 0..7 {
                     if ids.sh[k] != 0 {
                         push_prop_vec4(buf, ids.sh[k], &sl.sh[k]);
@@ -4490,5 +4539,175 @@ mod tests {
 
             crate::world::destroy_hierarchy(header);
         }
+    }
+
+    #[test]
+    fn builtin_spherical_sh_matches_unity_irradiance_and_probe_blending_invalidates_on_move() {
+        // 1. Verify directional spherical harmonic light matches Unity's `SphericalHarmonicsL2`
+        // (16/17 irradiance normalization + L2 zonal `(z^2 - 1/3)` offset).
+        let mut rw = RenderWorld::default();
+        let slot = rw.renderers.add(
+            0,
+            0,
+            1,
+            1,
+            0,
+            -1,
+            0,
+            0,
+            ptr::null_mut(),
+            0,
+            [0.0; 3],
+            [0.5; 3],
+            [0.0; 3],
+            [0.5; 3],
+        );
+        let dir_light = NativeBuiltinLight {
+            tex0: 0,
+            tex_b0: 0,
+            prepared: crate::light_indexing::NativePreparedLight {
+                light_type: LIGHT_TYPE_DIRECTIONAL,
+                culling_mask: -1,
+                ..Default::default()
+            },
+            world_to_light: IDENTITY_MATRIX,
+            color: [1.0, 0.5, 0.25, 1.0],
+            occlusion_selector: [0.0; 4],
+            // Light forward = (0, 0, -1) => direction to light = (0, 0, +1).
+            forward: [0.0, 0.0, -1.0],
+            range: 10.0,
+            render_mode: 0,
+            kw_kind: 2,
+            is_main: 0,
+            _pad0: [0; 2],
+        };
+        let mut store = BuiltinLightStore::default();
+        store.set(0, false, [[0.0; 4]; 7], &[dir_light]);
+        store.spherical_indices.push((0, 1.0));
+        let sh = compute_builtin_spherical_sh(&store, &rw.renderers, slot as usize);
+        // For dir = (0, 0, 1), col = (1, 0.5, 0.25), intensity = 0.5 (scale = 1.0):
+        // c0 = 2.956793 * 0.2820948 * 0.28209478 = 0.23529412 (= 4/17)
+        // c2 = 2.956793 * 0.48860252 * 0.32573497 = 0.47058824 (= 8/17)
+        // c6 = 2.956793 * (2/3 * 0.9461747) * 0.07884789 = 0.14705883 (= 5/34)
+        // SHAr = (0, 0, c2, c0 - c6), SHBr = (0, 0, 3*c6, 0), SHC = (0, 0, 0, 0)
+        assert!(
+            (sh[0][2] - (8.0 / 17.0)).abs() < 1e-5,
+            "SHAr.z={}",
+            sh[0][2]
+        );
+        assert!(
+            (sh[0][3] - ((4.0 / 17.0) - (5.0 / 34.0))).abs() < 1e-5,
+            "SHAr.w={}",
+            sh[0][3]
+        );
+        assert!(
+            (sh[3][2] - (15.0 / 34.0)).abs() < 1e-5,
+            "SHBr.z={}",
+            sh[3][2]
+        );
+        // Control at z = 0 (dir = (1, 0, 0)): SHAr.w MUST be positive (~0.30882353), NOT negative!
+        store.lights[0].forward = [-1.0, 0.0, 0.0];
+        let sh_x = compute_builtin_spherical_sh(&store, &rw.renderers, slot as usize);
+        assert!(
+            (sh_x[0][3] - (21.0 / 68.0)).abs() < 1e-5,
+            "SHAr.w(x)={}",
+            sh_x[0][3]
+        );
+        assert!(
+            (sh_x[3][2] - (-15.0 / 68.0)).abs() < 1e-5,
+            "SHBr.z(x)={}",
+            sh_x[3][2]
+        );
+
+        // 2. Verify `SLOT_LIGHT_USES_PROBE_BLENDING` invalidates cached slot on transform move.
+        unsafe {
+            let header = crate::world::create_root(false, 200, 4);
+            let child = crate::hierarchy::append_node(
+                &mut *header,
+                0,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                1,
+                1,
+                0,
+                201,
+            ) as u32;
+            crate::hierarchy::ensure_world(&mut *header, child, true);
+            let ver0 = *(*header).versions.add(child as usize);
+
+            let mut dt = DrawTable::default();
+            let entry = make_entry(10, 20, 2000, 1, 0, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+            let mut seq = 0i64;
+            let probe_light = NativeSlotLighting {
+                flags: SLOT_LIGHT_USES_PROBE_BLENDING | SLOT_LIGHT_HAS_SH,
+                ..Default::default()
+            };
+            // Slot 0: uses probe blending; Slot 1 (control): static/no probe blending.
+            dt.set_slot(
+                0,
+                1,
+                DRAW_SLOT_NATIVE,
+                header,
+                child,
+                ver0,
+                &[entry],
+                Some(&probe_light),
+                false,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                0.0,
+                0,
+                0,
+                &mut seq,
+            );
+            dt.set_slot(
+                1,
+                1,
+                DRAW_SLOT_NATIVE,
+                header,
+                child,
+                ver0,
+                &[entry],
+                None,
+                false,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                0.0,
+                0,
+                0,
+                &mut seq,
+            );
+            // Stationary: both stay cached.
+            assert!(dt.refresh_slot_transform(0, true));
+            assert!(dt.refresh_slot_transform(1, true));
+
+            // Move node -> version increments: probe-blended slot invalidates (false), control updates in-place (true).
+            *(*header).local_pos.add(child as usize) = [5.0, 0.0, 0.0];
+            crate::hierarchy::mark_subtree_dirty(&mut *header, child, true);
+            assert!(!dt.refresh_slot_transform(0, true));
+            assert!(dt.refresh_slot_transform(1, true));
+            crate::world::destroy_hierarchy(header);
+        }
+
+        // 3. Verify `SortingGroupTable::sync` clears stale `level_ranges` on shrink.
+        let mut sgt = crate::render_world::SortingGroupTable::default();
+        let g = crate::render_world::NativeSortingGroupDesc {
+            instance_id: 1,
+            sorting_layer_value: 2,
+            sorting_order: 3,
+            parent_group_slot: -1,
+            enabled: 1,
+            ..Default::default()
+        };
+        sgt.sync(&[g, g]);
+        sgt.prepare_for_camera([0.0; 3], [0.0, 0.0, 1.0], 0, true);
+        assert_eq!(sgt.level_range(0), (0, 1));
+        sgt.sync(&[g]);
+        assert_eq!(sgt.level_range(0), (0, 0));
     }
 }

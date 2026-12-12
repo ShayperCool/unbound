@@ -488,14 +488,18 @@ namespace UnityEngine
         internal static long SnapshotVersion => s_SnapshotVersion;
 
         /// <summary>Populates a zero-allocation <see cref="NativeSlotLighting"/>'s reflection probe
-        /// fields for <paramref name="renderer"/> using the cached probe blend.</summary>
-        internal static void FillNativeSlotReflection(Renderer renderer, bool srp, ref NativeSlotLighting dst)
+        /// fields for <paramref name="renderer"/> using the cached probe blend. Returns <c>false</c>
+        /// when <paramref name="renderer"/> has an independent <see cref="Renderer.probeAnchor"/>
+        /// that can move without dirtying the renderer's own transform.</summary>
+        internal static bool FillNativeSlotReflection(Renderer renderer, bool srp, ref NativeSlotLighting dst)
         {
-            if (renderer == null || s_Enabled.Count == 0) return;
+            if (renderer == null || s_Enabled.Count == 0) return true;
             var usage = renderer.reflectionProbeUsage;
-            if (usage == ReflectionProbeUsage.Off) return;
+            if (usage == ReflectionProbeUsage.Off) return true;
+            if (renderer.probeAnchor != null) return false;
+            dst.Flags |= RenderWorldNative.SlotLightUsesProbeBlending;
             var cache = EnsureRendererCache(renderer, srp);
-            if (cache == null || !cache.HasBlend) return;
+            if (cache == null || !cache.HasBlend) return true;
             dst.Flags |= RenderWorldNative.SlotLightHasReflection;
             dst.SpecCube0 = cache.Values[0] is Texture t0 ? TextureHandles.Of(t0) : 0UL;
             dst.SpecHdr0 = cache.Values[1] is Vector4 h0 ? h0 : default;
@@ -507,6 +511,7 @@ namespace UnityEngine
             dst.SpecMin1 = cache.Values[7] is Vector4 mn1 ? mn1 : default;
             dst.SpecMax1 = cache.Values[8] is Vector4 mx1 ? mx1 : default;
             dst.SpecPos1 = cache.Values[9] is Vector4 p1 ? p1 : default;
+            return true;
         }
 
         static RendererProbeCache EnsureRendererCache(Renderer renderer, bool srp)

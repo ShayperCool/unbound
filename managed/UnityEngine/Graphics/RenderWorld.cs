@@ -834,6 +834,7 @@ namespace Unbound.Runtime
         internal const uint DrawEntryFlagIsLit = 1u << 5;
 
         internal const uint SortModeBuiltinCamera = 1u << 16;
+        internal const uint SortFlagSkipSort = 1u << 30;
 
         internal const byte PassModeSrpTagged = 0;
         internal const byte PassModeBuiltinForward = 1;

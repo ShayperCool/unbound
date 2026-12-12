@@ -900,7 +900,7 @@ namespace UnityEngine
             if (lightmaps && IsLightmapIndex(renderer.realtimeLightmapIndex))
                 return false;
             var map = lightmaps ? LightmapSettings.Of(renderer.lightmapIndex) : null;
-            if (map != null && map.m_Light != null)
+            if (map != null)
             {
                 bool directional = LightmapSettings.lightmapsMode == LightmapsMode.CombinedDirectional;
                 bool bakedStaticSt = renderer.m_StaticBatchBakedLightmapST
@@ -909,7 +909,7 @@ namespace UnityEngine
                 if (bakedStaticSt) dst.Flags |= RenderWorldNative.SlotLightBakedStaticSt;
                 if (isSrp) dst.Flags |= RenderWorldNative.SlotLightZeroSh;
                 dst.LightmapIndex = renderer.lightmapIndex;
-                dst.LightmapColor = TextureHandles.Of(map.m_Light);
+                dst.LightmapColor = TextureHandles.Of(map.m_Light ?? DefaultTextures.Black);
                 dst.LightmapST = bakedStaticSt ? s_IdentityLightmapSt : renderer.lightmapScaleOffset;
                 dst.LightmapHDR = LightmapSettings.DecodeValues is Vector4 dv ? dv : new Vector4(1f, 1f, 0f, 0f);
                 dst.KeywordBits |= KeywordLightmapOn;
@@ -935,6 +935,10 @@ namespace UnityEngine
             if (renderSet.Positions.Length == 0
                 || (probeUsage != LightProbeUsage.BlendProbes && probeUsage != LightProbeUsage.UseProxyVolume))
                 return true;
+            // A separate probeAnchor transform can move independently of the renderer's own transform.
+            if (renderer.probeAnchor != null)
+                return false;
+            dst.Flags |= RenderWorldNative.SlotLightUsesProbeBlending;
             var position = ProbeInterpolationPosition(renderer);
             bool renderingMeasured = Compat.RenderingMeasured;
             if (renderingMeasured && renderSet.UseAmbientOutsideBounds(position))
