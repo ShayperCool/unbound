@@ -272,6 +272,7 @@ namespace UnityEngine.Tests
             var mesh = skin.DrawGeometry(out var model);
             Assert.Equal(Matrix4x4.identity, model);
             Assert.True(FrameBuilder.ObjectMotion(new FrameBuilder.DrawItem { Renderer = skin, Model = model }, out previous, out moving, out _));
+            mesh.EnsureNativeSkinReadback();
             return mesh;
         }
 
