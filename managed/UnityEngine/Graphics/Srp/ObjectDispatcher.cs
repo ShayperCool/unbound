@@ -630,12 +630,12 @@ namespace Unbound.Runtime
             internal readonly Type Type;
             readonly bool m_IsRenderer;
             readonly bool m_IsLodGroup;
-            readonly Dictionary<Component, int> m_Versions = new Dictionary<Component, int>();
+            readonly Dictionary<Component, int> m_Versions = new Dictionary<Component, int>(ReferenceEqualityComparer.Instance);
             readonly List<Component> m_Changed = new List<Component>();
             readonly List<Transform> m_DirtyTransforms = new List<Transform>();
-            readonly HashSet<Transform> m_DirtyTransformSet = new HashSet<Transform>();
+            readonly HashSet<Transform> m_DirtyTransformSet = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
             readonly List<Component> m_DirtyComponents = new List<Component>();
-            readonly HashSet<Component> m_DirtyComponentSet = new HashSet<Component>();
+            readonly HashSet<Component> m_DirtyComponentSet = new HashSet<Component>(ReferenceEqualityComparer.Instance);
             readonly List<Transform> m_DrainedTransforms = new List<Transform>();
             readonly List<Component> m_DrainedComponents = new List<Component>();
             bool m_Initialized;

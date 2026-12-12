@@ -251,6 +251,10 @@ enum Command {
         /// Run this many Editor frames, then exit (used with `--screenshot`).
         #[arg(long, value_name = "N")]
         frames: Option<u32>,
+        /// Retain decoded scene documents in RAM across Edit/Play transitions for faster Play Mode
+        /// entry and exit (OFF by default to avoid extra RAM usage). Same as `UNBOUND_PLAY_MODE_RAM_CACHE=1`.
+        #[arg(long)]
+        play_mode_ram_cache: bool,
     },
     /// Compile the project's script assemblies.
     Compile {
@@ -662,6 +666,7 @@ fn main() -> anyhow::Result<()> {
             theme,
             screenshot,
             frames,
+            play_mode_ram_cache,
         } => exit_after(commands::edit(
             &project,
             commands::EditArgs {
@@ -688,6 +693,7 @@ fn main() -> anyhow::Result<()> {
                 theme,
                 screenshot,
                 frames,
+                play_mode_ram_cache,
             },
         )),
         Command::Facades { project } => commands::facades(&project),
@@ -836,6 +842,25 @@ mod cli_tests {
             Some(Command::Edit {
                 headless: true,
                 mcp_stdio: true,
+                play_mode_ram_cache: false,
+                ..
+            })
+        ));
+
+        let with_ram_cache = Cli::try_parse_from([
+            "unbound",
+            "edit",
+            "-p",
+            "/tmp/sample",
+            "--headless",
+            "--play-mode-ram-cache",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_ram_cache.command,
+            Some(Command::Edit {
+                headless: true,
+                play_mode_ram_cache: true,
                 ..
             })
         ));

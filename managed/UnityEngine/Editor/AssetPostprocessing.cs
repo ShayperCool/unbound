@@ -54,18 +54,38 @@ namespace UnityEditor
             foreach (var type in postprocessors) ScriptMessages.WarnNotSent(type);
         }
 
-        static IEnumerable<Type> PostprocessorTypes()
+        static int s_PostprocessorTypesGeneration = -1;
+        static int s_PostprocessorTypesAssemblyCount = -1;
+        static List<Type> s_PostprocessorTypes;
+
+        internal static List<Type> CachedPostprocessorTypes()
         {
-            foreach (var assembly in GameDomain.Assemblies())
+            var assemblies = GameDomain.Assemblies();
+            int gen = GameDomain.Generation;
+            int count = assemblies.Count;
+            if (s_PostprocessorTypes != null
+                && s_PostprocessorTypesGeneration == gen
+                && s_PostprocessorTypesAssemblyCount == count)
+            {
+                return s_PostprocessorTypes;
+            }
+            var found = new List<Type>();
+            foreach (var assembly in assemblies)
             {
                 Type[] types;
                 try { types = assembly.GetTypes(); }
                 catch (ReflectionTypeLoadException e) { types = e.Types; }
                 foreach (var type in types)
                     if (type != null && !type.IsAbstract && typeof(AssetPostprocessor).IsAssignableFrom(type) && !type.IsDefined(typeof(Unbound.StubAttribute), false))
-                        yield return type;
+                        found.Add(type);
             }
+            s_PostprocessorTypes = found;
+            s_PostprocessorTypesGeneration = gen;
+            s_PostprocessorTypesAssemblyCount = count;
+            return found;
         }
+
+        static IEnumerable<Type> PostprocessorTypes() => CachedPostprocessorTypes();
 
         static readonly Dictionary<string, List<(int Order, Type Type, MethodInfo Method)>> s_Hooks =
             new Dictionary<string, List<(int, Type, MethodInfo)>>(StringComparer.Ordinal);
@@ -280,6 +300,9 @@ namespace UnityEditor
         {
             foreach (var open in s_Sessions.Keys) s_Preprocessed.Remove(open);
             s_Hooks.Clear();
+            s_PostprocessorTypes = null;
+            s_PostprocessorTypesGeneration = -1;
+            s_PostprocessorTypesAssemblyCount = -1;
             s_Sessions.Clear();
             ForgetOrder();
             if (oldContext != null)
@@ -425,8 +448,13 @@ namespace UnityEditor
             PreprocessStartupNewMetas();
             if (!HasUserOnPreprocessAsset() && Hooks("OnPreprocessModel").Count == 0 && Hooks("OnPreprocessAnimation").Count == 0)
                 return;
-            foreach (var path in AssetDatabase.GetAllAssetPaths())
-                if (AssetDatabase.Kind(path) == "model") EnsurePreprocessed(path, "model");
+            var models = AssetDatabase.GetModelAssetPaths();
+            for (int i = 0; i < models.Count; i++)
+            {
+                var path = models[i];
+                if (!s_Preprocessed.Contains(path))
+                    EnsurePreprocessed(path, "model");
+            }
         }
 
         static void PreprocessStartupNewMetas()

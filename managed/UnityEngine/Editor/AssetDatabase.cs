@@ -239,14 +239,19 @@ namespace UnityEditor
             }
         }
 
+        static long s_AssetChangeGeneration = 1;
+        internal static long AssetChangeGeneration => System.Threading.Volatile.Read(ref s_AssetChangeGeneration);
+
         internal static void Invalidate()
         {
+            System.Threading.Interlocked.Increment(ref s_AssetChangeGeneration);
             s_Entries = null;
             s_UnicodeIconPaths = null;
             s_DependencyHashes.Clear();
             ScriptedImports.InvalidateRegistrationCache();
             ScriptedImporterArtifactCache.ClearSessionMemo();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
+            EditorSession.InvalidatePlayModeRamCache();
         }
 
         /// <summary>For tests: the listing of <paramref name="json"/> until disposed, then the one
@@ -385,6 +390,15 @@ namespace UnityEditor
             || (path.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase) && path.Length > "Packages/".Length && path.IndexOf('/', "Packages/".Length) < 0);
 
         public static string[] GetAllAssetPaths() => Entries.Select(e => e.Path).ToArray();
+
+        internal static List<string> GetModelAssetPaths()
+        {
+            var entries = Entries;
+            var models = new List<string>();
+            for (int i = 0; i < entries.Count; i++)
+                if (entries[i].Kind == "model") models.Add(entries[i].Path);
+            return models;
+        }
 
         /// <summary>What the native side imports an asset as (texture, model, audio, folder, ...).</summary>
         internal static string Kind(string path)

@@ -29,6 +29,7 @@ namespace UnityEditor
         const string InitializeOnLoadMethod = "UnityEditor.InitializeOnLoadMethodAttribute";
         const string InitializeOnEnterPlayMode = "UnityEditor.InitializeOnEnterPlayModeAttribute";
         const string DidReloadScriptsName = "UnityEditor.Callbacks.DidReloadScripts";
+        const string RuntimeInitializeOnLoadName = "UnityEngine.RuntimeInitializeOnLoadMethodAttribute";
         /// <summary>Set by the host for a session it relaunched for a script edit (crates/unbound).</summary>
         const string ScriptReloadVariable = "UNBOUND_SCRIPT_RELOAD";
         static bool? s_ContinuesScriptReload;
@@ -46,7 +47,11 @@ namespace UnityEditor
             internal static DomainCallbackScan Collect()
             {
                 var scan = new DomainCallbackScan();
-                foreach (var assembly in GameDomain.Assemblies())
+                var runtimeByLoadType = new Dictionary<RuntimeInitializeLoadType, List<MethodInfo>>();
+                var assemblies = GameDomain.Assemblies();
+                int gen = GameDomain.Generation;
+                int count = assemblies.Count;
+                foreach (var assembly in assemblies)
                 {
                     List<Type> initTypes = null;
                     foreach (var type in TypesOf(assembly))
@@ -56,7 +61,7 @@ namespace UnityEditor
                         foreach (var method in StaticMethods(type))
                         {
                             if (method.ContainsGenericParameters) continue;
-                            bool hasLoadMethod = false, hasEnterPlay = false, hasDidReload = false;
+                            bool hasLoadMethod = false, hasEnterPlay = false, hasDidReload = false, hasRuntimeInit = false;
                             try
                             {
                                 foreach (var data in method.CustomAttributes)
@@ -65,6 +70,7 @@ namespace UnityEditor
                                     if (attrName == InitializeOnLoadMethod) hasLoadMethod = true;
                                     else if (attrName == InitializeOnEnterPlayMode) hasEnterPlay = true;
                                     else if (attrName == DidReloadScriptsName) hasDidReload = true;
+                                    else if (attrName == RuntimeInitializeOnLoadName) hasRuntimeInit = true;
                                 }
                             }
                             catch (Exception)
@@ -75,11 +81,26 @@ namespace UnityEditor
                             if (hasEnterPlay) scan.EnterPlayModeMethods.Add(method);
                             if (hasDidReload && TryGetAttribute(method, out DidReloadScripts attribute))
                                 scan.DidReloadScripts.Add(new OrderedMethod(attribute.callbackOrder, method));
+                            if (hasRuntimeInit && method.GetParameters().Length == 0)
+                            {
+                                try
+                                {
+                                    var rtAttr = method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>();
+                                    if (rtAttr != null)
+                                    {
+                                        if (!runtimeByLoadType.TryGetValue(rtAttr.loadType, out var list))
+                                            runtimeByLoadType[rtAttr.loadType] = list = new List<MethodInfo>();
+                                        list.Add(method);
+                                    }
+                                }
+                                catch (Exception) { }
+                            }
                         }
                     }
                     if (initTypes != null) scan.InitializeOnLoadByAssembly[assembly] = initTypes;
                 }
                 scan.DidReloadScripts.Sort(CompareOrder);
+                RuntimeInitializers.SeedFromDomainScan(gen, count, runtimeByLoadType);
                 return scan;
             }
         }
@@ -241,8 +262,29 @@ namespace UnityEditor
             }
         }
 
+        static DomainCallbackScan s_CachedScan;
+        static int s_CachedScanGeneration = -1;
+        static int s_CachedScanAssemblyCount = -1;
+
+        static DomainCallbackScan GetOrCollectScan()
+        {
+            var assemblies = GameDomain.Assemblies();
+            int gen = GameDomain.Generation;
+            int count = assemblies.Count;
+            if (s_CachedScan != null && s_CachedScanGeneration == gen && s_CachedScanAssemblyCount == count)
+                return s_CachedScan;
+            var scan = DomainCallbackScan.Collect();
+            s_CachedScan = scan;
+            s_CachedScanGeneration = gen;
+            s_CachedScanAssemblyCount = count;
+            return scan;
+        }
+
         internal static void ClearDomainCaches()
         {
+            s_CachedScan = null;
+            s_CachedScanGeneration = -1;
+            s_CachedScanAssemblyCount = -1;
             s_SceneProcessors = null;
             s_Deferred.Clear();
             s_DeferredImported.Clear();
@@ -257,29 +299,40 @@ namespace UnityEditor
         /// <paramref name="startScene"/> (entering Play mode with the scene kept): the start scene,
         /// which Unbound's one domain load for the Editor's start and its reload for Play mode
         /// opens in Edit mode before ExitingEditMode (EditorSession.OpenStartSceneInEditMode).
-        internal static void LoadEditorDomain(bool enteringPlayMode = false, SceneData startScene = null) =>
-            LoadEditorDomain(enteringPlayMode, startScene, out _);
+        internal static void LoadEditorDomain(bool enteringPlayMode = false, SceneData startScene = null, bool alreadyLeftEditMode = false) =>
+            LoadEditorDomain(enteringPlayMode, startScene, alreadyLeftEditMode, out _);
 
-        static void LoadEditorDomain(bool enteringPlayMode, SceneData startScene, out bool enteredPlayMode)
+        static void LoadEditorDomain(bool enteringPlayMode, SceneData startScene, out bool enteredPlayMode) =>
+            LoadEditorDomain(enteringPlayMode, startScene, alreadyLeftEditMode: false, out enteredPlayMode);
+
+        static void LoadEditorDomain(bool enteringPlayMode, SceneData startScene, bool alreadyLeftEditMode, out bool enteredPlayMode)
         {
+            long tAll = EditorSession.PlayPerfNow();
             enteredPlayMode = enteringPlayMode;
             // A new domain orders its OnPostprocessAllAssets callbacks anew, as Unity's does.
             AssetPostprocessing.ForgetOrder();
             // The project's ScriptedImporters pick their files by extension; the first load writes
             // the `.meta` files that name another one, as the Editor's import as the project opens.
+            long t0 = EditorSession.PlayPerfNow();
             Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
             s_ExtensionsRegistered = true;
+            double msRegExt = EditorSession.PlayPerfMs(t0);
             MainView.Open();
-            var scan = DomainCallbackScan.Collect();
+            t0 = EditorSession.PlayPerfNow();
+            var scan = GetOrCollectScan();
+            double msScan = EditorSession.PlayPerfMs(t0);
             DomainLoading = true;
             string preProblem = null;
             UnityEditor.SceneManagement.EditorSceneManager.PreparedSceneSetup[] preparedInitial = null;
             bool preRefused = false;
+            double msInitOnLoad = 0, msEnterPlay = 0, msInitMethods = 0;
             try
             {
                 PlayModeDomainLoading = enteringPlayMode;
+                t0 = EditorSession.PlayPerfNow();
                 RunInitializeOnLoad(scan);
-                if (enteringPlayMode && !EditorSession.KeepsScenesForPlay
+                msInitOnLoad = EditorSession.PlayPerfMs(t0);
+                if (enteringPlayMode && !alreadyLeftEditMode && !EditorSession.KeepsScenesForPlay
                     && !EditorSession.CanStartDirectPlayFromEditMode(out preProblem, out preparedInitial))
                 {
                     preRefused = true;
@@ -287,8 +340,12 @@ namespace UnityEditor
                     PlayModeDomainLoading = false;
                     EditorSession.EndEnteringPlayMode(entered: false);
                 }
+                t0 = EditorSession.PlayPerfNow();
                 if (enteringPlayMode && !preRefused) InvokeEnterPlayModeMethods(scan.EnterPlayModeMethods);
+                msEnterPlay = EditorSession.PlayPerfMs(t0);
+                t0 = EditorSession.PlayPerfNow();
                 foreach (var method in scan.InitializeOnLoadMethods) Invoke(method);
+                msInitMethods = EditorSession.PlayPerfMs(t0);
             }
             catch
             {
@@ -298,7 +355,7 @@ namespace UnityEditor
             finally { PlayModeDomainLoading = false; }
             // The Editor sends it before the domain reloads, in Edit mode, then beforeAssemblyReload when
             // entering Play mode reloads the domain (tests/projects/compileevents start.load).
-            if (enteringPlayMode)
+            if (enteringPlayMode && !alreadyLeftEditMode)
             {
                 // The Editor sends these before its reload, outside the domain load: their imports
                 // run at once.
@@ -329,6 +386,7 @@ namespace UnityEditor
                     EditorSession.EndEditModeStart(startScene, preparedInitial);
                 }
             }
+            t0 = EditorSession.PlayPerfNow();
             try
             {
                 PlayModeDomainLoading = enteredPlayMode;
@@ -340,24 +398,32 @@ namespace UnityEditor
                 PlayModeDomainLoading = false;
                 DomainLoading = false;
             }
+            double msDidReload = EditorSession.PlayPerfMs(t0);
             // Every load of the editor domain ends with afterAssemblyReload, after its load callbacks,
             // [DidReloadScripts] included (and so after Play mode entry's ExitingEditMode, which the
             // Editor sends before the reload): the Editor's start, its Play mode entry, and a session
             // an edit restarted (matches the Unity 6000.0.71f1 Editor, tests/projects/compileevents
             // start.load and round*.order).
+            t0 = EditorSession.PlayPerfNow();
             UnityEditor.AssemblyReloadEvents.RaiseAfter();
+            double msRaiseAfter = EditorSession.PlayPerfMs(t0);
             // The import of the opened project runs the models' preprocessors (scenes expand models
             // natively), then every domain load calls OnPostprocessAllAssets (didDomainReload),
             // before the runtime initializers (tests/projects/assetpostprocessors timeline).
+            t0 = EditorSession.PlayPerfNow();
             AssetPostprocessing.PrepareImports();
+            double msPrepImports = EditorSession.PlayPerfMs(t0);
             // Imports asked for while the domain loaded run now, after afterAssemblyReload, and
             // the domain load's OnPostprocessAllAssets lists the assets they imported (matches the
             // Unity 6000.0.71f1 Editor, tests/projects/initializeorder game.sequence).
+            t0 = EditorSession.PlayPerfNow();
             var deferred = RunDeferredImports();
+            double msDeferred = EditorSession.PlayPerfMs(t0);
             // The session's start: its domain load postprocesses what the project's import found
             // (every asset at a project's first open). Entering Play mode, this is the Editor's
             // start in Edit mode before Play mode, whose reload lists nothing of it (matches the
             // Unity 6000.0.71f1 Editor, tests/projects/firstimport).
+            t0 = EditorSession.PlayPerfNow();
             var start = ProjectImports.TakeStart();
             // The textures the import found give their sprites their IDs (written into their
             // .meta) before anything postprocesses them.
@@ -370,6 +436,8 @@ namespace UnityEditor
                 EditorSession.AsEditMode(() => ProjectOpened(start, null));
                 AssetPostprocessing.DomainLoaded(deferred);
             }
+            double msDomainLoaded = EditorSession.PlayPerfMs(t0);
+            EditorSession.PlayPerfLog($"LoadEditorDomain total={EditorSession.PlayPerfMs(tAll):F1}ms regExt={msRegExt:F1}ms scan={msScan:F1}ms initOnLoad={msInitOnLoad:F1}ms enterPlay={msEnterPlay:F1}ms initMethods={msInitMethods:F1}ms didReload={msDidReload:F1}ms raiseAfter={msRaiseAfter:F1}ms prepImports={msPrepImports:F1}ms deferred={msDeferred:F1}ms domainLoaded={msDomainLoaded:F1}ms");
         }
 
         /// <summary>The start's OnPostprocessAllAssets; after a project's first open the Editor writes
@@ -524,7 +592,7 @@ namespace UnityEditor
 
         /// <summary>[InitializeOnEnterPlayMode] methods, as Play mode is entered.</summary>
         internal static void EnterPlayModeMethods() =>
-            ForEachStaticMethod(InitializeOnEnterPlayMode, InvokeEnterPlayModeMethod);
+            InvokeEnterPlayModeMethods(GetOrCollectScan().EnterPlayModeMethods);
 
         static void InvokeEnterPlayModeMethods(List<MethodInfo> methods)
         {

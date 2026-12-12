@@ -34,13 +34,11 @@ namespace Unbound.Runtime
                 }
             }
             foreach (var type in first) Consider(type);
-            foreach (var assembly in GameDomain.Assemblies())
+            var postprocessors = AssetPostprocessing.CachedPostprocessorTypes();
+            for (int i = 0; i < postprocessors.Count; i++)
             {
-                Type[] types;
-                try { types = assembly.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = Array.FindAll(e.Types, t => t != null); }
-                foreach (var type in types)
-                    if (Array.IndexOf(first, type) < 0) Consider(type);
+                var type = postprocessors[i];
+                if (Array.IndexOf(first, type) < 0) Consider(type);
             }
             found.Sort((a, b) => a.Item1 != b.Item1 ? a.Item1.CompareTo(b.Item1) : ByClassName(a.Item2, b.Item2));
             return found;

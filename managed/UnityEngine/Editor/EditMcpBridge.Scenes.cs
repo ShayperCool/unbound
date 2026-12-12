@@ -201,7 +201,11 @@ namespace Unbound.Runtime
                 ? NewSceneMode.Additive
                 : NewSceneMode.Single;
 
-            if (mode == NewSceneMode.Single) EditModeView.CancelInteraction();
+            if (mode == NewSceneMode.Single)
+            {
+                EditModeView.CancelInteraction();
+                EditorSession.ClearPlayModeRamCache();
+            }
             var scene = EditorSceneManager.NewScene(setup, mode);
             if (mode == NewSceneMode.Single) EditorSession.BumpSessionGeneration();
             return SceneInfoJson(scene);
@@ -218,7 +222,11 @@ namespace Unbound.Runtime
                 "additivewithoutloading" => OpenSceneMode.AdditiveWithoutLoading,
                 _ => OpenSceneMode.Single,
             };
-            if (mode == OpenSceneMode.Single) EditModeView.CancelInteraction();
+            if (mode == OpenSceneMode.Single)
+            {
+                EditModeView.CancelInteraction();
+                EditorSession.ClearPlayModeRamCache();
+            }
             var scene = EditorSceneManager.OpenScene(path, mode);
             if (!scene.IsValid())
                 throw new McpError("not_found", $"Failed to open scene '{path}'.");

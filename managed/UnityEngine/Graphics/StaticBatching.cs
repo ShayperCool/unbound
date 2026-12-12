@@ -22,6 +22,7 @@ namespace UnityEngine
         static int s_LastSceneRendererCount = -1;
         static int s_LastSceneEpoch = -1;
         static readonly List<GameObject> s_SceneCandidates = new List<GameObject>();
+        static readonly List<Mesh> s_SceneCombinedMeshes = new List<Mesh>();
 
         public StaticBatchingUtility() { }
 
@@ -39,12 +40,23 @@ namespace UnityEngine
             CombineInternal(gos, staticBatchRoot, requireReadable: true);
         }
 
-        /// <summary>Resets cached scene-static scan state on domain/test reset.</summary>
+        /// <summary>Resets cached scene-static scan state on domain/test reset and destroys
+        /// runtime combined meshes created by automatic Play-mode scene batching.</summary>
         internal static void ResetDomainState()
         {
             s_LastSceneRendererCount = -1;
             s_LastSceneEpoch = -1;
             s_SceneCandidates.Clear();
+            if (s_SceneCombinedMeshes.Count > 0)
+            {
+                for (int i = 0; i < s_SceneCombinedMeshes.Count; i++)
+                {
+                    var mesh = s_SceneCombinedMeshes[i];
+                    if (mesh != null && !mesh.m_Destroyed)
+                        Object.DestroyImmediate(mesh);
+                }
+                s_SceneCombinedMeshes.Clear();
+            }
         }
 
         /// <summary>Automatically static-batches newly registered scene <c>BatchingStatic</c>
@@ -88,7 +100,10 @@ namespace UnityEngine
             }
             var arr = s_SceneCandidates.ToArray();
             s_SceneCandidates.Clear();
+            long t0 = EditorSession.PlayPerfNow();
             CombineInternal(arr, staticBatchRoot: null, requireReadable: false);
+            if (EditorSession.PlayPerfEnabled)
+                EditorSession.PlayPerfLog($"StaticBatching combined={arr.Length} meshes={s_SceneCombinedMeshes.Count} ms={EditorSession.PlayPerfMs(t0):F1}ms");
         }
 
         struct Candidate
@@ -237,6 +252,7 @@ namespace UnityEngine
             }
 
             var combined = new Mesh { name = combinedName };
+            if (root == null) s_SceneCombinedMeshes.Add(combined);
             combined.indexFormat = totalVertices > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
             combined.m_SubMeshes.Clear();
 

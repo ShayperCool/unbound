@@ -1169,6 +1169,15 @@ namespace Unbound.Runtime
             try
             {
                 var documents = ReadDocuments(scene);
+                if (EditorSession.InteractiveEditMode
+                    && EditorSession.PlayModeRamCacheEnabled
+                    && !string.IsNullOrEmpty(key)
+                    && !key.StartsWith("bundle:", StringComparison.Ordinal)
+                    && !key.StartsWith("meta:", StringComparison.Ordinal)
+                    && !key.StartsWith("raw:", StringComparison.Ordinal))
+                {
+                    EditorSession.SeedPlayModeRamCache(key, documents);
+                }
                 LoadPrepared(scene, documents, beforeAwake, onBuilt: () =>
                 {
                     if (inScope)
@@ -1206,7 +1215,10 @@ namespace Unbound.Runtime
             ActivateRoots(file.Roots, beforeAwake);
             // Capture the post-activation Edit-mode state so [ExecuteAlways]/[ExecuteInEditMode]
             // scripts that initialize fields in Awake/OnEnable on open do not look like user edits.
-            if (!Application.IsPlayingRuntime && Compat.SceneFileInstanceIdsMeasured)
+            // Interactive Edit sessions track dirty state via Undo/Scene.IsDirty and snapshot via
+            // EditorSession.CaptureOpenScenesSnapshot instead of CanReloadFromFile, so skip the
+            // full-scene reflection/SHA-256 hash there.
+            if (!Application.IsPlayingRuntime && !EditorSession.InteractiveEditMode && Compat.SceneFileInstanceIdsMeasured)
             {
                 RenderSettings.RefreshBaseline(scene);
                 scene.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(scene);
@@ -3702,46 +3714,50 @@ namespace Unbound.Runtime
             o.IsPersistentAsset = false;
         }
 
+        static void EvictFileObjectsForDomainReload(LoadedFile file)
+        {
+            if (file == null) return;
+            // Clear dirtiness and mark every evicted object destroyed before running
+            // OnEngineDestroy/ObjectDispatch so component teardown (e.g. Canvas.OnEngineDestroy)
+            // matches Object.MarkDestroyed's invariant and never sends callbacks into prefabs.
+            foreach (var obj in file.Objects.Values)
+            {
+                if (obj is null) continue;
+                UnityEditor.EditorUtility.ClearDirty(obj);
+                obj.m_Destroyed = true;
+            }
+            bool separateMain = file.MainObject is not null && !file.Objects.ContainsValue(file.MainObject);
+            if (separateMain)
+            {
+                UnityEditor.EditorUtility.ClearDirty(file.MainObject);
+                file.MainObject.m_Destroyed = true;
+            }
+            foreach (var obj in file.Objects.Values)
+            {
+                if (obj is null) continue;
+                if (obj is Shader evictedShader) Shader.Unregister(evictedShader);
+                if (obj is GameObject evictedGo) SceneRegistry.RemoveRoot(evictedGo);
+                ObjectDispatch.Destroyed(obj);
+                if (obj is Component comp) comp.OnEngineDestroy();
+                ObjectRegistry.Unregister(obj);
+            }
+            if (separateMain)
+            {
+                if (file.MainObject is Shader evictedMainShader) Shader.Unregister(evictedMainShader);
+                if (file.MainObject is GameObject evictedMainGo) SceneRegistry.RemoveRoot(evictedMainGo);
+                ObjectDispatch.Destroyed(file.MainObject);
+                if (file.MainObject is Component mainComp) mainComp.OnEngineDestroy();
+                ObjectRegistry.Unregister(file.MainObject);
+            }
+        }
+
         /// <summary>Forgets one file across a domain reload without marking it imported in this
         /// session, preserving stable asset instance IDs and unregistering its old-domain objects.</summary>
         internal static void EvictForDomainReload(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return;
-            if (s_Files.TryGetValue(guid, out var file) && file != null)
-            {
-                // Clear dirtiness and mark every evicted object destroyed before running
-                // OnEngineDestroy/ObjectDispatch so component teardown (e.g. Canvas.OnEngineDestroy)
-                // matches Object.MarkDestroyed's invariant and never sends callbacks into prefabs.
-                foreach (var obj in file.Objects.Values)
-                {
-                    if (obj is null) continue;
-                    UnityEditor.EditorUtility.ClearDirty(obj);
-                    obj.m_Destroyed = true;
-                }
-                bool separateMain = file.MainObject is not null && !file.Objects.ContainsValue(file.MainObject);
-                if (separateMain)
-                {
-                    UnityEditor.EditorUtility.ClearDirty(file.MainObject);
-                    file.MainObject.m_Destroyed = true;
-                }
-                foreach (var obj in file.Objects.Values)
-                {
-                    if (obj is null) continue;
-                    if (obj is Shader evictedShader) Shader.Unregister(evictedShader);
-                    if (obj is GameObject evictedGo) SceneRegistry.RemoveRoot(evictedGo);
-                    ObjectDispatch.Destroyed(obj);
-                    if (obj is Component comp) comp.OnEngineDestroy();
-                    ObjectRegistry.Unregister(obj);
-                }
-                if (separateMain)
-                {
-                    if (file.MainObject is Shader evictedMainShader) Shader.Unregister(evictedMainShader);
-                    if (file.MainObject is GameObject evictedMainGo) SceneRegistry.RemoveRoot(evictedMainGo);
-                    ObjectDispatch.Destroyed(file.MainObject);
-                    if (file.MainObject is Component mainComp) mainComp.OnEngineDestroy();
-                    ObjectRegistry.Unregister(file.MainObject);
-                }
-            }
+            if (s_Files.TryGetValue(guid, out var file))
+                EvictFileObjectsForDomainReload(file);
             if (s_Files.Remove(guid))
             {
                 var keys = new List<(string, long)>();
@@ -3750,12 +3766,34 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Batch-evicts a set of GUIDs across a domain reload in a single O(N) pass over
+        /// <c>s_Objects</c> instead of an O(M*N) scan per evicted file.</summary>
+        internal static void EvictForDomainReloadBatch(HashSet<string> guids)
+        {
+            if (guids == null || guids.Count == 0) return;
+            bool removedAny = false;
+            foreach (var guid in guids)
+            {
+                if (string.IsNullOrEmpty(guid)) continue;
+                if (s_Files.TryGetValue(guid, out var file))
+                    EvictFileObjectsForDomainReload(file);
+                if (s_Files.Remove(guid))
+                    removedAny = true;
+            }
+            if (!removedAny || s_Objects.Count == 0) return;
+            var keys = new List<(string, long)>();
+            foreach (var key in s_Objects.Keys)
+                if (guids.Contains(key.Item1)) keys.Add(key);
+            for (int i = 0; i < keys.Count; i++) s_Objects.Remove(keys[i]);
+        }
+
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);
         /// that load is an import of this session. When <paramref name="invalidateArtifactCache"/>
         /// is true (explicit reimports, overwrites, deletions), also clears any persisted scripted
         /// or compiled-VFX artifact cache entry so the next load re-executes the importer.</summary>
         internal static void Invalidate(string guid, bool invalidateArtifactCache = true)
         {
+            EditorSession.InvalidatePlayModeRamCache();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
             UnityEditor.MonoScript.ResetMetaIconCache(guid);
             ImportedInSession(guid);

@@ -520,6 +520,8 @@ namespace Unbound.Runtime
             {
                 AnimationSystem.EndPlayModeEntry();
                 s_EnteredPlayMode = true;
+                if (EditorSession.PlayPerfEnabled)
+                    EditorSession.PlayPerfLog($"FirstPlayFrameDone frame={Time.frameCount}");
             }
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
@@ -610,6 +612,21 @@ namespace Unbound.Runtime
                 {
                     SceneManagerInternal.LoadPath(firstScene);
                     EditorSession.NoteSingleSceneOpened();
+                    if (EditorSession.InteractiveEditMode)
+                    {
+                        // Clear any dirtiness recorded by [ExecuteAlways] Awake/OnEnable during
+                        // initial Edit-mode scene open so unmodified scenes start clean (matching
+                        // EditorSession.RestoreOpenScenesSnapshot).
+                        UnityEditor.Undo.FlushDirtiness();
+                        foreach (var scene in SceneRegistry.Loaded)
+                        {
+                            if (scene != null && !SceneRegistry.IsDontDestroyOnLoad(scene))
+                            {
+                                scene.IsDirty = false;
+                                scene.DirtyID = 0;
+                            }
+                        }
+                    }
                 }
                 catch (Exception e) { Debug.LogException(e); }
             }
@@ -1388,10 +1405,37 @@ namespace Unbound.Runtime
     {
         internal static Action<RuntimeInitializeLoadType> BeforeRunForTests;
 
-        internal static void Run(RuntimeInitializeLoadType loadType)
+        const string RuntimeInitAttrFullName = "UnityEngine.RuntimeInitializeOnLoadMethodAttribute";
+
+        static int s_CachedGeneration = -1;
+        static int s_CachedAssemblyCount = -1;
+        static Dictionary<RuntimeInitializeLoadType, List<MethodInfo>> s_ByLoadType;
+
+        internal static void SeedFromDomainScan(int generation, int assemblyCount,
+            Dictionary<RuntimeInitializeLoadType, List<MethodInfo>> byLoadType)
         {
-            BeforeRunForTests?.Invoke(loadType);
-            foreach (var assembly in GameDomain.Assemblies())
+            s_ByLoadType = byLoadType;
+            s_CachedGeneration = generation;
+            s_CachedAssemblyCount = assemblyCount;
+        }
+
+        internal static void ClearDomainCaches()
+        {
+            s_CachedGeneration = -1;
+            s_CachedAssemblyCount = -1;
+            s_ByLoadType = null;
+        }
+
+        static Dictionary<RuntimeInitializeLoadType, List<MethodInfo>> GetOrCollect()
+        {
+            var assemblies = GameDomain.Assemblies();
+            int gen = GameDomain.Generation;
+            int count = assemblies.Count;
+            if (s_ByLoadType != null && s_CachedGeneration == gen && s_CachedAssemblyCount == count)
+                return s_ByLoadType;
+
+            var byLoadType = new Dictionary<RuntimeInitializeLoadType, List<MethodInfo>>();
+            foreach (var assembly in assemblies)
             {
                 var types = GameDomain.SafeTypes(assembly);
                 foreach (var type in types)
@@ -1407,24 +1451,60 @@ namespace Unbound.Runtime
                     }
                     foreach (var method in methods)
                     {
+                        if (method.ContainsGenericParameters) continue;
+                        bool hasAttr = false;
+                        try
+                        {
+                            foreach (var data in method.CustomAttributes)
+                            {
+                                if (data.AttributeType.FullName == RuntimeInitAttrFullName)
+                                {
+                                    hasAttr = true;
+                                    break;
+                                }
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            continue;
+                        }
+                        if (!hasAttr) continue;
                         RuntimeInitializeOnLoadMethodAttribute attribute;
                         try { attribute = method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>(); }
                         catch (Exception) { continue; }
-                        if (attribute == null || attribute.loadType != loadType) continue;
-                        if (method.GetParameters().Length != 0 || method.ContainsGenericParameters) continue;
-                        try
-                        {
-                            method.Invoke(null, null);
-                        }
-                        catch (TargetInvocationException e)
-                        {
-                            Debug.LogException(e.InnerException ?? e);
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogException(e);
-                        }
+                        if (attribute == null) continue;
+                        if (method.GetParameters().Length != 0) continue;
+                        if (!byLoadType.TryGetValue(attribute.loadType, out var list))
+                            byLoadType[attribute.loadType] = list = new List<MethodInfo>();
+                        list.Add(method);
                     }
+                }
+            }
+            s_ByLoadType = byLoadType;
+            s_CachedGeneration = gen;
+            s_CachedAssemblyCount = count;
+            return byLoadType;
+        }
+
+        internal static void Run(RuntimeInitializeLoadType loadType)
+        {
+            BeforeRunForTests?.Invoke(loadType);
+            var byLoadType = GetOrCollect();
+            if (!byLoadType.TryGetValue(loadType, out var methods)) return;
+            for (int i = 0; i < methods.Count; i++)
+            {
+                var method = methods[i];
+                try
+                {
+                    method.Invoke(null, null);
+                }
+                catch (TargetInvocationException e)
+                {
+                    Debug.LogException(e.InnerException ?? e);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
                 }
             }
         }

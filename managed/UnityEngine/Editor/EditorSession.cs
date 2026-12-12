@@ -50,12 +50,191 @@ namespace Unbound.Runtime
             internal int DirtyID;
             internal bool IsActive;
             internal string SnapshotFile;
+            internal bool IsProjectFile;
         }
 
         internal sealed class EditSceneSnapshotSet
         {
             internal string Directory;
             internal List<EditSceneSnapshotEntry> Entries = new List<EditSceneSnapshotEntry>();
+        }
+
+        internal static readonly bool PlayPerfEnabled =
+            string.Equals(Environment.GetEnvironmentVariable("UNBOUND_PLAY_MODE_PROFILE"), "1", StringComparison.Ordinal);
+
+        internal static long PlayPerfNow() => PlayPerfEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+
+        internal static double PlayPerfMs(long startTicks) =>
+            PlayPerfEnabled && startTicks != 0
+                ? (System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency
+                : 0.0;
+
+        internal static void PlayPerfLog(string message)
+        {
+            if (PlayPerfEnabled)
+                Console.Error.WriteLine($"[PlayPerf] {message}");
+        }
+
+        static bool s_PlayModeRamCacheEnabled;
+
+        /// <summary>Opt-in in-memory cache of immutable decoded <see cref="YDocument"/> lists for
+        /// clean project scenes across interactive Edit/Play transitions. OFF by default to avoid
+        /// retaining extra RAM; turning it off immediately releases all cached entries.</summary>
+        internal static bool PlayModeRamCacheEnabled
+        {
+            get => s_PlayModeRamCacheEnabled;
+            set
+            {
+                s_PlayModeRamCacheEnabled = value;
+                if (!value) ClearPlayModeRamCache();
+            }
+        }
+
+        const int MaxPlayModeRamCacheScenes = 8;
+
+        sealed class CachedSceneDocs
+        {
+            internal long FileLength;
+            internal long LastWriteTicksUtc;
+            internal string AssembliesHash;
+            internal long AssetChangeGeneration;
+            internal List<YDocument> Documents;
+            internal long LastUsedOrder;
+        }
+
+        static readonly Dictionary<string, CachedSceneDocs> s_PlayModeDocRamCache =
+            new Dictionary<string, CachedSceneDocs>(StringComparer.Ordinal);
+        static long s_PlayModeRamCacheClock;
+
+        internal static int PlayModeRamCacheCount => s_PlayModeDocRamCache.Count;
+
+        internal static void ClearPlayModeRamCache()
+        {
+            if (s_PlayModeDocRamCache.Count > 0)
+                s_PlayModeDocRamCache.Clear();
+        }
+
+        internal static void InvalidatePlayModeRamCache() => ClearPlayModeRamCache();
+
+        static string CanonicalSceneCacheKey(string pathOrRelative)
+        {
+            if (string.IsNullOrEmpty(pathOrRelative)) return null;
+            string resolved = pathOrRelative;
+            if (!Path.IsPathRooted(resolved))
+            {
+                string root = !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath)
+                    ? ProjectInfo.ProjectRootPath
+                    : ProjectInfo.ProjectPath;
+                if (string.IsNullOrEmpty(root)) return null;
+                resolved = Path.Combine(root, resolved.Replace('/', Path.DirectorySeparatorChar));
+            }
+            try
+            {
+                string full = Path.GetFullPath(resolved);
+                // Map project-view symlinked paths (`<UnboundDir>/View/Assets/...`) onto the
+                // canonical `<ProjectRoot>/Assets/...` path so BootEditMode and Play snapshots
+                // share one cache key.
+                if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+                    && !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath))
+                {
+                    string viewRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(ProjectInfo.ProjectPath))
+                        + Path.DirectorySeparatorChar;
+                    string realRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(ProjectInfo.ProjectRootPath))
+                        + Path.DirectorySeparatorChar;
+                    if (!string.Equals(viewRoot, realRoot, StringComparison.Ordinal)
+                        && full.StartsWith(viewRoot, StringComparison.Ordinal))
+                    {
+                        string mapped = realRoot + full.Substring(viewRoot.Length);
+                        if (File.Exists(mapped)) return mapped;
+                    }
+                }
+                return full;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        static bool TryStatSceneFile(string fullPath, out long length, out long lastWriteTicksUtc)
+        {
+            length = 0;
+            lastWriteTicksUtc = 0;
+            if (string.IsNullOrEmpty(fullPath)) return false;
+            try
+            {
+                var info = new FileInfo(fullPath);
+                if (!info.Exists) return false;
+                length = info.Length;
+                lastWriteTicksUtc = info.LastWriteTimeUtc.Ticks;
+                return true;
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        internal static void SeedPlayModeRamCache(string scenePathOrFile, List<YDocument> documents)
+        {
+            if (!s_PlayModeRamCacheEnabled || documents == null || string.IsNullOrEmpty(scenePathOrFile))
+                return;
+            string key = CanonicalSceneCacheKey(scenePathOrFile);
+            if (key == null || !TryStatSceneFile(key, out long len, out long ticks))
+                return;
+            if (s_PlayModeDocRamCache.Count >= MaxPlayModeRamCacheScenes && !s_PlayModeDocRamCache.ContainsKey(key))
+            {
+                string oldestKey = null;
+                long oldestOrder = long.MaxValue;
+                foreach (var kv in s_PlayModeDocRamCache)
+                {
+                    if (kv.Value.LastUsedOrder < oldestOrder)
+                    {
+                        oldestOrder = kv.Value.LastUsedOrder;
+                        oldestKey = kv.Key;
+                    }
+                }
+                if (oldestKey != null) s_PlayModeDocRamCache.Remove(oldestKey);
+            }
+            s_PlayModeDocRamCache[key] = new CachedSceneDocs
+            {
+                FileLength = len,
+                LastWriteTicksUtc = ticks,
+                AssembliesHash = GameDomain.AllAssembliesContentHash ?? "",
+                AssetChangeGeneration = AssetDatabase.AssetChangeGeneration,
+                Documents = documents,
+                LastUsedOrder = ++s_PlayModeRamCacheClock,
+            };
+        }
+
+        static List<YDocument> LoadSnapshotDocuments(string snapshotFile, bool isProjectFile)
+        {
+            if (s_PlayModeRamCacheEnabled && isProjectFile && !string.IsNullOrEmpty(snapshotFile))
+            {
+                string key = CanonicalSceneCacheKey(snapshotFile);
+                if (key != null && TryStatSceneFile(key, out long len, out long ticks))
+                {
+                    string asmHash = GameDomain.AllAssembliesContentHash ?? "";
+                    long assetGen = AssetDatabase.AssetChangeGeneration;
+                    if (s_PlayModeDocRamCache.TryGetValue(key, out var cached)
+                        && cached.FileLength == len
+                        && cached.LastWriteTicksUtc == ticks
+                        && string.Equals(cached.AssembliesHash, asmHash, StringComparison.Ordinal)
+                        && cached.AssetChangeGeneration == assetGen)
+                    {
+                        cached.LastUsedOrder = ++s_PlayModeRamCacheClock;
+                        return cached.Documents;
+                    }
+                    List<YDocument> loaded = Native.IsReady
+                        ? Native.LoadDocuments(snapshotFile)
+                        : EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(snapshotFile));
+                    SeedPlayModeRamCache(key, loaded);
+                    return loaded;
+                }
+            }
+            return Native.IsReady
+                ? Native.LoadDocuments(snapshotFile)
+                : EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(snapshotFile));
         }
 
         static EditSceneSnapshotSet s_InteractivePlaySnapshot;
@@ -86,6 +265,7 @@ namespace Unbound.Runtime
                 {
                     if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
                     string snapshotFile = null;
+                    bool isProjectFile = false;
                     if (scene.IsLoaded)
                     {
                         // For clean file-backed scenes, reload directly from the original project
@@ -96,9 +276,11 @@ namespace Unbound.Runtime
                         if (existingDiskFile != null)
                         {
                             snapshotFile = existingDiskFile;
+                            isProjectFile = true;
                         }
                         else
                         {
+                            PlayPerfLog($"CaptureSnapshot dirty scene='{scene.Name}' path='{scene.Path}' isDirty={scene.IsDirty} dirtyId={scene.DirtyID}");
                             var yaml = SceneFiles.Write(scene);
                             if (yaml == null)
                             {
@@ -119,6 +301,7 @@ namespace Unbound.Runtime
                         DirtyID = scene.DirtyID,
                         IsActive = ReferenceEquals(scene, SceneRegistry.Active),
                         SnapshotFile = snapshotFile,
+                        IsProjectFile = isProjectFile,
                     });
                     idx++;
                 }
@@ -136,6 +319,9 @@ namespace Unbound.Runtime
         internal static Dictionary<SceneData, IReadOnlyList<GameObject>> RestoreOpenScenesSnapshot(
             EditSceneSnapshotSet snapshot, bool playModeEntry, bool deleteTempFiles)
         {
+            long tTotal = PlayPerfNow();
+            long tDestroy = PlayPerfNow();
+            double msDestroy = 0, msLoadDocs = 0, msBuild = 0, msActivate = 0, msEditSnap = 0;
             var builtRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
             try
             {
@@ -155,6 +341,7 @@ namespace Unbound.Runtime
                 }
                 SceneRegistry.ClearPlayModeScenes();
                 LightmapSettings.Reset();
+                msDestroy = PlayPerfMs(tDestroy);
 
                 if (snapshot == null || snapshot.Entries.Count == 0)
                 {
@@ -182,10 +369,12 @@ namespace Unbound.Runtime
                         {
                             // Use Native.LoadDocuments when available so PrefabInstance documents
                             // and their property overrides are expanded identically to scene_open.
-                            List<YDocument> docs = Native.IsReady
-                                ? Native.LoadDocuments(entry.SnapshotFile)
-                                : EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(entry.SnapshotFile));
+                            long tLoad = PlayPerfNow();
+                            List<YDocument> docs = LoadSnapshotDocuments(entry.SnapshotFile, entry.IsProjectFile);
+                            msLoadDocs += PlayPerfMs(tLoad);
+                            long tBuild = PlayPerfNow();
                             var file = SceneLoader.BuildPrepared(scene, docs, firstOverride: loadedIndex == 0);
+                            msBuild += PlayPerfMs(tBuild);
                             builtRoots[scene] = file.Roots;
                             if (playModeEntry)
                                 foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
@@ -213,23 +402,31 @@ namespace Unbound.Runtime
                 // initialization does not falsely mark clean scenes as dirty.
                 if (!playModeEntry)
                 {
+                    long tAct = PlayPerfNow();
                     foreach (var roots in builtRoots.Values)
                         SceneLoader.ActivateRoots(roots);
                     Undo.FlushDirtiness();
+                    msActivate = PlayPerfMs(tAct);
                     foreach (var (scene, wasDirty, dirtyId) in restoredDirtyStates)
                     {
                         scene.IsDirty = wasDirty;
                         scene.DirtyID = dirtyId;
                     }
-                    foreach (var scene in builtRoots.Keys)
+                    long tSnap = PlayPerfNow();
+                    if (!InteractiveEditMode)
                     {
-                        if (!scene.IsDirty)
+                        foreach (var scene in builtRoots.Keys)
                         {
-                            RenderSettings.RefreshBaseline(scene);
-                            scene.EditModeSnapshot = CaptureEditModeSnapshot(scene);
+                            if (!scene.IsDirty)
+                            {
+                                RenderSettings.RefreshBaseline(scene);
+                                scene.EditModeSnapshot = CaptureEditModeSnapshot(scene);
+                            }
                         }
                     }
+                    msEditSnap = PlayPerfMs(tSnap);
                 }
+                PlayPerfLog($"RestoreSnapshot(play={playModeEntry}) total={PlayPerfMs(tTotal):F1}ms destroy={msDestroy:F1}ms loadDocs={msLoadDocs:F1}ms build={msBuild:F1}ms activate={msActivate:F1}ms editSnap={msEditSnap:F1}ms");
                 return builtRoots;
             }
             finally
@@ -1825,6 +2022,7 @@ namespace Unbound.Runtime
 
         static void EnterInteractivePlayMode()
         {
+            long tAll = PlayPerfNow();
             EditModeView.CancelInteraction();
             s_DirectPlayPreparedReload = null;
             s_DirectPlayPreparedFirstScene = null;
@@ -1845,17 +2043,25 @@ namespace Unbound.Runtime
 
             // Snapshot every currently open scene (including unsaved edits and isDirty flags) into
             // a private directory inside UnboundDirectory before Play mode touches anything.
+            long tSnap = PlayPerfNow();
             s_InteractivePlaySnapshot = CaptureOpenScenesSnapshot("PlaySnapshots");
+            double msSnap = PlayPerfMs(tSnap);
 
             Application.Internal_PlayModeStarting();
             BeginEnteringPlayMode();
             Dictionary<SceneData, IReadOnlyList<GameObject>> reloadedRoots = null;
+            double msAtlas = 0, msLeaveEdit = 0, msDestroyPre = 0, msReloadDomain = 0, msLoadEditorDom = 0, msKeepDomain = 0;
             try
             {
+                long t0 = PlayPerfNow();
                 UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
+                msAtlas = PlayPerfMs(t0);
+                t0 = PlayPerfNow();
                 LeaveEditModeForPlay();
+                msLeaveEdit = PlayPerfMs(t0);
                 if (reloadDomain)
                 {
+                    t0 = PlayPerfNow();
                     EditMcpBridge.CloseAllPrefabEditSessions(save: false);
                     AssemblyReloadEvents.RaiseBefore();
                     foreach (var scene in SceneRegistry.Loaded.ToArray())
@@ -1865,25 +2071,36 @@ namespace Unbound.Runtime
                     }
                     DestroyRootsForReload(SceneRegistry.DontDestroyOnLoad.Roots);
                     SceneRegistry.ClearPlayModeScenes();
+                    msDestroyPre = PlayPerfMs(t0);
+                    t0 = PlayPerfNow();
                     EditStartupDomainReload.ReloadInProcess(collectible: true);
-                    EditorInitialization.LoadEditorDomain(enteringPlayMode: true);
+                    msReloadDomain = PlayPerfMs(t0);
+                    t0 = PlayPerfNow();
+                    EditorInitialization.LoadEditorDomain(enteringPlayMode: true, alreadyLeftEditMode: true);
+                    msLoadEditorDom = PlayPerfMs(t0);
                 }
                 else
                 {
+                    t0 = PlayPerfNow();
                     EditorInitialization.EnterPlayModeMethodsKeepingTheDomain();
                     if (!reloadScene)
                         StopOpenScenesForPlay();
+                    msKeepDomain = PlayPerfMs(t0);
                 }
             }
             finally { EndEnteringPlayMode(); }
 
+            long tRestore = PlayPerfNow();
             if (reloadScene)
                 reloadedRoots = RestoreOpenScenesSnapshot(s_InteractivePlaySnapshot, playModeEntry: true, deleteTempFiles: false);
+            double msRestore = PlayPerfMs(tRestore);
 
             FixPlayModeBuildList();
             Time.ResetForPlayMode();
+            double msRuntimeInitPre = 0, msPlayScenes = 0, msSendStart = 0, msRuntimeInitAfter = 0;
             try
             {
+                long tRi = PlayPerfNow();
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
@@ -1894,7 +2111,10 @@ namespace Unbound.Runtime
                         foreach (var roots in reloadedRoots.Values)
                             foreach (var root in roots) root.m_AwaitingSceneAwake = false;
                 }
+                msRuntimeInitPre = PlayPerfMs(tRi);
+                long tPlay = PlayPerfNow();
                 PlayOpenScenes(reloaded: reloadScene, reloadedRoots);
+                msPlayScenes = PlayPerfMs(tPlay);
             }
             finally
             {
@@ -1907,27 +2127,37 @@ namespace Unbound.Runtime
                             scene.LoadingState = Scene.LoadingState.Loaded;
                 }
             }
+            long tStart = PlayPerfNow();
             PlayerLoopDriver.SendPlayModeStart();
+            msSendStart = PlayPerfMs(tStart);
+            long tAfter = PlayPerfNow();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
+            msRuntimeInitAfter = PlayPerfMs(tAfter);
             ActiveEditorTracker.MarkAllDirtyForPlayMode();
             PlayerLoopDriver.RestartPlayMode(s_SingleSceneOpenedThisEditorUpdate);
             BumpSessionGeneration();
+            PlayPerfLog($"EnterPlay(reloadDom={reloadDomain},reloadScene={reloadScene}) total={PlayPerfMs(tAll):F1}ms snap={msSnap:F1}ms atlas={msAtlas:F1}ms leaveEdit={msLeaveEdit:F1}ms destroyPre={msDestroyPre:F1}ms reloadDom={msReloadDomain:F1}ms loadEdDom={msLoadEditorDom:F1}ms keepDom={msKeepDomain:F1}ms restore={msRestore:F1}ms rtInitPre={msRuntimeInitPre:F1}ms playScenes={msPlayScenes:F1}ms sendStart={msSendStart:F1}ms rtInitAfter={msRuntimeInitAfter:F1}ms");
         }
 
         static void ExitPlayMode()
         {
             if (InteractiveEditMode)
             {
+                long tAll = PlayPerfNow();
                 EditModeView.CancelInteraction();
                 BeginLeavingPlayMode();
+                long tQuit = PlayPerfNow();
                 EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
                 Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
                 if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
+                double msQuit = PlayPerfMs(tQuit);
+                long tDestroy = PlayPerfNow();
                 DestroyPlayModeObjects();
                 s_PrePlayDetachedRoots.Clear();
                 StaticBatchingUtility.ResetDomainState();
                 FrameBuilder.ClearDomainState();
                 PruneDestroyedRenderRegistrations();
+                double msDestroy = PlayPerfMs(tDestroy);
                 Cursor.lockState = CursorLockMode.None;
                 Cursor.visible = true;
                 Time.timeScale = 1f;
@@ -1935,13 +2165,16 @@ namespace Unbound.Runtime
                 EndLeavingPlayMode();
                 var snapshot = s_InteractivePlaySnapshot;
                 s_InteractivePlaySnapshot = null;
+                long tRestore = PlayPerfNow();
                 RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true);
+                double msRestore = PlayPerfMs(tRestore);
                 PruneDestroyedRenderRegistrations();
                 if (Selection.activeObject != null && Selection.activeObject.m_Destroyed)
                     Selection.activeObject = null;
                 EditorApplication.ClearPlayModePause();
                 BumpSessionGeneration();
                 EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.EnteredEditMode);
+                PlayPerfLog($"ExitPlay total={PlayPerfMs(tAll):F1}ms quit={msQuit:F1}ms destroy={msDestroy:F1}ms restore={msRestore:F1}ms");
                 return;
             }
             var setup = s_VirtualPlayerEditScenes;

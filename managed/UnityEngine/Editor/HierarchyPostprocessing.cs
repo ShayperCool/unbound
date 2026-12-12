@@ -77,7 +77,10 @@ namespace UnityEditor
         {
             try
             {
-                Native.Call("postprocessors", "{\"models\":" + (Models ? "true" : "false") + ",\"prefabs\":" + (PrefabImportsCalled ? "true" : "false") + "}");
+                string hash = GameDomain.AllAssembliesContentHash ?? "";
+                Native.Call("postprocessors", "{\"models\":" + (Models ? "true" : "false")
+                    + ",\"prefabs\":" + (PrefabImportsCalled ? "true" : "false")
+                    + ",\"assemblies_hash\":\"" + hash + "\"}");
             }
             catch (Exception e)
             {

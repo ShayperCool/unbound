@@ -1467,6 +1467,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         simulate_touch: false,
         edit_mode: true,
         interactive_edit_mode: false,
+        play_mode_ram_cache: false,
         code_optimization: unbound_project::CodeOptimization::at_startup(&command_line),
         command_line,
         player_prefs: None,
@@ -1755,6 +1756,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
                 .windows(2)
                 .any(|pair| pair[0] == "-editor-mode" && pair[1] == "com.unity.mppm.clone"),
         interactive_edit_mode: false,
+        play_mode_ram_cache: false,
         code_optimization: unbound_project::CodeOptimization::at_startup(&command_line),
         command_line,
         player_prefs: run
@@ -1917,6 +1919,7 @@ pub struct EditArgs {
     pub theme: Option<String>,
     pub screenshot: Option<PathBuf>,
     pub frames: Option<u32>,
+    pub play_mode_ram_cache: bool,
 }
 
 /// Launches the standalone Unbound Hub (project launcher) GUI. If the user selects or creates
@@ -2048,6 +2051,12 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         project.root.display().to_string(),
     ];
 
+    let play_mode_ram_cache = edit.play_mode_ram_cache
+        || matches!(
+            std::env::var("UNBOUND_PLAY_MODE_RAM_CACHE").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+        );
+
     let options = unbound_runtime::GameOptions {
         target: args.target.clone(),
         mode: mode(args),
@@ -2055,6 +2064,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         simulate_touch: false,
         edit_mode: true,
         interactive_edit_mode: true,
+        play_mode_ram_cache,
         code_optimization: unbound_project::CodeOptimization::Debug,
         command_line,
         player_prefs: edit

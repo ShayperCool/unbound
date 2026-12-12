@@ -31,6 +31,9 @@ pub struct GameOptions {
     /// Start an interactive Edit-mode session (`unbound edit`) where the editor stays alive
     /// across Edit/Play transitions and accepts live control calls.
     pub interactive_edit_mode: bool,
+    /// Optional opt-in in-memory RAM cache of decoded scene documents across Edit/Play transitions
+    /// (OFF by default to avoid extra RAM usage).
+    pub play_mode_ram_cache: bool,
     /// The Editor's command line as editor code reads it (`Environment.GetCommandLineArgs`):
     /// Unity's executable and options. Empty: just the executable.
     pub command_line: Vec<String>,
@@ -410,6 +413,7 @@ pub fn prepare(
     }
     // Outside the literal above, which is at json!'s recursion limit.
     config["interactiveEditMode"] = json!(options.interactive_edit_mode);
+    config["playModeRamCache"] = json!(options.play_mode_ram_cache);
     // The release's build revision (InternalEditorUtility.GetFullUnityVersion), "" unknown.
     config["unityRevision"] = json!(project.revision().unwrap_or_default());
     // SystemInfo.renderingThreadingMode where -force-gfx-mt set it (else the device's own).

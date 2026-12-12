@@ -244,6 +244,8 @@ namespace Unbound.Runtime
                 {
                     if (!TryProp(args, "values", out var valuesEl) || valuesEl.ValueKind != JsonValueKind.Object)
                         throw new McpError("invalid_argument", "Missing 'values' object for editor settings.");
+                    if (GetBool(valuesEl, "playModeRamCache") is bool ramCache)
+                        EditorSession.PlayModeRamCacheEnabled = ramCache;
                     if (GetBool(valuesEl, "enterPlayModeOptionsEnabled") is bool enabled)
                         EditorSettings.enterPlayModeOptionsEnabled = enabled;
                     if (TryProp(valuesEl, "enterPlayModeOptions", out var optsEl))
@@ -341,6 +343,7 @@ namespace Unbound.Runtime
                 ["enterPlayModeOptionsEnabled"] = EditorSettings.enterPlayModeOptionsEnabled,
                 ["enterPlayModeOptions"] = EditorSettings.enterPlayModeOptions.ToString(),
                 ["enterPlayModeOptionsValue"] = (int)EditorSettings.enterPlayModeOptions,
+                ["playModeRamCache"] = EditorSession.PlayModeRamCacheEnabled,
             };
         }
 

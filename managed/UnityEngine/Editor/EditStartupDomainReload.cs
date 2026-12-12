@@ -147,15 +147,27 @@ namespace UnityEditor
         internal static bool ReloadInProcess(bool collectible, List<GameAssembly> updatedAssemblies = null)
         {
             if (!GameDomain.CanReloadCollectible) return true;
+            long tAll = EditorSession.PlayPerfNow();
+            long t0 = EditorSession.PlayPerfNow();
             var captured = CaptureAndEvict(out var weak, out int oldGeneration);
-            bool collected = WaitForUnload(weak);
+            double msCapture = EditorSession.PlayPerfMs(t0);
+            t0 = EditorSession.PlayPerfNow();
+            bool collected = WaitForUnload(weak, out int gcPasses);
+            double msUnload = EditorSession.PlayPerfMs(t0);
             Unbound.MonoGCHandle.FinishDomainUnload(oldGeneration, freeHandles: collected);
             if (!collected)
                 Debug.LogWarning("Unbound: the previous collectible game domain stayed referenced after reload; continuing with a fresh domain.");
+            t0 = EditorSession.PlayPerfNow();
             GameDomain.ReloadAfterUnload(collectible: collectible, updatedAssemblies: updatedAssemblies);
+            double msReload = EditorSession.PlayPerfMs(t0);
+            t0 = EditorSession.PlayPerfNow();
             RestoreCapturedAssets(captured);
+            double msRestore = EditorSession.PlayPerfMs(t0);
+            t0 = EditorSession.PlayPerfNow();
             try { RenderPipelineManager.ActivateConfiguredPipelineTag(); }
             catch (Exception e) { Debug.LogException(e); }
+            double msPipe = EditorSession.PlayPerfMs(t0);
+            EditorSession.PlayPerfLog($"ReloadInProcess total={EditorSession.PlayPerfMs(tAll):F1}ms captureEvict={msCapture:F1}ms waitUnload={msUnload:F1}ms(collected={collected},passes={gcPasses}) domainLoad={msReload:F1}ms restoreAssets={msRestore:F1}ms(n={captured.Count}) pipeTag={msPipe:F1}ms");
             return collected;
         }
 
@@ -166,24 +178,39 @@ namespace UnityEditor
         {
             var oldContext = GameDomain.CurrentContext;
             oldGeneration = GameDomain.CurrentCollectibleGeneration;
+            long t0 = EditorSession.PlayPerfNow();
             Undo.FlushDirtiness();
             var captured = CaptureAndEvictDomainAssets(oldContext);
+            double msAssets = EditorSession.PlayPerfMs(t0);
+            t0 = EditorSession.PlayPerfNow();
             StripAllDomainDelegates(oldContext);
+            double msDelegates = EditorSession.PlayPerfMs(t0);
+            t0 = EditorSession.PlayPerfNow();
             ClearDomainState(oldContext);
+            double msClear = EditorSession.PlayPerfMs(t0);
             NativeInput.ResetForDomainReload();
             Unbound.MonoGCHandle.ClearDomainTargets(oldGeneration);
             weak = GameDomain.UnloadCurrent();
+            EditorSession.PlayPerfLog($"CaptureAndEvict assets={msAssets:F1}ms delegates={msDelegates:F1}ms clearState={msClear:F1}ms");
             return captured;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static bool WaitForUnload(WeakReference weak)
+        static bool WaitForUnload(WeakReference weak, out int passes)
         {
+            passes = 0;
             if (weak == null) return true;
-            for (int i = 0; i < 10 && weak.IsAlive; i++)
+            // In interactive Edit sessions, cap GC passes tightly (3 passes = 4 blocking Gen2 GCs)
+            // because complex projects with active native/package singletons can otherwise burn
+            // nearly a full second spinning when a domain cannot collect yet. Non-interactive
+            // startup reload keeps the full 10-pass budget.
+            int maxPasses = EditorSession.InteractiveEditMode ? 3 : 10;
+            for (int i = 0; i < maxPasses && weak.IsAlive; i++)
             {
+                passes = i + 1;
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
+                if (!weak.IsAlive) break;
                 GC.Collect();
             }
             return !weak.IsAlive;
@@ -264,11 +291,25 @@ namespace UnityEditor
             }
 
             // Pass 2: evict every domain and dependent asset after capture completes.
-            foreach (var guid in domainGuids)
+            if (EditorSession.PlayPerfEnabled)
             {
-                AssetDatabase.RemoveCreatedForDomainReload(guid);
-                AssetDatabaseRuntime.EvictForDomainReload(guid);
+                int directCount = 0;
+                var kindCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var g in domainGuids)
+                {
+                    var f = AssetDatabaseRuntime.LoadedOrNull(g);
+                    string k = f?.MainObject?.GetType().Name ?? "null";
+                    kindCounts[k] = kindCounts.TryGetValue(k, out int c) ? c + 1 : 1;
+                    if (f != null && ContainsDomainObjects(f, oldContext)) directCount++;
+                }
+                var top = new List<string>();
+                foreach (var kv in kindCounts) top.Add($"{kv.Key}:{kv.Value}");
+                top.Sort(StringComparer.Ordinal);
+                EditorSession.PlayPerfLog($"EvictDomainAssets loaded={loadedFiles.Count} direct={directCount} totalEvicted={domainGuids.Count} kinds=[{string.Join(",", top)}]");
             }
+            foreach (var guid in domainGuids)
+                AssetDatabase.RemoveCreatedForDomainReload(guid);
+            AssetDatabaseRuntime.EvictForDomainReloadBatch(domainGuids);
 
             return captured;
         }
@@ -361,6 +402,7 @@ namespace UnityEditor
             ModelMaterialImport.ClearDomainCache();
             ScriptedImports.ClearDomainCache();
             EditorInitialization.ClearDomainCaches();
+            RuntimeInitializers.ClearDomainCaches();
             EditorApplication.ClearScriptReloadRequest();
             TypeCache.Clear();
             Menu.Clear();

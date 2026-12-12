@@ -40,6 +40,8 @@ public sealed class GameConfig
     /// <summary>Interactive <c>unbound edit</c> MCP session: keeps a collectible domain for
     /// in-process reloads, snapshots Edit scenes across Play mode, and renders the Edit view.</summary>
     public bool InteractiveEditMode { get; set; }
+    /// Opt-in in-memory RAM cache of decoded scene documents across Edit/Play transitions (OFF by default).
+    public bool PlayModeRamCache { get; set; }
     public List<string> CommandLine { get; set; } = new();
     public List<string> VirtualPlayers { get; set; } = new();
     public bool ReadOnly { get; set; }
@@ -362,6 +364,7 @@ public static unsafe class Game
                     && (UnityEditor.EditorSettings.ActiveEnterPlayModeOptions & UnityEditor.EnterPlayModeOptions.DisableDomainReload) == 0
                     && !UnityEditor.EditorInitialization.ContinuesScriptReload());
             EditorSession.InteractiveEditMode = settings.InteractiveEditMode;
+            EditorSession.PlayModeRamCacheEnabled = settings.PlayModeRamCache;
             GameDomain.SetExecutionOrders(settings.ExecutionOrders);
             GameDomain.Load(assemblies, settings.FacadeDir, collectible: collectibleStart);
             HotReload.Loaded.Clear();

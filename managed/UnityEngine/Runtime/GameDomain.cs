@@ -100,12 +100,19 @@ namespace Unbound.Runtime
         /// open per DLL for the context's lifetime, which across hundreds of module facades and
         /// project assemblies pushes new native plugin sockets past <c>FD_SETSIZE</c> (1024) and
         /// overflows fixed <c>fd_set</c> buffers in plugins calling <c>select()</c>.</summary>
-        internal static Assembly LoadFromFile(AssemblyLoadContext context, string path, string pdbPath = null)
+        internal static Assembly LoadFromFile(AssemblyLoadContext context, string path, string pdbPath = null) =>
+            LoadFromFile(context, path, pdbPath, pdbPreResolved: false, out _);
+
+        internal static Assembly LoadFromFile(AssemblyLoadContext context, string path, string pdbPath,
+            bool pdbPreResolved, out string foundPdbPath)
         {
             var fullPath = Path.GetFullPath(path);
             using var pe = File.OpenRead(fullPath);
-            var resolvedPdb = FindPortablePdb(pe, fullPath, pdbPath);
-            pe.Position = 0;
+            var resolvedPdb = pdbPreResolved
+                ? (!string.IsNullOrEmpty(pdbPath) && File.Exists(pdbPath) ? pdbPath : null)
+                : FindPortablePdb(pe, fullPath, pdbPath);
+            foundPdbPath = resolvedPdb;
+            if (!pdbPreResolved) pe.Position = 0;
             Assembly loaded;
             if (resolvedPdb != null)
             {
@@ -324,6 +331,8 @@ namespace Unbound.Runtime
             internal string ContentHash;
             internal AssemblyName Identity;
             internal bool IsReference;
+            internal bool PdbResolved;
+            internal string ResolvedPdbPath;
         }
 
         /// <summary>Combined SHA-256 content hash of all loaded game assemblies, the active image
@@ -778,6 +787,8 @@ namespace Unbound.Runtime
 
         static void IndexScripts(Assembly assembly, GameAssembly info)
         {
+            if (info.PluginGuid == null && (info.Scripts == null || info.Scripts.Count == 0))
+                return;
             var types = SafeTypes(assembly);
             if (info.PluginGuid != null)
             {
@@ -1014,6 +1025,8 @@ namespace Unbound.Runtime
             ScriptMessages.ClearCache();
             Messaging.ClearCaches();
             Physics2DWorld.ClearCaches();
+            RuntimeInitializers.ClearDomainCaches();
+            UnityEditor.EditorInitialization.ClearDomainCaches();
             Lifecycle.RefreshRegistrations();
         }
 
@@ -1286,7 +1299,21 @@ namespace Unbound.Runtime
                     }
                 }
                 var file = path.Length == 0 ? game.Dll : path;
-                var loaded = LoadFromFile(this, file, pdbPath: path.Length == 0 ? game.Pdb : null);
+                Assembly loaded;
+                if (resolved != null && resolved.PdbResolved)
+                {
+                    loaded = LoadFromFile(this, file, pdbPath: resolved.ResolvedPdbPath, pdbPreResolved: true, out _);
+                }
+                else
+                {
+                    string explicitPdb = path.Length == 0 ? game.Pdb : null;
+                    loaded = LoadFromFile(this, file, pdbPath: explicitPdb, pdbPreResolved: false, out var foundPdb);
+                    if (resolved != null)
+                    {
+                        resolved.ResolvedPdbPath = foundPdb;
+                        resolved.PdbResolved = true;
+                    }
+                }
                 // The image loaded is Unbound's: the game sees a plugin's own file, a script
                 // assembly's file where the Editor compiles it.
                 if (ShownFileOf(game, file) is string shown) Show(loaded, shown);
