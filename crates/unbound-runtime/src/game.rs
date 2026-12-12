@@ -22,9 +22,21 @@ use std::{
 /// starts the game again with the new code, as the Editor's "Stop Playing and Recompile" does.
 static RESTART: AtomicBool = AtomicBool::new(false);
 
+/// Set with [`RESTART`] when an `[InitializeOnLoad]` startup script requested script compilation
+/// (for example via `PlayerSettings.SetScriptingDefineSymbols`) before Play mode began, so the
+/// relaunched session compiles once with the updated defines before running startup imports and
+/// entering Play mode.
+static STARTUP_COMPILE_RESTART: AtomicBool = AtomicBool::new(false);
+
 /// Whether the game stopped so that it can be started again with edited code.
 pub fn restart_requested() -> bool {
     RESTART.load(Ordering::SeqCst)
+}
+
+/// Whether the pending restart was triggered before Play mode entry by a startup compilation
+/// request (rather than a mid-play edit/reload).
+pub fn startup_compile_restart_requested() -> bool {
+    STARTUP_COMPILE_RESTART.load(Ordering::SeqCst)
 }
 
 /// Set with [`RESTART`] when the edit could not be patched in because scripts were compiled with
@@ -89,6 +101,11 @@ pub const DEFINES_VARIABLE: &str = "UNBOUND_SCRIPTING_DEFINES";
 /// (read once by the managed editor domain load and startup SessionState handoff).
 pub const SCRIPT_RELOAD_VARIABLE: &str = "UNBOUND_SCRIPT_RELOAD";
 
+/// Counts consecutive pre-Play-mode relaunches triggered when `[InitializeOnLoad]` scripts request
+/// compilation (bounded to avoid infinite loops if a script requests compilation unconditionally).
+pub const STARTUP_COMPILE_RELAUNCHES_VARIABLE: &str = "UNBOUND_STARTUP_COMPILE_RELAUNCHES";
+const MAX_STARTUP_COMPILE_RELAUNCHES: u32 = 3;
+
 /// The environment variable a relaunched session reads the path of its inherited
 /// `UnityEditor.SessionState` snapshot file from (read and unlinked once at startup).
 pub const SESSION_STATE_FILE_VARIABLE: &str = "UNBOUND_SESSION_STATE_FILE";
@@ -111,6 +128,43 @@ pub(crate) fn request_restart(optimized: bool) {
 
 pub(crate) fn request_compilation() {
     COMPILE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn has_pending_compile_request() -> bool {
+    COMPILE_REQUESTED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn can_startup_compile_restart() -> bool {
+    can_startup_compile_restart_from(
+        std::env::var(STARTUP_COMPILE_RELAUNCHES_VARIABLE)
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn can_startup_compile_restart_from(relaunches: Option<&str>) -> bool {
+    let count: u32 = relaunches.and_then(|v| v.parse().ok()).unwrap_or(0);
+    count < MAX_STARTUP_COMPILE_RELAUNCHES
+}
+
+/// Requests an immediate pre-Play-mode restart when startup `[InitializeOnLoad]` scripts asked for
+/// script compilation (for example after adding scripting defines), up to
+/// [`MAX_STARTUP_COMPILE_RELAUNCHES`] consecutive relaunches.
+pub(crate) fn request_startup_compile_restart(session_state: Option<String>) -> bool {
+    if !can_startup_compile_restart() {
+        return false;
+    }
+    if !COMPILE_REQUESTED.swap(false, Ordering::SeqCst) {
+        return false;
+    }
+    if let Some(snapshot) = session_state
+        && !snapshot.is_empty()
+    {
+        *SESSION_STATE_SNAPSHOT.lock().unwrap() = Some(snapshot);
+    }
+    STARTUP_COMPILE_RESTART.store(true, Ordering::SeqCst);
+    RESTART.store(true, Ordering::SeqCst);
+    true
 }
 
 pub(crate) fn request_script_reload() {
@@ -144,15 +198,22 @@ pub(crate) fn take_inherited_session_state() -> Option<String> {
     }
     take_inherited_session_state_from(
         std::env::var(SCRIPT_RELOAD_VARIABLE).ok().as_deref(),
+        std::env::var(STARTUP_COMPILE_RELAUNCHES_VARIABLE)
+            .ok()
+            .as_deref(),
         std::env::var_os(SESSION_STATE_FILE_VARIABLE).map(std::path::PathBuf::from),
     )
 }
 
 fn take_inherited_session_state_from(
     script_reload: Option<&str>,
+    startup_compile_relaunches: Option<&str>,
     file: Option<std::path::PathBuf>,
 ) -> Option<String> {
-    if script_reload != Some("1") {
+    let from_startup_compile = startup_compile_relaunches
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
+    if script_reload != Some("1") && !from_startup_compile {
         return None;
     }
     let path = file?;
@@ -1092,28 +1153,38 @@ mod tests {
         ));
         std::fs::write(&path, r#"{"version":1,"typed":true,"ints":{"k":1}}"#).unwrap();
 
-        // Fresh process (UNBOUND_SCRIPT_RELOAD unset or != "1") ignores and preserves the file.
+        // Fresh process (UNBOUND_SCRIPT_RELOAD unset or != "1", and no startup compile relaunch)
+        // ignores and preserves the file.
         assert_eq!(
-            take_inherited_session_state_from(None, Some(path.clone())),
+            take_inherited_session_state_from(None, None, Some(path.clone())),
             None
         );
         assert_eq!(
-            take_inherited_session_state_from(Some("0"), Some(path.clone())),
+            take_inherited_session_state_from(Some("0"), Some("0"), Some(path.clone())),
             None
         );
         assert!(path.exists());
 
         // Relaunched process reads the snapshot and immediately unlinks the temp file.
-        let loaded = take_inherited_session_state_from(Some("1"), Some(path.clone()));
+        let loaded = take_inherited_session_state_from(Some("1"), None, Some(path.clone()));
         assert_eq!(
             loaded.as_deref(),
             Some(r#"{"version":1,"typed":true,"ints":{"k":1}}"#)
         );
         assert!(!path.exists());
 
+        // Startup-compile relaunch also restores and unlinks the snapshot file.
+        std::fs::write(&path, r#"{"version":1,"typed":true,"ints":{"k":2}}"#).unwrap();
+        let startup_loaded = take_inherited_session_state_from(None, Some("1"), Some(path.clone()));
+        assert_eq!(
+            startup_loaded.as_deref(),
+            Some(r#"{"version":1,"typed":true,"ints":{"k":2}}"#)
+        );
+        assert!(!path.exists());
+
         // Missing file returns None without panicking.
         assert_eq!(
-            take_inherited_session_state_from(Some("1"), Some(path)),
+            take_inherited_session_state_from(Some("1"), None, Some(path)),
             None
         );
     }
@@ -1147,5 +1218,21 @@ mod tests {
         assert_eq!(decode_frame_status(1), (true, 0, 0));
         assert_eq!(decode_frame_status(1 | (42 << 8)), (true, 42, 0));
         assert_eq!(decode_frame_status(1 | (-1 << 8)), (true, -1, 0));
+    }
+
+    #[test]
+    fn startup_compile_relaunch_limit_bounds_consecutive_restarts() {
+        use super::{MAX_STARTUP_COMPILE_RELAUNCHES, can_startup_compile_restart_from};
+
+        assert!(can_startup_compile_restart_from(None));
+        assert!(can_startup_compile_restart_from(Some("0")));
+        assert!(can_startup_compile_restart_from(Some("bad")));
+        assert!(can_startup_compile_restart_from(Some(
+            &(MAX_STARTUP_COMPILE_RELAUNCHES - 1).to_string()
+        )));
+        assert!(!can_startup_compile_restart_from(Some(
+            &MAX_STARTUP_COMPILE_RELAUNCHES.to_string()
+        )));
+        assert!(!can_startup_compile_restart_from(Some("99")));
     }
 }

@@ -136,7 +136,11 @@ namespace UnityEditor
                 ContinuesScriptReload();
                 // The start's load runs in Edit mode: isPlaying and isPlayingOrWillChangePlaymode false.
                 EditorSession.IsPlaying = false;
-                LoadEditorDomain();
+                if (LoadEditorDomain(enteringPlayMode: false, startScene: null, abortOnStartupCompile: true, out _))
+                {
+                    AnimationSystem.EndPlayModeEntry();
+                    return;
+                }
                 // The start scene is open in Edit mode once the start has loaded the domain.
                 EditorSession.OpenStartSceneInEditMode(startScene);
                 if (!EditorSession.CanStartDirectPlayFromEditMode(out var preProblem, out var preparedInitial))
@@ -168,7 +172,7 @@ namespace UnityEditor
             bool enteredReload = true;
             try
             {
-                LoadEditorDomain(enteringPlayMode: true, startScene, out enteredReload);
+                LoadEditorDomain(enteringPlayMode: true, startScene, abortOnStartupCompile: true, out enteredReload);
             }
             finally
             {
@@ -193,6 +197,51 @@ namespace UnityEditor
             return RunIsolatedEditStartupImportForStart(start);
         }
 
+        static string CallNativeForStartupCompile(string method, string request)
+        {
+            if (Native.IsReady) return Native.Call(method, request);
+            return Native.CallOverride?.Invoke(method, request);
+        }
+
+        static bool TryAbortForStartupCompile()
+        {
+            if (EditorApplication.s_EditModeSession
+                || EditorSession.InteractiveEditMode
+                || EditorApplication.IsReloadLocked
+                || AssetDatabase.Editing
+                || PlayerLoopDriver.QuitRequested
+                || (!Native.IsReady && Native.CallOverride == null))
+                return false;
+            try
+            {
+                string check = CallNativeForStartupCompile("has-pending-compile-request", "{}");
+                if (string.IsNullOrEmpty(check)) return false;
+                using var doc = System.Text.Json.JsonDocument.Parse(check);
+                if (!doc.RootElement.TryGetProperty("pending", out var pending) || !pending.GetBoolean())
+                    return false;
+                if (doc.RootElement.TryGetProperty("canRestart", out var canRestart) && !canRestart.GetBoolean())
+                    return false;
+                UnityEditor.AssemblyReloadEvents.RaiseBefore();
+                string payload = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    sessionState = SessionState.ExportSnapshot(),
+                });
+                string resp = CallNativeForStartupCompile("request-startup-compile-restart", payload);
+                if (string.IsNullOrEmpty(resp)) return false;
+                using var respDoc = System.Text.Json.JsonDocument.Parse(resp);
+                if (!respDoc.RootElement.TryGetProperty("restarting", out var restarting) || !restarting.GetBoolean())
+                    return false;
+                Native.Log((int)LogType.Log, "Unbound: startup [InitializeOnLoad] requested script compilation; restarting before entering Play mode with updated scripting defines");
+                EditorSession.IsPlaying = false;
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: failed to schedule startup compile restart: {e.Message}");
+                return false;
+            }
+        }
+
         internal static bool RunIsolatedEditStartupImportForStart(ProjectImports.Changes start)
         {
             if (start == null)
@@ -207,6 +256,7 @@ namespace UnityEditor
                 EditStartupDomainReload.Reload();
                 return false;
             }
+            bool abortedForCompile = false;
             try
             {
                 EditorSession.AsEditMode(() =>
@@ -225,21 +275,32 @@ namespace UnityEditor
                     }
                     finally { DomainLoading = false; }
                     UnityEditor.AssemblyReloadEvents.RaiseAfter();
+                    if (TryAbortForStartupCompile())
+                    {
+                        abortedForCompile = true;
+                        return;
+                    }
                     HierarchyPostprocessing.Announce();
                     var deferred = RunDeferredImports();
                     if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
                     ProjectOpened(start, deferred);
+                    if (TryAbortForStartupCompile())
+                    {
+                        abortedForCompile = true;
+                        return;
+                    }
                 });
-                if (PlayerLoopDriver.QuitRequested)
+                if (abortedForCompile || PlayerLoopDriver.QuitRequested)
                 {
                     EditorSession.IsPlaying = false;
+                    if (abortedForCompile) AnimationSystem.EndPlayModeEntry();
                     return true;
                 }
                 return false;
             }
             finally
             {
-                if (!PlayerLoopDriver.QuitRequested && GameDomain.CanReloadCollectible)
+                if (!abortedForCompile && !PlayerLoopDriver.QuitRequested && GameDomain.CanReloadCollectible)
                     EditStartupDomainReload.Reload();
             }
         }
@@ -299,12 +360,12 @@ namespace UnityEditor
         /// which Unbound's one domain load for the Editor's start and its reload for Play mode
         /// opens in Edit mode before ExitingEditMode (EditorSession.OpenStartSceneInEditMode).
         internal static void LoadEditorDomain(bool enteringPlayMode = false, SceneData startScene = null, bool alreadyLeftEditMode = false) =>
-            LoadEditorDomain(enteringPlayMode, startScene, alreadyLeftEditMode, out _);
+            LoadEditorDomain(enteringPlayMode, startScene, alreadyLeftEditMode, abortOnStartupCompile: false, out _);
 
-        static void LoadEditorDomain(bool enteringPlayMode, SceneData startScene, out bool enteredPlayMode) =>
-            LoadEditorDomain(enteringPlayMode, startScene, alreadyLeftEditMode: false, out enteredPlayMode);
+        static bool LoadEditorDomain(bool enteringPlayMode, SceneData startScene, bool abortOnStartupCompile, out bool enteredPlayMode) =>
+            LoadEditorDomain(enteringPlayMode, startScene, alreadyLeftEditMode: false, abortOnStartupCompile, out enteredPlayMode);
 
-        static void LoadEditorDomain(bool enteringPlayMode, SceneData startScene, bool alreadyLeftEditMode, out bool enteredPlayMode)
+        static bool LoadEditorDomain(bool enteringPlayMode, SceneData startScene, bool alreadyLeftEditMode, bool abortOnStartupCompile, out bool enteredPlayMode)
         {
             long tAll = EditorSession.PlayPerfNow();
             enteredPlayMode = enteringPlayMode;
@@ -359,6 +420,12 @@ namespace UnityEditor
                 // The Editor sends these before its reload, outside the domain load: their imports
                 // run at once.
                 DomainLoading = false;
+                if (abortOnStartupCompile && TryAbortForStartupCompile())
+                {
+                    enteredPlayMode = false;
+                    EditorSession.EndEnteringPlayMode(entered: false);
+                    return true;
+                }
                 // The scene the options keep is open in Edit mode before Play mode (its domain is
                 // reloaded: Unbound's single load stands for both).
                 if (!preRefused && EditorSession.KeepsScenesForPlay)
@@ -406,6 +473,13 @@ namespace UnityEditor
             t0 = EditorSession.PlayPerfNow();
             UnityEditor.AssemblyReloadEvents.RaiseAfter();
             double msRaiseAfter = EditorSession.PlayPerfMs(t0);
+            if (abortOnStartupCompile && TryAbortForStartupCompile())
+            {
+                enteredPlayMode = false;
+                if (EditorSession.IsEnteringPlayMode) EditorSession.EndEnteringPlayMode(entered: false);
+                else EditorSession.IsPlaying = false;
+                return true;
+            }
             // The import of the opened project runs the models' preprocessors (scenes expand models
             // natively), then every domain load calls OnPostprocessAllAssets (didDomainReload),
             // before the runtime initializers (tests/projects/assetpostprocessors timeline).
@@ -437,6 +511,14 @@ namespace UnityEditor
             }
             double msDomainLoaded = EditorSession.PlayPerfMs(t0);
             EditorSession.PlayPerfLog($"LoadEditorDomain total={EditorSession.PlayPerfMs(tAll):F1}ms regExt={msRegExt:F1}ms scan={msScan:F1}ms initOnLoad={msInitOnLoad:F1}ms enterPlay={msEnterPlay:F1}ms initMethods={msInitMethods:F1}ms didReload={msDidReload:F1}ms raiseAfter={msRaiseAfter:F1}ms prepImports={msPrepImports:F1}ms deferred={msDeferred:F1}ms domainLoaded={msDomainLoaded:F1}ms");
+            if (abortOnStartupCompile && TryAbortForStartupCompile())
+            {
+                enteredPlayMode = false;
+                if (EditorSession.IsEnteringPlayMode) EditorSession.EndEnteringPlayMode(entered: false);
+                else EditorSession.IsPlaying = false;
+                return true;
+            }
+            return false;
         }
 
         /// <summary>The start's OnPostprocessAllAssets; after a project's first open the Editor writes

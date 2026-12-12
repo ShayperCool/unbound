@@ -980,6 +980,8 @@ namespace UnityEditor
         /// during an Edit-mode run).</summary>
         public static void LockReloadAssemblies() => s_ReloadLocks++;
 
+        internal static bool IsReloadLocked => s_ReloadLocks > 0;
+
         public static void UnlockReloadAssemblies()
         {
             if (s_ReloadLocks > 0) s_ReloadLocks--;

@@ -1509,36 +1509,40 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         }
         let game =
             unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
-        let exit = std::sync::Arc::new(std::sync::Mutex::new(None));
-        unbound_app::run(
-            Box::new(Session {
-                game,
-                exit: exit.clone(),
-            }),
-            backend,
-            unbound_app::AppOptions {
-                title: "Unbound".to_string(),
-                width: width.max(1) as u32,
-                height: height.max(1) as u32,
-                screenshot: None,
-                frames: None,
-                snapshots: Vec::new(),
-                shader_roots,
-                shader_compiler: Some(shader_compiler),
-                remote: None,
-                mac_warp_measured: project.version.measured_family()
-                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
-                mac_pen_measured: project.version.measured_family()
-                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
-                linux_warp_measured: project.version.measured_family()
-                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
-                ime_supported,
-                metal_packed_measured: project.version.measured_family()
-                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
-            },
-        )?;
-        let code = *exit.lock().unwrap();
-        code
+        if unbound_runtime::restart_requested() {
+            None
+        } else {
+            let exit = std::sync::Arc::new(std::sync::Mutex::new(None));
+            unbound_app::run(
+                Box::new(Session {
+                    game,
+                    exit: exit.clone(),
+                }),
+                backend,
+                unbound_app::AppOptions {
+                    title: "Unbound".to_string(),
+                    width: width.max(1) as u32,
+                    height: height.max(1) as u32,
+                    screenshot: None,
+                    frames: None,
+                    snapshots: Vec::new(),
+                    shader_roots,
+                    shader_compiler: Some(shader_compiler),
+                    remote: None,
+                    mac_warp_measured: project.version.measured_family()
+                        == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                    mac_pen_measured: project.version.measured_family()
+                        == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                    linux_warp_measured: project.version.measured_family()
+                        == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                    ime_supported,
+                    metal_packed_measured: project.version.measured_family()
+                        == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                },
+            )?;
+            let code = *exit.lock().unwrap();
+            code
+        }
     } else {
         if ime_supported_for(project.version) {
             // macOS and Linux 6000.0.71f1 batchmode keep composition empty and imeIsSelected false
@@ -1546,8 +1550,12 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
             unbound_runtime::ime::attach_silent_unavailable();
         }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
-        game.run_headless(u32::MAX, width, height);
-        game.exit_code()
+        if unbound_runtime::restart_requested() {
+            None
+        } else {
+            game.run_headless(u32::MAX, width, height);
+            game.exit_code()
+        }
     };
     let code = exit.unwrap_or(3);
     // A reload of the scripts outside the Test Framework's lock (at their load, or in a Play Mode
@@ -1649,7 +1657,23 @@ fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
     // Relative paths among the arguments name what they named for the first session.
     command.current_dir(&start);
     // The new session continues the edited scripts' reload: the old one raised beforeAssemblyReload.
-    command.env(unbound_runtime::SCRIPT_RELOAD_VARIABLE, "1");
+    // A pre-Play-mode startup compilation restart leaves SCRIPT_RELOAD_VARIABLE unset so the
+    // relaunched session runs its full startup import pass once with the updated defines, while
+    // bounding consecutive startup relaunches.
+    if unbound_runtime::startup_compile_restart_requested() {
+        let count: u32 = std::env::var(unbound_runtime::STARTUP_COMPILE_RELAUNCHES_VARIABLE)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        command.env(
+            unbound_runtime::STARTUP_COMPILE_RELAUNCHES_VARIABLE,
+            (count + 1).to_string(),
+        );
+        command.env_remove(unbound_runtime::SCRIPT_RELOAD_VARIABLE);
+    } else {
+        command.env(unbound_runtime::SCRIPT_RELOAD_VARIABLE, "1");
+        command.env_remove(unbound_runtime::STARTUP_COMPILE_RELAUNCHES_VARIABLE);
+    }
     if unbound_runtime::restart_in_debug() {
         command.env("UNBOUND_CODE_OPTIMIZATION", "debug");
     }
@@ -1794,6 +1818,9 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             unbound_runtime::ime::attach_silent_unavailable();
         }
         let mut game = unbound_runtime::Game::start(&project, &options)?;
+        if unbound_runtime::restart_requested() {
+            return Ok(());
+        }
         if run.watch {
             game.watch()?;
         }
@@ -1853,6 +1880,9 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     }
     let mut game =
         unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
+    if unbound_runtime::restart_requested() {
+        return Ok(());
+    }
     if run.watch {
         game.watch()?;
     }

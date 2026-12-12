@@ -2579,6 +2579,21 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             crate::game::request_compilation();
             Ok("{}".to_string())
         }
+        "has-pending-compile-request" => Ok(json!({
+            "pending": crate::game::has_pending_compile_request(),
+            "canRestart": crate::game::can_startup_compile_restart(),
+        })
+        .to_string()),
+        "request-startup-compile-restart" => {
+            #[derive(Deserialize, Default)]
+            struct Request {
+                #[serde(rename = "sessionState")]
+                session_state: Option<String>,
+            }
+            let r: Request = serde_json::from_str(request).unwrap_or_default();
+            let restarting = crate::game::request_startup_compile_restart(r.session_state);
+            Ok(json!({ "restarting": restarting }).to_string())
+        }
         "request-script-reload" => {
             // EditorUtility.RequestScriptReload: reloaded without recompilation between frames.
             crate::game::request_script_reload();

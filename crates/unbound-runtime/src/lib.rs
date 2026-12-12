@@ -39,8 +39,8 @@ pub use config::GameOptions;
 pub use game::{
     DEFINES_VARIABLE, FRAME_STATUS_ENTERING_PLAY, FRAME_STATUS_PAUSED, FRAME_STATUS_PLAYING,
     FrameInput, Game, KeyEvent, PenEvent, SCRIPT_RELOAD_VARIABLE, SESSION_STATE_FILE_VARIABLE,
-    play_state_flags, restart_in_debug, restart_requested, scripting_define_overrides,
-    take_session_state_snapshot,
+    STARTUP_COMPILE_RELAUNCHES_VARIABLE, play_state_flags, restart_in_debug, restart_requested,
+    scripting_define_overrides, startup_compile_restart_requested, take_session_state_snapshot,
 };
 pub use native_api::{LogSink, set_log_sink};
 pub use plugin_import::prepare_plugins;
