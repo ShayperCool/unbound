@@ -335,19 +335,22 @@ namespace UnityEditor.SceneManagement
             foreach (var p in saving)
             {
                 if (!SceneFiles.Save(p.Data, p.Path)) { all = false; continue; }
+                EditorSession.InvalidatePlayModeRamCache();
                 if (!saveAsCopy)
                 {
                     PruneDestroyedFileIds(p.Data);
                     p.Data.Path = p.Path;
                     p.Data.Name = System.IO.Path.GetFileNameWithoutExtension(p.Path);
                     p.Data.IsDirty = false;
-                    if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+                    if (!EditorSession.IsPlaying && !EditorSession.InteractiveEditMode && Compat.SceneFileInstanceIdsMeasured)
                     {
                         RenderSettings.MarkSaved(p.Data);
                         p.Data.EditModeSnapshot = EditorSession.SnapshotAfterSave(p.Data, p.Data.EditModeSnapshot);
                     }
                     else
                     {
+                        if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+                            RenderSettings.MarkSaved(p.Data);
                         p.Data.EditModeSnapshot = null;
                     }
                 }

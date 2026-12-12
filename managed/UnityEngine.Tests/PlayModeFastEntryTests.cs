@@ -75,7 +75,6 @@ namespace UnityEngine.Tests
         {
             bool prevPlaying = EditorSession.IsPlaying;
             bool prevInteractive = EditorSession.InteractiveEditMode;
-            bool prevBatching = PlayerSettings.IsStaticBatchingEnabledSilent(EditorUserBuildSettings.activeBuildTarget);
             string prevProjectPath = ProjectInfo.ProjectPath;
             string prevProjectRoot = ProjectInfo.ProjectRootPath;
             string tempDir = Path.Combine(Path.GetTempPath(), "unbound-static-batch-cycles-" + Guid.NewGuid().ToString("N"));
@@ -87,6 +86,7 @@ namespace UnityEngine.Tests
                 EditorSession.InteractiveEditMode = true;
                 EditorSession.IsPlaying = false;
                 StaticBatchingUtility.ResetDomainState();
+                Assert.True(PlayerSettings.IsStaticBatchingEnabledSilent(EditorUserBuildSettings.activeBuildTarget));
 
                 Mesh MakeUnitTriangle(string name)
                 {
@@ -98,8 +98,8 @@ namespace UnityEngine.Tests
                 }
 
                 // Cycle 1 and Cycle 2: create two BatchingStatic renderers in Play mode, run
-                // automatic static batching, then exit Play mode and verify zero leaked combined
-                // meshes survive across cycles.
+                // automatic static batching, then exit Play mode and verify combined meshes are
+                // destroyed while original source meshes stay intact.
                 for (int cycle = 0; cycle < 2; cycle++)
                 {
                     EditorSession.IsPlaying = true;
@@ -117,29 +117,53 @@ namespace UnityEngine.Tests
                     go2.SetActive(true);
 
                     StaticBatchingUtility.CombineSceneStaticIfNeeded();
-                    if (prevBatching)
-                    {
-                        Assert.True(mr1.m_StaticBatched);
-                        Assert.True(mr2.m_StaticBatched);
-                        Assert.NotNull(mf1.sharedMesh);
-                        Assert.Equal("Combined Mesh (root: scene)", mf1.sharedMesh.name);
-                        Assert.Same(mf1.sharedMesh, mf2.sharedMesh);
-                    }
+                    Assert.True(mr1.m_StaticBatched);
+                    Assert.True(mr2.m_StaticBatched);
+                    Assert.NotNull(mf1.sharedMesh);
+                    Assert.Equal("Combined Mesh (root: scene)", mf1.sharedMesh.name);
+                    Assert.Same(mf1.sharedMesh, mf2.sharedMesh);
                     var combinedRef = mr1.m_StaticBatchCombinedMesh;
 
                     // Teardown as ExitPlayMode does.
                     Object.DestroyImmediate(go1);
                     Object.DestroyImmediate(go2);
                     StaticBatchingUtility.ResetDomainState();
-                    Object.DestroyImmediate(m1);
-                    Object.DestroyImmediate(m2);
                     EditorSession.IsPlaying = false;
 
-                    if (prevBatching)
-                    {
-                        Assert.NotNull(combinedRef);
-                        Assert.True(combinedRef.m_Destroyed, $"Cycle {cycle}: combined mesh must be destroyed on ExitPlayMode");
-                    }
+                    Assert.NotNull(combinedRef);
+                    Assert.True(combinedRef.m_Destroyed, $"Cycle {cycle}: combined mesh must be destroyed on ExitPlayMode");
+                    Assert.False(m1.m_Destroyed, $"Cycle {cycle}: source mesh A must survive ResetDomainState");
+                    Assert.False(m2.m_Destroyed, $"Cycle {cycle}: source mesh B must survive ResetDomainState");
+                    Object.DestroyImmediate(m1);
+                    Object.DestroyImmediate(m2);
+                }
+
+                // Public StaticBatchingUtility.Combine(gos, null) must NOT be destroyed by ResetDomainState().
+                var pm1 = MakeUnitTriangle("PublicSrcA");
+                var pm2 = MakeUnitTriangle("PublicSrcB");
+                var pgo1 = new GameObject("PublicCombineA");
+                var pgo2 = new GameObject("PublicCombineB");
+                try
+                {
+                    var pmf1 = pgo1.AddComponent<MeshFilter>();
+                    var pmr1 = pgo1.AddComponent<MeshRenderer>();
+                    var pmf2 = pgo2.AddComponent<MeshFilter>();
+                    var pmr2 = pgo2.AddComponent<MeshRenderer>();
+                    pmf1.sharedMesh = pm1;
+                    pmf2.sharedMesh = pm2;
+                    StaticBatchingUtility.Combine(new[] { pgo1, pgo2 }, staticBatchRoot: null);
+                    var pubCombined = pmr1.m_StaticBatchCombinedMesh;
+                    Assert.NotNull(pubCombined);
+                    StaticBatchingUtility.ResetDomainState();
+                    Assert.False(pubCombined.m_Destroyed, "Public Combine(gos, null) mesh must not be destroyed by ResetDomainState");
+                    Object.DestroyImmediate(pubCombined);
+                }
+                finally
+                {
+                    if (!pgo1.m_Destroyed) Object.DestroyImmediate(pgo1);
+                    if (!pgo2.m_Destroyed) Object.DestroyImmediate(pgo2);
+                    if (!pm1.m_Destroyed) Object.DestroyImmediate(pm1);
+                    if (!pm2.m_Destroyed) Object.DestroyImmediate(pm2);
                 }
             }
             finally
@@ -251,13 +275,40 @@ namespace UnityEngine.Tests
                 AssetDatabase.Invalidate();
                 Assert.Equal(0, EditorSession.PlayModeRamCacheCount);
 
-                // Re-populate cache, then toggle OFF via MCP and verify immediate release.
+                // Re-populate cache, edit the scene file on disk, and verify stale cache is not served.
                 using (var enterOn2 = Exec("play_enter", new { disableDomainReload = true, disableSceneReload = false }))
                     Assert.True(enterOn2.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal(1, EditorSession.PlayModeRamCacheCount);
                 using (var stopOn2 = Exec("play_stop"))
                     Assert.True(stopOn2.RootElement.GetProperty("ok").GetBoolean());
 
+                string updatedSceneYaml = MinimalSceneYaml.Replace("m_LocalPosition: {x: 1, y: 2, z: 3}", "m_LocalPosition: {x: 7, y: 8, z: 9}");
+                File.WriteAllText(sceneFile, updatedSceneYaml);
+                File.SetLastWriteTimeUtc(sceneFile, DateTime.UtcNow.AddSeconds(5));
+                using (var enterAfterEdit = Exec("play_enter", new { disableDomainReload = true, disableSceneReload = false }))
+                    Assert.True(enterAfterEdit.RootElement.GetProperty("ok").GetBoolean());
+                var editedProbe = GameObject.Find("CacheProbeGo");
+                Assert.NotNull(editedProbe);
+                Assert.Equal(new Vector3(7f, 8f, 9f), editedProbe.transform.position);
+                using (var stopAfterEdit = Exec("play_stop"))
+                    Assert.True(stopAfterEdit.RootElement.GetProperty("ok").GetBoolean());
+
+                // EditorSceneManager.SaveScene must invalidate cached scene documents.
+                Assert.Equal(1, EditorSession.PlayModeRamCacheCount);
+                Assert.True(EditorSceneManager.SaveScene(SceneManager.GetActiveScene()));
+                Assert.Equal(0, EditorSession.PlayModeRamCacheCount);
+
+                // Bounded LRU cap: seeding > 8 distinct scene files must never exceed 8 entries.
+                var dummyDocs = EditStartupDomainReload.ParseYamlDocuments(MinimalSceneYaml);
+                for (int i = 0; i < 12; i++)
+                {
+                    string extra = Path.Combine(tempDir, "Assets", $"LruScene_{i}.unity");
+                    File.WriteAllText(extra, MinimalSceneYaml);
+                    EditorSession.SeedPlayModeRamCache(extra, dummyDocs);
+                }
+                Assert.Equal(8, EditorSession.PlayModeRamCacheCount);
+
+                // Toggle OFF via MCP and verify immediate release.
                 using (var setOff = Exec("project_settings_set", new { section = "editor", values = new { playModeRamCache = false } }))
                 {
                     Assert.True(setOff.RootElement.GetProperty("ok").GetBoolean());
@@ -350,6 +401,19 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class DerivedRuntimeInitAttribute : RuntimeInitializeOnLoadMethodAttribute
+        {
+            public DerivedRuntimeInitAttribute(RuntimeInitializeLoadType loadType) : base(loadType) { }
+        }
+
+        static class DerivedInitProbe
+        {
+            internal static int Calls;
+
+            [DerivedRuntimeInit(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
+            static void OnAfterAssembliesLoaded() => Calls++;
+        }
+
         [Fact]
         public void RuntimeInitializersCacheRunsAcrossRepeatedCallsAndInvalidatesOnClear()
         {
@@ -367,11 +431,102 @@ namespace UnityEngine.Tests
                 RuntimeInitializers.ClearDomainCaches();
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
                 Assert.Equal(4, runs);
+
+                // Derived RuntimeInitializeOnLoadMethodAttribute subclasses must be discovered.
+                var method = typeof(DerivedInitProbe).GetMethod("OnAfterAssembliesLoaded",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                Assert.NotNull(method);
+                bool matched = false;
+                foreach (var data in method.CustomAttributes)
+                {
+                    if (typeof(RuntimeInitializeOnLoadMethodAttribute).IsAssignableFrom(data.AttributeType))
+                        matched = true;
+                }
+                Assert.True(matched);
             }
             finally
             {
                 RuntimeInitializers.BeforeRunForTests = prevHook;
                 RuntimeInitializers.ClearDomainCaches();
+            }
+        }
+
+        [Fact]
+        public void LoadEditorDomainWithAlreadyLeftEditModeDoesNotDoubleFireTransitionEvents()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevStartedInEdit = EditorSession.StartedInEditMode;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevRamCache = EditorSession.PlayModeRamCacheEnabled;
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            string prevProjectRoot = ProjectInfo.ProjectRootPath;
+            string prevUnboundDir = ProjectInfo.UnboundDirectoryPath;
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-play-domain-events-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            int exitingEditCount = 0;
+            int beforeReloadCount = 0;
+            int afterReloadCount = 0;
+            void OnPlayModeState(PlayModeStateChange state)
+            {
+                if (state == PlayModeStateChange.ExitingEditMode) exitingEditCount++;
+            }
+            void OnBeforeReload() => beforeReloadCount++;
+            void OnAfterReload() => afterReloadCount++;
+            EditorApplication.playModeStateChanged += OnPlayModeState;
+            AssemblyReloadEvents.beforeAssemblyReload += OnBeforeReload;
+            AssemblyReloadEvents.afterAssemblyReload += OnAfterReload;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.ProjectRootPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "Library", "Unbound");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.PlayModeRamCacheEnabled = false;
+                EditorSession.IsPlaying = false;
+
+                // Simulate EnterInteractivePlayMode's alreadyLeftEditMode=true handoff:
+                // LeaveEditModeForPlay + AssemblyReloadEvents.RaiseBefore already fired once, so
+                // LoadEditorDomain(..., alreadyLeftEditMode: true) must NOT fire either a second
+                // time, while still raising afterAssemblyReload once.
+                EditorInitialization.LoadEditorDomain(
+                    enteringPlayMode: true, startScene: null, alreadyLeftEditMode: true);
+                Assert.Equal(0, exitingEditCount);
+                Assert.Equal(0, beforeReloadCount);
+                Assert.Equal(1, afterReloadCount);
+
+                // Full interactive play_enter fires ExitingEditMode exactly once.
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                Assert.True(sceneNew.RootElement.GetProperty("ok").GetBoolean());
+
+                using var enter = Exec("play_enter", new { disableDomainReload = false, disableSceneReload = false });
+                Assert.True(enter.RootElement.GetProperty("ok").GetBoolean());
+                Assert.True(EditorSession.IsPlaying);
+                Assert.Equal(1, exitingEditCount);
+
+                using var stop = Exec("play_stop");
+                Assert.True(stop.RootElement.GetProperty("ok").GetBoolean());
+                Assert.False(EditorSession.IsPlaying);
+            }
+            finally
+            {
+                EditorApplication.playModeStateChanged -= OnPlayModeState;
+                AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeReload;
+                AssemblyReloadEvents.afterAssemblyReload -= OnAfterReload;
+                if (EditorSession.IsPlaying)
+                {
+                    try { using var _ = Exec("play_stop"); } catch { }
+                }
+                CleanupOpenScenes();
+                EditorSession.PlayModeRamCacheEnabled = prevRamCache;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.StartedInEditMode = prevStartedInEdit;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ProjectRootPath = prevProjectRoot;
+                ProjectInfo.UnboundDirectoryPath = prevUnboundDir;
+                Undo.ClearAll();
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
     }

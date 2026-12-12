@@ -200,7 +200,7 @@ namespace UnityEditor
         {
             passes = 0;
             if (weak == null) return true;
-            // In interactive Edit sessions, cap GC passes tightly (3 passes = 4 blocking Gen2 GCs)
+            // In interactive Edit sessions, cap GC passes tightly (3 passes = up to 6 blocking Gen2 GCs)
             // because complex projects with active native/package singletons can otherwise burn
             // nearly a full second spinning when a domain cannot collect yet. Non-interactive
             // startup reload keeps the full 10-pass budget.

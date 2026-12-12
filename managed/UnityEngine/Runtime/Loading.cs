@@ -3767,12 +3767,16 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Batch-evicts a set of GUIDs across a domain reload in a single O(N) pass over
-        /// <c>s_Objects</c> instead of an O(M*N) scan per evicted file.</summary>
+        /// <c>s_Objects</c> instead of an O(M*N) scan per evicted file. Normalizes <paramref name="guids"/>
+        /// to <see cref="StringComparer.OrdinalIgnoreCase"/> if needed to match <see cref="EvictForDomainReload"/>.</summary>
         internal static void EvictForDomainReloadBatch(HashSet<string> guids)
         {
             if (guids == null || guids.Count == 0) return;
+            var lookup = ReferenceEquals(guids.Comparer, StringComparer.OrdinalIgnoreCase)
+                ? guids
+                : new HashSet<string>(guids, StringComparer.OrdinalIgnoreCase);
             bool removedAny = false;
-            foreach (var guid in guids)
+            foreach (var guid in lookup)
             {
                 if (string.IsNullOrEmpty(guid)) continue;
                 if (s_Files.TryGetValue(guid, out var file))
@@ -3783,7 +3787,7 @@ namespace Unbound.Runtime
             if (!removedAny || s_Objects.Count == 0) return;
             var keys = new List<(string, long)>();
             foreach (var key in s_Objects.Keys)
-                if (guids.Contains(key.Item1)) keys.Add(key);
+                if (lookup.Contains(key.Item1)) keys.Add(key);
             for (int i = 0; i < keys.Count; i++) s_Objects.Remove(keys[i]);
         }
 

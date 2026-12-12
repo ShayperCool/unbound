@@ -2052,10 +2052,12 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     ];
 
     let play_mode_ram_cache = edit.play_mode_ram_cache
-        || matches!(
-            std::env::var("UNBOUND_PLAY_MODE_RAM_CACHE").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
-        );
+        || std::env::var("UNBOUND_PLAY_MODE_RAM_CACHE").is_ok_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        });
 
     let options = unbound_runtime::GameOptions {
         target: args.target.clone(),

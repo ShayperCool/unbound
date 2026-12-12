@@ -58,6 +58,13 @@ namespace UnityEditor
         static int s_PostprocessorTypesAssemblyCount = -1;
         static List<Type> s_PostprocessorTypes;
 
+        internal static void ClearDomainCaches()
+        {
+            s_PostprocessorTypes = null;
+            s_PostprocessorTypesGeneration = -1;
+            s_PostprocessorTypesAssemblyCount = -1;
+        }
+
         internal static List<Type> CachedPostprocessorTypes()
         {
             var assemblies = GameDomain.Assemblies();
@@ -642,6 +649,7 @@ namespace UnityEditor
             guid ??= AssetDatabase.AssetPathToGUID(path);
             if (warnIfLoaded && AssetDatabaseRuntime.IsMainLoaded(guid))
                 Debug.LogWarning($"Unbound: {path} loaded before its preprocessors ran; it keeps the import of its .meta's settings for this session");
+            EditorSession.InvalidatePlayModeRamCache();
             try
             {
                 Native.Call("import-settings", "{\"guid\":" + JsonSerializer.Serialize(guid) + ",\"importer\":" + JsonSerializer.Serialize(importer.m_SettingsType)

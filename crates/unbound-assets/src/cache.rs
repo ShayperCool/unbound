@@ -122,6 +122,21 @@ impl AssetCache {
         self.settings.lock().unwrap().remove(meta);
     }
 
+    /// Returns whether an in-memory `.meta` override installed via [`AssetCache::set_settings`] is
+    /// currently active for `meta`.
+    pub fn has_settings_override(&self, meta: &Path) -> bool {
+        self.settings.lock().unwrap().contains_key(meta)
+    }
+
+    /// Returns the effective blake3 hash for `meta`: the in-memory [`AssetCache::set_settings`]
+    /// override hash when active, otherwise the content hash of `meta` on disk (if present).
+    pub fn effective_meta_hash(&self, meta: &Path) -> Option<[u8; 32]> {
+        if let Some((_, hash)) = self.settings.lock().unwrap().get(meta) {
+            return Some(*hash);
+        }
+        self.content_hash_of(meta).ok()
+    }
+
     /// The imported `source`, from the cache or by running `importer` (and storing the result).
     /// `meta` is the asset's `.meta` file; a missing `.meta` imports with default settings.
     pub fn get_or_import<I: Importer>(
@@ -390,6 +405,29 @@ impl AssetCache {
         let path = self.blob_path(kind, key)?;
         let payload = postcard::to_allocvec(value)?;
         let bytes = encode_payload(&[], &payload)?;
+        drop(payload);
+        self.write_atomic(&path, &bytes)
+    }
+
+    /// Stores a blob with an uncompressed fast-read header (readable via [`AssetCache::read_header`]
+    /// without decompressing the payload) under `<dir>/<kind>/<key[..2]>/<key>.bin`.
+    pub fn put_keyed_blob_with_header<H: Serialize, T: Serialize>(
+        &self,
+        kind: &str,
+        key: &str,
+        header: &H,
+        value: &T,
+    ) -> Result<()> {
+        let path = self.blob_path(kind, key)?;
+        let header_bytes = postcard::to_allocvec(header)?;
+        if header_bytes.is_empty() || header_bytes.len() > MAX_HEADER_BYTES {
+            bail!(
+                "cache blob header size {} out of bounds (1..={MAX_HEADER_BYTES})",
+                header_bytes.len()
+            );
+        }
+        let payload = postcard::to_allocvec(value)?;
+        let bytes = encode_payload(&header_bytes, &payload)?;
         drop(payload);
         self.write_atomic(&path, &bytes)
     }

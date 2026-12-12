@@ -1405,8 +1405,6 @@ namespace Unbound.Runtime
     {
         internal static Action<RuntimeInitializeLoadType> BeforeRunForTests;
 
-        const string RuntimeInitAttrFullName = "UnityEngine.RuntimeInitializeOnLoadMethodAttribute";
-
         static int s_CachedGeneration = -1;
         static int s_CachedAssemblyCount = -1;
         static Dictionary<RuntimeInitializeLoadType, List<MethodInfo>> s_ByLoadType;
@@ -1457,7 +1455,7 @@ namespace Unbound.Runtime
                         {
                             foreach (var data in method.CustomAttributes)
                             {
-                                if (data.AttributeType.FullName == RuntimeInitAttrFullName)
+                                if (typeof(RuntimeInitializeOnLoadMethodAttribute).IsAssignableFrom(data.AttributeType))
                                 {
                                     hasAttr = true;
                                     break;

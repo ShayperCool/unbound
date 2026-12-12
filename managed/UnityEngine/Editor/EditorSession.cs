@@ -98,6 +98,7 @@ namespace Unbound.Runtime
             internal long LastWriteTicksUtc;
             internal string AssembliesHash;
             internal long AssetChangeGeneration;
+            internal string NativeValidationToken;
             internal List<YDocument> Documents;
             internal long LastUsedOrder;
         }
@@ -175,6 +176,40 @@ namespace Unbound.Runtime
             }
         }
 
+        static string TryFetchNativeYamlStamp(string fullPath)
+        {
+            if (!Native.IsReady || string.IsNullOrEmpty(fullPath)) return null;
+            try
+            {
+                string reply = Native.Call("yaml-docs-stamp",
+                    "{\"path\":" + System.Text.Json.JsonSerializer.Serialize(fullPath) + "}");
+                using var doc = System.Text.Json.JsonDocument.Parse(reply);
+                if (doc.RootElement.TryGetProperty("token", out var tok) && tok.ValueKind == System.Text.Json.JsonValueKind.String)
+                    return tok.GetString();
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        static bool IsNativeYamlStampValid(string fullPath, string token)
+        {
+            if (!Native.IsReady) return true;
+            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(token)) return false;
+            try
+            {
+                string reply = Native.Call("yaml-docs-stamp-valid",
+                    "{\"path\":" + System.Text.Json.JsonSerializer.Serialize(fullPath)
+                    + ",\"token\":" + System.Text.Json.JsonSerializer.Serialize(token) + "}");
+                using var doc = System.Text.Json.JsonDocument.Parse(reply);
+                return doc.RootElement.TryGetProperty("valid", out var valid)
+                    && valid.ValueKind == System.Text.Json.JsonValueKind.True;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         internal static void SeedPlayModeRamCache(string scenePathOrFile, List<YDocument> documents)
         {
             if (!s_PlayModeRamCacheEnabled || documents == null || string.IsNullOrEmpty(scenePathOrFile))
@@ -182,6 +217,13 @@ namespace Unbound.Runtime
             string key = CanonicalSceneCacheKey(scenePathOrFile);
             if (key == null || !TryStatSceneFile(key, out long len, out long ticks))
                 return;
+            string nativeToken = null;
+            if (Native.IsReady)
+            {
+                nativeToken = TryFetchNativeYamlStamp(key);
+                if (string.IsNullOrEmpty(nativeToken))
+                    return;
+            }
             if (s_PlayModeDocRamCache.Count >= MaxPlayModeRamCacheScenes && !s_PlayModeDocRamCache.ContainsKey(key))
             {
                 string oldestKey = null;
@@ -202,6 +244,7 @@ namespace Unbound.Runtime
                 LastWriteTicksUtc = ticks,
                 AssembliesHash = GameDomain.AllAssembliesContentHash ?? "",
                 AssetChangeGeneration = AssetDatabase.AssetChangeGeneration,
+                NativeValidationToken = nativeToken,
                 Documents = documents,
                 LastUsedOrder = ++s_PlayModeRamCacheClock,
             };
@@ -220,11 +263,13 @@ namespace Unbound.Runtime
                         && cached.FileLength == len
                         && cached.LastWriteTicksUtc == ticks
                         && string.Equals(cached.AssembliesHash, asmHash, StringComparison.Ordinal)
-                        && cached.AssetChangeGeneration == assetGen)
+                        && cached.AssetChangeGeneration == assetGen
+                        && IsNativeYamlStampValid(key, cached.NativeValidationToken))
                     {
                         cached.LastUsedOrder = ++s_PlayModeRamCacheClock;
                         return cached.Documents;
                     }
+                    s_PlayModeDocRamCache.Remove(key);
                     List<YDocument> loaded = Native.IsReady
                         ? Native.LoadDocuments(snapshotFile)
                         : EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(snapshotFile));

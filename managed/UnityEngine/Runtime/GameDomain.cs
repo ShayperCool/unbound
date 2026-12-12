@@ -1027,6 +1027,7 @@ namespace Unbound.Runtime
             Physics2DWorld.ClearCaches();
             RuntimeInitializers.ClearDomainCaches();
             UnityEditor.EditorInitialization.ClearDomainCaches();
+            UnityEditor.AssetPostprocessing.ClearDomainCaches();
             Lifecycle.RefreshRegistrations();
         }
 

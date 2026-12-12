@@ -1623,6 +1623,7 @@ namespace UnityEditor
                     var section = UnityYamlText.ParseTopLevel(System.IO.File.ReadAllText(metaFile)).Get("ModelImporter");
                     if (section != null && section.Kind == YKind.Map)
                     {
+                        EditorSession.InvalidatePlayModeRamCache();
                         Native.Call("import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid)
                             + ",\"importer\":\"ModelImporter\",\"settings\":" + MetaSettings.ToJson(section.ToNode()) + "}");
                     }

@@ -29,7 +29,6 @@ namespace UnityEditor
         const string InitializeOnLoadMethod = "UnityEditor.InitializeOnLoadMethodAttribute";
         const string InitializeOnEnterPlayMode = "UnityEditor.InitializeOnEnterPlayModeAttribute";
         const string DidReloadScriptsName = "UnityEditor.Callbacks.DidReloadScripts";
-        const string RuntimeInitializeOnLoadName = "UnityEngine.RuntimeInitializeOnLoadMethodAttribute";
         /// <summary>Set by the host for a session it relaunched for a script edit (crates/unbound).</summary>
         const string ScriptReloadVariable = "UNBOUND_SCRIPT_RELOAD";
         static bool? s_ContinuesScriptReload;
@@ -70,7 +69,7 @@ namespace UnityEditor
                                     if (attrName == InitializeOnLoadMethod) hasLoadMethod = true;
                                     else if (attrName == InitializeOnEnterPlayMode) hasEnterPlay = true;
                                     else if (attrName == DidReloadScriptsName) hasDidReload = true;
-                                    else if (attrName == RuntimeInitializeOnLoadName) hasRuntimeInit = true;
+                                    else if (typeof(RuntimeInitializeOnLoadMethodAttribute).IsAssignableFrom(data.AttributeType)) hasRuntimeInit = true;
                                 }
                             }
                             catch (Exception)

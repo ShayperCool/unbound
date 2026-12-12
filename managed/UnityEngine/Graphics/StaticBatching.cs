@@ -37,7 +37,7 @@ namespace UnityEngine
         /// it is; measured: tests/projects/builtinfx static_batching_*).</summary>
         public static void Combine(GameObject[] gos, GameObject staticBatchRoot)
         {
-            CombineInternal(gos, staticBatchRoot, requireReadable: true);
+            CombineInternal(gos, staticBatchRoot, requireReadable: true, trackSceneCombined: false);
         }
 
         /// <summary>Resets cached scene-static scan state on domain/test reset and destroys
@@ -101,7 +101,7 @@ namespace UnityEngine
             var arr = s_SceneCandidates.ToArray();
             s_SceneCandidates.Clear();
             long t0 = EditorSession.PlayPerfNow();
-            CombineInternal(arr, staticBatchRoot: null, requireReadable: false);
+            CombineInternal(arr, staticBatchRoot: null, requireReadable: false, trackSceneCombined: true);
             if (EditorSession.PlayPerfEnabled)
                 EditorSession.PlayPerfLog($"StaticBatching combined={arr.Length} meshes={s_SceneCombinedMeshes.Count} ms={EditorSession.PlayPerfMs(t0):F1}ms");
         }
@@ -126,7 +126,7 @@ namespace UnityEngine
             public override int GetHashCode() => HashCode.Combine(Channels, BakeLightmapUV);
         }
 
-        static void CombineInternal(GameObject[] gos, GameObject staticBatchRoot, bool requireReadable)
+        static void CombineInternal(GameObject[] gos, GameObject staticBatchRoot, bool requireReadable, bool trackSceneCombined)
         {
             if (gos == null || gos.Length < 2) return;
             var root = staticBatchRoot != null ? staticBatchRoot.transform : null;
@@ -220,14 +220,14 @@ namespace UnityEngine
                     }
                     int chunkCount = end - start;
                     if (chunkCount >= 2)
-                        BuildChunk(list, start, end, chunkVerts, kv.Key, root, in toRoot, combinedName);
+                        BuildChunk(list, start, end, chunkVerts, kv.Key, root, in toRoot, combinedName, trackSceneCombined);
                     start = end;
                 }
             }
         }
 
         static void BuildChunk(List<Candidate> list, int start, int end, int totalVertices,
-            GroupKey key, Transform root, in Matrix4x4 toRoot, string combinedName)
+            GroupKey key, Transform root, in Matrix4x4 toRoot, string combinedName, bool trackSceneCombined)
         {
             int channels = key.Channels;
             bool hasNormals = (channels & 1) != 0;
@@ -252,7 +252,7 @@ namespace UnityEngine
             }
 
             var combined = new Mesh { name = combinedName };
-            if (root == null) s_SceneCombinedMeshes.Add(combined);
+            if (trackSceneCombined) s_SceneCombinedMeshes.Add(combined);
             combined.indexFormat = totalVertices > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
             combined.m_SubMeshes.Clear();
 

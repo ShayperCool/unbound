@@ -763,6 +763,7 @@ namespace Unbound.Runtime
             }
             else
             {
+                EditorSession.InvalidatePlayModeRamCache();
                 try { reply = Native.Call("scripted-importers", payload); }
                 catch (InvalidOperationException) // No native side (tests).
                 {
