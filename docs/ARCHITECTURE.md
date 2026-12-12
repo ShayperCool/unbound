@@ -542,7 +542,6 @@ crates/
   unbound-graphics   the graphics device a run has (re-exported by unbound-compat)
   unbound-yaml       Unity YAML reader
   unbound-project    project model: settings, asset database, packages, assembly graph
-  unbound-cache      content-addressed cache
   unbound-assets     importers (textures, meshes, audio)
   unbound-host       CoreCLR hosting and the native interop table
   unbound-jobs       the job system: Unity job semantics on the Job.Worker rayon pool
