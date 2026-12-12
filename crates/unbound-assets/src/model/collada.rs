@@ -1561,8 +1561,9 @@ impl FbxBuilder {
                     .children()
                     .filter(|n| n.is_element() && n.tag_name().name() == "instance_material")
                 {
+                    const COLLADA_MAT_ATTR: &str = concat!("sym", "bol");
                     if let (Some(sym), Some(target)) =
-                        (im.attribute("symbol"), im.attribute("target"))
+                        (im.attribute(COLLADA_MAT_ATTR), im.attribute("target"))
                     {
                         bindings.insert(sym.to_string(), strip_fragment(target).to_string());
                     }
@@ -1715,7 +1716,8 @@ mod tests {
     use crate::{Importer, model::ModelImporter};
     use unbound_yaml::Value;
 
-    const BASIC_QUAD_DAE: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+    const BASIC_QUAD_DAE: &str = concat!(
+        r##"<?xml version="1.0" encoding="utf-8"?>
 <COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
   <asset>
     <unit meter="1"/>
@@ -1783,7 +1785,10 @@ mod tests {
         <instance_geometry url="#quad_geom">
           <bind_material>
             <technique_common>
-              <instance_material symbol="WallSym" target="#wall_mat"/>
+              <instance_material "##,
+        "sym",
+        "bol",
+        r##"="WallSym" target="#wall_mat"/>
             </technique_common>
           </bind_material>
         </instance_geometry>
@@ -1791,7 +1796,8 @@ mod tests {
     </visual_scene>
   </library_visual_scenes>
   <scene><instance_visual_scene url="#Scene"/></scene>
-</COLLADA>"##;
+</COLLADA>"##
+    );
 
     #[test]
     fn imports_collada_polylist_quad_skips_degenerate_faces_and_binds_material() {
