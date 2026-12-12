@@ -50,7 +50,13 @@ namespace UnityEngine
         static readonly Vector3 s_NewSize = Vector3.positiveInfinity;
         Vector3 m_BoundingBoxSize = s_NewSize, m_BoundingBoxOrigin;
 
-        public LightProbeProxyVolume() => Volumes.Add(this);
+        internal static int s_StateVersion = 1;
+
+        public LightProbeProxyVolume()
+        {
+            Volumes.Add(this);
+            s_StateVersion++;
+        }
 
         public enum ResolutionMode { Automatic = 0, Custom = 1 }
         public enum BoundingBoxMode { AutomaticLocal = 0, AutomaticWorld = 1, Custom = 2 }
@@ -130,9 +136,13 @@ namespace UnityEngine
         /// per-object-constants.jsonl, the Proxy Sphere).</summary>
         internal static bool Active => GraphicsSettings.HasShaderDefine(BuiltinShaderDefine.UNITY_LIGHT_PROBE_PROXY_VOLUME);
 
+        internal override void OnEngineEnable() => s_StateVersion++;
+        internal override void OnEngineDisable() => s_StateVersion++;
+
         internal override void OnEngineDestroy()
         {
             Volumes.Remove(this);
+            s_StateVersion++;
             if (m_Texture != null) DestroyImmediate(m_Texture);
             m_Texture = null;
             m_Built = false;

@@ -187,6 +187,7 @@ namespace Unbound.Runtime
             /// direct Built-in forward native draw-table emission (<c>-1</c> when unavailable).</summary>
             internal uint[] BuiltinVisibleSlots;
             internal int BuiltinVisibleCount = -1;
+            internal int BuiltinVisibleLayoutEpoch = -1;
 
             internal void ResetReferences()
             {
@@ -197,6 +198,7 @@ namespace Unbound.Runtime
                 m_StripShadowViewValid = false;
                 CanvasCopies = 1;
                 BuiltinVisibleCount = -1;
+                BuiltinVisibleLayoutEpoch = -1;
             }
         }
 
@@ -1957,7 +1959,9 @@ namespace Unbound.Runtime
                 bool isShadowsFastCandidate = shadows.HasValue && data.UsedNativeCull
                     && RenderWorldNative.HasDrawTable && s_ShadowSlotCacheDepth == 0 && !GfxStream.HasActiveScissorOrPendingDrawState
                     && drawing.overrideMaterial == null && drawing.overrideShader == null && tagged == null
-                    && !splitCull.Excluded && includeDefaultBatchLayer
+                    && !splitCull.Excluded && allLayers && includeDefaultBatchLayer
+                    && !SortingGroup.HasAnyActive
+                    && (sorting.criteria & (SortingCriteria.BackToFront | SortingCriteria.RendererPriority)) == 0
                     && (drawing.perObjectData & (PerObjectData.LightData | PerObjectData.LightIndices | PerObjectData.Lightmaps | PerObjectData.LightProbe | PerObjectData.LightProbeProxyVolume | PerObjectData.ReflectionProbes | PerObjectData.ReflectionProbeData | PerObjectData.MotionVectors)) == 0
                     && !Trace.RenderDetailOn
                     && passTags.Count > 0
@@ -2664,10 +2668,12 @@ namespace Unbound.Runtime
             internal int Queue;
             internal int PassCount;
             internal int ShaderId;
+            internal int ForwardAddPass;
             internal ulong VariantKey;
             internal ulong Handle;
             internal bool HasPass;
             internal bool HasDisabled;
+            internal bool IsVertexLit;
             internal bool EnableInstancing;
             internal bool SupportsInstancing;
         }
@@ -2801,7 +2807,9 @@ namespace Unbound.Runtime
         // Native SortingGroup sync state (zero work when no SortingGroups exist or unchanged).
         static int s_SyncedSortingGroupVersion = -1;
         static int s_SyncedSortingGroupLayoutEpoch = -1;
+        static int s_SyncedSortingGroupRendererGen = -1;
         static int s_SyncedSortingGroupCount;
+        static bool s_SyncedSortingGroupHasRect;
         static NativeSortingGroupDesc[] s_NativeSortingGroupScratch = new NativeSortingGroupDesc[16];
         static int[] s_RendererGroupSlotScratch = new int[64];
         static readonly Dictionary<SortingGroup, int> s_SortingGroupSlotMap =
@@ -2812,18 +2820,24 @@ namespace Unbound.Runtime
             bool anyLive = SortingGroup.HasAnyLive;
             int version = SortingGroup.s_StateVersion;
             int layoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
+            int rendererGen = RenderRegistry.Renderers.Generation;
             if (!anyLive)
             {
                 if (s_SyncedSortingGroupCount != 0)
                 {
                     s_SyncedSortingGroupCount = 0;
+                    s_SyncedSortingGroupHasRect = false;
                     s_SyncedSortingGroupVersion = version;
                     s_SyncedSortingGroupLayoutEpoch = layoutEpoch;
+                    s_SyncedSortingGroupRendererGen = rendererGen;
                     RenderWorldNative.SyncSortingGroups(ReadOnlySpan<NativeSortingGroupDesc>.Empty, ReadOnlySpan<int>.Empty);
                 }
                 return;
             }
-            if (version == s_SyncedSortingGroupVersion && layoutEpoch == s_SyncedSortingGroupLayoutEpoch)
+            if (!s_SyncedSortingGroupHasRect
+                && version == s_SyncedSortingGroupVersion
+                && layoutEpoch == s_SyncedSortingGroupLayoutEpoch
+                && rendererGen == s_SyncedSortingGroupRendererGen)
                 return;
 
             var active = SortingGroup.ActiveGroups;
@@ -2834,6 +2848,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < groupCount; i++)
                 s_SortingGroupSlotMap[active[i]] = i;
 
+            bool anyRect = false;
             for (int i = 0; i < groupCount; i++)
             {
                 var g = active[i];
@@ -2843,10 +2858,12 @@ namespace Unbound.Runtime
                 Vector3 fallbackPos = default;
                 if (t != null)
                 {
-                    if (!t.TryGetNativeTransformHandle(out hdr, out tslot, out _))
+                    if (!t.TryGetNativeTransformHandle(out hdr, out tslot, out _)
+                        || (hdr->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
                     {
                         hdr = null;
                         fallbackPos = t.position;
+                        anyRect = true;
                     }
                 }
                 int parentSlot = -1;
@@ -2891,8 +2908,10 @@ namespace Unbound.Runtime
                 s_NativeSortingGroupScratch.AsSpan(0, groupCount),
                 s_RendererGroupSlotScratch.AsSpan(0, rCount));
             s_SyncedSortingGroupCount = groupCount;
+            s_SyncedSortingGroupHasRect = anyRect;
             s_SyncedSortingGroupVersion = version;
             s_SyncedSortingGroupLayoutEpoch = layoutEpoch;
+            s_SyncedSortingGroupRendererGen = rendererGen;
         }
 
         // Reusable scratch buffers for zero-alloc per-object light syncing into native DrawTable.
@@ -2944,6 +2963,8 @@ namespace Unbound.Runtime
                 }
             }
 
+            if (measuredIndices)
+                Culling.EnsureLightIndices(data);
             if (measuredIndices && data.LightIndicesBuilt)
             {
                 int rCount = RenderRegistry.Renderers.SlotCapacity;
@@ -3004,6 +3025,8 @@ namespace Unbound.Runtime
             internal int LightmapVersion = -1;
             internal int ProbeSetVersion = -1;
             internal long ReflectionVersion = -1;
+            internal LightProbeOutsideHullStrategy OutsideHullStrategy;
+            internal int LppvCount = -1;
             internal uint LightingProfileMask;
             internal string Pipeline;
             internal string[] Tags;
@@ -3039,6 +3062,7 @@ namespace Unbound.Runtime
                 LightmapVersion = -1;
                 ProbeSetVersion = -1;
                 ReflectionVersion = -1;
+                LppvCount = -1;
                 LightingProfileMask = 0;
                 SkinPass = -1;
                 SkinnedSlots.Clear();
@@ -3113,7 +3137,9 @@ namespace Unbound.Runtime
                 s_NativeDrawTables[i].Clear();
             s_SyncedSortingGroupVersion = -1;
             s_SyncedSortingGroupLayoutEpoch = -1;
+            s_SyncedSortingGroupRendererGen = -1;
             s_SyncedSortingGroupCount = 0;
+            s_SyncedSortingGroupHasRect = false;
             s_SyncedStringIdsEpoch = 0;
             s_SyncedStringIdsMask = 0;
         }
@@ -3156,6 +3182,8 @@ namespace Unbound.Runtime
             int lmVersion = LightmapSettings.s_Version;
             int probeVersion = LightProbes.CurrentRenderSet.Version;
             long reflVersion = ReflectionProbe.SnapshotVersion;
+            var outsideHull = GraphicsSettings.lightProbeOutsideHullStrategy;
+            int lppvCount = LightProbeProxyVolume.s_StateVersion;
             string pipeline = Shader.s_GlobalRenderPipeline;
             float scaleW = ScalableBufferManager.widthScaleFactor;
             float scaleH = ScalableBufferManager.heightScaleFactor;
@@ -3169,7 +3197,7 @@ namespace Unbound.Runtime
                 && table.IsShadows == isShadows
                 && table.PassMode == passMode
                 && table.LightingProfileMask == lightingProfileMask
-                && (lightingProfileMask == 0 || (lmVersion == table.LightmapVersion && probeVersion == table.ProbeSetVersion && reflVersion == table.ReflectionVersion))
+                && (lightingProfileMask == 0 || (lmVersion == table.LightmapVersion && probeVersion == table.ProbeSetVersion && reflVersion == table.ReflectionVersion && outsideHull == table.OutsideHullStrategy && lppvCount == table.LppvCount))
                 && SameString(pipeline, table.Pipeline)
                 && SameTags(table.Tags, passTags)
                 && useSortLayer == table.UseSortLayer
@@ -3195,9 +3223,14 @@ namespace Unbound.Runtime
                         {
                             int q = mat.QueueForDraw();
                             bool hd = mat.HasDisabledPasses;
-                            bool hp = mat.shader == null || !mat.shader.IsLodHidden;
-                            int pc = mat.shader?.PassInfo is { Found: true } info ? info.ForwardPasses.Count : 1;
-                            if (hp != cm.HasPass || hd != cm.HasDisabled || q != cm.Queue || pc != cm.PassCount)
+                            var sh = mat.shader;
+                            bool hp = sh == null || !sh.IsLodHidden;
+                            int pc = sh?.PassInfo is { Found: true } info ? info.ForwardPasses.Count : 1;
+                            int sid = sh != null ? sh.GetInstanceID() : 0;
+                            int addPass = mat.PassDisabled("ForwardAdd") ? -1 : ForwardAddPass(sh);
+                            bool isVl = ClassifyVertexLit(sh) != VertexLitKind.None;
+                            if (hp != cm.HasPass || hd != cm.HasDisabled || q != cm.Queue || pc != cm.PassCount
+                                || sid != cm.ShaderId || addPass != cm.ForwardAddPass || isVl != cm.IsVertexLit)
                             {
                                 reusable = false;
                                 break;
@@ -3270,6 +3303,8 @@ namespace Unbound.Runtime
                 table.LightmapVersion = lmVersion;
                 table.ProbeSetVersion = probeVersion;
                 table.ReflectionVersion = reflVersion;
+                table.OutsideHullStrategy = outsideHull;
+                table.LppvCount = lppvCount;
                 table.Pipeline = pipeline;
                 table.Tags = passTags != null ? passTags.ToArray() : Array.Empty<string>();
                 table.UseSortLayer = useSortLayer;
@@ -3309,12 +3344,18 @@ namespace Unbound.Runtime
             bool hasPass;
             bool enableInst = mat.enableInstancing;
             bool supportsInst = false;
+            int addPass = -1;
+            bool isVertexLit = false;
             if (passMode == RenderWorldNative.PassModeBuiltinForward)
             {
                 queue = mat.QueueForDraw();
                 hasDisabled = mat.HasDisabledPasses;
-                hasPass = mat.shader == null || !mat.shader.IsLodHidden;
-                passCount = mat.shader?.PassInfo is { Found: true } info ? info.ForwardPasses.Count : 1;
+                var sh = mat.shader;
+                hasPass = sh == null || !sh.IsLodHidden;
+                passCount = sh?.PassInfo is { Found: true } info ? info.ForwardPasses.Count : 1;
+                shaderId = sh != null ? sh.GetInstanceID() : 0;
+                addPass = mat.PassDisabled("ForwardAdd") ? -1 : ForwardAddPass(sh);
+                isVertexLit = ClassifyVertexLit(sh) != VertexLitKind.None;
             }
             else
             {
@@ -3332,10 +3373,12 @@ namespace Unbound.Runtime
                 Queue = queue,
                 PassCount = passCount,
                 ShaderId = shaderId,
+                ForwardAddPass = addPass,
                 VariantKey = variantKey,
                 Handle = handle,
                 HasPass = hasPass,
                 HasDisabled = hasDisabled,
+                IsVertexLit = isVertexLit,
                 EnableInstancing = enableInst,
                 SupportsInstancing = supportsInst,
             };
@@ -3596,6 +3639,7 @@ namespace Unbound.Runtime
                             SyncNativeDrawStringIds(perObjectData, isBuiltinForward: false);
                             mixRlmStrId = GfxStream.InternPropertyIdForNative(s_RenderingLayerId);
                             mixEp.RenderingLayerStrId = mixRlmStrId;
+                            mixEp.SortingCriteria = (uint)criteria | RenderWorldNative.SortFlagSkipSort;
                             RenderWorldNative.DrawTableSortAndEmitMixed(table.TableId, in mixEp, ReadOnlySpan<NativeSortKey>.Empty, out mixRes);
                             seg = ref mixRes.SegmentsPtr[si];
                         }
@@ -4271,6 +4315,18 @@ namespace Unbound.Runtime
                             {
                                 var smr = skinBatch[i];
                                 int smrSlot = smr.m_NativeRenderSlot;
+                                if (smrSlot >= 0)
+                                {
+                                    // Preserve original visible-slot Sequence order for batched skins.
+                                    for (int vk = 0; vk < visCountShadow; vk++)
+                                    {
+                                        if (res.VisPtr[vk] == (uint)smrSlot)
+                                        {
+                                            s_Sequence = seqBase + (long)vk * SlotSeqStride;
+                                            break;
+                                        }
+                                    }
+                                }
                                 if (smrSlot >= 0 && TryPopulateSkinnedNativeDrawTableSlot(table, smrSlot, smr, stamp,
                                     isShadows: true, RenderWorldNative.PassModeSrpTagged, passTags, rangeLow, rangeHigh,
                                     useSortLayer, useQueue, useFrontToBack: false, backToFront: false,
@@ -4285,6 +4341,7 @@ namespace Unbound.Runtime
                                 try { smr.CollectDraws(context, listItems); }
                                 catch (Exception e) { Debug.LogException(e, smr); }
                             }
+                            s_Sequence = Math.Max(s_Sequence, res.NextSequence);
                         }
                         finally
                         {
@@ -4357,6 +4414,9 @@ namespace Unbound.Runtime
             if (visibleCount <= 0 || visibleSlots == null) return s_Items.Count == 0;
             if (!RenderWorldNative.HasDrawTable || s_ShadowSlotCacheDepth != 0 || GfxStream.HasActiveScissorOrPendingDrawState)
                 return false;
+            if (context.BuiltinVisibleLayoutEpoch != RenderRegistry.Renderers.SlotLayoutEpoch
+                || !RenderRegistry.Renderers.EnsureNativeSynced())
+                return false;
             if (camera.m_ReplacementShader != null || Trace.RenderDetailOn || s_ShadowmaskLight != null)
                 return false;
             for (int si = 0; si < Sources.Count; si++)
@@ -4402,6 +4462,15 @@ namespace Unbound.Runtime
             s_ShadowSlotCacheDepth++;
             var probeSnapshot = reflections ? ReflectionProbe.PinSnapshot() : default;
             uint globalKwBits = DrawKeywordTracker.Capture().GlobalBits;
+            var globalKws = Shader.s_GlobalKeywords;
+            if (globalKws.Count > 0)
+            {
+                if (globalKws.Contains("POINT")) globalKwBits |= 1u << 16;
+                if (globalKws.Contains("SPOT")) globalKwBits |= 1u << 17;
+                if (globalKws.Contains("DIRECTIONAL")) globalKwBits |= 1u << 18;
+                if (globalKws.Contains("POINT_COOKIE")) globalKwBits |= 1u << 19;
+                if (globalKws.Contains("DIRECTIONAL_COOKIE")) globalKwBits |= 1u << 20;
+            }
             try
             {
                 Unbound.Runtime.Jobs.JobSystem.SyncTransformJobs();
@@ -4493,7 +4562,12 @@ namespace Unbound.Runtime
                         continue;
                     }
                     if (!TryPopulateBuiltinNativeSlot(table, slot, r, stamp, rangeLow, rangeHigh, reflections, anyTextMesh, hasWindTrees, context))
+                    {
+                        RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
+                            ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence);
+                        table.Populated = true;
                         return false;
+                    }
                 }
                 s_Sequence = Math.Max(s_Sequence, res.NextSequence);
                 SyncNativeDrawStringIds(PerObjectData.Lightmaps | PerObjectData.LightProbe | PerObjectData.OcclusionProbe | PerObjectData.ReflectionProbes, isBuiltinForward: true);
@@ -4664,7 +4738,8 @@ namespace Unbound.Runtime
             NativeSlotLighting slotLighting = default;
             if (!BakedLighting.TryFillNativeSlotLighting(mr, lightmaps: true, probes: true, proxyVolumes: true, isSrp: false, ref slotLighting))
                 return false;
-            if (reflections) ReflectionProbe.FillNativeSlotReflection(mr, srp: false, ref slotLighting);
+            if (reflections && !ReflectionProbe.FillNativeSlotReflection(mr, srp: false, ref slotLighting))
+                return false;
 
             TransformHierarchyHeader* modelHeader = null;
             uint modelSlot = 0;
@@ -4798,7 +4873,7 @@ namespace Unbound.Runtime
                     NativeSlotLighting slotLighting = default;
                     bool lightingOk = isShadows || BakedLighting.TryFillNativeSlotLighting(mr, lightmaps, probes, proxyVolumes, isSrp: true, ref slotLighting);
                     if (lightingOk && !isShadows && reflections)
-                        ReflectionProbe.FillNativeSlotReflection(mr, srp: true, ref slotLighting);
+                        lightingOk = ReflectionProbe.FillNativeSlotReflection(mr, srp: true, ref slotLighting);
 
                     bool usesCombined = mr.UsesCombinedStaticMesh(out var combined);
                     bool isStaticBatched = usesCombined && mr.m_StaticBatchSubMeshCount > 0;
@@ -5017,7 +5092,8 @@ namespace Unbound.Runtime
             {
                 if (!BakedLighting.TryFillNativeSlotLighting(smr, lightmaps, probes, proxyVolumes, isSrp: true, ref slotLighting))
                     return false;
-                if (reflections) ReflectionProbe.FillNativeSlotReflection(smr, srp: true, ref slotLighting);
+                if (reflections && !ReflectionProbe.FillNativeSlotReflection(smr, srp: true, ref slotLighting))
+                    return false;
             }
             if (s_PopulateEntriesScratch.Length < matCount)
                 s_PopulateEntriesScratch = new NativeDrawEntry[Math.Max(matCount, s_PopulateEntriesScratch.Length * 2)];
@@ -6134,7 +6210,7 @@ namespace Unbound.Runtime
             Material overrideMaterial = null)
         {
             if (criteria == SortingCriteria.None || order.Length <= 1) return;
-            if (!RenderWorldNative.HasDrawTable)
+            if (!RenderWorldNative.HasNativeSort)
             {
                 SortRendererListManagedFallback(items, order, criteria);
                 return;
@@ -6462,6 +6538,7 @@ namespace Unbound.Runtime
                 if (visCount > 0)
                     visBuf.AsSpan(0, visCount).CopyTo(context.BuiltinVisibleSlots);
                 context.BuiltinVisibleCount = visCount;
+                context.BuiltinVisibleLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
                 for (int i = 0; i < visCount; i++)
                 {
                     uint entry = visBuf[i];
@@ -7683,7 +7760,7 @@ namespace Unbound.Runtime
         {
             int n = items.Count;
             if (n <= 1) return;
-            if (!RenderWorldNative.HasDrawTable)
+            if (!RenderWorldNative.HasNativeSort)
             {
                 items.Sort((a, b) =>
                 {

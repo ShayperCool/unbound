@@ -3,8 +3,8 @@
 
 use crate::bvh::{BVH_THRESHOLD, RendererBvh};
 use crate::hierarchy::{
-    self, HIERARCHY_FLAG_HAS_RENDER_LINK, HIERARCHY_FLAG_RELEASED, NODE_FLAG_ALIVE,
-    NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
+    self, HIERARCHY_FLAG_HAS_RECT, HIERARCHY_FLAG_HAS_RENDER_LINK, HIERARCHY_FLAG_RELEASED,
+    NODE_FLAG_ALIVE, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
 };
 use crate::math;
 use std::ptr;
@@ -155,8 +155,11 @@ impl SortingGroupTable {
             mark_header_has_render_link(g.transform_header);
         }
         self.distances.resize(self.groups.len(), 0.0);
+        self.distances.fill(0.0);
         self.level_ranges.resize(self.groups.len(), (0, 0));
+        self.level_ranges.fill((0, 0));
         self.outermost_layer_values.resize(self.groups.len(), 0);
+        self.outermost_layer_values.fill(0);
         self.levels.clear();
     }
 
@@ -202,7 +205,9 @@ impl SortingGroupTable {
                 // SAFETY: `transform_header` is scrubbed before destruction.
                 unsafe {
                     let h = &mut *g.transform_header;
-                    if (h.flags & HIERARCHY_FLAG_RELEASED) == 0 && g.transform_slot < h.count {
+                    if (h.flags & (HIERARCHY_FLAG_RELEASED | HIERARCHY_FLAG_HAS_RECT)) == 0
+                        && g.transform_slot < h.count
+                    {
                         let ts = g.transform_slot as usize;
                         let nf = *h.node_flags.add(ts);
                         if (nf & NODE_FLAG_ALIVE) != 0 {

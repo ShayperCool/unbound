@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using UnityEngine.Rendering;
@@ -1168,6 +1169,382 @@ namespace UnityEngine.Tests
             cb.Dispose();
 
             Assert.Equal(0L, after - before);
+        }
+
+        [Fact]
+        public void AddingRendererUnderExistingSortingGroupSyncsNatively()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = false;
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("LateSgQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestLateSg\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "LateSgMat", renderQueue = 3000 });
+
+            var goGroupA = Track(new GameObject("LateGroupA"));
+            var sgA = goGroupA.AddComponent<SortingGroup>();
+            sgA.sortingOrder = 5;
+
+            var rA1 = MakeMeshRenderer("A1", new Vector3(-2f, 0f, 0f), mesh, mat);
+            rA1.transform.SetParent(goGroupA.transform, false);
+            rA1.sortingOrder = 10;
+
+            var rOutside = MakeMeshRenderer("Outside", new Vector3(2f, 0f, 0f), mesh, mat);
+            rOutside.sortingOrder = 10; // Outside group order 10 > Group A order 5.
+
+            List<(ulong Material, Matrix4x4 Model)> DrawTrans()
+            {
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                {
+                    criteria = SortingCriteria.CommonTransparent,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.transparent);
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                GfxStream.Flush();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                var ops = ReadDrawOps(GfxStream.Recorded);
+                FrameBuilder.EndFrameShadowSlotCache();
+                return ops;
+            }
+
+            // Warm SortingGroup sync before adding the new child renderer.
+            var ops1 = DrawTrans();
+            Assert.Equal(2, ops1.Count);
+            Assert.Equal(-2f, ops1[0].Model.m03, 3);
+            Assert.Equal(2f, ops1[1].Model.m03, 3);
+
+            // Add a brand-new renderer directly under existing GroupA (own order 99, but enclosed by GroupA order 5!).
+            var rLate = Track(new GameObject("LateChild"));
+            rLate.transform.SetParent(goGroupA.transform, false);
+            rLate.transform.position = new Vector3(0f, 0f, 0f);
+            rLate.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var mrLate = rLate.AddComponent<MeshRenderer>();
+            mrLate.sharedMaterial = mat;
+            mrLate.sortingOrder = 99;
+
+            // Must sort inside GroupA (order 5) BEFORE Outside (order 10), even though mrLate.sortingOrder == 99!
+            var ops2 = DrawTrans();
+            Assert.Equal(3, ops2.Count);
+            Assert.Equal(-2f, ops2[0].Model.m03, 3); // A1 (GroupA 5, child 10)
+            Assert.Equal(0f, ops2[1].Model.m03, 3);  // LateChild (GroupA 5, child 99)
+            Assert.Equal(2f, ops2[2].Model.m03, 3);  // Outside (order 10)
+        }
+
+        [Fact]
+        public void BuiltinMaterialShaderSwitchInvalidatesCachedDrawTable()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            FrameBuilder.EnsureRegistered();
+            GraphicsSettings.defaultRenderPipeline = null;
+
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            var prevPixelLights = QualitySettings.pixelLightCount;
+            try
+            {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                {
+                    bool hasAdd = name.Contains("TestBuiltinLit", StringComparison.Ordinal);
+                    object[] passes = hasAdd
+                        ? new object[]
+                        {
+                            new { name = "BASE", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardBase" } },
+                            new { name = "ADD", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardAdd" } },
+                        }
+                        : new object[]
+                        {
+                            new { name = "BASE", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardBase" } },
+                        };
+                    return JsonSerializer.Serialize(new
+                    {
+                        shader = name,
+                        found = true,
+                        tags = new Dictionary<string, string>(),
+                        passes,
+                    });
+                };
+                QualitySettings.pixelLightCount = 4;
+
+                var cam = MakeCamera();
+                cam.enabled = false;
+                cam.allowHDR = false;
+                cam.allowMSAA = false;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                var target = Track(new RenderTexture(16, 16, 16));
+                cam.targetTexture = target;
+
+                var mesh = MakeQuadMesh("SwitchQuad");
+                var unlitShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestBuiltinUnlit\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } } }"));
+                var litShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestBuiltinLit\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } Pass { Tags { \"LightMode\"=\"ForwardAdd\" } } } }"));
+                var mat = Track(new Material(unlitShader) { name = "SwitchMat", renderQueue = 2000 });
+                MakeMeshRenderer("Target", Vector3.zero, mesh, mat);
+
+                var pointGo = Track(new GameObject("SwitchPoint"));
+                pointGo.transform.position = new Vector3(0f, 0f, -1f);
+                var point = pointGo.AddComponent<Light>();
+                point.type = LightType.Point;
+                point.range = 10f;
+
+                // Frame 1 & 2 with Unlit shader (1 ForwardBase draw, no ForwardAdd).
+                GfxStream.Flush();
+                cam.Render();
+                Assert.Single(ReadDrawOps(GfxStream.Recorded));
+                FrameBuilder.EndFrameShadowSlotCache();
+
+                // Switch shader to Lit (same queue 2000, same ForwardPasses.Count = 1, now has ForwardAdd!).
+                mat.shader = litShader;
+                GfxStream.Flush();
+                cam.Render();
+                Assert.Equal(2, ReadDrawOps(GfxStream.Recorded).Count);
+                FrameBuilder.EndFrameShadowSlotCache();
+            }
+            finally
+            {
+                QualitySettings.pixelLightCount = prevPixelLights;
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+            }
+        }
+
+        [Fact]
+        public void PerObjectDataLightDataOffsetPopulatedWithoutPriorFillLightIndices()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = false;
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("LightOffsetQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestLightOffset\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "LightOffsetMat", renderQueue = 2000 });
+
+            MakeMeshRenderer("R0", new Vector3(-1f, 0f, 0f), mesh, mat);
+            MakeMeshRenderer("R1", new Vector3(1f, 0f, 0f), mesh, mat);
+
+            var lightGo = Track(new GameObject("OffsetPoint"));
+            lightGo.transform.position = new Vector3(0f, 0f, -1f);
+            var point = lightGo.AddComponent<Light>();
+            point.type = LightType.Point;
+            point.range = 10f;
+
+            var ctx = new ScriptableRenderContext();
+            Assert.True(cam.TryGetCullingParameters(out var cullParams));
+            var culling = ctx.Cull(ref cullParams);
+            // Do NOT call culling.FillLightAndReflectionProbeIndices before drawing!
+            var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+            {
+                criteria = SortingCriteria.None,
+            })
+            {
+                enableInstancing = false,
+                perObjectData = PerObjectData.LightData | PerObjectData.LightIndices,
+            };
+            var filtering = new FilteringSettings(RenderQueueRange.opaque);
+            var rlp = new RendererListParams(culling, drawing, filtering);
+            var rl = ctx.CreateRendererList(ref rlp);
+            var cb = new CommandBuffer();
+            cb.DrawRendererList(rl);
+            GfxStream.Flush();
+            ctx.ExecuteCommandBuffer(cb);
+            ctx.Submit();
+            cb.Dispose();
+
+            var bytes = GfxStream.Recorded;
+            var ops = ReadDrawOps(bytes);
+            Assert.Equal(2, ops.Count);
+
+            // Inspect unity_LightData vectors in the stream: R0 gets offset 0 (count 1), R1 gets offset 1 (count 1)!
+            uint lightDataStrId = GfxStream.TryGetInternedPropertyId(Shader.PropertyToID("unity_LightData"));
+            Assert.NotEqual(0u, lightDataStrId);
+            var lightDataVecs = ReadDrawVectorProps(bytes, lightDataStrId);
+            Assert.Equal(2, lightDataVecs.Count);
+            Assert.Equal(0f, lightDataVecs[0].x, 3);
+            Assert.Equal(1f, lightDataVecs[0].y, 3);
+            Assert.Equal(1f, lightDataVecs[1].x, 3);
+            Assert.Equal(1f, lightDataVecs[1].y, 3);
+            FrameBuilder.EndFrameShadowSlotCache();
+        }
+
+        [Fact]
+        public void DynamicRendererMovingUpdatesLightProbesNatively()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = false;
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("ProbeMoveQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestProbeMove\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "ProbeMoveMat", renderQueue = 2000 });
+            var mr = MakeMeshRenderer("Mover", new Vector3(-2f, 0f, 0f), mesh, mat);
+            mr.lightProbeUsage = LightProbeUsage.BlendProbes;
+
+            // Build a probe set where x = -2 has high red DC (1.0) and x = +2.5 has low red DC (0.1).
+            var probePositions = new[]
+            {
+                new Vector3(-2f, 0f, 0f),
+                new Vector3(2.5f, 0f, 0f),
+                new Vector3(0f, 4f, 0f),
+                new Vector3(0f, 0f, 4f),
+            };
+            string probeJson = JsonSerializer.Serialize(new
+            {
+                positions = probePositions.SelectMany(p => new[] { p.x, p.y, p.z }),
+                coefficients = probePositions.SelectMany(p => Enumerable.Range(0, 27).Select(k => k == 0 ? (p.x < 0f ? 1.0f : 0.1f) : 0f)),
+                hullRays = Array.Empty<float>(),
+                tetrahedra = Array.Empty<object>(),
+            });
+            var probes = Track(LightProbes.FromJson(JsonDocument.Parse(probeJson).RootElement));
+            var prevProbes = LightmapSettings.lightProbes;
+            try
+            {
+                LightmapSettings.lightProbes = probes;
+
+                Vector4 DrawAndReadShAr()
+                {
+                    var ctx = new ScriptableRenderContext();
+                    Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                    var culling = ctx.Cull(ref cullParams);
+                    var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                    {
+                        criteria = SortingCriteria.CommonOpaque,
+                    })
+                    {
+                        enableInstancing = false,
+                        perObjectData = PerObjectData.LightProbe,
+                    };
+                    var filtering = new FilteringSettings(RenderQueueRange.opaque);
+                    var rlp = new RendererListParams(culling, drawing, filtering);
+                    var rl = ctx.CreateRendererList(ref rlp);
+                    var cb = new CommandBuffer();
+                    cb.DrawRendererList(rl);
+                    GfxStream.Flush();
+                    ctx.ExecuteCommandBuffer(cb);
+                    ctx.Submit();
+                    cb.Dispose();
+                    var bytes = GfxStream.Recorded;
+                    uint shArId = GfxStream.TryGetInternedPropertyId(Shader.PropertyToID("unity_SHAr"));
+                    Assert.NotEqual(0u, shArId);
+                    var vecs = ReadDrawVectorProps(bytes, shArId);
+                    Assert.Single(vecs);
+                    FrameBuilder.EndFrameShadowSlotCache();
+                    return vecs[0];
+                }
+
+                // Frame 1 at x = -2 (red region): SHAr.w should be higher than at x = +2 (blue region).
+                var shAtRed = DrawAndReadShAr();
+                mr.transform.position = new Vector3(2.5f, 0f, 0f);
+                var shAtBlue = DrawAndReadShAr();
+                Assert.True(shAtRed.w > shAtBlue.w + 0.1f, $"Expected moving renderer to update light probe SHAr.w: red={shAtRed.w}, blue={shAtBlue.w}");
+            }
+            finally
+            {
+                LightmapSettings.lightProbes = prevProbes;
+            }
+        }
+
+        static List<Vector4> ReadDrawVectorProps(ReadOnlySpan<byte> buf, uint targetPropStrId)
+        {
+            var values = new List<Vector4>();
+            int pos = 0;
+            while (pos < buf.Length)
+            {
+                byte op = buf[pos++];
+                switch (op)
+                {
+                    case 3: pos += 24; break;
+                    case 4: pos += 25; break;
+                    case 5: pos += 16; break;
+                    case 6:
+                    {
+                        uint flags = BitConverter.ToUInt32(buf.Slice(pos + 128, 4));
+                        pos += 132 + ((flags & 512) != 0 ? 8 : 0);
+                        break;
+                    }
+                    case 7: pos = SkipDrawProperty(buf, pos); break;
+                    case 8: pos += 5; break;
+                    case 9:
+                    {
+                        pos += 24 + 64 + 16 + 8;
+                        byte flags = buf[pos++];
+                        pos += 16;
+                        if ((flags & 32) == 0)
+                        {
+                            uint n = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                            pos += 4;
+                            for (uint i = 0; i < n; i++)
+                            {
+                                uint strId = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                                byte kind = buf[pos + 4];
+                                if (strId == targetPropStrId && kind == 1)
+                                {
+                                    values.Add(new Vector4(
+                                        BitConverter.ToSingle(buf.Slice(pos + 5, 4)),
+                                        BitConverter.ToSingle(buf.Slice(pos + 9, 4)),
+                                        BitConverter.ToSingle(buf.Slice(pos + 13, 4)),
+                                        BitConverter.ToSingle(buf.Slice(pos + 17, 4))));
+                                }
+                                pos = SkipDrawProperty(buf, pos);
+                            }
+                        }
+                        break;
+                    }
+                    case 15: pos += 4; break;
+                    case 16:
+                    {
+                        uint n = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                        pos += 4 + (int)n * 4;
+                        break;
+                    }
+                    case 19: pos += 1; break;
+                    case 41: pos += 4; break;
+                    case 44:
+                    {
+                        uint len = BitConverter.ToUInt32(buf.Slice(pos + 4, 4));
+                        pos += 8 + (int)len;
+                        break;
+                    }
+                    case 45:
+                    {
+                        uint count = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                        byte flags = buf[pos + 4];
+                        pos += 5;
+                        int floats = (int)count * 16;
+                        if ((flags & 1) != 0) floats += (int)count * 4;
+                        if ((flags & 2) != 0) floats += (int)count * 2;
+                        if ((flags & 4) != 0) floats += (int)count * 4;
+                        pos += floats * 4;
+                        break;
+                    }
+                    case 46: pos += 12; break;
+                    case 47: pos += 1; break;
+                    default:
+                        throw new InvalidOperationException($"Unexpected opcode {op} at offset {pos - 1} (len={buf.Length})");
+                }
+            }
+            return values;
         }
     }
 }
