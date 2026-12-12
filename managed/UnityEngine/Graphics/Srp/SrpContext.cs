@@ -1583,7 +1583,15 @@ namespace Unbound.Runtime
 
         static readonly List<LightImportance.Candidate> s_IndexCandidates = new List<LightImportance.Candidate>();
         static readonly Dictionary<uint, (int Offset, int Count)> s_InstancedLightRanges = new Dictionary<uint, (int, int)>();
+        static readonly Dictionary<uint, int> s_InstancedLightObjectSlot = new Dictionary<uint, int>();
         static int[] s_CombinedIndices = Array.Empty<int>();
+        static NativePreparedLight[] s_NativeLights = new NativePreparedLight[64];
+        static NativeLightObject[] s_NativeLightObjects = new NativeLightObject[256];
+        static Renderer[] s_NativeLightRenderers = new Renderer[256];
+        static int[] s_NativeLightQueuedIndices = new int[256];
+        static (int QueuedIdx, int Slot)[] s_NativeQueuedAliases = new (int, int)[64];
+        static NativePreparedProbe[] s_NativeProbes = new NativePreparedProbe[32];
+        static NativeProbeObject[] s_NativeProbeObjects = new NativeProbeObject[256];
 
         /// <summary>Resolves <see cref="DrawingSettings.mainLightIndex"/>: an explicit non-negative
         /// index stays as given; the default (-1) selects the visible non-ForceVertex directional
@@ -1651,10 +1659,16 @@ namespace Unbound.Runtime
             data.LightInLightmap.Clear();
             data.RendererLightRanges.Clear();
             data.QueuedLightRanges.Clear();
-            var candidates = s_IndexCandidates;
             int visibleCount = data.Visible.Count;
             var prepared = EnsurePreparedLights(data, out bool hasSubtractiveLight);
             bool hasLights = prepared.Length > 0;
+            if (RenderWorldNative.HasLightIndexing)
+            {
+                EnsureLightIndicesNative(data, prepared, hasLights, hasSubtractiveLight);
+                data.LightIndicesBuilt = true;
+                return;
+            }
+            var candidates = s_IndexCandidates;
             for (int rIdx = 0; rIdx < visibleCount; rIdx++)
             {
                 var r = data.Visible[rIdx];
@@ -1716,6 +1730,166 @@ namespace Unbound.Runtime
             data.LightIndicesBuilt = true;
         }
 
+        static void EnsureLightIndicesNative(
+            CullingData data,
+            ReadOnlySpan<LightImportance.PreparedLight> prepared,
+            bool hasLights,
+            bool hasSubtractiveLight)
+        {
+            int nativeLightCount = 0;
+            if (hasLights)
+            {
+                if (s_NativeLights.Length < prepared.Length)
+                    s_NativeLights = new NativePreparedLight[Math.Max(prepared.Length, s_NativeLights.Length * 2)];
+                for (int i = 0; i < prepared.Length; i++)
+                {
+                    ref readonly var p = ref prepared[i];
+                    int mapped = data.MapLightIndex(p.Index);
+                    if (mapped < 0) continue;
+                    var nl = new NativePreparedLight
+                    {
+                        MappedIndex = mapped,
+                        LightType = (int)p.Type,
+                        CullingMask = p.CullingMask,
+                        InLightmap = p.InLightmap ? 1u : 0u,
+                        Position = p.Position,
+                        RangeSq = p.RangeSq,
+                        FalloffFactor = p.FalloffFactor,
+                        Brightness = p.Brightness,
+                        DirectionalImportance = p.DirectionalImportance,
+                        RenderModeBias = p.RenderModeBiasValue,
+                    };
+                    if (p.Type == LightType.Spot)
+                    {
+                        nl.PlaneN[0] = p.P0N; nl.PlaneAbsN[0] = p.P0A; nl.PlaneD[0] = p.P0D;
+                        nl.PlaneN[1] = p.P1N; nl.PlaneAbsN[1] = p.P1A; nl.PlaneD[1] = p.P1D;
+                        nl.PlaneN[2] = p.P2N; nl.PlaneAbsN[2] = p.P2A; nl.PlaneD[2] = p.P2D;
+                        nl.PlaneN[3] = p.P3N; nl.PlaneAbsN[3] = p.P3A; nl.PlaneD[3] = p.P3D;
+                        nl.PlaneN[4] = p.P4N; nl.PlaneAbsN[4] = p.P4A; nl.PlaneD[4] = p.P4D;
+                        nl.PlaneN[5] = p.P5N; nl.PlaneAbsN[5] = p.P5A; nl.PlaneD[5] = p.P5D;
+                    }
+                    s_NativeLights[nativeLightCount++] = nl;
+                }
+            }
+
+            int visibleCount = data.Visible.Count;
+            int queuedCount = data.QueuedVisible.Count;
+            int maxObjects = visibleCount + queuedCount;
+            if (maxObjects == 0) return;
+
+            if (s_NativeLightObjects.Length < maxObjects)
+            {
+                int cap = Math.Max(maxObjects, s_NativeLightObjects.Length * 2);
+                s_NativeLightObjects = new NativeLightObject[cap];
+                s_NativeLightRenderers = new Renderer[cap];
+                s_NativeLightQueuedIndices = new int[cap];
+            }
+
+            int objCount = 0;
+            for (int rIdx = 0; rIdx < visibleCount; rIdx++)
+            {
+                var r = data.Visible[rIdx];
+                if (!r || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                if (hasLights && hasSubtractiveLight && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE)
+                    Stubs.Ignored("CullingResults.lightIndexCount(subtractive lightmap)", "is unmeasured for lightmapped renderers under Subtractive mixed lighting");
+                var bounds = r.BoundsFast;
+                s_NativeLightObjects[objCount] = new NativeLightObject
+                {
+                    BoundsCenter = bounds.center,
+                    BoundsExtents = bounds.extents,
+                    LayerBit = 1 << r.m_GameObject.m_Layer,
+                };
+                s_NativeLightRenderers[objCount] = r;
+                objCount++;
+            }
+            int rendererObjCount = objCount;
+
+            int aliasCount = 0;
+            s_InstancedLightObjectSlot.Clear();
+            for (int qIdx = 0; qIdx < queuedCount; qIdx++)
+            {
+                var q = data.QueuedVisible[qIdx];
+                if (q.Lighting.Cast == ShadowCastingMode.ShadowsOnly) continue;
+                uint instCall = q.Setup?.MeshInstanceCall ?? 0;
+                if (instCall != 0 && s_InstancedLightObjectSlot.TryGetValue(instCall, out int sharedSlot))
+                {
+                    if (aliasCount >= s_NativeQueuedAliases.Length)
+                        Array.Resize(ref s_NativeQueuedAliases, s_NativeQueuedAliases.Length * 2);
+                    s_NativeQueuedAliases[aliasCount++] = (qIdx, sharedSlot);
+                    continue;
+                }
+                var bounds = q.WorldBounds ?? FrameBuilder.WorldBounds(q.Mesh.bounds, q.Matrix);
+                s_NativeLightObjects[objCount] = new NativeLightObject
+                {
+                    BoundsCenter = bounds.center,
+                    BoundsExtents = bounds.extents,
+                    LayerBit = 1 << q.Layer,
+                };
+                s_NativeLightQueuedIndices[objCount] = qIdx;
+                if (instCall != 0) s_InstancedLightObjectSlot[instCall] = objCount;
+                objCount++;
+            }
+            s_InstancedLightObjectSlot.Clear();
+
+            if (objCount == 0) return;
+
+            if (nativeLightCount == 0)
+            {
+                for (int i = 0; i < rendererObjCount; i++)
+                {
+                    data.RendererLightRanges[s_NativeLightRenderers[i]] = (0, 0);
+                    s_NativeLightRenderers[i] = null;
+                }
+                for (int i = rendererObjCount; i < objCount; i++)
+                    data.QueuedLightRanges[s_NativeLightQueuedIndices[i]] = (0, 0);
+                for (int i = 0; i < aliasCount; i++)
+                    data.QueuedLightRanges[s_NativeQueuedAliases[i].QueuedIdx] = (0, 0);
+                return;
+            }
+
+            if (RenderWorldNative.TryAssignObjectLights(
+                s_NativeLights.AsSpan(0, nativeLightCount),
+                s_NativeLightObjects.AsSpan(0, objCount),
+                maxLightsPerObject: 0u,
+                writeInLightmap: hasSubtractiveLight,
+                out var ranges,
+                out var indices,
+                out var inLm))
+            {
+                if (indices.Length > 0)
+                {
+                    CollectionsMarshal.SetCount(data.LightIndices, indices.Length);
+                    indices.CopyTo(CollectionsMarshal.AsSpan(data.LightIndices));
+                    if (hasSubtractiveLight)
+                    {
+                        CollectionsMarshal.SetCount(data.LightInLightmap, inLm.Length);
+                        inLm.CopyTo(CollectionsMarshal.AsSpan(data.LightInLightmap));
+                    }
+                }
+                for (int i = 0; i < rendererObjCount; i++)
+                {
+                    ref readonly var rg = ref ranges[i];
+                    data.RendererLightRanges[s_NativeLightRenderers[i]] = ((int)rg.Offset, (int)rg.Count);
+                    s_NativeLightRenderers[i] = null;
+                }
+                for (int i = rendererObjCount; i < objCount; i++)
+                {
+                    ref readonly var rg = ref ranges[i];
+                    data.QueuedLightRanges[s_NativeLightQueuedIndices[i]] = ((int)rg.Offset, (int)rg.Count);
+                }
+                for (int i = 0; i < aliasCount; i++)
+                {
+                    var (qIdx, slot) = s_NativeQueuedAliases[i];
+                    ref readonly var rg = ref ranges[slot];
+                    data.QueuedLightRanges[qIdx] = ((int)rg.Offset, (int)rg.Count);
+                }
+                return;
+            }
+
+            // Clear cached references if native assignment ever failed unexpectedly.
+            Array.Clear(s_NativeLightRenderers, 0, rendererObjCount);
+        }
+
         /// <summary>Builds per-object reflection probe indices for all visible non-ShadowsOnly
         /// renderers in <see cref="CullingData.Probes"/> order, matching Unity 6000.0.71f1
         /// (tests/projects/cullindexlists): skips <see cref="ReflectionProbeUsage.Off"/>, tests
@@ -1729,6 +1903,12 @@ namespace Unbound.Runtime
             int probeCount = data.Probes.IsCreated ? data.Probes.Length : 0;
             if (probeCount > 0)
             {
+                if (RenderWorldNative.HasLightIndexing)
+                {
+                    EnsureProbeIndicesNative(data, probeCount);
+                    data.ProbeIndicesBuilt = true;
+                    return;
+                }
                 int visibleCount = data.Visible.Count;
                 for (int rIdx = 0; rIdx < visibleCount; rIdx++)
                 {
@@ -1747,6 +1927,57 @@ namespace Unbound.Runtime
                 }
             }
             data.ProbeIndicesBuilt = true;
+        }
+
+        static void EnsureProbeIndicesNative(CullingData data, int probeCount)
+        {
+            if (s_NativeProbes.Length < probeCount)
+                s_NativeProbes = new NativePreparedProbe[Math.Max(probeCount, s_NativeProbes.Length * 2)];
+            int nativeProbeCount = 0;
+            for (int i = 0; i < probeCount; i++)
+            {
+                int mapped = data.MapProbeIndex(i);
+                if (mapped < 0) continue;
+                var b = data.Probes[i].bounds;
+                s_NativeProbes[nativeProbeCount++] = new NativePreparedProbe
+                {
+                    MappedIndex = mapped,
+                    Min = b.min,
+                    Max = b.max,
+                };
+            }
+            if (nativeProbeCount == 0) return;
+
+            int visibleCount = data.Visible.Count;
+            if (visibleCount == 0) return;
+            if (s_NativeProbeObjects.Length < visibleCount)
+                s_NativeProbeObjects = new NativeProbeObject[Math.Max(visibleCount, s_NativeProbeObjects.Length * 2)];
+
+            int objCount = 0;
+            for (int rIdx = 0; rIdx < visibleCount; rIdx++)
+            {
+                var r = data.Visible[rIdx];
+                if (!r || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly || r.reflectionProbeUsage == ReflectionProbeUsage.Off) continue;
+                var probeBounds = r.probeAnchor is { } anchor && anchor
+                    ? new Bounds(anchor.position, Vector3.zero)
+                    : r.bounds;
+                s_NativeProbeObjects[objCount++] = new NativeProbeObject
+                {
+                    Min = probeBounds.min,
+                    Max = probeBounds.max,
+                };
+            }
+            if (objCount == 0) return;
+
+            if (RenderWorldNative.TryAssignObjectProbes(
+                s_NativeProbes.AsSpan(0, nativeProbeCount),
+                s_NativeProbeObjects.AsSpan(0, objCount),
+                maxProbesPerObject: 0u,
+                out var indices) && indices.Length > 0)
+            {
+                CollectionsMarshal.SetCount(data.ProbeIndices, indices.Length);
+                indices.CopyTo(CollectionsMarshal.AsSpan(data.ProbeIndices));
+            }
         }
 
         internal static int LightIndexCount(CullingData data)

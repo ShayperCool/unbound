@@ -145,6 +145,20 @@ namespace UnityEngine.Tests
                 Assert.Equal(0u, RenderWorldNative.UpsertTerrainTrees(0, Vector3.zero, Vector3.one, ReadOnlySpan<NativeTerrainTreePartDesc>.Empty, ReadOnlySpan<NativeTerrainTreeInstance>.Empty));
                 RenderWorldNative.DestroyTerrainTrees(1);
                 Assert.False(RenderWorldNative.TryCullTerrainTrees(1, default, out _, out _));
+                Assert.False(RenderWorldNative.HasLightIndexing);
+                Assert.False(RenderWorldNative.TryAssignObjectLights(
+                    ReadOnlySpan<NativePreparedLight>.Empty,
+                    new NativeLightObject[1],
+                    0u,
+                    false,
+                    out _,
+                    out _,
+                    out _));
+                Assert.False(RenderWorldNative.TryAssignObjectProbes(
+                    new NativePreparedProbe[1],
+                    new NativeProbeObject[1],
+                    0u,
+                    out _));
             }
             finally
             {
