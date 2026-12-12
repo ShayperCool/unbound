@@ -29,18 +29,21 @@ pub mod spatial;
 pub(crate) mod wavetable;
 
 use anyhow::Result;
-use mixer::SharedRing;
 pub use mixer::{
     Clip, ClipStore, Mixer, MixerConfig, PreparedClipPcm, SourceParams, StreamProvider,
 };
+use mixer::{PublishedSourceSnapshot, SharedRing};
 use protocol::{
     AudioFramePacket, AudioSourceCommand, AudioSourceState, AudioStatus, Callback, callback,
     command, frame_flags, source_flags, voice_state,
 };
-use queue::{AudioCommand, FrameUpdate, LockFreeQueue, Pop, in_audio_callback, invoke_callback};
+use queue::{
+    AudioCommand, FrameUpdate, LockFreeQueue, Pop, RetiredPayload, in_audio_callback,
+    invoke_callback,
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
@@ -275,6 +278,12 @@ struct PublishedSource {
     /// Queued commands for this source not yet drained into `Mixer`.
     in_flight: u32,
     clip: u64,
+    /// Clip currently playing on the main voice (0 when idle or clipless generator).
+    active_main_clip: u64,
+    /// True if any active one-shot voice on this source plays a clip with >2 channels.
+    active_multichannel_one_shot: bool,
+    /// True if a render-time multichannel rejection is pending reporting.
+    input_rejected: bool,
     flags: u32,
     pitch: f32,
     spatial_blend: f32,
@@ -301,6 +310,41 @@ impl PublishedSource {
     }
 }
 
+/// Leaf-locked snapshot of registered audio plugin metadata so queries (e.g. `AudioMixer.Build`
+/// reading `mixer_effect_params`) never acquire `Engine::mixer` and cannot deadlock inside
+/// audio callbacks.
+#[derive(Default)]
+struct PluginMetadataCache {
+    spatializer_names: Vec<String>,
+    spatializer_name: String,
+    mixer_effect_names: Vec<String>,
+    mixer_effect_params: HashMap<String, Vec<plugin::ParamDef>>,
+    sidechain_targets: HashSet<String>,
+}
+
+impl PluginMetadataCache {
+    fn from_registry(plugins: &plugin::PluginRegistry) -> Self {
+        let mixer_effect_names = plugins.mixer_effect_names();
+        let mut mixer_effect_params = HashMap::with_capacity(mixer_effect_names.len());
+        let mut sidechain_targets = HashSet::new();
+        for name in &mixer_effect_names {
+            if let Some(defs) = plugins.effect_param_defs(name) {
+                mixer_effect_params.insert(name.clone(), defs.to_vec());
+            }
+            if plugins.effect_can_be_sidechain_target(name) {
+                sidechain_targets.insert(name.clone());
+            }
+        }
+        Self {
+            spatializer_names: plugins.spatializer_names(),
+            spatializer_name: plugins.spatializer_name(),
+            mixer_effect_names,
+            mixer_effect_params,
+            sidechain_targets,
+        }
+    }
+}
+
 /// Leaf-locked control/query snapshot shared between main thread, callbacks, and the audio thread.
 ///
 /// Lock order invariant: NEVER held while acquiring `Engine::mixer` or `ClipStore` or while
@@ -308,8 +352,6 @@ impl PublishedSource {
 struct PublishedState {
     sources: HashMap<u64, PublishedSource>,
     source_rings: HashMap<u64, SharedRing>,
-    spatializer_floats: HashMap<(u64, i32), f32>,
-    ambisonic_floats: HashMap<(u64, i32), f32>,
     completed_stream_tokens: Vec<(u64, i32)>,
 }
 
@@ -318,17 +360,17 @@ impl Default for PublishedState {
         Self {
             sources: HashMap::with_capacity(64),
             source_rings: HashMap::with_capacity(16),
-            spatializer_floats: HashMap::new(),
-            ambisonic_floats: HashMap::new(),
             completed_stream_tokens: Vec::with_capacity(64),
         }
     }
 }
 
-/// Reusable scratch buffers owned by a drainer so RT command drains allocate nothing.
+/// Reusable scratch buffers owned by a drainer so RT command drains and publishes allocate nothing
+/// and never nest `ClipStore` inside `PublishedState`.
 struct DrainScratch {
     in_flight: Vec<u64>,
     released: Vec<u64>,
+    state_snapshot: Vec<PublishedSourceSnapshot>,
 }
 
 impl DrainScratch {
@@ -336,11 +378,16 @@ impl DrainScratch {
         Self {
             in_flight: Vec::with_capacity(128),
             released: Vec::with_capacity(16),
+            state_snapshot: Vec::with_capacity(64),
         }
     }
 }
 
-fn apply_frame_update(mixer: &mut Mixer, frame: FrameUpdate) {
+fn apply_frame_update(
+    mixer: &mut Mixer,
+    frame: FrameUpdate,
+    retire: Option<&LockFreeQueue<RetiredPayload>>,
+) {
     mixer.listener = frame.listener;
     mixer.listener_matrix = frame.listener_matrix;
     mixer.listener_volume = frame.listener_volume.max(0.0);
@@ -350,11 +397,14 @@ fn apply_frame_update(mixer: &mut Mixer, frame: FrameUpdate) {
     mixer.listener_plan = frame.listener_plan;
     mixer.surround_effects = frame.flags & frame_flags::SURROUND_EFFECTS != 0;
     mixer.listener_chain_measured = frame.flags & frame_flags::LISTENER_CHAIN != 0;
-    mixer.update_listener_filters(
-        frame.listener_filters.map_err(anyhow::Error::msg),
+    let displaced = mixer.update_listener_filters_replacing(
+        frame.listener_filters,
         frame.flags & frame_flags::EFFECT_TRANSITIONS != 0,
         frame.flags & frame_flags::SURROUND_EFFECTS != 0,
     );
+    if let (Some(retire), Some(filters)) = (retire, displaced) {
+        retire.push(RetiredPayload::Filters(filters));
+    }
     mixer.update_zone(&frame.zone, frame.flags & frame_flags::ZONE_STARTUP != 0);
     mixer.update_suspension();
 }
@@ -363,10 +413,13 @@ fn apply_frame_update(mixer: &mut Mixer, frame: FrameUpdate) {
 ///
 /// When `blocking_on_inconsistent` is `false` (real-time audio thread), an in-progress producer
 /// swap stops draining after a short spin so the audio thread never stalls waiting on a preempted
-/// producer; remaining items are picked up on the next render quantum.
+/// producer; remaining items are picked up on the next render quantum, and displaced heap payloads
+/// are sent to `retire` to be freed on the main thread.
+#[allow(clippy::too_many_arguments)]
 fn drain_commands_locked(
     mixer: &mut Mixer,
     queue: &LockFreeQueue<AudioCommand>,
+    retire: Option<&LockFreeQueue<RetiredPayload>>,
     published: &RwLock<PublishedState>,
     config_snapshot: &ConfigSnapshot,
     clock: &Clock,
@@ -393,9 +446,12 @@ fn drain_commands_locked(
                         output_ring,
                     } => {
                         if let Some(ring) = output_ring {
-                            mixer.attach_source_output_ring(handle, ring);
+                            mixer.attach_source_output_ring(handle, ring, true);
                         }
-                        let _ = mixer.update_source(handle, params);
+                        let (_, displaced) = mixer.update_source_replacing(handle, params);
+                        if let (Some(retire), Some(old_params)) = (retire, displaced) {
+                            retire.push(RetiredPayload::Params(old_params));
+                        }
                         scratch.in_flight.push(handle);
                     }
                     AudioCommand::SourceCommand { handle, command } => {
@@ -403,29 +459,18 @@ fn drain_commands_locked(
                         scratch.in_flight.push(handle);
                     }
                     AudioCommand::ReleaseSource { handle } => {
-                        mixer.release_source(handle);
+                        let removed = mixer.release_source_returning(handle);
+                        if let (Some(retire), Some(source)) = (retire, removed) {
+                            retire.push(RetiredPayload::Source(source));
+                        }
                         scratch.in_flight.push(handle);
                         scratch.released.push(handle);
                     }
                     AudioCommand::SourceSetSpatialize { handle, spatialize } => {
                         mixer.source_set_spatialize(handle, spatialize);
                     }
-                    AudioCommand::SetSpatializerFloat {
-                        handle,
-                        index,
-                        value,
-                    } => {
-                        let _ = mixer.set_spatializer_float(handle, index, value);
-                    }
-                    AudioCommand::SetAmbisonicFloat {
-                        handle,
-                        index,
-                        value,
-                    } => {
-                        let _ = mixer.set_ambisonic_float(handle, index, value);
-                    }
                     AudioCommand::AttachOutputRing { handle, ring } => {
-                        mixer.attach_source_output_ring(handle, ring);
+                        mixer.attach_source_output_ring(handle, ring, false);
                     }
                     AudioCommand::UpdateGroup {
                         handle,
@@ -435,7 +480,7 @@ fn drain_commands_locked(
                         mixer.update_group(handle, gain, pitch);
                     }
                     AudioCommand::Frame(frame) => {
-                        apply_frame_update(mixer, frame);
+                        apply_frame_update(mixer, frame, retire);
                     }
                     AudioCommand::SetCallback(cb) => {
                         mixer.set_callback(cb);
@@ -462,7 +507,9 @@ fn drain_commands_locked(
             published,
             config_snapshot,
             clock,
-            Some(scratch),
+            scratch,
+            true,
+            retire,
             blocking_on_inconsistent,
         );
     }
@@ -470,22 +517,28 @@ fn drain_commands_locked(
 }
 
 /// Refreshes leaf-locked [`PublishedState`], [`ConfigSnapshot`], and [`Clock`] from `mixer`.
+/// Snapshots source states under `ClipStore::read()` FIRST and drops it before acquiring
+/// `PublishedState::write()`, preserving the strict non-nesting leaf-lock DAG.
 /// When `allow_insert` is `false` (real-time audio thread and reset worker), does zero heap
 /// allocations by only updating pre-registered source entries.
+#[allow(clippy::too_many_arguments)]
 fn publish_after_mixer_update(
     mixer: &mut Mixer,
     published: &RwLock<PublishedState>,
     config_snapshot: &ConfigSnapshot,
     clock: &Clock,
-    drained: Option<&DrainScratch>,
+    scratch: &mut DrainScratch,
+    apply_drained: bool,
+    retire: Option<&LockFreeQueue<RetiredPayload>>,
     allow_insert: bool,
 ) {
     clock.store(mixer);
     config_snapshot
         .playing_sources
         .store(mixer.playing_sources(), Ordering::Release);
+    mixer.snapshot_source_states(&mut scratch.state_snapshot);
     let mut pub_state = published.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(scratch) = drained {
+    if apply_drained {
         for &handle in &scratch.in_flight {
             if let Some(entry) = pub_state.sources.get_mut(&handle) {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
@@ -498,36 +551,47 @@ fn publish_after_mixer_update(
                 .is_some_and(|e| e.in_flight == 0 && e.released);
             if remove {
                 pub_state.sources.remove(&handle);
-                pub_state.source_rings.remove(&handle);
+                if let Some(ring) = pub_state.source_rings.remove(&handle)
+                    && let Some(retire) = retire
+                {
+                    retire.push(RetiredPayload::Ring(ring));
+                }
             }
         }
     }
     mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
-    mixer.write_source_states(&mut |handle, state| {
-        if let Some(entry) = pub_state.sources.get_mut(&handle) {
+    for snap in &scratch.state_snapshot {
+        if let Some(entry) = pub_state.sources.get_mut(&snap.handle) {
             if entry.in_flight == 0 && !entry.released {
-                entry.state = state;
+                entry.state = snap.state;
+                entry.active_main_clip = snap.active_main_clip;
+                entry.active_multichannel_one_shot = snap.active_multichannel_one_shot;
+                entry.input_rejected = snap.input_rejected;
             }
         } else if allow_insert {
             pub_state.sources.insert(
-                handle,
+                snap.handle,
                 PublishedSource {
-                    state,
+                    state: snap.state,
+                    active_main_clip: snap.active_main_clip,
+                    active_multichannel_one_shot: snap.active_multichannel_one_shot,
+                    input_rejected: snap.input_rejected,
                     ..Default::default()
                 },
             );
         }
-    });
+    }
 }
 
-/// Dispatches any buffered `STREAM_VOICE_COMPLETED` tokens on the main thread outside all locks.
+/// Dispatches any buffered `STREAM_VOICE_COMPLETED` tokens on the main thread outside all locks,
+/// draining without dropping `completed_stream_tokens`'s pre-allocated capacity.
 fn dispatch_completed_stream_tokens(published: &RwLock<PublishedState>, callback: &AtomicCallback) {
     let tokens: Vec<(u64, i32)> = {
         let mut pub_state = published.write().unwrap_or_else(|e| e.into_inner());
         if pub_state.completed_stream_tokens.is_empty() {
             return;
         }
-        std::mem::take(&mut pub_state.completed_stream_tokens)
+        pub_state.completed_stream_tokens.drain(..).collect()
     };
     if let Some(cb) = callback.load() {
         for (handle, token) in tokens {
@@ -576,6 +640,7 @@ impl ResetWorker {
         let thread = std::thread::Builder::new()
             .name("unbound-audio-reset".into())
             .spawn(move || {
+                let mut scratch = DrainScratch::new();
                 while let Ok(mut buffer) = receiver.recv() {
                     {
                         let mut mixer = worker_mixer.lock().unwrap_or_else(|e| e.into_inner());
@@ -594,6 +659,8 @@ impl ResetWorker {
                             &published,
                             &config_snapshot,
                             &clock,
+                            &mut scratch,
+                            false,
                             None,
                             false,
                         );
@@ -653,7 +720,10 @@ pub struct Engine {
     listener_output: SharedRing,
     listener_output_wanted: Arc<AtomicBool>,
     cmd_queue: Arc<LockFreeQueue<AudioCommand>>,
+    retire_queue: Arc<LockFreeQueue<RetiredPayload>>,
+    retire_drain_lock: Mutex<()>,
     published: Arc<RwLock<PublishedState>>,
+    plugin_meta: RwLock<PluginMetadataCache>,
     config_snapshot: Arc<ConfigSnapshot>,
     callback: Arc<AtomicCallback>,
     clock: Arc<Clock>,
@@ -766,6 +836,7 @@ impl Engine {
             num_real_voices: settings.real_voices,
             num_virtual_voices: settings.virtual_voices,
         };
+        let plugin_meta = RwLock::new(PluginMetadataCache::from_registry(&mixer.plugins));
         let published = Arc::new(RwLock::new(PublishedState::default()));
         // Eagerly initialize platform RwLock on the control thread so RT publishes allocate nothing.
         drop(published.read());
@@ -775,7 +846,10 @@ impl Engine {
             listener_output,
             listener_output_wanted,
             cmd_queue: Arc::new(LockFreeQueue::new()),
+            retire_queue: Arc::new(LockFreeQueue::with_prealloc(32)),
+            retire_drain_lock: Mutex::new(()),
             published,
+            plugin_meta,
             config_snapshot: Arc::new(ConfigSnapshot::default()),
             callback: Arc::new(AtomicCallback::default()),
             clock: Arc::new(Clock::default()),
@@ -805,6 +879,7 @@ impl Engine {
             drain_commands_locked(
                 &mut guard,
                 &self.cmd_queue,
+                None,
                 &self.published,
                 &self.config_snapshot,
                 &self.clock,
@@ -815,36 +890,22 @@ impl Engine {
         guard
     }
 
-    /// Non-blocking opportunistic drain: if the mixer render lock is currently idle and we are not
-    /// inside an audio callback, drains queued commands and refreshes snapshots; otherwise returns
-    /// immediately without waiting on the real-time audio thread.
-    fn try_flush_commands(&self) {
-        if in_audio_callback() {
+    /// Frees any heap payloads retired off the real-time audio thread; called on the main thread.
+    fn reclaim_retired_payloads(&self) {
+        if !self.retire_queue.has_pending() {
             return;
         }
-        if let Ok(mut guard) = self.mixer.try_lock() {
-            if self.cmd_queue.has_pending() {
-                let mut scratch = DrainScratch::new();
-                drain_commands_locked(
-                    &mut guard,
-                    &self.cmd_queue,
-                    &self.published,
-                    &self.config_snapshot,
-                    &self.clock,
-                    &mut scratch,
-                    false,
-                );
-            } else {
-                publish_after_mixer_update(
-                    &mut guard,
-                    &self.published,
-                    &self.config_snapshot,
-                    &self.clock,
-                    None,
-                    true,
-                );
+        let Ok(_guard) = self.retire_drain_lock.try_lock() else {
+            return;
+        };
+        loop {
+            // SAFETY: `retire_drain_lock` guarantees single-consumer access to `retire_queue`.
+            match unsafe { self.retire_queue.try_pop() } {
+                Pop::Data(payload) => drop(payload),
+                Pop::Empty | Pop::Inconsistent => break,
             }
         }
+        self.retire_queue.reclaim_overflow();
     }
 
     /// The mixer configuration for `requested` on a device of `device_channels` (None: the
@@ -870,6 +931,7 @@ impl Engine {
     fn build_render_fn(&self) -> RenderFn {
         let mixer = self.mixer.clone();
         let cmd_queue = self.cmd_queue.clone();
+        let retire_queue = self.retire_queue.clone();
         let published = self.published.clone();
         let config_snapshot = self.config_snapshot.clone();
         let clock = self.clock.clone();
@@ -884,6 +946,7 @@ impl Engine {
             drain_commands_locked(
                 &mut mixer,
                 &cmd_queue,
+                Some(&retire_queue),
                 &published,
                 &config_snapshot,
                 &clock,
@@ -896,7 +959,9 @@ impl Engine {
                 &published,
                 &config_snapshot,
                 &clock,
-                None,
+                &mut drain_scratch,
+                false,
+                Some(&retire_queue),
                 false,
             );
         })
@@ -941,11 +1006,14 @@ impl Engine {
             mixer.requested_speaker_mode = requested.speaker_mode;
             mixer.discard_output = device.is_none();
             self.config_snapshot.store(&mixer);
+            let mut scratch = DrainScratch::new();
             publish_after_mixer_update(
                 &mut mixer,
                 &self.published,
                 &self.config_snapshot,
                 &self.clock,
+                &mut scratch,
+                false,
                 None,
                 true,
             );
@@ -1152,10 +1220,17 @@ impl Engine {
     }
 
     pub fn clip_data(&self, handle: u64, offset: usize, data: &mut [f32], write: bool) -> bool {
-        self.clip_store
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clip_data(handle, offset, data, write)
+        if write {
+            self.clip_store
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clip_data_write(handle, offset, data)
+        } else {
+            self.clip_store
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clip_data_read(handle, offset, data)
+        }
     }
 
     pub fn release_clip(&self, handle: u64) {
@@ -1177,6 +1252,7 @@ impl Engine {
         if has_multichannel && !self.has_device() && !in_audio_callback() {
             let mut mixer = self.mixer();
             let result = mixer.update_source(handle, params);
+            let ring = mixer.source_output_ring(handle);
             {
                 let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
                 let entry = pub_state.sources.entry(handle).or_default();
@@ -1190,12 +1266,18 @@ impl Engine {
                         src.params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
                     entry.released = false;
                 }
+                if let Some(ring) = ring {
+                    pub_state.source_rings.entry(handle).or_insert(ring);
+                }
             }
+            let mut scratch = DrainScratch::new();
             publish_after_mixer_update(
                 &mut mixer,
                 &self.published,
                 &self.config_snapshot,
                 &self.clock,
+                &mut scratch,
+                false,
                 None,
                 true,
             );
@@ -1203,25 +1285,66 @@ impl Engine {
             dispatch_completed_stream_tokens(&self.published, &self.callback);
             return result;
         }
+        // Only reject actively playing multichannel voices or a prior render-time rejection,
+        // matching `Mixer::update_source` (idle sources with a multichannel clip return 0).
         let mut rejected = false;
         if has_multichannel && self.output_rules.multichannel_voices {
-            let speaker_mode = self.config_snapshot.speaker_mode.load(Ordering::Acquire);
-            let has_active_ambi = self
-                .config_snapshot
-                .has_active_ambisonic
-                .load(Ordering::Acquire);
-            let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
-            if Mixer::input_mode_rejects_clip(
-                &params,
-                true,
-                speaker_mode,
-                has_active_ambi,
-                store.clip(params.clip),
-            ) {
-                rejected = true;
+            let (active_main_clip, active_mc_one_shot, prior_rejected) = {
+                let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+                pub_state
+                    .sources
+                    .get(&handle)
+                    .map_or((0, false, false), |e| {
+                        let main_clip = if e.state.main != voice_state::NONE {
+                            e.active_main_clip
+                        } else {
+                            0
+                        };
+                        (
+                            main_clip,
+                            e.state.one_shots > 0 && e.active_multichannel_one_shot,
+                            e.input_rejected,
+                        )
+                    })
+            };
+            rejected = prior_rejected;
+            if !rejected && (active_main_clip != 0 || active_mc_one_shot) {
+                let speaker_mode = self.config_snapshot.speaker_mode.load(Ordering::Acquire);
+                let has_active_ambi = self
+                    .config_snapshot
+                    .has_active_ambisonic
+                    .load(Ordering::Acquire);
+                let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+                if active_main_clip != 0
+                    && Mixer::input_mode_rejects_clip(
+                        &params,
+                        true,
+                        speaker_mode,
+                        has_active_ambi,
+                        store.clip(active_main_clip),
+                    )
+                {
+                    rejected = true;
+                } else if active_mc_one_shot {
+                    // Any 3+ channel non-ambisonic one-shot is rejected whenever the mode is
+                    // Unsupported (3D in Prologic).
+                    let probe_clip = Clip {
+                        channels: 4,
+                        ..Default::default()
+                    };
+                    if Mixer::input_mode_rejects_clip(
+                        &params,
+                        true,
+                        speaker_mode,
+                        false,
+                        Some(&probe_clip),
+                    ) {
+                        rejected = true;
+                    }
+                }
             }
         }
-        let output_ring = {
+        {
             let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
             let entry = pub_state.sources.entry(handle).or_default();
             entry.in_flight += 1;
@@ -1232,7 +1355,8 @@ impl Engine {
             entry.spatial_blend_scalar = params.spatial_blend_scalar;
             entry.spatial_blend_curve_2d = params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
             entry.released = false;
-            if params.has(source_flags::KEEP_OUTPUT)
+            entry.input_rejected = false;
+            let output_ring = if params.has(source_flags::KEEP_OUTPUT)
                 && !pub_state.source_rings.contains_key(&handle)
             {
                 let ring = SharedRing::new();
@@ -1240,13 +1364,14 @@ impl Engine {
                 Some(ring)
             } else {
                 None
-            }
-        };
-        self.cmd_queue.push(AudioCommand::UpdateSource {
-            handle,
-            params,
-            output_ring,
-        });
+            };
+            // Push while holding `published.write()` so PublishedState order == cmd_queue FIFO order.
+            self.cmd_queue.push(AudioCommand::UpdateSource {
+                handle,
+                params,
+                output_ring,
+            });
+        }
         if rejected {
             mixer::INPUT_UNSUPPORTED
         } else {
@@ -1270,21 +1395,28 @@ impl Engine {
                     entry.clip = src.params.clip;
                     entry.flags = src.params.flags;
                     entry.pitch = src.params.pitch;
+                    entry.spatial_blend = src.params.spatial_blend;
+                    entry.spatial_blend_scalar = src.params.spatial_blend_scalar;
+                    entry.spatial_blend_curve_2d =
+                        src.params.spatial_blend_curve.iter().all(|v| *v <= 0.0);
                 }
             }
+            let mut scratch = DrainScratch::new();
             publish_after_mixer_update(
                 &mut mixer,
                 &self.published,
                 &self.config_snapshot,
                 &self.clock,
+                &mut scratch,
+                false,
                 None,
                 true,
             );
             return i32::from(admitted);
         }
         // Lock-free path for real-time audio mode and re-entrant audio callbacks:
-        // validate admission against ClipStore + PublishedState, update optimistic state, and
-        // enqueue onto the lock-free command queue without touching `Engine::mixer`.
+        // validate admission against ClipStore + PublishedState (without nesting locks), update
+        // optimistic state, and enqueue onto `cmd_queue` atomically under `published.write()`.
         let speaker_mode = self.config_snapshot.speaker_mode.load(Ordering::Acquire);
         let has_active_ambi = self
             .config_snapshot
@@ -1296,58 +1428,83 @@ impl Engine {
             .load(Ordering::Acquire)
             .max(1);
         let now = self.clock.frames();
-        let (admission_params, main_clip, current_main_state) = {
-            let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
-            match pub_state.sources.get(&handle) {
-                Some(entry) => (entry.as_admission_params(), entry.clip, entry.state.main),
-                None => (SourceParams::default(), 0, voice_state::NONE),
-            }
-        };
-        let (clip_exists, clip_frames, clip_rejected) = {
-            let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (admission_params, main_clip) = {
+                let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+                match pub_state.sources.get(&handle) {
+                    Some(entry) if !entry.released => (entry.as_admission_params(), entry.clip),
+                    _ => (SourceParams::default(), 0),
+                }
+            };
             let target_clip = match cmd.kind {
                 command::PLAY_ONE_SHOT => cmd.clip,
                 command::PLAY | command::SEEK | command::UNPAUSE => main_clip,
                 _ => 0,
             };
-            let clip = store.clip(target_clip);
-            let rejected = match cmd.kind {
-                command::PLAY | command::PLAY_ONE_SHOT | command::UNPAUSE => {
-                    Mixer::input_mode_rejects_clip(
-                        &admission_params,
-                        self.output_rules.multichannel_voices,
-                        speaker_mode,
-                        has_active_ambi,
-                        clip,
-                    )
+            let (clip_exists, clip_frames, clip_channels, clip_rejected) = if target_clip != 0 {
+                let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+                let clip = store.clip(target_clip);
+                let rejected = match cmd.kind {
+                    command::PLAY | command::PLAY_ONE_SHOT | command::UNPAUSE => {
+                        Mixer::input_mode_rejects_clip(
+                            &admission_params,
+                            self.output_rules.multichannel_voices,
+                            speaker_mode,
+                            has_active_ambi,
+                            clip,
+                        )
+                    }
+                    _ => false,
+                };
+                (
+                    clip.is_some(),
+                    clip.map_or(0, |c| c.frames),
+                    clip.map_or(0, |c| c.channels),
+                    rejected,
+                )
+            } else {
+                (false, 0, 0, false)
+            };
+            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            // Re-verify `clip` / 2D status did not change between `ClipStore` read and `published.write()`.
+            let current_clip = pub_state
+                .sources
+                .get(&handle)
+                .filter(|e| !e.released)
+                .map_or(0, |e| e.clip);
+            let current_two_d = pub_state
+                .sources
+                .get(&handle)
+                .filter(|e| !e.released)
+                .is_none_or(PublishedSource::is_two_d);
+            if matches!(cmd.kind, command::PLAY | command::SEEK | command::UNPAUSE)
+                && (current_clip != main_clip
+                    || current_two_d != (admission_params.spatial_blend <= 0.0))
+            {
+                drop(pub_state);
+                continue;
+            }
+            if clip_rejected {
+                return mixer::INPUT_UNSUPPORTED;
+            }
+            let entry = pub_state.sources.entry(handle).or_default();
+            let admitted = match cmd.kind {
+                command::PLAY => {
+                    entry.state.main == voice_state::PAUSED
+                        || (entry.clip == 0 && (entry.flags & source_flags::FILTER) != 0)
+                        || clip_exists
                 }
+                command::PLAY_ONE_SHOT => clip_exists,
+                command::STOP
+                | command::STOP_MAIN
+                | command::PAUSE
+                | command::UNPAUSE
+                | command::SEEK
+                | command::SET_SCHEDULED_START
+                | command::SET_SCHEDULED_END
+                | command::RESET_COMPONENTS => true,
                 _ => false,
             };
-            (clip.is_some(), clip.map_or(0, |c| c.frames), rejected)
-        };
-        if clip_rejected {
-            return mixer::INPUT_UNSUPPORTED;
-        }
-        let admitted = match cmd.kind {
-            command::PLAY => {
-                current_main_state == voice_state::PAUSED
-                    || (main_clip == 0 && admission_params.has(source_flags::FILTER))
-                    || clip_exists
-            }
-            command::PLAY_ONE_SHOT => clip_exists,
-            command::STOP
-            | command::STOP_MAIN
-            | command::PAUSE
-            | command::UNPAUSE
-            | command::SEEK
-            | command::SET_SCHEDULED_START
-            | command::SET_SCHEDULED_END
-            | command::RESET_COMPONENTS => true,
-            _ => false,
-        };
-        {
-            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
-            let entry = pub_state.sources.entry(handle).or_default();
             entry.in_flight += 1;
             entry.released = false;
             match cmd.kind {
@@ -1367,22 +1524,27 @@ impl Engine {
                         };
                         entry.state.has_channel = 1;
                         entry.state.is_virtual = 0;
+                        entry.active_main_clip = entry.clip;
                     }
                 }
                 command::PLAY => {
                     entry.state.main = voice_state::NONE;
                     entry.state.has_channel = 0;
+                    entry.active_main_clip = 0;
                 }
                 command::STOP => {
                     entry.state.main = voice_state::NONE;
                     entry.state.one_shots = 0;
                     entry.state.has_channel = 0;
                     entry.state.position = 0.0;
+                    entry.active_main_clip = 0;
+                    entry.active_multichannel_one_shot = false;
                 }
                 command::STOP_MAIN => {
                     entry.state.main = voice_state::NONE;
                     entry.state.has_channel = 0;
                     entry.state.position = 0.0;
+                    entry.active_main_clip = 0;
                 }
                 command::PAUSE => {
                     if entry.state.main == voice_state::PLAYING
@@ -1399,6 +1561,9 @@ impl Engine {
                 command::PLAY_ONE_SHOT if admitted => {
                     entry.state.one_shots += 1;
                     entry.state.is_virtual = 0;
+                    if clip_channels > 2 {
+                        entry.active_multichannel_one_shot = true;
+                    }
                 }
                 command::SEEK => {
                     let pos = cmd.time.clamp(0.0, clip_frames as f64);
@@ -1406,29 +1571,19 @@ impl Engine {
                 }
                 _ => {}
             }
+            // Push while holding `published.write()` so PublishedState order == cmd_queue FIFO order.
+            self.cmd_queue.push(AudioCommand::SourceCommand {
+                handle,
+                command: cmd,
+            });
+            return i32::from(admitted);
         }
-        self.cmd_queue.push(AudioCommand::SourceCommand {
-            handle,
-            command: cmd,
-        });
-        i32::from(admitted)
     }
 
     pub fn source_state(&self, handle: u64) -> AudioSourceState {
         if !self.has_device() && !in_audio_callback() {
-            let mut mixer = self.mixer();
-            let state = mixer.source_state(handle);
-            publish_after_mixer_update(
-                &mut mixer,
-                &self.published,
-                &self.config_snapshot,
-                &self.clock,
-                None,
-                true,
-            );
-            return state;
+            return self.mixer().source_state(handle);
         }
-        self.try_flush_commands();
         let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
         pub_state
             .sources
@@ -1438,13 +1593,15 @@ impl Engine {
     }
 
     pub fn release_source(&self, handle: u64) {
-        {
-            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
-            let entry = pub_state.sources.entry(handle).or_default();
-            entry.in_flight += 1;
-            entry.released = true;
-            entry.state = AudioSourceState::default();
-        }
+        let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+        let entry = pub_state.sources.entry(handle).or_default();
+        entry.in_flight += 1;
+        entry.released = true;
+        entry.state = AudioSourceState::default();
+        entry.active_main_clip = 0;
+        entry.active_multichannel_one_shot = false;
+        entry.input_rejected = false;
+        // Push while holding `published.write()` so PublishedState order == cmd_queue FIFO order.
         self.cmd_queue.push(AudioCommand::ReleaseSource { handle });
     }
 
@@ -1496,6 +1653,9 @@ impl Engine {
             Some(ring) => ring,
             None => {
                 let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+                if !pub_state.sources.get(&handle).is_some_and(|e| !e.released) {
+                    return false;
+                }
                 let ring = pub_state
                     .source_rings
                     .entry(handle)
@@ -1580,24 +1740,44 @@ impl Engine {
     /// # Safety
     /// `get_defs` must be a valid `UnityGetAudioEffectDefinitions` function pointer.
     pub unsafe fn register_audio_plugin(&self, get_defs: *const std::ffi::c_void) -> usize {
+        if in_audio_callback() {
+            return 0;
+        }
         let mut mixer = self.mixer();
         let count = unsafe { mixer.register_audio_plugin(get_defs) };
         self.config_snapshot.store(&mixer);
+        let meta = PluginMetadataCache::from_registry(&mixer.plugins);
+        drop(mixer);
+        *self.plugin_meta.write().unwrap_or_else(|e| e.into_inner()) = meta;
         count
     }
 
     pub fn spatializer_plugin_names(&self) -> Vec<String> {
-        self.mixer().plugins.spatializer_names()
+        self.plugin_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .spatializer_names
+            .clone()
     }
 
     pub fn spatializer_plugin_name(&self) -> String {
-        self.mixer().plugins.spatializer_name()
+        self.plugin_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .spatializer_name
+            .clone()
     }
 
     pub fn set_spatializer_plugin_name(&self, name: &str) -> bool {
+        if in_audio_callback() {
+            return false;
+        }
         let mut mixer = self.mixer();
         let ok = mixer.set_spatializer_plugin_name(name);
         self.config_snapshot.store(&mixer);
+        let meta = PluginMetadataCache::from_registry(&mixer.plugins);
+        drop(mixer);
+        *self.plugin_meta.write().unwrap_or_else(|e| e.into_inner()) = meta;
         ok
     }
 
@@ -1607,92 +1787,56 @@ impl Engine {
     }
 
     pub fn set_spatializer_float(&self, handle: u64, index: i32, value: f32) -> bool {
-        if !self.has_device() && !in_audio_callback() {
-            let ok = self.mixer().set_spatializer_float(handle, index, value);
-            if ok {
-                self.published
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .spatializer_floats
-                    .insert((handle, index), value);
-            }
-            return ok;
+        if in_audio_callback() {
+            return false;
         }
-        self.published
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .spatializer_floats
-            .insert((handle, index), value);
-        self.cmd_queue.push(AudioCommand::SetSpatializerFloat {
-            handle,
-            index,
-            value,
-        });
-        true
+        self.mixer().set_spatializer_float(handle, index, value)
     }
 
     pub fn get_spatializer_float(&self, handle: u64, index: i32) -> Option<f32> {
-        if !self.has_device() && !in_audio_callback() {
-            return self.mixer().get_spatializer_float(handle, index);
+        if in_audio_callback() {
+            return None;
         }
-        self.published
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .spatializer_floats
-            .get(&(handle, index))
-            .copied()
+        self.mixer().get_spatializer_float(handle, index)
     }
 
     pub fn set_ambisonic_float(&self, handle: u64, index: i32, value: f32) -> bool {
-        if !self.has_device() && !in_audio_callback() {
-            let ok = self.mixer().set_ambisonic_float(handle, index, value);
-            if ok {
-                self.published
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .ambisonic_floats
-                    .insert((handle, index), value);
-            }
-            return ok;
+        if in_audio_callback() {
+            return false;
         }
-        self.published
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .ambisonic_floats
-            .insert((handle, index), value);
-        self.cmd_queue.push(AudioCommand::SetAmbisonicFloat {
-            handle,
-            index,
-            value,
-        });
-        true
+        self.mixer().set_ambisonic_float(handle, index, value)
     }
 
     pub fn get_ambisonic_float(&self, handle: u64, index: i32) -> Option<f32> {
-        if !self.has_device() && !in_audio_callback() {
-            return self.mixer().get_ambisonic_float(handle, index);
+        if in_audio_callback() {
+            return None;
         }
-        self.published
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .ambisonic_floats
-            .get(&(handle, index))
-            .copied()
+        self.mixer().get_ambisonic_float(handle, index)
     }
 
     pub fn mixer_effect_names(&self) -> Vec<String> {
-        self.mixer().plugins.mixer_effect_names()
+        self.plugin_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .mixer_effect_names
+            .clone()
     }
 
     pub fn mixer_effect_params(&self, name: &str) -> Option<Vec<plugin::ParamDef>> {
-        self.mixer()
-            .plugins
-            .effect_param_defs(name)
-            .map(|defs| defs.to_vec())
+        self.plugin_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .mixer_effect_params
+            .get(name)
+            .cloned()
     }
 
     pub fn mixer_effect_can_be_sidechain_target(&self, name: &str) -> bool {
-        self.mixer().plugins.effect_can_be_sidechain_target(name)
+        self.plugin_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sidechain_targets
+            .contains(name)
     }
 
     pub fn mixer_effect_get_float_buffer_into(
@@ -1702,6 +1846,9 @@ impl Engine {
         name: &str,
         out: &mut [f32],
     ) -> bool {
+        if in_audio_callback() {
+            return false;
+        }
         self.mixer()
             .effect_get_float_buffer(group_handle, effect_id, name, out)
     }
@@ -1762,11 +1909,14 @@ impl Engine {
         let mut pending = self.capture_pending.lock().unwrap();
         *pending = (*pending + mixer.config.sample_rate as f64 * delta_time as f64).max(0.0)
             - (length / mixer.config.output_channels()) as f64;
+        let mut scratch = DrainScratch::new();
         publish_after_mixer_update(
             &mut mixer,
             &self.published,
             &self.config_snapshot,
             &self.clock,
+            &mut scratch,
+            false,
             None,
             true,
         );
@@ -1791,11 +1941,14 @@ impl Engine {
             mixer.advance_virtual(buffers * buffer);
             *owed -= (buffers * buffer) as f64 / rate;
         }
+        let mut scratch = DrainScratch::new();
         publish_after_mixer_update(
             &mut mixer,
             &self.published,
             &self.config_snapshot,
             &self.clock,
+            &mut scratch,
+            false,
             None,
             true,
         );
@@ -1825,12 +1978,15 @@ impl Engine {
         if virtual_device && !in_audio_callback() {
             let status = {
                 let mut mixer = self.mixer();
-                apply_frame_update(&mut mixer, update);
+                apply_frame_update(&mut mixer, update, None);
+                let mut scratch = DrainScratch::new();
                 publish_after_mixer_update(
                     &mut mixer,
                     &self.published,
                     &self.config_snapshot,
                     &self.clock,
+                    &mut scratch,
+                    false,
                     None,
                     true,
                 );
@@ -1845,13 +2001,14 @@ impl Engine {
                 }
             };
             self.cmd_queue.reclaim_overflow();
+            self.reclaim_retired_payloads();
             dispatch_completed_stream_tokens(&self.published, &self.callback);
             return status;
         }
         self.cmd_queue.push(AudioCommand::Frame(update));
         if !in_audio_callback() {
-            self.try_flush_commands();
             self.cmd_queue.reclaim_overflow();
+            self.reclaim_retired_payloads();
             dispatch_completed_stream_tokens(&self.published, &self.callback);
         }
         AudioStatus {
@@ -3109,12 +3266,154 @@ mod tests {
                     ..Default::default()
                 },
             );
+            let _ = engine.frame(&AudioFramePacket {
+                listener_volume: 1.0,
+                flags: frame_flags::HAS_LISTENER,
+                ..Default::default()
+            });
             allocations::start();
             render(&mut out, 2);
             let allocs = allocations::finish();
             assert_eq!(allocs, 0, "step {step} allocated on RT audio thread");
             assert!(out.iter().any(|&s| s != 0.0));
         }
+    }
+
+    #[test]
+    fn rt_idle_multichannel_source_is_not_rejected_until_playing_in_prologic_mode() {
+        let engine = Engine::new_with_output_rules(
+            ProjectAudioSettings {
+                sample_rate: 48000,
+                dsp_buffer_size: 256,
+                speaker_mode: mixer::speaker_mode::PROLOGIC,
+                ..Default::default()
+            },
+            false,
+            unbound_compat::AudioOutputRules {
+                multichannel_voices: true,
+                ..Default::default()
+            },
+        );
+        engine.has_device_flag.store(true, Ordering::Release);
+        engine.mixer().discard_output = false;
+        engine.add_clip(1, Clip::new(4, 48000, vec![0.25; 4 * 4800]));
+        let params_3d = SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            spatial_blend: 1.0,
+            spatial_blend_scalar: Some(1.0),
+            flags: source_flags::LOOP,
+            ..Default::default()
+        };
+        let params_2d = SourceParams {
+            spatial_blend: 0.0,
+            spatial_blend_scalar: Some(0.0),
+            ..params_3d.clone()
+        };
+        // Idle 3D multichannel source in Prologic mode must not be rejected on update_source.
+        assert_eq!(engine.update_source(11, params_3d.clone()), 0);
+        // Attempting to PLAY a 3D multichannel source in Prologic mode is rejected.
+        assert_eq!(
+            engine.source_command(
+                11,
+                AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                },
+            ),
+            mixer::INPUT_UNSUPPORTED
+        );
+
+        // Start playback in 2D (supported in Prologic), render so the voice is active,
+        // then switching the playing multichannel voice to 3D must return INPUT_UNSUPPORTED.
+        assert_eq!(engine.update_source(11, params_2d), 0);
+        assert_eq!(
+            engine.source_command(
+                11,
+                AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                },
+            ),
+            1
+        );
+        let _ = engine.frame(&AudioFramePacket {
+            listener_volume: 1.0,
+            flags: frame_flags::HAS_LISTENER,
+            ..Default::default()
+        });
+        let mut render = engine.build_render_fn();
+        let mut out = vec![0.0f32; 256 * 2];
+        render(&mut out, 2);
+        assert_eq!(
+            engine.update_source(11, params_3d),
+            mixer::INPUT_UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn rt_output_data_after_release_does_not_resurrect_source() {
+        let engine = Engine::new(
+            ProjectAudioSettings {
+                sample_rate: 48000,
+                dsp_buffer_size: 256,
+                ..Default::default()
+            },
+            false,
+        );
+        engine.has_device_flag.store(true, Ordering::Release);
+        engine.mixer().discard_output = false;
+        engine.add_clip(1, Clip::new(1, 48000, vec![0.5; 4800]));
+        assert_eq!(
+            engine.update_source(
+                42,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0,
+                    ..Default::default()
+                },
+            ),
+            0
+        );
+        let mut render = engine.build_render_fn();
+        let mut out = vec![0.0f32; 256 * 2];
+        render(&mut out, 2);
+
+        // Release source, then immediately query output_data before the next RT drain.
+        engine.release_source(42);
+        let mut probe = [0.0f32; 8];
+        let _ = engine.output_data(42, 0, &mut probe, -1);
+        render(&mut out, 2);
+
+        assert!(engine.mixer().source(42).is_none());
+        assert_eq!(engine.source_state(42).main, voice_state::NONE);
+    }
+
+    #[test]
+    fn plugin_metadata_and_buffer_queries_do_not_deadlock_inside_audio_callback() {
+        let engine = Arc::new(Engine::new(ProjectAudioSettings::default(), false));
+        // Hold the mixer mutex while another thread executes callback-safe queries.
+        let _mixer_guard = engine.mixer();
+        let engine_ref = engine.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = queue::AudioCallbackGuard::enter();
+            let _ = engine_ref.spatializer_plugin_names();
+            let _ = engine_ref.spatializer_plugin_name();
+            let _ = engine_ref.mixer_effect_names();
+            assert!(engine_ref.mixer_effect_params("NonExistent").is_none());
+            assert!(!engine_ref.mixer_effect_can_be_sidechain_target("NonExistent"));
+            let mut buf = [0.0f32; 4];
+            assert!(!engine_ref.mixer_effect_get_float_buffer_into(
+                1,
+                "NonExistent",
+                "buf",
+                &mut buf
+            ));
+        });
+        handle
+            .join()
+            .expect("plugin queries must never deadlock on mixer mutex");
     }
 
     #[test]

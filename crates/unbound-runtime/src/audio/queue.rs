@@ -5,7 +5,7 @@
 //! node pool). The audio thread drains commands once per render quantum with zero heap
 //! allocations and zero deallocations on the hot path.
 use super::{
-    mixer::{SharedRing, SourceParams},
+    mixer::{SharedRing, Source, SourceParams},
     protocol::{AudioFilterDescriptor, AudioSourceCommand, Callback},
     spatial,
 };
@@ -91,16 +91,6 @@ pub(crate) enum AudioCommand {
         handle: u64,
         spatialize: bool,
     },
-    SetSpatializerFloat {
-        handle: u64,
-        index: i32,
-        value: f32,
-    },
-    SetAmbisonicFloat {
-        handle: u64,
-        index: i32,
-        value: f32,
-    },
     AttachOutputRing {
         handle: u64,
         ring: SharedRing,
@@ -112,6 +102,16 @@ pub(crate) enum AudioCommand {
     },
     Frame(FrameUpdate),
     SetCallback(Option<Callback>),
+}
+
+/// Heap-owning values retired by the real-time audio thread and freed on the main thread so
+/// draining commands never allocates or deallocates on the audio device thread.
+#[allow(clippy::large_enum_variant, dead_code)]
+pub(crate) enum RetiredPayload {
+    Source(Source),
+    Params(SourceParams),
+    Filters(Result<Vec<AudioFilterDescriptor>, String>),
+    Ring(SharedRing),
 }
 
 /// Result of a single non-blocking pop from [`LockFreeQueue`].
@@ -188,7 +188,7 @@ impl<T> NodePool<T> {
         loop {
             let slot = &self.slots[pos & POOL_MASK];
             let seq = slot.seq.load(Ordering::Acquire);
-            let diff = seq as isize - pos as isize;
+            let diff = seq.wrapping_sub(pos) as isize;
             if diff == 0 {
                 match self.enqueue_pos.compare_exchange_weak(
                     pos,
@@ -217,7 +217,7 @@ impl<T> NodePool<T> {
         loop {
             let slot = &self.slots[pos & POOL_MASK];
             let seq = slot.seq.load(Ordering::Acquire);
-            let diff = seq as isize - pos.wrapping_add(1) as isize;
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
             if diff == 0 {
                 match self.dequeue_pos.compare_exchange_weak(
                     pos,
