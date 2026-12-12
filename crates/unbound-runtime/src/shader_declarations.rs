@@ -41,6 +41,24 @@
 //! its name-based behaviour.
 use std::sync::{Arc, RwLock};
 
+/// Maps the compatibility profile's shader keyword rules to `unbound-shaders`'s ShaderLab
+/// selection rules without coupling `unbound-shaders` to `unbound-compat`.
+pub fn selection_rules(
+    rules: Option<unbound_compat::ShaderKeywordRules>,
+) -> Option<unbound_shaders::shaderlab::SelectionRules> {
+    rules.map(|r| match r {
+        unbound_compat::ShaderKeywordRules::Unity6000_0 => {
+            unbound_shaders::shaderlab::SelectionRules::Unity6000_0
+        }
+    })
+}
+
+/// The project's folder for importer-generated shaders (`ShaderUtil.CreateShaderAsset`) inside
+/// Unbound's per-project directory (`unbound_project::unbound_dir`).
+pub fn generated_shaders(project_root: &std::path::Path) -> std::path::PathBuf {
+    unbound_shaders::shaderlab::generated_shaders_in(&unbound_project::unbound_dir(project_root))
+}
+
 pub trait Provider: Send + Sync {
     /// A shader by name (see the module documentation).
     fn shader(&self, name: &str) -> String;

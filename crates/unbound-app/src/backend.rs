@@ -458,7 +458,11 @@ impl<R> Inner<R> {
         let roots = &self.shader_roots;
         let rules = self.shader_rules;
         self.resolver.get_or_insert_with(|| {
-            let index = ShaderIndex::scan_for(roots, rules);
+            let index = ShaderIndex::scan_with(
+                roots,
+                unbound_runtime::shader_declarations::selection_rules(rules),
+                Some(unbound_project::is_unbound_dir),
+            );
             if !roots.is_empty() {
                 tracing::info!("indexed {} shaders", index.len());
             }

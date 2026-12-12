@@ -18,6 +18,24 @@
 //! `caps-metal.jsonl`; arm64). Not measured: that the active build target's list is not read.
 
 use std::fmt;
+use std::sync::OnceLock;
+
+static CURRENT_DEVICE: OnceLock<GraphicsDevice> = OnceLock::new();
+
+/// Sets the run's graphics device once at startup. Setting another device later is a bug.
+pub fn set_current_device(device: GraphicsDevice) {
+    let current = *CURRENT_DEVICE.get_or_init(|| device);
+    assert_eq!(current, device, "the graphics device was already chosen");
+}
+
+/// The run's graphics device; where nothing chose one (tools and tests that start no run), the
+/// OS's Editor's default (OpenGL Core on Linux, Metal on macOS).
+pub fn current_device() -> GraphicsDevice {
+    CURRENT_DEVICE
+        .get()
+        .copied()
+        .unwrap_or_else(|| HostOs::current().default_devices()[0])
+}
 
 /// A graphics device Unbound can run, with the `UnityEngine.Rendering.GraphicsDeviceType` value
 /// of each as its discriminant. The default is the Linux Editor's own, OpenGL Core.

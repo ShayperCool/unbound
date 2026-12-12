@@ -2,9 +2,9 @@
 //! one, compiled from Unity's sources), each with its program and its render state under the
 //! material's properties. A shader that is missing, or has no SubShader the built-in render
 //! pipeline runs and no fallback that has one, draws with Unity's error shader.
+pub use crate::material_props::{Material, PropName, PropertyIndex, PropertyValue};
 use crate::shaderlab::{PassInfo, PropertyDefault, ShaderIndex, ShaderLab, Value};
 use std::{collections::HashSet, sync::Arc};
-use unbound_runtime::render_protocol::owned::{Material, PropertyValue};
 
 /// Unity's error shader, used when the built-in sources (which hold the real one) are missing.
 const ERROR_SHADER: &str = r#"Shader "Hidden/InternalErrorShader" {
@@ -106,7 +106,7 @@ impl Default for RenderState {
 /// One pass a material draws.
 #[derive(Debug, Clone)]
 pub struct ResolvedPass {
-    pub program: unbound_shaders::Program,
+    pub program: crate::Program,
     pub state: RenderState,
     pub stencil_ref: u32,
     /// A `GrabPass`: the texture it copies the target into (it draws nothing).
@@ -136,7 +136,7 @@ pub struct ResolvedMaterial {
 impl ResolvedMaterial {
     /// Updates `self` in place for a new [`Material`] snapshot sharing the exact same shader
     /// selection string (`self.material.shader == material.shader`). Reuses `lab` and every
-    /// pass's HLSL [`unbound_shaders::Program`] without cloning, recomputing only dynamic
+    /// pass's HLSL [`crate::Program`] without cloning, recomputing only dynamic
     /// ShaderLab render states. Returns `(keywords_same, state_same, textures_same)`.
     pub fn update_same_shader_in_place(&mut self, material: Material) -> (bool, bool, bool) {
         let keywords_same = self.material.keywords == material.keywords;
@@ -361,7 +361,7 @@ impl Resolver {
                     "tags": p.states.tags,
                     "lighting": p.states.fixed.lighting.unwrap_or(false),
                     "supported": !p.unsupported_surface_pass(),
-                    "query_tags": unbound_assets::shader_tags::canonical_tags_for_rules(
+                    "query_tags": crate::shader_tags::canonical_tags_for_rules(
                         p.own_tags.iter(),
                         measured,
                     )
@@ -481,7 +481,7 @@ impl Resolver {
             .map(|pass| {
                 if let Some(name) = &pass.grab {
                     return Ok(ResolvedPass {
-                        program: unbound_shaders::Program {
+                        program: crate::Program {
                             file: lab.path.clone(),
                             source: String::new(),
                             cg: false,
@@ -539,11 +539,7 @@ impl Resolver {
     }
 
     /// The program a pass draws with: its own, or its fixed-function setup's.
-    fn pass_program(
-        &self,
-        lab: &ShaderLab,
-        pass: &PassInfo,
-    ) -> Result<unbound_shaders::Program, String> {
+    fn pass_program(&self, lab: &ShaderLab, pass: &PassInfo) -> Result<crate::Program, String> {
         if pass.glsl {
             return Err("GLSLPROGRAM passes are not supported".into());
         }
@@ -562,7 +558,7 @@ impl Resolver {
             ));
         }
         Ok(match &pass.program {
-            Some(p) => unbound_shaders::Program {
+            Some(p) => crate::Program {
                 file: p.file.clone(),
                 source: p.code.clone(),
                 cg: p.cg,
@@ -572,9 +568,9 @@ impl Resolver {
                     light_mode
                 },
             },
-            None => unbound_shaders::Program {
+            None => crate::Program {
                 file: lab.path.clone(),
-                source: unbound_shaders::fixed::generate(&pass.states.fixed_function())
+                source: crate::fixed::generate(&pass.states.fixed_function())
                     .map_err(|e| format!("{e:#}"))?,
                 cg: true,
                 light_mode,
@@ -1133,7 +1129,7 @@ Fallback "Mobile/Particles/Additive"
 
     #[test]
     fn explicit_pass_fallback_uses_first_supported_subshader_when_lod_or_pipeline_misses() {
-        let renderer = unbound_runtime::graphics_device::get().pragma_renderer();
+        let renderer = unbound_graphics::current_device().pragma_renderer();
         let srp_no_fb = r#"Shader "Probe/SrpOnly" {
             SubShader { Tags { "RenderPipeline"="Alpha" } LOD 200 Pass { ColorMask R } }
             SubShader { Tags { "RenderPipeline"="Beta" } LOD 100 Pass { ColorMask G } }

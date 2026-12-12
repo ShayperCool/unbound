@@ -4,23 +4,18 @@
 use std::sync::OnceLock;
 pub use unbound_compat::{GraphicsDevice, RenderingThreadingMode};
 
-static DEVICE: OnceLock<GraphicsDevice> = OnceLock::new();
 static FORCED_THREADING: OnceLock<RenderingThreadingMode> = OnceLock::new();
 
 /// Sets the run's device. A device is chosen once: setting another one later is a bug.
 pub fn set(device: GraphicsDevice) {
-    let current = *DEVICE.get_or_init(|| device);
-    assert_eq!(current, device, "the graphics device was already chosen");
+    unbound_graphics::set_current_device(device);
     unbound_plugin_api::set_renderer(device.plugin_renderer());
 }
 
 /// The run's device; where nothing chose one (tools and tests that start no run) the OS's
 /// Editor's default (OpenGL Core on Linux, Metal on macOS).
 pub fn get() -> GraphicsDevice {
-    DEVICE
-        .get()
-        .copied()
-        .unwrap_or_else(|| unbound_compat::HostOs::current().default_devices()[0])
+    unbound_graphics::current_device()
 }
 
 /// Sets the threading mode `-force-gfx-mt` gives the run (`unbound_compat::forced_multithreading`).

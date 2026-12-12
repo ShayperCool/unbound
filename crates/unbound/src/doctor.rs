@@ -600,7 +600,7 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
 }
 
 /// The project's shaders (its Assets, packages and generated shaders) whose SubShader the
-/// renderer substitutes ([`unbound_app::shaderlab::ShaderLab::substitution`]) on the graphics
+/// renderer substitutes ([`unbound_shaders::shaderlab::ShaderLab::substitution`]) on the graphics
 /// device a run of the project starts (the OS's Editor's choice from the project's API list).
 fn shader_substitutions(
     project: &Project,
@@ -613,10 +613,15 @@ fn shader_substitutions(
     .map_err(anyhow::Error::msg)?;
     let mut roots = vec![project.assets.clone()];
     roots.extend(project.packages.iter().map(|p| p.root.clone()));
-    roots.push(unbound_app::shaderlab::generated_shaders(&project.root));
-    let index = unbound_app::shaderlab::ShaderIndex::scan_for(
+    roots.push(unbound_runtime::shader_declarations::generated_shaders(
+        &project.root,
+    ));
+    let index = unbound_shaders::shaderlab::ShaderIndex::scan_with(
         &roots,
-        unbound_compat::ShaderKeywordRules::for_release(project.version),
+        unbound_runtime::shader_declarations::selection_rules(
+            unbound_compat::ShaderKeywordRules::for_release(project.version),
+        ),
+        Some(unbound_project::is_unbound_dir),
     );
     Ok((device, index.substitutions(device)))
 }

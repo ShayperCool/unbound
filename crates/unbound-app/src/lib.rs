@@ -10,11 +10,10 @@
 //! ```
 pub mod backend;
 pub mod input;
-pub mod materials;
 pub mod overlay;
 pub mod remote;
 pub mod render;
-pub mod shaderlab;
+pub use unbound_shaders::{materials, shaderlab};
 
 mod host_display;
 mod host_ime;

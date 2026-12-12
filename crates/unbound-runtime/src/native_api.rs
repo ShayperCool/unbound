@@ -1824,7 +1824,7 @@ extern "C" fn update_material(handle: u64, material: *const MaterialPacket) {
         if material.is_null() {
             return;
         }
-        let material = unsafe { owned::Material::from_packet(&*material) };
+        let material = unsafe { owned::material_from_packet(&*material) };
         // A material's texture properties are sampled bindings: they may name an element.
         for (name, value) in &material.properties {
             if let owned::PropertyValue::Texture { handle: h, .. } = value

@@ -225,6 +225,3 @@ pub(crate) fn asset_name(path: &Path) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
-
-#[cfg(feature = "full")]
-pub mod shader_tags;

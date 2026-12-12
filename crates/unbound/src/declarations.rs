@@ -25,11 +25,11 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unbound_app::shaderlab::{PassInfo, PassProgram, Selection, ShaderIndex, ShaderLab};
 use unbound_assets::builtin_shaders::{DeclarationMap, Declarations as Builtin};
 use unbound_compat::ShaderKeywordRules;
 use unbound_shaders::keywords::{Declared, Space};
 use unbound_shaders::precache::{DepRecorder, Deps, FileHashCache, KeyHasher};
+use unbound_shaders::shaderlab::{PassInfo, PassProgram, Selection, ShaderIndex, ShaderLab};
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
 pub const DECLARATIONS_CACHE_VERSION: u32 = 3;
@@ -403,7 +403,7 @@ struct State {
     builtin: Option<(Arc<DeclarationMap>, Stamp)>,
     sources_paths: Option<(PathBuf, Vec<PathBuf>)>,
     sources_index: Option<ShaderIndex>,
-    passes_resolver: Option<unbound_app::materials::Resolver>,
+    passes_resolver: Option<unbound_shaders::materials::Resolver>,
     // Input failures are transient, but repeated metadata reads must not repeat large reads or downloads.
     builtin_failed: Option<(Option<Stamp>, Instant, Unknown)>,
     sources_failed: Option<(Instant, Unknown)>,
@@ -513,7 +513,7 @@ impl unbound_runtime::shader_declarations::Provider for Provider {
     }
 }
 
-pub use unbound_assets::shader_tags::{canonical_tags, canonical_tags_for_rules};
+pub use unbound_shaders::shader_tags::{canonical_tags, canonical_tags_for_rules};
 
 fn one_tag(name: &str, value: &str) -> Vec<(String, String)> {
     let (k, v) = (name.to_string(), value.to_string());
@@ -722,8 +722,13 @@ impl State {
     }
 
     fn project(&mut self, inputs: &Inputs) -> &mut ShaderIndex {
-        self.project
-            .get_or_insert_with(|| ShaderIndex::scan_for(&inputs.project_roots, inputs.rules))
+        self.project.get_or_insert_with(|| {
+            ShaderIndex::scan_with(
+                &inputs.project_roots,
+                unbound_runtime::shader_declarations::selection_rules(inputs.rules),
+                Some(unbound_project::is_unbound_dir),
+            )
+        })
     }
 
     fn project_get_tracked(
@@ -908,7 +913,10 @@ impl State {
     fn sources_index(&mut self, inputs: &Inputs) -> Result<&mut ShaderIndex, Unknown> {
         if self.sources_index.is_none() {
             let roots = self.sources(inputs)?.1.clone();
-            self.sources_index = Some(ShaderIndex::scan_for(&roots, inputs.rules));
+            self.sources_index = Some(ShaderIndex::scan_for(
+                &roots,
+                unbound_runtime::shader_declarations::selection_rules(inputs.rules),
+            ));
         }
         Ok(self.sources_index.as_mut().unwrap())
     }
@@ -1116,7 +1124,7 @@ impl State {
         answer.to_string()
     }
 
-    fn passes_resolver(&mut self, inputs: &Inputs) -> &mut unbound_app::materials::Resolver {
+    fn passes_resolver(&mut self, inputs: &Inputs) -> &mut unbound_shaders::materials::Resolver {
         if self.passes_resolver.is_none() {
             let mut extra_roots = Vec::new();
             if let Ok((_, builtin_roots)) = self.sources(inputs) {
@@ -1132,7 +1140,7 @@ impl State {
             let index = self
                 .project(inputs)
                 .clone_scanned_with_extra_roots(&extra_roots);
-            self.passes_resolver = Some(unbound_app::materials::Resolver::new(index));
+            self.passes_resolver = Some(unbound_shaders::materials::Resolver::new(index));
         }
         self.passes_resolver.as_mut().unwrap()
     }
@@ -1180,8 +1188,12 @@ impl State {
         let mut seen = HashSet::<(String, u32, u32)>::new();
         let mut queue = VecDeque::<(String, u32, u32)>::new();
         queue.push_back((shader.to_string(), 0, 0));
-        if !found || drawn == unbound_app::materials::ERROR_SHADER_NAME {
-            queue.push_back((unbound_app::materials::ERROR_SHADER_NAME.to_string(), 8, 0));
+        if !found || drawn == unbound_shaders::materials::ERROR_SHADER_NAME {
+            queue.push_back((
+                unbound_shaders::materials::ERROR_SHADER_NAME.to_string(),
+                8,
+                0,
+            ));
         }
 
         {
@@ -1658,7 +1670,7 @@ impl State {
                                 for entry in expanded {
                                     if entry.name.eq_ignore_ascii_case(pass)
                                         && (sub.dropped.is_empty()
-                                            || !unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                                            || !unbound_shaders::shaderlab::pass_dropped_by_excluded_siblings(
                                                 &sub.dropped,
                                                 entry.effective_mode.as_deref(),
                                             ))
@@ -1803,7 +1815,7 @@ impl State {
                             for p in expanded {
                                 if p.name.eq_ignore_ascii_case(pass)
                                     && (sub.dropped.is_empty()
-                                        || !unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                                        || !unbound_shaders::shaderlab::pass_dropped_by_excluded_siblings(
                                             &sub.dropped,
                                             pass_effective_light_mode(&p).as_deref(),
                                         ))
@@ -1941,7 +1953,7 @@ impl State {
         };
         !entries.is_empty()
             && entries.iter().all(|entry| {
-                unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                unbound_shaders::shaderlab::pass_dropped_by_excluded_siblings(
                     dropped,
                     entry.effective_mode.as_deref(),
                 )
@@ -1957,7 +1969,7 @@ impl State {
     /// the device runs none of the shader's SubShaders (as a Fallback: all are kept, `runs` null,
     /// unmeasured); one
     /// whose passes have geometry or tessellation stages runs as the Editor's device runs them
-    /// ([`unbound_app::shaderlab::SubShader::device_runs`]); `runs` is null where that is not
+    /// ([`unbound_shaders::shaderlab::SubShader::device_runs`]); `runs` is null where that is not
     /// known (unmeasured stages, [`State::pass_runs_unknown`], a SubShader left without passes by
     /// a dropped `UsePass`, which the renderer keeps).
     fn subshaders(
@@ -2099,7 +2111,7 @@ impl State {
                         if !include_unsupported
                             && inputs.rules.is_some()
                             && !sub.dropped.is_empty()
-                            && unbound_app::shaderlab::pass_dropped_by_excluded_siblings(
+                            && unbound_shaders::shaderlab::pass_dropped_by_excluded_siblings(
                                 &sub.dropped,
                                 entry.effective_mode.as_deref(),
                             )
