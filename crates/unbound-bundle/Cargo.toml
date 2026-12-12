@@ -9,9 +9,16 @@ description = "UnityFS AssetBundle, binary SerializedFile, FSB5 audio bank, and 
 anyhow.workspace = true
 crc32fast = "1"
 lz4_flex = "0.14"
+# Optional reference C liblz4 for AssetBundle cache archives (LZ4 blocks + LZ4HC block info,
+# byte-for-byte as Unity 6000.0.71f1 Editor compresses them; enabled by desktop `unbound-assets`).
+lz4-sys = { version = "1.11", optional = true }
 lzma-rs = "0.3"
 texture2ddecoder = "0.1"
 unbound-yaml.workspace = true
+
+[features]
+default = []
+lz4-hc = ["dep:lz4-sys"]
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

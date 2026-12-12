@@ -49,9 +49,6 @@ libc = { version = "0.2", optional = true }
 # Cache
 postcard = { version = "1", default-features = false, features = ["use-std"], optional = true }
 serde_bytes = { version = "0.11", optional = true }
-# The AssetBundle cache's archives: LZ4 blocks and LZ4HC block information, byte for byte as the
-# reference library compresses them.
-lz4-sys = { version = "1.11", optional = true }
 rayon = { workspace = true, optional = true }
 # New .meta files: the folders they are written for, and GUIDs as random as the Editor's.
 walkdir = { workspace = true, optional = true }
@@ -92,7 +89,7 @@ full = [
     "dep:libc",
     "dep:postcard",
     "dep:serde_bytes",
-    "dep:lz4-sys",
+    "unbound-bundle/lz4-hc",
     "dep:rayon",
     "dep:walkdir",
     "dep:getrandom",
