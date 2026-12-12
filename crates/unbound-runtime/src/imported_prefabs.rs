@@ -123,6 +123,26 @@ pub fn postprocessing_key() -> String {
     format!("{}:{}:{}", u8::from(models), u8::from(prefabs), *hash)
 }
 
+#[cfg(test)]
+pub(crate) struct PostprocessingTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for PostprocessingTestGuard {
+    fn drop(&mut self) {
+        set_postprocessing(false, false);
+    }
+}
+
+/// Serializes unit tests that read or mutate process-global postprocessor flags and guarantees
+/// they are reset to `(false, false)` on entry and drop.
+#[cfg(test)]
+pub(crate) fn lock_postprocessing_for_tests() -> PostprocessingTestGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_postprocessing(false, false);
+    PostprocessingTestGuard(guard)
+}
+
 /// The documents of a prefab source after the managed engine's import postprocessors, from its
 /// expanded documents. `None` when no postprocessor is called on this kind of import, when they
 /// failed (logged), and for a file that is neither a model nor a prefab (a ScriptedImporter's
@@ -335,6 +355,7 @@ mod tests {
         );
         // A postprocessing failure keeps the expansion (instances still expand); a kind no
         // postprocessor is called on, and a file that is neither a model nor a prefab, get none.
+        let _pp_guard = lock_postprocessing_for_tests();
         let expanded =
             unbound_yaml::parse_documents("%YAML 1.1\n--- !u!1 &5\nGameObject:\n  m_Name: P\n")
                 .unwrap();

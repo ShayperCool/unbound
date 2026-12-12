@@ -9099,6 +9099,7 @@ mod tests {
 
     #[test]
     fn yaml_docs_cache_hits_and_invalidates_on_scene_prefab_and_postprocessors() {
+        let _pp_guard = crate::imported_prefabs::lock_postprocessing_for_tests();
         let dir = std::env::temp_dir().join(format!(
             "unbound-yaml-docs-cache-{}-{}",
             std::process::id(),
@@ -9264,6 +9265,7 @@ mod tests {
 
     #[test]
     fn yaml_docs_session_cache_validates_nonce_postprocess_key_and_db_fingerprint() {
+        let _pp_guard = crate::imported_prefabs::lock_postprocessing_for_tests();
         let dir = std::env::temp_dir().join(format!(
             "unbound-yaml-session-cache-{}-{}",
             std::process::id(),
