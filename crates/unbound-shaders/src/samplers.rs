@@ -28,55 +28,12 @@
 //! one whatever comparison sampler it names (samplerstates CmpTwo.map, CmpOther.mapLinear).
 
 use crate::InlineSampler;
+use crate::spirv::{self, decoration, op, storage_class};
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-const OP_NAME: u32 = 5;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_IMAGE: u32 = 25;
-const OP_TYPE_SAMPLER: u32 = 26;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_END: u32 = 56;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_COPY_OBJECT: u32 = 83;
-const OP_SAMPLED_IMAGE: u32 = 86;
-const OP_DECORATE: u32 = 71;
-const DESCRIPTOR_SET: u32 = 34;
-const BINDING: u32 = 33;
-/// The type declarations (`OpTypeVoid` .. `OpTypeForwardPointer`): decorations come before.
-const FIRST_TYPE: u32 = 19;
-const LAST_TYPE: u32 = 39;
-/// Sampling with a depth reference (`OpImageSampleDref*`, `OpImageSampleProjDref*`,
-/// `OpImageDrefGather`).
-const DEPTH_REFERENCE_OPS: [u32; 5] = [89, 90, 93, 94, 97];
-const UNIFORM_CONSTANT: u32 = 0;
 /// `OpTypeImage`'s Depth operand of a depth image.
 const IMAGE_DEPTH: u32 = 1;
-
-fn string(words: &[u32]) -> String {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-fn name_words(id: u32, name: &str) -> Vec<u32> {
-    let mut bytes = name.as_bytes().to_vec();
-    bytes.push(0);
-    while bytes.len() % 4 != 0 {
-        bytes.push(0);
-    }
-    let mut out = vec![0, id];
-    out.extend(
-        bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-    );
-    out[0] = ((out.len() as u32) << 16) | OP_NAME;
-    out
-}
 
 /// The texture whose own sampler a sampler named `name` is (`sampler_MainTex` is `_MainTex`'s),
 /// as the renderer pairs them.
@@ -119,10 +76,7 @@ struct Sampling<'a> {
 
 impl<'a> Sampling<'a> {
     fn scan(words: &'a [u32]) -> Result<Self> {
-        if words.len() < 5 {
-            bail!("empty SPIR-V");
-        }
-        let list = crate::fit::instructions(words)?;
+        let list = spirv::instructions(words)?;
         let mut s = Sampling {
             words,
             list,
@@ -146,25 +100,27 @@ impl<'a> Sampling<'a> {
         for k in 0..s.list.len() {
             let w = s.inst(k);
             match s.op(k) {
-                OP_NAME if w.len() >= 3 => {
-                    s.names.insert(w[1], string(&w[2..]));
+                op::NAME if w.len() >= 3 => {
+                    s.names.insert(w[1], spirv::decode_string(&w[2..]));
                 }
-                OP_TYPE_INT => {
+                op::TYPE_INT => {
                     int_types.insert(w[1]);
                 }
-                OP_TYPE_IMAGE if w.len() >= 3 => {
+                op::TYPE_IMAGE if w.len() >= 3 => {
                     let depth = w.get(4) == Some(&IMAGE_DEPTH);
                     image_types.insert(w[1], (int_types.contains(&w[2]), depth));
                 }
-                OP_TYPE_SAMPLER => {
+                op::TYPE_SAMPLER => {
                     sampler_types.insert(w[1]);
                 }
-                OP_TYPE_POINTER if w.len() >= 4 && w[2] == UNIFORM_CONSTANT => {
+                op::TYPE_POINTER if w.len() >= 4 && w[2] == storage_class::UNIFORM_CONSTANT => {
                     pointers.insert(w[1], w[3]);
                 }
-                OP_FUNCTION => in_function = true,
-                OP_FUNCTION_END => in_function = false,
-                OP_VARIABLE if !in_function && w.len() >= 4 && w[3] == UNIFORM_CONSTANT => {
+                op::FUNCTION => in_function = true,
+                op::FUNCTION_END => in_function = false,
+                op::VARIABLE
+                    if !in_function && w.len() >= 4 && w[3] == storage_class::UNIFORM_CONSTANT =>
+                {
                     let Some(pointee) = pointers.get(&w[1]) else {
                         continue;
                     };
@@ -181,15 +137,15 @@ impl<'a> Sampling<'a> {
                         s.samplers.insert(w[2], (w[1], k));
                     }
                 }
-                OP_LOAD | OP_COPY_OBJECT if w.len() >= 4 => {
+                op::LOAD | op::COPY_OBJECT if w.len() >= 4 => {
                     s.loads.insert(w[2], w[3]);
                     s.value_types.insert(w[2], w[1]);
                 }
-                OP_STORE if w.len() >= 3 => {
+                op::STORE if w.len() >= 3 => {
                     s.stores.insert(w[1], w[2]);
                 }
-                OP_SAMPLED_IMAGE if w.len() >= 5 => s.samples.push(k),
-                o if DEPTH_REFERENCE_OPS.contains(&o) && w.len() >= 4 => {
+                op::SAMPLED_IMAGE if w.len() >= 5 => s.samples.push(k),
+                o if op::DEPTH_REFERENCE_SAMPLING.contains(&o) && w.len() >= 4 => {
                     s.depth_samples.insert(w[3]);
                 }
                 _ => {}
@@ -203,7 +159,7 @@ impl<'a> Sampling<'a> {
     }
 
     fn op(&self, k: usize) -> u32 {
-        self.inst(k)[0] & 0xffff
+        spirv::opcode(self.inst(k)[0])
     }
 
     /// The texture or sampler variable a value comes from (glslang passes textures and samplers
@@ -246,7 +202,9 @@ impl<'a> Sampling<'a> {
     fn next_binding(&self) -> u32 {
         (0..self.list.len())
             .map(|k| self.inst(k))
-            .filter(|i| (i[0] & 0xffff) == OP_DECORATE && i.len() >= 4 && i[2] == BINDING)
+            .filter(|i| {
+                spirv::opcode(i[0]) == op::DECORATE && i.len() >= 4 && i[2] == decoration::BINDING
+            })
             .map(|i| i[3] + 1)
             .max()
             .unwrap_or(0)
@@ -356,24 +314,26 @@ pub(crate) fn own_samplers(words: &[u32]) -> Result<Vec<u32>> {
     }
 
     let mut out =
-        Vec::with_capacity(words.len() + 8 * (declarations.len() + rewrite_samples.len()));
-    out.extend_from_slice(&words[..5]);
-    out[3] = 0;
+        spirv::ModuleBuilder::from_header(words, 8 * (declarations.len() + rewrite_samples.len()))?;
+    out.set_bound(bound);
     let samples_at: HashMap<usize, (u32, bool)> = rewrite_samples.into_iter().collect();
     let (mut named, mut decorated) = (false, false);
     for k in 0..list.len() {
         let w = inst(k);
-        if op(k) == OP_NAME && !named {
+        if op(k) == op::NAME && !named {
             named = true;
             for (id, name) in &declarations {
-                out.extend(name_words(*id, name));
+                out.push_name(*id, name);
             }
         }
-        if !decorated && (op(k) == OP_DECORATE || (FIRST_TYPE..=LAST_TYPE).contains(&op(k))) {
+        if !decorated
+            && (op(k) == op::DECORATE
+                || (op::TYPE_VOID..=op::TYPE_FORWARD_POINTER).contains(&op(k)))
+        {
             decorated = true;
             for (id, _) in &declarations {
-                out.extend_from_slice(&[(4 << 16) | OP_DECORATE, *id, DESCRIPTOR_SET, 0]);
-                out.extend_from_slice(&[(4 << 16) | OP_DECORATE, *id, BINDING, next_binding]);
+                out.push_decorate(*id, decoration::DESCRIPTOR_SET, &[0]);
+                out.push_decorate(*id, decoration::BINDING, &[next_binding]);
                 next_binding += 1;
             }
         }
@@ -381,27 +341,22 @@ pub(crate) fn own_samplers(words: &[u32]) -> Result<Vec<u32>> {
             && let Some(&sampler_type) = value_types.get(&w[4])
         {
             // A load of the texture's own sampler, sampled with instead.
-            let loaded = bound;
-            bound += 1;
-            out.extend_from_slice(&[(4 << 16) | OP_LOAD, sampler_type, loaded, own[sample]]);
-            out.extend_from_slice(&[w[0], w[1], w[2], w[3], loaded]);
-            out.extend_from_slice(&w[5..]);
+            let loaded = out.fresh_id();
+            out.push_op(op::LOAD, &[sampler_type, loaded, own[sample]]);
+            out.push_patched(w, 4, loaded);
             continue;
         }
-        out.extend_from_slice(w);
+        out.push_raw(w);
         if k == declared_at {
             for (id, _) in &declarations {
-                out.extend_from_slice(&[
-                    (4 << 16) | OP_VARIABLE,
-                    pointer_type,
-                    *id,
-                    UNIFORM_CONSTANT,
-                ]);
+                out.push_op(
+                    op::VARIABLE,
+                    &[pointer_type, *id, storage_class::UNIFORM_CONSTANT],
+                );
             }
         }
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// A texture as a program declares it: its name, and whether the variable is the depth image
@@ -490,25 +445,27 @@ pub(crate) fn one_sampler_per_texture(
     }
     let mut next_binding = scan.next_binding();
 
-    let mut out = Vec::with_capacity(words.len() + 16 * further.len() + 4 * samples_at.len());
-    out.extend_from_slice(&words[..5]);
+    let mut out =
+        spirv::ModuleBuilder::from_header(words, 16 * further.len() + 4 * samples_at.len())?;
+    out.set_bound(bound);
     let (mut named, mut decorated) = (false, false);
     for k in 0..scan.list.len() {
         let w = scan.inst(k);
-        if scan.op(k) == OP_NAME && !named {
+        if scan.op(k) == op::NAME && !named {
             named = true;
             for (&(t, sampler), &id) in &further {
                 let name = format!("{}{FURTHER}{sampler}", scan.textures[&t].1);
-                out.extend(name_words(id, &name));
+                out.push_name(id, &name);
             }
         }
         if !decorated
-            && (scan.op(k) == OP_DECORATE || (FIRST_TYPE..=LAST_TYPE).contains(&scan.op(k)))
+            && (scan.op(k) == op::DECORATE
+                || (op::TYPE_VOID..=op::TYPE_FORWARD_POINTER).contains(&scan.op(k)))
         {
             decorated = true;
             for &id in further.values() {
-                out.extend_from_slice(&[(4 << 16) | OP_DECORATE, id, DESCRIPTOR_SET, 0]);
-                out.extend_from_slice(&[(4 << 16) | OP_DECORATE, id, BINDING, next_binding]);
+                out.push_decorate(id, decoration::DESCRIPTOR_SET, &[0]);
+                out.push_decorate(id, decoration::BINDING, &[next_binding]);
                 next_binding += 1;
             }
         }
@@ -516,49 +473,41 @@ pub(crate) fn one_sampler_per_texture(
             && let Some(&image_type) = scan.value_types.get(&w[3])
         {
             // A load of the texture's variable for this sampler, sampled instead.
-            let loaded = bound;
-            bound += 1;
-            out.extend_from_slice(&[(4 << 16) | OP_LOAD, image_type, loaded, variable]);
-            out.extend_from_slice(&[w[0], w[1], w[2], loaded]);
-            out.extend_from_slice(&w[4..]);
+            let loaded = out.fresh_id();
+            out.push_op(op::LOAD, &[image_type, loaded, variable]);
+            out.push_patched(w, 3, loaded);
             continue;
         }
-        out.extend_from_slice(w);
+        out.push_raw(w);
         // Each further variable is declared after its texture's own (of its pointer type).
         for (&(t, _), &id) in &further {
             let (pointer_type, _, declared_at) = scan.textures[&t];
             if k == declared_at {
-                out.extend_from_slice(&[
-                    (4 << 16) | OP_VARIABLE,
-                    pointer_type,
-                    id,
-                    UNIFORM_CONSTANT,
-                ]);
+                out.push_op(
+                    op::VARIABLE,
+                    &[pointer_type, id, storage_class::UNIFORM_CONSTANT],
+                );
             }
         }
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// Integer-coordinate fetches use a non-comparing alias of a compared texture's property.
 pub(crate) fn separate_depth_fetches(words: &[u32]) -> Result<Vec<u32>> {
-    const OP_IMAGE_FETCH: u32 = 95;
-    const OP_CONSTANT: u32 = 43;
     const IMAGE_OPERAND_LOD: u32 = 2;
-    const DIM_2D: u32 = 1;
     let scan = Sampling::scan(words)?;
     let zero_constants: HashSet<_> = (0..scan.list.len())
         .filter_map(|k| {
             let w = scan.inst(k);
-            (scan.op(k) == OP_CONSTANT && w.len() == 4 && w[3] == 0).then(|| w[2])
+            (scan.op(k) == op::CONSTANT && w.len() == 4 && w[3] == 0).then(|| w[2])
         })
         .collect();
     let mut fetches = BTreeMap::new();
     let mut variables = BTreeSet::new();
     for k in 0..scan.list.len() {
         let w = scan.inst(k);
-        if scan.op(k) == OP_IMAGE_FETCH
+        if scan.op(k) == op::IMAGE_FETCH
             && w.len() >= 4
             && let Some(variable) = scan.origin(w[3])
             && scan.depth.contains(&variable)
@@ -577,7 +526,7 @@ pub(crate) fn separate_depth_fetches(words: &[u32]) -> Result<Vec<u32>> {
     if fetches.is_empty() {
         return Ok(words.to_vec());
     }
-    let mut bound = words[3];
+    let mut bound = words[spirv::BOUND_WORD];
     let mut id = || {
         let next = bound;
         bound += 1;
@@ -595,16 +544,16 @@ pub(crate) fn separate_depth_fetches(words: &[u32]) -> Result<Vec<u32>> {
             Some(types) => *types,
             None => {
                 let p = (0..scan.list.len())
-                    .find(|&k| scan.op(k) == OP_TYPE_POINTER && scan.inst(k)[1] == *pointer)
+                    .find(|&k| scan.op(k) == op::TYPE_POINTER && scan.inst(k)[1] == *pointer)
                     .ok_or_else(|| {
                         anyhow::anyhow!("a compared texture Load has no pointer type")
                     })?;
                 let image_type = scan.inst(p)[3];
                 let t = (0..scan.list.len())
-                    .find(|&k| scan.op(k) == OP_TYPE_IMAGE && scan.inst(k)[1] == image_type)
+                    .find(|&k| scan.op(k) == op::TYPE_IMAGE && scan.inst(k)[1] == image_type)
                     .ok_or_else(|| anyhow::anyhow!("a compared texture Load has no image type"))?;
                 let source_image = scan.inst(t);
-                if source_image.get(3) != Some(&DIM_2D)
+                if source_image.get(3) != Some(&spirv::dim::DIM_2D)
                     || source_image.get(5) != Some(&0)
                     || source_image.get(6) != Some(&0)
                 {
@@ -618,9 +567,9 @@ pub(crate) fn separate_depth_fetches(words: &[u32]) -> Result<Vec<u32>> {
                 image[4] = 0;
                 types_after.entry(t).or_default().extend(image);
                 types_after.entry(p).or_default().extend([
-                    (4 << 16) | OP_TYPE_POINTER,
+                    spirv::encode_header(4, op::TYPE_POINTER),
                     raw_pointer,
-                    UNIFORM_CONSTANT,
+                    storage_class::UNIFORM_CONSTANT,
                     raw_image,
                 ]);
                 raw_types.insert(*pointer, (raw_image, raw_pointer));
@@ -631,51 +580,52 @@ pub(crate) fn separate_depth_fetches(words: &[u32]) -> Result<Vec<u32>> {
     }
     drop(id);
     let mut next_binding = scan.next_binding();
-    let mut out = Vec::with_capacity(words.len() + aliases.len() * 32 + fetches.len() * 4);
-    out.extend_from_slice(&words[..5]);
+    let mut out = spirv::ModuleBuilder::from_header(words, aliases.len() * 32 + fetches.len() * 4)?;
+    out.set_bound(bound);
     let (mut named, mut decorated) = (false, false);
     for k in 0..scan.list.len() {
         let w = scan.inst(k);
-        if scan.op(k) == OP_NAME && !named {
+        if scan.op(k) == op::NAME && !named {
             named = true;
             for (&original, &(_, _, raw)) in &aliases {
-                out.extend(name_words(
+                out.push_name(
                     raw,
                     &format!("{}{FURTHER}__unbound_load", scan.textures[&original].1),
-                ));
+                );
             }
         }
         if !decorated
-            && (scan.op(k) == OP_DECORATE || (FIRST_TYPE..=LAST_TYPE).contains(&scan.op(k)))
+            && (scan.op(k) == op::DECORATE
+                || (op::TYPE_VOID..=op::TYPE_FORWARD_POINTER).contains(&scan.op(k)))
         {
             decorated = true;
             for &(_, _, raw) in aliases.values() {
-                out.extend_from_slice(&[(4 << 16) | OP_DECORATE, raw, DESCRIPTOR_SET, 0]);
-                out.extend_from_slice(&[(4 << 16) | OP_DECORATE, raw, BINDING, next_binding]);
+                out.push_decorate(raw, decoration::DESCRIPTOR_SET, &[0]);
+                out.push_decorate(raw, decoration::BINDING, &[next_binding]);
                 next_binding += 1;
             }
         }
         if let Some(variable) = fetches.get(&k) {
             let &(image_type, _, raw) = &aliases[variable];
-            let loaded = bound;
-            bound += 1;
-            out.extend_from_slice(&[(4 << 16) | OP_LOAD, image_type, loaded, raw]);
-            out.extend_from_slice(&[w[0], w[1], w[2], loaded]);
-            out.extend_from_slice(&w[4..]);
+            let loaded = out.fresh_id();
+            out.push_op(op::LOAD, &[image_type, loaded, raw]);
+            out.push_patched(w, 3, loaded);
         } else {
-            out.extend_from_slice(w);
+            out.push_raw(w);
         }
         if let Some(types) = types_after.get(&k) {
-            out.extend_from_slice(types);
+            out.push_raw(types);
         }
         for (&original, &(_, pointer, raw)) in &aliases {
             if k == scan.textures[&original].2 {
-                out.extend_from_slice(&[(4 << 16) | OP_VARIABLE, pointer, raw, UNIFORM_CONSTANT]);
+                out.push_op(
+                    op::VARIABLE,
+                    &[pointer, raw, storage_class::UNIFORM_CONSTANT],
+                );
             }
         }
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 #[cfg(test)]

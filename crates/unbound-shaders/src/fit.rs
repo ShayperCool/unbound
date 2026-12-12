@@ -4,6 +4,7 @@
 //! renderer's (wgpu's: y up, depth from 0 to w). OpenGL Core's is turned (naga negates y, so
 //! targets are stored bottom-up; depth is remapped here from [-w, w] to [0, w]); Vulkan's is the
 //! renderer's already (Unity's projection puts render textures' rows bottom-up itself).
+use crate::spirv::{self, builtin, decoration, dim, op as spv_op, storage_class};
 use crate::{
     BufferSlot, Compiled, InlineSampler, SampleKind, Scalar, StorageTextureSlot, TextureDim,
     TextureSlot, Uniform,
@@ -16,8 +17,6 @@ use naga::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAIN_TEXTURE: &str = "_MainTex";
-/// SPIR-V's `BuiltIn FragDepth`.
-const BUILTIN_FRAG_DEPTH: u32 = 22;
 
 /// What glslang's SPIR-V says that naga drops: HLSL semantics of the stage's inputs, by location.
 pub(crate) struct Scanned {
@@ -30,24 +29,6 @@ pub(crate) enum Stage {
     Vertex,
     Fragment,
     Compute,
-}
-
-/// A module's instructions after the header: each one's word offset and word count.
-pub(crate) fn instructions(words: &[u32]) -> Result<Vec<(usize, usize)>> {
-    if words.len() < 5 {
-        bail!("empty SPIR-V");
-    }
-    let mut list = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let count = (words[i] >> 16) as usize;
-        if count == 0 || i + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        list.push((i, count));
-        i += count;
-    }
-    Ok(list)
 }
 
 /// Where a fragment output with an HLSL semantic goes.
@@ -80,31 +61,29 @@ fn fragment_output(semantic: &str) -> Option<FragmentOutput> {
 /// `SV_POSITION`) becomes the position built-in, as glslang only does for `SV_POSITION`, and a
 /// fragment program's outputs go where their semantics say ([`fragment_output`]).
 pub(crate) fn scan(words: &[u32], stage: Stage) -> Result<Scanned> {
-    if words.len() < 5 {
-        bail!("empty SPIR-V");
-    }
-    let text = |s: &[u32]| {
-        let bytes: Vec<u8> = s.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).to_string()
-    };
-    let list = instructions(words)?;
     // First the facts: semantics, locations, interface variables.
     let mut semantics: HashMap<u32, String> = HashMap::new();
     let mut locations: HashMap<u32, u32> = HashMap::new();
     let mut inputs: Vec<u32> = Vec::new();
     let mut outputs: Vec<u32> = Vec::new();
-    for &(at, count) in &list {
-        let inst = &words[at..at + count];
-        match inst[0] & 0xffff {
-            5632 if inst[2] == 5635 => {
-                semantics.insert(inst[1], text(&inst[3..]).to_ascii_uppercase());
+    for inst in spirv::iter_instructions(words)? {
+        let inst = inst?;
+        let w = inst.slice();
+        match inst.op() {
+            spv_op::DECORATE_STRING => {
+                if let Some((id, sem)) = inst.as_hlsl_semantic() {
+                    semantics.insert(id, sem);
+                }
             }
-            71 if inst.len() >= 4 && inst[2] == 30 => {
-                locations.insert(inst[1], inst[3]);
+            spv_op::DECORATE => {
+                if let Some((id, decoration::LOCATION, lits)) = inst.as_decorate()
+                    && !lits.is_empty()
+                {
+                    locations.insert(id, lits[0]);
+                }
             }
-            59 if inst.len() >= 4 && inst[3] == 1 => inputs.push(inst[2]),
-            59 if inst.len() >= 4 && inst[3] == 3 => outputs.push(inst[2]),
+            spv_op::VARIABLE if w.len() >= 4 && w[3] == storage_class::INPUT => inputs.push(w[2]),
+            spv_op::VARIABLE if w.len() >= 4 && w[3] == storage_class::OUTPUT => outputs.push(w[2]),
             _ => {}
         }
     }
@@ -127,7 +106,11 @@ pub(crate) fn scan(words: &[u32], stage: Stage) -> Result<Scanned> {
         Stage::Compute => Vec::new(),
     };
     // BuiltIn Position (0) on a vertex output, FragCoord (15) on a fragment input.
-    let builtin = if stage == Stage::Vertex { 0 } else { 15 };
+    let pos_builtin = if stage == Stage::Vertex {
+        builtin::POSITION
+    } else {
+        builtin::FRAG_COORD
+    };
     let fragment_outputs: HashMap<u32, FragmentOutput> = match stage {
         Stage::Fragment => outputs
             .iter()
@@ -135,27 +118,41 @@ pub(crate) fn scan(words: &[u32], stage: Stage) -> Result<Scanned> {
             .collect(),
         _ => HashMap::new(),
     };
-    let mut kept = words[..5].to_vec();
-    for &(at, count) in &list {
-        let inst = &words[at..at + count];
-        match inst[0] & 0xffff {
+    let mut kept = spirv::ModuleBuilder::from_header(words, 0)?;
+    for inst in spirv::iter_instructions(words)? {
+        let inst = inst?;
+        let w = inst.slice();
+        match inst.op() {
             // OpExtension: the Google HLSL extensions naga does not know.
-            10 if text(&inst[1..]).starts_with("SPV_GOOGLE") => {}
+            spv_op::EXTENSION
+                if inst
+                    .as_extension()
+                    .is_some_and(|ext| ext.starts_with("SPV_GOOGLE")) => {}
             // OpDecorateString / OpMemberDecorateString (UserSemantic, UserTypeGOOGLE).
-            5632 | 5633 => {}
+            spv_op::DECORATE_STRING | spv_op::MEMBER_DECORATE_STRING => {}
             // OpDecorate Location of a DX9 position: OpDecorate BuiltIn instead.
-            71 if inst.len() >= 4 && inst[2] == 30 && positions.contains(&inst[1]) => {
-                kept.extend_from_slice(&[(4 << 16) | 71, inst[1], 11, builtin]);
+            spv_op::DECORATE
+                if w.len() >= 4 && w[2] == decoration::LOCATION && positions.contains(&w[1]) =>
+            {
+                kept.push_decorate(w[1], decoration::BUILTIN, &[pos_builtin]);
             }
             // OpDecorate Location of a fragment output: its semantic's target, or OpDecorate
             // BuiltIn FragDepth.
-            71 if inst.len() >= 4 && inst[2] == 30 && fragment_outputs.contains_key(&inst[1]) => {
-                kept.extend_from_slice(&match fragment_outputs[&inst[1]] {
-                    FragmentOutput::Color(index) => [(4 << 16) | 71, inst[1], 30, index],
-                    FragmentOutput::Depth => [(4 << 16) | 71, inst[1], 11, BUILTIN_FRAG_DEPTH],
-                });
+            spv_op::DECORATE
+                if w.len() >= 4
+                    && w[2] == decoration::LOCATION
+                    && fragment_outputs.contains_key(&w[1]) =>
+            {
+                match fragment_outputs[&w[1]] {
+                    FragmentOutput::Color(index) => {
+                        kept.push_decorate(w[1], decoration::LOCATION, &[index]);
+                    }
+                    FragmentOutput::Depth => {
+                        kept.push_decorate(w[1], decoration::BUILTIN, &[builtin::FRAG_DEPTH]);
+                    }
+                }
             }
-            _ => kept.extend_from_slice(inst),
+            _ => kept.push_raw(w),
         }
     }
     let input_semantics = inputs
@@ -164,7 +161,7 @@ pub(crate) fn scan(words: &[u32], stage: Stage) -> Result<Scanned> {
         .filter_map(|id| Some((*locations.get(id)?, semantics.get(id)?.clone())))
         .collect();
     Ok(Scanned {
-        words: kept,
+        words: kept.finish(),
         input_semantics,
     })
 }
@@ -174,19 +171,20 @@ pub(crate) fn scan(words: &[u32], stage: Stage) -> Result<Scanned> {
 /// `OpDecorateId`, which naga cannot read: glslang links a buffer to its counter block with one
 /// (`HlslCounterBufferGOOGLE`), a reflection hint; the renderer finds the counter by its name.
 pub(crate) fn strip_relaxed_precision(words: &[u32]) -> Vec<u32> {
-    if words.len() < 5 {
+    if words.len() < spirv::HEADER_WORDS {
         return words.to_vec();
     }
-    let mut out = words[..5].to_vec();
-    let mut i = 5;
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..spirv::HEADER_WORDS]);
+    let mut i = spirv::HEADER_WORDS;
     while i < words.len() {
-        let count = ((words[i] >> 16) as usize).max(1);
+        let count = spirv::word_count(words[i]).max(1);
         let end = (i + count).min(words.len());
         let inst = &words[i..end];
-        let relaxed = match inst[0] & 0xffff {
-            71 => inst.len() == 3 && inst[2] == 0,
-            72 => inst.len() == 4 && inst[3] == 0,
-            332 => true,
+        let relaxed = match spirv::opcode(inst[0]) {
+            spv_op::DECORATE => inst.len() == 3 && inst[2] == decoration::RELAXED_PRECISION,
+            spv_op::MEMBER_DECORATE => inst.len() == 4 && inst[3] == decoration::RELAXED_PRECISION,
+            spv_op::DECORATE_ID => true,
             _ => false,
         };
         if !relaxed {
@@ -201,31 +199,18 @@ pub(crate) fn strip_relaxed_precision(words: &[u32]) -> Vec<u32> {
 /// each other) get a bitcast first. SPIR-V allows them (glslang shifts a `uint` into an `int`
 /// for byte address buffer loads); naga types the result as the operand and rejects the mix.
 pub(crate) fn unify_int_signedness(words: &[u32]) -> Result<Vec<u32>> {
-    if words.len() < 5 {
-        bail!("empty SPIR-V");
-    }
-    let mut list = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let count = (words[i] >> 16) as usize;
-        if count == 0 || i + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        list.push((i, count));
-        i += count;
-    }
-    let op = |at: usize| words[at] & 0xffff;
     // Integer types: id → (signed, components, scalar id).
     let mut ints: HashMap<u32, (bool, u32, u32)> = HashMap::new();
-    for &(at, _) in &list {
-        let inst = &words[at..];
-        match op(at) {
-            21 => {
-                ints.insert(inst[1], (inst[3] == 1, 1, inst[1]));
+    for inst in spirv::iter_instructions(words)? {
+        let inst = inst?;
+        let w = inst.slice();
+        match inst.op() {
+            spv_op::TYPE_INT => {
+                ints.insert(w[1], (w[3] == 1, 1, w[1]));
             }
-            23 => {
-                if let Some(&(signed, _, scalar)) = ints.get(&inst[2]) {
-                    ints.insert(inst[1], (signed, inst[3], scalar));
+            spv_op::TYPE_VECTOR => {
+                if let Some(&(signed, _, scalar)) = ints.get(&w[2]) {
+                    ints.insert(w[1], (signed, w[3], scalar));
                 }
             }
             _ => {}
@@ -234,53 +219,56 @@ pub(crate) fn unify_int_signedness(words: &[u32]) -> Result<Vec<u32>> {
     // The integer type of every value: an instruction whose first operand is an integer type
     // has that result type (ids are unique, so no other operand can be one).
     let mut types: HashMap<u32, u32> = HashMap::new();
-    for &(at, count) in &list {
-        let code = op(at);
+    for inst in spirv::iter_instructions(words)? {
+        let inst = inst?;
+        let code = inst.op();
+        let w = inst.slice();
         let is_type_or_annotation = (19..=39).contains(&code) || matches!(code, 1..=8 | 71 | 72);
-        if count >= 3 && !is_type_or_annotation && ints.contains_key(&words[at + 1]) {
-            types.insert(words[at + 2], words[at + 1]);
+        if w.len() >= 3 && !is_type_or_annotation && ints.contains_key(&w[1]) {
+            types.insert(w[2], w[1]);
         }
     }
     let arithmetic = [128, 130, 132, 134, 135, 137, 138, 139, 197, 198, 199];
     let comparison = 170..=179;
-    let mut bound = words[3];
-    let mut out = words[..5].to_vec();
+    let mut out = spirv::ModuleBuilder::from_header(words, 0)?;
     let mut changed = false;
-    for &(at, count) in &list {
-        let code = op(at);
-        let mut inst = words[at..at + count].to_vec();
+    for inst in spirv::iter_instructions(words)? {
+        let inst = inst?;
+        let code = inst.op();
+        let w = inst.slice();
         let shift = (194..=196).contains(&code);
-        if count == 5 && (arithmetic.contains(&code) || comparison.contains(&code) || shift) {
+        if w.len() == 5 && (arithmetic.contains(&code) || comparison.contains(&code) || shift) {
+            let mut patched = [w[0], w[1], w[2], w[3], w[4]];
             // The type both operands must have: the result's, or (comparing) the first's.
             let want = if arithmetic.contains(&code) || shift {
-                inst[1]
+                patched[1]
             } else {
-                types.get(&inst[3]).copied().unwrap_or(0)
+                types.get(&patched[3]).copied().unwrap_or(0)
             };
             if let Some(&(signed, components, _)) = ints.get(&want) {
                 // A shift's amount may be of either signedness; what it shifts is the result's.
                 let operands: &[usize] = if shift { &[3] } else { &[3, 4] };
                 for &k in operands {
-                    let Some(&(s, c, _)) = types.get(&inst[k]).and_then(|t| ints.get(t)) else {
+                    let Some(&(s, c, _)) = types.get(&patched[k]).and_then(|t| ints.get(t)) else {
                         continue;
                     };
                     if s != signed && c == components {
-                        let id = bound;
-                        bound += 1;
-                        out.extend_from_slice(&[(4 << 16) | 124, want, id, inst[k]]);
-                        inst[k] = id;
+                        let id = out.fresh_id();
+                        out.push_op(spv_op::BITCAST, &[want, id, patched[k]]);
+                        patched[k] = id;
                         changed = true;
                     }
                 }
             }
+            out.push_raw(&patched);
+        } else {
+            out.push_raw(w);
         }
-        out.extend_from_slice(&inst);
     }
     if !changed {
         return Ok(words.to_vec());
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// Members of uniform blocks moved to the offsets WGSL's uniform layout requires: glslang packs a
@@ -289,20 +277,8 @@ pub(crate) fn unify_int_signedness(words: &[u32]) -> Result<Vec<u32>> {
 /// array to take all its `count * stride` bytes. Every later member moves by as much; the
 /// offsets the renderer fills come from this SPIR-V, so it writes them where the program reads.
 pub(crate) fn align_uniform_members(words: &[u32]) -> Result<Vec<u32>> {
-    if words.len() < 5 {
-        bail!("empty SPIR-V");
-    }
-    let mut list = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let count = (words[i] >> 16) as usize;
-        if count == 0 || i + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        list.push((i, count));
-        i += count;
-    }
-    let op = |at: usize| words[at] & 0xffff;
+    let list = spirv::instructions(words)?;
+    let op = |at: usize| spirv::opcode(words[at]);
     #[derive(Clone)]
     enum Ty {
         Scalar,
@@ -451,20 +427,8 @@ pub(crate) fn align_uniform_members(words: &[u32]) -> Result<Vec<u32>> {
 /// struct padded to the stride, `{ float x; float pad...; }`; every access chain through such an
 /// array steps into the struct's first member, so the program reads what it did.
 pub(crate) fn pad_array_elements(words: &[u32]) -> Result<Vec<u32>> {
-    if words.len() < 5 {
-        bail!("empty SPIR-V");
-    }
-    let mut list = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let count = (words[i] >> 16) as usize;
-        if count == 0 || i + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        list.push((i, count));
-        i += count;
-    }
-    let op = |at: usize| words[at] & 0xffff;
+    let list = spirv::instructions(words)?;
+    let op = |at: usize| spirv::opcode(words[at]);
     // Scalar and vector types (id → (byte size, component type, component count)).
     let mut sizes: HashMap<u32, (u32, u32, u32)> = HashMap::new();
     let mut strides: HashMap<u32, u32> = HashMap::new();
@@ -580,37 +544,38 @@ pub(crate) fn pad_array_elements(words: &[u32]) -> Result<Vec<u32>> {
             _ => {}
         }
     }
-    let mut out = words[..5].to_vec();
+    let mut out = spirv::ModuleBuilder::from_header(words, 0)?;
+    out.set_bound(bound);
     let mut decorated = false;
     let mut zero_emitted = zero_inst.is_none();
     for &(at, count) in &list {
         let inst = &words[at..at + count];
         match op(at) {
             // Member offsets of the wrappers, with the other decorations.
-            71 | 72 if !decorated => {
+            spv_op::DECORATE | spv_op::MEMBER_DECORATE if !decorated => {
                 decorated = true;
                 for (&array, &(wrapper, _)) in &wrappers {
                     let (_, size, stride) = padded[&array];
                     let pads = (stride - size) / 4;
                     for m in 0..=pads {
                         let offset = if m == 0 { 0 } else { size + 4 * (m - 1) };
-                        out.extend_from_slice(&[(5 << 16) | 72, wrapper, m, 35, offset]);
+                        out.push_member_decorate(wrapper, m, decoration::OFFSET, &[offset]);
                     }
                 }
-                out.extend_from_slice(inst);
+                out.push_raw(inst);
             }
             // The new zero constant right after its type.
-            21 if inst[1] == int_type && !zero_emitted => {
-                out.extend_from_slice(inst);
-                out.extend_from_slice(&zero_inst.unwrap());
+            spv_op::TYPE_INT if inst[1] == int_type && !zero_emitted => {
+                out.push_raw(inst);
+                out.push_raw(&zero_inst.unwrap());
                 zero_emitted = true;
             }
-            28 if wrappers.contains_key(&inst[1]) => {
+            spv_op::TYPE_ARRAY if wrappers.contains_key(&inst[1]) => {
                 let (wrapper, wrapper_inst) = &wrappers[&inst[1]];
-                out.extend_from_slice(wrapper_inst);
-                out.extend_from_slice(&[inst[0], inst[1], *wrapper, inst[3]]);
+                out.push_raw(wrapper_inst);
+                out.push_raw(&[inst[0], inst[1], *wrapper, inst[3]]);
             }
-            65 | 66 => {
+            spv_op::ACCESS_CHAIN | spv_op::IN_BOUNDS_ACCESS_CHAIN => {
                 // Follow the chain from the base's type; after an index into a padded array,
                 // step into the wrapper's element.
                 let mut ty = value_type
@@ -636,44 +601,34 @@ pub(crate) fn pad_array_elements(words: &[u32]) -> Result<Vec<u32>> {
                     }
                 }
                 if changed {
-                    out.push((((4 + chain.len()) as u32) << 16) | op(at));
-                    out.extend_from_slice(&inst[1..4]);
-                    out.extend_from_slice(&chain);
+                    out.words_mut()
+                        .push(spirv::encode_header(4 + chain.len(), op(at)));
+                    out.push_raw(&inst[1..4]);
+                    out.push_raw(&chain);
                 } else {
-                    out.extend_from_slice(inst);
+                    out.push_raw(inst);
                 }
             }
-            _ => out.extend_from_slice(inst),
+            _ => out.push_raw(inst),
         }
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// A fragment input with the `VFACE` semantic (a float: 1 on front faces, -1 on back ones), which
 /// glslang leaves an ordinary input, becomes the front-facing built-in: the variable is a bool
 /// `FrontFacing` and every load of it selects 1 or -1.
 fn front_facing(words: &[u32]) -> Result<Vec<u32>> {
-    let mut list = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let count = (words[i] >> 16) as usize;
-        if count == 0 || i + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        list.push((i, count));
-        i += count;
-    }
-    let op = |at: usize| words[at] & 0xffff;
-    let text = |s: &[u32]| {
-        let bytes: Vec<u8> = s.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).to_string()
-    };
+    let list = spirv::instructions(words)?;
+    let op = |at: usize| spirv::opcode(words[at]);
     let mut vface = Vec::new();
     for &(at, count) in &list {
         let inst = &words[at..at + count];
-        if op(at) == 5632 && inst[2] == 5635 && text(&inst[3..]).eq_ignore_ascii_case("VFACE") {
+        if op(at) == spv_op::DECORATE_STRING
+            && count >= 4
+            && inst[2] == decoration::HLSL_SEMANTIC
+            && spirv::decode_string(&inst[3..]).eq_ignore_ascii_case("VFACE")
+        {
             vface.push(inst[1]);
         }
     }
@@ -723,8 +678,15 @@ fn front_facing(words: &[u32]) -> Result<Vec<u32>> {
         let inst = &words[at..at + count];
         match op(at) {
             // The variable's Location becomes BuiltIn FrontFacing (17).
-            71 if count >= 4 && inst[2] == 30 && vface.contains(&inst[1]) => {
-                out.extend_from_slice(&[(4 << 16) | 71, inst[1], 11, 17]);
+            spv_op::DECORATE
+                if count >= 4 && inst[2] == decoration::LOCATION && vface.contains(&inst[1]) =>
+            {
+                out.extend_from_slice(&[
+                    spirv::encode_header(4, spv_op::DECORATE),
+                    inst[1],
+                    decoration::BUILTIN,
+                    builtin::FRONT_FACING,
+                ]);
             }
             59 if vface.contains(&inst[2]) => {
                 if !defined {
@@ -769,8 +731,8 @@ fn front_facing(words: &[u32]) -> Result<Vec<u32>> {
 /// through shaderc), so every load of the position built-in, and every load of its fourth
 /// component through an access chain, divides one by `w` (tests/projects/vfx `draw-soft*`).
 fn fragment_position_w(words: &[u32]) -> Result<Vec<u32>> {
-    let list = instructions(words)?;
-    let op = |at: usize| words[at] & 0xffff;
+    let list = spirv::instructions(words)?;
+    let op = |at: usize| spirv::opcode(words[at]);
     let mut positions = Vec::new();
     for &(at, count) in &list {
         let inst = &words[at..at + count];
@@ -890,50 +852,37 @@ fn fragment_position_w(words: &[u32]) -> Result<Vec<u32>> {
 /// take float coordinates only (cube). A module without 2D arrays is returned as it is; in one
 /// with them, the new types can renumber naga's names of the unnamed types after them.
 fn image_coordinate_vectors(words: &[u32]) -> Result<Vec<u32>> {
-    const OP_TYPE_INT: u32 = 21;
-    const OP_TYPE_VECTOR: u32 = 23;
-    const OP_TYPE_IMAGE: u32 = 25;
-    const DIM_2D: u32 = 1;
     let mut array_2d = false;
     let mut integers = Vec::new();
     let mut vectors = std::collections::HashSet::new();
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        if count == 0 || at + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        let i = &words[at..at + count];
-        match i[0] & 0xffff {
-            OP_TYPE_INT if count == 4 && i[2] == 32 => integers.push(i[1]),
-            OP_TYPE_VECTOR if count == 4 && i[3] == 2 => {
+    for inst in spirv::iter_instructions(words)? {
+        let inst = inst?;
+        let i = inst.slice();
+        let count = inst.len();
+        match inst.op() {
+            spv_op::TYPE_INT if count == 4 && i[2] == 32 => integers.push(i[1]),
+            spv_op::TYPE_VECTOR if count == 4 && i[3] == 2 => {
                 vectors.insert(i[2]);
             }
-            OP_TYPE_IMAGE if count >= 9 && i[3] == DIM_2D && i[5] != 0 => array_2d = true,
+            spv_op::TYPE_IMAGE if count >= 9 && i[3] == dim::DIM_2D && i[5] != 0 => array_2d = true,
             _ => {}
         }
-        at += count;
     }
     integers.retain(|int| !vectors.contains(int));
     if !array_2d || integers.is_empty() {
         return Ok(words.to_vec());
     }
-    let mut bound = words[3];
-    let mut out = Vec::with_capacity(words.len() + 4 * integers.len());
-    out.extend_from_slice(&words[..5]);
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        let i = &words[at..at + count];
-        out.extend_from_slice(i);
-        if i[0] & 0xffff == OP_TYPE_INT && integers.contains(&i[1]) {
-            out.extend([(4 << 16) | OP_TYPE_VECTOR, bound, i[1], 2]);
-            bound += 1;
+    let mut out = spirv::ModuleBuilder::from_header(words, 4 * integers.len())?;
+    for inst in spirv::iter_instructions(words)? {
+        let inst = inst?;
+        let i = inst.slice();
+        out.push_raw(i);
+        if inst.op() == spv_op::TYPE_INT && integers.contains(&i[1]) {
+            let id = out.fresh_id();
+            out.push_op(spv_op::TYPE_VECTOR, &[id, i[1], 2]);
         }
-        at += count;
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// Strips redundant `OpSwitch` target pairs whose branch target equals the switch's `default`
@@ -946,22 +895,19 @@ fn strip_redundant_switch_default_cases(words: &[u32]) -> Result<Vec<u32>> {
     let mut int64_types = std::collections::HashSet::new();
     let mut val_int64 = std::collections::HashSet::new();
     let mut any_redundant = false;
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        if count == 0 || at + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        let inst = &words[at..at + count];
-        let op = inst[0] & 0xffff;
-        if op == 21 && count >= 3 && inst[2] == 64 {
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let inst = parsed.slice();
+        let count = parsed.len();
+        let op = parsed.op();
+        if op == spv_op::TYPE_INT && count >= 3 && inst[2] == 64 {
             int64_types.insert(inst[1]);
         } else if !matches!(op, 5 | 6 | 19..=40 | 71 | 72 | 332 | 5632 | 5633)
             && count >= 3
             && int64_types.contains(&inst[1])
         {
             val_int64.insert(inst[2]);
-        } else if op == 251
+        } else if op == spv_op::SWITCH
             && count >= 5
             && !val_int64.contains(&inst[1])
             && (count - 3).is_multiple_of(2)
@@ -971,41 +917,39 @@ fn strip_redundant_switch_default_cases(words: &[u32]) -> Result<Vec<u32>> {
                 any_redundant = true;
             }
         }
-        at += count;
     }
     if !any_redundant {
         return Ok(words.to_vec());
     }
-    let mut out = Vec::with_capacity(words.len());
-    out.extend_from_slice(&words[..5]);
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        let inst = &words[at..at + count];
-        if (inst[0] & 0xffff) == 251
+    let mut out = spirv::ModuleBuilder::from_header(words, 0)?;
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let inst = parsed.slice();
+        let count = parsed.len();
+        if parsed.op() == spv_op::SWITCH
             && count >= 5
             && !val_int64.contains(&inst[1])
             && (count - 3).is_multiple_of(2)
         {
             let default_label = inst[2];
-            let mut kept: Vec<u32> = Vec::with_capacity(count - 3);
+            let words_out = out.words_mut();
+            let header_at = words_out.len();
+            words_out.push(0);
+            words_out.push(inst[1]);
+            words_out.push(default_label);
             for pair in inst[3..].chunks_exact(2) {
                 if pair[1] != default_label {
-                    kept.push(pair[0]);
-                    kept.push(pair[1]);
+                    words_out.push(pair[0]);
+                    words_out.push(pair[1]);
                 }
             }
-            let new_count = (3 + kept.len()) as u32;
-            out.push((new_count << 16) | 251);
-            out.push(inst[1]);
-            out.push(default_label);
-            out.extend(kept);
+            let new_count = words_out.len() - header_at;
+            words_out[header_at] = spirv::encode_header(new_count, spv_op::SWITCH);
         } else {
-            out.extend_from_slice(inst);
+            out.push_raw(inst);
         }
-        at += count;
     }
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// Fits SPIR-V storage buffers whose element type is a `vec3` or a struct with HLSL tight
@@ -1024,16 +968,9 @@ fn pack_storage_vectors(words: &[u32]) -> Result<Vec<u32>> {
         size: u32,
     }
 
-    let mut list = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        if count == 0 || at + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        list.push(&words[at..at + count]);
-        at += count;
-    }
+    let list: Vec<&[u32]> = spirv::iter_instructions(words)?
+        .map(|r| r.map(spirv::Inst::slice))
+        .collect::<Result<_>>()?;
     let mut scalar32 = std::collections::HashSet::new();
     // vector_id -> (scalar_id, component_count)
     let mut vectors: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -1545,23 +1482,10 @@ impl ClipSpace {
 /// glslang keeps such a quotient of constants as it is written, and WGSL refuses one it can
 /// evaluate to no number. Only a scalar divisor is; a vector of zeros stays as it is.
 fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
-    const OP_TYPE_INT: u32 = 21;
-    const OP_TYPE_FLOAT: u32 = 22;
-    const OP_TYPE_POINTER: u32 = 32;
-    const OP_CONSTANT: u32 = 43;
-    const OP_FUNCTION: u32 = 54;
-    const OP_FUNCTION_END: u32 = 56;
-    const OP_VARIABLE: u32 = 59;
-    const OP_LOAD: u32 = 61;
-    const OP_BITCAST: u32 = 124;
-    const OP_FDIV: u32 = 136;
     /// The place of OpFDiv's divisor among its words.
     const FDIV_DIVISOR: usize = 4;
-    const OP_PHI: u32 = 245;
-    const OP_LABEL: u32 = 248;
-    const STORAGE_FUNCTION: u32 = 7;
-    let list = instructions(words)?;
-    let op = |at: usize| words[at] & 0xffff;
+    let list = spirv::instructions(words)?;
+    let op = |at: usize| spirv::opcode(words[at]);
     let mut floats = HashSet::new();
     let (mut uint, mut pointer) = (None, None);
     // The constants: id → (its float type, its bits). A NaN is made at run time wherever it
@@ -1571,14 +1495,14 @@ fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
     for &(at, count) in &list {
         let inst = &words[at..at + count];
         match op(at) {
-            OP_TYPE_FLOAT if inst[2] == 32 => {
+            spv_op::TYPE_FLOAT if inst[2] == 32 => {
                 floats.insert(inst[1]);
             }
-            OP_TYPE_INT if inst[2] == 32 && inst[3] == 0 => uint = Some(inst[1]),
-            OP_TYPE_POINTER if inst[2] == STORAGE_FUNCTION && Some(inst[3]) == uint => {
+            spv_op::TYPE_INT if inst[2] == 32 && inst[3] == 0 => uint = Some(inst[1]),
+            spv_op::TYPE_POINTER if inst[2] == storage_class::FUNCTION && Some(inst[3]) == uint => {
                 pointer = Some(inst[1])
             }
-            OP_CONSTANT if count == 4 && floats.contains(&inst[1]) => {
+            spv_op::CONSTANT if count == 4 && floats.contains(&inst[1]) => {
                 if f32::from_bits(inst[3]).is_nan() {
                     made_constants.insert(inst[2], (inst[1], inst[3]));
                 } else if f32::from_bits(inst[3]) == 0.0 {
@@ -1597,19 +1521,19 @@ fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
     let values = |code: u32, count: usize| -> std::iter::StepBy<std::ops::Range<usize>> {
         let (operands, step) = match code {
             // OpStore's object, OpReturnValue's value, OpCompositeInsert's object.
-            62 => (2..3, 1),
-            254 => (1..2, 1),
-            82 => (3..4, 1),
+            spv_op::STORE => (2..3, 1),
+            spv_op::RETURN_VALUE => (1..2, 1),
+            spv_op::COMPOSITE_INSERT => (3..4, 1),
             // OpCompositeConstruct's constituents, OpFunctionCall's arguments, OpExtInst's.
-            80 => (3..count, 1),
-            57 => (4..count, 1),
-            12 => (5..count, 1),
+            spv_op::COMPOSITE_CONSTRUCT => (3..count, 1),
+            spv_op::FUNCTION_CALL => (4..count, 1),
+            spv_op::EXT_INST => (5..count, 1),
             // OpSelect's two objects; negation, arithmetic and comparisons of floats.
-            169 => (4..6, 1),
+            spv_op::SELECT => (4..6, 1),
             126 | 127 => (3..4, 1),
-            129 | 131 | 133 | 136 | 141 | 142 | 143 | 180..=191 => (3..5, 1),
+            129 | 131 | 133 | spv_op::F_DIV | 141 | 142 | 143 | 180..=191 => (3..5, 1),
             // OpPhi's values, each followed by the block it comes from.
-            OP_PHI => (3..count, 2),
+            spv_op::PHI => (3..count, 2),
             _ => (0..0, 1),
         };
         operands.step_by(step)
@@ -1617,19 +1541,19 @@ fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
     // Whether the constant, as that operand of an instruction, is made at run time.
     let at_run_time = |code: u32, operand: usize, id: u32| -> bool {
         made_constants.contains_key(&id)
-            && (!zeros.contains(&id) || (code == OP_FDIV && operand == FDIV_DIVISOR))
+            && (!zeros.contains(&id) || (code == spv_op::F_DIV && operand == FDIV_DIVISOR))
     };
     // Each function's instructions, and the constants its body uses as values (in the order
     // first used).
     let mut functions: Vec<(usize, usize, Vec<u32>)> = Vec::new();
     let mut k = 0;
     while k < list.len() {
-        if op(list[k].0) != OP_FUNCTION {
+        if op(list[k].0) != spv_op::FUNCTION {
             k += 1;
             continue;
         }
         let end = (k..list.len())
-            .find(|&e| op(list[e].0) == OP_FUNCTION_END)
+            .find(|&e| op(list[e].0) == spv_op::FUNCTION_END)
             .context("a function without its end")?;
         let mut used = Vec::new();
         for &(at, count) in &list[k..end] {
@@ -1646,39 +1570,32 @@ fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
     if functions.iter().all(|(_, _, used)| used.is_empty()) {
         return Ok(words.to_vec());
     }
-    let mut bound = words[3];
-    let mut fresh = || {
-        bound += 1;
-        bound - 1
-    };
-    let mut out = words[..5].to_vec();
+    let mut out = spirv::ModuleBuilder::from_header(words, 32)?;
     let first = functions[0].0;
     for &(at, count) in &list[..first] {
-        out.extend_from_slice(&words[at..at + count]);
+        out.push_raw(&words[at..at + count]);
     }
     // Before the first function (types and constants end there): the types the variables
     // need, where the module has none, and each used constant's bits.
     let uint_type = uint.unwrap_or_else(|| {
-        let id = fresh();
-        out.extend_from_slice(&[(4 << 16) | OP_TYPE_INT, id, 32, 0]);
+        let id = out.fresh_id();
+        out.push_op(spv_op::TYPE_INT, &[id, 32, 0]);
         id
     });
     let pointer_type = pointer.unwrap_or_else(|| {
-        let id = fresh();
-        out.extend_from_slice(&[(4 << 16) | OP_TYPE_POINTER, id, STORAGE_FUNCTION, uint_type]);
+        let id = out.fresh_id();
+        out.push_op(
+            spv_op::TYPE_POINTER,
+            &[id, storage_class::FUNCTION, uint_type],
+        );
         id
     });
     let mut declared: HashMap<u32, u32> = HashMap::new();
     for (_, _, used) in &functions {
         for &id in used {
             declared.entry(id).or_insert_with(|| {
-                let bits = fresh();
-                out.extend_from_slice(&[
-                    (4 << 16) | OP_CONSTANT,
-                    uint_type,
-                    bits,
-                    made_constants[&id].1,
-                ]);
+                let bits = out.fresh_id();
+                out.push_op(spv_op::CONSTANT, &[uint_type, bits, made_constants[&id].1]);
                 bits
             });
         }
@@ -1686,51 +1603,48 @@ fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
     for &(k, end, ref used) in &functions {
         if used.is_empty() {
             for &(at, count) in &list[k..=end] {
-                out.extend_from_slice(&words[at..at + count]);
+                out.push_raw(&words[at..at + count]);
             }
             continue;
         }
         let label = (k..end)
-            .find(|&e| op(list[e].0) == OP_LABEL)
+            .find(|&e| op(list[e].0) == spv_op::LABEL)
             .context("a function without a block")?;
         // A block's variables come first: ours after the label, the casts after the last
         // one. The first block dominates every use, a merge of branches included.
         let body = (label + 1..end)
-            .find(|&e| op(list[e].0) != OP_VARIABLE)
+            .find(|&e| op(list[e].0) != spv_op::VARIABLE)
             .unwrap_or(end);
-        let variables: Vec<u32> = used.iter().map(|_| fresh()).collect();
+        let variables: Vec<u32> = used.iter().map(|_| out.fresh_id()).collect();
         let mut made: HashMap<u32, u32> = HashMap::new();
         for (e, &(at, count)) in list.iter().enumerate().take(end + 1).skip(k) {
             if e == body {
                 for (&id, &variable) in used.iter().zip(&variables) {
-                    let (loaded, value) = (fresh(), fresh());
-                    out.extend_from_slice(&[(4 << 16) | OP_LOAD, uint_type, loaded, variable]);
-                    out.extend_from_slice(&[
-                        (4 << 16) | OP_BITCAST,
-                        made_constants[&id].0,
-                        value,
-                        loaded,
-                    ]);
+                    let (loaded, value) = (out.fresh_id(), out.fresh_id());
+                    out.push_op(spv_op::LOAD, &[uint_type, loaded, variable]);
+                    out.push_op(spv_op::BITCAST, &[made_constants[&id].0, value, loaded]);
                     made.insert(id, value);
                 }
             }
             let start = out.len();
-            out.extend_from_slice(&words[at..at + count]);
+            out.push_raw(&words[at..at + count]);
             for operand in values(op(at), count) {
-                let id = out[start + operand];
+                let id = out.words_mut()[start + operand];
                 if let Some(&value) = made.get(&id).filter(|_| at_run_time(op(at), operand, id)) {
-                    out[start + operand] = value;
+                    out.words_mut()[start + operand] = value;
                 }
             }
             if e == label {
                 for (&id, &variable) in used.iter().zip(&variables) {
-                    out.extend_from_slice(&[
-                        (5 << 16) | OP_VARIABLE,
-                        pointer_type,
-                        variable,
-                        STORAGE_FUNCTION,
-                        declared[&id],
-                    ]);
+                    out.push_op(
+                        spv_op::VARIABLE,
+                        &[
+                            pointer_type,
+                            variable,
+                            storage_class::FUNCTION,
+                            declared[&id],
+                        ],
+                    );
                 }
             }
         }
@@ -1738,10 +1652,9 @@ fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
     // What follows the last function (nothing, in a module glslang writes).
     let last = functions[functions.len() - 1].1;
     for &(at, count) in &list[last + 1..] {
-        out.extend_from_slice(&words[at..at + count]);
+        out.push_raw(&words[at..at + count]);
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// Widens 2- and 3-channel SPIR-V `OpImageWrite` texel values (`vec2`, `vec3`) to 4-channel
@@ -1751,16 +1664,6 @@ fn runtime_nans(words: &[u32]) -> Result<Vec<u32>> {
 /// by naga's SPIR-V frontend, whereas naga's `parse_image_write` otherwise replicates the last
 /// component (`v.xyyy` / `v.xyzz`) for `vec2` and `vec3`.
 fn widen_image_writes(words: &[u32]) -> Result<Vec<u32>> {
-    let mut list = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        if count == 0 || at + count > words.len() {
-            bail!("malformed SPIR-V");
-        }
-        list.push(&words[at..at + count]);
-        at += count;
-    }
     // vec2/vec3 type_id -> (scalar_id, count)
     let mut vec23: HashMap<u32, (u32, u32)> = HashMap::new();
     // scalar_id -> existing vec4 type_id
@@ -1768,9 +1671,11 @@ fn widen_image_writes(words: &[u32]) -> Result<Vec<u32>> {
     // value_id -> vec2/vec3 type_id
     let mut val_vec23: HashMap<u32, u32> = HashMap::new();
     let mut any_write = false;
-    for i in &list {
-        let op = i[0] & 0xffff;
-        if op == 23 && i.len() == 4 {
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let i = parsed.slice();
+        let op = parsed.op();
+        if op == spv_op::TYPE_VECTOR && i.len() == 4 {
             match i[3] {
                 2 | 3 => {
                     vec23.insert(i[1], (i[2], i[3]));
@@ -1782,7 +1687,7 @@ fn widen_image_writes(words: &[u32]) -> Result<Vec<u32>> {
             }
             continue;
         }
-        if op == 99 && i.len() >= 4 {
+        if op == spv_op::IMAGE_WRITE && i.len() >= 4 {
             if val_vec23.contains_key(&i[3]) {
                 any_write = true;
             }
@@ -1798,57 +1703,55 @@ fn widen_image_writes(words: &[u32]) -> Result<Vec<u32>> {
     if !any_write {
         return Ok(words.to_vec());
     }
-    let mut bound = words[3];
+    let mut out = spirv::ModuleBuilder::from_header(words, 32)?;
     // Ensure a vec4 type exists for every scalar kind used by a widened OpImageWrite.
     let mut new_vec4: HashMap<u32, u32> = HashMap::new();
-    for i in &list {
-        if (i[0] & 0xffff) == 99
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let i = parsed.slice();
+        if parsed.op() == spv_op::IMAGE_WRITE
             && i.len() >= 4
             && let Some(&vty) = val_vec23.get(&i[3])
         {
             let scalar = vec23[&vty].0;
             if !vec4_for.contains_key(&scalar) && !new_vec4.contains_key(&scalar) {
-                let id = bound;
-                bound += 1;
+                let id = out.fresh_id();
                 vec4_for.insert(scalar, id);
                 new_vec4.insert(scalar, id);
             }
         }
     }
-    let mut out = Vec::with_capacity(words.len() + new_vec4.len() * 4 + 16);
-    out.extend_from_slice(&words[..5]);
-    for i in list {
-        let op = i[0] & 0xffff;
-        if (op == 21 || op == 22)
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let i = parsed.slice();
+        let op = parsed.op();
+        if (op == spv_op::TYPE_INT || op == spv_op::TYPE_FLOAT)
             && i.len() >= 3
             && let Some(&v4) = new_vec4.get(&i[1])
         {
-            out.extend_from_slice(i);
-            out.extend([(4 << 16) | 23, v4, i[1], 4]);
+            out.push_raw(i);
+            out.push_op(spv_op::TYPE_VECTOR, &[v4, i[1], 4]);
             continue;
         }
-        if op == 99
+        if op == spv_op::IMAGE_WRITE
             && i.len() >= 4
             && let Some(&vty) = val_vec23.get(&i[3])
         {
             let (scalar, count) = vec23[&vty];
             let v4 = vec4_for[&scalar];
-            let widened = bound;
-            bound += 1;
+            let widened = out.fresh_id();
             let third = if count == 3 { 2 } else { 0 };
             // OpVectorShuffle (79): vec4(v.x, v.y, v.x, v.x) or vec4(v.x, v.y, v.z, v.x)
-            out.extend([(9 << 16) | 79, v4, widened, i[3], i[3], 0, 1, third, 0]);
-            out.push(i[0]);
-            out.push(i[1]);
-            out.push(i[2]);
-            out.push(widened);
-            out.extend_from_slice(&i[4..]);
+            out.push_op(
+                spv_op::VECTOR_SHUFFLE,
+                &[v4, widened, i[3], i[3], 0, 1, third, 0],
+            );
+            out.push_patched(i, 3, widened);
             continue;
         }
-        out.extend_from_slice(i);
+        out.push_raw(i);
     }
-    out[3] = bound;
-    Ok(out)
+    Ok(out.finish())
 }
 
 pub(crate) fn parse(words: &[u32], clip: ClipSpace) -> Result<Module> {
@@ -1857,7 +1760,7 @@ pub(crate) fn parse(words: &[u32], clip: ClipSpace) -> Result<Module> {
     let fitted = image_coordinate_vectors(&pack_storage_vectors(&widened)?)?;
     let words = runtime_nans(&fitted)?;
     let made_nans = words.len() != fitted.len();
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes = spirv::words_to_le_bytes(&words);
     let options = naga::front::spv::Options {
         adjust_coordinate_space: clip == ClipSpace::OpenGl,
         strict_capabilities: false,

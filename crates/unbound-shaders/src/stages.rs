@@ -8,6 +8,7 @@
 //! and storage buffers to Unbound's exact pipeline layout, strip `SPV_GOOGLE_hlsl_functionality1`,
 //! and attach the resulting SPIR-V blobs on [`crate::Compiled::native_stages`].
 
+use crate::spirv::{self, builtin, cap, decoration, exec_mode, op as spv_op, storage_class};
 use crate::{
     BlockRange, BufferSlot, Compiled, InlineSampler, SampleKind, Scalar, StorageTextureSlot,
     TextureDim, TextureSlot, UNIFORM_BINDING_ALIGN, UNIFORM_BINDING_BYTES, Uniform, UniformBinding,
@@ -17,125 +18,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAIN_TEXTURE: &str = "_MainTex";
-
-// SPIR-V opcodes
-const OP_NAME: u32 = 5;
-const OP_MEMBER_NAME: u32 = 6;
-const OP_LINE: u32 = 8;
-const OP_EXTENSION: u32 = 10;
-const OP_EXT_INST: u32 = 12;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_EXECUTION_MODE: u32 = 16;
-const OP_CAPABILITY: u32 = 17;
-const OP_TYPE_VOID: u32 = 19;
-const OP_TYPE_BOOL: u32 = 20;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_MATRIX: u32 = 24;
-const OP_TYPE_IMAGE: u32 = 25;
-const OP_TYPE_SAMPLER: u32 = 26;
-const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_CONSTANT: u32 = 43;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_PARAMETER: u32 = 55;
-const OP_FUNCTION_END: u32 = 56;
-const OP_FUNCTION_CALL: u32 = 57;
-const OP_VARIABLE: u32 = 59;
-const OP_IMAGE_TEXEL_POINTER: u32 = 60;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_COPY_MEMORY: u32 = 63;
-const OP_COPY_MEMORY_SIZED: u32 = 64;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_VECTOR_SHUFFLE: u32 = 79;
-const OP_COMPOSITE_CONSTRUCT: u32 = 80;
-const OP_COMPOSITE_EXTRACT: u32 = 81;
-const OP_COMPOSITE_INSERT: u32 = 82;
-const OP_COPY_OBJECT: u32 = 83;
-const OP_SAMPLED_IMAGE: u32 = 86;
-const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 89;
-const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
-const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u32 = 93;
-const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 94;
-const OP_IMAGE_DREF_GATHER: u32 = 97;
-const OP_IMAGE_READ: u32 = 98;
-const OP_IMAGE_WRITE: u32 = 99;
-const OP_SELECT: u32 = 169;
-const OP_ATOMIC_STORE: u32 = 228;
-const OP_PHI: u32 = 245;
-const OP_LOOP_MERGE: u32 = 246;
-const OP_SELECTION_MERGE: u32 = 247;
-const OP_LABEL: u32 = 248;
-const OP_BRANCH: u32 = 249;
-const OP_BRANCH_CONDITIONAL: u32 = 250;
-const OP_SWITCH: u32 = 251;
-const OP_KILL: u32 = 252;
-const OP_RETURN: u32 = 253;
-const OP_RETURN_VALUE: u32 = 254;
-const OP_UNREACHABLE: u32 = 255;
-const OP_LIFETIME_START: u32 = 256;
-const OP_LIFETIME_STOP: u32 = 257;
-const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 307;
-const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 308;
-const OP_IMAGE_SPARSE_DREF_GATHER: u32 = 315;
-const OP_NO_LINE: u32 = 317;
-const OP_IMAGE_SPARSE_READ: u32 = 320;
-const OP_DECORATE_STRING: u32 = 5632;
-const OP_MEMBER_DECORATE_STRING: u32 = 5633;
-
-// SPIR-V capabilities
-const CAP_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 42;
-
-// SPIR-V storage classes
-const SC_UNIFORM_CONSTANT: u32 = 0;
-const SC_INPUT: u32 = 1;
-const SC_UNIFORM: u32 = 2;
-const SC_OUTPUT: u32 = 3;
-const SC_STORAGE_BUFFER: u32 = 12;
-
-// SPIR-V decorations
-const DEC_BLOCK: u32 = 2;
-const DEC_BUFFER_BLOCK: u32 = 3;
-const DEC_ARRAY_STRIDE: u32 = 6;
-const DEC_MATRIX_STRIDE: u32 = 7;
-const DEC_BUILTIN: u32 = 11;
-const DEC_FLAT: u32 = 14;
-const DEC_PATCH: u32 = 15;
-const DEC_NON_WRITABLE: u32 = 24;
-const DEC_NON_READABLE: u32 = 25;
-const DEC_LOCATION: u32 = 30;
-const DEC_BINDING: u32 = 33;
-const DEC_DESCRIPTOR_SET: u32 = 34;
-const DEC_OFFSET: u32 = 35;
-const DEC_HLSL_SEMANTIC: u32 = 5635;
-
-const BUILTIN_VERTEX_ID: u32 = 5;
-const BUILTIN_INSTANCE_ID: u32 = 6;
-const BUILTIN_TESS_COORD: u32 = 13;
-const BUILTIN_FRAG_DEPTH: u32 = 22;
-const BUILTIN_VERTEX_INDEX: u32 = 42;
-const BUILTIN_INSTANCE_INDEX: u32 = 43;
-// SPIR-V ExecutionMode enum values (verified against SPIR-V 1.6 core grammar).
-const EXEC_MODE_SPACING_EQUAL: u32 = 1;
-const EXEC_MODE_SPACING_FRACTIONAL_EVEN: u32 = 2;
-const EXEC_MODE_SPACING_FRACTIONAL_ODD: u32 = 3;
-const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
-const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
-const EXEC_MODE_POINT_MODE: u32 = 10;
-const EXEC_MODE_INPUT_POINTS: u32 = 19;
-const EXEC_MODE_INPUT_LINES: u32 = 20;
-const EXEC_MODE_INPUT_LINES_ADJACENCY: u32 = 21;
-const EXEC_MODE_TRIANGLES: u32 = 22;
-const EXEC_MODE_INPUT_TRIANGLES_ADJACENCY: u32 = 23;
-const EXEC_MODE_QUADS: u32 = 24;
-const EXEC_MODE_ISOLINES: u32 = 25;
-const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
 
 /// Input primitive topology class declared by a geometry shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,15 +30,15 @@ pub enum GeometryInput {
 fn is_tess_eval_exec_mode(mode: u32) -> bool {
     matches!(
         mode,
-        EXEC_MODE_SPACING_EQUAL
-            | EXEC_MODE_SPACING_FRACTIONAL_EVEN
-            | EXEC_MODE_SPACING_FRACTIONAL_ODD
-            | EXEC_MODE_VERTEX_ORDER_CW
-            | EXEC_MODE_VERTEX_ORDER_CCW
-            | EXEC_MODE_POINT_MODE
-            | EXEC_MODE_TRIANGLES
-            | EXEC_MODE_QUADS
-            | EXEC_MODE_ISOLINES
+        exec_mode::SPACING_EQUAL
+            | exec_mode::SPACING_FRACTIONAL_EVEN
+            | exec_mode::SPACING_FRACTIONAL_ODD
+            | exec_mode::VERTEX_ORDER_CW
+            | exec_mode::VERTEX_ORDER_CCW
+            | exec_mode::POINT_MODE
+            | exec_mode::TRIANGLES
+            | exec_mode::QUADS
+            | exec_mode::ISOLINES
     )
 }
 
@@ -302,15 +184,8 @@ struct ParsedStage {
     storage_image_formats: HashMap<u32, u32>,
 }
 
-fn decode_str(words: &[u32]) -> String {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
 impl ParsedStage {
     fn parse(kind: StageKind, entry_point: String, words: Vec<u32>) -> Result<Self> {
-        let list = crate::fit::instructions(&words)?;
         let mut s = ParsedStage {
             kind,
             entry_point,
@@ -349,82 +224,96 @@ impl ParsedStage {
         };
         let mut load_src: HashMap<u32, u32> = HashMap::new();
         let mut sampled_img: HashMap<u32, (u32, u32)> = HashMap::new();
-        for &(at, count) in &list {
-            let inst = &words[at..at + count];
-            let op = inst[0] & 0xffff;
-            match op {
-                OP_NAME if count >= 3 => {
-                    let name = decode_str(&inst[2..]);
-                    if !name.is_empty() {
-                        s.names.insert(inst[1], name);
+        for inst in spirv::iter_instructions(&words)? {
+            let parsed = inst?;
+            let inst = parsed.slice();
+            let count = parsed.len();
+            match parsed.op() {
+                spv_op::NAME => {
+                    if let Some((id, name)) = parsed.as_name()
+                        && !name.is_empty()
+                    {
+                        s.names.insert(id, name);
                     }
                 }
-                OP_MEMBER_NAME if count >= 4 => {
-                    s.member_names
-                        .insert((inst[1], inst[2]), decode_str(&inst[3..]));
+                spv_op::MEMBER_NAME => {
+                    if let Some((struct_id, member, name)) = parsed.as_member_name() {
+                        s.member_names.insert((struct_id, member), name);
+                    }
                 }
-                OP_ENTRY_POINT if count >= 4 => {
-                    s.entry_point_id = inst[2];
+                spv_op::ENTRY_POINT => {
+                    if let Some(ep) = parsed.as_entry_point() {
+                        s.entry_point_id = ep.function_id;
+                    }
                 }
-                OP_EXECUTION_MODE if count >= 3 => {
+                spv_op::EXECUTION_MODE if count >= 3 => {
                     s.exec_modes.push(inst[2]);
-                    if count >= 4 && inst[2] == EXEC_MODE_OUTPUT_VERTICES {
+                    if count >= 4 && inst[2] == exec_mode::OUTPUT_VERTICES {
                         s.output_vertices = Some(inst[3]);
                     }
                 }
-                OP_DECORATE_STRING if count >= 4 && inst[2] == DEC_HLSL_SEMANTIC => {
-                    s.semantics
-                        .insert(inst[1], decode_str(&inst[3..]).to_ascii_uppercase());
+                spv_op::DECORATE_STRING => {
+                    if let Some((id, sem)) = parsed.as_hlsl_semantic() {
+                        s.semantics.insert(id, sem);
+                    }
                 }
-                OP_DECORATE if count >= 3 => match inst[2] {
-                    DEC_BLOCK => {
-                        s.block_structs.insert(inst[1]);
+                spv_op::DECORATE => {
+                    if let Some((id, dec, lits)) = parsed.as_decorate() {
+                        match dec {
+                            decoration::BLOCK => {
+                                s.block_structs.insert(id);
+                            }
+                            decoration::BUFFER_BLOCK => {
+                                s.buffer_block_structs.insert(id);
+                            }
+                            decoration::NON_WRITABLE => {
+                                s.non_writable.insert(id);
+                            }
+                            decoration::NON_READABLE => {
+                                s.non_readable.insert(id);
+                            }
+                            decoration::PATCH => {
+                                s.patches.insert(id);
+                            }
+                            decoration::BUILTIN if !lits.is_empty() => {
+                                s.builtins.insert(id, lits[0]);
+                            }
+                            decoration::LOCATION if !lits.is_empty() => {
+                                s.locations.insert(id, lits[0]);
+                            }
+                            decoration::ARRAY_STRIDE if !lits.is_empty() => {
+                                s.array_strides.insert(id, lits[0]);
+                            }
+                            _ => {}
+                        }
                     }
-                    DEC_BUFFER_BLOCK => {
-                        s.buffer_block_structs.insert(inst[1]);
+                }
+                spv_op::MEMBER_DECORATE => {
+                    if let Some((id, member, dec, lits)) = parsed.as_member_decorate() {
+                        match dec {
+                            decoration::OFFSET if !lits.is_empty() => {
+                                s.member_offsets.insert((id, member), lits[0]);
+                            }
+                            decoration::BUILTIN if !lits.is_empty() => {
+                                s.member_builtins.insert((id, member), lits[0]);
+                            }
+                            decoration::NON_WRITABLE => {
+                                s.member_non_writable.insert((id, member));
+                            }
+                            decoration::MATRIX_STRIDE if !lits.is_empty() => {
+                                s.member_matrix_strides.insert((id, member), lits[0]);
+                            }
+                            _ => {}
+                        }
                     }
-                    DEC_NON_WRITABLE => {
-                        s.non_writable.insert(inst[1]);
-                    }
-                    DEC_NON_READABLE => {
-                        s.non_readable.insert(inst[1]);
-                    }
-                    DEC_PATCH => {
-                        s.patches.insert(inst[1]);
-                    }
-                    DEC_BUILTIN if count >= 4 => {
-                        s.builtins.insert(inst[1], inst[3]);
-                    }
-                    DEC_LOCATION if count >= 4 => {
-                        s.locations.insert(inst[1], inst[3]);
-                    }
-                    DEC_ARRAY_STRIDE if count >= 4 => {
-                        s.array_strides.insert(inst[1], inst[3]);
-                    }
-                    _ => {}
-                },
-                OP_MEMBER_DECORATE if count >= 4 => match inst[3] {
-                    DEC_OFFSET if count >= 5 => {
-                        s.member_offsets.insert((inst[1], inst[2]), inst[4]);
-                    }
-                    DEC_BUILTIN if count >= 5 => {
-                        s.member_builtins.insert((inst[1], inst[2]), inst[4]);
-                    }
-                    DEC_NON_WRITABLE => {
-                        s.member_non_writable.insert((inst[1], inst[2]));
-                    }
-                    DEC_MATRIX_STRIDE if count >= 5 => {
-                        s.member_matrix_strides.insert((inst[1], inst[2]), inst[4]);
-                    }
-                    _ => {}
-                },
-                OP_TYPE_VOID if count >= 2 => {
+                }
+                spv_op::TYPE_VOID if count >= 2 => {
                     s.types.insert(inst[1], SpvType::Void);
                 }
-                OP_TYPE_BOOL if count >= 2 => {
+                spv_op::TYPE_BOOL if count >= 2 => {
                     s.types.insert(inst[1], SpvType::Bool);
                 }
-                OP_TYPE_INT if count >= 4 => {
+                spv_op::TYPE_INT if count >= 4 => {
                     s.types.insert(
                         inst[1],
                         SpvType::Int {
@@ -433,10 +322,10 @@ impl ParsedStage {
                         },
                     );
                 }
-                OP_TYPE_FLOAT if count >= 3 => {
+                spv_op::TYPE_FLOAT if count >= 3 => {
                     s.types.insert(inst[1], SpvType::Float { width: inst[2] });
                 }
-                OP_TYPE_VECTOR if count >= 4 => {
+                spv_op::TYPE_VECTOR if count >= 4 => {
                     s.types.insert(
                         inst[1],
                         SpvType::Vector {
@@ -445,7 +334,7 @@ impl ParsedStage {
                         },
                     );
                 }
-                OP_TYPE_MATRIX if count >= 4 => {
+                spv_op::TYPE_MATRIX if count >= 4 => {
                     s.types.insert(
                         inst[1],
                         SpvType::Matrix {
@@ -454,7 +343,7 @@ impl ParsedStage {
                         },
                     );
                 }
-                OP_TYPE_IMAGE if count >= 9 => {
+                spv_op::TYPE_IMAGE if count >= 9 => {
                     s.types.insert(
                         inst[1],
                         SpvType::Image {
@@ -468,14 +357,14 @@ impl ParsedStage {
                         },
                     );
                 }
-                OP_TYPE_SAMPLER if count >= 2 => {
+                spv_op::TYPE_SAMPLER if count >= 2 => {
                     s.types.insert(inst[1], SpvType::Sampler);
                 }
-                OP_TYPE_SAMPLED_IMAGE if count >= 3 => {
+                spv_op::TYPE_SAMPLED_IMAGE if count >= 3 => {
                     s.types
                         .insert(inst[1], SpvType::SampledImage { image_ty: inst[2] });
                 }
-                OP_TYPE_ARRAY if count >= 4 => {
+                spv_op::TYPE_ARRAY if count >= 4 => {
                     s.types.insert(
                         inst[1],
                         SpvType::Array {
@@ -484,10 +373,10 @@ impl ParsedStage {
                         },
                     );
                 }
-                OP_TYPE_RUNTIME_ARRAY if count >= 3 => {
+                spv_op::TYPE_RUNTIME_ARRAY if count >= 3 => {
                     s.types.insert(inst[1], SpvType::RuntimeArray);
                 }
-                OP_TYPE_STRUCT if count >= 2 => {
+                spv_op::TYPE_STRUCT if count >= 2 => {
                     s.types.insert(
                         inst[1],
                         SpvType::Struct {
@@ -495,37 +384,37 @@ impl ParsedStage {
                         },
                     );
                 }
-                OP_TYPE_POINTER if count >= 4 => {
+                spv_op::TYPE_POINTER if count >= 4 => {
                     s.types
                         .insert(inst[1], SpvType::Pointer { pointee: inst[3] });
                 }
-                OP_CONSTANT if count >= 4 => {
+                spv_op::CONSTANT if count >= 4 => {
                     s.constants.insert(inst[2], inst[3]);
                 }
-                OP_VARIABLE if count >= 4 => {
+                spv_op::VARIABLE if count >= 4 => {
                     s.variables.push((inst[2], inst[1], inst[3]));
                 }
-                OP_LOAD if count >= 4 => {
+                spv_op::LOAD if count >= 4 => {
                     load_src.insert(inst[2], inst[3]);
                 }
-                OP_SAMPLED_IMAGE if count >= 5 => {
+                spv_op::SAMPLED_IMAGE if count >= 5 => {
                     sampled_img.insert(inst[2], (inst[3], inst[4]));
                 }
-                OP_IMAGE_READ | OP_IMAGE_SPARSE_READ if count >= 4 => {
+                spv_op::IMAGE_READ | spv_op::IMAGE_SPARSE_READ if count >= 4 => {
                     let var = load_src.get(&inst[3]).copied().unwrap_or(inst[3]);
                     s.image_read_vars.insert(var);
                 }
-                OP_IMAGE_TEXEL_POINTER if count >= 4 => {
+                spv_op::IMAGE_TEXEL_POINTER if count >= 4 => {
                     s.image_read_vars.insert(inst[3]);
                 }
-                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
-                | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
-                | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
-                | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
-                | OP_IMAGE_DREF_GATHER
-                | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
-                | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
-                | OP_IMAGE_SPARSE_DREF_GATHER
+                spv_op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                | spv_op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                | spv_op::IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+                | spv_op::IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+                | spv_op::IMAGE_DREF_GATHER
+                | spv_op::IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+                | spv_op::IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+                | spv_op::IMAGE_SPARSE_DREF_GATHER
                     if count >= 4 =>
                 {
                     if let Some(&(img_val, samp_val)) = sampled_img.get(&inst[3]) {
@@ -731,14 +620,13 @@ impl ParsedStage {
     /// texels to 4 components (matching `fit.rs` / Unity 6000.0.71f1), and collects OpenGL
     /// `gl_binding_remaps` when `opengl_mode` is true.
     fn emit(&self, opengl_mode: bool) -> Result<NativeSpirv> {
-        let list = crate::fit::instructions(&self.words)?;
-        let mut bound = self.words[3];
+        let mut out = spirv::ModuleBuilder::from_header(&self.words, 64)?;
 
         // 1) Plan storage image OpTypeImage format specialization.
         let mut img_ty_vars: BTreeMap<u32, Vec<(u32, u32, u32)>> = BTreeMap::new(); // img_ty -> [(var_id, ptr_ty, desired_fmt)]
         let mut img_ty_orig_fmt: HashMap<u32, u32> = HashMap::new();
         for &(var_id, ptr_ty, sc) in &self.variables {
-            if sc != SC_UNIFORM_CONSTANT {
+            if sc != storage_class::UNIFORM_CONSTANT {
                 continue;
             }
             let Some(img_ty) = self.pointee(ptr_ty) else {
@@ -789,8 +677,7 @@ impl ParsedStage {
                         need_ext_storage_cap = true;
                     }
                     let new_img_ty = *per_fmt_img.entry(desired).or_insert_with(|| {
-                        let id = bound;
-                        bound += 1;
+                        let id = out.fresh_id();
                         clone_image_types
                             .entry(*img_ty)
                             .or_default()
@@ -798,8 +685,7 @@ impl ParsedStage {
                         id
                     });
                     let new_ptr_ty = *per_ptr_fmt.entry((ptr_ty, desired)).or_insert_with(|| {
-                        let id = bound;
-                        bound += 1;
+                        let id = out.fresh_id();
                         clone_ptr_types
                             .entry(ptr_ty)
                             .or_default()
@@ -816,59 +702,67 @@ impl ParsedStage {
         // storage image variables whose OpTypeImage had to be cloned for a distinct format.
         let mut in_function = false;
         let mut loaded_cloned_img: HashMap<u32, u32> = HashMap::new();
-        for &(at, count) in &list {
-            let inst = &self.words[at..at + count];
-            let op = inst[0] & 0xffff;
-            if op == OP_FUNCTION {
+        for parsed in spirv::iter_instructions(&self.words)? {
+            let parsed = parsed?;
+            let inst = parsed.slice();
+            let count = parsed.len();
+            let op = parsed.op();
+            if op == spv_op::FUNCTION {
                 in_function = true;
                 loaded_cloned_img.clear();
                 continue;
             }
-            if op == OP_FUNCTION_END {
+            if op == spv_op::FUNCTION_END {
                 in_function = false;
                 loaded_cloned_img.clear();
                 continue;
             }
-            if op == OP_FUNCTION_PARAMETER && count >= 3 && self.is_storage_image_type(inst[1]) {
+            if op == spv_op::FUNCTION_PARAMETER && count >= 3 && self.is_storage_image_type(inst[1])
+            {
                 bail!("RW textures passed to functions are not supported");
             }
             if !in_function || var_new_ptr_ty.is_empty() {
                 continue;
             }
-            if op == OP_LOAD && count >= 4 && var_new_img_ty.contains_key(&inst[3]) {
+            if op == spv_op::LOAD && count >= 4 && var_new_img_ty.contains_key(&inst[3]) {
                 loaded_cloned_img.insert(inst[2], inst[3]);
                 continue;
             }
             if matches!(
                 op,
-                OP_VARIABLE
-                    | OP_LOAD
-                    | OP_IMAGE_TEXEL_POINTER
-                    | OP_LINE
-                    | OP_NO_LINE
-                    | OP_LOOP_MERGE
-                    | OP_SELECTION_MERGE
-                    | OP_LABEL
-                    | OP_BRANCH
-                    | OP_BRANCH_CONDITIONAL
-                    | OP_SWITCH
-                    | OP_KILL
-                    | OP_RETURN
-                    | OP_UNREACHABLE
+                spv_op::VARIABLE
+                    | spv_op::LOAD
+                    | spv_op::IMAGE_TEXEL_POINTER
+                    | spv_op::LINE
+                    | spv_op::NO_LINE
+                    | spv_op::LOOP_MERGE
+                    | spv_op::SELECTION_MERGE
+                    | spv_op::LABEL
+                    | spv_op::BRANCH
+                    | spv_op::BRANCH_CONDITIONAL
+                    | spv_op::SWITCH
+                    | spv_op::KILL
+                    | spv_op::RETURN
+                    | spv_op::UNREACHABLE
             ) {
                 continue;
             }
             let id_operands: &[u32] = match op {
-                OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED | OP_ATOMIC_STORE
-                | OP_RETURN_VALUE => inst.get(1..).unwrap_or(&[]),
-                OP_FUNCTION_CALL => inst.get(4..).unwrap_or(&[]),
-                OP_EXT_INST => inst.get(5..).unwrap_or(&[]),
-                OP_VECTOR_SHUFFLE => inst.get(3..5.min(count)).unwrap_or(&[]),
-                OP_COMPOSITE_EXTRACT => inst.get(3..4.min(count)).unwrap_or(&[]),
-                OP_COMPOSITE_INSERT => inst.get(3..5.min(count)).unwrap_or(&[]),
-                OP_IMAGE_WRITE => inst.get(1..4.min(count)).unwrap_or(&[]),
+                spv_op::STORE
+                | spv_op::COPY_MEMORY
+                | spv_op::COPY_MEMORY_SIZED
+                | spv_op::ATOMIC_STORE
+                | spv_op::RETURN_VALUE => inst.get(1..).unwrap_or(&[]),
+                spv_op::FUNCTION_CALL => inst.get(4..).unwrap_or(&[]),
+                spv_op::EXT_INST => inst.get(5..).unwrap_or(&[]),
+                spv_op::VECTOR_SHUFFLE => inst.get(3..5.min(count)).unwrap_or(&[]),
+                spv_op::COMPOSITE_EXTRACT => inst.get(3..4.min(count)).unwrap_or(&[]),
+                spv_op::COMPOSITE_INSERT => inst.get(3..5.min(count)).unwrap_or(&[]),
+                spv_op::IMAGE_WRITE => inst.get(1..4.min(count)).unwrap_or(&[]),
                 87..=98 | 305..=320 => inst.get(3..5.min(count)).unwrap_or(&[]),
-                OP_LIFETIME_START | OP_LIFETIME_STOP => inst.get(1..2.min(count)).unwrap_or(&[]),
+                spv_op::LIFETIME_START | spv_op::LIFETIME_STOP => {
+                    inst.get(1..2.min(count)).unwrap_or(&[])
+                }
                 _ => inst.get(3..).unwrap_or(&[]),
             };
             if let Some(&bad_var) = id_operands
@@ -886,7 +780,11 @@ impl ParsedStage {
             }
             if matches!(
                 op,
-                OP_COPY_OBJECT | OP_PHI | OP_SELECT | OP_RETURN_VALUE | OP_FUNCTION_CALL
+                spv_op::COPY_OBJECT
+                    | spv_op::PHI
+                    | spv_op::SELECT
+                    | spv_op::RETURN_VALUE
+                    | spv_op::FUNCTION_CALL
             ) && let Some(&bad_var) = id_operands.iter().find_map(|id| loaded_cloned_img.get(id))
             {
                 let name = self
@@ -922,18 +820,22 @@ impl ParsedStage {
         }
         let mut val_narrow: HashMap<u32, (u32, u32)> = HashMap::new(); // val_id -> (scalar_ty, components)
         let mut new_vec4_after_scalar: HashMap<u32, u32> = HashMap::new();
-        for &(at, count) in &list {
-            let inst = &self.words[at..at + count];
-            let op = inst[0] & 0xffff;
-            if op == OP_CAPABILITY && count >= 2 && inst[1] == CAP_STORAGE_IMAGE_EXTENDED_FORMATS {
+        for parsed in spirv::iter_instructions(&self.words)? {
+            let parsed = parsed?;
+            let inst = parsed.slice();
+            let count = parsed.len();
+            let op = parsed.op();
+            if op == spv_op::CAPABILITY
+                && count >= 2
+                && inst[1] == cap::STORAGE_IMAGE_EXTENDED_FORMATS
+            {
                 has_ext_storage_cap = true;
             }
-            if op == OP_IMAGE_WRITE && count >= 4 {
+            if op == spv_op::IMAGE_WRITE && count >= 4 {
                 if let Some(&(scalar_ty, _)) = val_narrow.get(&inst[3])
                     && !vec4_for.contains_key(&scalar_ty)
                 {
-                    let id = bound;
-                    bound += 1;
+                    let id = out.fresh_id();
                     vec4_for.insert(scalar_ty, id);
                     new_vec4_after_scalar.insert(scalar_ty, id);
                 }
@@ -972,9 +874,6 @@ impl ParsedStage {
         }
         let emit_ext_storage_cap = need_ext_storage_cap && !has_ext_storage_cap;
 
-        let mut out: Vec<u32> = Vec::with_capacity(self.words.len() + 64);
-        out.extend_from_slice(&self.words[..5]);
-
         let mut inserted_ext_cap = false;
         let mut inserted_decs = false;
         let mut inserted_exec_modes = false;
@@ -987,33 +886,36 @@ impl ParsedStage {
 
         let is_type_or_const_or_var = |op: u32| (19..=59).contains(&op) || op == 54;
 
-        for &(at, count) in &list {
-            let inst = &self.words[at..at + count];
-            let op = inst[0] & 0xffff;
+        for parsed in spirv::iter_instructions(&self.words)? {
+            let parsed = parsed?;
+            let inst = parsed.slice();
+            let count = parsed.len();
+            let op = parsed.op();
 
             // Strip SPV_GOOGLE_hlsl_functionality1 extension & string decorations.
-            if op == OP_EXTENSION && decode_str(&inst[1..]) == "SPV_GOOGLE_hlsl_functionality1" {
+            if parsed.as_extension().as_deref() == Some("SPV_GOOGLE_hlsl_functionality1") {
                 continue;
             }
-            if op == OP_DECORATE_STRING || op == OP_MEMBER_DECORATE_STRING {
+            if op == spv_op::DECORATE_STRING || op == spv_op::MEMBER_DECORATE_STRING {
                 continue;
             }
-            if op == OP_CAPABILITY {
-                out.extend_from_slice(inst);
+            if op == spv_op::CAPABILITY {
+                out.push_raw(inst);
                 if emit_ext_storage_cap && !inserted_ext_cap {
                     inserted_ext_cap = true;
-                    out.extend_from_slice(&[
-                        (2 << 16) | OP_CAPABILITY,
-                        CAP_STORAGE_IMAGE_EXTENDED_FORMATS,
-                    ]);
+                    out.push_op(spv_op::CAPABILITY, &[cap::STORAGE_IMAGE_EXTENDED_FORMATS]);
                 }
                 continue;
             }
-            if op == OP_EXECUTION_MODE && count >= 3 && self.strip_exec_modes.contains(&inst[2]) {
+            if op == spv_op::EXECUTION_MODE
+                && count >= 3
+                && self.strip_exec_modes.contains(&inst[2])
+            {
                 continue;
             }
-            if op == OP_ENTRY_POINT && !inserted_exec_modes && !self.add_exec_modes.is_empty() {
-                out.extend_from_slice(inst);
+            if op == spv_op::ENTRY_POINT && !inserted_exec_modes && !self.add_exec_modes.is_empty()
+            {
+                out.push_raw(inst);
                 inserted_exec_modes = true;
                 let ep = if self.entry_point_id != 0 {
                     self.entry_point_id
@@ -1024,7 +926,7 @@ impl ParsedStage {
                 };
                 if ep != 0 {
                     for &mode in &self.add_exec_modes {
-                        out.extend_from_slice(&[(3 << 16) | OP_EXECUTION_MODE, ep, mode]);
+                        out.push_op(spv_op::EXECUTION_MODE, &[ep, mode]);
                     }
                 }
                 continue;
@@ -1035,31 +937,26 @@ impl ParsedStage {
                 inserted_decs = true;
                 for (&id, &loc) in &self.new_locations {
                     if !emitted_locations.contains(&id) {
-                        out.extend_from_slice(&[(4 << 16) | OP_DECORATE, id, DEC_LOCATION, loc]);
+                        out.push_decorate(id, decoration::LOCATION, &[loc]);
                     }
                 }
                 for (&id, &bi) in &self.new_builtins {
                     if !emitted_builtins.contains(&id) {
-                        out.extend_from_slice(&[(4 << 16) | OP_DECORATE, id, DEC_BUILTIN, bi]);
+                        out.push_decorate(id, decoration::BUILTIN, &[bi]);
                     }
                 }
                 for &id in &self.add_flat {
                     if !emitted_flats.contains(&id) {
-                        out.extend_from_slice(&[(3 << 16) | OP_DECORATE, id, DEC_FLAT]);
+                        out.push_decorate(id, decoration::FLAT, &[]);
                     }
                 }
                 for (&id, &(group, binding)) in &self.resource_bindings {
                     if !opengl_mode && !emitted_sets.contains(&id) {
-                        out.extend_from_slice(&[
-                            (4 << 16) | OP_DECORATE,
-                            id,
-                            DEC_DESCRIPTOR_SET,
-                            group,
-                        ]);
+                        out.push_decorate(id, decoration::DESCRIPTOR_SET, &[group]);
                     }
                     if !emitted_bindings.contains(&id) {
                         let word_idx = out.len() + 3;
-                        out.extend_from_slice(&[(4 << 16) | OP_DECORATE, id, DEC_BINDING, binding]);
+                        out.push_decorate(id, decoration::BINDING, &[binding]);
                         if opengl_mode {
                             gl_binding_remaps.push((word_idx, group, binding));
                         }
@@ -1067,63 +964,51 @@ impl ParsedStage {
                 }
             }
 
-            if op == OP_DECORATE && count >= 3 {
-                let id = inst[1];
-                let dec = inst[2];
+            if let Some((id, dec, lits)) = parsed.as_decorate() {
                 match dec {
-                    DEC_LOCATION if count >= 4 => {
+                    decoration::LOCATION if !lits.is_empty() => {
                         if self.new_builtins.contains_key(&id) {
                             // Replaced with BuiltIn (e.g. DX9 DEPTH -> FragDepth).
                             continue;
                         }
-                        let loc = self.new_locations.get(&id).copied().unwrap_or(inst[3]);
+                        let loc = self.new_locations.get(&id).copied().unwrap_or(lits[0]);
                         emitted_locations.insert(id);
-                        out.extend_from_slice(&[(4 << 16) | OP_DECORATE, id, DEC_LOCATION, loc]);
+                        out.push_decorate(id, decoration::LOCATION, &[loc]);
                         continue;
                     }
-                    DEC_BUILTIN if count >= 4 => {
-                        let bi = self.new_builtins.get(&id).copied().unwrap_or(inst[3]);
+                    decoration::BUILTIN if !lits.is_empty() => {
+                        let bi = self.new_builtins.get(&id).copied().unwrap_or(lits[0]);
                         emitted_builtins.insert(id);
-                        out.extend_from_slice(&[(4 << 16) | OP_DECORATE, id, DEC_BUILTIN, bi]);
+                        out.push_decorate(id, decoration::BUILTIN, &[bi]);
                         continue;
                     }
-                    DEC_FLAT => {
+                    decoration::FLAT => {
                         emitted_flats.insert(id);
                     }
-                    DEC_PATCH => {
+                    decoration::PATCH => {
                         // glslang's HLSL frontend erroneously decorates SV_DomainLocation
                         // (`BuiltIn TessCoord`) with `Patch`, which breaks Vulkan tessellation
                         // codegen on NVIDIA (TessCoord is per-vertex, not per-patch).
-                        if self.builtins.get(&id) == Some(&BUILTIN_TESS_COORD) {
+                        if self.builtins.get(&id) == Some(&builtin::TESS_COORD) {
                             continue;
                         }
                     }
-                    DEC_DESCRIPTOR_SET if count >= 4 => {
+                    decoration::DESCRIPTOR_SET if !lits.is_empty() => {
                         if opengl_mode {
                             // OpenGL SPIR-V forbids DescriptorSet decorations.
                             continue;
                         }
                         if let Some(&(group, _)) = self.resource_bindings.get(&id) {
                             emitted_sets.insert(id);
-                            out.extend_from_slice(&[
-                                (4 << 16) | OP_DECORATE,
-                                id,
-                                DEC_DESCRIPTOR_SET,
-                                group,
-                            ]);
+                            out.push_decorate(id, decoration::DESCRIPTOR_SET, &[group]);
                             continue;
                         }
                     }
-                    DEC_BINDING if count >= 4 => {
+                    decoration::BINDING if !lits.is_empty() => {
                         if let Some(&(group, binding)) = self.resource_bindings.get(&id) {
                             emitted_bindings.insert(id);
                             let word_idx = out.len() + 3;
-                            out.extend_from_slice(&[
-                                (4 << 16) | OP_DECORATE,
-                                id,
-                                DEC_BINDING,
-                                binding,
-                            ]);
+                            out.push_decorate(id, decoration::BINDING, &[binding]);
                             if opengl_mode {
                                 gl_binding_remaps.push((word_idx, group, binding));
                             }
@@ -1134,126 +1019,91 @@ impl ParsedStage {
                 }
             }
 
-            if op == OP_MEMBER_DECORATE
+            if op == spv_op::MEMBER_DECORATE
                 && count >= 5
-                && inst[3] == DEC_OFFSET
+                && inst[3] == decoration::OFFSET
                 && let Some(&new_off) = self.member_new_offsets.get(&(inst[1], inst[2]))
             {
-                let mut patched = inst.to_vec();
-                patched[4] = new_off;
-                out.extend_from_slice(&patched);
+                out.push_patched(inst, 4, new_off);
                 continue;
             }
 
-            if (op == OP_TYPE_INT || op == OP_TYPE_FLOAT)
+            if (op == spv_op::TYPE_INT || op == spv_op::TYPE_FLOAT)
                 && count >= 3
                 && let Some(&v4) = new_vec4_after_scalar.get(&inst[1])
             {
-                out.extend_from_slice(inst);
-                out.extend_from_slice(&[(4 << 16) | OP_TYPE_VECTOR, v4, inst[1], 4]);
+                out.push_raw(inst);
+                out.push_op(spv_op::TYPE_VECTOR, &[v4, inst[1], 4]);
                 continue;
             }
 
-            if op == OP_TYPE_IMAGE && count >= 9 {
+            if op == spv_op::TYPE_IMAGE && count >= 9 {
                 if let Some(&new_fmt) = in_place_image_format.get(&inst[1]) {
-                    let mut patched = inst.to_vec();
-                    patched[8] = new_fmt;
-                    out.extend_from_slice(&patched);
+                    out.push_patched(inst, 8, new_fmt);
                 } else {
-                    out.extend_from_slice(inst);
+                    out.push_raw(inst);
                 }
                 if let Some(clones) = clone_image_types.get(&inst[1]) {
                     for &(new_img_ty, new_fmt) in clones {
-                        let mut patched = inst.to_vec();
-                        patched[1] = new_img_ty;
-                        patched[8] = new_fmt;
-                        out.extend_from_slice(&patched);
+                        out.push_patched2(inst, 1, new_img_ty, 8, new_fmt);
                     }
                 }
                 continue;
             }
 
-            if op == OP_TYPE_POINTER && count >= 4 {
-                out.extend_from_slice(inst);
+            if op == spv_op::TYPE_POINTER && count >= 4 {
+                out.push_raw(inst);
                 if let Some(clones) = clone_ptr_types.get(&inst[1]) {
                     for &(new_ptr_ty, new_img_ty) in clones {
-                        out.extend_from_slice(&[
-                            (4 << 16) | OP_TYPE_POINTER,
-                            new_ptr_ty,
-                            inst[2],
-                            new_img_ty,
-                        ]);
+                        out.push_op(spv_op::TYPE_POINTER, &[new_ptr_ty, inst[2], new_img_ty]);
                     }
                 }
                 continue;
             }
 
-            if op == OP_VARIABLE
+            if op == spv_op::VARIABLE
                 && count >= 4
                 && let Some(&new_ptr_ty) = var_new_ptr_ty.get(&inst[2])
             {
-                let mut patched = inst.to_vec();
-                patched[1] = new_ptr_ty;
-                out.extend_from_slice(&patched);
+                out.push_patched(inst, 1, new_ptr_ty);
                 continue;
             }
 
-            if op == OP_LOAD
+            if op == spv_op::LOAD
                 && count >= 4
                 && let Some(&new_img_ty) = var_new_img_ty.get(&inst[3])
             {
-                let mut patched = inst.to_vec();
-                patched[1] = new_img_ty;
-                out.extend_from_slice(&patched);
+                out.push_patched(inst, 1, new_img_ty);
                 continue;
             }
 
-            if op == OP_IMAGE_WRITE
+            if op == spv_op::IMAGE_WRITE
                 && count >= 4
                 && let Some(&(scalar_ty, n)) = val_narrow.get(&inst[3])
             {
                 let v4 = vec4_for[&scalar_ty];
-                let widened = bound;
-                bound += 1;
+                let widened = out.fresh_id();
                 if n == 1 {
-                    out.extend_from_slice(&[
-                        (7 << 16) | OP_COMPOSITE_CONSTRUCT,
-                        v4,
-                        widened,
-                        inst[3],
-                        inst[3],
-                        inst[3],
-                        inst[3],
-                    ]);
+                    out.push_op(
+                        spv_op::COMPOSITE_CONSTRUCT,
+                        &[v4, widened, inst[3], inst[3], inst[3], inst[3]],
+                    );
                 } else {
                     let third = if n == 3 { 2 } else { 0 };
-                    out.extend_from_slice(&[
-                        (9 << 16) | OP_VECTOR_SHUFFLE,
-                        v4,
-                        widened,
-                        inst[3],
-                        inst[3],
-                        0,
-                        1,
-                        third,
-                        0,
-                    ]);
+                    out.push_op(
+                        spv_op::VECTOR_SHUFFLE,
+                        &[v4, widened, inst[3], inst[3], 0, 1, third, 0],
+                    );
                 }
-                out.push(inst[0]);
-                out.push(inst[1]);
-                out.push(inst[2]);
-                out.push(widened);
-                out.extend_from_slice(&inst[4..]);
+                out.push_patched(inst, 3, widened);
                 continue;
             }
 
-            out.extend_from_slice(inst);
+            out.push_raw(inst);
         }
 
-        out[3] = bound;
-
         Ok(NativeSpirv {
-            words: out,
+            words: out.finish(),
             entry_point: self.entry_point.clone(),
             gl_binding_remaps,
         })
@@ -1413,21 +1263,21 @@ fn parse_hull_tess_modes(source: &str) -> (Option<u32>, Option<u32>, Option<u32>
         None
     };
     let domain = match find_attr("domain").as_deref() {
-        Some("tri") => Some(EXEC_MODE_TRIANGLES),
-        Some("quad") => Some(EXEC_MODE_QUADS),
-        Some("isoline") => Some(EXEC_MODE_ISOLINES),
+        Some("tri") => Some(exec_mode::TRIANGLES),
+        Some("quad") => Some(exec_mode::QUADS),
+        Some("isoline") => Some(exec_mode::ISOLINES),
         _ => None,
     };
     let spacing = match find_attr("partitioning").as_deref() {
-        Some("integer") | Some("pow2") => Some(EXEC_MODE_SPACING_EQUAL),
-        Some("fractional_even") => Some(EXEC_MODE_SPACING_FRACTIONAL_EVEN),
-        Some("fractional_odd") => Some(EXEC_MODE_SPACING_FRACTIONAL_ODD),
+        Some("integer") | Some("pow2") => Some(exec_mode::SPACING_EQUAL),
+        Some("fractional_even") => Some(exec_mode::SPACING_FRACTIONAL_EVEN),
+        Some("fractional_odd") => Some(exec_mode::SPACING_FRACTIONAL_ODD),
         _ => None,
     };
     let winding = match find_attr("outputtopology").as_deref() {
-        Some("triangle_cw") => Some(EXEC_MODE_VERTEX_ORDER_CW),
-        Some("triangle_ccw") => Some(EXEC_MODE_VERTEX_ORDER_CCW),
-        Some("point") => Some(EXEC_MODE_POINT_MODE),
+        Some("triangle_cw") => Some(exec_mode::VERTEX_ORDER_CW),
+        Some("triangle_ccw") => Some(exec_mode::VERTEX_ORDER_CCW),
+        Some("point") => Some(exec_mode::POINT_MODE),
         _ => None,
     };
     (domain, spacing, winding)
@@ -1608,13 +1458,15 @@ pub(crate) fn fit_stages(
                 stages[hs_idx].strip_exec_modes.insert(m);
             }
             match m {
-                EXEC_MODE_TRIANGLES | EXEC_MODE_QUADS | EXEC_MODE_ISOLINES => hs_domain = Some(m),
-                EXEC_MODE_SPACING_EQUAL
-                | EXEC_MODE_SPACING_FRACTIONAL_EVEN
-                | EXEC_MODE_SPACING_FRACTIONAL_ODD => hs_spacing = Some(m),
-                EXEC_MODE_VERTEX_ORDER_CW | EXEC_MODE_VERTEX_ORDER_CCW | EXEC_MODE_POINT_MODE => {
-                    hs_winding = Some(m)
+                exec_mode::TRIANGLES | exec_mode::QUADS | exec_mode::ISOLINES => {
+                    hs_domain = Some(m)
                 }
+                exec_mode::SPACING_EQUAL
+                | exec_mode::SPACING_FRACTIONAL_EVEN
+                | exec_mode::SPACING_FRACTIONAL_ODD => hs_spacing = Some(m),
+                exec_mode::VERTEX_ORDER_CW
+                | exec_mode::VERTEX_ORDER_CCW
+                | exec_mode::POINT_MODE => hs_winding = Some(m),
                 _ => {}
             }
         }
@@ -1628,41 +1480,42 @@ pub(crate) fn fit_stages(
         let has_domain = ds.exec_modes.iter().any(|&m| {
             matches!(
                 m,
-                EXEC_MODE_TRIANGLES | EXEC_MODE_QUADS | EXEC_MODE_ISOLINES
+                exec_mode::TRIANGLES | exec_mode::QUADS | exec_mode::ISOLINES
             )
         });
         let has_spacing = ds.exec_modes.iter().any(|&m| {
             matches!(
                 m,
-                EXEC_MODE_SPACING_EQUAL
-                    | EXEC_MODE_SPACING_FRACTIONAL_EVEN
-                    | EXEC_MODE_SPACING_FRACTIONAL_ODD
+                exec_mode::SPACING_EQUAL
+                    | exec_mode::SPACING_FRACTIONAL_EVEN
+                    | exec_mode::SPACING_FRACTIONAL_ODD
             )
         });
         let ds_winding = ds.exec_modes.iter().copied().find(|&m| {
             matches!(
                 m,
-                EXEC_MODE_VERTEX_ORDER_CW | EXEC_MODE_VERTEX_ORDER_CCW | EXEC_MODE_POINT_MODE
+                exec_mode::VERTEX_ORDER_CW | exec_mode::VERTEX_ORDER_CCW | exec_mode::POINT_MODE
             )
         });
         // Hull attributes override any default tessellation modes glslang emitted on Domain
         // (e.g., standalone Domain compiles emit SpacingEqual + VertexOrderCw by default).
         if let Some(m) = hs_domain {
-            ds.strip_exec_modes.insert(EXEC_MODE_TRIANGLES);
-            ds.strip_exec_modes.insert(EXEC_MODE_QUADS);
-            ds.strip_exec_modes.insert(EXEC_MODE_ISOLINES);
+            ds.strip_exec_modes.insert(exec_mode::TRIANGLES);
+            ds.strip_exec_modes.insert(exec_mode::QUADS);
+            ds.strip_exec_modes.insert(exec_mode::ISOLINES);
             ds.add_exec_modes.push(m);
         } else if !has_domain {
-            ds.add_exec_modes.push(EXEC_MODE_TRIANGLES);
+            ds.add_exec_modes.push(exec_mode::TRIANGLES);
         }
         if let Some(m) = hs_spacing {
-            ds.strip_exec_modes.insert(EXEC_MODE_SPACING_EQUAL);
+            ds.strip_exec_modes.insert(exec_mode::SPACING_EQUAL);
             ds.strip_exec_modes
-                .insert(EXEC_MODE_SPACING_FRACTIONAL_EVEN);
-            ds.strip_exec_modes.insert(EXEC_MODE_SPACING_FRACTIONAL_ODD);
+                .insert(exec_mode::SPACING_FRACTIONAL_EVEN);
+            ds.strip_exec_modes
+                .insert(exec_mode::SPACING_FRACTIONAL_ODD);
             ds.add_exec_modes.push(m);
         } else if !has_spacing {
-            ds.add_exec_modes.push(EXEC_MODE_SPACING_EQUAL);
+            ds.add_exec_modes.push(exec_mode::SPACING_EQUAL);
         }
         // On OpenGL Core, render targets keep unflipped projection Y (bottom-up) while
         // `pipelines.rs` sets `FrontFace::Ccw` for Unity's CW front faces, so OpenGL tessellation
@@ -1674,17 +1527,17 @@ pub(crate) fn fit_stages(
                 return m;
             }
             match m {
-                EXEC_MODE_VERTEX_ORDER_CW => EXEC_MODE_VERTEX_ORDER_CCW,
-                EXEC_MODE_VERTEX_ORDER_CCW => EXEC_MODE_VERTEX_ORDER_CW,
+                exec_mode::VERTEX_ORDER_CW => exec_mode::VERTEX_ORDER_CCW,
+                exec_mode::VERTEX_ORDER_CCW => exec_mode::VERTEX_ORDER_CW,
                 other => other,
             }
         };
         let effective_winding = hs_winding
             .or(ds_winding)
-            .unwrap_or(EXEC_MODE_VERTEX_ORDER_CW);
-        ds.strip_exec_modes.insert(EXEC_MODE_VERTEX_ORDER_CW);
-        ds.strip_exec_modes.insert(EXEC_MODE_VERTEX_ORDER_CCW);
-        ds.strip_exec_modes.insert(EXEC_MODE_POINT_MODE);
+            .unwrap_or(exec_mode::VERTEX_ORDER_CW);
+        ds.strip_exec_modes.insert(exec_mode::VERTEX_ORDER_CW);
+        ds.strip_exec_modes.insert(exec_mode::VERTEX_ORDER_CCW);
+        ds.strip_exec_modes.insert(exec_mode::POINT_MODE);
         ds.add_exec_modes.push(map_winding(effective_winding));
     }
 
@@ -1693,11 +1546,11 @@ pub(crate) fn fit_stages(
         .find(|s| s.kind == StageKind::Geometry)
         .and_then(|gs| {
             gs.exec_modes.iter().find_map(|&m| match m {
-                EXEC_MODE_INPUT_POINTS => Some(GeometryInput::Points),
-                EXEC_MODE_INPUT_LINES | EXEC_MODE_INPUT_LINES_ADJACENCY => {
+                exec_mode::INPUT_POINTS => Some(GeometryInput::Points),
+                exec_mode::INPUT_LINES | exec_mode::INPUT_LINES_ADJACENCY => {
                     Some(GeometryInput::Lines)
                 }
-                EXEC_MODE_TRIANGLES | EXEC_MODE_INPUT_TRIANGLES_ADJACENCY => {
+                exec_mode::TRIANGLES | exec_mode::INPUT_TRIANGLES_ADJACENCY => {
                     Some(GeometryInput::Triangles)
                 }
                 _ => None,
@@ -1709,7 +1562,10 @@ pub(crate) fn fit_stages(
             .and_then(parse_input_patch_count)
             .or_else(|| {
                 hs.variables.iter().find_map(|&(id, ptr, sc)| {
-                    if sc != SC_INPUT || hs.is_builtin_var(id, ptr) || hs.patches.contains(&id) {
+                    if sc != storage_class::INPUT
+                        || hs.is_builtin_var(id, ptr)
+                        || hs.patches.contains(&id)
+                    {
                         return None;
                     }
                     let ty = hs.pointee(ptr)?;
@@ -1739,11 +1595,11 @@ pub(crate) fn fit_stages(
         if opengl_shading_language {
             for (&id, &bi) in &vs.builtins {
                 match bi {
-                    BUILTIN_VERTEX_INDEX => {
-                        vs.new_builtins.insert(id, BUILTIN_VERTEX_ID);
+                    builtin::VERTEX_INDEX => {
+                        vs.new_builtins.insert(id, builtin::VERTEX_ID);
                     }
-                    BUILTIN_INSTANCE_INDEX => {
-                        vs.new_builtins.insert(id, BUILTIN_INSTANCE_ID);
+                    builtin::INSTANCE_INDEX => {
+                        vs.new_builtins.insert(id, builtin::INSTANCE_ID);
                     }
                     _ => {}
                 }
@@ -1751,7 +1607,7 @@ pub(crate) fn fit_stages(
         }
         let vars: Vec<_> = vs.variables.clone();
         for (id, ptr, sc) in vars {
-            if sc != SC_INPUT || vs.is_builtin_var(id, ptr) {
+            if sc != storage_class::INPUT || vs.is_builtin_var(id, ptr) {
                 continue;
             }
             let Some(sem) = vs.semantics.get(&id) else {
@@ -1779,7 +1635,7 @@ pub(crate) fn fit_stages(
         for is_patch in [false, true] {
             let mut prod_outs: Vec<(u32, u32, String)> = Vec::new();
             for &(id, ptr, sc) in &prod.variables {
-                if sc != SC_OUTPUT
+                if sc != storage_class::OUTPUT
                     || prod.is_builtin_var(id, ptr)
                     || prod.patches.contains(&id) != is_patch
                 {
@@ -1796,7 +1652,7 @@ pub(crate) fn fit_stages(
             }
             let mut cons_ins: Vec<(u32, u32, String)> = Vec::new();
             for &(id, ptr, sc) in &cons.variables {
-                if sc != SC_INPUT
+                if sc != storage_class::INPUT
                     || cons.is_builtin_var(id, ptr)
                     || cons.patches.contains(&id) != is_patch
                 {
@@ -1843,10 +1699,10 @@ pub(crate) fn fit_stages(
         let fs = stages.last_mut().unwrap();
         let vars: Vec<_> = fs.variables.clone();
         for (id, ptr, sc) in vars {
-            if sc != SC_OUTPUT {
+            if sc != storage_class::OUTPUT {
                 continue;
             }
-            if fs.builtins.get(&id) == Some(&BUILTIN_FRAG_DEPTH) {
+            if fs.builtins.get(&id) == Some(&builtin::FRAG_DEPTH) {
                 continue;
             }
             if fs.is_builtin_var(id, ptr) {
@@ -1854,7 +1710,7 @@ pub(crate) fn fit_stages(
             }
             let sem = fs.semantics.get(&id).map(String::as_str).unwrap_or("");
             if matches!(sem, "DEPTH" | "DEPTH0" | "SV_DEPTH") {
-                fs.new_builtins.insert(id, BUILTIN_FRAG_DEPTH);
+                fs.new_builtins.insert(id, builtin::FRAG_DEPTH);
                 continue;
             }
             let target_idx = sem
@@ -1902,7 +1758,7 @@ pub(crate) fn fit_stages(
     let mut blocks_by_name: HashMap<String, Vec<StageBlockOcc>> = HashMap::new();
     for (stage_idx, stage) in stages.iter().enumerate() {
         for &(var_id, ptr_ty, sc) in &stage.variables {
-            if sc != SC_UNIFORM {
+            if sc != storage_class::UNIFORM {
                 continue;
             }
             let Some(struct_id) = stage.pointee(ptr_ty) else {
@@ -2163,7 +2019,7 @@ pub(crate) fn fit_stages(
     let mut explicit_storage_texture_registers: HashSet<u32> = HashSet::new();
     for stage in &stages {
         for &(var_id, ptr_ty, sc) in &stage.variables {
-            if sc != SC_UNIFORM_CONSTANT {
+            if sc != storage_class::UNIFORM_CONSTANT {
                 continue;
             }
             let Some(ty_id) = stage.pointee(ptr_ty) else {
@@ -2231,8 +2087,8 @@ pub(crate) fn fit_stages(
             let Some(ty_id) = stage.pointee(ptr_ty) else {
                 continue;
             };
-            if sc == SC_STORAGE_BUFFER
-                || (sc == SC_UNIFORM && stage.buffer_block_structs.contains(&ty_id))
+            if sc == storage_class::STORAGE_BUFFER
+                || (sc == storage_class::UNIFORM && stage.buffer_block_structs.contains(&ty_id))
             {
                 let name = stage
                     .names
@@ -2269,7 +2125,7 @@ pub(crate) fn fit_stages(
                 var_buf_idx[s_idx].insert(var_id, idx);
                 continue;
             }
-            if sc != SC_UNIFORM_CONSTANT {
+            if sc != storage_class::UNIFORM_CONSTANT {
                 continue;
             }
             let var_name = stage.names.get(&var_id).cloned().unwrap_or_default();
@@ -2803,25 +2659,25 @@ mod tests {
             emitted_vs
                 .builtins
                 .values()
-                .any(|&b| b == BUILTIN_VERTEX_ID)
+                .any(|&b| b == builtin::VERTEX_ID)
         );
         assert!(
             emitted_vs
                 .builtins
                 .values()
-                .any(|&b| b == BUILTIN_INSTANCE_ID)
+                .any(|&b| b == builtin::INSTANCE_ID)
         );
         assert!(
             !emitted_vs
                 .builtins
                 .values()
-                .any(|&b| b == BUILTIN_VERTEX_INDEX)
+                .any(|&b| b == builtin::VERTEX_INDEX)
         );
         assert!(
             !emitted_vs
                 .builtins
                 .values()
-                .any(|&b| b == BUILTIN_INSTANCE_INDEX)
+                .any(|&b| b == builtin::INSTANCE_INDEX)
         );
 
         // 2) Hull [partitioning("fractional_odd")] + [outputtopology("triangle_ccw")] override
@@ -2880,34 +2736,34 @@ mod tests {
             let emitted_ds =
                 ParsedStage::parse(StageKind::Domain, "domain".into(), ns.domain.unwrap().words)
                     .unwrap();
-            assert!(emitted_ds.exec_modes.contains(&EXEC_MODE_TRIANGLES));
+            assert!(emitted_ds.exec_modes.contains(&exec_mode::TRIANGLES));
             assert!(
                 emitted_ds
                     .exec_modes
-                    .contains(&EXEC_MODE_SPACING_FRACTIONAL_ODD)
+                    .contains(&exec_mode::SPACING_FRACTIONAL_ODD)
             );
             let expected_winding = if opengl {
-                EXEC_MODE_VERTEX_ORDER_CW
+                exec_mode::VERTEX_ORDER_CW
             } else {
-                EXEC_MODE_VERTEX_ORDER_CCW
+                exec_mode::VERTEX_ORDER_CCW
             };
             let unexpected_winding = if opengl {
-                EXEC_MODE_VERTEX_ORDER_CCW
+                exec_mode::VERTEX_ORDER_CCW
             } else {
-                EXEC_MODE_VERTEX_ORDER_CW
+                exec_mode::VERTEX_ORDER_CW
             };
             assert!(emitted_ds.exec_modes.contains(&expected_winding));
-            assert!(!emitted_ds.exec_modes.contains(&EXEC_MODE_SPACING_EQUAL));
+            assert!(!emitted_ds.exec_modes.contains(&exec_mode::SPACING_EQUAL));
             assert!(!emitted_ds.exec_modes.contains(&unexpected_winding));
             assert!(
                 !emitted_ds
                     .patches
                     .iter()
-                    .any(|id| emitted_ds.builtins.get(id) == Some(&BUILTIN_TESS_COORD))
+                    .any(|id| emitted_ds.builtins.get(id) == Some(&builtin::TESS_COORD))
             );
             let emitted_hs =
                 ParsedStage::parse(StageKind::Hull, "hull".into(), ns.hull.unwrap().words).unwrap();
-            assert!(emitted_hs.exec_modes.contains(&EXEC_MODE_OUTPUT_VERTICES));
+            assert!(emitted_hs.exec_modes.contains(&exec_mode::OUTPUT_VERTICES));
             assert!(
                 !emitted_hs
                     .exec_modes
@@ -3101,9 +2957,9 @@ mod tests {
             "float my_domain(string s) { return my_domain(\"quad\"); }\n\
              [ domain(\"tri\") ] [outputtopology(\"triangle_ccw\")]",
         );
-        assert_eq!(d, Some(EXEC_MODE_TRIANGLES));
+        assert_eq!(d, Some(exec_mode::TRIANGLES));
         assert_eq!(sp, None);
-        assert_eq!(w, Some(EXEC_MODE_VERTEX_ORDER_CCW));
+        assert_eq!(w, Some(exec_mode::VERTEX_ORDER_CCW));
 
         // Storage format names match PascalCase wgpu StorageFormat names.
         assert_eq!(storage_format_name(1), "Rgba32Float");
@@ -3409,17 +3265,17 @@ float4 frag(v2g i) : SV_Target {
                 "opengl={opengl}: OpTypeImage format must be specialized to Rgba16f (2)"
             );
             // Verify OpImageWrite writes a 4-component float vector built by OpCompositeConstruct.
-            let list = crate::fit::instructions(fs_words).unwrap();
+            let list = spirv::instructions(fs_words).unwrap();
             let mut val_type: HashMap<u32, u32> = HashMap::new();
             let mut construct_ids: HashSet<u32> = HashSet::new();
             let mut write_texel = None;
             for &(at, count) in &list {
                 let inst = &fs_words[at..at + count];
                 let op = inst[0] & 0xffff;
-                if op == OP_COMPOSITE_CONSTRUCT && count == 7 {
+                if op == spv_op::COMPOSITE_CONSTRUCT && count == 7 {
                     construct_ids.insert(inst[2]);
                     val_type.insert(inst[2], inst[1]);
-                } else if op == OP_IMAGE_WRITE && count >= 4 {
+                } else if op == spv_op::IMAGE_WRITE && count >= 4 {
                     write_texel = Some(inst[3]);
                 } else if !matches!(op, 0..=40 | 54 | 56 | 59 | 62..=64 | 71..=76 | 99)
                     && count >= 3
@@ -3532,12 +3388,12 @@ float4 frag(v2g i) : SV_Target {
         assert_eq!(var_fmt("_Out4"), 2, "_Out4 must specialize to Rgba16f (2)");
 
         // R16Float (9) requires OpCapability StorageImageExtendedFormats (42).
-        let list = crate::fit::instructions(fs_words).unwrap();
+        let list = spirv::instructions(fs_words).unwrap();
         let has_ext_cap = list.iter().any(|&(at, count)| {
             let inst = &fs_words[at..at + count];
-            (inst[0] & 0xffff) == OP_CAPABILITY
+            (inst[0] & 0xffff) == spv_op::CAPABILITY
                 && count >= 2
-                && inst[1] == CAP_STORAGE_IMAGE_EXTENDED_FORMATS
+                && inst[1] == cap::STORAGE_IMAGE_EXTENDED_FORMATS
         });
         assert!(
             has_ext_cap,
@@ -3548,7 +3404,7 @@ float4 frag(v2g i) : SV_Target {
             .iter()
             .filter_map(|&(at, count)| {
                 let inst = &fs_words[at..at + count];
-                ((inst[0] & 0xffff) == OP_VECTOR_SHUFFLE && count == 9)
+                ((inst[0] & 0xffff) == spv_op::VECTOR_SHUFFLE && count == 9)
                     .then(|| [inst[5], inst[6], inst[7], inst[8]])
             })
             .collect();
@@ -3600,7 +3456,7 @@ float4 frag(v2g i) : SV_Target {
         )
         .unwrap();
         let ext_words = &ext_compiled.native_stages.as_ref().unwrap().fragment.words;
-        let ext_list = crate::fit::instructions(ext_words).unwrap();
+        let ext_list = spirv::instructions(ext_words).unwrap();
         let mut ext_inst_ids: HashSet<u32> = HashSet::new();
         let mut ext_construct_from_ext = false;
         let mut ext_shuffle_from_ext = false;
@@ -3610,14 +3466,14 @@ float4 frag(v2g i) : SV_Target {
         for &(at, count) in &ext_list {
             let inst = &ext_words[at..at + count];
             let op = inst[0] & 0xffff;
-            if op == OP_EXT_INST && count >= 5 {
+            if op == spv_op::EXT_INST && count >= 5 {
                 ext_inst_ids.insert(inst[2]);
-            } else if op == OP_COMPOSITE_CONSTRUCT && count == 7 {
+            } else if op == spv_op::COMPOSITE_CONSTRUCT && count == 7 {
                 construct_res.insert(inst[2]);
                 if ext_inst_ids.contains(&inst[3]) {
                     ext_construct_from_ext = true;
                 }
-            } else if op == OP_VECTOR_SHUFFLE
+            } else if op == spv_op::VECTOR_SHUFFLE
                 && count == 9
                 && [inst[5], inst[6], inst[7], inst[8]] == [0, 1, 0, 0]
             {
@@ -3625,7 +3481,7 @@ float4 frag(v2g i) : SV_Target {
                 if ext_inst_ids.contains(&inst[3]) {
                     ext_shuffle_from_ext = true;
                 }
-            } else if op == OP_IMAGE_WRITE && count >= 4 {
+            } else if op == spv_op::IMAGE_WRITE && count >= 4 {
                 ext_write_texels.push(inst[3]);
             }
         }
@@ -3678,10 +3534,10 @@ float4 frag(v2g i) : SV_Target {
             fn_stage.words[3] = b + 4;
             // Insert OpTypeFunction before the first OpFunction, and append a helper function with
             // OpFunctionParameter taking a pointer to the storage OpTypeImage.
-            let first_fn_at = crate::fit::instructions(&fn_stage.words)
+            let first_fn_at = spirv::instructions(&fn_stage.words)
                 .unwrap()
                 .into_iter()
-                .find(|&(at, _)| (fn_stage.words[at] & 0xffff) == OP_FUNCTION)
+                .find(|&(at, _)| (fn_stage.words[at] & 0xffff) == spv_op::FUNCTION)
                 .unwrap()
                 .0;
             let mut patched = Vec::with_capacity(fn_stage.words.len() + 20);
@@ -3689,18 +3545,18 @@ float4 frag(v2g i) : SV_Target {
             patched.extend_from_slice(&[(4 << 16) | 33, helper_fn_ty, void_ty, ptr_ty]); // OpTypeFunction
             patched.extend_from_slice(&fn_stage.words[first_fn_at..]);
             patched.extend_from_slice(&[
-                (5 << 16) | OP_FUNCTION,
+                (5 << 16) | spv_op::FUNCTION,
                 void_ty,
                 helper_fn_id,
                 0,
                 helper_fn_ty,
-                (3 << 16) | OP_FUNCTION_PARAMETER,
+                (3 << 16) | spv_op::FUNCTION_PARAMETER,
                 ptr_ty,
                 helper_param_id,
-                (2 << 16) | OP_LABEL,
+                (2 << 16) | spv_op::LABEL,
                 helper_label,
-                (1 << 16) | OP_RETURN,
-                (1 << 16) | OP_FUNCTION_END,
+                (1 << 16) | spv_op::RETURN,
+                (1 << 16) | spv_op::FUNCTION_END,
             ]);
             let parsed_fn =
                 ParsedStage::parse(StageKind::Fragment, "frag".into(), patched).unwrap();
@@ -3728,16 +3584,16 @@ float4 frag(v2g i) : SV_Target {
                 .unwrap();
             let copy_id = ind_stage.words[3];
             ind_stage.words[3] = copy_id + 1;
-            let first_label_end = crate::fit::instructions(&ind_stage.words)
+            let first_label_end = spirv::instructions(&ind_stage.words)
                 .unwrap()
                 .into_iter()
-                .find(|&(at, _)| (ind_stage.words[at] & 0xffff) == OP_LABEL)
+                .find(|&(at, _)| (ind_stage.words[at] & 0xffff) == spv_op::LABEL)
                 .map(|(at, count)| at + count)
                 .unwrap();
             let mut ind_words = Vec::with_capacity(ind_stage.words.len() + 4);
             ind_words.extend_from_slice(&ind_stage.words[..first_label_end]);
             ind_words.extend_from_slice(&[
-                (4 << 16) | OP_COPY_OBJECT,
+                (4 << 16) | spv_op::COPY_OBJECT,
                 out_a_ptr_ty,
                 copy_id,
                 out_a_id,

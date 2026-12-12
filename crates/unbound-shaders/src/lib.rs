@@ -31,6 +31,7 @@ mod opaque_members;
 pub mod precache;
 mod samplers;
 mod scopes;
+mod spirv;
 mod surface;
 pub mod targets;
 mod truncating_overloads;
