@@ -243,28 +243,28 @@ namespace UnityEngine
     /// <summary>The minimum separation (negative: penetration) of two colliders.</summary>
     public partial struct ColliderDistance2D
     {
-        Vector2 m_DistancePointA;
-        Vector2 m_DistancePointB;
-        Vector2 m_DistanceNormal;
-        float m_DistanceValue;
-        bool m_DistanceIsValid;
+        Vector2 m_PointA;
+        Vector2 m_PointB;
+        Vector2 m_Normal;
+        float m_Distance;
+        int m_IsValid;
 
         internal ColliderDistance2D(Vector2 pointA, Vector2 pointB, Vector2 normal, float distance)
         {
-            m_DistancePointA = pointA;
-            m_DistancePointB = pointB;
-            m_DistanceNormal = normal;
-            m_DistanceValue = distance;
-            m_DistanceIsValid = true;
+            m_PointA = pointA;
+            m_PointB = pointB;
+            m_Normal = normal;
+            m_Distance = distance;
+            m_IsValid = 1;
         }
 
-        public Vector2 pointA { get => m_DistancePointA; set => m_DistancePointA = value; }
-        public Vector2 pointB { get => m_DistancePointB; set => m_DistancePointB = value; }
+        public Vector2 pointA { get => m_PointA; set => m_PointA = value; }
+        public Vector2 pointB { get => m_PointB; set => m_PointB = value; }
         /// <summary>Points from pointB to pointA.</summary>
-        public Vector2 normal => m_DistanceNormal;
-        public float distance { get => m_DistanceValue; set => m_DistanceValue = value; }
-        public bool isOverlapped => m_DistanceValue < 0f;
-        public bool isValid { get => m_DistanceIsValid; set => m_DistanceIsValid = value; }
+        public Vector2 normal => m_Normal;
+        public float distance { get => m_Distance; set => m_Distance = value; }
+        public bool isOverlapped => m_Distance < 0f;
+        public bool isValid { get => m_IsValid != 0; set => m_IsValid = value ? 1 : 0; }
     }
 
     /// <summary>Which contacts and query results to keep.</summary>
