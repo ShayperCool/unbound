@@ -10,6 +10,10 @@ use crate::draw_table::{
     NativeVisibleEmitParams,
 };
 use crate::hierarchy::{self, TransformHierarchyHeader};
+use crate::light_indexing::{
+    self, NativeLightObject, NativeObjectIndexRange, NativePreparedLight, NativePreparedProbe,
+    NativeProbeObject,
+};
 use crate::math;
 use crate::particles::{self, ParticleApi};
 use crate::render_world;
@@ -24,7 +28,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 5;
+pub const RENDER_WORLD_API_VERSION: u32 = 6;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -249,6 +253,32 @@ pub struct RenderWorldApi {
         u32,
         *mut NativeTerrainTreeCullCounts,
     ),
+
+    // Version 6: Native SrpContext per-object light & reflection probe indexing.
+    pub assign_object_lights: extern "C" fn(
+        *const NativePreparedLight,
+        u32,
+        *const NativeLightObject,
+        u32,
+        u32,
+        i32,
+        *mut NativeObjectIndexRange,
+        *mut i32,
+        *mut u8,
+        u32,
+        *mut u32,
+    ) -> u32,
+    pub assign_object_probes: extern "C" fn(
+        *const NativePreparedProbe,
+        u32,
+        *const NativeProbeObject,
+        u32,
+        u32,
+        *mut NativeObjectIndexRange,
+        *mut i32,
+        u32,
+        *mut u32,
+    ) -> u32,
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -286,6 +316,8 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     terrain_trees_upsert: terrain_trees::rw_terrain_trees_upsert,
     terrain_trees_destroy: terrain_trees::rw_terrain_trees_destroy,
     terrain_trees_cull: terrain_trees::rw_terrain_trees_cull,
+    assign_object_lights: light_indexing::rw_assign_object_lights,
+    assign_object_probes: light_indexing::rw_assign_object_probes,
 };
 
 static API: WorldApi = WorldApi {
@@ -1163,6 +1195,7 @@ extern "C" fn rw_reset_all() {
             rw.clear_all_draw_tables();
         });
         terrain_trees::reset_all();
+        light_indexing::reset_all();
     })
 }
 

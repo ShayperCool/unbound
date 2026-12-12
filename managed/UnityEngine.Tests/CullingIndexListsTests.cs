@@ -134,7 +134,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void MeasuredCountsMappingBufferValidationAndOffsetsMatchReference()
         {
-            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var cam = MakeCamera();
             var r0 = MakeRenderer("R0", new Vector3(-2.5f, 0f, 0f), ReflectionProbeUsage.BlendProbes);
             var r1 = MakeRenderer("R1", new Vector3(2.5f, 0f, 0f), ReflectionProbeUsage.BlendProbes);
@@ -229,7 +229,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ProbeUsageAnchorOrderingAndEmptyNullBufferMatchReference()
         {
-            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var cam = MakeCamera();
 
             // Empty cull: null buffer still logs the 0-byte error; valid buffer succeeds silently
@@ -285,7 +285,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ManyLightsAndDefaultMainLightFallbackMatchReference()
         {
-            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var cam = MakeCamera();
             var r0 = MakeRenderer("R0", new Vector3(-2.5f, 0f, 0f), ReflectionProbeUsage.Off);
             var r1 = MakeRenderer("R1", new Vector3(2.5f, 0f, 0f), ReflectionProbeUsage.Off);
@@ -325,7 +325,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void DefaultMainLightUsesSunRankAndRotatedProbesQueuedDrawsAndWarningsMatchReference()
         {
-            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var cam = MakeCamera();
             int lightDataId = Shader.PropertyToID("unity_LightData");
 
@@ -633,6 +633,140 @@ namespace UnityEngine.Tests
             // Unmeasured release keeps offset 0 and mainLightIndex -1 => z == 0
             Assert.Equal(new Vector4(0f, 1f, 0f, 0f), (Vector4)items[0].Properties[lightDataId]);
             Assert.Equal(new Vector4(0f, 1f, 0f, 0f), (Vector4)items[1].Properties[lightDataId]);
+        }
+
+        [Fact]
+        public void NativeLightAndProbeIndexingSizesParityAndZeroAlloc()
+        {
+            Assert.True(RenderWorldNative.HasLightIndexing);
+            Assert.Equal(216, System.Runtime.CompilerServices.Unsafe.SizeOf<NativePreparedLight>());
+            Assert.Equal(32, System.Runtime.CompilerServices.Unsafe.SizeOf<NativeLightObject>());
+            Assert.Equal(8, System.Runtime.CompilerServices.Unsafe.SizeOf<NativeObjectIndexRange>());
+            Assert.Equal(28, System.Runtime.CompilerServices.Unsafe.SizeOf<NativePreparedProbe>());
+            Assert.Equal(24, System.Runtime.CompilerServices.Unsafe.SizeOf<NativeProbeObject>());
+
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var cam = MakeCamera();
+            cam.orthographicSize = 15f;
+
+            // Create 48 renderers across layers with probe anchors and varying probe usages.
+            var anchorGo = new GameObject("ProbeAnchor");
+            anchorGo.transform.position = new Vector3(10f, 0f, 0f);
+            m_Objects.Add(anchorGo);
+
+            var renderers = new List<MeshRenderer>(48);
+            for (int i = 0; i < 48; i++)
+            {
+                float x = (i % 8 - 3.5f) * 2.5f;
+                float y = (i / 8 - 2.5f) * 2.5f;
+                var usage = (i % 6 == 0) ? ReflectionProbeUsage.Off : ReflectionProbeUsage.BlendProbes;
+                var r = MakeRenderer($"NatR_{i}", new Vector3(x, y, 0f), usage);
+                if (i % 9 == 0) r.gameObject.layer = ExcludedLayer;
+                if (i % 7 == 0) r.probeAnchor = anchorGo.transform;
+                renderers.Add(r);
+            }
+
+            // Directional shadowed + unshadowed + ForcePixel + ForceVertex + point + spot lights.
+            var dir0 = MakeLight("DirShadow", LightType.Directional, Vector3.zero, 0f, 1.0f);
+            dir0.shadows = LightShadows.Soft;
+            var dir1 = MakeLight("DirTieA", LightType.Directional, Vector3.zero, 0f, 1.0f);
+            var dir2 = MakeLight("DirTieB", LightType.Directional, Vector3.zero, 0f, 1.0f);
+            dir2.cullingMask = (1 << TestLayer) | (1 << ExcludedLayer);
+
+            for (int i = 0; i < 12; i++)
+            {
+                var pt = MakeLight($"Pt_{i}", LightType.Point, new Vector3((i - 6) * 2f, (i % 3 - 1) * 3f, 0f), 6f, 0.5f + (i % 4));
+                if (i == 2) pt.renderMode = LightRenderMode.ForcePixel;
+                if (i == 5) pt.renderMode = LightRenderMode.ForceVertex;
+                if (i % 4 == 0) pt.cullingMask = (1 << TestLayer) | (1 << ExcludedLayer);
+            }
+
+            for (int i = 0; i < 6; i++)
+            {
+                var sp = MakeLight($"Spot_{i}", LightType.Spot, new Vector3((i - 2.5f) * 3f, 0f, -4f), 12f, 2f);
+                sp.spotAngle = 45f;
+                sp.transform.rotation = Quaternion.Euler(0f, (i % 2 == 0) ? 0f : 180f, 0f);
+            }
+
+            for (int i = 0; i < 8; i++)
+                MakeProbe($"NatP_{i}", new Vector3((i - 3.5f) * 3f, 0f, 0f), new Vector3(7f, 16f, 8f), i + 1);
+
+            var cull = Cull(cam);
+            var lmap = cull.GetLightIndexMap(Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < lmap.Length; i++)
+                    lmap[i] = (i % 5 == 0) ? -1 : (i * 3 + 1);
+                cull.SetLightIndexMap(lmap);
+            }
+            finally { lmap.Dispose(); }
+
+            var pmap = cull.GetReflectionProbeIndexMap(Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < pmap.Length; i++)
+                    pmap[i] = (i % 3 == 0) ? -1 : (i + 100);
+                cull.SetReflectionProbeIndexMap(pmap);
+            }
+            finally { pmap.Dispose(); }
+
+            // Compute expected light & probe indices via managed reference helpers.
+            var prepared = Culling.EnsurePreparedLights(cull.Data, out _);
+            var expectedLights = new List<int>();
+            var expectedRanges = new Dictionary<Renderer, (int Offset, int Count)>();
+            var expectedProbes = new List<int>();
+            var cands = new List<LightImportance.Candidate>();
+            foreach (var r in cull.Data.Visible)
+            {
+                if (!r || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                int off = expectedLights.Count;
+                var b = r.BoundsFast;
+                FrameBuilder.CollectLightCandidatesPrepared(prepared, in b, r.m_GameObject.m_Layer, lightmapped: false, cands);
+                for (int k = 0; k < cands.Count; k++)
+                {
+                    int mapped = cull.Data.MapLightIndex(cands[k].Index);
+                    if (mapped >= 0) expectedLights.Add(mapped);
+                }
+                expectedRanges[r] = (off, expectedLights.Count - off);
+
+                if (r.reflectionProbeUsage != ReflectionProbeUsage.Off)
+                {
+                    var pb = r.probeAnchor is { } a && a ? new Bounds(a.position, Vector3.zero) : r.bounds;
+                    for (int pi = 0; pi < cull.Data.Probes.Length; pi++)
+                    {
+                        int mapped = cull.Data.MapProbeIndex(pi);
+                        if (mapped >= 0 && ReflectionProbe.Touches(cull.Data.Probes[pi].bounds, pb))
+                            expectedProbes.Add(mapped);
+                    }
+                }
+            }
+
+            // Trigger native Rust EnsureLightIndices & EnsureProbeIndices and assert bit-for-bit match.
+            Assert.Equal(expectedLights.Count, cull.lightIndexCount);
+            Assert.Equal(expectedProbes.Count, cull.reflectionProbeIndexCount);
+            Assert.Equal(expectedLights, cull.Data.LightIndices);
+            Assert.Equal(expectedProbes, cull.Data.ProbeIndices);
+            foreach (var kv in expectedRanges)
+                Assert.Equal(kv.Value, cull.Data.RendererLightRanges[kv.Key]);
+
+            // Warm up steady-state re-runs and assert 0 managed bytes allocated!
+            for (int w = 0; w < 2; w++)
+            {
+                cull.Data.LightIndicesBuilt = false;
+                cull.Data.ProbeIndicesBuilt = false;
+                Culling.EnsureLightIndices(cull.Data);
+                Culling.EnsureProbeIndices(cull.Data);
+            }
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 5; iter++)
+            {
+                cull.Data.LightIndicesBuilt = false;
+                cull.Data.ProbeIndicesBuilt = false;
+                Culling.EnsureLightIndices(cull.Data);
+                Culling.EnsureProbeIndices(cull.Data);
+            }
+            long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, allocAfter - allocBefore);
         }
     }
 }

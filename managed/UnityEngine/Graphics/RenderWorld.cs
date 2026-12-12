@@ -81,8 +81,14 @@ namespace Unbound.Runtime
     [InlineArray(4)]
     internal struct NativeVec3_4 { Vector3 m_E0; }
 
+    [InlineArray(6)]
+    internal struct NativeVec3_6 { Vector3 m_E0; }
+
     [InlineArray(4)]
     internal struct NativeFloat4 { float m_E0; }
+
+    [InlineArray(6)]
+    internal struct NativeFloat6 { float m_E0; }
 
     [InlineArray(8)]
     internal struct NativeFloat8 { float m_E0; }
@@ -424,13 +430,62 @@ namespace Unbound.Runtime
         internal uint WrittenBillboards;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePreparedLight
+    {
+        internal int MappedIndex;
+        internal int LightType;
+        internal int CullingMask;
+        internal uint InLightmap;
+        internal Vector3 Position;
+        internal float RangeSq;
+        internal float FalloffFactor;
+        internal float Brightness;
+        internal float DirectionalImportance;
+        internal float RenderModeBias;
+        internal NativeVec3_6 PlaneN;
+        internal NativeVec3_6 PlaneAbsN;
+        internal NativeFloat6 PlaneD;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeLightObject
+    {
+        internal Vector3 BoundsCenter;
+        internal Vector3 BoundsExtents;
+        internal int LayerBit;
+        internal uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeObjectIndexRange
+    {
+        internal uint Offset;
+        internal uint Count;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePreparedProbe
+    {
+        internal int MappedIndex;
+        internal Vector3 Min;
+        internal Vector3 Max;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeProbeObject
+    {
+        internal Vector3 Min;
+        internal Vector3 Max;
+    }
+
     /// <summary>
     /// Native <c>RenderWorldApi</c> C function table (<c>crates/unbound-world/src/ffi.rs</c>).
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 5;
+        internal const uint CurrentVersion = 6;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -466,6 +521,8 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<uint, float*, float*, NativeTerrainTreePartDesc*, uint, NativeTerrainTreeInstance*, uint, uint> TerrainTreesUpsert;
         internal delegate* unmanaged[Cdecl]<uint, void> TerrainTreesDestroy;
         internal delegate* unmanaged[Cdecl]<uint, NativeTerrainTreeCullParams*, NativeTerrainTreeVisibleDraw*, uint, NativeTerrainLegacyBillboard*, uint, NativeTerrainTreeCullCounts*, void> TerrainTreesCull;
+        internal delegate* unmanaged[Cdecl]<NativePreparedLight*, uint, NativeLightObject*, uint, uint, int, NativeObjectIndexRange*, int*, byte*, uint, uint*, uint> AssignObjectLights;
+        internal delegate* unmanaged[Cdecl]<NativePreparedProbe*, uint, NativeProbeObject*, uint, uint, NativeObjectIndexRange*, int*, uint, uint*, uint> AssignObjectProbes;
     }
 
     /// <summary>
@@ -532,6 +589,10 @@ namespace Unbound.Runtime
         static uint[] s_DispatchSlots = new uint[256];
         static NativeTerrainTreeVisibleDraw[] s_TerrainTreeDrawsScratch = new NativeTerrainTreeVisibleDraw[256];
         static NativeTerrainLegacyBillboard[] s_TerrainTreeBillboardsScratch = new NativeTerrainLegacyBillboard[128];
+        static NativeObjectIndexRange[] s_LightIndexRangesScratch = new NativeObjectIndexRange[256];
+        static int[] s_LightIndicesScratch = new int[1024];
+        static byte[] s_LightInLightmapScratch = new byte[1024];
+        static int[] s_ProbeIndicesScratch = new int[512];
 
         // Dynamic-bounds renderers (SkinnedMeshRenderer, ParticleSystemRenderer, TrailRenderer,
         // LineRenderer, BillboardRenderer, VFXRenderer, TilemapRenderer, SpriteShapeRenderer,
@@ -1669,6 +1730,119 @@ namespace Unbound.Runtime
                     billboards = s_TerrainTreeBillboardsScratch.AsSpan(0, (int)counts.WrittenBillboards);
                     return true;
                 }
+            }
+            return false;
+        }
+
+        internal static bool HasLightIndexing =>
+            s_Api != null && s_Api->AssignObjectLights != null && s_Api->AssignObjectProbes != null;
+
+        internal static bool TryAssignObjectLights(
+            ReadOnlySpan<NativePreparedLight> lights,
+            ReadOnlySpan<NativeLightObject> objects,
+            uint maxLightsPerObject,
+            bool writeInLightmap,
+            out ReadOnlySpan<NativeObjectIndexRange> ranges,
+            out ReadOnlySpan<int> indices,
+            out ReadOnlySpan<byte> inLightmap)
+        {
+            ranges = ReadOnlySpan<NativeObjectIndexRange>.Empty;
+            indices = ReadOnlySpan<int>.Empty;
+            inLightmap = ReadOnlySpan<byte>.Empty;
+            var api = s_Api;
+            if (api == null || api->AssignObjectLights == null) return false;
+            int objCount = objects.Length;
+            if (objCount == 0) return true;
+            if (s_LightIndexRangesScratch.Length < objCount)
+                s_LightIndexRangesScratch = new NativeObjectIndexRange[Math.Max(objCount, s_LightIndexRangesScratch.Length * 2)];
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (writeInLightmap && s_LightInLightmapScratch.Length < s_LightIndicesScratch.Length)
+                    s_LightInLightmapScratch = new byte[s_LightIndicesScratch.Length];
+                uint total = 0;
+                uint ok;
+                fixed (NativePreparedLight* lPtr = lights)
+                fixed (NativeLightObject* oPtr = objects)
+                fixed (NativeObjectIndexRange* rPtr = s_LightIndexRangesScratch)
+                fixed (int* iPtr = s_LightIndicesScratch)
+                fixed (byte* lmPtr = writeInLightmap ? s_LightInLightmapScratch : null)
+                {
+                    ok = api->AssignObjectLights(
+                        lPtr,
+                        (uint)lights.Length,
+                        oPtr,
+                        (uint)objCount,
+                        maxLightsPerObject,
+                        writeInLightmap ? 1 : 0,
+                        rPtr,
+                        iPtr,
+                        lmPtr,
+                        (uint)s_LightIndicesScratch.Length,
+                        &total);
+                }
+                if (ok != 0)
+                {
+                    ranges = s_LightIndexRangesScratch.AsSpan(0, objCount);
+                    indices = s_LightIndicesScratch.AsSpan(0, (int)total);
+                    inLightmap = writeInLightmap ? s_LightInLightmapScratch.AsSpan(0, (int)total) : ReadOnlySpan<byte>.Empty;
+                    return true;
+                }
+                if (total > (uint)s_LightIndicesScratch.Length)
+                {
+                    int newLen = Math.Max((int)total, s_LightIndicesScratch.Length * 2);
+                    s_LightIndicesScratch = new int[newLen];
+                    if (writeInLightmap) s_LightInLightmapScratch = new byte[newLen];
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+
+        internal static bool TryAssignObjectProbes(
+            ReadOnlySpan<NativePreparedProbe> probes,
+            ReadOnlySpan<NativeProbeObject> objects,
+            uint maxProbesPerObject,
+            out ReadOnlySpan<int> indices)
+        {
+            indices = ReadOnlySpan<int>.Empty;
+            var api = s_Api;
+            if (api == null || api->AssignObjectProbes == null) return false;
+            int objCount = objects.Length;
+            if (objCount == 0 || probes.Length == 0) return true;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                uint total = 0;
+                uint ok;
+                fixed (NativePreparedProbe* pPtr = probes)
+                fixed (NativeProbeObject* oPtr = objects)
+                fixed (int* iPtr = s_ProbeIndicesScratch)
+                {
+                    ok = api->AssignObjectProbes(
+                        pPtr,
+                        (uint)probes.Length,
+                        oPtr,
+                        (uint)objCount,
+                        maxProbesPerObject,
+                        null,
+                        iPtr,
+                        (uint)s_ProbeIndicesScratch.Length,
+                        &total);
+                }
+                if (ok != 0)
+                {
+                    indices = s_ProbeIndicesScratch.AsSpan(0, (int)total);
+                    return true;
+                }
+                if (total > (uint)s_ProbeIndicesScratch.Length)
+                {
+                    int newLen = Math.Max((int)total, s_ProbeIndicesScratch.Length * 2);
+                    s_ProbeIndicesScratch = new int[newLen];
+                    continue;
+                }
+                return false;
             }
             return false;
         }
