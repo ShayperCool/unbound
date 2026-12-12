@@ -819,16 +819,24 @@ fn apply_instance<F: Fn(i64) -> i64>(
         }
         if !resolved.is_empty() && !objects.is_empty() {
             let idx_map = index.get_or_insert_with(|| build_file_id_index(objects));
+            let mut ref_decls: Vec<(i64, &Value)> = Vec::new();
             let mut sizes: Vec<(usize, i64, &str, &Value)> = Vec::new();
             let mut others: Vec<(usize, i64, &str, &Value)> = Vec::new();
             for (pos, (target, property, m)) in resolved.into_iter().enumerate() {
                 if last_by_key.get(&(target, property)) != Some(&pos) {
                     continue;
                 }
-                if path::is_array_size(property) {
+                if path::is_managed_reference_decl(property) {
+                    ref_decls.push((target, m));
+                } else if path::is_array_size(property) {
                     sizes.push((path::array_depth(property), target, property, m));
                 } else {
                     others.push((pos, target, property, m));
+                }
+            }
+            for (target, m) in ref_decls {
+                if let Some(&i) = idx_map.get(&target) {
+                    apply_modification(&mut objects[i].body, m);
                 }
             }
             sizes.sort_by_key(|&(depth, _, _, _)| depth);

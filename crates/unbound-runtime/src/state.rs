@@ -3498,7 +3498,7 @@ const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
 /// and fresh processes always run first-load postprocessors.
 const YAML_DOCS_SESSION_CACHE_KIND: &str = "yaml-docs-session";
 /// Bump whenever [`CachedYamlMeta`] layout, flattening output, or invalidation rules change.
-const YAML_DOCS_FORMAT_VERSION: u32 = 7;
+const YAML_DOCS_FORMAT_VERSION: u32 = 8;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
 const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
 
@@ -3612,6 +3612,7 @@ fn yaml_docs_cache_key_with_version_and_identity(
     );
     hasher.update(&format_version.to_le_bytes());
     hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+    hasher.update(&unbound_assets::serialized::DOCUMENTS_FORMAT_VERSION.to_le_bytes());
     hasher.update(source_identity.as_bytes());
     hasher.update(b"\0");
     hasher.update(unbound_source_identity::ASSET_IMPORTERS.as_bytes());

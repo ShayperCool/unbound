@@ -41,6 +41,14 @@ fn parse(path: &str) -> Option<Vec<Step<'_>>> {
     Some(steps)
 }
 
+/// Whether a property path declares or clears a managed reference entry itself
+/// (`managedReferences[1234]`), rather than a field beneath it.
+pub fn is_managed_reference_decl(path: &str) -> bool {
+    path.strip_prefix("managedReferences[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|id| id.parse::<i64>().is_ok())
+}
+
 /// Whether a property path names an array's size (`*.Array.size` or `Array.size`).
 pub fn is_array_size(path: &str) -> bool {
     path == "Array.size" || path.ends_with(".Array.size")
@@ -90,27 +98,149 @@ pub fn get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 fn managed_data(root: &Value, rid: i64) -> Option<&Value> {
-    root.path("references.RefIds")?
-        .as_seq()?
-        .iter()
-        .find(|entry| entry.get("rid").and_then(Value::as_i64) == Some(rid))?
-        .get("data")
+    let refs = root.get("references")?;
+    if let Some(entries) = refs.get("RefIds").and_then(Value::as_seq) {
+        return entries
+            .iter()
+            .find(|entry| entry.get("rid").and_then(Value::as_i64) == Some(rid))?
+            .get("data");
+    }
+    if rid >= 0 {
+        return refs.get(&format!("{rid:08X}"))?.get("data");
+    }
+    None
 }
 
 fn managed_data_mut(root: &mut Value, rid: i64) -> Option<&mut Value> {
-    let ids = root
-        .as_map_mut()?
-        .get_mut("references")?
-        .as_map_mut()?
-        .get_mut("RefIds")?;
-    let Value::Seq(entries) = ids else {
+    let refs = root.as_map_mut()?.get_mut("references")?.as_map_mut()?;
+    if refs.get("RefIds").is_some() {
+        let Value::Seq(entries) = refs.get_mut("RefIds")? else {
+            return None;
+        };
+        return entries
+            .iter_mut()
+            .find(|entry| entry.get("rid").and_then(Value::as_i64) == Some(rid))?
+            .as_map_mut()?
+            .get_mut("data");
+    }
+    if rid >= 0 {
+        return refs
+            .get_mut(&format!("{rid:08X}"))?
+            .as_map_mut()?
+            .get_mut("data");
+    }
+    None
+}
+
+/// Parses Unity's prefab-override managed reference type string (`"<assembly> <ns>.<class>"` or
+/// `"<assembly> <class>"`) into `(class, ns, asm)`.
+fn parse_managed_type(spec: &str) -> Option<(&str, &str, &str)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
         return None;
+    }
+    let (asm, full_type) = spec.split_once(' ')?;
+    let full_type = full_type.trim_start();
+    if asm.is_empty() || full_type.is_empty() {
+        return None;
+    }
+    // Stop before nested-type `/` or generic markers `` ` `` / `[` when locating the namespace dot.
+    let prefix_end = full_type.find(['/', '`', '[']).unwrap_or(full_type.len());
+    let (ns, class) = match full_type[..prefix_end].rfind('.') {
+        Some(dot) => (&full_type[..dot], &full_type[dot + 1..]),
+        None => ("", full_type),
     };
-    entries
+    Some((class, ns, asm))
+}
+
+fn managed_type_value(class: &str, ns: &str, asm: &str) -> Value {
+    let mut ty = Map::default();
+    ty.0.push(("class".into(), Value::Scalar(class.to_string())));
+    ty.0.push(("ns".into(), Value::Scalar(ns.to_string())));
+    ty.0.push(("asm".into(), Value::Scalar(asm.to_string())));
+    Value::Map(ty)
+}
+
+fn set_managed_reference(root: &mut Value, rid: i64, value: &Value) -> bool {
+    let spec = value.as_str().unwrap_or("").trim();
+    if spec.is_empty() {
+        let mut removed = false;
+        if let Some(refs) = root
+            .as_map_mut()
+            .and_then(|m| m.get_mut("references"))
+            .and_then(Value::as_map_mut)
+        {
+            if let Some(Value::Seq(entries)) = refs.get_mut("RefIds") {
+                let before = entries.len();
+                entries.retain(|entry| entry.get("rid").and_then(Value::as_i64) != Some(rid));
+                removed = entries.len() != before;
+            } else if rid >= 0 {
+                removed = refs.remove(&format!("{rid:08X}")).is_some();
+            }
+        }
+        return removed;
+    }
+    let Some((class, ns, asm)) = parse_managed_type(spec) else {
+        return false;
+    };
+    let root_map = ensure_map(root);
+    let refs_val = match root_map.get_mut("references") {
+        Some(v) => v,
+        None => {
+            root_map.insert("references", Value::Map(Map::default()));
+            root_map.get_mut("references").unwrap()
+        }
+    };
+    let refs_map = ensure_map(refs_val);
+    if refs_map.get("RefIds").is_none() {
+        let mut migrated = Vec::new();
+        let mut v1_keys = Vec::new();
+        for (k, v) in &refs_map.0 {
+            if k.len() == 8
+                && k.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(parsed_rid) = i64::from_str_radix(k, 16)
+                && let Some(m) = v.as_map()
+                && m.get("type").is_some()
+            {
+                let mut entry = m.clone();
+                entry.insert("rid", Value::Scalar(parsed_rid.to_string()));
+                migrated.push(Value::Map(entry));
+                v1_keys.push(k.clone());
+            }
+        }
+        for k in v1_keys {
+            refs_map.remove(&k);
+        }
+        refs_map.insert("version", Value::Scalar("2".into()));
+        refs_map.insert("RefIds", Value::Seq(migrated));
+    }
+    if refs_map.get("version").is_none() {
+        refs_map.insert("version", Value::Scalar("2".into()));
+    }
+    let entries = ensure_seq(refs_map.get_mut("RefIds").unwrap());
+    let new_type = managed_type_value(class, ns, asm);
+    if let Some(existing) = entries
         .iter_mut()
-        .find(|entry| entry.get("rid").and_then(Value::as_i64) == Some(rid))?
-        .as_map_mut()?
-        .get_mut("data")
+        .find(|entry| entry.get("rid").and_then(Value::as_i64) == Some(rid))
+    {
+        let existing_map = ensure_map(existing);
+        let same_type = existing_map.get("type").is_some_and(|t| {
+            t.get("class").and_then(Value::as_str) == Some(class)
+                && t.get("ns").and_then(Value::as_str) == Some(ns)
+                && t.get("asm").and_then(Value::as_str) == Some(asm)
+        });
+        existing_map.insert("type", new_type);
+        if !same_type || existing_map.get("data").is_none() {
+            existing_map.insert("data", Value::Map(Map::default()));
+        }
+    } else {
+        let mut entry = Map::default();
+        entry.0.push(("rid".into(), Value::Scalar(rid.to_string())));
+        entry.0.push(("type".into(), new_type));
+        entry.0.push(("data".into(), Value::Map(Map::default())));
+        entries.push(Value::Map(entry));
+    }
+    true
 }
 
 fn ensure_map(node: &mut Value) -> &mut Map {
@@ -268,10 +398,15 @@ fn set_inner(root: &mut Value, path: &str, value: Value, create_seqs: bool) -> b
                     node = &mut seq[*index];
                 }
             }
-            Step::ManagedReference(rid) => match managed_data_mut(node, *rid) {
-                Some(data) => node = data,
-                None => return false,
-            },
+            Step::ManagedReference(rid) => {
+                if last {
+                    return set_managed_reference(node, *rid, &value);
+                }
+                match managed_data_mut(node, *rid) {
+                    Some(data) => node = data,
+                    None => return false,
+                }
+            }
         }
         if last {
             *node = value;
@@ -437,5 +572,99 @@ mod tests {
         assert!(v.get("Array").is_none());
         assert!(get(&v, "pts.Array.size").is_none());
         assert!(get(&v, "pts.Array.data[bad]").is_none());
+    }
+
+    #[test]
+    fn managed_reference_declarations_create_update_and_clear_entries() {
+        let mut v = Value::Map(Map::default());
+        assert!(is_managed_reference_decl("managedReferences[42]"));
+        assert!(!is_managed_reference_decl("managedReferences[42].Label"));
+        assert!(!is_managed_reference_decl("managedReferences[bad]"));
+
+        // Creating a new entry when no references table exists yet.
+        set(
+            &mut v,
+            "managedReferences[9001]",
+            Value::Scalar("My.Tools My.Feedbacks.ScaleEffect".into()),
+        );
+        set(
+            &mut v,
+            "managedReferences[9001].Label",
+            Value::Scalar("Scale".into()),
+        );
+        set(
+            &mut v,
+            "managedReferences[9001].Items.Array.size",
+            Value::Scalar("2".into()),
+        );
+        set(
+            &mut v,
+            "managedReferences[9001].Items.Array.data[1]",
+            Value::Scalar("7".into()),
+        );
+
+        assert_eq!(
+            get(&v, "managedReferences[9001].Label").and_then(Value::as_str),
+            Some("Scale")
+        );
+        assert_eq!(
+            get(&v, "managedReferences[9001].Items.Array.data[1]").and_then(Value::as_i64),
+            Some(7)
+        );
+        let ref_ids = v.path("references.RefIds").and_then(Value::as_seq).unwrap();
+        assert_eq!(ref_ids.len(), 1);
+        assert_eq!(
+            ref_ids[0].path("type.asm").and_then(Value::as_str),
+            Some("My.Tools")
+        );
+        assert_eq!(
+            ref_ids[0].path("type.ns").and_then(Value::as_str),
+            Some("My.Feedbacks")
+        );
+        assert_eq!(
+            ref_ids[0].path("type.class").and_then(Value::as_str),
+            Some("ScaleEffect")
+        );
+
+        // Same-type re-declaration preserves data; different-type resets data.
+        set(
+            &mut v,
+            "managedReferences[9001]",
+            Value::Scalar("My.Tools My.Feedbacks.ScaleEffect".into()),
+        );
+        assert_eq!(
+            get(&v, "managedReferences[9001].Label").and_then(Value::as_str),
+            Some("Scale")
+        );
+        set(
+            &mut v,
+            "managedReferences[9001]",
+            Value::Scalar("Assembly-CSharp GlobalEffect/Inner".into()),
+        );
+        assert!(get(&v, "managedReferences[9001].Label").is_none());
+        let ref_ids = v.path("references.RefIds").and_then(Value::as_seq).unwrap();
+        assert_eq!(
+            ref_ids[0].path("type.asm").and_then(Value::as_str),
+            Some("Assembly-CSharp")
+        );
+        assert_eq!(ref_ids[0].path("type.ns").and_then(Value::as_str), Some(""));
+        assert_eq!(
+            ref_ids[0].path("type.class").and_then(Value::as_str),
+            Some("GlobalEffect/Inner")
+        );
+
+        // Empty value removes the entry.
+        set(
+            &mut v,
+            "managedReferences[9001]",
+            Value::Scalar(String::new()),
+        );
+        assert!(get(&v, "managedReferences[9001]").is_none());
+        assert!(
+            v.path("references.RefIds")
+                .and_then(Value::as_seq)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

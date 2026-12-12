@@ -460,16 +460,28 @@ fn name_prefab_root(docs: &mut [Document], file: &std::path::Path) {
 }
 
 pub fn read_documents(file: &std::path::Path) -> Result<Vec<Document>> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    if !text.starts_with("%YAML") {
-        anyhow::bail!(
-            "{} is not in Unity's text serialization (binary assets are not supported)",
-            file.display()
-        );
+    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    read_documents_from_bytes(file, &bytes)
+}
+
+pub fn read_documents_from_bytes(file: &std::path::Path, bytes: &[u8]) -> Result<Vec<Document>> {
+    let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    if trimmed.starts_with(b"%YAML") {
+        let text = match std::str::from_utf8(trimmed) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(trimmed),
+        };
+        return unbound_yaml::parse_documents(&text)
+            .with_context(|| format!("parsing {}", file.display()));
     }
-    unbound_yaml::parse_documents(text).with_context(|| format!("parsing {}", file.display()))
+    if unbound_bundle::serialized::is_binary(bytes) {
+        return unbound_bundle::serialized::documents(bytes)
+            .with_context(|| format!("reading binary serialized asset {}", file.display()));
+    }
+    anyhow::bail!(
+        "{} is not in Unity's text serialization or a supported binary serialized format",
+        file.display()
+    );
 }
 
 #[cfg(test)]
@@ -710,6 +722,380 @@ PrefabInstance:
         assert_eq!(
             synth_root.body.get("m_Name").and_then(Value::as_str),
             Some("CustomImporterName")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Builds a minimal valid Unity v22 binary SerializedFile containing one GameObject and one
+    /// Transform with embedded type trees (so `read_documents` decodes it like a binary `.prefab`).
+    fn minimal_binary_prefab(name: &str) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut push_str = |s: &str| -> u32 {
+            let off = strings.len() as u32;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let s_go = push_str("GameObject");
+        let s_base = push_str("Base");
+        let s_string = push_str("string");
+        let s_m_name = push_str("m_Name");
+        let s_array = push_str("Array");
+        let s_size = push_str("size");
+        let s_int = push_str("int");
+        let s_char = push_str("char");
+        let s_data = push_str("data");
+        let s_bool = push_str("bool");
+        let s_active = push_str("m_IsActive");
+        let s_tr = push_str("Transform");
+        let s_pptr = push_str("PPtr<GameObject>");
+        let s_m_go = push_str("m_GameObject");
+        let s_fid = push_str("m_FileID");
+        let s_pid = push_str("m_PathID");
+        let s_sint64 = push_str("SInt64");
+        let s_pptr_tr = push_str("PPtr<Transform>");
+        let s_father = push_str("m_Father");
+
+        let push_node = |buf: &mut Vec<u8>, level: u8, ty: u32, nm: u32, size: i32, flags: u32| {
+            buf.extend_from_slice(&1u16.to_le_bytes()); // version
+            buf.push(level);
+            buf.push(0); // type_flags
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&nm.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // index
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes()); // ref_type_hash (v19+)
+        };
+
+        let mut obj_data = Vec::new();
+        let go_start = obj_data.len() as u64;
+        obj_data.extend_from_slice(&(name.len() as i32).to_le_bytes());
+        obj_data.extend_from_slice(name.as_bytes());
+        while obj_data.len() % 4 != 0 {
+            obj_data.push(0);
+        }
+        obj_data.push(1u8); // m_IsActive = true
+        while obj_data.len() % 4 != 0 {
+            obj_data.push(0);
+        }
+        let go_size = (obj_data.len() as u64 - go_start) as u32;
+
+        let tr_start = obj_data.len() as u64;
+        obj_data.extend_from_slice(&0i32.to_le_bytes()); // m_GameObject.m_FileID
+        obj_data.extend_from_slice(&100i64.to_le_bytes()); // m_GameObject.m_PathID
+        obj_data.extend_from_slice(&0i32.to_le_bytes()); // m_Father.m_FileID
+        obj_data.extend_from_slice(&0i64.to_le_bytes()); // m_Father.m_PathID
+        let tr_size = (obj_data.len() as u64 - tr_start) as u32;
+
+        let mut meta = Vec::new();
+        meta.extend_from_slice(b"2020.3.41f1\0");
+        meta.extend_from_slice(&(-2i32).to_le_bytes());
+        meta.push(1u8); // enable type trees
+        meta.extend_from_slice(&2u32.to_le_bytes());
+
+        // Type 0: GameObject (class_id = 1)
+        meta.extend_from_slice(&1i32.to_le_bytes());
+        meta.push(0);
+        meta.extend_from_slice(&(-1i16).to_le_bytes());
+        meta.extend_from_slice(&[0u8; 16]);
+        meta.extend_from_slice(&6u32.to_le_bytes());
+        meta.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        push_node(&mut meta, 0, s_go, s_base, -1, 0);
+        push_node(&mut meta, 1, s_string, s_m_name, -1, 0);
+        push_node(&mut meta, 2, s_array, s_array, -1, 0x4000);
+        push_node(&mut meta, 3, s_int, s_size, 4, 0);
+        push_node(&mut meta, 3, s_char, s_data, 1, 0);
+        push_node(&mut meta, 1, s_bool, s_active, 1, 0x4000);
+        meta.extend_from_slice(&strings);
+        meta.extend_from_slice(&0u32.to_le_bytes());
+
+        // Type 1: Transform (class_id = 4)
+        meta.extend_from_slice(&4i32.to_le_bytes());
+        meta.push(0);
+        meta.extend_from_slice(&(-1i16).to_le_bytes());
+        meta.extend_from_slice(&[0u8; 16]);
+        meta.extend_from_slice(&7u32.to_le_bytes());
+        meta.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        push_node(&mut meta, 0, s_tr, s_base, -1, 0);
+        push_node(&mut meta, 1, s_pptr, s_m_go, 12, 0);
+        push_node(&mut meta, 2, s_int, s_fid, 4, 0);
+        push_node(&mut meta, 2, s_sint64, s_pid, 8, 0);
+        push_node(&mut meta, 1, s_pptr_tr, s_father, 12, 0);
+        push_node(&mut meta, 2, s_int, s_fid, 4, 0);
+        push_node(&mut meta, 2, s_sint64, s_pid, 8, 0);
+        meta.extend_from_slice(&strings);
+        meta.extend_from_slice(&0u32.to_le_bytes());
+
+        // Object table (GameObject 100, Transform 200)
+        meta.extend_from_slice(&2u32.to_le_bytes());
+        while (48 + meta.len()) % 4 != 0 {
+            meta.push(0);
+        }
+        meta.extend_from_slice(&100i64.to_le_bytes());
+        meta.extend_from_slice(&go_start.to_le_bytes());
+        meta.extend_from_slice(&go_size.to_le_bytes());
+        meta.extend_from_slice(&0u32.to_le_bytes());
+        meta.extend_from_slice(&200i64.to_le_bytes());
+        meta.extend_from_slice(&tr_start.to_le_bytes());
+        meta.extend_from_slice(&tr_size.to_le_bytes());
+        meta.extend_from_slice(&1u32.to_le_bytes());
+
+        meta.extend_from_slice(&0u32.to_le_bytes()); // script types
+        meta.extend_from_slice(&0u32.to_le_bytes()); // externals
+        meta.extend_from_slice(&0u32.to_le_bytes()); // ref types
+        meta.push(0); // user info
+
+        let data_offset = ((48 + meta.len()) + 15) & !15;
+        let file_size = (data_offset + obj_data.len()) as u64;
+
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&22u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.push(0u8);
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        out.extend_from_slice(&file_size.to_be_bytes());
+        out.extend_from_slice(&(data_offset as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&meta);
+        out.resize(data_offset, 0);
+        out.extend_from_slice(&obj_data);
+        out
+    }
+
+    #[test]
+    fn read_documents_loads_binary_and_non_utf8_yaml_prefabs_and_flattens_them() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-binary-and-lossy-prefab-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bin_guid = Guid::parse("22222222222222222222222222222201").unwrap();
+        let lossy_guid = Guid::parse("22222222222222222222222222222202").unwrap();
+        let bin_path = dir.join("BinaryWidget.prefab");
+        std::fs::write(&bin_path, minimal_binary_prefab("OriginalBinName")).unwrap();
+
+        let mut lossy_bytes = Vec::new();
+        lossy_bytes.extend_from_slice(
+            b"%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &10\nGameObject:\n  m_Name: Caf",
+        );
+        lossy_bytes.push(0xe9); // Latin-1 byte (invalid UTF-8)
+        lossy_bytes.extend_from_slice(
+            b"\n  m_IsActive: 1\n--- !u!4 &20\nTransform:\n  m_GameObject: {fileID: 10}\n  m_Father: {fileID: 0}\n",
+        );
+        let lossy_path = dir.join("LossyWidget.prefab");
+        std::fs::write(&lossy_path, &lossy_bytes).unwrap();
+
+        let scene_yaml = format!(
+            "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &500
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {bin_guid}, type: 3}}
+--- !u!1001 &501
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {lossy_guid}, type: 3}}
+"
+        );
+        let scene_path = dir.join("Host.unity");
+        std::fs::write(&scene_path, &scene_yaml).unwrap();
+
+        let p_bin = bin_path.clone();
+        let p_lossy = lossy_path.clone();
+        let loader = DocumentLoader::new(move |g| {
+            if g == bin_guid {
+                Some(p_bin.clone())
+            } else if g == lossy_guid {
+                Some(p_lossy.clone())
+            } else {
+                None
+            }
+        });
+
+        let bin_docs = loader.load(&bin_path).unwrap();
+        assert_eq!(bin_docs.len(), 2);
+        assert_eq!(
+            bin_docs[0].body.get("m_Name").and_then(Value::as_str),
+            Some("BinaryWidget")
+        );
+
+        let lossy_docs = loader.load(&lossy_path).unwrap();
+        assert_eq!(lossy_docs.len(), 2);
+        assert_eq!(
+            lossy_docs[0].body.get("m_Name").and_then(Value::as_str),
+            Some("LossyWidget")
+        );
+
+        let scene_docs = loader.load(&scene_path).unwrap();
+        let names: Vec<&str> = scene_docs
+            .iter()
+            .filter(|d| d.class_id == 1)
+            .filter_map(|d| d.body.get("m_Name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"BinaryWidget"), "got {names:?}");
+        assert!(names.contains(&"LossyWidget"), "got {names:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flatten_applies_new_managed_reference_overrides_before_fields_and_array_sizes() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-managed-ref-override-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_guid = Guid::parse("33333333333333333333333333333301").unwrap();
+        let base_yaml = "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 200}
+  - component: {fileID: 300}
+  m_Name: Player
+--- !u!4 &200
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!114 &300
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  Effects:
+  - rid: 10
+  references:
+    version: 2
+    RefIds:
+    - rid: 10
+      type: {class: FirstEffect, ns: Sample.Fx, asm: Sample.Runtime}
+      data:
+        Weight: 1
+";
+        let base_path = dir.join("BasePlayer.prefab");
+        std::fs::write(&base_path, base_yaml).unwrap();
+
+        // Notice the inner array size appears BEFORE the managedReferences[20] declaration in
+        // m_Modifications; flattening must still create rid 20 first so both array size and
+        // field overrides land inside rid 20's data.
+        let scene_yaml = format!(
+            "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &700
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: 300, guid: {base_guid}, type: 3}}
+      propertyPath: Effects.Array.size
+      value: 2
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 300, guid: {base_guid}, type: 3}}
+      propertyPath: 'Effects.Array.data[1]'
+      value: 20
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 300, guid: {base_guid}, type: 3}}
+      propertyPath: managedReferences[20].Values.Array.size
+      value: 2
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 300, guid: {base_guid}, type: 3}}
+      propertyPath: 'managedReferences[20]'
+      value: Sample.Runtime Sample.Fx.SecondEffect
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 300, guid: {base_guid}, type: 3}}
+      propertyPath: managedReferences[20].Label
+      value: Added
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: 300, guid: {base_guid}, type: 3}}
+      propertyPath: managedReferences[20].Owner
+      value: 
+      objectReference: {{fileID: 999}}
+    - target: {{fileID: 300, guid: {base_guid}, type: 3}}
+      propertyPath: managedReferences[20].Values.Array.data[1]
+      value: 42
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {base_guid}, type: 3}}
+"
+        );
+        let scene_path = dir.join("Scene.unity");
+        std::fs::write(&scene_path, &scene_yaml).unwrap();
+
+        let p_base = base_path.clone();
+        let loader = DocumentLoader::new(move |g| (g == base_guid).then(|| p_base.clone()));
+        let docs = loader.load(&scene_path).unwrap();
+        let mb = docs.iter().find(|d| d.class_id == 114).unwrap();
+
+        let effects = mb.body.get("Effects").and_then(Value::as_seq).unwrap();
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[1].as_i64(), Some(20));
+
+        let ref_ids = mb
+            .body
+            .path("references.RefIds")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(ref_ids.len(), 2);
+        let added = ref_ids
+            .iter()
+            .find(|e| e.get("rid").and_then(Value::as_i64) == Some(20))
+            .unwrap();
+        assert_eq!(
+            added.path("type.class").and_then(Value::as_str),
+            Some("SecondEffect")
+        );
+        assert_eq!(
+            added.path("type.ns").and_then(Value::as_str),
+            Some("Sample.Fx")
+        );
+        assert_eq!(
+            added.path("type.asm").and_then(Value::as_str),
+            Some("Sample.Runtime")
+        );
+        assert_eq!(
+            added.path("data.Label").and_then(Value::as_str),
+            Some("Added")
+        );
+        assert_eq!(
+            added.path("data.Owner.fileID").and_then(Value::as_i64),
+            Some(999)
+        );
+        assert_eq!(
+            added
+                .path("data.Values")
+                .and_then(Value::as_seq)
+                .and_then(|s| s.get(1))
+                .and_then(Value::as_i64),
+            Some(42)
         );
 
         let _ = std::fs::remove_dir_all(&dir);
