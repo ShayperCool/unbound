@@ -225,6 +225,138 @@ namespace Unbound.Runtime
         internal int BoundsMeasured;
     }
 
+    [InlineArray(5)]
+    internal struct NativeUInt5
+    {
+        uint m_Element0;
+    }
+
+    [InlineArray(7)]
+    internal struct NativeUInt7
+    {
+        uint m_Element0;
+    }
+
+    [InlineArray(9)]
+    internal struct NativeUInt9
+    {
+        uint m_Element0;
+    }
+
+    [InlineArray(7)]
+    internal struct NativeVec4_7
+    {
+        Vector4 m_Element0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeSortingGroupDesc
+    {
+        internal TransformHierarchyHeader* TransformHeader;
+        internal int InstanceId;
+        internal int SortingLayerId;
+        internal int SortingLayerValue;
+        internal int SortingOrder;
+        internal int ParentGroupSlot;
+        internal uint TransformSlot;
+        internal Vector3 FallbackPos;
+        internal byte SortAtRoot;
+        internal byte Enabled;
+        internal byte Pad0;
+        internal byte Pad1;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeSortLevel
+    {
+        internal int Id;
+        internal int SortingLayer;
+        internal int SortingOrder;
+        internal float Distance;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeDrawStringIds
+    {
+        internal uint RenderingLayer;
+        internal uint LightData;
+        internal uint LightIndices;
+        internal uint Lightmap;
+        internal uint LightmapInd;
+        internal uint ShadowMask;
+        internal uint LightmapST;
+        internal uint LightmapHDR;
+        internal NativeUInt7 SH;
+        internal uint ProbesOcclusion;
+        internal uint SpecCube0;
+        internal uint SpecCube1;
+        internal uint SpecHdr0;
+        internal uint SpecHdr1;
+        internal uint SpecMin0;
+        internal uint SpecMin1;
+        internal uint SpecMax0;
+        internal uint SpecMax1;
+        internal uint SpecPos0;
+        internal uint SpecPos1;
+        internal NativeUInt9 KwIds;
+        internal uint WorldSpaceLightPos0;
+        internal uint LightColor0;
+        internal uint WorldToLight;
+        internal uint LightTexture0;
+        internal uint LightTextureB0;
+        internal uint OcclusionMaskSelector;
+        internal uint FourLightPosX0;
+        internal uint FourLightPosY0;
+        internal uint FourLightPosZ0;
+        internal uint FourLightAtten0;
+        internal uint UnityLightColor;
+        internal NativeUInt5 KwAddLight;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeSlotLighting
+    {
+        internal ulong LightmapColor;
+        internal ulong LightmapDir;
+        internal ulong ShadowMask;
+        internal ulong SpecCube0;
+        internal ulong SpecCube1;
+        internal uint Flags;
+        internal int LightmapIndex;
+        internal uint KeywordBits;
+        internal uint Pad0;
+        internal Vector4 LightmapST;
+        internal Vector4 LightmapHDR;
+        internal NativeVec4_7 SH;
+        internal Vector4 ProbesOcclusion;
+        internal Vector4 SpecHdr0;
+        internal Vector4 SpecMin0;
+        internal Vector4 SpecMax0;
+        internal Vector4 SpecPos0;
+        internal Vector4 SpecHdr1;
+        internal Vector4 SpecMin1;
+        internal Vector4 SpecMax1;
+        internal Vector4 SpecPos1;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeBuiltinLight
+    {
+        internal ulong Tex0;
+        internal ulong TexB0;
+        internal NativePreparedLight Prepared;
+        internal Matrix4x4 WorldToLight;
+        internal Vector4 Color;
+        internal Vector4 OcclusionSelector;
+        internal Vector3 Forward;
+        internal float Range;
+        internal int RenderMode;
+        internal byte KwKind;
+        internal byte IsMain;
+        internal byte Pad0;
+        internal byte Pad1;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct NativeDrawEntry
     {
@@ -233,6 +365,8 @@ namespace Unbound.Runtime
         internal ulong VariantKey;
         internal ulong HighKey;
         internal ulong StateMat;
+        internal long Triangles;
+        internal long Vertices;
         internal uint QueueKey;
         internal uint ShaderIdKey;
         internal uint SubmeshOrIndexStart;
@@ -243,10 +377,14 @@ namespace Unbound.Runtime
         internal uint RenderingLayerMask;
         internal int Queue;
         internal int PassCount;
-        internal long Triangles;
-        internal long Vertices;
         internal uint Flags;
         internal uint MaterialSlot;
+        internal uint RendererSlot;
+        internal int ExplicitPass;
+        internal int ForwardAddPass;
+        internal int SortingLayer;
+        internal int SortingOrder;
+        internal int RendererPriority;
         internal Matrix4x4 Model;
     }
 
@@ -258,40 +396,67 @@ namespace Unbound.Runtime
         internal ulong VariantKey;
         internal ulong StateMat;
         internal ulong Mesh;
+        internal long Sequence;
         internal uint ShaderId;
         internal uint SubmeshOrIndexStart;
         internal int Index;
-        internal int Pad;
-        internal long Sequence;
+        internal int RendererPriority;
+        internal float Distance;
+        internal uint GroupLevelStart;
+        internal int Queue;
+        internal int SortingLayer;
+        internal int SortingOrder;
+        internal ushort GroupLevelCount;
+        internal ushort Pad0;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct NativeShadowEmitParams
     {
+        internal long SequenceStart;
         internal uint Stamp;
         internal int RangeLow;
         internal int RangeHigh;
+        internal uint SortingCriteria;
+        internal uint PerObjectData;
+        internal uint GlobalKeywordBits;
+        internal uint DefaultRenderingLayerMask;
+        internal uint RenderingLayerStrId;
         internal byte UseQueue;
         internal byte OptimizeState;
         internal byte AllowAutoInstancing;
         internal byte SrpBatcherSetPass;
         internal byte CanDirectEmit;
+        internal byte PassMode;
+        internal byte DirectSubmit;
+        internal byte AllSortingLayers;
+        internal short SortingLayerMin;
+        internal short SortingLayerMax;
+        internal byte IsShadows;
         internal byte Pad0;
         internal byte Pad1;
         internal byte Pad2;
-        internal uint DefaultRenderingLayerMask;
-        internal uint RenderingLayerStrId;
-        internal long SequenceStart;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct NativeVisibleEmitParams
     {
+        internal long SequenceStart;
         internal uint Stamp;
         internal uint LayerMask;
         internal uint RenderingLayerMask;
         internal int RangeLow;
         internal int RangeHigh;
+        internal uint SortingCriteria;
+        internal uint PerObjectData;
+        internal uint GlobalKeywordBits;
+        internal uint DefaultRenderingLayerMask;
+        internal uint RenderingLayerStrId;
+        internal Vector3 CamPos;
+        internal Vector3 CamAxis;
+        internal short SortingLayerMin;
+        internal short SortingLayerMax;
+        internal byte AllSortingLayers;
         internal byte ExcludeMotionObject;
         internal byte UseQueue;
         internal byte UseFrontToBack;
@@ -302,13 +467,15 @@ namespace Unbound.Runtime
         internal byte AxisMode;
         internal byte TransformMeasured;
         internal byte BoundsMeasured;
+        internal byte PassMode;
+        internal byte DirectSubmit;
+        internal byte StripSlotBits;
         internal byte Pad0;
         internal byte Pad1;
-        internal Vector3 CamPos;
-        internal Vector3 CamAxis;
-        internal uint DefaultRenderingLayerMask;
-        internal uint RenderingLayerStrId;
-        internal long SequenceStart;
+        internal byte Pad2;
+        internal byte Pad3;
+        internal byte Pad4;
+        internal byte Pad5;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -333,18 +500,6 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct NativeShadowEmitResult
     {
-        internal uint VisCount;
-        internal uint NewlyVisibleCount;
-        internal uint UncachedCount;
-        internal uint FallbackCount;
-        internal uint NativeKeyCount;
-        internal uint EmittedDirect;
-        internal uint NeedsRlmStringId;
-        internal uint StreamBytesLen;
-        internal uint SegmentCount;
-        internal uint UsedMaterialsCount;
-        internal uint UsedMeshesCount;
-        internal uint UsedMatSlotsCount;
         internal long NextSequence;
         internal byte* StreamBytesPtr;
         internal NativeEmitSegment* SegmentsPtr;
@@ -355,6 +510,20 @@ namespace Unbound.Runtime
         internal uint* NewlyVisiblePtr;
         internal uint* UncachedPtr;
         internal uint* FallbackPtr;
+        internal uint VisCount;
+        internal uint NewlyVisibleCount;
+        internal uint UncachedCount;
+        internal uint FallbackCount;
+        internal uint NativeKeyCount;
+        internal uint EmittedDirect;
+        internal uint SubmittedDirect;
+        internal uint NeedsRlmStringId;
+        internal uint StreamBytesLen;
+        internal uint SegmentCount;
+        internal uint UsedMaterialsCount;
+        internal uint UsedMeshesCount;
+        internal uint UsedMatSlotsCount;
+        internal uint Pad0;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -485,7 +654,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 6;
+        internal const uint CurrentVersion = 7;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -514,15 +683,23 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<void> ResetAll;
         internal delegate* unmanaged[Cdecl]<uint, uint, void> DrawTableReset;
         internal delegate* unmanaged[Cdecl]<uint, uint, ulong, void> DrawTableUpdateMaterialHandle;
-        internal delegate* unmanaged[Cdecl]<uint, uint, uint, byte, TransformHierarchyHeader*, uint, int, NativeDrawEntry*, uint, int, int, int, int, uint, long*, void> DrawTableSetSlot;
+        internal delegate* unmanaged[Cdecl]<uint, uint, uint, byte, TransformHierarchyHeader*, uint, int, NativeDrawEntry*, uint, NativeSlotLighting*, int, int, int, int, uint, float, long*, void> DrawTableSetSlot;
         internal delegate* unmanaged[Cdecl]<uint, NativeShadowSplitCullParams*, NativeShadowEmitParams*, NativeShadowEmitResult*, void> DrawTableCullAndEmitShadowSplit;
         internal delegate* unmanaged[Cdecl]<uint, uint*, uint, NativeVisibleEmitParams*, NativeShadowEmitResult*, void> DrawTableCollectAndEmitVisible;
-        internal delegate* unmanaged[Cdecl]<uint, NativeShadowEmitParams*, NativeSortKey*, uint, NativeShadowEmitResult*, void> DrawTableSortAndEmitMixed;
+        internal delegate* unmanaged[Cdecl]<uint, NativeShadowEmitParams*, NativeSortKey*, uint, NativeSortLevel*, uint, NativeShadowEmitResult*, void> DrawTableSortAndEmitMixed;
         internal delegate* unmanaged[Cdecl]<uint, float*, float*, NativeTerrainTreePartDesc*, uint, NativeTerrainTreeInstance*, uint, uint> TerrainTreesUpsert;
         internal delegate* unmanaged[Cdecl]<uint, void> TerrainTreesDestroy;
         internal delegate* unmanaged[Cdecl]<uint, NativeTerrainTreeCullParams*, NativeTerrainTreeVisibleDraw*, uint, NativeTerrainLegacyBillboard*, uint, NativeTerrainTreeCullCounts*, void> TerrainTreesCull;
         internal delegate* unmanaged[Cdecl]<NativePreparedLight*, uint, NativeLightObject*, uint, uint, int, NativeObjectIndexRange*, int*, byte*, uint, uint*, uint> AssignObjectLights;
         internal delegate* unmanaged[Cdecl]<NativePreparedProbe*, uint, NativeProbeObject*, uint, uint, NativeObjectIndexRange*, int*, uint, uint*, uint> AssignObjectProbes;
+        internal delegate* unmanaged[Cdecl]<uint> DrawTableHasDirectSink;
+        internal delegate* unmanaged[Cdecl]<uint, uint, uint> DrawTableSubmitSegment;
+        internal delegate* unmanaged[Cdecl]<NativeDrawStringIds*, void> DrawTableSetStringIds;
+        internal delegate* unmanaged[Cdecl]<int, int, int, int, int, NativePreparedLight*, uint, int*, uint, byte*, NativeObjectIndexRange*, uint, void> DrawTableSetPerObjectLights;
+        internal delegate* unmanaged[Cdecl]<int, int, float*, NativeBuiltinLight*, uint, void> DrawTableSetBuiltinLights;
+        internal delegate* unmanaged[Cdecl]<NativeSortKey*, uint, NativeSortLevel*, uint, uint, void> DrawTableSortKeys;
+        internal delegate* unmanaged[Cdecl]<NativeSortingGroupDesc*, uint, int*, uint, void> SortingGroupsSync;
+        internal delegate* unmanaged[Cdecl]<uint, int, int, int, void> RendererSetSorting;
     }
 
     /// <summary>
@@ -653,9 +830,29 @@ namespace Unbound.Runtime
         internal const uint DrawEntryFlagIsStaticBatched = 1u << 1;
         internal const uint DrawEntryFlagRootlessStatic = 1u << 2;
         internal const uint DrawEntryFlagAutoInstancing = 1u << 3;
+        internal const uint DrawEntryFlagReceivesShadows = 1u << 4;
+        internal const uint DrawEntryFlagIsLit = 1u << 5;
+
+        internal const uint SortModeBuiltinCamera = 1u << 16;
+
+        internal const byte PassModeSrpTagged = 0;
+        internal const byte PassModeBuiltinForward = 1;
+        internal const byte PassModeExplicit = 2;
+
+        internal const uint SlotLightHasLightmap = 1u << 0;
+        internal const uint SlotLightBakedStaticSt = 1u << 1;
+        internal const uint SlotLightDirectional = 1u << 2;
+        internal const uint SlotLightHasShadowmask = 1u << 3;
+        internal const uint SlotLightZeroSh = 1u << 4;
+        internal const uint SlotLightHasSh = 1u << 5;
+        internal const uint SlotLightHasOcclusion = 1u << 6;
+        internal const uint SlotLightHasReflection = 1u << 7;
+        internal const uint SlotLightUsesProbeBlending = 1u << 8;
 
         internal static bool HasNative => s_Api != null;
         internal static bool HasDrawTable => s_Api != null && s_Api->DrawTableCullAndEmitShadowSplit != null;
+        internal static bool HasDirectSink => s_Api != null && s_Api->DrawTableHasDirectSink != null && s_Api->DrawTableHasDirectSink() != 0;
+        internal static bool HasNativeSort => s_Api != null && s_Api->DrawTableSortKeys != null;
 
         internal static void Install(void* table)
         {
@@ -1582,7 +1779,8 @@ namespace Unbound.Runtime
 
         internal static void DrawTableSetSlot(uint tableId, uint slot, uint stamp, byte kind,
             TransformHierarchyHeader* modelHeader, uint modelSlot, int modelVersion,
-            ReadOnlySpan<NativeDrawEntry> entries, bool appendKeys, int rangeLow, int rangeHigh, bool useQueue, uint distKey, ref long sequence)
+            ReadOnlySpan<NativeDrawEntry> entries, bool appendKeys, int rangeLow, int rangeHigh, bool useQueue, uint distKey, ref long sequence,
+            NativeSlotLighting* lighting = null, float exactDistance = 0f)
         {
             var api = s_Api;
             if (api == null || api->DrawTableSetSlot == null) return;
@@ -1590,7 +1788,7 @@ namespace Unbound.Runtime
             fixed (NativeDrawEntry* ePtr = entries)
             {
                 api->DrawTableSetSlot(tableId, slot, stamp, kind, modelHeader, modelSlot, modelVersion,
-                    ePtr, (uint)entries.Length, appendKeys ? 1 : 0, rangeLow, rangeHigh, useQueue ? 1 : 0, distKey, &seq);
+                    ePtr, (uint)entries.Length, lighting, appendKeys ? 1 : 0, rangeLow, rangeHigh, useQueue ? 1 : 0, distKey, exactDistance, &seq);
             }
             sequence = seq;
         }
@@ -1636,17 +1834,121 @@ namespace Unbound.Runtime
             uint tableId,
             in NativeShadowEmitParams emitParams,
             ReadOnlySpan<NativeSortKey> fallbackKeys,
-            out NativeShadowEmitResult result)
+            out NativeShadowEmitResult result,
+            ReadOnlySpan<NativeSortLevel> fallbackGroupLevels = default)
         {
             result = default;
             var api = s_Api;
             if (api == null || api->DrawTableSortAndEmitMixed == null) return;
             fixed (NativeShadowEmitParams* ep = &emitParams)
             fixed (NativeSortKey* fbPtr = fallbackKeys)
+            fixed (NativeSortLevel* glPtr = fallbackGroupLevels)
             fixed (NativeShadowEmitResult* rp = &result)
             {
-                api->DrawTableSortAndEmitMixed(tableId, ep, fbPtr, (uint)fallbackKeys.Length, rp);
+                api->DrawTableSortAndEmitMixed(tableId, ep, fbPtr, (uint)fallbackKeys.Length, glPtr, (uint)fallbackGroupLevels.Length, rp);
             }
+        }
+
+        internal static bool DrawTableSubmitSegment(uint tableId, uint segmentIndex)
+        {
+            var api = s_Api;
+            return api != null && api->DrawTableSubmitSegment != null && api->DrawTableSubmitSegment(tableId, segmentIndex) != 0;
+        }
+
+        internal static void DrawTableSetStringIds(in NativeDrawStringIds ids)
+        {
+            var api = s_Api;
+            if (api == null || api->DrawTableSetStringIds == null) return;
+            fixed (NativeDrawStringIds* ptr = &ids)
+                api->DrawTableSetStringIds(ptr);
+        }
+
+        internal static void DrawTableSetPerObjectLights(
+            bool enabled,
+            bool lightmapsEnabled,
+            bool hasSubtractiveLight,
+            int mainLightCullingMask,
+            bool mainLightInLightmap,
+            ReadOnlySpan<NativePreparedLight> lights,
+            ReadOnlySpan<int> cullingIndices,
+            ReadOnlySpan<byte> cullingInLightmap,
+            ReadOnlySpan<NativeObjectIndexRange> slotRanges)
+        {
+            var api = s_Api;
+            if (api == null || api->DrawTableSetPerObjectLights == null) return;
+            fixed (NativePreparedLight* lPtr = lights)
+            fixed (int* idxPtr = cullingIndices)
+            fixed (byte* lmPtr = cullingInLightmap)
+            fixed (NativeObjectIndexRange* rgPtr = slotRanges)
+            {
+                api->DrawTableSetPerObjectLights(
+                    enabled ? 1 : 0,
+                    lightmapsEnabled ? 1 : 0,
+                    hasSubtractiveLight ? 1 : 0,
+                    mainLightCullingMask,
+                    mainLightInLightmap ? 1 : 0,
+                    lPtr,
+                    (uint)lights.Length,
+                    idxPtr,
+                    (uint)cullingIndices.Length,
+                    lmPtr,
+                    rgPtr,
+                    (uint)slotRanges.Length);
+            }
+        }
+
+        internal static void DrawTableSetBuiltinLights(
+            int pixelLightCount,
+            bool screenShadows,
+            ReadOnlySpan<Vector4> ambientSh,
+            ReadOnlySpan<NativeBuiltinLight> lights)
+        {
+            var api = s_Api;
+            if (api == null || api->DrawTableSetBuiltinLights == null) return;
+            fixed (Vector4* shPtr = ambientSh)
+            fixed (NativeBuiltinLight* lPtr = lights)
+            {
+                api->DrawTableSetBuiltinLights(
+                    pixelLightCount,
+                    screenShadows ? 1 : 0,
+                    ambientSh.Length >= 7 ? (float*)shPtr : null,
+                    lPtr,
+                    (uint)lights.Length);
+            }
+        }
+
+        internal static void DrawTableSortKeys(
+            Span<NativeSortKey> keys,
+            ReadOnlySpan<NativeSortLevel> groupLevels,
+            uint criteria)
+        {
+            var api = s_Api;
+            if (api == null || api->DrawTableSortKeys == null || keys.Length <= 1) return;
+            fixed (NativeSortKey* kPtr = keys)
+            fixed (NativeSortLevel* glPtr = groupLevels)
+            {
+                api->DrawTableSortKeys(kPtr, (uint)keys.Length, glPtr, (uint)groupLevels.Length, criteria);
+            }
+        }
+
+        internal static void SyncSortingGroups(
+            ReadOnlySpan<NativeSortingGroupDesc> groups,
+            ReadOnlySpan<int> rendererGroupSlots)
+        {
+            var api = s_Api;
+            if (api == null || api->SortingGroupsSync == null) return;
+            fixed (NativeSortingGroupDesc* gPtr = groups)
+            fixed (int* rPtr = rendererGroupSlots)
+            {
+                api->SortingGroupsSync(gPtr, (uint)groups.Length, rPtr, (uint)rendererGroupSlots.Length);
+            }
+        }
+
+        internal static void RendererSetSorting(uint slot, int sortingOrder, int rendererPriority, int sortingGroupSlot)
+        {
+            var api = s_Api;
+            if (api != null && api->RendererSetSorting != null)
+                api->RendererSetSorting(slot, sortingOrder, rendererPriority, sortingGroupSlot);
         }
 
         internal static bool HasTerrainTrees =>

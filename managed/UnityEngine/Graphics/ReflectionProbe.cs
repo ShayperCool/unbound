@@ -485,6 +485,30 @@ namespace UnityEngine
             return true;
         }
 
+        internal static long SnapshotVersion => s_SnapshotVersion;
+
+        /// <summary>Populates a zero-allocation <see cref="NativeSlotLighting"/>'s reflection probe
+        /// fields for <paramref name="renderer"/> using the cached probe blend.</summary>
+        internal static void FillNativeSlotReflection(Renderer renderer, bool srp, ref NativeSlotLighting dst)
+        {
+            if (renderer == null || s_Enabled.Count == 0) return;
+            var usage = renderer.reflectionProbeUsage;
+            if (usage == ReflectionProbeUsage.Off) return;
+            var cache = EnsureRendererCache(renderer, srp);
+            if (cache == null || !cache.HasBlend) return;
+            dst.Flags |= RenderWorldNative.SlotLightHasReflection;
+            dst.SpecCube0 = cache.Values[0] is Texture t0 ? TextureHandles.Of(t0) : 0UL;
+            dst.SpecHdr0 = cache.Values[1] is Vector4 h0 ? h0 : default;
+            dst.SpecMin0 = cache.Values[2] is Vector4 mn0 ? mn0 : default;
+            dst.SpecMax0 = cache.Values[3] is Vector4 mx0 ? mx0 : default;
+            dst.SpecPos0 = cache.Values[4] is Vector4 p0 ? p0 : default;
+            dst.SpecCube1 = cache.Values[5] is Texture t1 ? TextureHandles.Of(t1) : 0UL;
+            dst.SpecHdr1 = cache.Values[6] is Vector4 h1 ? h1 : default;
+            dst.SpecMin1 = cache.Values[7] is Vector4 mn1 ? mn1 : default;
+            dst.SpecMax1 = cache.Values[8] is Vector4 mx1 ? mx1 : default;
+            dst.SpecPos1 = cache.Values[9] is Vector4 p1 ? p1 : default;
+        }
+
         static RendererProbeCache EnsureRendererCache(Renderer renderer, bool srp)
         {
             if (renderer == null || s_Enabled.Count == 0) return null;

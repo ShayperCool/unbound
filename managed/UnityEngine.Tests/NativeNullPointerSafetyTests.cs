@@ -159,6 +159,24 @@ namespace UnityEngine.Tests
                     new NativeProbeObject[1],
                     0u,
                     out _));
+                Assert.False(RenderWorldNative.HasDirectSink);
+                Assert.False(RenderWorldNative.DrawTableSubmitSegment(0, 0));
+                NativeDrawStringIds strIds = default;
+                RenderWorldNative.DrawTableSetStringIds(in strIds);
+                RenderWorldNative.DrawTableSetPerObjectLights(
+                    false, false, false, 0, false,
+                    ReadOnlySpan<NativePreparedLight>.Empty,
+                    ReadOnlySpan<int>.Empty,
+                    ReadOnlySpan<byte>.Empty,
+                    ReadOnlySpan<NativeObjectIndexRange>.Empty);
+                RenderWorldNative.DrawTableSetBuiltinLights(
+                    4, false, new Vector4[7], ReadOnlySpan<NativeBuiltinLight>.Empty);
+                var sortKeys = new NativeSortKey[2];
+                RenderWorldNative.DrawTableSortKeys(sortKeys, ReadOnlySpan<NativeSortLevel>.Empty, 0u);
+                RenderWorldNative.SyncSortingGroups(
+                    ReadOnlySpan<NativeSortingGroupDesc>.Empty,
+                    ReadOnlySpan<int>.Empty);
+                RenderWorldNative.RendererSetSorting(0, 0, 0, -1);
             }
             finally
             {

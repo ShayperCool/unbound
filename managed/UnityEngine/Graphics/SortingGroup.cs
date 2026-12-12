@@ -26,6 +26,9 @@ namespace UnityEngine.Rendering
 
         internal static int ActiveGroupCount => s_ActiveGroups.Count;
         internal static int IndexedGameObjectCount => s_ByGameObject.Count;
+        internal static List<SortingGroup> ActiveGroups => s_ActiveGroups;
+        internal static int s_StateVersion = 1;
+        internal static void BumpStateVersion() => s_StateVersion++;
 
         internal static int invalidSortingGroupID
         {
@@ -48,6 +51,7 @@ namespace UnityEngine.Rendering
             base.OnAttached();
             ClearUnattached();
             IndexOnGameObject();
+            s_StateVersion++;
         }
 
         void IndexOnGameObject()
@@ -83,6 +87,7 @@ namespace UnityEngine.Rendering
             IndexOnGameObject();
             if (m_Index != InvalidIndex) return;
             RegisterGroups();
+            s_StateVersion++;
             // The renderers below a group that comes into force change: the GPU Resident Drawer
             // drops those it held (measured: tests/projects/residentdrawer controls HeldGroupAdded,
             // HeldGroupEnabled, HeldGroupOnParent). A group going away changes none of them: the
@@ -114,6 +119,7 @@ namespace UnityEngine.Rendering
         /// HeldGroupReparented).</summary>
         internal static void ParentChanged(Transform moved, Transform parent)
         {
+            if (HasAnyLive) s_StateVersion++;
             if (ObjectDispatch.s_Tracking == 0 || parent == null || NearestFrom(parent) == null) return;
             RenderersChanged(moved);
         }
@@ -149,11 +155,16 @@ namespace UnityEngine.Rendering
             }
         }
 
-        internal override void OnEngineDisable() => Unregister();
+        internal override void OnEngineDisable()
+        {
+            Unregister();
+            s_StateVersion++;
+        }
         internal override void OnEngineDestroy()
         {
             ClearUnattached();
             Unregister();
+            s_StateVersion++;
             var go = m_GameObject;
             if (go is not null && s_ByGameObject.TryGetValue(go, out var current) && ReferenceEquals(current, this))
             {
@@ -187,14 +198,14 @@ namespace UnityEngine.Rendering
         public string sortingLayerName
         {
             get => SortingLayer.IDToName(m_SortingLayerID);
-            set => m_SortingLayerID = SortingLayer.NameToID(value);
+            set { m_SortingLayerID = SortingLayer.NameToID(value); s_StateVersion++; }
         }
 
-        public int sortingLayerID { get => m_SortingLayerID; set => m_SortingLayerID = value; }
-        public int sortingOrder { get => m_SortingOrder; set => m_SortingOrder = value; }
+        public int sortingLayerID { get => m_SortingLayerID; set { m_SortingLayerID = value; s_StateVersion++; } }
+        public int sortingOrder { get => m_SortingOrder; set { m_SortingOrder = value; s_StateVersion++; } }
 
         /// <summary>Sort with the renderers at the root, ignoring enclosing groups.</summary>
-        public bool sortAtRoot { get => m_SortAtRoot; set => m_SortAtRoot = value; }
+        public bool sortAtRoot { get => m_SortAtRoot; set { m_SortAtRoot = value; s_StateVersion++; } }
 
         /// <summary>True when at least one active or unattached SortingGroup exists.</summary>
         internal static bool HasAnyActive
@@ -242,6 +253,7 @@ namespace UnityEngine.Rendering
             m_SortingLayerID = body.Int("m_SortingLayerID");
             m_SortingOrder = body.Int("m_SortingOrder");
             m_SortAtRoot = body.Bool("m_SortAtRoot");
+            s_StateVersion++;
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
@@ -250,6 +262,7 @@ namespace UnityEngine.Rendering
             m_SortingLayerID = s.m_SortingLayerID;
             m_SortingOrder = s.m_SortingOrder;
             m_SortAtRoot = s.m_SortAtRoot;
+            s_StateVersion++;
         }
     }
 }

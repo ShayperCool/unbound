@@ -182,39 +182,49 @@ namespace UnityEngine.Tests
         [Fact]
         public void DrawTableFfiStructLayoutsMatchNativeAbi()
         {
-            Assert.Equal(168, Marshal.SizeOf<NativeDrawEntry>());
+            Assert.Equal(192, Marshal.SizeOf<NativeDrawEntry>());
             Assert.Equal(32, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.StateMat)));
-            Assert.Equal(40, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.QueueKey)));
-            Assert.Equal(44, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.ShaderIdKey)));
-            Assert.Equal(48, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.SubmeshOrIndexStart)));
-            Assert.Equal(80, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Triangles)));
-            Assert.Equal(104, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Model)));
+            Assert.Equal(40, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Triangles)));
+            Assert.Equal(56, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.QueueKey)));
+            Assert.Equal(60, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.ShaderIdKey)));
+            Assert.Equal(64, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.SubmeshOrIndexStart)));
+            Assert.Equal(128, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Model)));
 
-            Assert.Equal(64, Marshal.SizeOf<NativeSortKey>());
+            Assert.Equal(88, Marshal.SizeOf<NativeSortKey>());
             Assert.Equal(8, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.QueueDist)));
-            Assert.Equal(40, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.ShaderId)));
-            Assert.Equal(48, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Index)));
-            Assert.Equal(56, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Sequence)));
+            Assert.Equal(40, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Sequence)));
+            Assert.Equal(48, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.ShaderId)));
+            Assert.Equal(56, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Index)));
+            Assert.Equal(64, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Distance)));
+            Assert.Equal(84, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.GroupLevelCount)));
 
-            Assert.Equal(40, Marshal.SizeOf<NativeShadowEmitParams>());
-            Assert.Equal(20, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.DefaultRenderingLayerMask)));
-            Assert.Equal(24, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.RenderingLayerStrId)));
-            Assert.Equal(32, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.SequenceStart)));
+            Assert.Equal(56, Marshal.SizeOf<NativeShadowEmitParams>());
+            Assert.Equal(0, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.SequenceStart)));
+            Assert.Equal(32, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.DefaultRenderingLayerMask)));
+            Assert.Equal(36, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.RenderingLayerStrId)));
+            Assert.Equal(46, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.DirectSubmit)));
 
-            Assert.Equal(72, Marshal.SizeOf<NativeVisibleEmitParams>());
-            Assert.Equal(27, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.AxisMode)));
-            Assert.Equal(32, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamPos)));
-            Assert.Equal(44, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamAxis)));
-            Assert.Equal(56, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.DefaultRenderingLayerMask)));
-            Assert.Equal(64, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.SequenceStart)));
+            Assert.Equal(96, Marshal.SizeOf<NativeVisibleEmitParams>());
+            Assert.Equal(0, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.SequenceStart)));
+            Assert.Equal(48, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamPos)));
+            Assert.Equal(60, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamAxis)));
+            Assert.Equal(84, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.AxisMode)));
+            Assert.Equal(88, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.DirectSubmit)));
 
             Assert.Equal(88, Marshal.SizeOf<NativeEmitSegment>());
             Assert.Equal(48, (int)Marshal.OffsetOf<NativeEmitSegment>(nameof(NativeEmitSegment.FirstMaterial)));
             Assert.Equal(64, (int)Marshal.OffsetOf<NativeEmitSegment>(nameof(NativeEmitSegment.FirstSrpKey)));
 
-            Assert.Equal(128, Marshal.SizeOf<NativeShadowEmitResult>());
-            Assert.Equal(48, (int)Marshal.OffsetOf<NativeShadowEmitResult>(nameof(NativeShadowEmitResult.NextSequence)));
-            Assert.Equal(56, (int)Marshal.OffsetOf<NativeShadowEmitResult>(nameof(NativeShadowEmitResult.StreamBytesPtr)));
+            Assert.Equal(136, Marshal.SizeOf<NativeShadowEmitResult>());
+            Assert.Equal(0, (int)Marshal.OffsetOf<NativeShadowEmitResult>(nameof(NativeShadowEmitResult.NextSequence)));
+            Assert.Equal(8, (int)Marshal.OffsetOf<NativeShadowEmitResult>(nameof(NativeShadowEmitResult.StreamBytesPtr)));
+            Assert.Equal(104, (int)Marshal.OffsetOf<NativeShadowEmitResult>(nameof(NativeShadowEmitResult.SubmittedDirect)));
+
+            Assert.Equal(48, Marshal.SizeOf<NativeSortingGroupDesc>());
+            Assert.Equal(16, Marshal.SizeOf<NativeSortLevel>());
+            Assert.Equal(204, Marshal.SizeOf<NativeDrawStringIds>());
+            Assert.Equal(344, Marshal.SizeOf<NativeSlotLighting>());
+            Assert.Equal(352, Marshal.SizeOf<NativeBuiltinLight>());
         }
 
         [Fact]
@@ -371,12 +381,16 @@ namespace UnityEngine.Tests
                 byte op = buf[pos++];
                 switch (op)
                 {
+                    case 3: pos += 24; break; // SetTargetOp
+                    case 4: pos += 25; break; // ClearOp
+                    case 5: pos += 16; break; // ViewportOp
                     case 6: // CameraOp
                     {
                         uint flags = BitConverter.ToUInt32(buf.Slice(pos + 128, 4));
                         pos += 132 + ((flags & 512) != 0 ? 8 : 0);
                         break;
                     }
+                    case 7: pos = SkipDrawProperty(buf, pos); break; // GlobalOp
                     case 8: pos += 5; break; // KeywordOp
                     case 9: // DrawOp
                     {
@@ -397,12 +411,15 @@ namespace UnityEngine.Tests
                         }
                         break;
                     }
+                    case 15: pos += 4; break; // RenderPipelineOp
                     case 16: // PassTagsOp
                     {
                         uint n = BitConverter.ToUInt32(buf.Slice(pos, 4));
                         pos += 4 + (int)n * 4;
                         break;
                     }
+                    case 19: pos += 1; break; // ColorSpaceOp
+                    case 41: pos += 4; break; // DefaultRenderingLayerOp
                     case 44: // DefineStringOp
                     {
                         uint len = BitConverter.ToUInt32(buf.Slice(pos + 4, 4));
@@ -442,8 +459,9 @@ namespace UnityEngine.Tests
                 3 => pos + 4,
                 4 => pos + 64,
                 5 => pos + 8,
-                6 or 8 => pos + 4 + 4 + (int)BitConverter.ToUInt32(buf.Slice(pos + 4, 4)) * (int)BitConverter.ToUInt32(buf.Slice(pos, 4)) * 4,
+                6 => pos + 8 + (int)BitConverter.ToUInt32(buf.Slice(pos + 4, 4)) * 4,
                 7 => pos + 12,
+                8 => pos + 12 + (int)BitConverter.ToUInt32(buf.Slice(pos + 8, 4)) * 4,
                 9 => pos + 4,
                 _ => throw new InvalidOperationException($"Unexpected property kind {kind} at {pos - 1}"),
             };
@@ -732,6 +750,424 @@ namespace UnityEngine.Tests
             {
                 ShaderDeclarations.s_CallForTests = innerDecl;
             }
+        }
+
+        [Fact]
+        public void VisiblePassBackToFrontTransparencySortModesAndRendererPriority()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = false;
+
+            var cam = MakeCamera();
+            cam.transform.position = Vector3.zero;
+            cam.transform.rotation = Quaternion.identity;
+            cam.fieldOfView = 90f;
+            var mesh = MakeQuadMesh("TransQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestTransSort\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "TransMat", renderQueue = 3000 });
+
+            // Three distinct permutations across modes (all well inside camera frustum):
+            // A (4.5,0,10):   Perspective dist^2 = 120.25; Ortho Z = 10.0; CustomAxis +X = 4.5
+            // B (0,0,10.8):   Perspective dist^2 = 116.64; Ortho Z = 10.8; CustomAxis +X = 0.0
+            // C (-4.5,0,10.4): Perspective dist^2 = 128.41; Ortho Z = 10.4; CustomAxis +X = -4.5
+            var rA = MakeMeshRenderer("A", new Vector3(4.5f, 0f, 10f), mesh, mat);
+            var rB = MakeMeshRenderer("B", new Vector3(0f, 0f, 10.8f), mesh, mat);
+            var rC = MakeMeshRenderer("C", new Vector3(-4.5f, 0f, 10.4f), mesh, mat);
+
+            List<(ulong Material, Matrix4x4 Model)> DrawTrans(SortingCriteria criteria)
+            {
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                {
+                    criteria = criteria,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.transparent);
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                GfxStream.Flush();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                var ops = ReadDrawOps(GfxStream.Recorded);
+                FrameBuilder.EndFrameShadowSlotCache();
+                return ops;
+            }
+
+            // 1. Perspective BackToFront: farthest sqrMagnitude first -> C (128.41), A (120.25), B (116.64)
+            cam.transparencySortMode = TransparencySortMode.Perspective;
+            for (int frame = 0; frame < 2; frame++)
+            {
+                var ops = DrawTrans(SortingCriteria.CommonTransparent);
+                Assert.Equal(3, ops.Count);
+                Assert.Equal(-4.5f, ops[0].Model.m03, 3);
+                Assert.Equal(4.5f, ops[1].Model.m03, 3);
+                Assert.Equal(0f, ops[2].Model.m03, 3);
+            }
+
+            // 2. Orthographic BackToFront: farthest along +Z first -> B (10.8), C (10.4), A (10.0)
+            cam.transparencySortMode = TransparencySortMode.Orthographic;
+            for (int frame = 0; frame < 2; frame++)
+            {
+                var ops = DrawTrans(SortingCriteria.CommonTransparent);
+                Assert.Equal(3, ops.Count);
+                Assert.Equal(0f, ops[0].Model.m03, 3);
+                Assert.Equal(-4.5f, ops[1].Model.m03, 3);
+                Assert.Equal(4.5f, ops[2].Model.m03, 3);
+            }
+
+            // 3. CustomAxis (+X) BackToFront: largest X first -> A (4.5), B (0), C (-4.5)
+            cam.transparencySortMode = TransparencySortMode.CustomAxis;
+            cam.transparencySortAxis = Vector3.right;
+            for (int frame = 0; frame < 2; frame++)
+            {
+                var ops = DrawTrans(SortingCriteria.CommonTransparent);
+                Assert.Equal(3, ops.Count);
+                Assert.Equal(4.5f, ops[0].Model.m03, 3);
+                Assert.Equal(0f, ops[1].Model.m03, 3);
+                Assert.Equal(-4.5f, ops[2].Model.m03, 3);
+            }
+
+            // 4. RendererPriority control: lower priority draws first even when closer.
+            rA.rendererPriority = 30;
+            rB.rendererPriority = -10;
+            rC.rendererPriority = 5;
+            var priOps = DrawTrans(SortingCriteria.RendererPriority | SortingCriteria.RenderQueue);
+            Assert.Equal(3, priOps.Count);
+            Assert.Equal(0f, priOps[0].Model.m03, 3);    // B (-10)
+            Assert.Equal(-4.5f, priOps[1].Model.m03, 3); // C (5)
+            Assert.Equal(4.5f, priOps[2].Model.m03, 3);  // A (30)
+        }
+
+        [Fact]
+        public void VisiblePassSortingGroupNestedSortAtRootDisabledAndLayerRange()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = false;
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("SgQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestSg\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "SgMat", renderQueue = 3000 });
+
+            // Group A (order 20) contains child A1 (order 1) and nested group N (order -5, sortAtRoot = false) containing N1.
+            // Group B (order 10) contains child B1 (order 99).
+            var goGroupA = Track(new GameObject("GroupA"));
+            goGroupA.transform.position = new Vector3(0f, 0f, 0f);
+            var sgA = goGroupA.AddComponent<SortingGroup>();
+            sgA.sortingOrder = 20;
+
+            var rA1 = MakeMeshRenderer("A1", new Vector3(1f, 0f, 0f), mesh, mat);
+            rA1.transform.SetParent(goGroupA.transform, false);
+            rA1.sortingOrder = 1;
+
+            var goNested = Track(new GameObject("Nested"));
+            goNested.transform.SetParent(goGroupA.transform, false);
+            var sgNested = goNested.AddComponent<SortingGroup>();
+            sgNested.sortingOrder = -5;
+            sgNested.sortAtRoot = false;
+
+            var rN1 = MakeMeshRenderer("N1", new Vector3(2f, 0f, 0f), mesh, mat);
+            rN1.transform.SetParent(goNested.transform, false);
+
+            var goGroupB = Track(new GameObject("GroupB"));
+            goGroupB.transform.position = new Vector3(0f, 0f, 0f);
+            var sgB = goGroupB.AddComponent<SortingGroup>();
+            sgB.sortingOrder = 10;
+
+            var rB1 = MakeMeshRenderer("B1", new Vector3(3f, 0f, 0f), mesh, mat);
+            rB1.transform.SetParent(goGroupB.transform, false);
+            rB1.sortingOrder = 99;
+
+            List<(ulong Material, Matrix4x4 Model)> DrawWithRange(SortingLayerRange layerRange)
+            {
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                {
+                    criteria = SortingCriteria.CommonTransparent,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.transparent)
+                {
+                    sortingLayerRange = layerRange,
+                };
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                GfxStream.Flush();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                var ops = ReadDrawOps(GfxStream.Recorded);
+                FrameBuilder.EndFrameShadowSlotCache();
+                return ops;
+            }
+
+            // Nested sortAtRoot == false: Group B (order 10) -> Group A (order 20: Nested -5 before A1 +1) => B1 (3), N1 (2), A1 (1)
+            for (int frame = 0; frame < 2; frame++)
+            {
+                var ops = DrawWithRange(SortingLayerRange.all);
+                Assert.Equal(3, ops.Count);
+                Assert.Equal(3f, ops[0].Model.m03, 3);
+                Assert.Equal(2f, ops[1].Model.m03, 3);
+                Assert.Equal(1f, ops[2].Model.m03, 3);
+            }
+
+            // Control: flip sgNested.sortAtRoot = true -> Nested (-5) escapes Group A and sorts BEFORE Group B (10)!
+            // Order becomes: N1 (2), B1 (3), A1 (1)
+            sgNested.sortAtRoot = true;
+            var rootOps = DrawWithRange(SortingLayerRange.all);
+            Assert.Equal(3, rootOps.Count);
+            Assert.Equal(2f, rootOps[0].Model.m03, 3);
+            Assert.Equal(3f, rootOps[1].Model.m03, 3);
+            Assert.Equal(1f, rootOps[2].Model.m03, 3);
+
+            // Control: disabling sgB lets rB1 (own order 99) sort AFTER Group A (order 20): N1 (2), A1 (1), B1 (3)
+            sgB.enabled = false;
+            var disOps = DrawWithRange(SortingLayerRange.all);
+            Assert.Equal(3, disOps.Count);
+            Assert.Equal(2f, disOps[0].Model.m03, 3);
+            Assert.Equal(1f, disOps[1].Model.m03, 3);
+            Assert.Equal(3f, disOps[2].Model.m03, 3);
+        }
+
+        [Fact]
+        public void VisiblePassPerObjectDataEmitsLightsAndLightmapsNatively()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = false;
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("PodQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestPod\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "PodMat", renderQueue = 2000 });
+
+            // Two renderers: rNear is inside point light range (0,0,0), rFar is outside (6,0,0) and well inside frustum.
+            var rNear = MakeMeshRenderer("NearLit", new Vector3(0f, 0f, 0f), mesh, mat);
+            var rFar = MakeMeshRenderer("FarUnlit", new Vector3(6f, 0f, 0f), mesh, mat);
+
+            var lightGo = Track(new GameObject("PointLight"));
+            lightGo.transform.position = new Vector3(0f, 0f, -1f);
+            var point = lightGo.AddComponent<Light>();
+            point.type = LightType.Point;
+            point.range = 5f;
+            point.intensity = 2f;
+
+            var lmTex = Track(new Texture2D(4, 4));
+            var prevLightmaps = LightmapSettings.lightmaps;
+            try
+            {
+                LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = lmTex } };
+                rNear.lightmapIndex = 0;
+                rNear.lightmapScaleOffset = new Vector4(0.5f, 0.5f, 0.25f, 0.75f);
+
+                for (int frame = 0; frame < 2; frame++)
+                {
+                    var ctx = new ScriptableRenderContext();
+                    Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                    var culling = ctx.Cull(ref cullParams);
+                    var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                    {
+                        criteria = SortingCriteria.CommonOpaque,
+                    })
+                    {
+                        enableInstancing = false,
+                        perObjectData = PerObjectData.LightData | PerObjectData.LightIndices | PerObjectData.Lightmaps,
+                    };
+                    var filtering = new FilteringSettings(RenderQueueRange.opaque);
+                    var rlp = new RendererListParams(culling, drawing, filtering);
+                    var rl = ctx.CreateRendererList(ref rlp);
+                    var cb = new CommandBuffer();
+                    cb.DrawRendererList(rl);
+                    GfxStream.Flush();
+                    ctx.ExecuteCommandBuffer(cb);
+                    ctx.Submit();
+                    cb.Dispose();
+                    var bytes = GfxStream.Recorded;
+                    var ops = ReadDrawOps(bytes);
+                    Assert.Equal(2, ops.Count);
+
+                    // Verify native draw table emitted LIGHTMAP_ON + unity_LightData + unity_LightmapST directly into GfxStream.
+                    Assert.True(GfxStream.TryGetInternedPropertyId(Shader.PropertyToID("unity_LightData")) != 0);
+                    Assert.True(GfxStream.TryGetInternedPropertyId(Shader.PropertyToID("unity_LightmapST")) != 0);
+                    FrameBuilder.EndFrameShadowSlotCache();
+                }
+            }
+            finally
+            {
+                LightmapSettings.lightmaps = prevLightmaps;
+                Assert.NotNull(rFar);
+            }
+        }
+
+        [Fact]
+        public void BuiltinForwardNativePassEmitsOpaqueTransparentAndForwardAddLights()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            FrameBuilder.EnsureRegistered();
+            GraphicsSettings.defaultRenderPipeline = null;
+
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            var prevPixelLights = QualitySettings.pixelLightCount;
+            try
+            {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = name => JsonSerializer.Serialize(new
+                {
+                    shader = name,
+                    found = true,
+                    tags = new Dictionary<string, string>(),
+                    passes = new[]
+                    {
+                        new { name = "BASE", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardBase" } },
+                        new { name = "ADD", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardAdd" } },
+                    },
+                });
+                QualitySettings.pixelLightCount = 4;
+
+                var cam = MakeCamera();
+                cam.enabled = false;
+                cam.allowHDR = false;
+                cam.allowMSAA = false;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                var target = Track(new RenderTexture(16, 16, 16));
+                cam.targetTexture = target;
+
+                var mesh = MakeQuadMesh("BuiltinQuad");
+                var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestBuiltinNative\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } Pass { Tags { \"LightMode\"=\"ForwardAdd\" } } } }"));
+                var opqMat = Track(new Material(shader) { name = "OpqMat", renderQueue = 2000 });
+                var trnMat = Track(new Material(shader) { name = "TrnMat", renderQueue = 3000 });
+
+                // Opaque near (z=-2) before far (z=2); Transparent far (z=3) before near (z=-3).
+                MakeMeshRenderer("OpqFar", new Vector3(1f, 0f, 2f), mesh, opqMat);
+                MakeMeshRenderer("OpqNear", new Vector3(-1f, 0f, -2f), mesh, opqMat);
+                MakeMeshRenderer("TrnNear", new Vector3(-2f, 0f, -3f), mesh, trnMat);
+                MakeMeshRenderer("TrnFar", new Vector3(2f, 0f, 3f), mesh, trnMat);
+
+                var pointGo = Track(new GameObject("BuiltinPoint"));
+                pointGo.transform.position = new Vector3(-1f, 0f, -2f);
+                var point = pointGo.AddComponent<Light>();
+                point.type = LightType.Point;
+                point.range = 10f;
+                point.intensity = 1.5f;
+
+                for (int frame = 0; frame < 2; frame++)
+                {
+                    GfxStream.Flush();
+                    cam.Render();
+                    var ops = ReadDrawOps(GfxStream.Recorded);
+                    // 4 ForwardBase draws + 4 ForwardAdd draws (point light covers all 4 quads) = 8 draws.
+                    Assert.Equal(8, ops.Count);
+                    // Opaque front-to-back: OpqNear (-1) + its ForwardAdd (-1), then OpqFar (1) + its ForwardAdd (1).
+                    Assert.Equal(-1f, ops[0].Model.m03, 3);
+                    Assert.Equal(-1f, ops[1].Model.m03, 3);
+                    Assert.Equal(1f, ops[2].Model.m03, 3);
+                    Assert.Equal(1f, ops[3].Model.m03, 3);
+                    // Transparent back-to-front: TrnFar (2) + its ForwardAdd (2), then TrnNear (-2) + its ForwardAdd (-2).
+                    Assert.Equal(2f, ops[4].Model.m03, 3);
+                    Assert.Equal(2f, ops[5].Model.m03, 3);
+                    Assert.Equal(-2f, ops[6].Model.m03, 3);
+                    Assert.Equal(-2f, ops[7].Model.m03, 3);
+                    FrameBuilder.EndFrameShadowSlotCache();
+                }
+            }
+            finally
+            {
+                QualitySettings.pixelLightCount = prevPixelLights;
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+            }
+        }
+
+        [Fact]
+        public void SteadyStateTransparentWithSortingGroupAndPerObjectLightsZeroManagedAllocations()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = false;
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("ZeroAllocTransQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestZeroAllocTrans\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "ZeroAllocTransMat", renderQueue = 3000 });
+
+            var sgGo = Track(new GameObject("ZeroAllocSg"));
+            var sg = sgGo.AddComponent<SortingGroup>();
+            sg.sortingOrder = 5;
+            for (int i = 0; i < 8; i++)
+            {
+                var mr = MakeMeshRenderer($"T{i}", new Vector3(i * 0.5f, 0f, i * 0.25f), mesh, mat);
+                mr.transform.SetParent(sgGo.transform, false);
+            }
+
+            var lightGo = Track(new GameObject("ZeroAllocPoint"));
+            lightGo.transform.position = new Vector3(1f, 0f, -1f);
+            var point = lightGo.AddComponent<Light>();
+            point.type = LightType.Point;
+            point.range = 10f;
+
+            var ctx = new ScriptableRenderContext();
+            var cb = new CommandBuffer();
+            Assert.True(cam.TryGetCullingParameters(out var cullParams));
+            var culling = ctx.Cull(ref cullParams);
+            var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+            {
+                criteria = SortingCriteria.CommonTransparent,
+            })
+            {
+                enableInstancing = false,
+                perObjectData = PerObjectData.LightData | PerObjectData.LightIndices,
+            };
+            var filtering = new FilteringSettings(RenderQueueRange.transparent);
+            var rlp = new RendererListParams(culling, drawing, filtering);
+            var rl = ctx.CreateRendererList(ref rlp);
+
+            // Warm up steady state.
+            for (int w = 0; w < 3; w++)
+            {
+                cb.Clear();
+                cb.DrawRendererList(rl);
+                GfxStream.Flush();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                FrameBuilder.EndFrameShadowSlotCache();
+            }
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            cb.Clear();
+            cb.DrawRendererList(rl);
+            GfxStream.Flush();
+            ctx.ExecuteCommandBuffer(cb);
+            ctx.Submit();
+            long after = GC.GetAllocatedBytesForCurrentThread();
+            cb.Dispose();
+
+            Assert.Equal(0L, after - before);
         }
     }
 }
