@@ -9223,6 +9223,12 @@
       "type": "UnityEngine.Resources"
     },
     {
+      "category": "class",
+      "module": "UnityEngine.CoreModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEngine.ResourcesAPI"
+    },
+    {
       "category": "component",
       "module": "UnityEngine.PhysicsModule",
       "status": "candidate",

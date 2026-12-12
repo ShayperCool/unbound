@@ -18716,4 +18716,5 @@
 {"key":"UnityEditor.iOS.Xcode.PlistElementReal/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.iOS.Xcode.PlistElementString/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.iOS.Xcode.ProjectCapabilityManager/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEngine.ResourcesAPI/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"complete","status":"value","value":"1"}

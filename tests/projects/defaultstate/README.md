@@ -1,5 +1,10 @@
 # Default state of implemented API types
 
+The `UnityEngine.ResourcesAPI` slice adds 1 excluded `@factory` row (`no-public-parameterless-constructor`)
+and 1 inventory entry for newly hand-written `UnityEngine.ResourcesAPI`, appended before the completion
+row from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for byte; every
+earlier row and inventory entry is unchanged.
+
 The `UnityEditor.iOS.Xcode` slice adds 20 rows and 13 inventory entries for newly hand-written
 `PBXProjectExtensions` (`static`), `PBXCapabilityType`, `PBXProject`, `PlistDocument`,
 `PlistElement`, `PlistElementArray`, `PlistElementBoolean`, `PlistElementDate`,
