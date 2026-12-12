@@ -328,7 +328,7 @@ namespace Unbound.Runtime
             m_ManagedReferences = null;
             m_Callbacks.Clear();
             m_Script = target.GetType().Name;
-            try { ReadFields(target, target.GetType(), body, 0, modLayers: body.Get(PrefabLinks.ModificationLayers)?.Get("fields")); }
+            try { ReadFields(target, target.GetType(), body, 0, modLayers: ModificationLayerFields(body)); }
             finally { m_Script = null; }
             if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
             foreach (var callback in m_Callbacks)
@@ -337,6 +337,9 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e); }
             }
         }
+
+        static YNode ModificationLayerFields(YNode body) =>
+            body.Get(PrefabLinks.ModificationLayers)?.Get("fields");
 
         /// <summary>
         /// The node of a member: its own name's, else a former name's ([FormerlySerializedAs]).
@@ -648,7 +651,7 @@ namespace Unbound.Runtime
                         return;
                 }
             }
-            Fields(type, body, body.Get(PrefabLinks.ModificationLayers), 0);
+            Fields(type, body, ModificationLayerFields(body), 0);
         }
 
         /// <summary>The script object being read (its class name) and its top-level field, for the

@@ -676,7 +676,7 @@ fn resize_modification_layer(body: &mut Value, property: &str, m: &Value) {
     else {
         return;
     };
-    if path::get(fields, array_path).is_some() {
+    if path::get(fields, array_path).is_some_and(|v| v.as_seq().is_some()) {
         path::set(fields, property, size_val);
     }
 }

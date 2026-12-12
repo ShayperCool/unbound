@@ -211,7 +211,7 @@ fn set_inner(root: &mut Value, path: &str, value: Value, create_seqs: bool) -> b
                 let Some(size) = size_value else {
                     return false;
                 };
-                if let Some(ops) = hex_ops_mut(node) {
+                if !create_seqs && let Some(ops) = hex_ops_mut(node) {
                     let mut op = Map::default();
                     op.0.push(("size".into(), Value::Scalar(size.to_string())));
                     ops.push(Value::Map(op));
@@ -242,7 +242,10 @@ fn set_inner(root: &mut Value, path: &str, value: Value, create_seqs: bool) -> b
                 node = &mut map.0[idx].1;
             }
             Step::Index(index) => {
-                if last && let Some(ops) = hex_ops_mut(node) {
+                if !create_seqs
+                    && last
+                    && let Some(ops) = hex_ops_mut(node)
+                {
                     let mut op = Map::default();
                     op.0.push(("index".into(), Value::Scalar(index.to_string())));
                     op.0.push(("value".into(), value));

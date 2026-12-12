@@ -283,6 +283,28 @@ namespace UnityEngine.Tests
             Assert.Same(former1, host.entries[1].target);
         }
 
+        /// <summary>ScanScriptObject (used by field-coverage scans) reads m_UnboundModificationLayers.fields
+        /// consistently with ReadScriptObject so newer-layer former-name overrides are covered.</summary>
+        [Fact]
+        public void ScanScriptObjectUsesNestedModificationLayerFields()
+        {
+            ulong layer1Pos0 = (1UL << 32) | 0UL;
+            var body = TestYaml.DocumentBody(
+                $"MonoBehaviour:\n"
+                + $"  pair:\n    a: 1\n    b: 2\n"
+                + $"  oldPair:\n    b: 5\n"
+                + $"  {PrefabLinks.ModificationLayers}:\n"
+                + $"    layer: 1\n"
+                + $"    fields:\n"
+                + $"      oldPair:\n        b: {layer1Pos0}\n");
+            FieldCoverage.Track(body);
+            new YamlReader(null).ScanScriptObject(typeof(Asset), body);
+            var paths = new System.Collections.Generic.List<string>();
+            FieldCoverage.Leaves(body, "", paths);
+            Assert.Contains("pair.a", paths);
+            Assert.Contains("oldPair.b", paths);
+        }
+
         sealed class MapResolver : IReferenceResolver
         {
             readonly (long Id, Object Obj)[] m_Entries;
