@@ -1,0 +1,352 @@
+use super::*;
+
+/// A uniform block whose second member lies 44 bytes after the first ends: the padding needs a
+/// `vec4` array type the module does not have yet, which naga appends after the block's
+/// struct; the types must be put back in dependency order before the module validates.
+#[test]
+fn padding_with_new_types_keeps_the_types_in_dependency_order() {
+    let mut module = naga::front::wgsl::parse_str(
+        "struct U { a: f32, b: vec4<f32> }
+         @group(0) @binding(0) var<uniform> u: U;
+         @fragment fn main() -> @location(0) vec4<f32> { return u.b * u.a; }",
+    )
+    .unwrap();
+    let (block, members, _) = module
+        .types
+        .iter()
+        .find_map(|(h, t)| match &t.inner {
+            TypeInner::Struct { members, span } => Some((h, members.clone(), *span)),
+            _ => None,
+        })
+        .unwrap();
+    let mut members = members;
+    members[1].offset = 48;
+    module.types.replace(
+        block,
+        Type {
+            name: Some("U".into()),
+            inner: TypeInner::Struct { members, span: 64 },
+        },
+    );
+    pad_member_gaps(&mut module).unwrap();
+    let padded = module.types.iter().find_map(|(h, t)| match t.inner {
+        TypeInner::Array { .. } => Some(h),
+        _ => None,
+    });
+    assert!(
+        padded.unwrap().index() > block.index(),
+        "the padding type comes after the block"
+    );
+    assert!(to_wgsl(&module).is_err());
+    order_types(&mut module);
+    let wgsl = to_wgsl(&module).unwrap();
+    assert!(wgsl.contains("array<vec4<f32>, 2>"), "{wgsl}");
+    // A module already in order is left as it is.
+    let before = format!("{:?}", module.types);
+    order_types(&mut module);
+    assert_eq!(before, format!("{:?}", module.types));
+}
+
+fn fragment_spirv(source: &str) -> Vec<u32> {
+    let compiler = shaderc::Compiler::new().unwrap();
+    let mut o = shaderc::CompileOptions::new().unwrap();
+    o.set_source_language(shaderc::SourceLanguage::HLSL);
+    compiler
+        .compile_into_spirv(source, shaderc::ShaderKind::Fragment, "t", "frag", Some(&o))
+        .unwrap()
+        .as_binary()
+        .to_vec()
+}
+
+#[test]
+fn integer_coordinate_vectors_are_declared_once_for_arrayed_images_only() {
+    let count = |words: &[u32], size: u32| {
+        let mut n = 0;
+        let mut at = 5;
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            if words[at] & 0xffff == 23 && words[at + 3] == size {
+                n += 1;
+            }
+            at += len;
+        }
+        n
+    };
+    // The layer of a 2D array from scalars only, by a signed and an unsigned coordinate.
+    let arrays = fragment_spirv(
+        "Texture2DArray<int4> A; int L; uint U;\n\
+         float4 frag() : SV_Target { return float4(A.Load(int4(1, 2, L, 0)) + A.Load(uint4(1, 2, U, 0))); }",
+    );
+    let declared = image_coordinate_vectors(&arrays).unwrap();
+    assert!(declared.len() > arrays.len());
+    // Declared once: a second pass adds nothing.
+    assert_eq!(image_coordinate_vectors(&declared).unwrap(), declared);
+    assert_eq!(count(&declared, 2), count(&arrays, 2) + 2);
+    parse(&arrays, ClipSpace::Renderer).unwrap();
+    // A cube array samples with float coordinates: unchanged.
+    let cube = fragment_spirv(
+        "TextureCubeArray C; SamplerState s; int L;\n\
+         float4 frag() : SV_Target { return C.SampleLevel(s, float4(1, 0, 0, L), 0); }",
+    );
+    assert_eq!(image_coordinate_vectors(&cube).unwrap(), cube);
+    // Without an arrayed image the module is unchanged.
+    let plain = fragment_spirv(
+        "Texture2D<int4> T; int L;\nfloat4 frag() : SV_Target { return float4(T.Load(int3(1, L, 0))); }",
+    );
+    assert_eq!(image_coordinate_vectors(&plain).unwrap(), plain);
+}
+
+fn layout(blocks: &[(&str, u32)]) -> BlockLayout {
+    binding_layout(
+        blocks
+            .iter()
+            .map(|(n, s)| (n.to_string(), *s, is_per_draw_block(n, &[], None)))
+            .collect(),
+    )
+}
+
+#[test]
+fn unread_per_draw_member_in_global_cbuffer_does_not_block_shared_split() {
+    // $Global declares glstate_matrix_transpose_modelview0 (like URP's UnityInput.hlsl)
+    // without reading it, alongside >1 KB of globals. It must move to the shared binding (1),
+    // while UnityPerDraw stays in binding 0.
+    let unread_src = r#"
+        cbuffer UnityPerDraw { float4x4 unity_ObjectToWorld; };
+        float4x4 glstate_matrix_transpose_modelview0;
+        float4 _Globals[70];
+        float4 frag() : SV_Target { return unity_ObjectToWorld[0] + _Globals[0]; }
+    "#;
+    let unread_mod = parse(&fragment_spirv(unread_src), ClipSpace::Renderer).unwrap();
+    let read_set = read_uniform_names(&[&unread_mod]);
+    assert!(read_set.contains("unity_ObjectToWorld"));
+    assert!(read_set.contains("_Globals"));
+    assert!(
+        !read_set.contains("glstate_matrix_transpose_modelview0"),
+        "unread global member must not be marked read"
+    );
+    let l_unread = block_layout(&[&unread_mod], Some(&read_set));
+    assert_eq!(l_unread.bindings.len(), 2, "{:?}", l_unread.bindings);
+    assert_eq!(l_unread.binding("UnityPerDraw"), Some(0));
+    assert_eq!(l_unread.binding("$Global"), Some(1));
+
+    // Control: when glstate_matrix_transpose_modelview0 IS actually read, $Global stays in
+    // per-draw binding 0.
+    let read_src = r#"
+        cbuffer UnityPerDraw { float4x4 unity_ObjectToWorld; };
+        float4x4 glstate_matrix_transpose_modelview0;
+        float4 _Globals[70];
+        float4 frag() : SV_Target { return unity_ObjectToWorld[0] + glstate_matrix_transpose_modelview0[0] + _Globals[0]; }
+    "#;
+    let read_mod = parse(&fragment_spirv(read_src), ClipSpace::Renderer).unwrap();
+    let read_set2 = read_uniform_names(&[&read_mod]);
+    assert!(read_set2.contains("glstate_matrix_transpose_modelview0"));
+    let l_read = block_layout(&[&read_mod], Some(&read_set2));
+    assert_eq!(l_read.bindings.len(), 1, "{:?}", l_read.bindings);
+    assert_eq!(l_read.binding("$Global"), Some(0));
+}
+
+#[test]
+fn shared_globals_split_from_per_draw_within_budget() {
+    // GL Forward+ layout: per-draw+material in binding 0, shared globals in binding 1,
+    // large standalone tables in bindings 2 and 3.
+    let gl = layout(&[
+        ("UnityPerDraw", 720),
+        ("$Global", 2192),
+        ("LightShadows", 528),
+        ("AdditionalLights", 3072),
+        ("urp_ReflectionProbeBuffer", 5120),
+        ("UnityPerMaterial", 224),
+        ("urp_ZBinBuffer", 16384),
+        ("urp_TileBuffer", 16384),
+    ]);
+    assert_eq!(gl.bindings.len(), 4);
+    assert_eq!(gl.binding("UnityPerDraw"), Some(0));
+    assert_eq!(gl.binding("UnityPerMaterial"), Some(0));
+    assert_eq!(gl.binding("$Global"), Some(1));
+    assert_eq!(gl.binding("LightShadows"), Some(1));
+    assert_eq!(gl.binding("AdditionalLights"), Some(1));
+    assert_eq!(gl.binding("urp_ReflectionProbeBuffer"), Some(1));
+    assert_eq!(gl.binding("urp_ZBinBuffer"), Some(2));
+    assert_eq!(gl.binding("urp_TileBuffer"), Some(3));
+    assert_eq!(gl.bindings[0].size, 944);
+
+    // Vulkan Forward+ layout: AdditionalLights is >= 16 KB so it gets its own binding too
+    // (total 5 <= MAX_SPLIT_BINDINGS).
+    let vk = layout(&[
+        ("UnityPerDraw", 720),
+        ("$Global", 2176),
+        ("LightShadows", 528),
+        ("urp_ReflectionProbeBuffer", 10240),
+        ("UnityPerMaterial", 208),
+        ("urp_ZBinBuffer", 16384),
+        ("urp_TileBuffer", 65536),
+        ("AdditionalLights", 24576),
+    ]);
+    assert_eq!(vk.bindings.len(), 5);
+    assert_eq!(vk.binding("UnityPerDraw"), Some(0));
+    assert_eq!(vk.binding("UnityPerMaterial"), Some(0));
+    assert_eq!(vk.binding("$Global"), Some(1));
+    assert_eq!(vk.binding("LightShadows"), Some(1));
+    assert_eq!(vk.binding("urp_ReflectionProbeBuffer"), Some(1));
+    assert_eq!(vk.binding("urp_ZBinBuffer"), Some(2));
+    assert_eq!(vk.binding("urp_TileBuffer"), Some(3));
+    assert_eq!(vk.binding("AdditionalLights"), Some(4));
+
+    // Tiny shared blocks (< SHARED_SPLIT_MIN_BYTES) stay in binding 0.
+    let tiny = layout(&[("UnityPerDraw", 720), ("$Global", 256)]);
+    assert_eq!(tiny.bindings.len(), 1);
+}
+
+#[test]
+fn cbuffers_that_fit_one_binding_keep_the_single_block_layout() {
+    let l = layout(&[("A", 68), ("B", 20), ("C", 4)]);
+    assert_eq!(
+        l.bases,
+        vec![("A".into(), 0), ("B".into(), 80), ("C".into(), 112)]
+    );
+    assert_eq!(
+        l.bindings,
+        vec![crate::UniformBinding {
+            offset: 0,
+            size: 128
+        }]
+    );
+    assert_eq!(l.size, 128);
+}
+
+#[test]
+fn large_cbuffers_get_aligned_standalone_bindings_within_budget() {
+    let l = layout(&[
+        ("UnityPerDraw", 800),
+        ("urp_TileBuffer", 65536),
+        ("urp_ZBinBuffer", 16384),
+        ("AdditionalLights", 24576),
+        ("UnityPerMaterial", 20),
+    ]);
+    let binding = |name: &str| l.binding(name).unwrap();
+    assert_eq!(binding("UnityPerDraw"), 0);
+    assert_eq!(binding("UnityPerMaterial"), 0);
+    assert_eq!(binding("urp_TileBuffer"), 1);
+    assert_eq!(binding("urp_ZBinBuffer"), 2);
+    assert_eq!(binding("AdditionalLights"), 3);
+    assert_eq!(l.bindings.len(), 4);
+    assert_eq!(l.bindings[0].offset, 0);
+    assert_eq!(l.bindings[0].size, 832);
+    assert_eq!(l.bindings[1].offset, 1024);
+    assert_eq!(l.bindings[1].size, 65536);
+    assert_eq!(l.bindings[2].offset, 1024 + 65536);
+    assert_eq!(l.bindings[2].size, 16384);
+    assert_eq!(l.bindings[3].offset, 1024 + 65536 + 16384);
+    assert_eq!(l.bindings[3].size, 24576);
+    assert_eq!(l.size, l.bindings[3].offset + l.bindings[3].size);
+
+    // Even when all cbuffers would fit one 64 KB binding (e.g. GL Forward+ with 16 KB
+    // tile/z-bin tables), isolating large cbuffers keeps per-draw data compact.
+    let gl = layout(&[
+        ("UnityPerDraw", 720),
+        ("urp_ZBinBuffer", 16384),
+        ("urp_TileBuffer", 16384),
+        ("UnityPerMaterial", 160),
+    ]);
+    assert_eq!(gl.bindings.len(), 3);
+    assert_eq!(gl.binding("UnityPerDraw"), Some(0));
+    assert_eq!(gl.binding("UnityPerMaterial"), Some(0));
+    assert_eq!(gl.binding("urp_ZBinBuffer"), Some(1));
+    assert_eq!(gl.binding("urp_TileBuffer"), Some(2));
+
+    // Past MAX_SPLIT_BINDINGS, fall back to sequential 64 KB packing so binding counts stay
+    // within device limits.
+    let many = layout(&[
+        ("Small", 128),
+        ("L0", 16384),
+        ("L1", 16384),
+        ("L2", 16384),
+        ("L3", 16384),
+        ("L4", 16384),
+        ("L5", 16384),
+    ]);
+    assert!(many.bindings.len() <= 3, "{:?}", many.bindings);
+}
+
+/// A cbuffer larger than a binding holds is a binding of its own, which the renderer then
+/// refuses by name on a device that does not take it.
+#[test]
+fn an_oversized_cbuffer_is_a_binding_of_its_own() {
+    let l = layout(&[("Small", 16), ("$Global", 70000), ("After", 16)]);
+    assert_eq!(l.binding("Small"), Some(0));
+    assert_eq!(l.binding("After"), Some(0));
+    assert_eq!(l.binding("$Global"), Some(1));
+    assert_eq!(l.bindings[1].size, 70000);
+    assert_eq!(l.bindings[1].offset, 256);
+}
+
+#[test]
+fn read_uniform_names_matches_compacted_module() {
+    let wgsl = "
+        struct Globals {
+            used_a: vec4<f32>,
+            dead_b: vec4<f32>,
+            via_helper: vec4<f32>,
+        }
+        @group(0) @binding(0) var<uniform> g: Globals;
+        fn live_helper() -> vec4<f32> { return g.via_helper; }
+        fn dead_helper() -> vec4<f32> { return g.dead_b; }
+        @fragment fn main() -> @location(0) vec4<f32> {
+            return g.used_a + live_helper();
+        }
+    ";
+    let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+    let reads = read_uniform_names(&[&module]);
+    assert!(reads.contains("used_a"));
+    assert!(reads.contains("via_helper"));
+    assert!(!reads.contains("dead_b"));
+}
+
+#[test]
+fn read_uniform_names_traces_local_variable_init() {
+    let wgsl = "
+        struct Globals {
+            used_a: vec4<f32>,
+            via_init: vec4<f32>,
+            dead_b: vec4<f32>,
+        }
+        @group(0) @binding(0) var<uniform> g: Globals;
+        @fragment fn main() -> @location(0) vec4<f32> {
+            return g.used_a;
+        }
+    ";
+    let mut module = naga::front::wgsl::parse_str(wgsl).unwrap();
+    let global_handle = module.global_variables.iter().next().unwrap().0;
+    let vec4_ty = module
+        .types
+        .iter()
+        .find_map(|(h, ty)| matches!(ty.inner, TypeInner::Vector { .. }).then_some(h))
+        .unwrap();
+    let func = &mut module.entry_points[0].function;
+    let g_expr = func
+        .expressions
+        .append(Expression::GlobalVariable(global_handle), Span::UNDEFINED);
+    let field_ptr = func.expressions.append(
+        Expression::AccessIndex {
+            base: g_expr,
+            index: 1,
+        },
+        Span::UNDEFINED,
+    );
+    let load_expr = func
+        .expressions
+        .append(Expression::Load { pointer: field_ptr }, Span::UNDEFINED);
+    func.local_variables.append(
+        naga::LocalVariable {
+            name: Some("initialized_from_uniform".into()),
+            ty: vec4_ty,
+            init: Some(load_expr),
+        },
+        Span::UNDEFINED,
+    );
+
+    let reads = read_uniform_names(&[&module]);
+    assert!(reads.contains("used_a"));
+    assert!(reads.contains("via_init"));
+    assert!(!reads.contains("dead_b"));
+}
