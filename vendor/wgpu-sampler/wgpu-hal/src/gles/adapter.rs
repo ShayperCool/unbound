@@ -665,9 +665,13 @@ impl super::Adapter {
                 ),
         );
 
+        // Unbound: desktop OpenGL 4.5 core requires float texture and color target
+        // support (table 8.12), even without advertising ARB_color_buffer_float.
+        let core_float = full_ver.is_some_and(|v| v >= (4, 5));
         features.set(
             wgt::Features::FLOAT32_FILTERABLE,
-            extensions.contains("GL_ARB_color_buffer_float")
+            core_float
+                || extensions.contains("GL_ARB_color_buffer_float")
                 || extensions.contains("GL_EXT_color_buffer_float")
                 || extensions.contains("OES_texture_float_linear"),
         );
@@ -725,7 +729,8 @@ impl super::Adapter {
             super::PrivateCapabilities::GET_BUFFER_SUB_DATA,
             cfg!(any(webgl, Emscripten)) || full_ver.is_some(),
         );
-        let color_buffer_float = extensions.contains("GL_EXT_color_buffer_float")
+        let color_buffer_float = core_float
+            || extensions.contains("GL_EXT_color_buffer_float")
             || extensions.contains("GL_ARB_color_buffer_float")
             || extensions.contains("EXT_color_buffer_float");
         let color_buffer_half_float = extensions.contains("GL_EXT_color_buffer_half_float")

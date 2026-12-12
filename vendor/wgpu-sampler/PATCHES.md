@@ -25,6 +25,13 @@ An optional `--archive-dir` supplies previously downloaded archives. The script 
 read the Cargo registry or depend on machine-specific paths. No dependency version changes
 are required; Cargo's patch entries replace only these three packages.
 
+The final `gl-float-targets.patch` enables float color attachments and filtering on
+desktop OpenGL 4.5 core even when the optional extension string is absent. The
+[OpenGL 4.5 core specification](https://registry.khronos.org/OpenGL/specs/gl/glspec45.core.pdf)
+requires the float formats in table 8.12. OpenGL ES and WebGL keep their extension checks.
+The `desktop_float_attachment_retains_hdr_values_when_sampled` test renders and samples
+RGBA32F and RGBA16F on an EGL desktop device.
+
 ## APIs and ownership
 
 - `wgpu::Device::create_sampler_with_lod_bias(desc, bias)` returns an ordinary owned sampler.

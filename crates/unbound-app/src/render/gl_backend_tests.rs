@@ -1737,3 +1737,55 @@ fn conservative_raster_lights_subpixel_triangle_and_resets_state() {
         "conservative raster state must reset to off for subsequent pipelines"
     );
 }
+
+#[test]
+fn desktop_float_attachment_retains_hdr_values_when_sampled() {
+    let _gpu_lock = crate::render::gpu_test_lock();
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    for format in [
+        wgpu::TextureFormat::Rgba32Float,
+        wgpu::TextureFormat::Rgba16Float,
+    ] {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("desktop GL float color target"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        clear(
+            &mut encoder,
+            &view,
+            None,
+            wgpu::Color {
+                r: 4.,
+                g: 2.,
+                b: -2.,
+                a: 4.,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let fragment = "@fragment fn fs() -> @location(0) vec4<f32> {
+            let v = textureSample(t, s, vec2<f32>(0.5));
+            return vec4<f32>(v.r * 0.25, v.g * 0.5, v.b + 2.0, v.a * 0.25);
+        }";
+        let pixels = draw(&device, &queue, SAMPLED, fragment, sampled(&view, &sampler));
+        assert_eq!(pixels[5], [255, 255, 0, 255], "{format:?}");
+    }
+}

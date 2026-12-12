@@ -72,4 +72,6 @@ PATCHES.append('native-vulkan-cb-coalesce.patch')
 # Persistent DeviceShared Vulkan framebuffer cache (evicted in destroy_texture_view), O(touched) ResourceMetadata & trailing_zeros bitvec iteration, power-of-two dynamic offset alignment mask, and indexed-draw VertexLimits / ready_mask fast paths.
 PATCHES.append('native-vulkan-fb-and-validation-opt.patch')
 
+PATCHES.append('gl-float-targets.patch')
+
 if __name__ == '__main__': main()
