@@ -141,7 +141,10 @@ use std::ffi::c_void;
 /// stretched / horizontal / vertical / mesh particle geometry, and trail/ribbon mesh building.
 /// 119: `submit_commands_ex` accepting pre-scanned `(end_frames, flags)` hints so multithreaded
 /// render backends can decode binary command streams on the render thread off the main thread.
-pub const NATIVE_API_VERSION: u32 = 119;
+/// 120: direct binary FFI (`texture_decode_blocks`, `texture_compress_blocks`,
+/// `light_transport_integrate`, `light_transport_dering`, `call_binary`) replacing Base64-in-JSON
+/// transfers for block textures, baked GI, and CPU light transport.
+pub const NATIVE_API_VERSION: u32 = 120;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -519,6 +522,51 @@ pub struct NativeApi {
     /// executes rendering commands in order, offloading binary decoding to the render thread when
     /// safe.
     pub submit_commands_ex: extern "C" fn(*const u8, i64, i32, u32),
+    // Version 120: direct binary FFI for block textures, baked GI, and light transport.
+    /// (Unity TextureFormat, width, height, flags: bit 0 floats / bit 1 eac16, blocks, len, out):
+    /// decodes one compressed texture level directly from binary blocks; returns 0 with decoded
+    /// bytes in `*out`, else 1 with UTF-8 error message in `*out`.
+    pub texture_decode_blocks:
+        extern "C" fn(i32, u32, u32, u32, *const u8, i64, *mut NativeBuffer) -> i32,
+    /// (Unity TextureFormat, width, height, flags: bit 0 highQuality / bit 1 import / bit 2 srgb,
+    /// quality: <0 none else 0..=100, rgba, len, out): block-compresses one RGBA8 level directly;
+    /// returns 0 with compressed blocks in `*out`, else 1 with UTF-8 error message in `*out`.
+    pub texture_compress_blocks:
+        extern "C" fn(i32, u32, u32, u32, i32, *const u8, i64, *mut NativeBuffer) -> i32,
+    /// (world_id, kind: 0 direct / 1 indirect / 2 validity / 3 occlusion, positions bytes, len,
+    /// optional light indices bytes, len (<0 if absent), sample_count, max_bounces, pushoff,
+    /// ignore_environment, max_lights_per_probe, out): runs CPU probe integration directly on
+    /// binary buffers; returns 0 with raw float bytes in `*out`, else 1 with error in `*out`.
+    pub light_transport_integrate: extern "C" fn(
+        u64,
+        i32,
+        *const u8,
+        i64,
+        *const u8,
+        i64,
+        u32,
+        u32,
+        f32,
+        i32,
+        i32,
+        *mut NativeBuffer,
+    ) -> i32,
+    /// (SH f32 bytes, len, out): derings SphericalHarmonicsL2 probes in place on binary buffers;
+    /// returns 0 with raw float bytes in `*out`, else 1 with error in `*out`.
+    pub light_transport_dering: extern "C" fn(*const u8, i64, *mut NativeBuffer) -> i32,
+    /// (method, len, request JSON, len, input blob, len, out JSON, out blob): control call with
+    /// JSON metadata plus sidecar binary input/output blobs; returns 0 on success, else 1 with
+    /// error message in `*out_json`.
+    pub call_binary: extern "C" fn(
+        *const u8,
+        i32,
+        *const u8,
+        i32,
+        *const u8,
+        i64,
+        *mut NativeBuffer,
+        *mut NativeBuffer,
+    ) -> i32,
 }
 
 pub fn api() -> NativeApi {
@@ -610,6 +658,11 @@ pub fn api() -> NativeApi {
         wait_async_readback,
         cancel_async_readback,
         submit_commands_ex,
+        texture_decode_blocks,
+        texture_compress_blocks,
+        light_transport_integrate,
+        light_transport_dering,
+        call_binary,
     }
 }
 
@@ -1409,6 +1462,228 @@ extern "C" fn call(
             };
             if !out.is_null() {
                 unsafe { *out = NativeBuffer::from_vec(body.into_bytes()) };
+            }
+            status
+        }
+    )
+}
+
+unsafe fn bytes_slice<'a>(data: *const u8, length: i64, what: &str) -> anyhow::Result<&'a [u8]> {
+    anyhow::ensure!(length >= 0, "{what}: negative length {length}");
+    let len = usize::try_from(length)
+        .ok()
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| anyhow::anyhow!("{what}: length {length} exceeds addressable memory"))?;
+    if len == 0 {
+        return Ok(&[]);
+    }
+    anyhow::ensure!(!data.is_null(), "{what}: null data pointer for {len} bytes");
+    Ok(unsafe { std::slice::from_raw_parts(data, len) })
+}
+
+fn write_binary_result(
+    name: &'static str,
+    out: *mut NativeBuffer,
+    f: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+) -> i32 {
+    ffi_guard!(
+        name,
+        {
+            if !out.is_null() {
+                unsafe { *out = NativeBuffer::empty() };
+            }
+            1
+        },
+        {
+            let (status, bytes) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                Ok(Ok(bytes)) => (0, bytes),
+                Ok(Err(error)) => (1, format!("{error:#}").into_bytes()),
+                Err(payload) => {
+                    log_ffi_panic(name, payload.as_ref());
+                    (
+                        1,
+                        format!(
+                            "native `{name}` panicked: {}",
+                            panic_payload_message(payload.as_ref())
+                        )
+                        .into_bytes(),
+                    )
+                }
+            };
+            if !out.is_null() {
+                unsafe {
+                    *out = if bytes.is_empty() {
+                        NativeBuffer::empty()
+                    } else {
+                        NativeBuffer::from_vec(bytes)
+                    };
+                }
+            }
+            status
+        }
+    )
+}
+
+extern "C" fn texture_decode_blocks(
+    format: i32,
+    width: u32,
+    height: u32,
+    flags: u32,
+    data: *const u8,
+    length: i64,
+    out: *mut NativeBuffer,
+) -> i32 {
+    write_binary_result("texture_decode_blocks", out, || {
+        let blocks = unsafe { bytes_slice(data, length, "texture_decode_blocks") }?;
+        let floats = (flags & 1) != 0;
+        let eac16 = (flags & 2) != 0;
+        state::decode_texture_blocks(format, width, height, floats, eac16, blocks)
+    })
+}
+
+extern "C" fn texture_compress_blocks(
+    format: i32,
+    width: u32,
+    height: u32,
+    flags: u32,
+    quality: i32,
+    data: *const u8,
+    length: i64,
+    out: *mut NativeBuffer,
+) -> i32 {
+    write_binary_result("texture_compress_blocks", out, || {
+        let rgba = unsafe { bytes_slice(data, length, "texture_compress_blocks") }?;
+        let high_quality = (flags & 1) != 0;
+        let import = (flags & 2) != 0;
+        let srgb = (flags & 4) != 0;
+        let quality = (quality >= 0).then_some(quality);
+        state::compress_texture_blocks(
+            format,
+            width,
+            height,
+            high_quality,
+            import,
+            quality,
+            srgb,
+            rgba,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn light_transport_integrate(
+    world_id: u64,
+    kind: i32,
+    positions: *const u8,
+    positions_len: i64,
+    indices: *const u8,
+    indices_len: i64,
+    sample_count: u32,
+    max_bounces: u32,
+    pushoff: f32,
+    ignore_environment: i32,
+    max_lights_per_probe: i32,
+    out: *mut NativeBuffer,
+) -> i32 {
+    write_binary_result("light_transport_integrate", out, || {
+        let kind = match kind {
+            0 => "direct",
+            1 => "indirect",
+            2 => "validity",
+            3 => "occlusion",
+            other => anyhow::bail!("unknown light transport integration kind code {other}"),
+        };
+        let pos_bytes = unsafe { bytes_slice(positions, positions_len, "probe positions") }?;
+        let idx_bytes = if indices_len < 0 {
+            None
+        } else {
+            Some(unsafe { bytes_slice(indices, indices_len, "per-probe light indices") }?)
+        };
+        let max_lights = usize::try_from(max_lights_per_probe)
+            .map_err(|_| anyhow::anyhow!("negative maxLightsPerProbe {max_lights_per_probe}"))?;
+        crate::light_transport::integrate_binary(
+            world_id,
+            kind,
+            pos_bytes,
+            idx_bytes,
+            sample_count,
+            max_bounces,
+            pushoff,
+            ignore_environment != 0,
+            max_lights,
+        )
+    })
+}
+
+extern "C" fn light_transport_dering(sh: *const u8, sh_len: i64, out: *mut NativeBuffer) -> i32 {
+    write_binary_result("light_transport_dering", out, || {
+        let sh_bytes = unsafe { bytes_slice(sh, sh_len, "SH coefficients") }?;
+        crate::light_transport::dering_binary(sh_bytes)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn call_binary(
+    method: *const u8,
+    method_length: i32,
+    request: *const u8,
+    request_length: i32,
+    blob: *const u8,
+    blob_length: i64,
+    out_json: *mut NativeBuffer,
+    out_blob: *mut NativeBuffer,
+) -> i32 {
+    ffi_guard!(
+        "call_binary",
+        {
+            if !out_json.is_null() {
+                unsafe { *out_json = NativeBuffer::empty() };
+            }
+            if !out_blob.is_null() {
+                unsafe { *out_blob = NativeBuffer::empty() };
+            }
+            1
+        },
+        {
+            let method = unsafe { text(method, method_length) };
+            let request = unsafe { text(request, request_length) };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let blob = unsafe { bytes_slice(blob, blob_length, "call_binary blob") }?;
+                state::dispatch_binary(method, request, blob)
+            }));
+            let (status, json_bytes, blob_bytes) = match result {
+                Ok(Ok((json, out))) => (0, json.into_bytes(), out),
+                Ok(Err(error)) => (1, format!("{error:#}").into_bytes(), Vec::new()),
+                Err(payload) => {
+                    log_ffi_panic("call_binary", payload.as_ref());
+                    (
+                        1,
+                        format!(
+                            "native `{method}` panicked: {}",
+                            panic_payload_message(payload.as_ref())
+                        )
+                        .into_bytes(),
+                        Vec::new(),
+                    )
+                }
+            };
+            if !out_json.is_null() {
+                unsafe {
+                    *out_json = if json_bytes.is_empty() {
+                        NativeBuffer::empty()
+                    } else {
+                        NativeBuffer::from_vec(json_bytes)
+                    };
+                }
+            }
+            if !out_blob.is_null() {
+                unsafe {
+                    *out_blob = if blob_bytes.is_empty() {
+                        NativeBuffer::empty()
+                    } else {
+                        NativeBuffer::from_vec(blob_bytes)
+                    };
+                }
             }
             status
         }
@@ -2641,5 +2916,97 @@ mod generated {
         let msg = b"trigger";
         super::log(3, msg.as_ptr(), msg.len() as i32);
         super::set_log_sink(None);
+    }
+
+    #[test]
+    fn binary_ffi_texture_blocks_and_call_binary_round_trip() {
+        // 1. Compress then decode a 4x4 DXT1 block directly via binary FFI.
+        let rgba: Vec<u8> = (0..16)
+            .flat_map(|i| [(i * 16) as u8, 128u8, (255 - i * 16) as u8, 255u8])
+            .collect();
+        let mut comp_buf = super::NativeBuffer::empty();
+        let rc = super::texture_compress_blocks(
+            10, // Unity TextureFormat.DXT1
+            4,
+            4,
+            0,
+            -1,
+            rgba.as_ptr(),
+            rgba.len() as i64,
+            &mut comp_buf,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(comp_buf.length, 8);
+        let compressed =
+            unsafe { std::slice::from_raw_parts(comp_buf.data, comp_buf.length as usize) }.to_vec();
+        super::free_buffer(comp_buf);
+
+        let mut dec_buf = super::NativeBuffer::empty();
+        let rc = super::texture_decode_blocks(
+            10,
+            4,
+            4,
+            0,
+            compressed.as_ptr(),
+            compressed.len() as i64,
+            &mut dec_buf,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(dec_buf.length, 64);
+        super::free_buffer(dec_buf);
+
+        // Negative length or null pointer with positive length returns error without UB.
+        let mut err_buf = super::NativeBuffer::empty();
+        assert_ne!(
+            super::texture_decode_blocks(10, 4, 4, 0, std::ptr::null(), 8, &mut err_buf),
+            0
+        );
+        super::free_buffer(err_buf);
+        let mut err_buf2 = super::NativeBuffer::empty();
+        assert_ne!(
+            super::texture_compress_blocks(10, 4, 4, 0, -1, rgba.as_ptr(), -1, &mut err_buf2),
+            0
+        );
+        super::free_buffer(err_buf2);
+
+        // 2. call_binary round-trip on baked-gi-default-reflection.
+        let face_bytes: Vec<u8> = [0.25f32; 6 * 3]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let method = b"baked-gi-default-reflection";
+        let req = format!(
+            r#"{{"size":1,"faces":{{"offset":0,"len":{}}}}}"#,
+            face_bytes.len()
+        );
+        let mut out_json = super::NativeBuffer::empty();
+        let mut out_blob = super::NativeBuffer::empty();
+        let rc = super::call_binary(
+            method.as_ptr(),
+            method.len() as i32,
+            req.as_ptr(),
+            req.len() as i32,
+            face_bytes.as_ptr(),
+            face_bytes.len() as i64,
+            &mut out_json,
+            &mut out_blob,
+        );
+        assert_eq!(rc, 0);
+        assert!(out_json.length > 0);
+        assert_eq!(out_blob.length, 6 * 8); // 6 faces * 1x1 * 4 halfs * 2 bytes
+        super::free_buffer(out_json);
+        super::free_buffer(out_blob);
+
+        // 3. light_transport_dering direct binary round-trip.
+        let sh_bytes: Vec<u8> = [1.0f32; 27]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut der_buf = super::NativeBuffer::empty();
+        let rc =
+            super::light_transport_dering(sh_bytes.as_ptr(), sh_bytes.len() as i64, &mut der_buf);
+        assert_eq!(rc, 0);
+        assert_eq!(der_buf.length, (27 * 4) as i64);
+        super::free_buffer(der_buf);
     }
 }

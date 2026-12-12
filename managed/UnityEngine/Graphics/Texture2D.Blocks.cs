@@ -253,15 +253,11 @@ namespace UnityEngine
             int rw = Math.Max(w, 4), rh = Math.Max(h, 4);
             int at = 0;
             for (int m = 0; m < mip; m++) at += SourceLevelSize(m);
-            var json = Native.Call("texture-decode-blocks", JsonSerializer.Serialize(new
-            {
-                format = (int)BlockFormats.Uncrunched(m_SourceFormat.Value),
-                width = bw,
-                height = bh,
-                data = Convert.ToBase64String(blocks, at, SourceLevelSize(mip)),
-            }));
-            using var doc = JsonDocument.Parse(json);
-            var rgba = Convert.FromBase64String(doc.RootElement.GetProperty("rgba").GetString());
+            var rgba = Native.DecodeBlockTexture(
+                (int)BlockFormats.Uncrunched(m_SourceFormat.Value),
+                bw,
+                bh,
+                new ReadOnlySpan<byte>(blocks, at, SourceLevelSize(mip)));
             var padded = new T[rw * rh];
             for (int y = 0; y < rh; y++)
                 for (int x = 0; x < rw; x++)
@@ -345,16 +341,7 @@ namespace UnityEngine
                     rgba[i * 4 + 2] = cell.b;
                     rgba[i * 4 + 3] = cell.a;
                 }
-                var json = Native.Call("texture-compress-blocks", JsonSerializer.Serialize(new
-                {
-                    format = (int)target,
-                    width = w,
-                    height = h,
-                    highQuality,
-                    data = Convert.ToBase64String(rgba),
-                }));
-                using var doc = JsonDocument.Parse(json);
-                var level = Convert.FromBase64String(doc.RootElement.GetProperty("blocks").GetString());
+                var level = Native.CompressBlockTexture((int)target, w, h, rgba, highQuality: highQuality);
                 level.CopyTo(blocks, at);
                 at += level.Length;
             }
@@ -484,17 +471,8 @@ namespace UnityEngine
                         rgba[i * 4 + 2] = cell.b;
                         rgba[i * 4 + 3] = cell.a;
                     }
-                    var json = Native.Call("texture-compress-blocks", JsonSerializer.Serialize(new
-                    {
-                        format = (int)targetFormat,
-                        width = w,
-                        height = h,
-                        quality = clampedQuality,
-                        srgb = !m_Linear,
-                        data = Convert.ToBase64String(rgba),
-                    }));
-                    using var doc = JsonDocument.Parse(json);
-                    var level = Convert.FromBase64String(doc.RootElement.GetProperty("blocks").GetString());
+                    var level = Native.CompressBlockTexture((int)targetFormat, w, h, rgba,
+                        quality: clampedQuality, srgb: !m_Linear);
                     level.CopyTo(blocks, at);
                     at += level.Length;
                 }
@@ -918,17 +896,7 @@ namespace Unbound.Runtime
         {
             if (IsPvrtc(format))
                 Unbound.Runtime.Stubs.Ignored("PVRTC decoding", "approximates the Editor's: at 4 bits a texel blue may differ by a few steps, at 2 bits most texels differ (tests/projects/nativegfx array.decode.PVRTC_*)");
-            var json = Native.Call("texture-decode-blocks", JsonSerializer.Serialize(new
-            {
-                format = (int)format,
-                width,
-                height,
-                data = Convert.ToBase64String(blocks),
-                floats,
-                eac16,
-            }));
-            using var doc = JsonDocument.Parse(json);
-            return Convert.FromBase64String(doc.RootElement.GetProperty("rgba").GetString());
+            return Native.DecodeBlockTexture((int)format, width, height, blocks, floats: floats, eac16: eac16);
         }
 
         /// <summary>What the renderer is given for `images` mip chains of blocks one after the

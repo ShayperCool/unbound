@@ -1285,6 +1285,148 @@ struct ResourcesRequest {
     folder: bool,
 }
 
+pub(crate) fn decode_texture_blocks(
+    format: i32,
+    width: u32,
+    height: u32,
+    floats: bool,
+    eac16: bool,
+    blocks: &[u8],
+) -> Result<Vec<u8>> {
+    // Signed EAC and PVRTC, which only layered textures keep as blocks: RGBA8, or signed
+    // EAC's snorm channels (with `eac16`) for the renderer.
+    if unbound_assets::texture::layered::is_layered_block_format(format) {
+        use unbound_assets::texture::layered;
+        return if eac16 {
+            layered::decode_signed_eac_gpu(format, blocks, width, height)
+        } else {
+            layered::decode_rgba(format, blocks, width, height)
+        };
+    }
+    let block_format = unbound_assets::texture::BlockFormat::from_unity_format(format)
+        .with_context(|| format!("texture format {format} is not a block format"))?;
+    let rgba = if eac16 {
+        anyhow::ensure!(
+            block_format.is_eac(),
+            "normalized channel decoding requires unsigned EAC blocks"
+        );
+        let measured = STATE.get().is_some_and(|s| {
+            s.texture_importer
+                .read_or_recover()
+                .project
+                .encoders
+                .measured_runtime_encoder
+        });
+        decode_eac_norm_rgba_f32(block_format, blocks, width, height, measured)
+    } else if floats {
+        let floats = if block_format == unbound_assets::texture::BlockFormat::Bc6h {
+            unbound_assets::texture::decode_bc6h_f32(blocks, width, height)
+        } else {
+            anyhow::ensure!(
+                block_format.is_astc_hdr(),
+                "float decoding requires BC6H or ASTC HDR blocks"
+            );
+            unbound_assets::texture::decode_blocks_f32(blocks, width, height, block_format)
+        };
+        floats.into_iter().flat_map(f32::to_le_bytes).collect()
+    } else {
+        unbound_assets::texture::decode_blocks(block_format, blocks, width, height)
+    };
+    Ok(rgba)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_texture_blocks(
+    format: i32,
+    width: u32,
+    height: u32,
+    high_quality: bool,
+    import: bool,
+    quality: Option<i32>,
+    srgb: bool,
+    rgba: &[u8],
+) -> Result<Vec<u8>> {
+    let block_format = unbound_assets::texture::BlockFormat::from_unity_format(format)
+        .filter(|f| *f != unbound_assets::texture::BlockFormat::Bc6h && !f.is_astc_hdr())
+        .with_context(|| format!("texture format {format} is not an 8-bit block format"))?;
+    let needed = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .context("texture-compress-blocks: image dimensions overflow")?;
+    anyhow::ensure!(
+        rgba.len() >= needed,
+        "texture-compress-blocks: {} bytes for a {}x{} level",
+        rgba.len(),
+        width,
+        height
+    );
+    let (measured, bc7_compressor) = STATE.get().map_or((false, 0), |s| {
+        let imp = s.texture_importer.read_or_recover();
+        (
+            imp.project.encoders.measured_runtime_encoder,
+            imp.project.bc7_compressor,
+        )
+    });
+    let blocks = if let Some(quality) = quality {
+        unbound_assets::texture::compress_editor_level(
+            block_format,
+            rgba,
+            width,
+            height,
+            quality,
+            srgb,
+            bc7_compressor,
+            measured,
+        )
+    } else if measured && !import {
+        unbound_assets::texture::compress_runtime_level(
+            block_format,
+            rgba,
+            width,
+            height,
+            high_quality,
+        )
+    } else {
+        unbound_assets::texture::compress_level(block_format, rgba, width, height)
+    };
+    Ok(blocks)
+}
+
+pub(crate) fn dispatch_binary(
+    method: &str,
+    request: &str,
+    blob: &[u8],
+) -> Result<(String, Vec<u8>)> {
+    match method {
+        "baked-gi-bake" => {
+            let r: crate::baked_gi::BakeRequest = serde_json::from_str(request)?;
+            let (json, out_blob) = crate::baked_gi::bake_request_binary(r, blob)?;
+            Ok((json.to_string(), out_blob))
+        }
+        "baked-gi-reflection-image" => {
+            let r: crate::baked_gi::DefaultReflectionRequest = serde_json::from_str(request)?;
+            let (json, out_blob) = crate::baked_gi::reflection_image_binary(r, blob)?;
+            Ok((json.to_string(), out_blob))
+        }
+        "baked-gi-default-reflection" => {
+            let r: crate::baked_gi::DefaultReflectionRequest = serde_json::from_str(request)?;
+            let (json, out_blob) = crate::baked_gi::default_reflection_binary(r, blob)?;
+            Ok((json.to_string(), out_blob))
+        }
+        "baked-gi-lighting-data" => {
+            let r: crate::baked_gi::LightingDataRequest = serde_json::from_str(request)?;
+            let (json, out_blob) = crate::baked_gi::lighting_data_file_binary(r)?;
+            Ok((json.to_string(), out_blob))
+        }
+        "light-transport-populate" => {
+            let r: crate::light_transport::PopulateRequest = serde_json::from_str(request)?;
+            let json = crate::light_transport::populate_binary(r, blob)?;
+            Ok((json.to_string(), Vec::new()))
+        }
+        other => anyhow::bail!("unknown binary method `{other}`"),
+    }
+}
+
 pub fn dispatch(method: &str, request: &str) -> Result<String> {
     let s = state();
     match method {
@@ -2166,47 +2308,9 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 eac16: bool,
             }
             let r: Request = serde_json::from_str(request)?;
-            // Signed EAC and PVRTC, which only layered textures keep as blocks: RGBA8, or signed
-            // EAC's snorm channels (with `eac16`) for the renderer.
-            if unbound_assets::texture::layered::is_layered_block_format(r.format) {
-                use unbound_assets::texture::layered;
-                let blocks = crate::fonts::decode_base64(&r.data).context("data is not base64")?;
-                let rgba = if r.eac16 {
-                    layered::decode_signed_eac_gpu(r.format, &blocks, r.width, r.height)?
-                } else {
-                    layered::decode_rgba(r.format, &blocks, r.width, r.height)?
-                };
-                return Ok(json!({ "rgba": crate::models::base64(&rgba) }).to_string());
-            }
-            let format = unbound_assets::texture::BlockFormat::from_unity_format(r.format)
-                .with_context(|| format!("texture format {} is not a block format", r.format))?;
             let blocks = crate::fonts::decode_base64(&r.data).context("data is not base64")?;
-            let rgba = if r.eac16 {
-                anyhow::ensure!(
-                    format.is_eac(),
-                    "normalized channel decoding requires unsigned EAC blocks"
-                );
-                let measured = s
-                    .texture_importer
-                    .read_or_recover()
-                    .project
-                    .encoders
-                    .measured_runtime_encoder;
-                decode_eac_norm_rgba_f32(format, &blocks, r.width, r.height, measured)
-            } else if r.floats {
-                let floats = if format == unbound_assets::texture::BlockFormat::Bc6h {
-                    unbound_assets::texture::decode_bc6h_f32(&blocks, r.width, r.height)
-                } else {
-                    anyhow::ensure!(
-                        format.is_astc_hdr(),
-                        "float decoding requires BC6H or ASTC HDR blocks"
-                    );
-                    unbound_assets::texture::decode_blocks_f32(&blocks, r.width, r.height, format)
-                };
-                floats.into_iter().flat_map(f32::to_le_bytes).collect()
-            } else {
-                unbound_assets::texture::decode_blocks(format, &blocks, r.width, r.height)
-            };
+            let rgba =
+                decode_texture_blocks(r.format, r.width, r.height, r.floats, r.eac16, &blocks)?;
             Ok(json!({ "rgba": crate::models::base64(&rgba) }).to_string())
         }
         "texture-compress-blocks" => {
@@ -2230,48 +2334,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 srgb: bool,
             }
             let r: Request = serde_json::from_str(request)?;
-            let format = unbound_assets::texture::BlockFormat::from_unity_format(r.format)
-                .filter(|f| *f != unbound_assets::texture::BlockFormat::Bc6h && !f.is_astc_hdr())
-                .with_context(|| {
-                    format!("texture format {} is not an 8-bit block format", r.format)
-                })?;
             let rgba = crate::fonts::decode_base64(&r.data).context("data is not base64")?;
-            anyhow::ensure!(
-                rgba.len() >= r.width as usize * r.height as usize * 4,
-                "texture-compress-blocks: {} bytes for a {}x{} level",
-                rgba.len(),
+            let blocks = compress_texture_blocks(
+                r.format,
                 r.width,
-                r.height
-            );
-            let (measured, bc7_compressor) = {
-                let imp = s.texture_importer.read_or_recover();
-                (
-                    imp.project.encoders.measured_runtime_encoder,
-                    imp.project.bc7_compressor,
-                )
-            };
-            let blocks = if let Some(quality) = r.quality {
-                unbound_assets::texture::compress_editor_level(
-                    format,
-                    &rgba,
-                    r.width,
-                    r.height,
-                    quality,
-                    r.srgb,
-                    bc7_compressor,
-                    measured,
-                )
-            } else if measured && !r.import {
-                unbound_assets::texture::compress_runtime_level(
-                    format,
-                    &rgba,
-                    r.width,
-                    r.height,
-                    r.high_quality,
-                )
-            } else {
-                unbound_assets::texture::compress_level(format, &rgba, r.width, r.height)
-            };
+                r.height,
+                r.high_quality,
+                r.import,
+                r.quality,
+                r.srgb,
+                &rgba,
+            )?;
             Ok(json!({ "blocks": crate::models::base64(&blocks) }).to_string())
         }
         "texture-layers" => {

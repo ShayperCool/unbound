@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 119;
+        internal const uint CurrentVersion = 120;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -317,5 +317,35 @@ namespace Unbound.Runtime
         /// safe.
         /// </summary>
         internal delegate* unmanaged<byte*, long, int, uint, void> SubmitCommandsEx;
+        /// <summary>
+        /// (Unity TextureFormat, width, height, flags: bit 0 floats / bit 1 eac16, blocks, len, out):
+        /// decodes one compressed texture level directly from binary blocks; returns 0 with decoded
+        /// bytes in `*out`, else 1 with UTF-8 error message in `*out`.
+        /// </summary>
+        internal delegate* unmanaged<int, uint, uint, uint, byte*, long, NativeBuffer*, int> TextureDecodeBlocks;
+        /// <summary>
+        /// (Unity TextureFormat, width, height, flags: bit 0 highQuality / bit 1 import / bit 2 srgb,
+        /// quality: &lt;0 none else 0..=100, rgba, len, out): block-compresses one RGBA8 level directly;
+        /// returns 0 with compressed blocks in `*out`, else 1 with UTF-8 error message in `*out`.
+        /// </summary>
+        internal delegate* unmanaged<int, uint, uint, uint, int, byte*, long, NativeBuffer*, int> TextureCompressBlocks;
+        /// <summary>
+        /// (world_id, kind: 0 direct / 1 indirect / 2 validity / 3 occlusion, positions bytes, len,
+        /// optional light indices bytes, len (&lt;0 if absent), sample_count, max_bounces, pushoff,
+        /// ignore_environment, max_lights_per_probe, out): runs CPU probe integration directly on
+        /// binary buffers; returns 0 with raw float bytes in `*out`, else 1 with error in `*out`.
+        /// </summary>
+        internal delegate* unmanaged<ulong, int, byte*, long, byte*, long, uint, uint, float, int, int, NativeBuffer*, int> LightTransportIntegrate;
+        /// <summary>
+        /// (SH f32 bytes, len, out): derings SphericalHarmonicsL2 probes in place on binary buffers;
+        /// returns 0 with raw float bytes in `*out`, else 1 with error in `*out`.
+        /// </summary>
+        internal delegate* unmanaged<byte*, long, NativeBuffer*, int> LightTransportDering;
+        /// <summary>
+        /// (method, len, request JSON, len, input blob, len, out JSON, out blob): control call with
+        /// JSON metadata plus sidecar binary input/output blobs; returns 0 on success, else 1 with
+        /// error message in `*out_json`.
+        /// </summary>
+        internal delegate* unmanaged<byte*, int, byte*, int, byte*, long, NativeBuffer*, NativeBuffer*, int> CallBinary;
     }
 }

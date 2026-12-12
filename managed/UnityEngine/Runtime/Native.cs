@@ -1,6 +1,8 @@
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using UnityEngine;
 
 namespace Unbound.Runtime
@@ -162,6 +164,235 @@ namespace Unbound.Runtime
             finally
             {
                 Free(response);
+            }
+        }
+
+        /// <summary>Packs binary byte slices for <see cref="Native.CallBinary"/> without Base64
+        /// encoding, or falls back to Base64 strings when <see cref="UseBinary"/> is false (for
+        /// mock-only unit tests).</summary>
+        internal sealed class BinaryBlobWriter
+        {
+            readonly MemoryStream m_Stream;
+            internal bool UseBinary { get; }
+
+            internal BinaryBlobWriter(bool useBinary)
+            {
+                UseBinary = useBinary;
+                m_Stream = useBinary ? new MemoryStream() : null;
+            }
+
+            internal object AddBytes(ReadOnlySpan<byte> bytes)
+            {
+                if (!UseBinary) return Convert.ToBase64String(bytes);
+                int offset = checked((int)m_Stream.Length);
+                if (!bytes.IsEmpty) m_Stream.Write(bytes);
+                return new { offset, len = bytes.Length };
+            }
+
+            internal object AddValues<T>(T[] values) where T : unmanaged =>
+                AddBytes(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(values ?? Array.Empty<T>())));
+
+            internal ReadOnlySpan<byte> AsSpan()
+            {
+                if (m_Stream == null || m_Stream.Length == 0) return ReadOnlySpan<byte>.Empty;
+                if (m_Stream.TryGetBuffer(out var segment))
+                    return new ReadOnlySpan<byte>(segment.Array, segment.Offset, segment.Count);
+                return m_Stream.ToArray();
+            }
+
+            internal byte[] ToArray() => m_Stream?.ToArray() ?? Array.Empty<byte>();
+        }
+
+        internal static bool HasCallBinary => s_Ready && CallOverride == null && s_Api.CallBinary != null;
+
+        /// <summary>Reads a binary slice descriptor (<c>{ offset, len }</c>) from
+        /// <paramref name="blob"/>, or decodes a legacy Base64 string when a JSON-only caller
+        /// produced <paramref name="element"/>.</summary>
+        internal static byte[] ReadBlobSlice(JsonElement element, byte[] blob)
+        {
+            if (element.ValueKind == JsonValueKind.String)
+                return Convert.FromBase64String(element.GetString());
+            int offset = element.GetProperty("offset").GetInt32();
+            int len = element.GetProperty("len").GetInt32();
+            if (len == 0) return Array.Empty<byte>();
+            if (blob == null || offset < 0 || len < 0 || (long)offset + len > blob.Length)
+                throw new InvalidOperationException($"binary blob slice {offset}..{(long)offset + len} out of range (blob length {blob?.Length ?? 0})");
+            if (offset == 0 && len == blob.Length) return blob;
+            var result = new byte[len];
+            Buffer.BlockCopy(blob, offset, result, 0, len);
+            return result;
+        }
+
+        static byte[] CopyAndFreeBinaryResult(string name, int status, NativeBuffer buffer)
+        {
+            try
+            {
+                if (status != 0)
+                {
+                    var msg = buffer.Length == 0 ? "" : Encoding.UTF8.GetString(buffer.Data, (int)buffer.Length);
+                    throw new InvalidOperationException($"native `{name}` failed: {msg}");
+                }
+                if (buffer.Length <= 0 || buffer.Data == null) return Array.Empty<byte>();
+                return new ReadOnlySpan<byte>(buffer.Data, checked((int)buffer.Length)).ToArray();
+            }
+            finally
+            {
+                Free(buffer);
+            }
+        }
+
+        /// <summary>Decodes one level of block-compressed texture bytes via direct binary FFI
+        /// (falling back to legacy JSON <see cref="Call"/> only when a mock lacks the binary pointer).</summary>
+        internal static byte[] DecodeBlockTexture(int format, int width, int height, ReadOnlySpan<byte> blocks, bool floats = false, bool eac16 = false)
+        {
+            var fn = CallOverride == null ? s_Api.TextureDecodeBlocks : null;
+            if (s_Ready && fn != null)
+            {
+                uint flags = (floats ? 1u : 0u) | (eac16 ? 2u : 0u);
+                NativeBuffer outBuf = default;
+                int status;
+                fixed (byte* p = blocks)
+                    status = fn(format, (uint)width, (uint)height, flags, p, blocks.Length, &outBuf);
+                return CopyAndFreeBinaryResult("texture-decode-blocks", status, outBuf);
+            }
+            var json = Call("texture-decode-blocks", JsonSerializer.Serialize(new
+            {
+                format,
+                width,
+                height,
+                data = Convert.ToBase64String(blocks),
+                floats,
+                eac16,
+            }));
+            using var doc = JsonDocument.Parse(json);
+            return Convert.FromBase64String(doc.RootElement.GetProperty("rgba").GetString());
+        }
+
+        /// <summary>Compresses one RGBA8 level to block-compressed bytes via direct binary FFI
+        /// (falling back to legacy JSON <see cref="Call"/> only when a mock lacks the binary pointer).</summary>
+        internal static byte[] CompressBlockTexture(int format, int width, int height, ReadOnlySpan<byte> rgba,
+            bool highQuality = false, bool import = false, int? quality = null, bool srgb = false)
+        {
+            var fn = CallOverride == null ? s_Api.TextureCompressBlocks : null;
+            if (s_Ready && fn != null)
+            {
+                uint flags = (highQuality ? 1u : 0u) | (import ? 2u : 0u) | (srgb ? 4u : 0u);
+                NativeBuffer outBuf = default;
+                int status;
+                fixed (byte* p = rgba)
+                    status = fn(format, (uint)width, (uint)height, flags, quality ?? -1, p, rgba.Length, &outBuf);
+                return CopyAndFreeBinaryResult("texture-compress-blocks", status, outBuf);
+            }
+            var json = Call("texture-compress-blocks", JsonSerializer.Serialize(new
+            {
+                format,
+                width,
+                height,
+                highQuality,
+                import,
+                quality,
+                srgb,
+                data = Convert.ToBase64String(rgba),
+            }));
+            using var doc = JsonDocument.Parse(json);
+            return Convert.FromBase64String(doc.RootElement.GetProperty("blocks").GetString());
+        }
+
+        /// <summary>Runs CPU probe light transport integration directly on binary buffers.</summary>
+        internal static byte[] LightTransportIntegrate(ulong worldId, int kind, ReadOnlySpan<byte> positions,
+            ReadOnlySpan<byte> lightIndices, bool hasLightIndices, uint sampleCount, uint maxBounces,
+            float pushoff, bool ignoreEnvironment, int maxLightsPerProbe)
+        {
+            var fn = CallOverride == null ? s_Api.LightTransportIntegrate : null;
+            if (s_Ready && fn != null)
+            {
+                NativeBuffer outBuf = default;
+                int status;
+                fixed (byte* posPtr = positions)
+                fixed (byte* idxPtr = lightIndices)
+                    status = fn(worldId, kind, posPtr, positions.Length,
+                        hasLightIndices ? idxPtr : null, hasLightIndices ? lightIndices.Length : -1L,
+                        sampleCount, maxBounces, pushoff, ignoreEnvironment ? 1 : 0, maxLightsPerProbe, &outBuf);
+                return CopyAndFreeBinaryResult("light-transport-integrate", status, outBuf);
+            }
+            string kindName = kind switch
+            {
+                0 => "direct",
+                1 => "indirect",
+                2 => "validity",
+                3 => "occlusion",
+                _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+            };
+            string req = JsonSerializer.Serialize(new
+            {
+                worldId,
+                kind = kindName,
+                positions = Convert.ToBase64String(positions),
+                sampleCount,
+                maxBounces,
+                pushoff,
+                ignoreEnvironment,
+                maxLightsPerProbe,
+                perProbeLightIndices = hasLightIndices ? Convert.ToBase64String(lightIndices) : null,
+            });
+            string answer = Call("light-transport-integrate", req);
+            using var doc = JsonDocument.Parse(answer);
+            return Convert.FromBase64String(doc.RootElement.GetProperty("data").GetString());
+        }
+
+        /// <summary>Derings SphericalHarmonicsL2 probes directly on binary float buffers.</summary>
+        internal static byte[] LightTransportDering(ReadOnlySpan<byte> shBytes)
+        {
+            var fn = CallOverride == null ? s_Api.LightTransportDering : null;
+            if (s_Ready && fn != null)
+            {
+                NativeBuffer outBuf = default;
+                int status;
+                fixed (byte* p = shBytes)
+                    status = fn(p, shBytes.Length, &outBuf);
+                return CopyAndFreeBinaryResult("light-transport-dering", status, outBuf);
+            }
+            string req = JsonSerializer.Serialize(new { sh = Convert.ToBase64String(shBytes) });
+            string answer = Call("light-transport-dering", req);
+            using var doc = JsonDocument.Parse(answer);
+            return Convert.FromBase64String(doc.RootElement.GetProperty("data").GetString());
+        }
+
+        /// <summary>A control call with JSON metadata plus sidecar binary input and output blobs.</summary>
+        internal static string CallBinary(string method, string request, ReadOnlySpan<byte> blob, out byte[] outBlob)
+        {
+            var fn = CallOverride == null ? s_Api.CallBinary : null;
+            if (!s_Ready || fn == null)
+                throw new InvalidOperationException("the native side does not support binary calls");
+            long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try
+            {
+                var m = Encoding.UTF8.GetBytes(method);
+                var r = Encoding.UTF8.GetBytes(request ?? "");
+                NativeBuffer jsonBuf = default, blobBuf = default;
+                int status;
+                fixed (byte* mp = m)
+                fixed (byte* rp = r)
+                fixed (byte* bp = blob)
+                    status = fn(mp, m.Length, rp, r.Length, bp, blob.Length, &jsonBuf, &blobBuf);
+                try
+                {
+                    var text = jsonBuf.Length == 0 ? "" : Encoding.UTF8.GetString(jsonBuf.Data, checked((int)jsonBuf.Length));
+                    if (status != 0) throw new InvalidOperationException($"native `{method}` failed: {text}");
+                    outBlob = blobBuf.Length > 0 && blobBuf.Data != null
+                        ? new ReadOnlySpan<byte>(blobBuf.Data, checked((int)blobBuf.Length)).ToArray()
+                        : Array.Empty<byte>();
+                    return text;
+                }
+                finally
+                {
+                    Free(jsonBuf);
+                    Free(blobBuf);
+                }
+            }
+            finally
+            {
+                if (Trace.PerfOn) Trace.Perf("native " + method, started);
             }
         }
 

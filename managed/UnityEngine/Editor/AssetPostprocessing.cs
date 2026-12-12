@@ -777,15 +777,12 @@ namespace UnityEditor
                         rgba[4 * i + 2] = level[i].b;
                         rgba[4 * i + 3] = level[i].a;
                     }
-                    using var json = JsonDocument.Parse(Native.Call("texture-compress-blocks", JsonSerializer.Serialize(new
-                    {
-                        format = (int)texture.format,
-                        width = Math.Max(1, texture.width >> mip),
-                        height = Math.Max(1, texture.height >> mip),
-                        import = true,
-                        data = Convert.ToBase64String(rgba),
-                    })));
-                    blocks.AddRange(Convert.FromBase64String(json.RootElement.GetProperty("blocks").GetString()));
+                    blocks.AddRange(Native.CompressBlockTexture(
+                        (int)texture.format,
+                        Math.Max(1, texture.width >> mip),
+                        Math.Max(1, texture.height >> mip),
+                        rgba,
+                        import: true));
                 }
             }
             catch (Exception e)

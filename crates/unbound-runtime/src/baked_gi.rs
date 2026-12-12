@@ -8,6 +8,7 @@
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use serde_json::{Value as Json, json};
+use std::borrow::Cow;
 use std::path::Path;
 use unbound_gi::baked::composite;
 use unbound_gi::baked::direct::{self, MixedMode, Receiver};
@@ -222,24 +223,61 @@ fn default_ao_max_distance() -> f32 {
     1.0
 }
 
+/// Binary data field in a bake or light-transport request: either a byte range into the sidecar
+/// binary blob passed over FFI (`{ "offset": ..., "len": ... }`) or a legacy Base64 string.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum BlobField {
+    Slice { offset: usize, len: usize },
+    Base64(String),
+}
+
+impl BlobField {
+    pub(crate) fn resolve<'a>(&self, blob: &'a [u8], what: &str) -> Result<Cow<'a, [u8]>> {
+        match self {
+            Self::Slice { offset, len } => {
+                let end = offset
+                    .checked_add(*len)
+                    .with_context(|| format!("{what}: blob slice overflow ({offset} + {len})"))?;
+                let slice = blob.get(*offset..end).with_context(|| {
+                    format!(
+                        "{what}: blob slice {offset}..{end} out of range (blob len {})",
+                        blob.len()
+                    )
+                })?;
+                Ok(Cow::Borrowed(slice))
+            }
+            Self::Base64(text) => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .with_context(|| what.to_string())?;
+                Ok(Cow::Owned(bytes))
+            }
+        }
+    }
+}
+
 /// The sky of the bake: Environment Samples, whether directions are picked where it is bright
 /// (the Lighting Settings' environment importance sampling), and its six faces (+x, -x, +y,
 /// -y, +z, -z) of `side` texels a side, three 32-bit floats a texel, rows from the top of a
-/// face as a cube map has it, base64.
+/// face as a cube map has it (binary blob slice or legacy base64).
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EnvironmentData {
     pub(crate) samples: u32,
     pub(crate) importance_sampling: bool,
     pub(crate) side: usize,
-    pub(crate) faces: String,
+    pub(crate) faces: BlobField,
 }
 
 impl EnvironmentData {
+    #[allow(dead_code)]
     pub(crate) fn sky(&self) -> Result<Sky> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.faces)
-            .context("the sky's faces")?;
+        self.sky_with_blob(&[])
+    }
+
+    pub(crate) fn sky_with_blob(&self, blob: &[u8]) -> Result<Sky> {
+        let bytes = self.faces.resolve(blob, "the sky's faces")?;
         let texels = self.side.checked_mul(self.side).context("the sky's side")?;
         ensure!(
             self.side > 0 && Some(bytes.len()) == texels.checked_mul(6 * 12),
@@ -278,20 +316,27 @@ pub(crate) struct MaterialData {
     pub(crate) double_sided: Vec<bool>,
 }
 
-/// An image: rows from the bottom (the first row is the lowest lightmap coordinate), base64.
-/// Albedo is four bytes a texel (sRGB levels and coverage), emission four 32-bit floats.
+/// An image: rows from the bottom (the first row is the lowest lightmap coordinate), binary blob
+/// slice or legacy base64. Albedo is four bytes a texel (sRGB levels and coverage), emission four
+/// 32-bit floats.
 #[derive(serde::Deserialize)]
 pub(crate) struct ImageData {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    pub(crate) data: String,
+    pub(crate) data: BlobField,
 }
 
 impl ImageData {
-    fn bytes(&self, what: &str, renderer: &str, texel: usize) -> Result<Vec<u8>> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.data)
-            .with_context(|| format!("'{renderer}': its {what} image"))?;
+    fn bytes<'a>(
+        &self,
+        what: &str,
+        renderer: &str,
+        texel: usize,
+        blob: &'a [u8],
+    ) -> Result<Cow<'a, [u8]>> {
+        let bytes = self
+            .data
+            .resolve(blob, &format!("'{renderer}': its {what} image"))?;
         ensure!(
             self.width > 0 && self.height > 0 && bytes.len() == self.width * self.height * texel,
             "'{renderer}': its {what} image of {} x {} has {} bytes",
@@ -320,8 +365,13 @@ impl ImageData {
 
     /// An albedo image: each level's linear value ([`levels::albedo`]), and 1 or 0 for a texel
     /// that is drawn or not.
+    #[allow(dead_code)]
     pub(crate) fn albedo(&self, renderer: &str) -> Result<Texture> {
-        let bytes = self.bytes("albedo", renderer, 4)?;
+        self.albedo_with_blob(renderer, &[])
+    }
+
+    pub(crate) fn albedo_with_blob(&self, renderer: &str, blob: &[u8]) -> Result<Texture> {
+        let bytes = self.bytes("albedo", renderer, 4, blob)?;
         Ok(self.texture(
             bytes
                 .chunks_exact(4)
@@ -337,8 +387,13 @@ impl ImageData {
         ))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn emissive(&self, renderer: &str) -> Result<Texture> {
-        let bytes = self.bytes("emission", renderer, 16)?;
+        self.emissive_with_blob(renderer, &[])
+    }
+
+    pub(crate) fn emissive_with_blob(&self, renderer: &str, blob: &[u8]) -> Result<Texture> {
+        let bytes = self.bytes("emission", renderer, 16, blob)?;
         Ok(self.texture(
             bytes
                 .chunks_exact(16)
@@ -396,7 +451,7 @@ pub(crate) struct LightData {
 }
 
 /// A light's cookie: its alpha, one byte a texel, rows from the bottom, slice after slice (a
-/// cube cookie's six faces), base64.
+/// cube cookie's six faces), binary blob slice or legacy base64.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CookieData {
@@ -404,7 +459,7 @@ pub(crate) struct CookieData {
     height: usize,
     slices: usize,
     repeat: bool,
-    alpha: String,
+    alpha: BlobField,
     /// A directional light's Cookie Size.
     #[serde(default)]
     size: f32,
@@ -412,6 +467,10 @@ pub(crate) struct CookieData {
 
 impl LightData {
     pub(crate) fn light(&self) -> Result<Light> {
+        self.light_with_blob(&[])
+    }
+
+    pub(crate) fn light_with_blob(&self, blob: &[u8]) -> Result<Light> {
         let [x, y, z, w] = self.rotation;
         Ok(Light {
             kind: match self.kind {
@@ -468,9 +527,10 @@ impl LightData {
                 .cookie
                 .as_ref()
                 .map(|c| -> Result<std::sync::Arc<Cookie>> {
-                    let alpha = base64::engine::general_purpose::STANDARD
-                        .decode(&c.alpha)
-                        .with_context(|| format!("'{}': its cookie", self.name))?;
+                    let alpha = c
+                        .alpha
+                        .resolve(blob, &format!("'{}': its cookie", self.name))?
+                        .into_owned();
                     anyhow::ensure!(
                         c.width > 0
                             && c.height > 0
@@ -503,20 +563,20 @@ impl LightData {
     }
 }
 
-/// A mesh of the bake. Its arrays are little-endian values in base64, so that every float
-/// arrives as it is (also one that is not a number).
+/// A mesh of the bake. Its arrays are little-endian values (binary blob slices or legacy base64),
+/// so that every float arrives as it is (also one that is not a number).
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MeshData {
     /// Local positions, three floats each.
-    pub(crate) positions: String,
+    pub(crate) positions: BlobField,
     /// Three floats each; empty for a mesh without normals.
-    pub(crate) normals: String,
+    pub(crate) normals: BlobField,
     /// Two floats each; empty for a mesh without that channel.
-    pub(crate) uv: String,
-    pub(crate) uv2: String,
+    pub(crate) uv: BlobField,
+    pub(crate) uv2: BlobField,
     /// The triangles of each submesh, three 32-bit indices each.
-    pub(crate) submeshes: Vec<String>,
+    pub(crate) submeshes: Vec<BlobField>,
 }
 
 /// A renderer of the bake: its mesh, where it is and its lightmapping settings.
@@ -637,15 +697,12 @@ fn guid_words(text: &str) -> Result<[u32; 4]> {
     Ok(words)
 }
 
-/// Values of `N` four-byte numbers each from base64.
-pub(crate) fn values<T: Copy, const N: usize>(
-    text: &str,
+/// Values of `N` four-byte numbers each from raw little-endian bytes.
+pub(crate) fn values_from_bytes<T: Copy, const N: usize>(
+    bytes: &[u8],
     what: &str,
     read: fn([u8; 4]) -> T,
 ) -> Result<Vec<[T; N]>> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .with_context(|| format!("a mesh's {what}"))?;
     ensure!(
         bytes.len() % (4 * N) == 0,
         "a mesh's {what} of {} bytes",
@@ -659,6 +716,30 @@ pub(crate) fn values<T: Copy, const N: usize>(
         .collect())
 }
 
+/// Values of `N` four-byte numbers each from a [`BlobField`].
+pub(crate) fn values_from_blob<T: Copy, const N: usize>(
+    field: &BlobField,
+    blob: &[u8],
+    what: &str,
+    read: fn([u8; 4]) -> T,
+) -> Result<Vec<[T; N]>> {
+    let bytes = field.resolve(blob, &format!("a mesh's {what}"))?;
+    values_from_bytes(&bytes, what, read)
+}
+
+/// Values of `N` four-byte numbers each from base64.
+#[cfg(test)]
+pub(crate) fn values<T: Copy, const N: usize>(
+    text: &str,
+    what: &str,
+    read: fn([u8; 4]) -> T,
+) -> Result<Vec<[T; N]>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .with_context(|| format!("a mesh's {what}"))?;
+    values_from_bytes(&bytes, what, read)
+}
+
 /// A mesh as sent.
 pub(crate) struct SourceMesh {
     pub(crate) positions: Vec<[f32; 3]>,
@@ -669,16 +750,21 @@ pub(crate) struct SourceMesh {
 }
 
 impl SourceMesh {
+    #[allow(dead_code)]
     pub(crate) fn read(data: &MeshData) -> Result<SourceMesh> {
+        Self::read_with_blob(data, &[])
+    }
+
+    pub(crate) fn read_with_blob(data: &MeshData, blob: &[u8]) -> Result<SourceMesh> {
         Ok(SourceMesh {
-            positions: values(&data.positions, "positions", f32::from_le_bytes)?,
-            normals: values(&data.normals, "normals", f32::from_le_bytes)?,
-            uv: values(&data.uv, "UVs", f32::from_le_bytes)?,
-            uv2: values(&data.uv2, "lightmap UVs", f32::from_le_bytes)?,
+            positions: values_from_blob(&data.positions, blob, "positions", f32::from_le_bytes)?,
+            normals: values_from_blob(&data.normals, blob, "normals", f32::from_le_bytes)?,
+            uv: values_from_blob(&data.uv, blob, "UVs", f32::from_le_bytes)?,
+            uv2: values_from_blob(&data.uv2, blob, "lightmap UVs", f32::from_le_bytes)?,
             submeshes: data
                 .submeshes
                 .iter()
-                .map(|s| values(s, "triangles", u32::from_le_bytes))
+                .map(|s| values_from_blob(s, blob, "triangles", u32::from_le_bytes))
                 .collect::<Result<_>>()?,
         })
     }
@@ -711,17 +797,24 @@ impl SourceMesh {
 /// (the lightmap the bake makes of them, [`composite::composite`]: per texel red, green, blue
 /// and 1 where it holds light); and of a bake
 /// with a sky `sky.f32` and, where directions are picked by its brightness, `skyDirections.f32`.
+struct BakeImages {
+    images: Vec<Vec<u8>>,
+    directions: Vec<Vec<u8>>,
+    shadowmasks: Vec<Vec<u8>>,
+    ao_textures: Vec<Vec<u8>>,
+}
+
 struct Buffers<'a> {
     /// Where the texel buffers go; none when only the lightmaps' images are asked for.
     folder: Option<&'a Path>,
     lightmaps: Vec<Json>,
-    /// The lightmaps' images (EXR, base64), when asked for, and their directions' and
-    /// shadowmasks' (PNG, base64) and extracted ambient occlusion (EXR, base64) where the bake
+    /// The lightmaps' images (raw EXR bytes), when asked for, and their directions' and
+    /// shadowmasks' (raw PNG bytes) and extracted ambient occlusion (raw EXR bytes) where the bake
     /// makes them.
-    images: Option<Vec<String>>,
-    directions: Vec<String>,
-    shadowmasks: Vec<String>,
-    ao_textures: Vec<String>,
+    images: Option<Vec<Vec<u8>>>,
+    directions: Vec<Vec<u8>>,
+    shadowmasks: Vec<Vec<u8>>,
+    ao_textures: Vec<Vec<u8>>,
 }
 
 impl<'a> Buffers<'a> {
@@ -1037,10 +1130,7 @@ impl<'a> Buffers<'a> {
             );
         }
         if let Some(files) = &mut self.images {
-            files.push(
-                base64::engine::general_purpose::STANDARD
-                    .encode(lightmap_image(g.width, g.height, &lightmap)),
-            );
+            files.push(lightmap_image(g.width, g.height, &lightmap));
             let made = images::Buffers {
                 width: g.width,
                 height: g.height,
@@ -1051,11 +1141,11 @@ impl<'a> Buffers<'a> {
                 environment: bounced.map(|b| b.environment.as_slice()),
             };
             let png = |image: &[[f32; 4]]| {
-                base64::engine::general_purpose::STANDARD.encode(unbound_assets::png_writer::write(
+                unbound_assets::png_writer::write(
                     g.width,
                     g.height,
                     &images::to_rgba8(image, g.width, g.height),
-                ))
+                )
             };
             // The directions (stitched with all four values within [0, 1]) and the shadowmask
             // (red, green and blue, as high as they go, where the project stitches it).
@@ -1118,10 +1208,8 @@ impl<'a> Buffers<'a> {
                     seams::stitch(&mut image, g.width, g.height, pairs, *scale_offset, 3, 1.0);
                 }
                 images::finish_extracted_ao(&mut image, g.width, g.height);
-                self.ao_textures.push(
-                    base64::engine::general_purpose::STANDARD
-                        .encode(lightmap_image(g.width, g.height, &image)),
-                );
+                self.ao_textures
+                    .push(lightmap_image(g.width, g.height, &image));
             }
         }
         self.write(
@@ -1148,7 +1236,7 @@ impl<'a> Buffers<'a> {
         lights: Json,
         indirect: Json,
         probes: Json,
-    ) -> Result<Option<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)>> {
+    ) -> Result<Option<BakeImages>> {
         self.write(
             Self::DESCRIPTION.into(),
             serde_json::to_vec_pretty(&json!({
@@ -1156,9 +1244,12 @@ impl<'a> Buffers<'a> {
                 "probes": probes,
             }))?,
         )?;
-        Ok(self
-            .images
-            .map(|i| (i, self.directions, self.shadowmasks, self.ao_textures)))
+        Ok(self.images.map(|images| BakeImages {
+            images,
+            directions: self.directions,
+            shadowmasks: self.shadowmasks,
+            ao_textures: self.ao_textures,
+        }))
     }
 }
 
@@ -1220,7 +1311,26 @@ pub fn bake_request(request: BakeRequest) -> Result<Json> {
     )
 }
 
+pub fn bake_request_binary(request: BakeRequest, blob: &[u8]) -> Result<(Json, Vec<u8>)> {
+    bake_with_blob(
+        request,
+        std::env::var_os(BUFFERS_VARIABLE).as_deref().map(Path::new),
+        blob,
+        true,
+    )
+}
+
 fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
+    let (json, _) = bake_with_blob(request, buffers, &[], false)?;
+    Ok(json)
+}
+
+fn bake_with_blob(
+    request: BakeRequest,
+    buffers: Option<&Path>,
+    blob: &[u8],
+    binary_out: bool,
+) -> Result<(Json, Vec<u8>)> {
     let settings = atlas::Settings {
         max_size: request.max_size,
         padding: request.padding,
@@ -1231,7 +1341,7 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
     let meshes = request
         .meshes
         .iter()
-        .map(SourceMesh::read)
+        .map(|m| SourceMesh::read_with_blob(m, blob))
         .collect::<Result<Vec<_>>>()?;
     for r in &request.renderers {
         ensure!(
@@ -1331,7 +1441,7 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
         lights.sort_by_key(|l| atlas::object_key(l.file_id, 0));
         let mut baked_lights = lights
             .iter()
-            .map(|l| l.light())
+            .map(|l| l.light_with_blob(blob))
             .collect::<Result<Vec<Light>>>()?;
         let mixed = match request.mixed_mode {
             0 => MixedMode::IndirectOnly,
@@ -1463,8 +1573,8 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
                         surface_lods.extend(std::iter::repeat_n(lod, triangles.len()));
                     }
                     materials.push(Material {
-                        albedo: images.albedo.albedo(&r.name)?,
-                        emissive: images.emissive.emissive(&r.name)?,
+                        albedo: images.albedo.albedo_with_blob(&r.name, blob)?,
+                        emissive: images.emissive.emissive_with_blob(&r.name, blob)?,
                     });
                 }
                 let scene = Scene::with_lods(
@@ -1482,7 +1592,7 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
                     sky: data
                         .environment
                         .as_ref()
-                        .map(|e| e.sky().map(|sky| (sky, e.samples)))
+                        .map(|e| e.sky_with_blob(blob).map(|sky| (sky, e.samples)))
                         .transpose()?,
                     ao_max_distance: data.ao_max_distance,
                 })
@@ -1788,18 +1898,56 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
             "imageScaleOffset": gbuffer::uv_scale_offset(instance.uv_bounds),
         });
     }
-    Ok(json!({
-        "lightmaps": layout.lightmaps,
-        "placements": placements,
-        "order": taken,
-        "invalidNormals": taken.len() != request.renderers.len(),
-        "images": images.as_ref().map(|i| &i.0),
-        "directionImages": images.as_ref().map(|i| &i.1),
-        "shadowmaskImages": images.as_ref().map(|i| &i.2),
-        "aoImages": images.as_ref().map(|i| &i.3),
-        "lights": light_outputs,
-        "lightProbes": light_probes,
-    }))
+    let mut out_blob = Vec::new();
+    let (out_images, out_dirs, out_masks, out_ao) = if let Some(baked_images) = images {
+        let mut pack = |items: Vec<Vec<u8>>| -> Json {
+            if binary_out {
+                Json::Array(
+                    items
+                        .into_iter()
+                        .map(|bytes| {
+                            let offset = out_blob.len();
+                            let len = bytes.len();
+                            out_blob.extend_from_slice(&bytes);
+                            json!({ "offset": offset, "len": len })
+                        })
+                        .collect(),
+                )
+            } else {
+                Json::Array(
+                    items
+                        .into_iter()
+                        .map(|bytes| {
+                            Json::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+                        })
+                        .collect(),
+                )
+            }
+        };
+        (
+            pack(baked_images.images),
+            pack(baked_images.directions),
+            pack(baked_images.shadowmasks),
+            pack(baked_images.ao_textures),
+        )
+    } else {
+        (Json::Null, Json::Null, Json::Null, Json::Null)
+    };
+    Ok((
+        json!({
+            "lightmaps": layout.lightmaps,
+            "placements": placements,
+            "order": taken,
+            "invalidNormals": taken.len() != request.renderers.len(),
+            "images": out_images,
+            "directionImages": out_dirs,
+            "shadowmaskImages": out_masks,
+            "aoImages": out_ao,
+            "lights": light_outputs,
+            "lightProbes": light_probes,
+        }),
+        out_blob,
+    ))
 }
 
 /// The light probes of a bake as its lighting data keeps them (the LightProbes object): their
@@ -1887,12 +2035,9 @@ fn lightmap_image(width: usize, height: usize, lightmap: &[[f32; 4]]) -> Vec<u8>
     )
 }
 
-/// The image of a bake's default reflection, as the Editor writes it beside the scene
-/// (ReflectionProbe-0.exr): the skybox's faces (as [`DefaultReflectionRequest`] gives them) side
-/// by side, +x to -z, red, green and blue as half floats.
-pub fn reflection_image(request: DefaultReflectionRequest) -> Result<Json> {
+fn build_reflection_image(request: &DefaultReflectionRequest, blob: &[u8]) -> Result<Vec<u8>> {
     let size = request.size as usize;
-    let floats = faces_of(&request)?;
+    let floats = faces_of_with_blob(request, blob)?;
     let mut planes = [
         vec![0u16; 6 * size * size],
         vec![0u16; 6 * size * size],
@@ -1911,7 +2056,7 @@ pub fn reflection_image(request: DefaultReflectionRequest) -> Result<Json> {
         }
     }
     use unbound_assets::exr_writer::Samples;
-    let image = unbound_assets::exr_writer::write(
+    Ok(unbound_assets::exr_writer::write(
         &unbound_assets::exr_writer::Image {
             width: 6 * size,
             height: size,
@@ -1923,8 +2068,24 @@ pub fn reflection_image(request: DefaultReflectionRequest) -> Result<Json> {
             screen_window_width: 1.0,
         },
         unbound_assets::exr_writer::Compression::Piz,
-    );
+    ))
+}
+
+/// The image of a bake's default reflection, as the Editor writes it beside the scene
+/// (ReflectionProbe-0.exr): the skybox's faces (as [`DefaultReflectionRequest`] gives them) side
+/// by side, +x to -z, red, green and blue as half floats.
+pub fn reflection_image(request: DefaultReflectionRequest) -> Result<Json> {
+    let image = build_reflection_image(&request, &[])?;
     Ok(json!({ "image": base64::engine::general_purpose::STANDARD.encode(image) }))
+}
+
+pub fn reflection_image_binary(
+    request: DefaultReflectionRequest,
+    blob: &[u8],
+) -> Result<(Json, Vec<u8>)> {
+    let image = build_reflection_image(&request, blob)?;
+    let len = image.len();
+    Ok((json!({ "image": { "offset": 0, "len": len } }), image))
 }
 
 /// The lighting data of a bake of the environment alone, as the Editor writes it beside the
@@ -2025,7 +2186,7 @@ struct LightOutputData {
     probe_index: i32,
 }
 
-pub fn lighting_data_file(request: LightingDataRequest) -> Result<Json> {
+fn build_lighting_data(request: LightingDataRequest) -> Result<Vec<u8>> {
     use unbound_assets::lighting_data;
     let ambient_probe: [f32; 27] = request
         .ambient_probe
@@ -2127,7 +2288,7 @@ pub fn lighting_data_file(request: LightingDataRequest) -> Result<Json> {
             .map(|h| crate::realtime_gi::realtime_lighting_data(h, &request.unity_version))
             .transpose()?,
     };
-    let bytes = lighting_data::baked(
+    lighting_data::baked(
         &lighting_data::Environment {
             unity_version: request.unity_version,
             scene_guid: lighting_data::guid_bytes(&request.scene_guid)?,
@@ -2140,19 +2301,36 @@ pub fn lighting_data_file(request: LightingDataRequest) -> Result<Json> {
                 .transpose()?,
         },
         &baked,
-    )?;
+    )
+}
+
+pub fn lighting_data_file(request: LightingDataRequest) -> Result<Json> {
+    let bytes = build_lighting_data(request)?;
     Ok(json!({ "data": base64::engine::general_purpose::STANDARD.encode(bytes) }))
 }
 
+pub fn lighting_data_file_binary(request: LightingDataRequest) -> Result<(Json, Vec<u8>)> {
+    let bytes = build_lighting_data(request)?;
+    let len = bytes.len();
+    Ok((json!({ "data": { "offset": 0, "len": len } }), bytes))
+}
+
 /// The faces of a default reflection request as floats (checked against its size).
-fn faces_of(request: &DefaultReflectionRequest) -> Result<Vec<f32>> {
+fn faces_of_with_blob(request: &DefaultReflectionRequest, blob: &[u8]) -> Result<Vec<f32>> {
     let size = request.size;
     ensure!(
         size.is_power_of_two(),
         "a default reflection of {size} texels a side: its levels halve down to one texel, so its size is a power of two"
     );
-    let floats: Vec<f32> = base64::engine::general_purpose::STANDARD
-        .decode(&request.faces)?
+    let raw = request
+        .faces
+        .resolve(blob, "the default reflection's faces")?;
+    ensure!(
+        raw.len() % 4 == 0,
+        "the default reflection's faces have {} bytes",
+        raw.len()
+    );
+    let floats: Vec<f32> = raw
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
@@ -2166,21 +2344,20 @@ fn faces_of(request: &DefaultReflectionRequest) -> Result<Vec<f32>> {
 }
 
 /// What the bake makes of the sky for the default reflection: the skybox drawn into six faces
-/// of `size` texels a side (linear RGB floats, Unity's face order, rows from the top, base64).
+/// of `size` texels a side (linear RGB floats, Unity's face order, rows from the top, binary blob
+/// slice or legacy base64).
 #[derive(serde::Deserialize)]
 pub struct DefaultReflectionRequest {
     size: u32,
-    faces: String,
+    faces: BlobField,
 }
 
-/// The default reflection a bake makes of the sky's faces (matches the Unity 6000.0.71f1
-/// Editor, tests/projects/bakeenvironment): the faces as the bake stores them (half floats of
-/// red, green and blue, alpha 1), glossy-convolved as the texture importer convolves a
-/// reflection cube. `{ size, levels, texels }`: `texels` base64 half floats of RGBA, level by
-/// level and face by face within each level, rows from the top.
-pub fn default_reflection(request: DefaultReflectionRequest) -> Result<Json> {
+fn build_default_reflection(
+    request: &DefaultReflectionRequest,
+    blob: &[u8],
+) -> Result<(u32, usize, Vec<u8>)> {
     let size = request.size;
-    let floats = faces_of(&request)?;
+    let floats = faces_of_with_blob(request, blob)?;
     let texels = (size * size) as usize;
     let stored = |v: f32| half::f16::from_f32(v).to_f32();
     let faces: [Vec<f32>; 6] = std::array::from_fn(|face| {
@@ -2196,11 +2373,37 @@ pub fn default_reflection(request: DefaultReflectionRequest) -> Result<Json> {
         .flatten()
         .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
         .collect();
+    Ok((size, levels.len(), bytes))
+}
+
+/// The default reflection a bake makes of the sky's faces (matches the Unity 6000.0.71f1
+/// Editor, tests/projects/bakeenvironment): the faces as the bake stores them (half floats of
+/// red, green and blue, alpha 1), glossy-convolved as the texture importer convolves a
+/// reflection cube. `{ size, levels, texels }`: `texels` base64 half floats of RGBA, level by
+/// level and face by face within each level, rows from the top.
+pub fn default_reflection(request: DefaultReflectionRequest) -> Result<Json> {
+    let (size, levels, bytes) = build_default_reflection(&request, &[])?;
     Ok(json!({
         "size": size,
-        "levels": levels.len(),
+        "levels": levels,
         "texels": base64::engine::general_purpose::STANDARD.encode(bytes),
     }))
+}
+
+pub fn default_reflection_binary(
+    request: DefaultReflectionRequest,
+    blob: &[u8],
+) -> Result<(Json, Vec<u8>)> {
+    let (size, levels, bytes) = build_default_reflection(&request, blob)?;
+    let len = bytes.len();
+    Ok((
+        json!({
+            "size": size,
+            "levels": levels,
+            "texels": { "offset": 0, "len": len },
+        }),
+        bytes,
+    ))
 }
 
 #[cfg(test)]
@@ -2313,7 +2516,8 @@ mod tests {
             .map(|i| if i < texels * 3 { 0.1 } else { 2.0 })
             .collect();
         let bytes: Vec<u8> = faces.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let encode = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let encode =
+            |b: &[u8]| BlobField::Base64(base64::engine::general_purpose::STANDARD.encode(b));
         let out = default_reflection(DefaultReflectionRequest {
             size,
             faces: encode(&bytes),
@@ -2869,7 +3073,7 @@ mod tests {
         ImageData {
             width,
             height,
-            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            data: BlobField::Base64(base64::engine::general_purpose::STANDARD.encode(bytes)),
         }
     }
 
@@ -2924,7 +3128,7 @@ mod tests {
             ImageData {
                 width: 1,
                 height: 1,
-                data: "?".into()
+                data: BlobField::Base64("?".into())
             }
             .albedo("r")
             .is_err()
@@ -3345,5 +3549,122 @@ mod tests {
             0x1000_0000
         );
         assert!(guid_words("xyz").is_err());
+    }
+
+    #[test]
+    fn binary_blob_reflection_and_bake_match_base64_byte_for_byte() {
+        // 1. Default reflection & reflection image binary vs Base64 parity.
+        let face_floats: Vec<f32> = (0..(6 * 2 * 2 * 3))
+            .map(|i| (i as f32) * 0.05 + 0.1)
+            .collect();
+        let face_bytes: Vec<u8> = face_floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let legacy_refl = default_reflection(
+            serde_json::from_value(json!({
+                "size": 2,
+                "faces": base64::engine::general_purpose::STANDARD.encode(&face_bytes),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (bin_refl_json, bin_refl_blob) = default_reflection_binary(
+            serde_json::from_value(json!({
+                "size": 2,
+                "faces": { "offset": 0, "len": face_bytes.len() },
+            }))
+            .unwrap(),
+            &face_bytes,
+        )
+        .unwrap();
+        assert_eq!(bin_refl_json["size"], legacy_refl["size"]);
+        assert_eq!(bin_refl_json["levels"], legacy_refl["levels"]);
+        let legacy_texels = base64::engine::general_purpose::STANDARD
+            .decode(legacy_refl["texels"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bin_refl_blob, legacy_texels);
+        assert_eq!(bin_refl_json["texels"]["offset"], 0);
+        assert_eq!(bin_refl_json["texels"]["len"], bin_refl_blob.len());
+
+        let legacy_img = reflection_image(
+            serde_json::from_value(json!({
+                "size": 2,
+                "faces": base64::engine::general_purpose::STANDARD.encode(&face_bytes),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (bin_img_json, bin_img_blob) = reflection_image_binary(
+            serde_json::from_value(json!({
+                "size": 2,
+                "faces": { "offset": 0, "len": face_bytes.len() },
+            }))
+            .unwrap(),
+            &face_bytes,
+        )
+        .unwrap();
+        let legacy_exr = base64::engine::general_purpose::STANDARD
+            .decode(legacy_img["image"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bin_img_blob, legacy_exr);
+        assert_eq!(bin_img_json["image"]["len"], bin_img_blob.len());
+
+        // 2. Bake mesh/image binary slices vs Base64 parity.
+        let mut blob = Vec::new();
+        let mut push_slice = |bytes: &[u8]| -> Json {
+            let offset = blob.len();
+            blob.extend_from_slice(bytes);
+            json!({ "offset": offset, "len": bytes.len() })
+        };
+        let pos_bytes: Vec<u8> = [
+            0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        ]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+        let norm_bytes: Vec<u8> = BACK.into_iter().flat_map(f32::to_le_bytes).collect();
+        let uv2_bytes: Vec<u8> = UNIT.into_iter().flat_map(f32::to_le_bytes).collect();
+        let tri_bytes: Vec<u8> = [0u32, 2, 1, 0, 3, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mesh_bin = json!({
+            "positions": push_slice(&pos_bytes),
+            "normals": push_slice(&norm_bytes),
+            "uv": push_slice(&[]),
+            "uv2": push_slice(&uv2_bytes),
+            "submeshes": [push_slice(&tri_bytes)],
+        });
+        let legacy_req = serde_json::from_value(json!({
+            "maxSize": 32, "padding": 2, "resolution": 8.0, "fixedSize": false,
+            "scene": "10000000200000003000000040000000",
+            "meshes": [quad_mesh(&UNIT, &BACK)],
+            "renderers": [renderer("Quad", 1, 0, 1.0, 0.0)],
+            "lightmapImages": true,
+        }))
+        .unwrap();
+        let bin_req = serde_json::from_value(json!({
+            "maxSize": 32, "padding": 2, "resolution": 8.0, "fixedSize": false,
+            "scene": "10000000200000003000000040000000",
+            "meshes": [mesh_bin],
+            "renderers": [renderer("Quad", 1, 0, 1.0, 0.0)],
+            "lightmapImages": true,
+        }))
+        .unwrap();
+        let legacy_bake = bake(legacy_req, None).unwrap();
+        let (bin_bake, bin_out) = bake_with_blob(bin_req, None, &blob, true).unwrap();
+        assert_eq!(bin_bake["lightmaps"], legacy_bake["lightmaps"]);
+        assert_eq!(bin_bake["placements"], legacy_bake["placements"]);
+        let legacy_lm = base64::engine::general_purpose::STANDARD
+            .decode(legacy_bake["images"][0].as_str().unwrap())
+            .unwrap();
+        let off = bin_bake["images"][0]["offset"].as_u64().unwrap() as usize;
+        let len = bin_bake["images"][0]["len"].as_u64().unwrap() as usize;
+        assert_eq!(&bin_out[off..off + len], legacy_lm.as_slice());
+
+        // Out-of-bounds blob slice must fail loudly.
+        let bad = BlobField::Slice {
+            offset: blob.len(),
+            len: 4,
+        };
+        assert!(bad.resolve(&blob, "oob").is_err());
     }
 }

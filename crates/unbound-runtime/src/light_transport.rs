@@ -2,7 +2,9 @@
 //! from the managed side's extracted meshes, materials, lights, and sky, then integrates probe
 //! direct radiance, indirect radiance, backface validity, occlusion, and SH L2 deringing using
 //! `unbound_gi::baked`.
-use crate::baked_gi::{EnvironmentData, LightData, MaterialData, MeshData, SourceMesh, values};
+use crate::baked_gi::{
+    EnvironmentData, LightData, MaterialData, MeshData, SourceMesh, values_from_bytes,
+};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use rayon::prelude::*;
@@ -158,29 +160,38 @@ pub struct DeringRequest {
     sh: String,
 }
 
-fn encode_f32s(values: &[f32]) -> String {
+fn f32s_to_le_bytes(values: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 4);
     for &v in values {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
-    base64::engine::general_purpose::STANDARD.encode(&bytes)
+    bytes
+}
+
+#[cfg(test)]
+fn encode_f32s(values: &[f32]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(f32s_to_le_bytes(values))
 }
 
 /// Lay out `probes::Coefficients` (`[[r,g,b]; 9]`) as Unity's `SphericalHarmonicsL2`
 /// (`[r0..r8, g0..g8, b0..b8]`, 27 floats per probe) in raw radiance basis order.
-fn encode_sh(coefficients: &[Coefficients]) -> String {
-    let mut out = Vec::with_capacity(coefficients.len() * 27);
+fn sh_to_le_bytes(coefficients: &[Coefficients]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(coefficients.len() * 27 * 4);
     for c in coefficients {
         for channel in 0..3 {
             for coeff in 0..9 {
-                out.push(c[coeff][channel]);
+                bytes.extend_from_slice(&c[coeff][channel].to_le_bytes());
             }
         }
     }
-    encode_f32s(&out)
+    bytes
 }
 
 pub fn populate(request: PopulateRequest) -> Result<Json> {
+    populate_binary(request, &[])
+}
+
+pub fn populate_binary(request: PopulateRequest, blob: &[u8]) -> Result<Json> {
     let blue_noise = std::fs::read(&request.blue_noise).with_context(|| {
         format!(
             "reading the blue noise data {} of the Unity installation",
@@ -197,18 +208,18 @@ pub fn populate(request: PopulateRequest) -> Result<Json> {
     let meshes: Vec<SourceMesh> = request
         .meshes
         .iter()
-        .map(SourceMesh::read)
+        .map(|m| SourceMesh::read_with_blob(m, blob))
         .collect::<Result<_>>()?;
     let mut lights: Vec<Light> = request
         .lights
         .iter()
-        .map(LightData::light)
+        .map(|l| l.light_with_blob(blob))
         .collect::<Result<_>>()?;
     assign_light_channels(&mut lights, request.mixed_mode)?;
     let sky = request
         .environment
         .as_ref()
-        .map(EnvironmentData::sky)
+        .map(|e| e.sky_with_blob(blob))
         .transpose()?;
 
     let mut surfaces = Vec::new();
@@ -286,8 +297,8 @@ pub fn populate(request: PopulateRequest) -> Result<Json> {
             }
         }
         materials.push(Material {
-            albedo: r.material.albedo.albedo(&r.name)?,
-            emissive: r.material.emissive.emissive(&r.name)?,
+            albedo: r.material.albedo.albedo_with_blob(&r.name, blob)?,
+            emissive: r.material.emissive.emissive_with_blob(&r.name, blob)?,
         });
     }
 
@@ -332,39 +343,73 @@ fn world_bounds_with_probes(scene_bounds: Option<Bounds>, points: &[[f32; 3]]) -
 }
 
 pub fn integrate(request: IntegrateRequest) -> Result<Json> {
+    let pos_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&request.positions)
+        .context("probe positions")?;
+    let idx_bytes = request
+        .per_probe_light_indices
+        .as_deref()
+        .map(|s| {
+            base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .context("per-probe light indices")
+        })
+        .transpose()?;
+    let bytes = integrate_binary(
+        request.world_id,
+        request.kind.as_str(),
+        &pos_bytes,
+        idx_bytes.as_deref(),
+        request.sample_count,
+        request.max_bounces,
+        request.pushoff,
+        request.ignore_environment,
+        request.max_lights_per_probe,
+    )?;
+    Ok(json!({ "data": base64::engine::general_purpose::STANDARD.encode(bytes) }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn integrate_binary(
+    world_id: u64,
+    kind: &str,
+    positions_bytes: &[u8],
+    indices_bytes: Option<&[u8]>,
+    sample_count: u32,
+    max_bounces: u32,
+    pushoff: f32,
+    ignore_environment: bool,
+    max_lights_per_probe: usize,
+) -> Result<Vec<u8>> {
     let world = WORLDS
         .lock()
         .unwrap()
-        .get(&request.world_id)
+        .get(&world_id)
         .cloned()
-        .with_context(|| format!("unknown light transport world {}", request.world_id))?;
+        .with_context(|| format!("unknown light transport world {world_id}"))?;
     ensure!(
-        request.pushoff.is_finite() && request.pushoff >= 0.0,
-        "pushoff must be finite and non-negative, got {}",
-        request.pushoff
+        pushoff.is_finite() && pushoff >= 0.0,
+        "pushoff must be finite and non-negative, got {pushoff}"
     );
-    let points: Vec<[f32; 3]> = values(&request.positions, "probe positions", f32::from_le_bytes)?;
+    let points: Vec<[f32; 3]> =
+        values_from_bytes(positions_bytes, "probe positions", f32::from_le_bytes)?;
     let around = world_bounds_with_probes(world.bounds, &points);
     let grid = Grid::new(&world.lights, around);
-    let data = match request.kind.as_str() {
+    match kind {
         "direct" => {
             let direct_sh = probes::direct(&points, &world.lights, &grid, &world.casters, None);
-            encode_sh(&direct_sh)
+            Ok(sh_to_le_bytes(&direct_sh))
         }
         "indirect" => {
-            let sky = (!request.ignore_environment)
+            let sky = (!ignore_environment)
                 .then_some(world.sky.as_ref())
                 .flatten();
             let settings = indirect::Settings {
-                samples: request.sample_count,
-                max_bounces: request.max_bounces,
-                min_bounces: 1.min(request.max_bounces),
-                pushoff: request.pushoff,
-                environment_samples: if sky.is_some() {
-                    request.sample_count
-                } else {
-                    0
-                },
+                samples: sample_count,
+                max_bounces,
+                min_bounces: 1.min(max_bounces),
+                pushoff,
+                environment_samples: if sky.is_some() { sample_count } else { 0 },
                 ao_max_distance: None,
                 ambient_occlusion: false,
             };
@@ -383,7 +428,7 @@ pub fn integrate(request: IntegrateRequest) -> Result<Json> {
                 &world.samples,
                 settings,
             );
-            encode_sh(&probed.radiance)
+            Ok(sh_to_le_bytes(&probed.radiance))
         }
         "validity" => {
             let w = World {
@@ -395,19 +440,16 @@ pub fn integrate(request: IntegrateRequest) -> Result<Json> {
                 grid: &grid,
                 sky: None,
             };
-            let validity =
-                indirect::probe_validity(&points, &w, &world.samples, request.sample_count);
-            encode_f32s(&validity)
+            let validity = indirect::probe_validity(&points, &w, &world.samples, sample_count);
+            Ok(f32s_to_le_bytes(&validity))
         }
         "occlusion" => {
-            let max_lights = request.max_lights_per_probe;
+            let max_lights = max_lights_per_probe;
             ensure!(max_lights > 0, "maxLightsPerProbe must be > 0");
-            let indices_b64 = request
-                .per_probe_light_indices
-                .as_deref()
-                .context("occlusion integration requires perProbeLightIndices")?;
+            let idx_raw =
+                indices_bytes.context("occlusion integration requires perProbeLightIndices")?;
             let indices: Vec<[i32; 1]> =
-                values(indices_b64, "per-probe light indices", i32::from_le_bytes)?;
+                values_from_bytes(idx_raw, "per-probe light indices", i32::from_le_bytes)?;
             ensure!(
                 indices.len() == points.len() * max_lights,
                 "perProbeLightIndices length {} does not match {} probes * {} lights",
@@ -446,15 +488,22 @@ pub fn integrate(request: IntegrateRequest) -> Result<Json> {
                     })
                 })
                 .collect();
-            encode_f32s(&out)
+            Ok(f32s_to_le_bytes(&out))
         }
         other => anyhow::bail!("unknown light transport integration kind '{other}'"),
-    };
-    Ok(json!({ "data": data }))
+    }
 }
 
 pub fn dering(request: DeringRequest) -> Result<Json> {
-    let raw: Vec<[f32; 1]> = values(&request.sh, "SH coefficients", f32::from_le_bytes)?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&request.sh)
+        .context("SH coefficients")?;
+    let bytes = dering_binary(&raw)?;
+    Ok(json!({ "data": base64::engine::general_purpose::STANDARD.encode(bytes) }))
+}
+
+pub fn dering_binary(sh_bytes: &[u8]) -> Result<Vec<u8>> {
+    let raw: Vec<[f32; 1]> = values_from_bytes(sh_bytes, "SH coefficients", f32::from_le_bytes)?;
     ensure!(
         raw.len() % 27 == 0,
         "SH buffer has {} floats (not a multiple of 27)",
@@ -466,7 +515,7 @@ pub fn dering(request: DeringRequest) -> Result<Json> {
         light_probes::dering(&mut sh);
         chunk.copy_from_slice(&sh);
     });
-    Ok(json!({ "data": encode_f32s(&flat) }))
+    Ok(f32s_to_le_bytes(&flat))
 }
 
 #[cfg(test)]
@@ -495,7 +544,7 @@ mod tests {
     }
 
     fn decode_f32(b64: &str) -> Vec<f32> {
-        values::<f32, 1>(b64, "test floats", f32::from_le_bytes)
+        crate::baked_gi::values::<f32, 1>(b64, "test floats", f32::from_le_bytes)
             .unwrap()
             .into_iter()
             .map(|v| v[0])
@@ -1064,5 +1113,130 @@ mod tests {
             vec![0.0],
             "coplanar probe is occluded by floor at t == 0"
         );
+    }
+
+    #[test]
+    fn binary_populate_integrate_and_dering_match_base64_byte_for_byte() {
+        let tmp =
+            std::env::temp_dir().join(format!("unbound-lt-bin-test-{}.bin", std::process::id()));
+        std::fs::write(&tmp, vec![0u8; BLUE_NOISE_BYTES]).unwrap();
+
+        let mut blob = Vec::new();
+        let mut push_slice = |bytes: &[u8]| -> Json {
+            let offset = blob.len();
+            blob.extend_from_slice(bytes);
+            json!({ "offset": offset, "len": bytes.len() })
+        };
+        let pos_bytes = f32s_to_le_bytes(&[
+            -10.0, 0.0, -10.0, 10.0, 0.0, -10.0, 10.0, 0.0, 10.0, -10.0, 0.0, 10.0,
+        ]);
+        let norm_bytes =
+            f32s_to_le_bytes(&[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
+        let uv_bytes = f32s_to_le_bytes(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let tri_bytes: Vec<u8> = [0u32, 2, 1, 0, 3, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let albedo_bytes = [200u8, 200, 200, 255];
+        let emissive_bytes = f32s_to_le_bytes(&[0.0, 0.0, 0.0, 1.0]);
+        let sky_bytes = f32s_to_le_bytes(&[0.5f32; 6 * 3]);
+
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let pop_req: PopulateRequest = serde_json::from_value(json!({
+            "meshes": [{
+                "positions": push_slice(&pos_bytes),
+                "normals": push_slice(&norm_bytes),
+                "uv": push_slice(&uv_bytes),
+                "uv2": push_slice(&uv_bytes),
+                "submeshes": [push_slice(&tri_bytes)],
+            }],
+            "renderers": [{
+                "name": "Floor",
+                "mesh": 0,
+                "localToWorld": [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    0.0, 0.0, 0.0, 1.0
+                ],
+                "hasMaterial": [true],
+                "castsShadows": true,
+                "material": {
+                    "albedo": { "width": 1, "height": 1, "data": push_slice(&albedo_bytes) },
+                    "emissive": { "width": 1, "height": 1, "data": push_slice(&emissive_bytes) },
+                    "doubleSided": [false]
+                }
+            }],
+            "lights": [{
+                "name": "Sun", "fileId": 1, "kind": 0, "mode": 2,
+                "color": [2.0, 1.0, 0.5], "indirectColor": [2.0, 1.0, 0.5],
+                "position": [0.0, 10.0, 0.0], "rotation": [s, 0.0, 0.0, s],
+                "range": 0.0, "spotAngle": 0.0, "castsShadows": true
+            }],
+            "blueNoise": tmp.to_string_lossy(),
+            "environment": {
+                "samples": 8,
+                "importanceSampling": false,
+                "side": 1,
+                "faces": push_slice(&sky_bytes),
+            }
+        }))
+        .unwrap();
+        let world_id = populate_binary(pop_req, &blob).unwrap()["worldId"]
+            .as_u64()
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let probe_pos = f32s_to_le_bytes(&[0.0, 1.0, 0.0, 0.0, -1.0, 0.0]);
+        let bin_direct = integrate_binary(
+            world_id, "direct", &probe_pos, None, 16, 2, 0.0001, false, 0,
+        )
+        .unwrap();
+        let b64_direct = integrate(IntegrateRequest {
+            world_id,
+            kind: "direct".into(),
+            positions: base64::engine::general_purpose::STANDARD.encode(&probe_pos),
+            sample_count: 16,
+            max_bounces: 2,
+            pushoff: 0.0001,
+            ignore_environment: false,
+            max_lights_per_probe: 0,
+            per_probe_light_indices: None,
+        })
+        .unwrap();
+        let legacy_direct = base64::engine::general_purpose::STANDARD
+            .decode(b64_direct["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bin_direct, legacy_direct);
+
+        let idx_bytes: Vec<u8> = [0i32, 0i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let bin_occ = integrate_binary(
+            world_id,
+            "occlusion",
+            &probe_pos,
+            Some(&idx_bytes),
+            1,
+            1,
+            0.0001,
+            true,
+            1,
+        )
+        .unwrap();
+        assert_eq!(bin_occ, f32s_to_le_bytes(&[1.0, 0.0]));
+
+        let bin_der = dering_binary(&bin_direct).unwrap();
+        let b64_der = dering(DeringRequest {
+            sh: base64::engine::general_purpose::STANDARD.encode(&bin_direct),
+        })
+        .unwrap();
+        let legacy_der = base64::engine::general_purpose::STANDARD
+            .decode(b64_der["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bin_der, legacy_der);
+
+        release(world_id);
     }
 }

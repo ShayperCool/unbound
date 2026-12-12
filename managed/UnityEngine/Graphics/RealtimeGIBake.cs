@@ -745,10 +745,23 @@ namespace UnityEngine
             string imageGuid = null;
             if (faces is { } drawn)
             {
-                var floats = new byte[drawn.Faces.Length * sizeof(float)];
-                Buffer.BlockCopy(drawn.Faces, 0, floats, 0, floats.Length);
-                var reply = JsonDocument.Parse(Native.Call("baked-gi-reflection-image", JsonSerializer.Serialize(new { size = drawn.Size, faces = Convert.ToBase64String(floats) }))).RootElement;
-                imageGuid = UnityEditor.AssetDatabase.WriteBakedFile(imagePath, Convert.FromBase64String(reply.GetProperty("image").GetString()));
+                var faceSpan = System.Runtime.InteropServices.MemoryMarshal.AsBytes(drawn.Faces.AsSpan());
+                byte[] imageBytes;
+                if (Native.HasCallBinary)
+                {
+                    string replyJson = Native.CallBinary("baked-gi-reflection-image",
+                        JsonSerializer.Serialize(new { size = drawn.Size, faces = new { offset = 0, len = faceSpan.Length } }),
+                        faceSpan, out var outBlob);
+                    using var doc = JsonDocument.Parse(replyJson);
+                    imageBytes = Native.ReadBlobSlice(doc.RootElement.GetProperty("image"), outBlob);
+                }
+                else
+                {
+                    using var doc = JsonDocument.Parse(Native.Call("baked-gi-reflection-image",
+                        JsonSerializer.Serialize(new { size = drawn.Size, faces = Convert.ToBase64String(faceSpan) })));
+                    imageBytes = Convert.FromBase64String(doc.RootElement.GetProperty("image").GetString());
+                }
+                imageGuid = UnityEditor.AssetDatabase.WriteBakedFile(imagePath, imageBytes);
                 if (UnityEditor.AssetImporter.GetAtPath(imagePath) is UnityEditor.TextureImporter importer)
                 {
                     var import = new UnityEditor.TextureImporterSettings();
@@ -772,7 +785,7 @@ namespace UnityEngine
             if (probe is { } sh)
                 for (int c = 0; c < 3; c++)
                     for (int k = 0; k < 9; k++) coefficients[9 * c + k] = sh[c, k];
-            var data = JsonDocument.Parse(Native.Call("baked-gi-lighting-data", JsonSerializer.Serialize(new
+            string lightingDataReq = JsonSerializer.Serialize(new
             {
                 unityVersion = Application.unityVersion,
                 sceneGuid = UnityEditor.AssetDatabase.AssetPathToGUID(scene.Path),
@@ -785,8 +798,20 @@ namespace UnityEngine
                 lights,
                 lightProbes,
                 realtimeHandle = realtime?.Handle,
-            }))).RootElement;
-            var dataGuid = UnityEditor.AssetDatabase.WriteBakedFile(folder + "/" + LightingDataFile, Convert.FromBase64String(data.GetProperty("data").GetString()), LightingDataFileId);
+            });
+            byte[] lightingDataBytes;
+            if (Native.HasCallBinary)
+            {
+                string replyJson = Native.CallBinary("baked-gi-lighting-data", lightingDataReq, ReadOnlySpan<byte>.Empty, out var outBlob);
+                using var doc = JsonDocument.Parse(replyJson);
+                lightingDataBytes = Native.ReadBlobSlice(doc.RootElement.GetProperty("data"), outBlob);
+            }
+            else
+            {
+                using var doc = JsonDocument.Parse(Native.Call("baked-gi-lighting-data", lightingDataReq));
+                lightingDataBytes = Convert.FromBase64String(doc.RootElement.GetProperty("data").GetString());
+            }
+            var dataGuid = UnityEditor.AssetDatabase.WriteBakedFile(folder + "/" + LightingDataFile, lightingDataBytes, LightingDataFileId);
             if (string.IsNullOrEmpty(dataGuid)) return;
             scene.LightingDataRef = new ObjectRef(LightingDataFileId, dataGuid, 2);
             scene.LightingDataWritten = true;
@@ -826,12 +851,28 @@ namespace UnityEngine
         /// readable RGBAHalf cube (the Editor's imported one is BC6H and not readable).</summary>
         static Cubemap DefaultReflection(int size, float[] faces)
         {
-            var bytes = new byte[faces.Length * sizeof(float)];
-            Buffer.BlockCopy(faces, 0, bytes, 0, bytes.Length);
-            var json = Native.Call("baked-gi-default-reflection", JsonSerializer.Serialize(new { size, faces = Convert.ToBase64String(bytes) }));
-            var root = JsonDocument.Parse(json).RootElement;
-            int levels = root.GetProperty("levels").GetInt32();
-            var texels = Convert.FromBase64String(root.GetProperty("texels").GetString());
+            var faceSpan = System.Runtime.InteropServices.MemoryMarshal.AsBytes(faces.AsSpan());
+            int levels;
+            byte[] texels;
+            if (Native.HasCallBinary)
+            {
+                var json = Native.CallBinary("baked-gi-default-reflection",
+                    JsonSerializer.Serialize(new { size, faces = new { offset = 0, len = faceSpan.Length } }),
+                    faceSpan, out var outBlob);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                levels = root.GetProperty("levels").GetInt32();
+                texels = Native.ReadBlobSlice(root.GetProperty("texels"), outBlob);
+            }
+            else
+            {
+                var json = Native.Call("baked-gi-default-reflection",
+                    JsonSerializer.Serialize(new { size, faces = Convert.ToBase64String(faceSpan) }));
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                levels = root.GetProperty("levels").GetInt32();
+                texels = Convert.FromBase64String(root.GetProperty("texels").GetString());
+            }
             var cube = new Cubemap(size, TextureFormat.RGBAHalf, levels) { name = "ReflectionProbe-0" };
             int at = 0;
             for (int level = 0; level < levels; level++)

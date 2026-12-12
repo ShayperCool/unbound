@@ -592,6 +592,7 @@ namespace UnityEngine.LightTransport
         public unsafe partial class BakeInput
         {
             internal string PopulateJson;
+            internal byte[] PopulateBlob;
             internal ExtractedLightMeta[] Lights = Array.Empty<ExtractedLightMeta>();
 
             internal BakeInput() { }
@@ -614,6 +615,7 @@ namespace UnityEngine.LightTransport
             var meshIndex = new Dictionary<Mesh, int>();
             var renderers = new List<object>();
             var withUVs = new Dictionary<Mesh, Mesh>();
+            var blob = new Native.BinaryBlobWriter(Native.HasCallBinary);
 
             foreach (var terrain in Object.FindObjectsByType<Terrain>(FindObjectsSortMode.None))
             {
@@ -660,15 +662,15 @@ namespace UnityEngine.LightTransport
                         if (!meshIndex.TryGetValue(mesh, out int index))
                         {
                             meshIndex[mesh] = index = meshes.Count;
-                            var submeshes = new string[mesh.subMeshCount];
+                            var submeshes = new object[mesh.subMeshCount];
                             for (int sub = 0; sub < submeshes.Length; sub++)
-                                submeshes[sub] = BakedAtlas.Encoded<int>(mesh.GetTriangles(sub));
+                                submeshes[sub] = blob.AddValues<int>(mesh.GetTriangles(sub));
                             meshes.Add(new
                             {
-                                positions = BakedAtlas.Encoded<Vector3>(mesh.vertices),
-                                normals = BakedAtlas.Encoded<Vector3>(mesh.normals),
-                                uv = BakedAtlas.Encoded<Vector2>(mesh.uv),
-                                uv2 = BakedAtlas.Encoded<Vector2>(mesh.uv2),
+                                positions = blob.AddValues<Vector3>(mesh.vertices),
+                                normals = blob.AddValues<Vector3>(mesh.normals),
+                                uv = blob.AddValues<Vector2>(mesh.uv),
+                                uv2 = blob.AddValues<Vector2>(mesh.uv2),
                                 submeshes,
                             });
                         }
@@ -725,8 +727,8 @@ namespace UnityEngine.LightTransport
                             imageScaleOffset = new[] { scaleOffset.x, scaleOffset.y, scaleOffset.z, scaleOffset.w },
                             material = new
                             {
-                                albedo = new { width = MetaImageSize, height = MetaImageSize, data = Convert.ToBase64String(albedoBytes) },
-                                emissive = new { width = MetaImageSize, height = MetaImageSize, data = Convert.ToBase64String(emissionBytes) },
+                                albedo = new { width = MetaImageSize, height = MetaImageSize, data = blob.AddBytes(albedoBytes) },
+                                emissive = new { width = MetaImageSize, height = MetaImageSize, data = blob.AddBytes(emissionBytes) },
                                 doubleSided,
                             },
                         });
@@ -761,8 +763,6 @@ namespace UnityEngine.LightTransport
             }
 
             var sky = BakedAtlas.SkyOf(settings);
-            var skyBytes = new byte[sky.Length * sizeof(float)];
-            Buffer.BlockCopy(sky, 0, skyBytes, 0, skyBytes.Length);
             var payload = new
             {
                 meshes,
@@ -775,13 +775,14 @@ namespace UnityEngine.LightTransport
                     samples = settings.environmentSampleCount,
                     importanceSampling = settings.environmentImportanceSampling,
                     side = SkyFaceSize,
-                    faces = Convert.ToBase64String(skyBytes),
+                    faces = blob.AddValues<float>(sky),
                 },
             };
 
             bakeInput = new BakeInput
             {
                 PopulateJson = JsonSerializer.Serialize(payload),
+                PopulateBlob = blob.UseBinary ? blob.ToArray() : null,
                 Lights = lightMetas.ToArray(),
             };
             return true;
@@ -795,7 +796,9 @@ namespace UnityEngine.LightTransport
             if (!Native.IsReady) return false;
             try
             {
-                string answer = Native.Call("light-transport-populate", bakeInput.PopulateJson);
+                string answer = bakeInput.PopulateBlob != null && Native.HasCallBinary
+                    ? Native.CallBinary("light-transport-populate", bakeInput.PopulateJson, bakeInput.PopulateBlob, out _)
+                    : Native.Call("light-transport-populate", bakeInput.PopulateJson);
                 ulong worldId = JsonDocument.Parse(answer).RootElement.GetProperty("worldId").GetUInt64();
                 rrWorld.SetWorldId(worldId);
                 return true;
@@ -939,11 +942,13 @@ namespace UnityEngine.LightTransport
             if (!CpuDeviceBufferStore.TryByteRange(outBuf, outElemOffset, outElemCount, outElemBytes, out int outStartByte, out int expectedOutBytes))
                 return new IProbeIntegrator.Result(IProbeIntegrator.ResultType.InvalidInput, "Output slice out of range.");
 
-            string indicesB64 = null;
+            byte[] idxBuf = null;
+            int idxStartByte = 0, idxByteCount = 0;
+            bool hasIndices = false;
             if (lightIndices.HasValue)
             {
                 var li = lightIndices.Value;
-                if (!store.TryGetBuffer(li.Id, out var idxBuf))
+                if (!store.TryGetBuffer(li.Id, out idxBuf))
                     return new IProbeIntegrator.Result(IProbeIntegrator.ResultType.InvalidInput, "Unknown light indices buffer.");
                 ulong idxElemCount;
                 try
@@ -955,27 +960,34 @@ namespace UnityEngine.LightTransport
                     return new IProbeIntegrator.Result(IProbeIntegrator.ResultType.InvalidInput, "Light indices slice overflow.");
                 }
                 // Unity offsets only _positions by positionOffset; perProbeLightIndices is read from li.Offset.
-                if (!CpuDeviceBufferStore.TryByteRange(idxBuf, li.Offset, idxElemCount, 4UL, out int idxStartByte, out int idxByteCount))
+                if (!CpuDeviceBufferStore.TryByteRange(idxBuf, li.Offset, idxElemCount, 4UL, out idxStartByte, out idxByteCount))
                     return new IProbeIntegrator.Result(IProbeIntegrator.ResultType.InvalidInput, "Light indices slice out of range.");
-                indicesB64 = Convert.ToBase64String(idxBuf, idxStartByte, idxByteCount);
+                hasIndices = true;
             }
 
             try
             {
-                string req = JsonSerializer.Serialize(new
+                int kindCode = kind switch
                 {
-                    worldId = m_World.WorldId,
-                    kind,
-                    positions = Convert.ToBase64String(posBuf, posStartByte, posByteCount),
-                    sampleCount = Math.Max(sampleCount, 0),
-                    maxBounces = Math.Max(m_BounceCount, 0),
-                    pushoff = m_Pushoff,
+                    "direct" => 0,
+                    "indirect" => 1,
+                    "validity" => 2,
+                    "occlusion" => 3,
+                    _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+                };
+                var posSpan = new ReadOnlySpan<byte>(posBuf, posStartByte, posByteCount);
+                var idxSpan = hasIndices ? new ReadOnlySpan<byte>(idxBuf, idxStartByte, idxByteCount) : ReadOnlySpan<byte>.Empty;
+                byte[] bytes = Native.LightTransportIntegrate(
+                    m_World.WorldId,
+                    kindCode,
+                    posSpan,
+                    idxSpan,
+                    hasIndices,
+                    (uint)Math.Max(sampleCount, 0),
+                    (uint)Math.Max(m_BounceCount, 0),
+                    m_Pushoff,
                     ignoreEnvironment,
-                    maxLightsPerProbe,
-                    perProbeLightIndices = indicesB64,
-                });
-                string answer = Native.Call("light-transport-integrate", req);
-                byte[] bytes = Convert.FromBase64String(JsonDocument.Parse(answer).RootElement.GetProperty("data").GetString());
+                    maxLightsPerProbe);
                 if (bytes.Length != expectedOutBytes)
                     return new IProbeIntegrator.Result(IProbeIntegrator.ResultType.JobFailed, $"Unexpected result size {bytes.Length} (expected {expectedOutBytes}).");
 
@@ -1145,9 +1157,7 @@ namespace UnityEngine.LightTransport.PostProcessing
             if (src.Length != dst.Length) return false;
             if (src.Length == 0) return true;
             if (!Native.IsReady) return false;
-            string req = JsonSerializer.Serialize(new { sh = Convert.ToBase64String(src) });
-            string answer = Native.Call("light-transport-dering", req);
-            byte[] bytes = Convert.FromBase64String(JsonDocument.Parse(answer).RootElement.GetProperty("data").GetString());
+            byte[] bytes = Native.LightTransportDering(src);
             if (bytes.Length != dst.Length) return false;
             bytes.AsSpan().CopyTo(dst);
             return true;

@@ -297,7 +297,7 @@ namespace UnityEngine
         /// UVs at the size the layout (<paramref name="layout"/>, the bake's answer) gives it.
         /// Null, said, where they cannot be made: the direct light is baked alone.
         /// </summary>
-        static object Indirect(string path, LightingSettings settings, List<(MeshRenderer renderer, long fileId)> placed, string layout)
+        static object Indirect(string path, LightingSettings settings, List<(MeshRenderer renderer, long fileId)> placed, string layout, Native.BinaryBlobWriter blob)
         {
             string blueNoise = Path.Combine(UnityEditor.EditorApplication.applicationContentsPath ?? "", BlueNoiseData);
             if (!File.Exists(blueNoise))
@@ -346,8 +346,8 @@ namespace UnityEngine
                         for (int k = 0; k < shared.Length; k++) doubleSided[k] = shared[k] != null && shared[k].doubleSidedGI;
                         materials.Add(new
                         {
-                            albedo = new { width, height, data = Convert.ToBase64String(albedoBytes) },
-                            emissive = new { width, height, data = Convert.ToBase64String(emissionBytes) },
+                            albedo = new { width, height, data = blob != null ? blob.AddBytes(albedoBytes) : (object)Convert.ToBase64String(albedoBytes) },
+                            emissive = new { width, height, data = blob != null ? blob.AddBytes(emissionBytes) : (object)Convert.ToBase64String(emissionBytes) },
                             doubleSided,
                         });
                     }
@@ -368,8 +368,9 @@ namespace UnityEngine
             // black sky; whether the sky's light then reaches the texels is not.)
             if (settings.ao && settings.maxBounces == 0 && Array.Exists(sky, v => v != 0f))
                 Approximated("ao-nobounce-sky:" + path, $"{path}: ambient occlusion without bounces under a sky with light is not measured yet in Unbound's bake (Lightmapping.Bake).");
-            var skyBytes = new byte[sky.Length * sizeof(float)];
-            Buffer.BlockCopy(sky, 0, skyBytes, 0, skyBytes.Length);
+            object skyFaces = blob != null
+                ? blob.AddValues<float>(sky)
+                : Convert.ToBase64String(System.Runtime.InteropServices.MemoryMarshal.AsBytes(sky.AsSpan()));
             return new
             {
                 samples = settings.indirectSampleCount,
@@ -383,7 +384,7 @@ namespace UnityEngine
                     samples = settings.environmentSampleCount,
                     importanceSampling = settings.environmentImportanceSampling,
                     side = SkyFaceSize,
-                    faces = Convert.ToBase64String(skyBytes),
+                    faces = skyFaces,
                 },
             };
         }
@@ -534,7 +535,7 @@ namespace UnityEngine
         /// lights are converted through that delegate. Unsupported or unmeasured cases invoke
         /// <paramref name="warn"/> (and are skipped when <paramref name="skipUnmeasured"/> is true).</summary>
         internal static List<ExtractedLight> ExtractLights(IReadOnlyList<(long FileId, Light Light)> active, string path,
-            Action<string, string> warn, bool skipUnmeasured, bool renderPipeline, bool cookies = true)
+            Action<string, string> warn, bool skipUnmeasured, bool renderPipeline, bool cookies = true, Native.BinaryBlobWriter blob = null)
         {
             var lights = new List<ExtractedLight>();
             if (active == null || active.Count == 0) return lights;
@@ -711,7 +712,7 @@ namespace UnityEngine
                 if (light.cookie != null && !cookies)
                     warn("light-cookie:" + path + fileId, $"{path}: '{light.name}' has a cookie, which Unbound's integration does not apply: not measured.");
                 else if (light.cookie != null)
-                    cookie = Cookie(light, kind, path, fileId, warn);
+                    cookie = Cookie(light, kind, path, fileId, warn, blob);
                 // An area light is baked (the Editor offers no other mode); a mixed one is not
                 // measured.
                 if (kind >= 3 && light.lightmapBakeType != LightmapBakeType.Baked)
@@ -771,7 +772,7 @@ namespace UnityEngine
         /// said, where the bake does not apply it here: a cookie of an area light, a texture of
         /// another kind than the light takes (a 2D cookie for a spot or directional light, a cube
         /// for a point light), wrap modes that differ along its two axes.</summary>
-        static object Cookie(Light light, int kind, string path, long fileId, Action<string, string> warn)
+        static object Cookie(Light light, int kind, string path, long fileId, Action<string, string> warn, Native.BinaryBlobWriter blob)
         {
             byte[] alpha;
             int width, height, slices;
@@ -829,7 +830,7 @@ namespace UnityEngine
                 height,
                 slices,
                 repeat,
-                alpha = Convert.ToBase64String(alpha),
+                alpha = blob != null ? blob.AddBytes(alpha) : (object)Convert.ToBase64String(alpha),
                 size = light.cookieSize,
             };
         }
@@ -853,7 +854,7 @@ namespace UnityEngine
         /// under linear intensity, delegate-less render-pipeline Mixed lights, cookies through a
         /// RequestLightsDelegate or of a kind the light does not take (ignored), a Baked Shadow Radius
         /// or Angle with hard shadows.</summary>
-        internal static List<object> Lights(LoadedFile file, string path, int maxBounces = 2)
+        internal static List<object> Lights(LoadedFile file, string path, int maxBounces = 2, Native.BinaryBlobWriter blob = null)
         {
             var active = new List<(long FileId, Light Light)>();
             foreach (var pair in file.Objects)
@@ -863,7 +864,7 @@ namespace UnityEngine
                 active.Add((pair.Key, light));
             }
             var extracted = ExtractLights(active, path, Approximated, skipUnmeasured: true,
-                renderPipeline: UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline != null);
+                renderPipeline: UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline != null, blob: blob);
             var lights = new List<object>(extracted.Count);
             for (int i = 0; i < extracted.Count; i++) lights.Add(extracted[i].Json);
             // An area light among more point, spot and area lights than a surface of the
@@ -922,6 +923,7 @@ namespace UnityEngine
             var placed = new List<(MeshRenderer renderer, long fileId)>();
             var meshes = new List<object>();
             var meshIndex = new Dictionary<Mesh, int>();
+            var blob = new Native.BinaryBlobWriter(Native.HasCallBinary);
             using (Mesh.EngineReads())
             {
                 foreach (var (renderer, fileId) in FromFile(file))
@@ -955,14 +957,14 @@ namespace UnityEngine
                     if (!meshIndex.TryGetValue(mesh, out int index))
                     {
                         meshIndex[mesh] = index = meshes.Count;
-                        var submeshes = new string[mesh.subMeshCount];
-                        for (int sub = 0; sub < submeshes.Length; sub++) submeshes[sub] = Encoded<int>(mesh.GetTriangles(sub));
+                        var submeshes = new object[mesh.subMeshCount];
+                        for (int sub = 0; sub < submeshes.Length; sub++) submeshes[sub] = blob.AddValues<int>(mesh.GetTriangles(sub));
                         meshes.Add(new
                         {
-                            positions = Encoded<Vector3>(mesh.vertices),
-                            normals = Encoded<Vector3>(mesh.normals),
-                            uv = Encoded<Vector2>(mesh.uv),
-                            uv2 = Encoded<Vector2>(mesh.uv2),
+                            positions = blob.AddValues<Vector3>(mesh.vertices),
+                            normals = blob.AddValues<Vector3>(mesh.normals),
+                            uv = blob.AddValues<Vector2>(mesh.uv),
+                            uv2 = blob.AddValues<Vector2>(mesh.uv2),
                             submeshes,
                         });
                     }
@@ -1028,7 +1030,7 @@ namespace UnityEngine
             BakeResult result = null;
             try
             {
-                var lights = Lights(file, path, settings.maxBounces);
+                var lights = Lights(file, path, settings.maxBounces, blob);
                 var probes = Probes(file);
                 // A probe's samples are the Light Probe Sample Multiplier times a texel's
                 // (tests/projects/bakedbuffers SoftProbesMore: 8); a multiplier that is not a whole
@@ -1069,8 +1071,16 @@ namespace UnityEngine
                 // materials are not drawn.
                 object indirect = null;
                 if (images || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(BuffersVariable)))
-                    indirect = Indirect(path, settings, placed, Native.Call("baked-gi-bake", Request(true, null)));
-                var answer = Native.Call("baked-gi-bake", Request(false, indirect));
+                {
+                    string layoutAnswer = blob.UseBinary
+                        ? Native.CallBinary("baked-gi-bake", Request(true, null), blob.AsSpan(), out _)
+                        : Native.Call("baked-gi-bake", Request(true, null));
+                    indirect = Indirect(path, settings, placed, layoutAnswer, blob);
+                }
+                byte[] outBlob = null;
+                var answer = blob.UseBinary
+                    ? Native.CallBinary("baked-gi-bake", Request(false, indirect), blob.AsSpan(), out outBlob)
+                    : Native.Call("baked-gi-bake", Request(false, indirect));
                 entries = Read(answer, paths, lightmaps);
                 // A renderer or light of a prefab instance: how the lighting data names it is not
                 // measured (its IDs combine the instance's and the prefab's), so none is written.
@@ -1081,7 +1091,7 @@ namespace UnityEngine
                     foreach (var obj in file.Objects.Values)
                         if (obj is Light light && light != null && light.lightmapBakeType != LightmapBakeType.Realtime)
                             prefabs |= UnityEditor.PrefabUtility.IsPartOfPrefabInstance(light);
-                    var made = BakeResult.Of(answer, paths);
+                    var made = BakeResult.Of(answer, paths, outBlob);
                     string refused = ImagesRefused(prefabs, s_Approximated, indirect != null, made.LightsMeasured);
                     if (refused != null)
                         Warn("images:" + path, $"{path}: {refused}; Unbound's bake (Lightmapping.Bake) writes neither the lightmaps nor the lighting data.");
@@ -1127,15 +1137,15 @@ namespace UnityEngine
         /// measured), where it has any.</summary>
         internal JsonElement? LightProbes;
 
-        internal static BakeResult Of(string answer, IReadOnlyList<(string Path, long FileId)> sent)
+        internal static BakeResult Of(string answer, IReadOnlyList<(string Path, long FileId)> sent, byte[] outBlob = null)
         {
             var root = JsonDocument.Parse(answer).RootElement;
             var result = new BakeResult { Renderers = new(), Lights = new() };
             var images = root.GetProperty("images");
             result.Images = new byte[images.GetArrayLength()][];
-            for (int i = 0; i < result.Images.Length; i++) result.Images[i] = Convert.FromBase64String(images[i].GetString());
+            for (int i = 0; i < result.Images.Length; i++) result.Images[i] = Native.ReadBlobSlice(images[i], outBlob);
             byte[][] Decoded(string name) => root.TryGetProperty(name, out var list) && list.ValueKind == JsonValueKind.Array
-                ? list.EnumerateArray().Select(e => Convert.FromBase64String(e.GetString())).ToArray()
+                ? list.EnumerateArray().Select(e => Native.ReadBlobSlice(e, outBlob)).ToArray()
                 : Array.Empty<byte[]>();
             result.Directions = Decoded("directionImages");
             result.Shadowmasks = Decoded("shadowmaskImages");
