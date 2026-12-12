@@ -227,8 +227,9 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 .changed();
                         });
                         if changed {
-                            bridge.mutate(
+                            bridge.coalesce_mutate(
                                 "editor_camera_set",
+                                "grid_snap",
                                 json!({
                                     "snapEnabled": state.scene_snap_enabled,
                                     "moveSnap": state.scene_snap_step,
@@ -336,8 +337,9 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 )
                                 .changed()
                             {
-                                bridge.mutate(
+                                bridge.coalesce_mutate(
                                     "editor_camera_set",
+                                    "scene_fov",
                                     json!({ "fov": state.scene_fov }),
                                     "Set Camera FOV",
                                     false,
