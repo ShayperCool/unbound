@@ -64,18 +64,13 @@ pub use descriptions::{
 pub use materials::{MaterialDescription, TextureDescription};
 
 /// File extensions Unity's ModelImporter handles that this importer reads.
-pub const EXTENSIONS: &[&str] = &["fbx", "obj", "blend"];
+pub const EXTENSIONS: &[&str] = &["fbx", "obj", "dae", "blend"];
 
 /// Model formats the Editor's model importers take that this importer does not read, with why.
-/// The Editor's answers for `.dae` (its FBX SDK reader, with the FBX importer's conventions) and
-/// `.3ds` (its own 3DS importer) are recorded (docs/COMPATIBILITY_GAPS.md) but not implemented;
+/// `.3ds` (the Editor's 3DS importer) is recorded (docs/COMPATIBILITY_GAPS.md) but not implemented;
 /// `.dxf` is read by the Editor's FBX SDK too (unmeasured); `.max`, `.ma` and `.mb` the Editor
 /// converts with an installed 3ds Max or Maya (3ds Max runs on Windows only).
 const UNSUPPORTED_FORMATS: &[(&str, &str)] = &[
-    (
-        "dae",
-        "Collada (.dae) models are not imported by Unbound yet",
-    ),
     ("3ds", "3DS (.3ds) models are not imported by Unbound yet"),
     (
         "dxf",
@@ -1407,9 +1402,12 @@ fn import_with(
     meta: &Value,
 ) -> Result<ImportedModel> {
     let mtl = rules.mtl;
-    // A `.blend` file is the FBX Blender writes for it (see `blend`).
+    // A `.blend` file is the FBX Blender writes for it (see `blend`); a `.dae` file is converted
+    // from Collada XML to an in-memory FBX 7.4 document (see `collada`).
     let converted = if blend::is_blend(source) {
         Some(blend::convert(source, rules.blender_script.as_deref())?)
+    } else if collada::is_dae(source) {
+        collada::convert(bytes).ok()
     } else {
         None
     };
@@ -5322,6 +5320,7 @@ fn bone_weight(skin: &ufbx::SkinDeformer, vertex: usize) -> BoneWeight {
 
 mod axes;
 pub mod blend;
+mod collada;
 pub mod curves;
 mod descriptions;
 mod fbx_smoothing;

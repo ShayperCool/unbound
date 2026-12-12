@@ -5491,6 +5491,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "postcard",
  "rayon",
+ "roxmltree 0.21.3",
  "serde",
  "serde_bytes",
  "serde_json",

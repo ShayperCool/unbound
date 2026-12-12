@@ -35,6 +35,7 @@ exr = { version = "1", optional = true }
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "ogg", "vorbis", "flac", "aiff"], optional = true }
 # Models
 ufbx = { version = "0.11", optional = true }
+roxmltree = { version = "0.21", optional = true }
 # Original integer masks in compressed FBX smoothing arrays.
 miniz_oxide = { version = "0.8", optional = true }
 # The IDs Unity derives for imported objects its meta does not list (xxHash64).
@@ -81,6 +82,7 @@ full = [
     "dep:exr",
     "dep:symphonia",
     "dep:ufbx",
+    "dep:roxmltree",
     "dep:miniz_oxide",
     "dep:twox-hash",
     "dep:bevy_mikktspace",
