@@ -258,5 +258,85 @@ namespace UnityEngine.Tests
             Assert.Equal(new Color32(200, 100, 50, 255), TerrainRenderer.Tinted(new Color32(200, 100, 50, 255), white));
             Assert.Equal(new Color32(100, 50, 25, 126), TerrainRenderer.Tinted(new Color32(200, 100, 50, 255), new Color32(127, 127, 127, 126)));
         }
+
+        [Fact]
+        public void DestroyingPreResetTerrainDoesNotDeletePostResetTerrainTreeHandle()
+        {
+            var shader = Shader.Create("Tests/ResetEpochTerrainTree", 2000);
+            var mat = new Material(shader);
+            var mesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                triangles = new[] { 0, 1, 2 },
+            };
+            mesh.RecalculateBounds();
+            var prefab = new GameObject("ResetTreePrefab") { IsPersistentAsset = true };
+            prefab.AddComponent<MeshFilter>().sharedMesh = mesh;
+            prefab.AddComponent<MeshRenderer>().sharedMaterials = new[] { mat };
+
+            TerrainData MakeData() => new TerrainData
+            {
+                heightmapResolution = 33,
+                size = new Vector3(100f, 10f, 100f),
+                treePrototypes = new[] { new TreePrototype { prefab = prefab } },
+                treeInstances = new[]
+                {
+                    new TreeInstance
+                    {
+                        position = new Vector3(0.5f, 0f, 0.5f),
+                        widthScale = 1f,
+                        heightScale = 1f,
+                        color = Color.white,
+                        lightmapColor = Color.white,
+                        prototypeIndex = 0,
+                    },
+                },
+            };
+
+            var dataA = MakeData();
+            var dataB = MakeData();
+            var goA = Terrain.CreateTerrainGameObject(dataA);
+            GameObject goB = null;
+            var camGo = new GameObject("ResetCam");
+            var cam = camGo.AddComponent<Camera>();
+            camGo.transform.position = new Vector3(50f, 2f, 40f);
+            try
+            {
+                var terrainA = goA.GetComponent<Terrain>();
+                var ctx = new FrameBuilder.CameraContext { Camera = cam, Position = camGo.transform.position, Forward = Vector3.forward };
+                var draws = new List<FrameBuilder.DrawItem>();
+                terrainA.Renderer.CollectTrees(terrainA, dataA, ctx, draws);
+                Assert.Single(draws);
+
+                // Simulate RenderWorldNative.ResetAll(), create Terrain B (which receives handle 1),
+                // then destroy old Terrain A (which also held handle 1 from the prior epoch!).
+                RenderWorldNative.ResetAll();
+                goB = Terrain.CreateTerrainGameObject(dataB);
+                var terrainB = goB.GetComponent<Terrain>();
+                draws.Clear();
+                terrainB.Renderer.CollectTrees(terrainB, dataB, ctx, draws);
+                Assert.Single(draws);
+
+                Object.DestroyImmediate(goA);
+                goA = null;
+
+                // Terrain B's native handle must remain alive!
+                draws.Clear();
+                terrainB.Renderer.CollectTrees(terrainB, dataB, ctx, draws);
+                Assert.Single(draws);
+            }
+            finally
+            {
+                if (goA != null) Object.DestroyImmediate(goA);
+                if (goB != null) Object.DestroyImmediate(goB);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(dataA);
+                Object.DestroyImmediate(dataB);
+                Object.DestroyImmediate(prefab);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+            }
+        }
     }
 }

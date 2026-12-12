@@ -1071,5 +1071,59 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(baked);
             }
         }
+
+        [Fact]
+        public void RetainedSkinningUpdatesVertexAttributeQueriesWithoutCpuReadback()
+        {
+            Assert.True(SkinningNative.HasRetained);
+            var go = new GameObject("attr-change-smr");
+            var mesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                triangles = new[] { 0, 1, 2 },
+                boneWeights = new[]
+                {
+                    new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                },
+                bindposes = new[] { Matrix4x4.identity },
+            };
+            var smr = go.AddComponent<SkinnedMeshRenderer>();
+            smr.bones = new[] { go.transform };
+            smr.sharedMesh = mesh;
+            try
+            {
+                // Initial skin: position only (no normals, no tangents).
+                SkinnedMeshTests.NextSkinningFrame();
+                var drawn = smr.DrawGeometry(out _);
+                Assert.True(drawn.m_NativeSkinReadbackPending);
+                Assert.True(drawn.HasVertexAttribute(Rendering.VertexAttribute.Position));
+                Assert.False(drawn.HasVertexAttribute(Rendering.VertexAttribute.Normal));
+                Assert.False(drawn.HasVertexAttribute(Rendering.VertexAttribute.Tangent));
+
+                // Source mesh gains normals & tangents -> layout queries must reflect them BEFORE readback.
+                mesh.normals = new[] { Vector3.forward, Vector3.forward, Vector3.forward };
+                mesh.tangents = new[] { new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, 1) };
+                SkinnedMeshTests.NextSkinningFrame();
+                drawn = smr.DrawGeometry(out _);
+                Assert.True(drawn.m_NativeSkinReadbackPending);
+                Assert.True(drawn.HasVertexAttribute(Rendering.VertexAttribute.Normal));
+                Assert.True(drawn.HasVertexAttribute(Rendering.VertexAttribute.Tangent));
+
+                // Source mesh drops tangents -> layout queries must drop Tangent BEFORE readback.
+                mesh.tangents = null;
+                SkinnedMeshTests.NextSkinningFrame();
+                drawn = smr.DrawGeometry(out _);
+                Assert.True(drawn.m_NativeSkinReadbackPending);
+                Assert.True(drawn.HasVertexAttribute(Rendering.VertexAttribute.Normal));
+                Assert.False(drawn.HasVertexAttribute(Rendering.VertexAttribute.Tangent));
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(mesh);
+            }
+        }
     }
 }
