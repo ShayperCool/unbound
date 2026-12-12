@@ -829,6 +829,22 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         )
         assert batch_res["succeeded"] == 3 and batch_res["failed"] == 0, f"Batch facade failed: {batch_res}"
 
+        # Invalid domain action in batch_execute fails up front with zero partial mutations.
+        bad_batch = client.call_tool(
+            "batch_execute",
+            {
+                "operations": [
+                    {"tool": "gameobject_create", "arguments": {"name": "BatchMustNotExist"}},
+                    {"tool": "prefab", "arguments": {"action": "not_an_action"}},
+                ],
+            },
+            expect_error=True,
+        )
+        assert bad_batch["code"] == "invalid_argument"
+        assert bad_batch["details"]["index"] == 1
+        found_bad = client.call_tool("scene_find", {"name": "BatchMustNotExist", "matchMode": "exact"})
+        assert len(found_bad["results"]) == 0, f"Invalid batch mutated scene: {found_bad}"
+
         # Close cleanly via tool_call (session_close is non-eager).
         closed = client.call_tool("tool_call", {"name": "session_close", "arguments": {"discard": True}})
         assert closed["closed"] is True

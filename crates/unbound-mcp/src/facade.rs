@@ -610,7 +610,10 @@ fn build_meta_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: META_TOOL_SEARCH.to_string(),
-            description: "Searches domain facades and all 148 underlying tools by keyword, name, or domain. Call with no args to list all domains.".to_string(),
+            description: format!(
+                "Searches domain facades and all {} underlying tools by keyword, name, or domain. Call with no args to list all domains.",
+                all_tools().len()
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1054,12 +1057,64 @@ fn extract_forwarded_params(
         }
     };
 
-    for &meta_key in &["wait", "timeoutMs"] {
-        if !forwarded.contains_key(meta_key)
-            && let Some(val) = obj.get(meta_key)
-        {
-            forwarded.insert(meta_key.to_string(), val.clone());
+    let validate_wait = |val: &Value| -> Result<Option<bool>, String> {
+        match val {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(*b)),
+            _ => Err(format!(
+                "Parameter 'wait' for domain tool '{tool_name}' must be a boolean."
+            )),
         }
+    };
+    let validate_timeout = |val: &Value| -> Result<Option<u64>, String> {
+        match val {
+            Value::Null => Ok(None),
+            other => {
+                let ms = other.as_u64().ok_or_else(|| {
+                    format!(
+                        "Parameter 'timeoutMs' for domain tool '{tool_name}' must be an integer between 100 and 600000."
+                    )
+                })?;
+                if !(100..=600_000).contains(&ms) {
+                    return Err(format!(
+                        "Parameter 'timeoutMs' for domain tool '{tool_name}' must be between 100 and 600000."
+                    ));
+                }
+                Ok(Some(ms))
+            }
+        }
+    };
+
+    if let Some(val) = forwarded.get("wait").cloned() {
+        match validate_wait(&val)? {
+            Some(b) => {
+                forwarded.insert("wait".to_string(), Value::Bool(b));
+            }
+            None => {
+                forwarded.remove("wait");
+            }
+        }
+    }
+    if let Some(val) = obj.get("wait")
+        && let Some(b) = validate_wait(val)?
+    {
+        forwarded.insert("wait".to_string(), Value::Bool(b));
+    }
+
+    if let Some(val) = forwarded.get("timeoutMs").cloned() {
+        match validate_timeout(&val)? {
+            Some(ms) => {
+                forwarded.insert("timeoutMs".to_string(), Value::Number(ms.into()));
+            }
+            None => {
+                forwarded.remove("timeoutMs");
+            }
+        }
+    }
+    if let Some(val) = obj.get("timeoutMs")
+        && let Some(ms) = validate_timeout(val)?
+    {
+        forwarded.insert("timeoutMs".to_string(), Value::Number(ms.into()));
     }
 
     Ok(Value::Object(forwarded))
@@ -1165,6 +1220,17 @@ pub fn translate_batch_execute_arguments(
             continue;
         };
 
+        if op_tool == "batch_execute" {
+            return Err(BatchTranslateError {
+                code: "recursive_batch",
+                message: format!(
+                    "Operation at index {i} cannot invoke 'batch_execute' recursively."
+                ),
+                index: i,
+                tool: op_tool,
+            });
+        }
+
         if is_meta_tool(&op_tool) {
             return Err(BatchTranslateError {
                 code: "disallowed_in_batch",
@@ -1267,15 +1333,20 @@ fn score_tool(
             tok_score = tok_score.max(70);
         }
 
+        let desc_match = desc_lower.contains(tok.as_str());
+        if desc_match {
+            tok_score = tok_score.max(55);
+        }
+
         if keywords
             .iter()
             .any(|kw| *kw == tok.as_str() || kw.contains(tok.as_str()))
         {
-            tok_score = tok_score.max(60);
+            tok_score = tok_score.max(25);
         }
 
-        if desc_lower.contains(tok.as_str()) {
-            tok_score = tok_score.max(30);
+        if desc_match && tok_score > 55 {
+            tok_score += 25;
         }
 
         if tok_score > 0 {
@@ -1621,6 +1692,59 @@ mod tests {
         let err = resolve_domain_call("terrain", json!({ "action": "create", "width": 100 }))
             .unwrap_err();
         assert!(err.contains("width") && err.contains("params"), "err={err}");
+
+        // wait/timeoutMs validation, null handling, and top-level precedence over params.
+        let (_, args_override) = resolve_domain_call(
+            "navmesh",
+            json!({
+                "action": "bake",
+                "params": { "wait": null, "timeoutMs": 1200 },
+                "wait": false,
+                "timeoutMs": 5000
+            }),
+        )
+        .unwrap();
+        assert_eq!(args_override["wait"], false);
+        assert_eq!(args_override["timeoutMs"], 5000);
+
+        let (_, args_null) = resolve_domain_call(
+            "navmesh",
+            json!({
+                "action": "bake",
+                "params": { "wait": null, "timeoutMs": null },
+                "wait": null,
+                "timeoutMs": null
+            }),
+        )
+        .unwrap();
+        assert!(args_null.get("wait").is_none());
+        assert!(args_null.get("timeoutMs").is_none());
+
+        assert!(
+            resolve_domain_call("navmesh", json!({ "action": "bake", "wait": "false" }))
+                .unwrap_err()
+                .contains("wait")
+        );
+        assert!(
+            resolve_domain_call("navmesh", json!({ "action": "bake", "timeoutMs": "5000" }))
+                .unwrap_err()
+                .contains("timeoutMs")
+        );
+        assert!(
+            resolve_domain_call("navmesh", json!({ "action": "bake", "timeoutMs": -10 }))
+                .unwrap_err()
+                .contains("timeoutMs")
+        );
+        assert!(
+            resolve_domain_call("navmesh", json!({ "action": "bake", "timeoutMs": 0 }))
+                .unwrap_err()
+                .contains("timeoutMs")
+        );
+        assert!(
+            resolve_domain_call("navmesh", json!({ "action": "bake", "timeoutMs": 600_001 }))
+                .unwrap_err()
+                .contains("timeoutMs")
+        );
     }
 
     #[test]
@@ -1662,6 +1786,65 @@ mod tests {
         assert!(names.contains(&"terrain"));
         assert!(names.contains(&"terrain_create"));
         assert!(names.contains(&"terrain_heights_get"));
+
+        // Description matches must outrank generic domain keywords so specific tools stay in top results.
+        for kw in ["skybox", "fog"] {
+            let res = search_tools(&json!({ "query": kw })).unwrap();
+            let names: Vec<&str> = res["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            let get_pos = names
+                .iter()
+                .position(|n| *n == "render_settings_get")
+                .unwrap_or_else(|| panic!("render_settings_get missing for '{kw}': {names:?}"));
+            let set_pos = names
+                .iter()
+                .position(|n| *n == "render_settings_set")
+                .unwrap_or_else(|| panic!("render_settings_set missing for '{kw}': {names:?}"));
+            assert!(
+                get_pos < 4 && set_pos < 4,
+                "expected render_settings_get/set in top 4 for '{kw}', got {names:?}"
+            );
+        }
+
+        let grav = search_tools(&json!({ "query": "gravity" })).unwrap();
+        let grav_names: Vec<&str> = grav["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let ps_get = grav_names
+            .iter()
+            .position(|n| *n == "physics_settings_get")
+            .unwrap();
+        let ps_set = grav_names
+            .iter()
+            .position(|n| *n == "physics_settings_set")
+            .unwrap();
+        assert!(
+            ps_get < 4 && ps_set < 4,
+            "expected physics_settings_get/set in top 4 for 'gravity', got {grav_names:?}"
+        );
+
+        // Edge cases: null args, unknown domain, invalid limit, unknown parameter.
+        assert_eq!(search_tools(&Value::Null).unwrap()["mode"], "directory");
+        let unknown_dom = search_tools(&json!({ "domain": "nonexistent" })).unwrap();
+        assert_eq!(unknown_dom["totalMatches"], 0);
+        assert!(
+            unknown_dom["availableDomains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == "navmesh")
+        );
+        assert!(search_tools(&json!({ "limit": 0 })).is_err());
+        assert!(search_tools(&json!({ "limit": 51 })).is_err());
+        assert!(search_tools(&json!({ "limit": "10" })).is_err());
+        assert!(search_tools(&json!({ "category": "navmesh" })).is_err());
     }
 
     #[test]
@@ -1703,6 +1886,26 @@ mod tests {
         .unwrap_err();
         assert_eq!(meta_err.code, "disallowed_in_batch");
         assert_eq!(meta_err.index, 0);
+
+        let search_err = translate_batch_execute_arguments(json!({
+            "operations": [
+                { "tool": "tool_search", "arguments": {} }
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(search_err.code, "disallowed_in_batch");
+        assert_eq!(search_err.index, 0);
+
+        // Recursive batch_execute at index 0 must fail before index 1's disallowed meta-tool.
+        let rec_err = translate_batch_execute_arguments(json!({
+            "operations": [
+                { "tool": "batch_execute", "arguments": { "operations": [] } },
+                { "tool": "tool_call", "arguments": { "name": "shader_list" } }
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(rec_err.code, "recursive_batch");
+        assert_eq!(rec_err.index, 0);
 
         let bad_action = translate_batch_execute_arguments(json!({
             "operations": [

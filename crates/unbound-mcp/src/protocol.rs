@@ -1327,4 +1327,106 @@ mod tests {
 
         worker.join().unwrap();
     }
+
+    #[test]
+    fn tool_call_and_batch_execute_validation_edge_cases_never_dispatch_to_main_thread() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Compiling);
+
+        // tool_call -> tool_search works during busy phase, and null arguments default to {}.
+        let via_tc: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":"tool_search","arguments":null}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(via_tc["result"]["isError"], false);
+        let via_tc_payload: Value =
+            serde_json::from_str(via_tc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(via_tc_payload["mode"], "directory");
+
+        // tool_call edge cases: unknown top-level param, non-object arguments.
+        let extra_param: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":"session_status","extra":true}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(extra_param["result"]["isError"], true);
+        let extra_payload: Value = serde_json::from_str(
+            extra_param["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(extra_payload["code"], "invalid_argument");
+
+        let non_obj_args: Value = serde_json::from_str(
+            &router
+                .handle_message(
+                    r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tool_call","arguments":{"name":"session_status","arguments":[1,2,3]}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(non_obj_args["result"]["isError"], true);
+        let non_obj_payload: Value = serde_json::from_str(
+            non_obj_args["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(non_obj_payload["code"], "invalid_argument");
+
+        shared.set_phase(SessionPhase::Edit);
+
+        // tool_call("batch_execute", ...) rejects recursive batch_execute, tool_call, tool_search,
+        // and valid op 0 + invalid domain op 1 up front WITHOUT sending anything to main thread.
+        for (id, ops_json, expected_code, expected_index) in [
+            (
+                10,
+                r#"[{"tool":"batch_execute","arguments":{"operations":[]}},{"tool":"tool_call","arguments":{"name":"shader_list"}}]"#,
+                "recursive_batch",
+                0,
+            ),
+            (
+                11,
+                r#"[{"tool":"tool_call","arguments":{"name":"shader_list"}}]"#,
+                "disallowed_in_batch",
+                0,
+            ),
+            (
+                12,
+                r#"[{"tool":"tool_search","arguments":{}}]"#,
+                "disallowed_in_batch",
+                0,
+            ),
+            (
+                13,
+                r#"[{"tool":"gameobject_create","arguments":{"name":"ShouldNotRun"}},{"tool":"prefab","arguments":{"action":"invalid_action"}}]"#,
+                "invalid_argument",
+                1,
+            ),
+        ] {
+            let msg = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"tool_call","arguments":{{"name":"batch_execute","arguments":{{"operations":{ops_json}}}}}}}}}"#
+            );
+            let resp: Value = serde_json::from_str(&router.handle_message(&msg).unwrap()).unwrap();
+            assert_eq!(resp["result"]["isError"], true);
+            let payload: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(payload["code"], expected_code);
+            assert_eq!(payload["details"]["index"], expected_index);
+        }
+
+        assert!(
+            rx.try_recv().is_err(),
+            "invalid batch_execute requests must never dispatch commands to the main thread"
+        );
+    }
 }
