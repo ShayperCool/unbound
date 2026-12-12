@@ -84,6 +84,9 @@ namespace Unbound.Runtime
     [InlineArray(4)]
     internal struct NativeFloat4 { float m_E0; }
 
+    [InlineArray(8)]
+    internal struct NativeFloat8 { float m_E0; }
+
     [InlineArray(32)]
     internal struct NativeFloat32 { float m_E0; }
 
@@ -348,13 +351,86 @@ namespace Unbound.Runtime
         internal uint* FallbackPtr;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeTerrainTreePartDesc
+    {
+        internal uint ProtoIndex;
+        internal uint PartIndex;
+        internal uint Flags;
+        internal uint LodLevelsMask;
+        internal uint LodCount;
+        internal int LodForced;
+        internal float LodSize;
+        internal Vector3 LodLocalRef;
+        internal Quaternion RootRot;
+        internal Vector3 RootScale;
+        internal Matrix4x4 PartToRoot;
+        internal Vector3 MeshBoundsCenter;
+        internal Vector3 MeshBoundsExtents;
+        internal float BbWidth;
+        internal float BbHeight;
+        internal float BbBottom;
+        internal NativeFloat8 LodThresholds;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeTerrainTreeInstance
+    {
+        internal Vector3 Position;
+        internal float WidthScale;
+        internal float HeightScale;
+        internal float Rotation;
+        internal int PrototypeIndex;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeTerrainTreeCullParams
+    {
+        internal Vector3 CamPos;
+        internal float TreeDistance;
+        internal float MeshCutoffSq;
+        internal int HasAtlas;
+        internal NativeLodParams Lod;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeTerrainTreeVisibleDraw
+    {
+        internal uint TreeIndex;
+        internal uint PartIndex;
+        internal uint ProtoIndex;
+        internal uint Flags;
+        internal float AcrossDist;
+        internal Matrix4x4 Model;
+        internal Vector3 BoundsCenter;
+        internal Vector3 BoundsExtents;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeTerrainLegacyBillboard
+    {
+        internal uint TreeIndex;
+        internal uint PartIndex;
+        internal float AcrossSq;
+        internal Vector3 WorldPos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeTerrainTreeCullCounts
+    {
+        internal uint DrawCount;
+        internal uint BillboardCount;
+        internal uint WrittenDraws;
+        internal uint WrittenBillboards;
+    }
+
     /// <summary>
     /// Native <c>RenderWorldApi</c> C function table (<c>crates/unbound-world/src/ffi.rs</c>).
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 4;
+        internal const uint CurrentVersion = 5;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -387,6 +463,9 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<uint, NativeShadowSplitCullParams*, NativeShadowEmitParams*, NativeShadowEmitResult*, void> DrawTableCullAndEmitShadowSplit;
         internal delegate* unmanaged[Cdecl]<uint, uint*, uint, NativeVisibleEmitParams*, NativeShadowEmitResult*, void> DrawTableCollectAndEmitVisible;
         internal delegate* unmanaged[Cdecl]<uint, NativeShadowEmitParams*, NativeSortKey*, uint, NativeShadowEmitResult*, void> DrawTableSortAndEmitMixed;
+        internal delegate* unmanaged[Cdecl]<uint, float*, float*, NativeTerrainTreePartDesc*, uint, NativeTerrainTreeInstance*, uint, uint> TerrainTreesUpsert;
+        internal delegate* unmanaged[Cdecl]<uint, void> TerrainTreesDestroy;
+        internal delegate* unmanaged[Cdecl]<uint, NativeTerrainTreeCullParams*, NativeTerrainTreeVisibleDraw*, uint, NativeTerrainLegacyBillboard*, uint, NativeTerrainTreeCullCounts*, void> TerrainTreesCull;
     }
 
     /// <summary>
@@ -419,8 +498,13 @@ namespace Unbound.Runtime
         internal const int DispatchLocalTrs = 1;
         internal const int DispatchParent = 2;
 
+        internal const uint TreePartFlagLegacy = 1u << 0;
+        internal const uint TreePartFlagBillboard = 1u << 1;
+        internal const uint TreePartFlagHasLod = 1u << 2;
+
         static RenderWorldApi* s_Api;
         static ulong* s_TransformEpochPtr;
+        static int s_ResetEpoch = 1;
         static int s_DynamicSyncEpoch = 1;
         static int s_SyncedDynamicEpoch = -1;
         static int s_SyncedDynamicFrame = int.MinValue;
@@ -432,6 +516,7 @@ namespace Unbound.Runtime
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void InvalidateDynamicSync() => s_DynamicSyncEpoch++;
+        internal static int ResetEpoch => s_ResetEpoch;
         internal static int DynamicSyncEpoch => s_DynamicSyncEpoch;
         internal static bool HasTransformEpoch => s_TransformEpochPtr != null;
         internal static ulong CurrentTransformEpoch => s_TransformEpochPtr != null ? *s_TransformEpochPtr : 0UL;
@@ -445,6 +530,8 @@ namespace Unbound.Runtime
         static NativeCullingGroupEvent[] s_CullingGroupEventScratch = new NativeCullingGroupEvent[256];
         static nint[] s_DispatchHeaders = new nint[256];
         static uint[] s_DispatchSlots = new uint[256];
+        static NativeTerrainTreeVisibleDraw[] s_TerrainTreeDrawsScratch = new NativeTerrainTreeVisibleDraw[256];
+        static NativeTerrainLegacyBillboard[] s_TerrainTreeBillboardsScratch = new NativeTerrainLegacyBillboard[128];
 
         // Dynamic-bounds renderers (SkinnedMeshRenderer, ParticleSystemRenderer, TrailRenderer,
         // LineRenderer, BillboardRenderer, VFXRenderer, TilemapRenderer, SpriteShapeRenderer,
@@ -529,6 +616,7 @@ namespace Unbound.Runtime
 
         internal static void ResetAll()
         {
+            s_ResetEpoch++;
             s_DynamicRenderers.Clear();
             s_MeshBoundRenderers.Clear();
             s_GpuDrivenRenderers.Clear();
@@ -1498,6 +1586,91 @@ namespace Unbound.Runtime
             {
                 api->DrawTableSortAndEmitMixed(tableId, ep, fbPtr, (uint)fallbackKeys.Length, rp);
             }
+        }
+
+        internal static bool HasTerrainTrees =>
+            s_Api != null && s_Api->TerrainTreesUpsert != null && s_Api->TerrainTreesCull != null;
+
+        internal static uint UpsertTerrainTrees(
+            uint handle,
+            Vector3 origin,
+            Vector3 terrainSize,
+            ReadOnlySpan<NativeTerrainTreePartDesc> parts,
+            ReadOnlySpan<NativeTerrainTreeInstance> instances)
+        {
+            var api = s_Api;
+            if (api == null || api->TerrainTreesUpsert == null) return 0;
+            fixed (NativeTerrainTreePartDesc* pPtr = parts)
+            fixed (NativeTerrainTreeInstance* iPtr = instances)
+            {
+                return api->TerrainTreesUpsert(
+                    handle,
+                    &origin.x,
+                    &terrainSize.x,
+                    pPtr,
+                    (uint)parts.Length,
+                    iPtr,
+                    (uint)instances.Length);
+            }
+        }
+
+        internal static void DestroyTerrainTrees(uint handle)
+        {
+            if (handle == 0) return;
+            var api = s_Api;
+            if (api != null && api->TerrainTreesDestroy != null)
+                api->TerrainTreesDestroy(handle);
+        }
+
+        internal static bool TryCullTerrainTrees(
+            uint handle,
+            in NativeTerrainTreeCullParams cullParams,
+            out ReadOnlySpan<NativeTerrainTreeVisibleDraw> draws,
+            out ReadOnlySpan<NativeTerrainLegacyBillboard> billboards)
+        {
+            draws = ReadOnlySpan<NativeTerrainTreeVisibleDraw>.Empty;
+            billboards = ReadOnlySpan<NativeTerrainLegacyBillboard>.Empty;
+            var api = s_Api;
+            if (handle == 0 || api == null || api->TerrainTreesCull == null) return false;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                NativeTerrainTreeCullCounts counts = default;
+                fixed (NativeTerrainTreeCullParams* pPtr = &cullParams)
+                fixed (NativeTerrainTreeVisibleDraw* dPtr = s_TerrainTreeDrawsScratch)
+                fixed (NativeTerrainLegacyBillboard* bPtr = s_TerrainTreeBillboardsScratch)
+                {
+                    api->TerrainTreesCull(
+                        handle,
+                        pPtr,
+                        dPtr,
+                        (uint)s_TerrainTreeDrawsScratch.Length,
+                        bPtr,
+                        (uint)s_TerrainTreeBillboardsScratch.Length,
+                        &counts);
+                }
+
+                bool needGrow = false;
+                if (counts.DrawCount > (uint)s_TerrainTreeDrawsScratch.Length)
+                {
+                    int newLen = Math.Max((int)counts.DrawCount, s_TerrainTreeDrawsScratch.Length * 2);
+                    s_TerrainTreeDrawsScratch = new NativeTerrainTreeVisibleDraw[newLen];
+                    needGrow = true;
+                }
+                if (counts.BillboardCount > (uint)s_TerrainTreeBillboardsScratch.Length)
+                {
+                    int newLen = Math.Max((int)counts.BillboardCount, s_TerrainTreeBillboardsScratch.Length * 2);
+                    s_TerrainTreeBillboardsScratch = new NativeTerrainLegacyBillboard[newLen];
+                    needGrow = true;
+                }
+                if (!needGrow)
+                {
+                    draws = s_TerrainTreeDrawsScratch.AsSpan(0, (int)counts.WrittenDraws);
+                    billboards = s_TerrainTreeBillboardsScratch.AsSpan(0, (int)counts.WrittenBillboards);
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

@@ -14,13 +14,17 @@ use crate::math;
 use crate::particles::{self, ParticleApi};
 use crate::render_world;
 use crate::skinning::{self, SkinningApi};
+use crate::terrain_trees::{
+    self, NativeTerrainLegacyBillboard, NativeTerrainTreeCullCounts, NativeTerrainTreeCullParams,
+    NativeTerrainTreeInstance, NativeTerrainTreePartDesc, NativeTerrainTreeVisibleDraw,
+};
 use crate::world;
 
 /// Version of [`WorldApi`]; both Rust and managed sides verify this before installing.
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 4;
+pub const RENDER_WORLD_API_VERSION: u32 = 5;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -224,6 +228,27 @@ pub struct RenderWorldApi {
         u32,
         *mut NativeShadowEmitResult,
     ),
+
+    // Version 5: Native Terrain tree SoA instancing, culling, LOD & prototype batching.
+    pub terrain_trees_upsert: extern "C" fn(
+        u32,
+        *const f32,
+        *const f32,
+        *const NativeTerrainTreePartDesc,
+        u32,
+        *const NativeTerrainTreeInstance,
+        u32,
+    ) -> u32,
+    pub terrain_trees_destroy: extern "C" fn(u32),
+    pub terrain_trees_cull: extern "C" fn(
+        u32,
+        *const NativeTerrainTreeCullParams,
+        *mut NativeTerrainTreeVisibleDraw,
+        u32,
+        *mut NativeTerrainLegacyBillboard,
+        u32,
+        *mut NativeTerrainTreeCullCounts,
+    ),
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -258,6 +283,9 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     draw_table_cull_and_emit_shadow_split: rw_draw_table_cull_and_emit_shadow_split,
     draw_table_collect_and_emit_visible: rw_draw_table_collect_and_emit_visible,
     draw_table_sort_and_emit_mixed: rw_draw_table_sort_and_emit_mixed,
+    terrain_trees_upsert: terrain_trees::rw_terrain_trees_upsert,
+    terrain_trees_destroy: terrain_trees::rw_terrain_trees_destroy,
+    terrain_trees_cull: terrain_trees::rw_terrain_trees_cull,
 };
 
 static API: WorldApi = WorldApi {
@@ -1134,6 +1162,7 @@ extern "C" fn rw_reset_all() {
             rw.lod_groups.clear();
             rw.clear_all_draw_tables();
         });
+        terrain_trees::reset_all();
     })
 }
 
