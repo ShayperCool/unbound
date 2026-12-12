@@ -7,7 +7,7 @@
     "managed/UnityEngine/Video/",
     "managed/UnityEngine/Audio/",
     "crates/unbound-runtime/src/video.rs",
-    "crates/unbound-runtime/src/audio/",
+    "crates/unbound-audio/src/",
     "tests/projects/videoaudio/",
     "tests/projects/video/"
   ]

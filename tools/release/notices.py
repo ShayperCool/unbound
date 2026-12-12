@@ -201,7 +201,7 @@ IN_FILE_NOTICES = [
      'Yoga is Copyright', 'yoga/blob/1.9.0/LICENSE', 'Facebook, Inc. and its affiliates (2014-present)'),
     ('Clipper 6.4.2 (C#)', 'managed/UnityEngine/Physics2D/Clipper/clipper.cs',
      'Author    :  Angus Johnson', 'LICENSE_1_0.txt', None),
-    ('Ooura FFT (fft4g, Rust port)', 'crates/unbound-runtime/src/audio/pitch.rs',
+    ('Ooura FFT (fft4g, Rust port)', 'crates/unbound-audio/src/pitch.rs',
      'Copyright Takuya OOURA', 'Permission: use, copy', None),
     ('NVIDIA Video Codec SDK header (nvEncodeAPI.h)', 'crates/unbound-remote/native/nvenc/nvEncodeAPI.h',
      'This copyright notice applies', 'OTHER DEALINGS IN THE SOFTWARE', None),

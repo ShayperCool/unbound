@@ -2896,7 +2896,7 @@ mod generated {
         };
         let api = read("crates/unbound-runtime/src/native_api.rs");
         let mut aliases = HashMap::new();
-        for item in read("crates/unbound-runtime/src/audio/protocol.rs").items {
+        for item in read("crates/unbound-audio/src/protocol.rs").items {
             if let syn::Item::Type(t) = item
                 && let syn::Type::BareFn(f) = *t.ty
             {

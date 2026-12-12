@@ -7,7 +7,7 @@
     "crates/unbound-assets/src/audio.rs",
     "crates/unbound-assets/src/audio_download.rs",
     "crates/unbound-assets/src/tracker.rs",
-    "crates/unbound-runtime/src/audio/",
+    "crates/unbound-audio/src/",
     "crates/unbound-runtime/src/state.rs",
     "managed/UnityEngine/Audio/",
     "managed/UnityEngine/Networking/AudioDownloads.cs",

@@ -4,6 +4,6 @@
  "engine_paths": [
   "managed/UnityEngine/Audio/AudioFilterComponents.cs",
   "managed/UnityEngine/Audio/AudioSource.cs",
-  "crates/unbound-runtime/src/audio/effects.rs"
+  "crates/unbound-audio/src/effects.rs"
  ]
 }
