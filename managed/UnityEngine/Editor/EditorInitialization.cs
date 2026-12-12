@@ -220,7 +220,14 @@ namespace UnityEditor
                 if (!doc.RootElement.TryGetProperty("pending", out var pending) || !pending.GetBoolean())
                     return false;
                 if (doc.RootElement.TryGetProperty("canRestart", out var canRestart) && !canRestart.GetBoolean())
+                {
+                    // Drain the pending startup compile request on the native side without raising
+                    // beforeAssemblyReload so the capped session enters and stays in Play mode
+                    // instead of triggering a frame-1 mid-play restart loop.
+                    CallNativeForStartupCompile("request-startup-compile-restart", "{}");
+                    Debug.LogWarning("Unbound: startup script compilation relaunch limit reached; continuing into Play mode without restarting again");
                     return false;
+                }
                 UnityEditor.AssemblyReloadEvents.RaiseBefore();
                 string payload = System.Text.Json.JsonSerializer.Serialize(new
                 {
@@ -392,6 +399,19 @@ namespace UnityEditor
                 t0 = EditorSession.PlayPerfNow();
                 RunInitializeOnLoad(scan);
                 msInitOnLoad = EditorSession.PlayPerfMs(t0);
+                if (enteringPlayMode && abortOnStartupCompile)
+                {
+                    DomainLoading = false;
+                    PlayModeDomainLoading = false;
+                    if (TryAbortForStartupCompile())
+                    {
+                        enteredPlayMode = false;
+                        EditorSession.EndEnteringPlayMode(entered: false);
+                        return true;
+                    }
+                    DomainLoading = true;
+                    PlayModeDomainLoading = true;
+                }
                 if (enteringPlayMode && !alreadyLeftEditMode && !EditorSession.KeepsScenesForPlay
                     && !EditorSession.CanStartDirectPlayFromEditMode(out preProblem, out preparedInitial))
                 {

@@ -316,6 +316,7 @@ unsafe fn launch(
                 let entry = bytes(*at);
                 if !entry.starts_with(b"UNBOUND_PROJECT_DATA=")
                     && !entry.starts_with(b"UNBOUND_SCRIPT_RELOAD=")
+                    && !entry.starts_with(b"UNBOUND_STARTUP_COMPILE_RELAUNCHES=")
                     && !entry.starts_with(b"UNBOUND_SESSION_STATE_FILE=")
                 {
                     if kept + 2 == ENV_LIMIT {

@@ -149,12 +149,19 @@ fn can_startup_compile_restart_from(relaunches: Option<&str>) -> bool {
 
 /// Requests an immediate pre-Play-mode restart when startup `[InitializeOnLoad]` scripts asked for
 /// script compilation (for example after adding scripting defines), up to
-/// [`MAX_STARTUP_COMPILE_RELAUNCHES`] consecutive relaunches.
+/// [`MAX_STARTUP_COMPILE_RELAUNCHES`] consecutive relaunches. Always drains `COMPILE_REQUESTED`
+/// when the cap is reached so the capped session enters and stays in Play mode instead of
+/// restarting on frame 1 and resetting the relaunch counter.
 pub(crate) fn request_startup_compile_restart(session_state: Option<String>) -> bool {
-    if !can_startup_compile_restart() {
-        return false;
-    }
-    if !COMPILE_REQUESTED.swap(false, Ordering::SeqCst) {
+    request_startup_compile_restart_with_limit(session_state, can_startup_compile_restart())
+}
+
+fn request_startup_compile_restart_with_limit(
+    session_state: Option<String>,
+    allowed: bool,
+) -> bool {
+    let had_pending = COMPILE_REQUESTED.swap(false, Ordering::SeqCst);
+    if !had_pending || !allowed {
         return false;
     }
     if let Some(snapshot) = session_state
@@ -1234,5 +1241,29 @@ mod tests {
             &MAX_STARTUP_COMPILE_RELAUNCHES.to_string()
         )));
         assert!(!can_startup_compile_restart_from(Some("99")));
+    }
+
+    #[test]
+    fn startup_compile_restart_clears_pending_flag_when_cap_is_reached() {
+        use super::{
+            COMPILE_REQUESTED, RESTART, STARTUP_COMPILE_RESTART, has_pending_compile_request,
+            request_compilation, request_startup_compile_restart_with_limit,
+        };
+        use std::sync::atomic::Ordering;
+
+        let prev_compile = COMPILE_REQUESTED.swap(false, Ordering::SeqCst);
+        let prev_restart = RESTART.swap(false, Ordering::SeqCst);
+        let prev_startup = STARTUP_COMPILE_RESTART.swap(false, Ordering::SeqCst);
+
+        request_compilation();
+        assert!(has_pending_compile_request());
+        assert!(!request_startup_compile_restart_with_limit(None, false));
+        assert!(!has_pending_compile_request());
+        assert!(!RESTART.load(Ordering::SeqCst));
+        assert!(!STARTUP_COMPILE_RESTART.load(Ordering::SeqCst));
+
+        COMPILE_REQUESTED.store(prev_compile, Ordering::SeqCst);
+        RESTART.store(prev_restart, Ordering::SeqCst);
+        STARTUP_COMPILE_RESTART.store(prev_startup, Ordering::SeqCst);
     }
 }

@@ -145,17 +145,38 @@ namespace UnityEngine.Tests
                 EditorSettings.enterPlayModeOptionsEnabled = true;
                 EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
 
-                // Control 1: relaunch cap reached (canRestart=false) proceeds into Play mode.
-                Native.CallOverride = (method, _) => method switch
+                // Control 1: relaunch cap reached (canRestart=false) drains the native compile
+                // request without raising beforeAssemblyReload and proceeds into Play mode.
+                int beforeReloads = 0;
+                bool cappedPending = true;
+                AssemblyReloadEvents.AssemblyReloadCallback onBefore = () => beforeReloads++;
+                AssemblyReloadEvents.beforeAssemblyReload += onBefore;
+                try
                 {
-                    "has-pending-compile-request" => "{\"pending\":true,\"canRestart\":false}",
-                    "request-startup-compile-restart" => (++restartCalls > 0) ? "{\"restarting\":true}" : "{\"restarting\":false}",
-                    _ => null,
-                };
-                EditorSession.IsPlaying = true;
-                EditorInitialization.BeforePlayMode();
-                Assert.Equal(0, restartCalls);
-                Assert.True(EditorSession.IsPlaying);
+                    Native.CallOverride = (method, _) =>
+                    {
+                        if (method == "has-pending-compile-request")
+                            return cappedPending ? "{\"pending\":true,\"canRestart\":false}" : "{\"pending\":false,\"canRestart\":false}";
+                        if (method == "request-startup-compile-restart")
+                        {
+                            restartCalls++;
+                            cappedPending = false;
+                            return "{\"restarting\":false}";
+                        }
+                        return null;
+                    };
+                    EditorSession.IsPlaying = true;
+                    EditorInitialization.BeforePlayMode();
+                    Assert.False(cappedPending);
+                    Assert.Equal(1, restartCalls);
+                    Assert.Equal(0, beforeReloads);
+                    Assert.True(EditorSession.IsPlaying);
+                }
+                finally
+                {
+                    AssemblyReloadEvents.beforeAssemblyReload -= onBefore;
+                }
+                restartCalls = 0;
 
                 // Control 2: reload lock held prevents startup abort.
                 Native.CallOverride = (method, _) => method switch
