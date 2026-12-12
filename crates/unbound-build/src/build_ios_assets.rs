@@ -12,8 +12,31 @@ use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 1;
-const IOS_UMESH_CACHE_VERSION: u32 = 1;
+const IOS_UTEX_CACHE_VERSION: u32 = 2;
+const IOS_UMESH_CACHE_VERSION: u32 = 2;
+
+static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn is_model_asset_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackedIosAssetIndex {
@@ -348,7 +371,7 @@ pub struct ScriptedIosAssetRequest {
     pub importer_file_id: i64,
 }
 
-/// Callback invoked by `pack_ios_assets_and_shaders` to evaluate `ScriptedImporter` assets in the
+/// Callback invoked by `pack_ios_assets_with_scripted` to evaluate `ScriptedImporter` assets in the
 /// Editor managed runtime and return `guid -> (main_file_id, unity_yaml)`.
 pub type ScriptedImporterFn<'a> =
     &'a mut dyn FnMut(&[ScriptedIosAssetRequest]) -> Result<BTreeMap<String, (i64, String)>>;
@@ -516,8 +539,7 @@ pub fn pack_ios_assets_with_scripted(
         // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
         // certificate/key or data importers producing ScriptableObjects).
         if !unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
-            && ext != "obj"
-            && ext != "fbx"
+            && !is_model_asset_ext(&ext)
             && ext != "mat"
             && ext != "prefab"
             && !is_yaml_doc_asset_ext(&ext)
@@ -556,10 +578,7 @@ pub fn pack_ios_assets_with_scripted(
             } else {
                 packed_kind = Some("texture");
             }
-        } else if matches!(
-            ext.as_str(),
-            "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
-        ) {
+        } else if is_model_asset_ext(&ext) {
             match pack_single_model(
                 path,
                 &guid,
@@ -1139,6 +1158,12 @@ fn pack_single_texture(
         .unwrap_or(guid)
         .to_string();
 
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
     let cache_key = cache_dir.map(|_| {
         use unbound_assets::Importer as _;
         let mut h = blake3::Hasher::new();
@@ -1149,6 +1174,8 @@ fn pack_single_texture(
         h.update(guid.as_bytes());
         h.update(b"\0");
         h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(ext_lower.as_bytes());
         h.update(b"\0");
         h.update(&bytes);
         h.update(b"\0");
@@ -1397,8 +1424,8 @@ fn pack_single_texture(
             sprites: sprites_out.clone(),
         };
         if let Ok(sidecar_json) = serde_json::to_string(&sidecar) {
-            let _ = fs::write(cdir.join(format!("{key}.utex")), &utex_bytes);
-            let _ = fs::write(cdir.join(format!("{key}.json")), sidecar_json);
+            let _ = write_file_atomic(&cdir.join(format!("{key}.utex")), &utex_bytes);
+            let _ = write_file_atomic(&cdir.join(format!("{key}.json")), sidecar_json.as_bytes());
         }
     }
 
@@ -1452,6 +1479,10 @@ fn pack_single_model(
     let umesh_name = format!("{guid}.umesh");
     let doc_rel = format!("assets/models/{umesh_name}");
 
+    let model_deps = unbound_assets::ModelImporter::for_release(unity_version)
+        .dependencies(path)
+        .unwrap_or_default();
+
     let cache_key = cache_dir.map(|_| {
         let mut h = blake3::Hasher::new();
         h.update(b"unbound-ios-umesh\0");
@@ -1468,6 +1499,22 @@ fn pack_single_model(
         h.update(&bytes);
         h.update(b"\0");
         h.update(&meta_bytes);
+        h.update(&(model_deps.len() as u64).to_le_bytes());
+        for dep in &model_deps {
+            let dep_key = dep.to_string_lossy();
+            h.update(&(dep_key.len() as u64).to_le_bytes());
+            h.update(dep_key.as_bytes());
+            match fs::read(dep) {
+                Ok(dep_bytes) => {
+                    h.update(&[1u8]);
+                    h.update(&(dep_bytes.len() as u64).to_le_bytes());
+                    h.update(&dep_bytes);
+                }
+                Err(_) => {
+                    h.update(&[0u8]);
+                }
+            }
+        }
         h.finalize().to_hex().to_string()
     });
 
@@ -1507,7 +1554,7 @@ fn pack_single_model(
     let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_jsons)?;
     fs::write(models_out.join(&umesh_name), &encoded)?;
     if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
-        let _ = fs::write(cdir.join(format!("{key}.umesh")), &encoded);
+        let _ = write_file_atomic(&cdir.join(format!("{key}.umesh")), &encoded);
     }
     summary.model_count += 1;
     summary.packed_doc_count += 1;
@@ -1949,11 +1996,14 @@ mod tests {
         assert_eq!(sum2.astc_texture_count, 1);
         assert_eq!(sum2.texture_cache_hits, 1);
 
-        // Simple OBJ model -> canonical unbound_bundle::umesh + disk cache hit on repeat.
+        // Simple OBJ model with external .mtl -> canonical unbound_bundle::umesh + disk cache hit
+        // on repeat, and cache invalidation when the .mtl dependency changes.
+        let mtl_path = dir.join("tri.mtl");
+        fs::write(&mtl_path, "newmtl Red\nKd 1.0 0.0 0.0\n").unwrap();
         let obj_path = dir.join("tri.obj");
         fs::write(
             &obj_path,
-            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1/1 2/2/1 3/3/1\n",
+            "mtllib tri.mtl\nusemtl Red\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1/1 2/2/1 3/3/1\n",
         )
         .unwrap();
         let obj_meta = "fileFormatVersion: 2\nguid: aabbccdd00112233445566778899aabb\nModelImporter:\n  isReadable: 1\n";
@@ -2005,6 +2055,28 @@ mod tests {
         assert_eq!(rel2, rel1);
         assert_eq!(msum2.model_count, 1);
         assert_eq!(msum2.model_cache_hits, 1);
+
+        // Mutating the referenced .mtl material library must invalidate the .umesh disk cache.
+        fs::write(&mtl_path, "newmtl Red\nKd 0.0 1.0 0.0\n").unwrap();
+        let mut msum3 = IosAssetPackSummary::default();
+        pack_single_model(
+            &obj_path,
+            "aabbccdd00112233445566778899aabb",
+            "Assets/tri.obj",
+            &obj_meta_val,
+            &unity_ver,
+            &db,
+            &fp,
+            &model_out,
+            Some(&model_cache),
+            &mut msum3,
+        )
+        .unwrap();
+        assert_eq!(msum3.model_count, 1);
+        assert_eq!(
+            msum3.model_cache_hits, 0,
+            "changing an .obj's external .mtl dependency must miss the .umesh disk cache"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

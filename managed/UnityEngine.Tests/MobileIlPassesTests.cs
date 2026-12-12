@@ -31,21 +31,26 @@ namespace UnityEngine.Tests
                     Path.Combine(facadeDir, "checked-members.txt"),
                     "UnityEngine.Transform::get_position()\n");
 
-                // 1. Game assembly exercising FrameworkShims (Stopwatch.Frequency), NumberFormatShims (float.ToString),
-                //    WideFloats (Vector3.Dot + float arithmetic), and LifetimeChecks (Transform.position).
+                // 1. Game assembly exercising FrameworkShims (Stopwatch.Frequency), NumberFormatShims
+                //    (float.ToString + BCL enum DayOfWeek.ToString), WideFloats (Vector3.Dot + float
+                //    arithmetic), LifetimeChecks (Transform.position), and NativeCallbacks
+                //    (Marshal.GetFunctionPointerForDelegate).
                 const string gameSource = @"
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 public static class MobileProbe
 {
     public static long Freq() => Stopwatch.Frequency;
     public static string FormatFloat(float v) => v.ToString();
+    public static string FormatEnum(DayOfWeek d) => d.ToString();
     public static float Dot(Vector3 a, Vector3 b) => Vector3.Dot(a, b);
     public static float SumWide(float a, float b, float c) => a * b + c;
     public static Vector3 ReadPos(Transform t) => t.position;
     public static string[] Args() => Environment.GetCommandLineArgs();
+    public static IntPtr KeepCallback(Action cb) => Marshal.GetFunctionPointerForDelegate(cb);
 }
 ";
                 var (gameBytes, _) = WideFloatsTests.Emit(
@@ -53,8 +58,10 @@ public static class MobileProbe
                 string gameDllPath = Path.Combine(gameDir, "MobileProbeGame.dll");
                 File.WriteAllBytes(gameDllPath, gameBytes);
 
-                // 2. Opt in to Mono float evaluation (UNBOUND_MONO_FLOATS=1) for 6000.0.71f1 to exercise
-                //    all 8 passes including WideFloats + Unbound.EngineMath.dll emission.
+                // 2. Opt in to Mono float evaluation (UNBOUND_MONO_FLOATS=1) for 6000.0.71f1 and pass
+                //    EMPTY SearchDirectories to confirm RewriteMobileAssemblies automatically adds
+                //    UnityEngine + .NET BCL directories (needed on iOS for BCL enum resolution,
+                //    LifetimeChecks, and MissingImplementations).
                 Compat.MonoFloats = true;
                 var resp = BuildCallbacksHost.RewriteMobileAssemblies(new RewriteMobileAssembliesRequest
                 {
@@ -62,7 +69,7 @@ public static class MobileProbe
                     FacadeDir = facadeDir,
                     UnityRelease = "6000.0.71f1",
                     Platform = "iOS",
-                    SearchDirectories = new List<string> { Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location)! },
+                    SearchDirectories = new List<string>(),
                     PluginDllNames = new List<string>(),
                 });
 
@@ -109,9 +116,16 @@ public static class MobileProbe
                     var args = probeType.Methods.Single(m => m.Name == "Args");
                     Assert.Contains(args.Body.Instructions, i => i.Operand is MethodReference mr && mr.DeclaringType.FullName == "System.Environment" && mr.Name == "GetCommandLineArgs");
 
-                    // NumberFormatShims redirected float.ToString to Unbound.MonoNumberFormat.
+                    // NumberFormatShims redirected float.ToString and BCL enum DayOfWeek.ToString to
+                    // Unbound.MonoNumberFormat (confirming BCL dir was auto-added even with empty SearchDirectories).
                     var fmt = probeType.Methods.Single(m => m.Name == "FormatFloat");
                     Assert.Contains(fmt.Body.Instructions, i => i.Operand is MethodReference mr && mr.DeclaringType.FullName == "Unbound.MonoNumberFormat");
+                    var fmtEnum = probeType.Methods.Single(m => m.Name == "FormatEnum");
+                    Assert.Contains(fmtEnum.Body.Instructions, i => i.Operand is MethodReference mr && mr.DeclaringType.FullName == "Unbound.MonoNumberFormat" && mr.Name == "ConstrainedToString");
+
+                    // NativeCallbacks routed Marshal.GetFunctionPointerForDelegate through the keepalive helper.
+                    var keepCb = probeType.Methods.Single(m => m.Name == "KeepCallback");
+                    Assert.Contains(keepCb.Body.Instructions, i => i.Operand is MethodReference mr && mr.Name == "GetFunctionPointerForDelegate" && mr.DeclaringType.FullName != "System.Runtime.InteropServices.Marshal");
 
                     // WideFloats widened SumWide with conv.r8 and redirected Vector3.Dot to Unbound.EngineMath.
                     var dot = probeType.Methods.Single(m => m.Name == "Dot");
@@ -135,6 +149,8 @@ public static class MobileProbe
                     Assert.Equal(32f, dotRes);
                     var strRes = (string)probe.GetMethod("FormatFloat")!.Invoke(null, new object[] { 1.5f })!;
                     Assert.Equal("1.5", strRes);
+                    var enumRes = (string)probe.GetMethod("FormatEnum")!.Invoke(null, new object[] { DayOfWeek.Monday })!;
+                    Assert.Equal("Monday", enumRes);
                 }
                 finally
                 {
@@ -153,7 +169,7 @@ public static class MobileProbe
                     FacadeDir = facadeDir,
                     UnityRelease = "6000.0.71f1",
                     Platform = "Android",
-                    SearchDirectories = new List<string> { Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location)! },
+                    SearchDirectories = new List<string>(),
                 });
                 Assert.Equal(8, defaultResp.PassesExecuted.Count);
                 Assert.True(defaultResp.Rewritten >= 1);
@@ -172,7 +188,7 @@ public static class MobileProbe
                     FacadeDir = facadeDir,
                     UnityRelease = "6000.3.0f1",
                     Platform = "Android",
-                    SearchDirectories = new List<string> { Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location)! },
+                    SearchDirectories = new List<string>(),
                 });
                 Assert.Equal(8, controlResp.PassesExecuted.Count);
                 Assert.Null(controlResp.EngineMathDll);
@@ -183,6 +199,97 @@ public static class MobileProbe
                 Compat.MonoFloats = prevMonoFloats;
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        [Fact]
+        public void RewriteMobileAssemblies_RepairsMissingImplementationsOnlyForListedPlugins()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"unbound_mobile_missing_impl_{Guid.NewGuid():N}");
+            string pluginDir = Path.Combine(tempDir, "plugin");
+            string gameOnlyDir = Path.Combine(tempDir, "game_only");
+            Directory.CreateDirectory(pluginDir);
+            Directory.CreateDirectory(gameOnlyDir);
+
+            try
+            {
+                byte[] coreOld = BuildDll("MobileCore", @"
+namespace MobileCore
+{
+    public abstract class Shape { public abstract float Area(); }
+}");
+                byte[] coreNew = BuildDll("MobileCore", @"
+namespace MobileCore
+{
+    public abstract class Shape { public abstract float Area(float scale); }
+}");
+                byte[] stalePlugin = BuildDll("StalePlugin", @"
+namespace StalePlugin
+{
+    public sealed class Circle : MobileCore.Shape
+    {
+        public override float Area() => 3f;
+    }
+}", coreOld);
+
+                // Listed in PluginDllNames -> MissingImplementations.Repair adds stub for Area(float)
+                // even when SearchDirectories is empty (BCL + directory auto-resolved).
+                File.WriteAllBytes(Path.Combine(pluginDir, "MobileCore.dll"), coreNew);
+                File.WriteAllBytes(Path.Combine(pluginDir, "StalePlugin.dll"), stalePlugin);
+                var pluginResp = BuildCallbacksHost.RewriteMobileAssemblies(new RewriteMobileAssembliesRequest
+                {
+                    Directory = pluginDir,
+                    UnityRelease = "6000.0.71f1",
+                    Platform = "iOS",
+                    SearchDirectories = new List<string>(),
+                    PluginDllNames = new List<string> { "StalePlugin.dll" },
+                });
+                Assert.True(pluginResp.Rewritten >= 1);
+                using (var mod = ModuleDefinition.ReadModule(Path.Combine(pluginDir, "StalePlugin.dll")))
+                {
+                    var circle = mod.GetType("StalePlugin.Circle");
+                    Assert.NotNull(circle);
+                    Assert.Contains(circle!.Methods, m => m.Name.StartsWith("<Unbound>Missing.", StringComparison.Ordinal) && m.Parameters.Count == 1);
+                }
+
+                // Control: empty PluginDllNames -> MissingImplementations.Repair must NOT rewrite game DLLs.
+                File.WriteAllBytes(Path.Combine(gameOnlyDir, "MobileCore.dll"), coreNew);
+                File.WriteAllBytes(Path.Combine(gameOnlyDir, "StalePlugin.dll"), stalePlugin);
+                BuildCallbacksHost.RewriteMobileAssemblies(new RewriteMobileAssembliesRequest
+                {
+                    Directory = gameOnlyDir,
+                    UnityRelease = "6000.0.71f1",
+                    Platform = "Android",
+                    SearchDirectories = new List<string>(),
+                    PluginDllNames = new List<string>(),
+                });
+                using (var mod = ModuleDefinition.ReadModule(Path.Combine(gameOnlyDir, "StalePlugin.dll")))
+                {
+                    var circle = mod.GetType("StalePlugin.Circle");
+                    Assert.NotNull(circle);
+                    Assert.DoesNotContain(circle!.Methods, m => m.Name.StartsWith("<Unbound>Missing.", StringComparison.Ordinal));
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        static byte[] BuildDll(string name, string source, params byte[][] references)
+        {
+            var refs = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
+                .Split(Path.PathSeparator)
+                .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
+                .Concat(references.Select(r => MetadataReference.CreateFromImage(r)));
+            var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                name,
+                new[] { Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source) },
+                refs,
+                new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var image = new MemoryStream();
+            var result = compilation.Emit(image);
+            Assert.True(result.Success, string.Join("\n", result.Diagnostics));
+            return image.ToArray();
         }
     }
 }

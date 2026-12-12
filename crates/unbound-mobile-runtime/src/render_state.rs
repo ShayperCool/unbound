@@ -1,7 +1,5 @@
 //! Shared mobile GPU render state bit-flags, draw modes, clear modes, interleaved vertex layout,
-//! color/matrix math helpers, precompiled uber shader loader, and optional `wgpu` pipeline helpers.
-
-use std::path::Path;
+//! color/matrix math helpers, embedded WGSL shaders, and optional `wgpu` pipeline helpers.
 
 /// Interleaved vertex stride: `[px, py, pz, nx, ny, nz, u, v, r, g, b, a]` = 12 floats (48 bytes).
 pub const VERTEX_FLOATS: usize = 12;
@@ -137,18 +135,6 @@ pub const FALLBACK_MOBILE_LIT3D_WGSL: &str = include_str!("mobile_lit3d.wgsl");
 
 /// Dedicated directional shadow-caster mobile WGSL shader.
 pub const FALLBACK_MOBILE_SHADOW_WGSL: &str = include_str!("mobile_shadow.wgsl");
-
-/// Loads the host-precompiled WGSL shader from `<data_dir>/unbound/shaders/mobile_uber.wgsl`,
-/// falling back to `FALLBACK_MOBILE_UBER_WGSL` if absent or mismatched.
-pub fn load_mobile_uber_wgsl(data_dir: &Path) -> (String, bool) {
-    let packed = data_dir.join("unbound/shaders/mobile_uber.wgsl");
-    if let Ok(src) = std::fs::read_to_string(&packed)
-        && src.starts_with(MOBILE_UBER_WGSL_HEADER)
-    {
-        return (src, true);
-    }
-    (FALLBACK_MOBILE_UBER_WGSL.to_string(), false)
-}
 
 /// Converts a single sRGB channel `[0, 1]` to linear light.
 #[inline]

@@ -34,12 +34,24 @@ pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Re
         .map(|raw| lz4_flex::compress_prepend_size(raw))
         .collect();
 
-    let dir_offset = HEADER_LEN + docs_blob.len();
-    let dir_bytes = compressed.len() * 8;
-    let payload_start = dir_offset + dir_bytes;
-    let total_payload: usize = compressed.iter().map(Vec::len).sum();
+    let dir_offset = HEADER_LEN
+        .checked_add(docs_blob.len())
+        .context("umesh directory offset overflow")?;
+    let dir_bytes = compressed
+        .len()
+        .checked_mul(8)
+        .context("umesh directory size overflow")?;
+    let payload_start = dir_offset
+        .checked_add(dir_bytes)
+        .context("umesh payload start overflow")?;
+    let mut total_size = payload_start;
+    for chunk in &compressed {
+        total_size = total_size
+            .checked_add(chunk.len())
+            .context("umesh total size overflow")?;
+    }
 
-    let mut out = Vec::with_capacity(payload_start + total_payload);
+    let mut out = Vec::with_capacity(total_size);
     out.extend_from_slice(UMESH_MAGIC);
     out.extend_from_slice(&UMESH_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -59,7 +71,9 @@ pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Re
             .context("umesh compressed mesh exceeds 4 GiB")?;
         out.extend_from_slice(&off.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
-        cursor += chunk.len();
+        cursor = cursor
+            .checked_add(chunk.len())
+            .context("umesh payload cursor overflow")?;
     }
     for chunk in &compressed {
         out.extend_from_slice(chunk);

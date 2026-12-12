@@ -364,51 +364,57 @@ public static class BuildCallbacksHost
             return response;
 
         string prevUnityVersion = ProjectInfo.UnityVersion;
-        if (!string.IsNullOrEmpty(request.UnityRelease))
-            ProjectInfo.UnityVersion = request.UnityRelease;
-
-        string facadeDir = request.FacadeDir ?? "";
-        if (!string.IsNullOrEmpty(facadeDir))
-            LifetimeChecks.Load(facadeDir);
-        else
-            LifetimeChecks.Load("");
-
-        bool widenFloats = Unbound.Runtime.Compat.ScriptFloatsWide;
-        response.PassesExecuted.AddRange(new[]
-        {
-            "ModuleNestedTypes",
-            "AccessChecks",
-            "NativeCallbacks",
-            "FrameworkShims",
-            "NumberFormatShims",
-            "WideFloats",
-            "LifetimeChecks",
-            "MissingImplementations",
-        });
-
-        var pluginSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (request.PluginDllNames != null)
-        {
-            foreach (var p in request.PluginDllNames)
-                if (!string.IsNullOrEmpty(p)) pluginSet.Add(p);
-        }
-
-        var dirs = new List<string> { request.Directory };
-        if (!string.IsNullOrEmpty(facadeDir) && Directory.Exists(facadeDir))
-            dirs.Add(facadeDir);
-        if (request.SearchDirectories != null)
-        {
-            foreach (var d in request.SearchDirectories)
-                if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dirs.Add(d);
-        }
-
-        string engineMathFileName = WideFloats.EngineMathAssembly + ".dll";
-        bool needsEngineMath = false;
         int rewritten = 0;
-
-        AccessChecks.SetSearchDirectories(dirs.Distinct(), new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
         try
         {
+            if (!string.IsNullOrEmpty(request.UnityRelease))
+                ProjectInfo.UnityVersion = request.UnityRelease;
+
+            string facadeDir = request.FacadeDir ?? "";
+            if (!string.IsNullOrEmpty(facadeDir))
+                LifetimeChecks.Load(facadeDir);
+            else
+                LifetimeChecks.Load("");
+
+            bool widenFloats = Unbound.Runtime.Compat.ScriptFloatsWide;
+            response.PassesExecuted.AddRange(new[]
+            {
+                "ModuleNestedTypes",
+                "AccessChecks",
+                "NativeCallbacks",
+                "FrameworkShims",
+                "NumberFormatShims",
+                "WideFloats",
+                "LifetimeChecks",
+                "MissingImplementations",
+            });
+
+            var pluginSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (request.PluginDllNames != null)
+            {
+                foreach (var p in request.PluginDllNames)
+                    if (!string.IsNullOrEmpty(p)) pluginSet.Add(p);
+            }
+
+            var dirs = new List<string> { request.Directory };
+            if (!string.IsNullOrEmpty(facadeDir) && Directory.Exists(facadeDir))
+                dirs.Add(facadeDir);
+            if (request.SearchDirectories != null)
+            {
+                foreach (var d in request.SearchDirectories)
+                    if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dirs.Add(d);
+            }
+            string? engineDir = Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location);
+            if (!string.IsNullOrEmpty(engineDir) && Directory.Exists(engineDir))
+                dirs.Add(engineDir);
+            string runtimeDir = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
+            if (!string.IsNullOrEmpty(runtimeDir) && Directory.Exists(runtimeDir))
+                dirs.Add(runtimeDir);
+
+            string engineMathFileName = WideFloats.EngineMathAssembly + ".dll";
+            bool needsEngineMath = false;
+
+            AccessChecks.SetSearchDirectories(dirs.Distinct(), new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
             foreach (string dllPath in Directory.EnumerateFiles(request.Directory, "*.dll", SearchOption.TopDirectoryOnly)
                 .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
             {
@@ -426,7 +432,7 @@ public static class BuildCallbacksHost
                     if (widenFloats)
                         updated = WideFloats.TryWiden(updated);
                     updated = LifetimeChecks.TryInstrument(updated);
-                    if (pluginSet.Count == 0 || pluginSet.Contains(fileName))
+                    if (pluginSet.Contains(fileName))
                         updated = MissingImplementations.Repair(updated);
 
                     if (!ReferenceEquals(updated, original))
