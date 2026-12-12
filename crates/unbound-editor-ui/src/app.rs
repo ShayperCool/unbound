@@ -677,7 +677,9 @@ impl EditorApp {
                         );
                     }
                 }
-                self.state.inspector_dirty = true;
+                if self.state.active_live_drag.is_none() {
+                    self.state.inspector_dirty = true;
+                }
             }
             RequestTag::InspectorTransform { go_id } => {
                 self.state.inspected_transform = Some(TransformData {
