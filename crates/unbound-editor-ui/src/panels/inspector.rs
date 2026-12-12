@@ -536,7 +536,10 @@ fn show_prefab_bar(
                                         cur.push('/');
                                     }
                                     cur.push_str(seg);
-                                    state.project_expanded_folders.insert(cur.clone());
+                                    if state.project_expanded_folders.insert(cur.clone()) {
+                                        state.project_expanded_version =
+                                            state.project_expanded_version.wrapping_add(1);
+                                    }
                                 }
                             }
                             state.selected_asset_path = Some(prefab_path.clone());
