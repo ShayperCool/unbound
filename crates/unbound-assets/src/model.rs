@@ -1164,7 +1164,8 @@ impl Importer for ModelImporter {
     // 73: FBX Bake Axis Conversion for animations, skinning, and blend shapes; shared calculated blend-shape normals and MikkTSpace tangents; per-vertex blend-shape skinned bounds; unkeyed near-zero rest scale clamping during pivot/rotation-order conversion.
     // 74: load FBX smoothing groups when calculating blend-shape normals with imported base normals; normalize imported blend-shape normals before delta subtraction; scope zero-scale pivot conversion to node-local pivots and collapse keyed zero-scale rotations to identity; compute smooth slopes on MotionT/MotionQ curves.
     // 75: match Unity 6000.0.71f1 ModelImporter.isReadable serializedVersion >= 19300 and unversioned default.
-    const VERSION: u32 = 75;
+    // 76: rescale mismatched humanDescription.skeleton positions against meshes.globalScale on import.
+    const VERSION: u32 = 76;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1807,7 +1808,9 @@ fn import_with(
         model.avatar = Some(ids.id(class::AVATAR, ROOT_NODE_NAME, None).into());
     }
     if settings.animation_type == 3 && model.avatar.is_some() {
-        model.human_description = Some(imp.get("humanDescription").cloned().unwrap_or(Value::Null));
+        let mut hd = imp.get("humanDescription").cloned().unwrap_or(Value::Null);
+        normalize_human_description_scale(&mut hd, settings.global_scale);
+        model.human_description = Some(hd);
     }
     if settings.import_animation && settings.animation_type == 3 && !model.clips.is_empty() {
         model
@@ -1846,6 +1849,68 @@ fn import_with(
         );
     }
     Ok(model)
+}
+
+/// Rescales `humanDescription.skeleton[*].position` when `humanDescription.globalScale` disagrees
+/// with `meshes.globalScale` on `.meta` load, matching the Unity 6000.0.71f1 `ModelImporter`
+/// consistency check (before import, file scale defaults to 1.0, so a mismatched
+/// `humanDescription.globalScale` is normalized to `meshes.globalScale`).
+fn normalize_human_description_scale(hd: &mut Value, meshes_global_scale: f32) {
+    const MIN_SCALE_CLAMP: f32 = -1e10;
+    const MAX_SCALE_CLAMP: f32 = 1e10;
+    const ZERO_SCALE_FALLBACK: f32 = 1e-4;
+    const SCALE_EPSILON: f32 = 1e-6;
+
+    let Value::Map(map) = hd else {
+        return;
+    };
+    let mut target_scale = if meshes_global_scale.is_finite() {
+        meshes_global_scale.clamp(MIN_SCALE_CLAMP, MAX_SCALE_CLAMP)
+    } else {
+        ZERO_SCALE_FALLBACK
+    };
+    if target_scale == 0.0 {
+        target_scale = ZERO_SCALE_FALLBACK;
+    }
+    let current_scale = map
+        .get("globalScale")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    if !current_scale.is_finite() {
+        return;
+    }
+    if current_scale == 0.0 {
+        map.insert("globalScale", Value::Scalar(target_scale.to_string()));
+        return;
+    }
+    if (current_scale - target_scale).abs() <= SCALE_EPSILON {
+        return;
+    }
+    let factor = target_scale / current_scale;
+    if !factor.is_finite() {
+        return;
+    }
+    if let Some((_, Value::Seq(skeleton))) = map.0.iter_mut().find(|(k, _)| k == "skeleton") {
+        for bone in skeleton.iter_mut() {
+            let Value::Map(bone_map) = bone else {
+                continue;
+            };
+            let Some((_, Value::Map(pos_map))) =
+                bone_map.0.iter_mut().find(|(k, _)| k == "position")
+            else {
+                continue;
+            };
+            for axis in ["x", "y", "z"] {
+                if let Some((_, val)) = pos_map.0.iter_mut().find(|(k, _)| k == axis) {
+                    if let Some(coord) = val.as_f64() {
+                        *val = Value::Scalar(((coord as f32) * factor).to_string());
+                    }
+                }
+            }
+        }
+    }
+    map.insert("globalScale", Value::Scalar(target_scale.to_string()));
 }
 
 /// The signature a binary FBX file starts with.

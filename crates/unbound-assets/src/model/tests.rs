@@ -3786,3 +3786,76 @@ Connections:  {
         );
     }
 }
+
+#[test]
+fn normalize_human_description_scale_rescales_mismatched_skeleton_positions() {
+    let mut hd = unbound_yaml::parse_value(
+        "skeleton:\n- name: Root\n  position: {x: 0, y: 0, z: 0}\n- name: Hips\n  position: {x: 0.01, y: 0.020728184, z: -0.005}\n  rotation: {x: 0, y: 0, z: 0, w: 1}\n  scale: {x: 1, y: 1, z: 1}\nglobalScale: 0.06\n",
+    )
+    .expect("parse humanDescription");
+    normalize_human_description_scale(&mut hd, 6.0);
+
+    let gs = hd.get("globalScale").and_then(Value::as_f64).unwrap();
+    assert!(
+        (gs - 6.0).abs() < 1e-5,
+        "expected globalScale 6.0, got {gs}"
+    );
+    let hips = &hd.get("skeleton").and_then(Value::as_seq).unwrap()[1];
+    let pos = hips.get("position").unwrap();
+    assert!((pos.get("x").and_then(Value::as_f64).unwrap() - 1.0).abs() < 1e-4);
+    assert!((pos.get("y").and_then(Value::as_f64).unwrap() - 2.0728184).abs() < 1e-4);
+    assert!((pos.get("z").and_then(Value::as_f64).unwrap() - -0.5).abs() < 1e-4);
+    // Bone scale and rotation are untouched.
+    assert!(
+        (hips
+            .get("scale")
+            .unwrap()
+            .get("y")
+            .and_then(Value::as_f64)
+            .unwrap()
+            - 1.0)
+            .abs()
+            < 1e-6
+    );
+
+    // Control: matching globalScale leaves positions unchanged.
+    let mut matching = unbound_yaml::parse_value(
+        "skeleton:\n- name: Hips\n  position: {x: 1, y: 2, z: 3}\nglobalScale: 6\n",
+    )
+    .expect("parse matching humanDescription");
+    normalize_human_description_scale(&mut matching, 6.0);
+    let mpos = matching.get("skeleton").and_then(Value::as_seq).unwrap()[0]
+        .get("position")
+        .unwrap();
+    assert!((mpos.get("y").and_then(Value::as_f64).unwrap() - 2.0).abs() < 1e-6);
+
+    // Edge case: zero humanDescription.globalScale adopts meshes globalScale without scaling or NaN.
+    let mut zero_hd = unbound_yaml::parse_value(
+        "skeleton:\n- name: Hips\n  position: {x: 1, y: 2, z: 3}\nglobalScale: 0\n",
+    )
+    .expect("parse zero humanDescription");
+    normalize_human_description_scale(&mut zero_hd, 6.0);
+    let zgs = zero_hd.get("globalScale").and_then(Value::as_f64).unwrap();
+    assert!((zgs - 6.0).abs() < 1e-5);
+    let zpos = zero_hd.get("skeleton").and_then(Value::as_seq).unwrap()[0]
+        .get("position")
+        .unwrap();
+    assert!((zpos.get("y").and_then(Value::as_f64).unwrap() - 2.0).abs() < 1e-6);
+
+    // Edge case: zero meshes globalScale clamps to 1e-4 instead of zeroing or producing NaN.
+    let mut zero_mesh = unbound_yaml::parse_value(
+        "skeleton:\n- name: Hips\n  position: {x: 1, y: 2, z: 3}\nglobalScale: 1\n",
+    )
+    .expect("parse zero-mesh humanDescription");
+    normalize_human_description_scale(&mut zero_mesh, 0.0);
+    let zmgs = zero_mesh
+        .get("globalScale")
+        .and_then(Value::as_f64)
+        .unwrap();
+    assert!((zmgs - 1e-4).abs() < 1e-8);
+    let zmpos = zero_mesh.get("skeleton").and_then(Value::as_seq).unwrap()[0]
+        .get("position")
+        .unwrap();
+    assert!(zmpos.get("y").and_then(Value::as_f64).unwrap().is_finite());
+    assert!((zmpos.get("y").and_then(Value::as_f64).unwrap() - 2e-4).abs() < 1e-7);
+}
