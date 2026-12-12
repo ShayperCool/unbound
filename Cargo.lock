@@ -4924,6 +4924,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-audio"
+version = "6.0.1"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde",
+ "serde_json",
+ "tracing",
+ "unbound-compat",
+ "unbound-yaml",
+]
+
+[[package]]
 name = "unbound-build"
 version = "6.0.1"
 dependencies = [
@@ -5131,6 +5144,7 @@ dependencies = [
  "syn 2.0.119",
  "tracing",
  "unbound-assets",
+ "unbound-audio",
  "unbound-compat",
  "unbound-gi",
  "unbound-host",

@@ -1955,12 +1955,9 @@ extern "C" fn audio_clip_data(
             return 0;
         }
         let data = unsafe { std::slice::from_raw_parts_mut(data, count as usize) };
-        let ok = state::state().audio.clip_data(
-            handle,
-            offset.max(0) as usize,
-            data,
-            write != 0,
-        );
+        let ok = state::state()
+            .audio
+            .clip_data(handle, offset.max(0) as usize, data, write != 0);
         ok as i32
     })
 }
@@ -2141,6 +2138,7 @@ extern "C" fn audio_update_group(handle: u64, gain: f32, pitch: f32) {
 
 extern "C" fn audio_frame(packet: *const AudioFramePacket, status: *mut AudioStatus) {
     ffi_guard!("audio_frame", (), {
+        state::maybe_trim_idle_models();
         if packet.is_null() {
             return;
         }
