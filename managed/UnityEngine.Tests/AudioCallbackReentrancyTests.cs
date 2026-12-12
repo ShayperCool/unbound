@@ -264,5 +264,109 @@ namespace UnityEngine.Tests
             writer.Join();
             Assert.Null(failure);
         }
+
+        [Fact]
+        public void AudioMixerClearFloatTransitionAndBuildRemainThreadSafeUnderConcurrency()
+        {
+            var mixer = new AudioMixer { m_Name = "ConcurrentTransitionMixer" };
+            var master = new AudioMixerGroup { m_Name = "Master", m_Mixer = mixer, m_VolumeGuid = "vol-guid" };
+            mixer.m_MasterGroup = master;
+            mixer.m_Exposed["MasterVolume"] = "vol-guid";
+            var snapA = new AudioMixerSnapshot { m_Name = "A", m_Mixer = mixer };
+            snapA.m_Values["vol-guid"] = 0f;
+            var snapB = new AudioMixerSnapshot { m_Name = "B", m_Mixer = mixer };
+            snapB.m_Values["vol-guid"] = -12f;
+            mixer.m_Snapshots.Add(snapA);
+            mixer.m_Snapshots.Add(snapB);
+            mixer.m_StartSnapshot = snapA;
+            m_Objects.Add(mixer);
+            m_Objects.Add(master);
+            m_Objects.Add(snapA);
+            m_Objects.Add(snapB);
+
+            Exception failure = null;
+            using var start = new ManualResetEventSlim(false);
+            using var stop = new ManualResetEventSlim(false);
+
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    start.Wait();
+                    for (int i = 0; i < 1500 && !stop.IsSet; i++)
+                    {
+                        mixer.SetFloat("MasterVolume", -(i % 30));
+                        mixer.GetFloat("MasterVolume", out _);
+                        if ((i & 3) == 0) mixer.ClearFloat("MasterVolume");
+                    }
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                }
+            });
+            worker.Start();
+            start.Set();
+
+            for (int i = 0; i < 600; i++)
+            {
+                if ((i % 20) == 0)
+                    mixer.TransitionToSnapshots(new[] { (i % 40) == 0 ? snapA : snapB }, new[] { 1f }, 0.05f);
+                mixer.Tick(0.016f, 0.016f);
+                mixer.GetFloat("MasterVolume", out _);
+            }
+            stop.Set();
+            worker.Join();
+            Assert.Null(failure);
+        }
+
+        sealed class CountingListenerFilter : MonoBehaviour
+        {
+            internal int Calls;
+            void OnAudioFilterRead(float[] data, int channels) => Calls++;
+        }
+
+        [Fact]
+        public void ListenerPlanAsyncRetentionPreservesOldPlansAndFlushesOnSyncSwitch()
+        {
+            AudioFilters.ResetListenerPlansForTests();
+            var go = new GameObject("listener-retention");
+            m_Objects.Add(go);
+            var listener = go.AddComponent<AudioListener>();
+            var listeners = new[] { listener };
+
+            var f1 = go.AddComponent<CountingListenerFilter>();
+            Assert.True(AudioFilters.UpdateListeners(listeners));
+            uint plan1 = AudioFilters.ListenerPlan;
+            Assert.NotEqual(0u, plan1);
+            AudioFilters.InstalledListenerPlan(plan1, asyncDevice: true);
+
+            // Install a second plan in async mode: plan1 must stay invocable while retained.
+            var f2 = go.AddComponent<CountingListenerFilter>();
+            Assert.True(AudioFilters.UpdateListeners(listeners));
+            uint plan2 = AudioFilters.ListenerPlan;
+            Assert.NotEqual(plan1, plan2);
+            AudioFilters.InstalledListenerPlan(plan2, asyncDevice: true);
+
+            var buf = new float[8];
+            delegate* unmanaged<int, ulong, float*, int, int, long, void> invoke = &AudioFilters.Invoke;
+            fixed (float* ptr = buf)
+            {
+                invoke(AudioCallbackKind.ListenerFilter, plan1, ptr, 4, 2, 0);
+            }
+            Assert.Equal(1, f1.Calls);
+            Assert.Equal(0, f2.Calls);
+
+            // Switching to synchronous mode flushes all retained async plans.
+            AudioFilters.InstalledListenerPlan(plan2, asyncDevice: false);
+            fixed (float* ptr = buf)
+            {
+                invoke(AudioCallbackKind.ListenerFilter, plan1, ptr, 4, 2, 0);
+                invoke(AudioCallbackKind.ListenerFilter, plan2, ptr, 4, 2, 0);
+            }
+            // plan1 was flushed (f1 only ran for plan2), while plan2 remains active.
+            Assert.Equal(2, f1.Calls);
+            Assert.Equal(1, f2.Calls);
+        }
     }
 }
