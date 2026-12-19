@@ -834,6 +834,8 @@ impl UnityRenderer {
                             continue;
                         }
 
+                        let effective_index16 =
+                            shape.index16 || mesh.index_format == wgpu::IndexFormat::Uint16;
                         let pk = self.scan_pipeline_key(
                             &scan,
                             &target,
@@ -841,7 +843,8 @@ impl UnityRenderer {
                             pass.stencil_ref,
                             winding_turned,
                             topology,
-                            shape.index16,
+                            effective_index16,
+                            mesh.sections.color_unorm8,
                         );
 
                         // Zero-allocation fast path for steady-state warm frames.
@@ -1170,6 +1173,7 @@ impl UnityRenderer {
         winding_turned: bool,
         topology: resources::Topology,
         index16: bool,
+        color_unorm8: bool,
     ) -> PipelineKey {
         if state.gui_ztest {
             state.ztest = if scan.overlay { 8 } else { 4 };
@@ -1211,6 +1215,7 @@ impl UnityRenderer {
             depth_bias: scan.depth_bias.map(f32::to_bits),
             extra: target.extra_formats,
             packed: target.packed_formats,
+            color_unorm8,
         }
     }
 }
@@ -1811,6 +1816,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             depth_bias: [99.0f32.to_bits(), 99.0f32.to_bits()],
             extra: [None; 7],
             packed: [wgpu::MetalPackedFormat::None; 8],
+            color_unorm8: false,
         };
         assert!(!renderer.shaders.compiled.has_pipeline(0, &fake_key));
         renderer.shaders.compiled.install_precompiled_pipeline(

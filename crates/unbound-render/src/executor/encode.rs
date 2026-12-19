@@ -1370,8 +1370,12 @@ impl UnityRenderer {
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_COLOR != 0 {
-                                    let off = d.vertex_sections.color_offset
-                                        + first * size_of::<resources::ColorVertex>() as u64;
+                                    let stride = if d.vertex_sections.color_unorm8 {
+                                        4u64
+                                    } else {
+                                        size_of::<resources::ColorVertex>() as u64
+                                    };
+                                    let off = d.vertex_sections.color_offset + first * stride;
                                     if current_vb[3] != Some((&d.vertex, off)) {
                                         rp.set_vertex_buffer(3, d.vertex.slice(off..));
                                         current_vb[3] = Some((&d.vertex, off));

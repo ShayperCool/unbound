@@ -952,9 +952,18 @@ namespace UnityEngine
             return id;
         }
 
+        /// <summary>True when main particle geometry does not depend on camera orientation,
+        /// position, or view-distance sorting, so shadow and camera passes share one built GPU mesh.</summary>
+        internal bool IsViewIndependentMain =>
+            m_RenderMode == ParticleSystemRenderMode.Mesh
+            && m_SortMode != ParticleSystemSortMode.Distance
+            && (m_RenderAlignment == ParticleSystemRenderSpace.Local
+                || m_RenderAlignment == ParticleSystemRenderSpace.World
+                || m_RenderAlignment == ParticleSystemRenderSpace.Velocity);
+
         internal ulong MeshHandleFor(Camera camera)
         {
-            if (camera == null)
+            if (camera == null || IsViewIndependentMain)
             {
                 if (m_FallbackMeshHandle == 0) m_FallbackMeshHandle = RenderHandles.Next();
                 return m_FallbackMeshHandle;

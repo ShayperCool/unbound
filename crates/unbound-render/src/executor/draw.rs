@@ -544,6 +544,7 @@ impl UnityRenderer {
             texture_override_hash: tex_override_hash,
             topology: sub.topology,
             index16: effective_index16,
+            color_unorm8: mesh.sections.color_unorm8,
             winding_flip,
         };
         let Some(mat) = self.resources.materials.get_mut(&draw.material) else {
@@ -1634,6 +1635,7 @@ impl UnityRenderer {
                             depth_bias: renderer.state.depth_bias.map(f32::to_bits),
                             extra: target.extra_formats(),
                             packed: target.packed_formats(),
+                            color_unorm8: vertex_sections.color_unorm8,
                         },
                         stencil_ref,
                     )
@@ -2722,6 +2724,7 @@ impl UnityRenderer {
                     texture_overrides,
                     topology: sub.topology,
                     index16: effective_index16,
+                    color_unorm8: vertex_sections.color_unorm8,
                     winding_flip,
                     resolved: resolved.clone(),
                     id,
@@ -2759,6 +2762,7 @@ impl UnityRenderer {
                         texture_override_hash: entry.texture_override_hash,
                         topology: entry.topology,
                         index16: entry.index16,
+                        color_unorm8: entry.color_unorm8,
                         winding_flip: entry.winding_flip,
                     };
                     mat.srp_cache.insert(key, entry);

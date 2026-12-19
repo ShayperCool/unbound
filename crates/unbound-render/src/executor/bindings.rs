@@ -634,6 +634,7 @@ pub(super) struct SrpCacheKey {
     pub(super) texture_override_hash: u64,
     pub(super) topology: resources::Topology,
     pub(super) index16: bool,
+    pub(super) color_unorm8: bool,
     pub(super) winding_flip: bool,
 }
 
@@ -779,6 +780,7 @@ pub(super) struct SrpMaterialCache {
     pub(super) texture_overrides: Box<[(PropName, u64)]>,
     pub(super) topology: resources::Topology,
     pub(super) index16: bool,
+    pub(super) color_unorm8: bool,
     pub(super) winding_flip: bool,
     pub(super) resolved: Arc<ResolvedMaterial>,
     pub(super) id: u32,

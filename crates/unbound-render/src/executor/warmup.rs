@@ -151,6 +151,7 @@ impl UnityRenderer {
                                         depth_bias: self.state.depth_bias.map(f32::to_bits),
                                         extra: target.extra_formats(),
                                         packed: target.packed_formats(),
+                                        color_unorm8: false,
                                     },
                                 )?;
                             }

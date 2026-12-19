@@ -2036,6 +2036,7 @@ SubShader {{
             depth_bias: [0, 0],
             extra: [None; 7],
             packed: [wgpu::MetalPackedFormat::None; 8],
+            color_unorm8: false,
         };
         assert!(
             matches!(

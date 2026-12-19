@@ -855,10 +855,14 @@ impl CompiledPrograms {
     /// incompatible with the target.
     #[inline]
     pub(crate) fn has_pipeline(&self, id: u32, key: &PipelineKey) -> bool {
-        self.programs
-            .get(id as usize)
-            .is_some_and(|p| p.pipelines.contains_key(key))
-            || self.failed_pipelines.contains_key(&(id, *key))
+        let Some(p) = self.programs.get(id as usize) else {
+            return false;
+        };
+        let mut normalized = *key;
+        normalized.color_unorm8 &=
+            (p.vertex_stream_mask & super::resources::VERTEX_STREAM_COLOR) != 0;
+        p.pipelines.contains_key(&normalized)
+            || self.failed_pipelines.contains_key(&(id, normalized))
     }
 
     /// Attaches a host-precompiled shader bundle (`shaders.ushader`) for zero-compiler mobile

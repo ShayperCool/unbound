@@ -3,8 +3,8 @@
 use super::resources::{
     Topology, VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_COLOR, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
     VERTEX_STREAM_POS, VERTEX_STREAM_UV0, VERTEX_STREAM_UV1, VERTEX_STREAM_UV2, VERTEX_STREAM_UV3,
-    color_vertex_layout, extra_vertex_layout, nt_vertex_layout, pos_vertex_layout,
-    uv0_vertex_layout, uv1_vertex_layout, uv2_vertex_layout, uv3_vertex_layout,
+    color_unorm8_vertex_layout, color_vertex_layout, extra_vertex_layout, nt_vertex_layout,
+    pos_vertex_layout, uv0_vertex_layout, uv1_vertex_layout, uv2_vertex_layout, uv3_vertex_layout,
 };
 use crate::materials::RenderState;
 use crate::vulkan_pipeline_cache::VulkanPipelineCache;
@@ -34,6 +34,9 @@ pub struct PipelineKey {
     pub extra: [Option<wgpu::TextureFormat>; 7],
     /// Native 16-bit packed Metal pixel format overrides per color attachment (slot 0..7).
     pub packed: [wgpu::MetalPackedFormat; 8],
+    /// When true (and the program reads `VERTEX_STREAM_COLOR`), bind slot 3 with 4-byte
+    /// `Unorm8x4` stride instead of 16-byte `Float32x4`.
+    pub color_unorm8: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -635,7 +638,13 @@ fn create_pipeline_inner(
         (mask & VERTEX_STREAM_POS != 0).then(pos_vertex_layout),
         (mask & VERTEX_STREAM_UV0 != 0).then(uv0_vertex_layout),
         (mask & VERTEX_STREAM_NT != 0).then(nt_vertex_layout),
-        (mask & VERTEX_STREAM_COLOR != 0).then(color_vertex_layout),
+        (mask & VERTEX_STREAM_COLOR != 0).then(|| {
+            if key.color_unorm8 {
+                color_unorm8_vertex_layout()
+            } else {
+                color_vertex_layout()
+            }
+        }),
         (mask & VERTEX_STREAM_UV1 != 0).then(uv1_vertex_layout),
         (mask & VERTEX_STREAM_UV2 != 0).then(uv2_vertex_layout),
         (mask & VERTEX_STREAM_UV3 != 0).then(uv3_vertex_layout),

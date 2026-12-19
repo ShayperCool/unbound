@@ -40,7 +40,60 @@ namespace UnityEngine
         }
         internal static int s_AnyVersion;
         internal int m_ContentVersion;
+        int[] m_CachedFlatTriangles;
+        int m_CachedFlatTrianglesVersion = -1;
         internal bool m_Dirty = true;
+
+        /// <summary>Returns a flattened triangle index array across all triangle submeshes (with
+        /// each submesh's <c>BaseVertex</c> baked in), cached per <see cref="m_ContentVersion"/> so
+        /// particle mesh batching avoids per-frame submesh scanning and flattening.</summary>
+        internal int[] GetFlatTriangleIndices()
+        {
+            if (m_CachedFlatTriangles != null && m_CachedFlatTrianglesVersion == m_ContentVersion)
+                return m_CachedFlatTriangles;
+            var subs = m_SubMeshes;
+            int subCount = subs.Count;
+            if (subCount == 1 && subs[0].Topology == MeshTopology.Triangles && subs[0].BaseVertex == 0)
+            {
+                m_CachedFlatTriangles = subs[0].Indices;
+                m_CachedFlatTrianglesVersion = m_ContentVersion;
+                return m_CachedFlatTriangles;
+            }
+            int total = 0;
+            for (int i = 0; i < subCount; i++)
+            {
+                var s = subs[i];
+                if (s.Topology == MeshTopology.Triangles) total += s.Indices.Length;
+            }
+            if (total == 0)
+            {
+                m_CachedFlatTriangles = Array.Empty<int>();
+                m_CachedFlatTrianglesVersion = m_ContentVersion;
+                return m_CachedFlatTriangles;
+            }
+            var flat = new int[total];
+            int off = 0;
+            for (int i = 0; i < subCount; i++)
+            {
+                var s = subs[i];
+                if (s.Topology != MeshTopology.Triangles) continue;
+                var src = s.Indices;
+                int bv = s.BaseVertex;
+                if (bv == 0)
+                {
+                    Array.Copy(src, 0, flat, off, src.Length);
+                    off += src.Length;
+                }
+                else
+                {
+                    for (int k = 0; k < src.Length; k++)
+                        flat[off++] = bv + src[k];
+                }
+            }
+            m_CachedFlatTriangles = flat;
+            m_CachedFlatTrianglesVersion = m_ContentVersion;
+            return flat;
+        }
         int m_FullUploadedVertexCount = -1;
         bool m_DeformedOnlyDirty;
 
@@ -390,6 +443,7 @@ namespace UnityEngine
                 for (int i = 0; i < m_SubMeshes.Count; i++) m_SubMeshes[i].StreamIndexCount = -1;
             }
             m_ContentVersion++;
+            if (indices) m_CachedFlatTriangles = null;
             m_Dirty = true; m_DeformedOnlyDirty = false; m_GraphicsBuffersDirty = true;
             if (vertices) m_NativeSkinReadbackPending = false;
             if (m_UsedByMeshFilter) s_AnyVersion++;

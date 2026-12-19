@@ -2403,7 +2403,7 @@ namespace Unbound.Runtime
         /// draw the list discards.</summary>
         internal static bool CollectingListDrops(Material material) =>
             s_CollectingList is RenderQueueRange range && material != null && s_ActiveListScratch != null
-            && OutsideList(material, material.QueueForDraw(), range, s_ActiveListScratch.PassTags);
+            && MatchMaterialForActiveList(material, range, s_ActiveListScratch).Outside;
 
         /// <summary>
         /// A renderer list: the culled renderers' draws whose queue, layer, rendering layer and

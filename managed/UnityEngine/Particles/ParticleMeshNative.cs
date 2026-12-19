@@ -871,43 +871,18 @@ namespace Unbound.Runtime
         /// <summary>Counts total triangle indices across a mesh's submeshes and detects non-zero baseVertex.</summary>
         internal static int CountTriangleIndices(Mesh mesh, out bool singleFlatSubmesh)
         {
+            var flat = mesh.GetFlatTriangleIndices();
             var subs = mesh.m_SubMeshes;
-            int subCount = subs.Count;
-            if (subCount == 1 && subs[0].Topology == MeshTopology.Triangles && subs[0].BaseVertex == 0)
-            {
-                singleFlatSubmesh = true;
-                return subs[0].Indices.Length;
-            }
-            singleFlatSubmesh = false;
-            int total = 0;
-            for (int i = 0; i < subCount; i++)
-            {
-                var s = subs[i];
-                if (s.Topology == MeshTopology.Triangles) total += s.Indices.Length;
-            }
-            return total;
+            singleFlatSubmesh = subs.Count == 1 && subs[0].Topology == MeshTopology.Triangles && subs[0].BaseVertex == 0;
+            return flat.Length;
         }
 
         internal static void FlattenTriangleIndices(Mesh mesh, int[] dst, ref int dstOffset)
         {
-            var subs = mesh.m_SubMeshes;
-            for (int i = 0; i < subs.Count; i++)
-            {
-                var s = subs[i];
-                if (s.Topology != MeshTopology.Triangles) continue;
-                var src = s.Indices;
-                int bv = s.BaseVertex;
-                if (bv == 0)
-                {
-                    Array.Copy(src, 0, dst, dstOffset, src.Length);
-                    dstOffset += src.Length;
-                }
-                else
-                {
-                    for (int k = 0; k < src.Length; k++)
-                        dst[dstOffset++] = bv + src[k];
-                }
-            }
+            var flat = mesh.GetFlatTriangleIndices();
+            if (flat.Length == 0) return;
+            Array.Copy(flat, 0, dst, dstOffset, flat.Length);
+            dstOffset += flat.Length;
         }
 
         internal static bool TryBuildMeshes(

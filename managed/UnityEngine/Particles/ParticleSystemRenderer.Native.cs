@@ -502,9 +502,10 @@ namespace UnityEngine
                 in Matrix4x4 toWorld,
                 in Vector3 emitterScale)
             {
+                bool viewIndependent = r.IsViewIndependentMain;
                 return epoch > 0
                     && m_LastNativeRenderEpoch == epoch
-                    && ReferenceEquals(m_LastNativeCamera, camera)
+                    && (viewIndependent || ReferenceEquals(m_LastNativeCamera, camera))
                     && (m_LastNativeBuiltViaBatch || (bufferId != 0 && m_LastNativeBufferId == bufferId))
                     && m_LastNativeMeshHandle == candidateHandle
                     && m_LastNativeStateVersion == ps.m_ParticleStateVersion
@@ -517,7 +518,7 @@ namespace UnityEngine
                     && m_LastNativeStreamsCount == r.m_VertexStreams.Count
                     && View.SameMatrixBits(in m_LastNativeToWorld, in toWorld)
                     && View.SameVector3Bits(in m_LastNativeEmitterScale, in emitterScale)
-                    && m_LastNativeView.ExactEquals(in view);
+                    && (viewIndependent || m_LastNativeView.ExactEquals(in view));
             }
 
             internal void CommitNativeMainBatchResult(

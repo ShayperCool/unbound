@@ -996,14 +996,14 @@ pub mod owned {
         index_count: usize,
     ) -> PrepackedMesh {
         use bytemuck::Zeroable;
-        const INV_255: f32 = 1.0 / 255.0;
 
         let n = positions.len();
         let has_nt = !normals.is_empty() || !tangents.is_empty();
         let has_uv1 = !uvs[1].is_empty();
         let has_uv2 = !uvs[2].is_empty();
         let has_uv3 = !uvs[3].is_empty();
-        let sections = super::VertexSections::compact(n as u32, has_nt, has_uv1, has_uv2, has_uv3);
+        let sections =
+            super::VertexSections::compact(n as u32, has_nt, true, has_uv1, has_uv2, has_uv3);
         let total = sections.total_bytes as usize;
         let mut vertex_bytes = take_prepacked_vertex_buf(total);
 
@@ -1066,32 +1066,19 @@ pub mod owned {
                 vertex_bytes[uv0_end..color_start].fill(0);
             }
 
-            // Section 3: Color (16 B/vert).
-            let color_end = color_start + n * size_of::<super::ColorVertex>();
-            let color_dst: &mut [super::ColorVertex] =
-                bytemuck::cast_slice_mut(&mut vertex_bytes[color_start..color_end]);
+            // Section 3: Compact RGBA8 (`Unorm8x4`, 4 B/vert) vertex color — direct byte copy
+            // matching GPU `vec4<f32>` normalization (`u8 / 255.0`) without CPU float expansion.
+            let color_end = color_start + n * 4;
+            let color_dst = &mut vertex_bytes[color_start..color_end];
             if colors_rgba8.is_empty() {
-                color_dst.fill(super::ColorVertex { color: [1.0; 4] });
+                color_dst.fill(255u8);
             } else if colors_rgba8.len() >= n {
-                for (dst, &c) in color_dst.iter_mut().zip(colors_rgba8) {
-                    dst.color = [
-                        c[0] as f32 * INV_255,
-                        c[1] as f32 * INV_255,
-                        c[2] as f32 * INV_255,
-                        c[3] as f32 * INV_255,
-                    ];
-                }
+                color_dst.copy_from_slice(bytemuck::cast_slice(&colors_rgba8[..n]));
             } else {
-                for (i, dst) in color_dst.iter_mut().enumerate() {
-                    dst.color = colors_rgba8.get(i).map_or([1.0; 4], |&c| {
-                        [
-                            c[0] as f32 * INV_255,
-                            c[1] as f32 * INV_255,
-                            c[2] as f32 * INV_255,
-                            c[3] as f32 * INV_255,
-                        ]
-                    });
-                }
+                let copy_n = colors_rgba8.len();
+                let copy_bytes = copy_n * 4;
+                color_dst[..copy_bytes].copy_from_slice(bytemuck::cast_slice(colors_rgba8));
+                color_dst[copy_bytes..].fill(255u8);
             }
 
             // Optional Sections 4..6: UV1..UV3 (16 B/vert each, only written when non-empty;
@@ -1267,6 +1254,9 @@ pub struct VertexSections {
     pub uv2_offset: u64,
     pub uv3_offset: u64,
     pub total_bytes: u64,
+    /// When true, the Color section stores 4-byte `Unorm8x4` RGBA8 colors instead of 16-byte
+    /// `Float32x4` `ColorVertex` values (used by particle and trail meshes).
+    pub color_unorm8: bool,
 }
 
 impl VertexSections {
@@ -1291,14 +1281,17 @@ impl VertexSections {
             uv2_offset,
             uv3_offset,
             total_bytes,
+            color_unorm8: false,
         }
     }
 
-    /// Compact layout omitting absent `NormalTangent` and aliasing absent `UV1..UV3` channels to
-    /// the nearest lower present UV channel, cutting per-frame upload bandwidth for dynamic meshes.
+    /// Compact layout omitting absent `NormalTangent`, optionally storing `Unorm8x4` (4 B/vert)
+    /// vertex colors, and aliasing absent `UV1..UV3` channels to the nearest lower present UV
+    /// channel, cutting per-frame upload bandwidth for dynamic particle meshes.
     pub fn compact(
         vertices: u32,
         has_nt: bool,
+        color_unorm8: bool,
         has_uv1: bool,
         has_uv2: bool,
         has_uv3: bool,
@@ -1314,7 +1307,12 @@ impl VertexSections {
             VERTEX_SECTION_ABSENT
         };
         let color_offset = cursor;
-        cursor = (color_offset + n * size_of::<ColorVertex>() as u64).next_multiple_of(16);
+        let color_stride = if color_unorm8 {
+            4u64
+        } else {
+            size_of::<ColorVertex>() as u64
+        };
+        cursor = (color_offset + n * color_stride).next_multiple_of(16);
         let uv1_offset = if has_uv1 {
             let off = cursor;
             cursor = (off + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
@@ -1346,6 +1344,7 @@ impl VertexSections {
             uv2_offset,
             uv3_offset,
             total_bytes,
+            color_unorm8,
         }
     }
 

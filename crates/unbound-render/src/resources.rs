@@ -41,6 +41,9 @@ pub const NT_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_a
 pub const COLOR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
     3 => Float32x4,
 ];
+pub const COLOR_UNORM8_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
+    3 => Unorm8x4,
+];
 pub const UV1_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
     5 => Float32x4,
 ];
@@ -80,6 +83,14 @@ pub fn color_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
         array_stride: size_of::<ColorVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &COLOR_VERTEX_ATTRIBUTES,
+    }
+}
+
+pub fn color_unorm8_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: 4,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &COLOR_UNORM8_VERTEX_ATTRIBUTES,
     }
 }
 
@@ -5550,10 +5561,7 @@ mod tests {
 
     #[test]
     fn pack_particle_mesh_soa_matches_build_mesh_soa_per_stream_and_dirty_scratch() {
-        use super::{
-            ColorVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, build_extra,
-            build_mesh_soa,
-        };
+        use super::{NormalTangentVertex, PositionVertex, Uv0Vertex, build_extra, build_mesh_soa};
         use crate::protocol::{SubMeshPacket, Vector3, Vector4, owned};
 
         const INV_255: f32 = 1.0 / 255.0;
@@ -5726,13 +5734,15 @@ mod tests {
             } else {
                 assert!(ps.total_bytes < sec_ref.total_bytes);
             }
-            let col_bytes = 3 * size_of::<ColorVertex>();
-            assert_eq!(
-                &prepacked.vertex_bytes
-                    [ps.color_offset as usize..ps.color_offset as usize + col_bytes],
-                &dirty_buf
-                    [sec_ref.color_offset as usize..sec_ref.color_offset as usize + col_bytes]
-            );
+            assert!(ps.color_unorm8);
+            let col_u8 =
+                &prepacked.vertex_bytes[ps.color_offset as usize..ps.color_offset as usize + 3 * 4];
+            let expected_u8: Vec<u8> = if with_colors {
+                colors_u8.iter().flatten().copied().collect()
+            } else {
+                vec![255u8; 3 * 4]
+            };
+            assert_eq!(col_u8, &expected_u8[..]);
             for (p_off, r_off) in [
                 (ps.uv1_offset, sec_ref.uv1_offset),
                 (ps.uv2_offset, sec_ref.uv2_offset),

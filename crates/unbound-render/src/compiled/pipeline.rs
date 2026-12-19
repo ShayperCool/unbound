@@ -934,7 +934,7 @@ impl CompiledPrograms {
     pub(crate) fn install_precompiled_pipeline(
         &mut self,
         id: u32,
-        key: PipelineKey,
+        mut key: PipelineKey,
         result: Result<
             (wgpu::RenderPipeline, Option<Result<Depthless, String>>),
             (String, Option<Result<Depthless, String>>),
@@ -943,6 +943,7 @@ impl CompiledPrograms {
         let Some(gpu) = self.programs.get_mut(id as usize) else {
             return;
         };
+        key.color_unorm8 &= (gpu.vertex_stream_mask & crate::resources::VERTEX_STREAM_COLOR) != 0;
         match result {
             Ok((pipeline, depthless)) => {
                 if gpu.depthless.is_none()
@@ -1099,9 +1100,10 @@ impl CompiledPrograms {
         &mut self,
         device: &wgpu::Device,
         id: u32,
-        key: PipelineKey,
+        mut key: PipelineKey,
     ) -> Result<wgpu::RenderPipeline, String> {
         let gpu = &mut self.programs[id as usize];
+        key.color_unorm8 &= (gpu.vertex_stream_mask & crate::resources::VERTEX_STREAM_COLOR) != 0;
         if let Some((cached_key, p)) = &gpu.last_pipelines[0]
             && *cached_key == key
         {
@@ -1164,10 +1166,11 @@ impl CompiledPrograms {
         &mut self,
         device: &wgpu::Device,
         id: u32,
-        key: PipelineKey,
+        mut key: PipelineKey,
     ) -> crate::async_shader::PipelineLookup {
         use crate::async_shader::{PipelineJob, PipelineLookup};
         let gpu = &mut self.programs[id as usize];
+        key.color_unorm8 &= (gpu.vertex_stream_mask & crate::resources::VERTEX_STREAM_COLOR) != 0;
         if let Some((cached_key, p)) = &gpu.last_pipelines[0]
             && *cached_key == key
         {
