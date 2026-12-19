@@ -354,7 +354,8 @@ def package_playback_engine(
     rid = dotnet_rid_for_platform(platform_name)
     windows = is_windows_platform(platform_name)
     bin_name = player_binary_filename(platform_name)
-    binary = target / 'release' / bin_name
+    player_release_binary = target / 'player-release' / bin_name
+    binary = player_release_binary if player_release_binary.is_file() else target / 'release' / bin_name
     managed_player = target / 'managed-player'
     managed = (
         managed_player

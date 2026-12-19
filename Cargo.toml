@@ -54,6 +54,56 @@ opt-level = 3
 [profile.release]
 debug = "line-tables-only"
 
+# Size-optimized desktop standalone player profile (`unbound-player`).
+# Uses LTO + `opt-level = "z"` for cold setup code while preserving `opt-level = 3`
+# on frame-loop and scene-load decompression crates so standalone FPS and load times stay fast.
+[profile.player-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+debug = false
+
+[profile.player-release.package.unbound-world]
+opt-level = 3
+
+[profile.player-release.package.unbound-render]
+opt-level = 3
+
+[profile.player-release.package.unbound-audio]
+opt-level = 3
+
+[profile.player-release.package.unbound-jobs]
+opt-level = 3
+
+[profile.player-release.package.unbound-bundle]
+opt-level = 3
+
+[profile.player-release.package.unbound-scene]
+opt-level = 3
+
+[profile.player-release.package.flate2]
+opt-level = 3
+
+[profile.player-release.package.zlib-rs]
+opt-level = 3
+
+[profile.player-release.package.lz4_flex]
+opt-level = 3
+
+[profile.player-release.package.unbound-app]
+opt-level = 2
+
+[profile.player-release.package.wgpu]
+opt-level = 2
+
+[profile.player-release.package.wgpu-core]
+opt-level = 2
+
+[profile.player-release.package.wgpu-hal]
+opt-level = 2
+
 # Size-optimized mobile release profile for Android `libunbound.so`.
 # Hot-path frame-loop crates override to `opt-level = 3` so LLVM keeps SIMD auto-vectorization,
 # loop unrolling, and inlining in skinning, culling, sprite batching, rendering, and audio mixing.

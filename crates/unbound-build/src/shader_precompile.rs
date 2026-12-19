@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 24;
+const PRECOMPILE_CACHE_VERSION: u32 = 25;
 
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
@@ -750,7 +750,11 @@ pub fn precompile_project_shaders(
         compute_kernels: compiled_compute_kernels,
     };
 
-    let encoded = bundle.encode()?;
+    let encoded = if target.target_name.eq_ignore_ascii_case("Standalone") {
+        bundle.encode_compact()?
+    } else {
+        bundle.encode()?
+    };
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -65,10 +65,16 @@ pub const DESKTOP_STANDALONE_FORMAT: &str = "unbound-desktop-standalone-v2";
 const DESKTOP_PACK_INDEX_VERSION: u32 = 1;
 
 /// Cache format version for host-baked desktop `.umesh` blobs.
-const DESKTOP_UMESH_CACHE_VERSION: u32 = 1;
+const DESKTOP_UMESH_CACHE_VERSION: u32 = 3;
 
 /// Cache format version for host-baked desktop BCn/HDR `.utex` textures.
 const DESKTOP_UTEX_CACHE_VERSION: u32 = 2;
+
+/// Cache format version for host-baked desktop standalone audio blobs (Ogg Vorbis / FSB5).
+const DESKTOP_AUDIO_CACHE_VERSION: u32 = 3;
+
+/// Cache format version for R2R-stripped IL-only `.NET` CoreCLR BCL assemblies.
+const DESKTOP_DOTNET_IL_CACHE_VERSION: u32 = 1;
 
 /// Supported standalone desktop build targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1004,7 +1010,15 @@ pub(crate) fn build_desktop_with_runtime(
     )?;
     drop(sico_hierarchy_scratch);
     bake_desktop_textures(&project, &paths.data_dir, &mut pack_result.assets)?;
-    bake_desktop_audio_metadata(&project, &paths.data_dir, &mut pack_result.assets)?;
+    let audio_settings = DesktopAudioSettings::from(
+        &unbound_runtime::audio::ProjectAudioSettings::read(&project_root),
+    );
+    bake_desktop_audio(
+        &project,
+        &paths.data_dir,
+        audio_settings.sample_rate,
+        &mut pack_result.assets,
+    )?;
 
     // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`
     //      package assets and shaders resolve by their original Unity GUIDs at runtime.
@@ -1035,9 +1049,6 @@ pub(crate) fn build_desktop_with_runtime(
     )?;
 
     // 5. Write `<Data>/pack_index.json` and binary `<Data>/boot.ubc` (`UBC1` v100).
-    let audio_settings = DesktopAudioSettings::from(
-        &unbound_runtime::audio::ProjectAudioSettings::read(&project_root),
-    );
     let pack_index = DesktopPackIndex {
         format_version: DESKTOP_PACK_INDEX_VERSION,
         unity_version: project.version.to_string(),
@@ -1099,8 +1110,20 @@ pub(crate) fn build_desktop_with_runtime(
         is_dev,
         playback.from_template,
     )?;
-    stage_managed_player(&paths, args.target, &playback.managed_dir, is_dev)?;
-    stage_bundled_dotnet(&playback.dotnet_dir, args.target, &paths.dotnet_dir)?;
+    stage_managed_player(
+        &paths,
+        args.target,
+        &playback.managed_dir,
+        is_dev,
+        playback.from_template,
+    )?;
+    stage_bundled_dotnet(
+        &playback.dotnet_dir,
+        args.target,
+        &paths.dotnet_dir,
+        !is_dev,
+        Some(&mut managed_runtime),
+    )?;
 
     // 7. Pure-Rust cross-OS icon/metadata injection and macOS `.app` bundle metadata (zero wrapper scripts!).
     stage_window_icon(&project_root, &project, &paths.data_dir);
@@ -1605,9 +1628,10 @@ pub(crate) fn stage_desktop_asset_entry(
     let pack_rel = format!("assets/{unity_path}");
     ensure_safe_relative_path(Path::new(&pack_rel))?;
 
-    // Models and textures are baked directly from their source paths into `.umesh`/`.utex`
-    // (never leaving raw `.fbx`/`.psd`/image copies behind); all other assets copy to `<Data>/`.
-    let deferred_bake = matches!(kind, "model" | "texture");
+    // Models, textures, and audio clips are baked directly from their source paths into
+    // `.umesh`/`.utex`/`.ogg`/`.fsb` (never leaving raw `.fbx`/`.psd`/`.wav` copies behind);
+    // all other assets copy to `<Data>/`.
+    let deferred_bake = matches!(kind, "model" | "texture" | "audio");
     if !deferred_bake {
         let dest = data_dir.join(&pack_rel);
         if let Some(parent) = dest.parent() {
@@ -2299,7 +2323,8 @@ fn bake_desktop_yaml_documents(
                 return None;
             }
             let encoded =
-                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
+                unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
+                    .ok()?;
             let new_pack = format!("{}.udoc", scene.pack_path);
             Some((idx, scene.pack_path.clone(), new_pack, encoded))
         })
@@ -2377,7 +2402,8 @@ fn bake_desktop_yaml_documents(
                 (0, None)
             };
             let encoded =
-                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
+                unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
+                    .ok()?;
             let new_pack = format!("{old_pack}.udoc");
             Some(BakedAssetResult {
                 idx,
@@ -2710,111 +2736,257 @@ fn bake_desktop_textures(
     Ok(())
 }
 
-/// Probes each packed audio asset's dimensions and `.meta` `AudioImporter` settings at build time
-/// into `DesktopPackedAudioMeta` so `unbound-player` registers unloaded backed `AudioClip`s with
-/// zero eager PCM decoding or RAM allocation on scene load.
-fn bake_desktop_audio_metadata(
+const AUDIO_CACHE_MAGIC: &[u8; 4] = b"UAC1";
+
+fn encode_audio_cache_entry(
+    meta: &DesktopPackedAudioMeta,
+    ext_suffix: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let meta_json = serde_json::to_vec(meta)?;
+    let meta_len: u32 = meta_json
+        .len()
+        .try_into()
+        .context("audio cache metadata exceeds u32::MAX")?;
+    let ext_bytes = ext_suffix.as_bytes();
+    let ext_len: u16 = ext_bytes
+        .len()
+        .try_into()
+        .context("audio cache suffix exceeds u16::MAX")?;
+    let mut out = Vec::with_capacity(4 + 4 + meta_json.len() + 2 + ext_bytes.len() + payload.len());
+    out.extend_from_slice(AUDIO_CACHE_MAGIC);
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&meta_json);
+    out.extend_from_slice(&ext_len.to_le_bytes());
+    out.extend_from_slice(ext_bytes);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn decode_audio_cache_entry(bytes: &[u8]) -> Option<(DesktopPackedAudioMeta, String, Vec<u8>)> {
+    if bytes.len() < 10 || &bytes[..4] != AUDIO_CACHE_MAGIC {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let meta_end = 8usize.checked_add(meta_len)?;
+    let meta_slice = bytes.get(8..meta_end)?;
+    let meta: DesktopPackedAudioMeta = serde_json::from_slice(meta_slice).ok()?;
+    let ext_len_end = meta_end.checked_add(2)?;
+    let ext_len = u16::from_le_bytes(bytes.get(meta_end..ext_len_end)?.try_into().ok()?) as usize;
+    let ext_end = ext_len_end.checked_add(ext_len)?;
+    let ext_suffix = std::str::from_utf8(bytes.get(ext_len_end..ext_end)?)
+        .ok()?
+        .to_string();
+    let payload = bytes.get(ext_end..)?.to_vec();
+    Some((meta, ext_suffix, payload))
+}
+
+fn encode_desktop_audio_payload(
+    source_path: &Path,
+    source_bytes: &[u8],
+    imported: &unbound_assets::audio::ImportedAudio,
+) -> (String, Vec<u8>) {
+    if imported.is_tracker {
+        return (String::new(), source_bytes.to_vec());
+    }
+    let channels = usize::from(imported.channels.max(1));
+    let rate = imported.sample_rate;
+    let frames = imported.frames();
+    let fmt = imported.settings.sample.compression_format;
+    let transformed =
+        imported.settings.force_to_mono || imported.settings.sample.sample_rate_setting == 2;
+    let ext_lower = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+
+    if fmt == 0 {
+        // PCM: compact 16-bit FSB5 PCM16 honoring forceToMono & sampleRateOverride.
+        // Keep already-compressed sources (`.mp3`/`.ogg`/`.flac`) verbatim when no sample
+        // transform was requested so `compressionFormat == 0` does not inflate them ~5x on disk.
+        let encoded = unbound_bundle::fsb5::encode_pcm16(channels, rate, &imported.samples);
+        let source_is_compressed = matches!(ext_lower.as_deref(), Some("mp3" | "ogg" | "flac"));
+        if source_is_compressed
+            && !transformed
+            && !source_bytes.is_empty()
+            && source_bytes.len() < encoded.len()
+        {
+            return (String::new(), source_bytes.to_vec());
+        }
+        return (".fsb".to_string(), encoded);
+    }
+    if fmt == 2 {
+        // ADPCM: 4:1 FMOD-compatible IMA ADPCM blocks decoded natively by unbound_bundle::fsb5.
+        let encoded = unbound_bundle::fsb5::encode_ima_adpcm(channels, rate, &imported.samples);
+        return (".fsb".to_string(), encoded);
+    }
+    // Vorbis (compressionFormat == 1, default) and other compressed formats: encode to Ogg Vorbis.
+    let q = unbound_bundle::vorbis::unity_quality_to_libvorbis(imported.settings.sample.quality);
+    if frames > 0
+        && let Ok(ogg) = unbound_bundle::vorbis::encode_ogg(channels, rate, q, &imported.samples)
+    {
+        if ext_lower.as_deref() == Some("ogg") && !transformed && source_bytes.len() <= ogg.len() {
+            return (String::new(), source_bytes.to_vec());
+        }
+        return (".ogg".to_string(), ogg);
+    }
+    // Fallback for zero-frame clips or unsupported Vorbis sample rates/channel counts.
+    if frames > 0 && rate > 0 {
+        let encoded = unbound_bundle::fsb5::encode_pcm16(channels, rate, &imported.samples);
+        return (".fsb".to_string(), encoded);
+    }
+    (String::new(), source_bytes.to_vec())
+}
+
+fn bake_desktop_audio(
     project: &Project,
     data_dir: &Path,
+    output_sample_rate: u32,
     assets: &mut [DesktopPackedAsset],
 ) -> Result<()> {
-    use rayon::prelude::*;
     use unbound_assets::Importer as _;
+    use unbound_assets::audio::LoadType;
 
-    struct AudioMetaJob {
+    struct AudioJob {
         index: usize,
-        packed_file: PathBuf,
-        source_meta: Option<PathBuf>,
+        guid: String,
         unity_path: String,
+        old_pack_path: String,
+        source_path: PathBuf,
     }
 
     let mut jobs = Vec::new();
     for (idx, entry) in assets.iter().enumerate() {
-        if entry.kind != "audio" || entry.pack_path.is_empty() {
-            continue;
-        }
-        let packed_file = data_dir.join(&entry.pack_path);
-        if !packed_file.is_file() {
+        if entry.kind != "audio" {
             continue;
         }
         let source_path = resolve_unity_source_path(project, &entry.unity_path);
-        let source_meta =
-            Some(PathBuf::from(format!("{}.meta", source_path.display()))).filter(|p| p.is_file());
-        jobs.push(AudioMetaJob {
+        if !source_path.is_file() {
+            continue;
+        }
+        jobs.push(AudioJob {
             index: idx,
-            packed_file,
-            source_meta,
+            guid: entry.guid.clone(),
             unity_path: entry.unity_path.clone(),
+            old_pack_path: entry.pack_path.clone(),
+            source_path,
         });
     }
     if jobs.is_empty() {
         return Ok(());
     }
 
-    let importer = unbound_assets::audio::AudioImporter::default();
-    let results: Vec<(usize, Option<DesktopPackedAudioMeta>)> = jobs
-        .par_iter()
+    let cache_dir = project.unbound_dir().join("desktop-audio-cache");
+    fs::create_dir_all(&cache_dir)?;
+    let guid_only_section = unbound_compat::MeasuredFamily::of(project.version).is_some();
+    let importer = unbound_assets::audio::AudioImporter {
+        build_target: "Standalone".into(),
+        guid_only_section,
+        output_sample_rate: if output_sample_rate == 0 {
+            48_000
+        } else {
+            output_sample_rate
+        },
+    };
+    let cached_hits = AtomicUsize::new(0);
+    let total_source_bytes = AtomicUsize::new(0);
+    let total_packed_bytes = AtomicUsize::new(0);
+
+    let results: Vec<Result<(usize, String, DesktopPackedAudioMeta, Vec<u8>)>> = jobs
+        .into_par_iter()
         .map(|job| {
-            let Ok(bytes) = fs::read(&job.packed_file) else {
-                return (job.index, None);
-            };
-            // Decode with Value::Null so `frames`/`channels`/`frequency` match runtime on-demand
-            // hydration in `StandalonePack::load_audio_clip_data` identically.
-            let Ok(imported) =
-                importer.import(&job.packed_file, &bytes, &unbound_yaml::Value::Null)
-            else {
-                tracing::warn!(
-                    "desktop audio metadata probe failed for {}; runtime will fall back",
-                    job.unity_path
-                );
-                return (job.index, None);
-            };
-            let settings = job
-                .source_meta
-                .as_deref()
-                .and_then(|p| fs::read_to_string(p).ok())
-                .and_then(|s| unbound_yaml::parse_meta_value(&s).ok())
-                .map(|v| unbound_assets::audio::AudioSettings::read(&v, "Standalone"));
-            let (load_type, preload, load_in_background, ambisonic, compression_format) =
-                if let Some(s) = settings {
-                    (
-                        match s.sample.load_type {
-                            unbound_assets::audio::LoadType::DecompressOnLoad => 0,
-                            unbound_assets::audio::LoadType::CompressedInMemory => 1,
-                            unbound_assets::audio::LoadType::Streaming => 2,
-                        },
-                        i32::from(s.sample.preload_audio_data),
-                        i32::from(s.load_in_background),
-                        i32::from(s.ambisonic),
-                        s.sample.compression_format,
-                    )
-                } else {
-                    (0, 1, 0, 0, 0)
+            let source_bytes = fs::read(&job.source_path)
+                .with_context(|| format!("reading audio {}", job.source_path.display()))?;
+            total_source_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
+            let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
+            let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&DESKTOP_AUDIO_CACHE_VERSION.to_le_bytes());
+            hasher.update(&unbound_assets::audio::AudioImporter::VERSION.to_le_bytes());
+            hasher.update(&importer.output_sample_rate.to_le_bytes());
+            hasher.update(&[u8::from(guid_only_section)]);
+            hasher.update(job.unity_path.as_bytes());
+            hasher.update(job.guid.as_bytes());
+            hasher.update(&source_bytes);
+            hasher.update(&meta_bytes);
+            let cache_file = cache_dir.join(format!("{}.uac", hasher.finalize().to_hex()));
+
+            let (meta, ext_suffix, payload) = if let Ok(hit) = fs::read(&cache_file)
+                && let Some(decoded) = decode_audio_cache_entry(&hit)
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                decoded
+            } else {
+                let meta_val = std::str::from_utf8(&meta_bytes)
+                    .ok()
+                    .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
+                    .unwrap_or(unbound_yaml::Value::Null);
+                let imported = importer
+                    .import(&job.source_path, &source_bytes, &meta_val)
+                    .with_context(|| format!("importing audio {}", job.unity_path))?;
+                let meta = DesktopPackedAudioMeta {
+                    frames: imported.frames() as i32,
+                    channels: i32::from(imported.channels),
+                    frequency: imported.sample_rate as i32,
+                    load_type: match imported.settings.sample.load_type {
+                        LoadType::DecompressOnLoad => 0,
+                        LoadType::CompressedInMemory => 1,
+                        LoadType::Streaming => 2,
+                    },
+                    preload: i32::from(imported.settings.sample.preload_audio_data),
+                    load_in_background: i32::from(imported.settings.load_in_background),
+                    ambisonic: i32::from(imported.settings.ambisonic),
+                    compression_format: imported.settings.sample.compression_format,
+                    is_tracker: i32::from(imported.is_tracker),
                 };
-            let meta = DesktopPackedAudioMeta {
-                frames: imported.frames() as i32,
-                channels: imported.channels as i32,
-                frequency: imported.sample_rate as i32,
-                load_type,
-                preload,
-                load_in_background,
-                ambisonic,
-                compression_format,
-                is_tracker: i32::from(imported.is_tracker),
+                let (ext_suffix, payload) =
+                    encode_desktop_audio_payload(&job.source_path, &source_bytes, &imported);
+                if let Ok(encoded_cache) = encode_audio_cache_entry(&meta, &ext_suffix, &payload) {
+                    let tmp = PathBuf::from(format!(
+                        "{}.{}.{}.tmp",
+                        cache_file.display(),
+                        std::process::id(),
+                        job.index
+                    ));
+                    if fs::write(&tmp, &encoded_cache).is_ok() {
+                        let _ = fs::rename(&tmp, &cache_file);
+                    }
+                }
+                (meta, ext_suffix, payload)
             };
-            (job.index, Some(meta))
+
+            total_packed_bytes.fetch_add(payload.len(), Ordering::Relaxed);
+            let new_pack_path = if ext_suffix.is_empty() {
+                job.old_pack_path
+            } else {
+                format!("{}{}", job.old_pack_path, ext_suffix)
+            };
+            Ok((job.index, new_pack_path, meta, payload))
         })
         .collect();
 
-    let mut probed = 0usize;
-    for (idx, meta) in results {
-        if let Some(m) = meta {
-            assets[idx].audio = Some(m);
-            probed += 1;
+    let mut baked = 0usize;
+    for res in results {
+        let (idx, new_pack, meta, bytes) =
+            res.context("baking audio asset for desktop standalone pack")?;
+        let new_file = data_dir.join(&new_pack);
+        if let Some(parent) = new_file.parent() {
+            fs::create_dir_all(parent)?;
         }
+        fs::write(&new_file, &bytes)?;
+        assets[idx].pack_path = new_pack;
+        assets[idx].main_file_id = unbound_assets::audio::AUDIO_CLIP_FILE_ID;
+        assets[idx].audio = Some(meta);
+        baked += 1;
     }
-    if probed > 0 {
-        println!("Baked metadata for {probed} desktop audio clip(s)");
+    if baked > 0 {
+        let src_mb = total_source_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let packed_mb = total_packed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Baked {baked} desktop audio clip(s) ({packed_mb:.1} MB packed vs {src_mb:.1} MB source, {} cached)",
+            cached_hits.load(Ordering::Relaxed)
+        );
     }
     Ok(())
 }
@@ -2849,7 +3021,8 @@ fn bake_project_settings_docs(
         if docs.is_empty() {
             continue;
         }
-        let encoded = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+        let encoded =
+            unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))?;
         let rel = format!("ProjectSettings/{name}.udoc");
         fs::write(data_dir.join(&rel), &encoded)?;
         map.insert((*name).to_string(), rel);
@@ -3502,6 +3675,7 @@ fn locate_local_player_binary() -> Result<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../player-release").join(bin_name));
             candidates.push(dir.join(bin_name));
             candidates.push(dir.join("../Resources").join(bin_name));
         }
@@ -3509,16 +3683,19 @@ fn locate_local_player_binary() -> Result<PathBuf> {
             && canon != exe
             && let Some(dir) = canon.parent()
         {
+            candidates.push(dir.join("../player-release").join(bin_name));
             candidates.push(dir.join(bin_name));
             candidates.push(dir.join("../Resources").join(bin_name));
         }
     }
     if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
         let t = PathBuf::from(target_dir);
+        candidates.push(t.join("player-release").join(bin_name));
         candidates.push(t.join("release").join(bin_name));
         candidates.push(t.join("debug").join(bin_name));
     }
     let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    candidates.push(workspace_target.join("player-release").join(bin_name));
     candidates.push(workspace_target.join("release").join(bin_name));
     candidates.push(workspace_target.join("debug").join(bin_name));
 
@@ -3666,11 +3843,52 @@ fn is_physx_native_library(file_name: &str) -> bool {
         || lower == "libunbound_physx.dylib"
 }
 
+fn runtime_rid_matches_target(rid: &str, target: DesktopTarget) -> bool {
+    let lower = rid.to_ascii_lowercase();
+    if lower == "win" || lower.starts_with("win-") {
+        return target == DesktopTarget::Windows;
+    }
+    if lower == "osx" || lower.starts_with("osx-") {
+        return target == DesktopTarget::Macos;
+    }
+    if lower == "linux" || lower.starts_with("linux-") {
+        return target == DesktopTarget::Linux;
+    }
+    if lower == "unix" || lower.starts_with("unix-") {
+        return target != DesktopTarget::Windows;
+    }
+    true
+}
+
+fn prune_mismatched_managed_runtimes(managed_dir: &Path, target: DesktopTarget) {
+    let runtimes_dir = managed_dir.join("runtimes");
+    let Ok(entries) = fs::read_dir(&runtimes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !runtime_rid_matches_target(name, target) {
+            let _ = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+        }
+    }
+    if fs::read_dir(&runtimes_dir).is_ok_and(|mut it| it.next().is_none()) {
+        let _ = fs::remove_dir(&runtimes_dir);
+    }
+}
+
 fn stage_managed_player(
     paths: &DesktopOutputPaths,
     target: DesktopTarget,
     managed_src: &Path,
     development: bool,
+    from_template: bool,
 ) -> Result<()> {
     let mut copied = BTreeSet::new();
     if managed_src.join("Unbound.PlayerHost.dll").is_file() {
@@ -3732,6 +3950,17 @@ fn stage_managed_player(
         );
     }
 
+    // Drop mismatched-OS NuGet runtime subtrees (e.g. `runtimes/win/` on Linux/macOS).
+    prune_mismatched_managed_runtimes(&paths.managed_dir, target);
+
+    // Strip local host release native PhysX shared library (~1.2 MB binary size savings).
+    if should_strip_staged_binary(target, development, from_template) {
+        let physx_path = paths.managed_dir.join(target.physx_library_name());
+        if physx_path.is_file() {
+            strip_staged_binary(&physx_path)?;
+        }
+    }
+
     if !paths.managed_dir.join("Unbound.PlayerHost.dll").is_file() {
         bail!(
             "staged managed directory '{}' is missing Unbound.PlayerHost.dll",
@@ -3789,16 +4018,150 @@ fn is_skippable_dotnet_runtime_file(name: &str) -> bool {
         || lower.starts_with("libmscordbi.")
         || lower == "mscordbi.dll"
         || lower.starts_with("libcoreclrtraceptprovider.")
+        // Optional standalone GC libraries (`DOTNET_GCName`); CoreCLR's built-in GC lives inside
+        // `libcoreclr.so` / `libcoreclr.dylib` / `coreclr.dll`.
+        || lower.starts_with("libclrgc.")
+        || lower == "clrgc.dll"
+        || lower.starts_with("libclrgcexp.")
+        || lower == "clrgcexp.dll"
         || lower.ends_with(".pdb")
         || lower.ends_with(".xml")
         || lower.ends_with(".dbg")
         || lower.ends_with(".dwarf")
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StripReadyToRunReport {
+    #[serde(default)]
+    stripped: usize,
+    #[serde(default)]
+    bytes_before: u64,
+    #[serde(default)]
+    bytes_after: u64,
+}
+
+fn compute_dotnet_app_fingerprint(app_src: &Path, target: DesktopTarget, app_ver: &str) -> String {
+    let mut entries: Vec<(String, u64, u64)> = fs::read_dir(app_src)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_string();
+            if is_skippable_dotnet_runtime_file(&name)
+                || !name.to_ascii_lowercase().ends_with(".dll")
+            {
+                return None;
+            }
+            let meta = fs::metadata(&p).ok()?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some((name, meta.len(), mtime))
+        })
+        .collect();
+    entries.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    h.update(&DESKTOP_DOTNET_IL_CACHE_VERSION.to_le_bytes());
+    h.update(target.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(app_ver.as_bytes());
+    h.update(b"\0");
+    for (name, len, mtime) in entries {
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(&len.to_le_bytes());
+        h.update(&mtime.to_le_bytes());
+    }
+    h.finalize().to_hex()[..24].to_string()
+}
+
+fn ensure_cached_il_dotnet_dlls(
+    app_src: &Path,
+    target: DesktopTarget,
+    app_ver: &str,
+    managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
+) -> Result<PathBuf> {
+    let key = compute_dotnet_app_fingerprint(app_src, target, app_ver);
+    let cache_dir = unbound_project::cache_root()
+        .join("desktop-dotnet-il-cache")
+        .join(format!(
+            "v{DESKTOP_DOTNET_IL_CACHE_VERSION}-{}-{app_ver}-{key}",
+            target.as_str()
+        ));
+    let sentinel = cache_dir.join(".ready");
+    if sentinel.is_file() {
+        return Ok(cache_dir);
+    }
+
+    let tmp_dir = cache_dir.with_file_name(format!(
+        "{}.tmp.{}",
+        cache_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dotnet-il"),
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)?;
+
+    let runtime = managed_runtime
+        .get_or_init()
+        .context("starting CoreCLR to strip ReadyToRun native code from bundled .NET BCL")?;
+    let report: StripReadyToRunReport = runtime
+        .call(
+            "strip-r2r-dotnet",
+            &json!({
+                "sourceDir": app_src.to_string_lossy(),
+                "outputDir": tmp_dir.to_string_lossy(),
+            }),
+        )
+        .context("stripping ReadyToRun native images from bundled .NET BCL assemblies")?;
+    fs::write(&sentinel.with_file_name(".ready_tmp"), b"ok").ok();
+    let _ = fs::remove_file(&sentinel.with_file_name(".ready_tmp"));
+    fs::write(tmp_dir.join(".ready"), b"ok")?;
+
+    if let Some(parent) = cache_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(&tmp_dir, &cache_dir).is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if !sentinel.is_file() {
+            bail!(
+                "failed to populate IL-only .NET cache at {}",
+                cache_dir.display()
+            );
+        }
+    } else if report.stripped > 0 {
+        let saved_mb =
+            report.bytes_before.saturating_sub(report.bytes_after) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Slimmed {} bundled .NET BCL assembly(ies) to IL-only ({:.1} MB -> {:.1} MB, saved {saved_mb:.1} MB)",
+            report.stripped,
+            report.bytes_before as f64 / (1024.0 * 1024.0),
+            report.bytes_after as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok(cache_dir)
+}
+
 /// Stages a minimal self-contained `.NET` CoreCLR runtime (`host/fxr/<ver>/` +
 /// `shared/Microsoft.NETCore.App/<ver>/`) for `target` from `dotnet_src` into `<Data>/dotnet/`
 /// so built standalone players boot cleanly even when `DOTNET_ROOT` is unset or invalid.
-fn stage_bundled_dotnet(dotnet_src: &Path, target: DesktopTarget, dotnet_dst: &Path) -> Result<()> {
+fn stage_bundled_dotnet(
+    dotnet_src: &Path,
+    target: DesktopTarget,
+    dotnet_dst: &Path,
+    strip_r2r: bool,
+    managed_runtime: Option<&mut crate::execute_method::RuntimeHandle<'_>>,
+) -> Result<()> {
     let major = unbound_host::DOTNET_MAJOR;
     let fxr_parent = dotnet_src.join("host/fxr");
     let (fxr_ver, fxr_src) = pick_latest_semver_subdir(&fxr_parent, Some(major), None)
@@ -3840,6 +4203,21 @@ fn stage_bundled_dotnet(dotnet_src: &Path, target: DesktopTarget, dotnet_dst: &P
         );
     }
 
+    let il_cache_dir = if strip_r2r && let Some(rt) = managed_runtime {
+        match ensure_cached_il_dotnet_dlls(&app_src, target, &app_ver, rt) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                tracing::warn!(
+                    "skipping ReadyToRun strip for bundled .NET runtime ({}): {err:#}",
+                    app_src.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     for entry in fs::read_dir(&app_src)?.flatten() {
         let src = entry.path();
         if !src.is_file() {
@@ -3850,6 +4228,15 @@ fn stage_bundled_dotnet(dotnet_src: &Path, target: DesktopTarget, dotnet_dst: &P
         };
         if is_skippable_dotnet_runtime_file(name) {
             continue;
+        }
+        if let Some(ref il_dir) = il_cache_dir
+            && name.to_ascii_lowercase().ends_with(".dll")
+        {
+            let cached = il_dir.join(name);
+            if cached.is_file() {
+                fs::copy(&cached, app_dst.join(name))?;
+                continue;
+            }
         }
         fs::copy(&src, app_dst.join(name))?;
     }
@@ -5462,6 +5849,138 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             );
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_audio_baking_honors_compression_formats_and_cache_envelope() {
+        use unbound_assets::audio::{AudioSettings, ImportedAudio, LoadType, SampleSettings};
+
+        let rate = 44_100u32;
+        let frames = 16_384usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 330.0 * (i as f32 / rate as f32)).sin() * 0.4;
+            samples.push(s);
+            samples.push(s * 0.7);
+        }
+        let mk = |compression_format: i32, quality: f32, is_tracker: bool| ImportedAudio {
+            name: "clip".into(),
+            channels: 2,
+            sample_rate: rate,
+            samples: samples.clone(),
+            settings: AudioSettings {
+                force_to_mono: false,
+                normalize: true,
+                load_in_background: false,
+                ambisonic: false,
+                sample: SampleSettings {
+                    load_type: LoadType::DecompressOnLoad,
+                    sample_rate_setting: 0,
+                    sample_rate_override: 44_100,
+                    compression_format,
+                    quality,
+                    preload_audio_data: true,
+                },
+            },
+            is_tracker,
+        };
+
+        let wav_path = Path::new("Assets/clip.wav");
+        let (ext_vorbis, vorbis_bytes) =
+            encode_desktop_audio_payload(wav_path, &[], &mk(1, 0.7, false));
+        assert_eq!(ext_vorbis, ".ogg");
+        assert!(vorbis_bytes.starts_with(b"OggS"));
+
+        let (ext_adpcm, adpcm_bytes) =
+            encode_desktop_audio_payload(wav_path, &[], &mk(2, 1.0, false));
+        assert_eq!(ext_adpcm, ".fsb");
+        assert!(adpcm_bytes.starts_with(b"FSB5"));
+
+        let (ext_pcm, pcm_bytes) = encode_desktop_audio_payload(wav_path, &[], &mk(0, 1.0, false));
+        assert_eq!(ext_pcm, ".fsb");
+        assert!(pcm_bytes.starts_with(b"FSB5"));
+        assert!(vorbis_bytes.len() < adpcm_bytes.len());
+        assert!(adpcm_bytes.len() < pcm_bytes.len());
+
+        // Control: compressed `.mp3` with PCM setting stays compact verbatim unless transformed.
+        let fake_mp3 = vec![0xFFu8, 0xFB, 0x90, 0x00, 0xAA, 0xBB];
+        let (ext_mp3, mp3_bytes) = encode_desktop_audio_payload(
+            Path::new("Assets/music.mp3"),
+            &fake_mp3,
+            &mk(0, 1.0, false),
+        );
+        assert!(ext_mp3.is_empty());
+        assert_eq!(mp3_bytes, fake_mp3);
+        let mut forced_mono = mk(0, 1.0, false);
+        forced_mono.settings.force_to_mono = true;
+        let (ext_mp3_mono, mp3_mono_bytes) =
+            encode_desktop_audio_payload(Path::new("Assets/music.mp3"), &fake_mp3, &forced_mono);
+        assert_eq!(ext_mp3_mono, ".fsb");
+        assert!(mp3_mono_bytes.starts_with(b"FSB5"));
+
+        // Control: tracker modules stay verbatim.
+        let raw_mod = b"TRACKER_RAW_BYTES";
+        let (ext_tr, tr_bytes) =
+            encode_desktop_audio_payload(Path::new("Assets/song.xm"), raw_mod, &mk(1, 1.0, true));
+        assert!(ext_tr.is_empty());
+        assert_eq!(tr_bytes, raw_mod);
+
+        // Cache envelope round-trip.
+        let meta = DesktopPackedAudioMeta {
+            frames: frames as i32,
+            channels: 2,
+            frequency: rate as i32,
+            load_type: 1,
+            preload: 1,
+            load_in_background: 1,
+            ambisonic: 0,
+            compression_format: 1,
+            is_tracker: 0,
+        };
+        let encoded = encode_audio_cache_entry(&meta, ".ogg", &vorbis_bytes).unwrap();
+        let (dec_meta, dec_ext, dec_payload) = decode_audio_cache_entry(&encoded).unwrap();
+        assert_eq!(dec_meta, meta);
+        assert_eq!(dec_ext, ".ogg");
+        assert_eq!(dec_payload, vorbis_bytes);
+        assert!(decode_audio_cache_entry(b"BAD!").is_none());
+    }
+
+    #[test]
+    fn slim_dotnet_and_managed_runtime_pruning_rules() {
+        assert!(is_skippable_dotnet_runtime_file("libclrgc.so"));
+        assert!(is_skippable_dotnet_runtime_file("libclrgcexp.so"));
+        assert!(is_skippable_dotnet_runtime_file("clrgc.dll"));
+        assert!(is_skippable_dotnet_runtime_file("clrgcexp.dll"));
+        assert!(!is_skippable_dotnet_runtime_file("libcoreclr.so"));
+        assert!(!is_skippable_dotnet_runtime_file("System.Text.Json.dll"));
+
+        assert!(!runtime_rid_matches_target("win", DesktopTarget::Linux));
+        assert!(!runtime_rid_matches_target("win-x64", DesktopTarget::Macos));
+        assert!(runtime_rid_matches_target("win", DesktopTarget::Windows));
+        assert!(runtime_rid_matches_target(
+            "linux-x64",
+            DesktopTarget::Linux
+        ));
+        assert!(!runtime_rid_matches_target(
+            "osx-arm64",
+            DesktopTarget::Linux
+        ));
+        assert!(!runtime_rid_matches_target("unix", DesktopTarget::Windows));
+        assert!(runtime_rid_matches_target("unix", DesktopTarget::Linux));
+
+        let base = std::env::temp_dir().join(format!(
+            "unbound-ds10-prune-runtimes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("runtimes/win/lib/net10.0")).unwrap();
+        fs::create_dir_all(base.join("runtimes/linux-x64/native")).unwrap();
+        fs::write(base.join("runtimes/win/lib/net10.0/WinOnly.dll"), b"win").unwrap();
+        fs::write(base.join("runtimes/linux-x64/native/libfoo.so"), b"lin").unwrap();
+        prune_mismatched_managed_runtimes(&base, DesktopTarget::Linux);
+        assert!(!base.join("runtimes/win").exists());
+        assert!(base.join("runtimes/linux-x64/native/libfoo.so").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 }
