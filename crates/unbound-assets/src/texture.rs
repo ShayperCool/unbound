@@ -408,6 +408,18 @@ impl TextureSettings {
         }
     }
 
+    /// Resolves whether floating-point HDR colour should be gamma-encoded on import for a
+    /// project colour space (`gamma == true` when `m_ActiveColorSpace == 0`). Measured 2D HDR
+    /// colour follows the project's colour space independently of the authored sRGB flag;
+    /// other contexts follow `self.srgb` (matches [`TextureImporter::settings`]).
+    pub fn resolve_gamma_hdr(&self, gamma: bool, measured_import_encoders: bool) -> bool {
+        gamma
+            && (self.srgb
+                || (measured_import_encoders
+                    && self.shape == TextureShape::Texture2D
+                    && self.texture_type == TextureType::Default))
+    }
+
     /// Reads the settings of a `.meta` (any layout from Unity 5.x on), with Unity's defaults for
     /// missing fields. `build_target` selects the platform override (`Standalone`, `Android`,
     /// `iPhone`, ...) applied when that platform is `overridden`.
@@ -2180,11 +2192,8 @@ impl TextureImporter {
             && settings.srgb_flag;
         // Measured 2D HDR colour follows the project's colour space independently of the
         // authored sRGB flag. Other contexts retain their previous selection.
-        settings.gamma_hdr = self.gamma
-            && (settings.srgb
-                || (self.project.encoders.measured_import_encoders
-                    && settings.shape == TextureShape::Texture2D
-                    && settings.texture_type == TextureType::Default));
+        settings.gamma_hdr =
+            settings.resolve_gamma_hdr(self.gamma, self.project.encoders.measured_import_encoders);
         let astc_fallback = self.project.encoders.measured_astc_encoders
             && settings.shape == TextureShape::Texture2D
             && match settings.explicit_format {

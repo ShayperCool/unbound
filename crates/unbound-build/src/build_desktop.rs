@@ -68,7 +68,7 @@ const DESKTOP_PACK_INDEX_VERSION: u32 = 1;
 const DESKTOP_UMESH_CACHE_VERSION: u32 = 3;
 
 /// Cache format version for host-baked desktop BCn/HDR `.utex` textures.
-const DESKTOP_UTEX_CACHE_VERSION: u32 = 2;
+const DESKTOP_UTEX_CACHE_VERSION: u32 = 3;
 
 /// Cache format version for host-baked desktop standalone audio blobs (Ogg Vorbis / FSB5).
 const DESKTOP_AUDIO_CACHE_VERSION: u32 = 3;
@@ -2462,6 +2462,10 @@ fn bake_desktop_textures(
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
     let lighting = project.settings.lighting_encodings("Standalone");
+    let gamma = !crate::shader_precompile::project_uses_linear_color_space(project);
+    let measured_import_encoders =
+        unbound_compat::TextureCompressionRules::for_version(project.version)
+            .measured_import_encoders;
     let hdr_encoding_tag = |enc: unbound_compat::HdrEncoding| -> u8 {
         match enc {
             unbound_compat::HdrEncoding::Native => 0,
@@ -2514,6 +2518,8 @@ fn bake_desktop_textures(
             hasher.update(&[
                 hdr_encoding_tag(lighting.lightmap),
                 hdr_encoding_tag(lighting.cubemap),
+                u8::from(gamma),
+                u8::from(measured_import_encoders),
             ]);
             hasher.update(&source_bytes);
             if !meta_bytes.is_empty() {
@@ -2541,6 +2547,7 @@ fn bake_desktop_textures(
                 let mut settings = TextureSettings::read(&meta_val, "Standalone");
                 let allow_compression = !settings.uncompressed && settings.compression != 0;
                 settings.uncompressed = true;
+                settings.gamma_hdr = settings.resolve_gamma_hdr(gamma, measured_import_encoders);
                 settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
                 let is_normal_map = settings.texture_type == TextureType::NormalMap;
 
@@ -4952,6 +4959,116 @@ mod tests {
             "#pragma kernel CSMain\n#pragma kernel CSSetup ENABLE_DEBUG\n"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_desktop_textures_encodes_hdr_lightmap_for_gamma_vs_linear_color_space() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-desktop-gamma-hdr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Project");
+        fs::create_dir_all(proj_dir.join("Assets")).unwrap();
+        fs::create_dir_all(proj_dir.join("Packages")).unwrap();
+        fs::create_dir_all(proj_dir.join("ProjectSettings")).unwrap();
+        fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            "{\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let exr_pixels: Vec<f32> = [0.10f32, 0.25, 0.50, 1.0].repeat(4 * 4);
+        let exr_bytes =
+            unbound_assets::image_io::encode_rgba_f32(4, 4, &exr_pixels, false).unwrap();
+        let lm_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+        fs::write(
+            proj_dir.join("Assets/Lightmap-0_comp_light.exr"),
+            &exr_bytes,
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Lightmap-0_comp_light.exr.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {lm_guid}\nTextureImporter:\n  mipmaps:\n    enableMipMap: 0\n    sRGBTexture: 1\n  textureType: 6\n  textureShape: 1\n"
+            ),
+        )
+        .unwrap();
+
+        let decode_first_rgb = |data_dir: &Path, pack_path: &str| -> [f32; 3] {
+            let bytes = fs::read(data_dir.join(pack_path)).unwrap();
+            let decoded = unbound_bundle::utex::decode(&bytes).unwrap();
+            assert_eq!(decoded.format, unbound_bundle::utex::UtexFormat::Rgba16F);
+            assert!(!decoded.srgb);
+            let hdr_f32 = unbound_bundle::utex::decode_to_rgba32f(
+                decoded.format,
+                decoded.width,
+                decoded.height,
+                decoded.blocks(),
+            )
+            .unwrap();
+            let ch = |i: usize| f32::from_le_bytes(hdr_f32[i * 4..i * 4 + 4].try_into().unwrap());
+            [ch(0), ch(1), ch(2)]
+        };
+
+        let make_asset = || DesktopPackedAsset {
+            guid: lm_guid.to_string(),
+            unity_path: "Assets/Lightmap-0_comp_light.exr".to_string(),
+            pack_path: "assets/Assets/Lightmap-0_comp_light.exr".to_string(),
+            kind: "texture".to_string(),
+            main_file_id: 2800000,
+            main_name: Some("Lightmap-0_comp_light".to_string()),
+            shader_name: None,
+            texture: None,
+        };
+
+        // 1. Default Gamma color space (no ProjectSettings.asset -> m_ActiveColorSpace = 0):
+        //    linear EXR radiance must be gamma-encoded (~0.351, ~0.537, ~0.735).
+        let data_gamma = base.join("DataGamma");
+        fs::create_dir_all(data_gamma.join("assets/Assets")).unwrap();
+        fs::write(
+            data_gamma.join("assets/Assets/Lightmap-0_comp_light.exr"),
+            &exr_bytes,
+        )
+        .unwrap();
+        let project_gamma = Project::open(&proj_dir).unwrap();
+        let mut assets_gamma = vec![make_asset()];
+        bake_desktop_textures(&project_gamma, &data_gamma, &mut assets_gamma).unwrap();
+        assert!(assets_gamma[0].pack_path.ends_with(".utex"));
+        let gamma_rgb = decode_first_rgb(&data_gamma, &assets_gamma[0].pack_path);
+        assert!(
+            gamma_rgb[0] > 0.30 && gamma_rgb[1] > 0.48 && gamma_rgb[2] > 0.68,
+            "Gamma-space desktop lightmap should gamma-encode linear EXR values, got {gamma_rgb:?}"
+        );
+
+        // 2. Control: Linear color space (m_ActiveColorSpace: 1) keeps linear EXR radiance (~0.10, ~0.25, ~0.50).
+        fs::write(
+            proj_dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_ActiveColorSpace: 1\n",
+        )
+        .unwrap();
+        let data_linear = base.join("DataLinear");
+        fs::create_dir_all(data_linear.join("assets/Assets")).unwrap();
+        fs::write(
+            data_linear.join("assets/Assets/Lightmap-0_comp_light.exr"),
+            &exr_bytes,
+        )
+        .unwrap();
+        let project_linear = Project::open(&proj_dir).unwrap();
+        let mut assets_linear = vec![make_asset()];
+        bake_desktop_textures(&project_linear, &data_linear, &mut assets_linear).unwrap();
+        let linear_rgb = decode_first_rgb(&data_linear, &assets_linear[0].pack_path);
+        assert!(
+            (linear_rgb[0] - 0.10).abs() < 0.01
+                && (linear_rgb[1] - 0.25).abs() < 0.01
+                && (linear_rgb[2] - 0.50).abs() < 0.01,
+            "Linear-space desktop lightmap control should preserve linear EXR values, got {linear_rgb:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

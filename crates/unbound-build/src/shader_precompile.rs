@@ -2778,7 +2778,7 @@ fn builtin_shader_name_for_file_id(file_id: i64) -> Option<&'static str> {
     }
 }
 
-fn project_uses_linear_color_space(project: &Project) -> bool {
+pub(crate) fn project_uses_linear_color_space(project: &Project) -> bool {
     let ps = project
         .root
         .join("ProjectSettings")
