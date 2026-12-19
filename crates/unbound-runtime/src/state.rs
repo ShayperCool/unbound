@@ -4049,6 +4049,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let ok = load_audio_clip_data(r.handle)?;
             Ok(json!({ "ok": ok }).to_string())
         }
+        "audio-prefetch-clip" => Ok(json!({ "ok": true }).to_string()),
         "audio-unload-clip" => {
             #[derive(Deserialize)]
             struct Request {

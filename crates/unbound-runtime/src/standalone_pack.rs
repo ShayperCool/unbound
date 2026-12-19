@@ -928,6 +928,14 @@ pub struct DesktopPackIndex {
     pub shader_headers: BTreeMap<String, String>,
 }
 
+/// Tracks active background audio prefetches and per-handle cancellation generations so
+/// `UnloadAudioData()` cancels any in-flight rayon decode before it can reinstall stale PCM.
+#[derive(Default)]
+struct AudioPrefetchState {
+    inflight: std::collections::HashSet<u64>,
+    generations: HashMap<u64, u64>,
+}
+
 /// Runtime standalone asset pack loaded from `<Data>/` by `unbound-player`.
 pub struct StandalonePack {
     pub data_dir: PathBuf,
@@ -940,6 +948,8 @@ pub struct StandalonePack {
     resources_by_key: HashMap<String, Vec<usize>>,
     shader_guid_by_name: HashMap<String, String>,
     texture_dimensions: Mutex<HashMap<String, (u32, u32)>>,
+    audio_guids_by_handle: Mutex<HashMap<u64, String>>,
+    audio_prefetch_state: Arc<Mutex<AudioPrefetchState>>,
 }
 
 impl StandalonePack {
@@ -994,6 +1004,8 @@ impl StandalonePack {
             resources_by_key,
             shader_guid_by_name,
             texture_dimensions: Mutex::new(HashMap::new()),
+            audio_guids_by_handle: Mutex::new(HashMap::new()),
+            audio_prefetch_state: Arc::new(Mutex::new(AudioPrefetchState::default())),
         })
     }
 
@@ -1266,6 +1278,55 @@ impl StandalonePack {
         })
     }
 
+    /// Decodes a packed standalone audio file (Ogg Vorbis, FSB5 PCM16/ADPCM, or fallback raw/tracker
+    /// audio) into interleaved float PCM samples.
+    fn decode_packed_audio_bytes(
+        file: &Path,
+        bytes: &[u8],
+        unity_path: &str,
+        expected_frames: Option<usize>,
+        importer: &unbound_assets::audio::AudioImporter,
+    ) -> Result<(usize, u32, Vec<f32>, bool)> {
+        if bytes.starts_with(b"FSB5") {
+            let mut decoded = unbound_bundle::fsb5::decode(bytes, 0)
+                .with_context(|| format!("decoding packed FSB5 audio {unity_path}"))?;
+            if let Some(frames) = expected_frames
+                && decoded.channels > 0
+            {
+                decoded.samples.resize(frames * decoded.channels, 0.0);
+            }
+            return Ok((decoded.channels, decoded.rate, decoded.samples, false));
+        }
+        if bytes.starts_with(b"OggS")
+            && let Ok(mut decoded) = unbound_bundle::vorbis::decode_ogg(bytes)
+        {
+            if let Some(frames) = expected_frames
+                && decoded.channels > 0
+            {
+                decoded.samples.resize(frames * decoded.channels, 0.0);
+            }
+            return Ok((
+                decoded.channels,
+                decoded.sample_rate,
+                decoded.samples,
+                false,
+            ));
+        }
+        let mut imported = importer
+            .import(file, bytes, &unbound_yaml::Value::Null)
+            .with_context(|| format!("decoding packed audio {unity_path}"))?;
+        let channels = usize::from(imported.channels.max(1));
+        if let Some(frames) = expected_frames {
+            imported.samples.resize(frames * channels, 0.0);
+        }
+        Ok((
+            channels,
+            imported.sample_rate,
+            imported.samples,
+            imported.is_tracker,
+        ))
+    }
+
     /// Registers an audio clip's metadata directly from `<Data>/` as an unloaded backed clip
     /// (matching non-standalone `state::import_audio`) so decoded PCM is hydrated on demand when
     /// played or read via `LoadAudioData()` / `GetData()`, instead of keeping every clip's full
@@ -1298,22 +1359,21 @@ impl StandalonePack {
             // metadata once and discard decoded samples immediately so unplayed clips hold 0 PCM.
             let file = self.data_dir.join(&asset.pack_path);
             let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-            let imported = importer
-                .import(&file, &bytes, &unbound_yaml::Value::Null)
-                .with_context(|| format!("decoding packed audio {}", asset.unity_path))?;
-            let info = crate::audio::protocol::AudioClipInfo {
-                frames: imported.frames() as i32,
-                channels: imported.channels as i32,
-                frequency: imported.sample_rate as i32,
+            let (channels, rate, samples, is_tracker) =
+                Self::decode_packed_audio_bytes(&file, &bytes, &asset.unity_path, None, importer)?;
+            let frames = samples.len() / channels.max(1);
+            drop(samples);
+            crate::audio::protocol::AudioClipInfo {
+                frames: frames as i32,
+                channels: channels as i32,
+                frequency: rate as i32,
                 load_type: 0,
                 preload: 1,
                 load_in_background: 0,
                 ambisonic: 0,
                 compression_format: 0,
-                is_tracker: i32::from(imported.is_tracker),
-            };
-            drop(imported);
-            info
+                is_tracker: i32::from(is_tracker),
+            }
         };
         let mut clip = crate::audio::Clip::unloaded(
             info.channels.max(1) as usize,
@@ -1322,7 +1382,10 @@ impl StandalonePack {
         );
         clip.ambisonic = info.ambisonic != 0;
         clip.disallows_negative_pitch = info.load_type != 0 && info.compression_format != 0;
-        audio.add_backed_clip(handle, clip, lower);
+        audio.add_backed_clip(handle, clip, lower.clone());
+        if let Ok(mut map) = self.audio_guids_by_handle.lock() {
+            map.insert(handle, lower);
+        }
         Ok(info)
     }
 
@@ -1341,10 +1404,27 @@ impl StandalonePack {
             .with_context(|| format!("standalone pack: no audio asset {guid}"))?;
         let file = self.data_dir.join(&asset.pack_path);
         let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-        let imported = importer
-            .import(&file, &bytes, &unbound_yaml::Value::Null)
-            .with_context(|| format!("decoding packed audio {}", asset.unity_path))?;
-        let pcm = crate::audio::mixer::prepare_clip_pcm(imported.samples);
+        let expected_frames = asset
+            .audio
+            .as_ref()
+            .and_then(|m| usize::try_from(m.frames).ok());
+        // Tracker modules are rendered at build-time `meta.frequency` to establish `meta.frames`;
+        // match that sample rate on decode even if the host output device rate differs.
+        let mut effective_importer = importer.clone();
+        if let Some(meta) = asset.audio.as_ref()
+            && meta.is_tracker != 0
+            && meta.frequency > 0
+        {
+            effective_importer.output_sample_rate = meta.frequency as u32;
+        }
+        let (_channels, _rate, samples, _is_tracker) = Self::decode_packed_audio_bytes(
+            &file,
+            &bytes,
+            &asset.unity_path,
+            expected_frames,
+            &effective_importer,
+        )?;
+        let pcm = crate::audio::mixer::prepare_clip_pcm(samples);
         let (installed, displaced) = audio.set_clip_pcm(handle, pcm);
         drop(displaced);
         Ok(installed)
@@ -1364,12 +1444,101 @@ impl StandalonePack {
         self.load_audio_clip_data(handle, &backing, audio, importer)
     }
 
+    /// Cancels any in-flight background audio prefetch for `handle` so a concurrent unload never
+    /// races with a worker thread reinstalling PCM.
+    pub fn cancel_audio_prefetch(&self, handle: u64) {
+        if let Ok(mut st) = self.audio_prefetch_state.lock() {
+            let entry = st.generations.entry(handle).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+    }
+
+    /// Starts non-blocking background decoding of an unloaded standalone audio clip on the rayon
+    /// thread pool so `loadInBackground` clips hydrate off the main thread.
+    pub fn prefetch_audio_clip_data(
+        &self,
+        handle: u64,
+        guid: &str,
+        audio: &'static crate::audio::Engine,
+        mut importer: unbound_assets::audio::AudioImporter,
+    ) -> bool {
+        let Some(backing) = audio.clip_backing_if_unloaded(handle) else {
+            return true;
+        };
+        let resolved_guid = if backing.is_empty() {
+            guid.to_ascii_lowercase()
+        } else {
+            backing.to_ascii_lowercase()
+        };
+        let Some(asset) = self.asset_by_guid(&resolved_guid) else {
+            return false;
+        };
+        let expected_gen = {
+            let Ok(mut st) = self.audio_prefetch_state.lock() else {
+                return false;
+            };
+            if !st.inflight.insert(handle) {
+                return true;
+            }
+            st.generations.get(&handle).copied().unwrap_or(0)
+        };
+        let file = self.data_dir.join(&asset.pack_path);
+        let unity_path = asset.unity_path.clone();
+        let expected_frames = asset
+            .audio
+            .as_ref()
+            .and_then(|m| usize::try_from(m.frames).ok());
+        if let Some(meta) = asset.audio.as_ref()
+            && meta.is_tracker != 0
+            && meta.frequency > 0
+        {
+            importer.output_sample_rate = meta.frequency as u32;
+        }
+        let prefetch_state = Arc::clone(&self.audio_prefetch_state);
+        rayon::spawn(move || {
+            struct InflightGuard {
+                state: Arc<Mutex<AudioPrefetchState>>,
+                handle: u64,
+            }
+            impl Drop for InflightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.inflight.remove(&self.handle);
+                    }
+                }
+            }
+            let _guard = InflightGuard {
+                state: Arc::clone(&prefetch_state),
+                handle,
+            };
+            if let Ok(bytes) = fs::read(&file)
+                && let Ok((_ch, _rate, samples, _tracker)) = Self::decode_packed_audio_bytes(
+                    &file,
+                    &bytes,
+                    &unity_path,
+                    expected_frames,
+                    &importer,
+                )
+            {
+                let pcm = crate::audio::mixer::prepare_clip_pcm(samples);
+                if let Ok(st) = prefetch_state.lock()
+                    && st.generations.get(&handle).copied().unwrap_or(0) == expected_gen
+                    && audio.clip_backing_if_unloaded(handle).is_some()
+                {
+                    let (_installed, displaced) = audio.set_clip_pcm(handle, pcm);
+                    drop(displaced);
+                }
+            }
+        });
+        true
+    }
+
     /// Dispatches standalone-pack-backed `Native.Call` RPCs. Returns `None` to fall through to
     /// standard `state::dispatch` handlers (`cursor`, `vsync`, `screen-resolution`, `display-info`,
     /// `gamepads-poll`, `ime-*`, `clipboard-*`, `audio-*`, `bundle-*`, `video-*`, etc.).
     pub fn dispatch(
         &self,
-        _state: &RuntimeState,
+        state: &RuntimeState,
         method: &str,
         request: &str,
     ) -> Option<Result<String>> {
@@ -1395,6 +1564,8 @@ impl StandalonePack {
             "texture-raw" => Some(self.rpc_texture_raw(request)),
             "texture-source" => Some(self.rpc_texture_source(request)),
             "texture-layers" => Some(self.rpc_texture_layers(request)),
+            "audio-prefetch-clip" => Some(self.rpc_audio_prefetch_clip(state, request)),
+            "audio-unload-clip" => Some(self.rpc_audio_unload_clip(state, request)),
             "lighting-data" => Some(self.rpc_lighting_data(request)),
             "realtime-gi-load" => Some(Ok("null".to_string())),
             "model-messages" => Some(Ok(r#"{"errors":[],"warnings":[]}"#.to_string())),
@@ -1403,6 +1574,52 @@ impl StandalonePack {
             "startup-new-metas" => Some(Ok("[]".to_string())),
             _ => None,
         }
+    }
+
+    fn rpc_audio_prefetch_clip(&self, state: &RuntimeState, request: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Req {
+            handle: u64,
+            #[serde(default)]
+            guid: Option<String>,
+        }
+        let r: Req = serde_json::from_str(request)?;
+        let guid = match r.guid {
+            Some(g) if !g.is_empty() => g,
+            _ => self
+                .audio_guids_by_handle
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&r.handle).cloned())
+                .unwrap_or_default(),
+        };
+        let ok = if guid.is_empty() {
+            false
+        } else {
+            let importer = state.audio_importer_snapshot();
+            self.prefetch_audio_clip_data(r.handle, &guid, &state::state().audio, importer)
+        };
+        Ok(json!({ "ok": ok }).to_string())
+    }
+
+    fn rpc_audio_unload_clip(&self, state: &RuntimeState, request: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Req {
+            handle: u64,
+        }
+        let r: Req = serde_json::from_str(request)?;
+        let unloaded = {
+            let mut guard = self.audio_prefetch_state.lock().ok();
+            if let Some(st) = guard.as_deref_mut() {
+                let entry = st.generations.entry(r.handle).or_insert(0);
+                *entry = entry.wrapping_add(1);
+            }
+            let (unloaded, freed) = state.audio.unload_clip_samples(r.handle);
+            drop(guard);
+            drop(freed);
+            unloaded
+        };
+        Ok(json!({ "unloaded": unloaded }).to_string())
     }
 
     fn rpc_asset_info(&self, request: &str) -> Result<String> {
@@ -2482,6 +2699,156 @@ mod tests {
             "unloaded standalone clip hydrates on demand"
         );
         assert!(audio.clip_backing_if_unloaded(20).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_audio_hydrates_vorbis_fsb5_and_cancels_prefetch() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-standalone-audio-vorbis-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+
+        let rate = 44_100u32;
+        let frames = 8_192usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / rate as f32)).sin() * 0.5;
+            pcm.push(s);
+            pcm.push(-s);
+        }
+        let ogg_bytes = unbound_bundle::vorbis::encode_ogg(2, rate, 0.5, &pcm).unwrap();
+        fs::write(dir.join("assets/music.wav.ogg"), &ogg_bytes).unwrap();
+        let adpcm_bytes = unbound_bundle::fsb5::encode_ima_adpcm(2, rate, &pcm);
+        fs::write(dir.join("assets/sfx.wav.fsb"), &adpcm_bytes).unwrap();
+
+        let idx = DesktopPackIndex {
+            format_version: 1,
+            unity_version: "6000.0.71f1".into(),
+            scenes: vec![],
+            assets: vec![
+                DesktopPackedAsset {
+                    guid: "11111111111111111111111111111111".into(),
+                    unity_path: "Assets/music.wav".into(),
+                    pack_path: "assets/music.wav.ogg".into(),
+                    kind: "audio".into(),
+                    main_file_id: 8300000,
+                    main_name: Some("music".into()),
+                    shader_name: None,
+                    texture: None,
+                    audio: Some(DesktopPackedAudioMeta {
+                        frames: frames as i32,
+                        channels: 2,
+                        frequency: rate as i32,
+                        load_type: 1,
+                        preload: 0,
+                        load_in_background: 1,
+                        ambisonic: 0,
+                        compression_format: 1,
+                        is_tracker: 0,
+                    }),
+                },
+                DesktopPackedAsset {
+                    guid: "22222222222222222222222222222222".into(),
+                    unity_path: "Assets/sfx.wav".into(),
+                    pack_path: "assets/sfx.wav.fsb".into(),
+                    kind: "audio".into(),
+                    main_file_id: 8300000,
+                    main_name: Some("sfx".into()),
+                    shader_name: None,
+                    texture: None,
+                    audio: Some(DesktopPackedAudioMeta {
+                        frames: frames as i32,
+                        channels: 2,
+                        frequency: rate as i32,
+                        load_type: 0,
+                        preload: 1,
+                        load_in_background: 0,
+                        ambisonic: 0,
+                        compression_format: 2,
+                        is_tracker: 0,
+                    }),
+                },
+            ],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: DesktopAudioSettings::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+        let pack = StandalonePack::open(&dir, None).unwrap();
+        let audio = crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), false);
+        let importer = unbound_assets::audio::AudioImporter::default();
+
+        // 1. Metadata-only import must NOT decode PCM into RAM.
+        let info = pack
+            .import_audio(101, "11111111111111111111111111111111", &audio, &importer)
+            .unwrap();
+        assert_eq!(info.frames, frames as i32);
+        assert_eq!(info.compression_format, 1);
+        assert!(audio.clip_backing_if_unloaded(101).is_some());
+
+        // 2. Hydrating loads Vorbis PCM; second call via `load_audio_clip_data_if_needed` is a no-op.
+        assert!(
+            pack.load_audio_clip_data_if_needed(101, &audio, &importer)
+                .unwrap()
+        );
+        assert!(audio.clip_backing_if_unloaded(101).is_none());
+        fs::remove_file(dir.join("assets/music.wav.ogg")).unwrap();
+        assert!(
+            pack.load_audio_clip_data_if_needed(101, &audio, &importer)
+                .unwrap()
+        );
+
+        // 3. Background prefetch hydrates FSB5 ADPCM off-thread and cancel bumps generation.
+        let static_audio: &'static crate::audio::Engine = Box::leak(Box::new(
+            crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), false),
+        ));
+        let _ = pack
+            .import_audio(
+                103,
+                "22222222222222222222222222222222",
+                static_audio,
+                &importer,
+            )
+            .unwrap();
+        assert!(pack.prefetch_audio_clip_data(
+            103,
+            "22222222222222222222222222222222",
+            static_audio,
+            importer.clone(),
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while static_audio.clip_backing_if_unloaded(103).is_some()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(static_audio.clip_backing_if_unloaded(103).is_none());
+        let prev_gen = pack
+            .audio_prefetch_state
+            .lock()
+            .unwrap()
+            .generations
+            .get(&103)
+            .copied()
+            .unwrap_or(0);
+        pack.cancel_audio_prefetch(103);
+        let next_gen = pack
+            .audio_prefetch_state
+            .lock()
+            .unwrap()
+            .generations
+            .get(&103)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(next_gen, prev_gen.wrapping_add(1));
 
         let _ = fs::remove_dir_all(&dir);
     }

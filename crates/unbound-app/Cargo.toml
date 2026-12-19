@@ -5,8 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["remote"]
+default = ["remote", "runtime-shader-compile"]
 remote = ["dep:unbound-remote"]
+runtime-shader-compile = [
+    "unbound-runtime/runtime-shader-compile",
+    "unbound-render/runtime-shader-compile",
+    "unbound-shaders/compile",
+]
 
 [dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "equivalent"] }
@@ -14,10 +19,10 @@ rustc-hash = "2"
 serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
-unbound-runtime.workspace = true
-unbound-render.workspace = true
+unbound-runtime = { path = "../unbound-runtime", default-features = false }
+unbound-render = { path = "../unbound-render", default-features = false, features = ["gpu", "desktop"] }
 unbound-compat.workspace = true
-unbound-shaders.workspace = true
+unbound-shaders = { path = "../unbound-shaders", default-features = false, features = ["native-lzma"] }
 unbound-remote = { workspace = true, optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"] }

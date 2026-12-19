@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["runtime-shader-compile"]
+runtime-shader-compile = ["unbound-shaders/compile"]
+
 [dependencies]
 rustc-hash = "2"
 anyhow.workspace = true
@@ -14,7 +18,7 @@ serde_json.workspace = true
 tracing.workspace = true
 unbound-compat.workspace = true
 unbound-graphics.workspace = true
-unbound-shaders.workspace = true
+unbound-shaders = { path = "../unbound-shaders", default-features = false, features = ["native-lzma"] }
 unbound-yaml.workspace = true
 unbound-project.workspace = true
 unbound-scene.workspace = true

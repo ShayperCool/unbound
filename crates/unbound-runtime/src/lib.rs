@@ -33,7 +33,51 @@ pub use unbound_render::frame_debugger;
 pub use unbound_render::protocol as render_protocol;
 pub mod scene_prefetch;
 pub mod scripted;
+#[cfg(feature = "runtime-shader-compile")]
 pub mod shader_declarations;
+#[cfg(not(feature = "runtime-shader-compile"))]
+pub mod shader_declarations {
+    use anyhow::{Result, bail};
+    use unbound_project::Project;
+
+    pub const UNAVAILABLE: &str =
+        "runtime shader compilation is disabled in standalone player builds";
+
+    pub struct ShaderDeclarations;
+
+    impl ShaderDeclarations {
+        pub fn for_project(_project: &Project, _target: &str) -> Self {
+            Self
+        }
+        pub fn shader_request(&self, _request: &str) -> Result<String> {
+            bail!("{UNAVAILABLE}")
+        }
+        pub fn compute_request(&self, _request: &str) -> Result<String> {
+            bail!("{UNAVAILABLE}")
+        }
+        pub fn all_shaders(&self) -> String {
+            "[]".to_string()
+        }
+        pub fn shader_messages_request(&self, _request: &str) -> Result<String> {
+            Ok(r#"{"errors":[],"warnings":[]}"#.to_string())
+        }
+        pub fn compute_messages_request(&self, _request: &str) -> Result<String> {
+            Ok(r#"{"errors":[],"warnings":[]}"#.to_string())
+        }
+        pub fn shader_passes(&self, _request: &str, _pipeline: &str) -> String {
+            r#"{"found":false}"#.to_string()
+        }
+        pub fn compute_kernel_threads(
+            &self,
+            _file: &str,
+            _kernel: &str,
+            _keywords: &[String],
+        ) -> Option<Result<[u32; 3], String>> {
+            None
+        }
+        pub fn invalidate(&self) {}
+    }
+}
 pub mod sprite_atlases;
 pub mod standalone_pack;
 pub use unbound_graphics::stage_profile;

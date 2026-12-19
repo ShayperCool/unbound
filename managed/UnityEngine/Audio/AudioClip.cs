@@ -280,7 +280,10 @@ namespace UnityEngine
                 if (hydrateNativeSamples && m_LoadState == AudioDataLoadState.Loaded && !UsesStreamingInput)
                     EnsureNativeSamplesLoaded();
                 else if (hydrateNativeSamples && m_LoadState == AudioDataLoadState.Loading && !UsesStreamingInput)
+                {
                     m_PendingBackgroundHydrate = true;
+                    AudioBackend.Current.PrefetchClipData(m_Handle);
+                }
                 return true;
             }
             // Retain the prior unloaded streaming state for unmeasured releases.
@@ -298,6 +301,7 @@ namespace UnityEngine
                     // Loaded on the next audio update, as a background load completes a frame later.
                     m_PendingBackgroundHydrate = hydrateNativeSamples && !UsesStreamingInput;
                     SetLoadState(AudioDataLoadState.Loading);
+                    if (m_PendingBackgroundHydrate) AudioBackend.Current.PrefetchClipData(m_Handle);
                     AudioSystem.QueueLoad(this);
                 }
             }

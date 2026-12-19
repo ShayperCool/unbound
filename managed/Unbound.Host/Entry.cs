@@ -222,6 +222,10 @@ public static unsafe class Entry
                 var rewriteReq = JsonSerializer.Deserialize<RewriteMobileAssembliesRequest>(body, Json)
                     ?? throw new ArgumentException("empty rewrite-mobile-assemblies request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.RewriteMobileAssemblies(rewriteReq), Json);
+            case "strip-r2r-dotnet":
+                var stripReq = JsonSerializer.Deserialize<StripReadyToRunRequest>(body, Json)
+                    ?? throw new ArgumentException("empty strip-r2r-dotnet request");
+                return JsonSerializer.Serialize(ReadyToRunStripper.StripDirectory(stripReq), Json);
             case "import-scripted-assets":
                 var siReq = JsonSerializer.Deserialize<ImportScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty import-scripted-assets request");

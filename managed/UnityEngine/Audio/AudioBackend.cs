@@ -71,6 +71,8 @@ namespace Unbound.Runtime
         internal abstract bool ImportClip(ulong handle, string guid, out AudioClipInfo info);
         /// <summary>Hydrates PCM samples for a lazily imported clip on demand.</summary>
         internal virtual bool LoadClipData(ulong handle) => true;
+        /// <summary>Starts non-blocking background decoding for a <c>loadInBackground</c> clip.</summary>
+        internal virtual void PrefetchClipData(ulong handle) { }
         /// <summary>Releases PCM samples for an unused imported clip; returns true if unloaded.</summary>
         internal virtual bool UnloadClipData(ulong handle) => true;
         /// <summary>A downloaded file of the Unity <c>AudioType</c> decoded into the clip; with
@@ -279,6 +281,19 @@ namespace Unbound.Runtime
             {
                 Debug.LogError($"Unbound: failed to load audio clip data (handle {handle}): {e.Message}");
                 return false;
+            }
+        }
+
+        internal override void PrefetchClipData(ulong handle)
+        {
+            if (handle == 0 || (!Native.IsReady && Native.CallOverride == null)) return;
+            try
+            {
+                _ = Native.Call("audio-prefetch-clip", "{\"handle\":" + handle + "}");
+            }
+            catch
+            {
+                // Non-fatal: CompleteBackgroundLoad will fall back to synchronous LoadClipData.
             }
         }
 
@@ -870,6 +885,19 @@ namespace Unbound.Runtime
             clip.Samples = asset.Samples != null ? (float[])asset.Samples.Clone() : Array.Empty<float>();
             clip.SamplesLoaded = true;
             return true;
+        }
+
+        internal override void PrefetchClipData(ulong handle)
+        {
+            if (handle == 0 || (!Native.IsReady && Native.CallOverride == null)) return;
+            try
+            {
+                _ = Native.Call("audio-prefetch-clip", "{\"handle\":" + handle + "}");
+            }
+            catch
+            {
+                // Non-fatal: CompleteBackgroundLoad will fall back to synchronous LoadClipData.
+            }
         }
 
         internal override bool UnloadClipData(ulong handle)

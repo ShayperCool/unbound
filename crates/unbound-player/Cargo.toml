@@ -15,9 +15,9 @@ tracing-subscriber.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 unbound-compat.workspace = true
 unbound-graphics.workspace = true
-unbound-shaders.workspace = true
-unbound-render.workspace = true
-unbound-runtime.workspace = true
+unbound-shaders = { path = "../unbound-shaders", default-features = false, features = ["native-lzma"] }
+unbound-render = { path = "../unbound-render", default-features = false, features = ["gpu", "desktop"] }
+unbound-runtime = { path = "../unbound-runtime", default-features = false }
 unbound-app = { path = "../unbound-app", default-features = false }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
