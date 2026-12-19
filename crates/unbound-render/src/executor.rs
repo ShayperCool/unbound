@@ -276,10 +276,13 @@ impl Target {
 struct PlannedDraw {
     bindings: DrawBindings,
     vertex: wgpu::Buffer,
-    /// Section offsets of the 4 split SoA attribute streams inside `vertex`.
+    /// Section offsets of the split SoA attribute streams inside `vertex`.
     vertex_sections: resources::VertexSections,
-    /// 5-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
+    /// 8-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
     vertex_stream_mask: u8,
+    /// Shared default normal/tangent buffer when `vertex_sections.has_nt()` is false and the
+    /// shader declares `VERTEX_STREAM_NT`.
+    default_nt: Option<wgpu::Buffer>,
     /// Channels 4..7, for programs that read them.
     extra: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
@@ -573,6 +576,9 @@ struct ResourceTables {
     mesh_buffer_pool_bytes: u64,
     /// Zeros standing in for channels 4..7 of meshes without them.
     zero_extra: Option<wgpu::Buffer>,
+    /// Shared buffer filled with default `(normal=[0,0,-1], tangent=[1,0,0,1])` for meshes that
+    /// omit their `NormalTangentVertex` section yet are drawn with a shader declaring NT inputs.
+    default_nt: Option<wgpu::Buffer>,
     textures: HashMap<u64, GpuTexture>,
     /// The full-size allocations of dynamically scaled render textures while they are scaled,
     /// taken again back at full size: the Manual (6000.0, Dynamic resolution) says render
@@ -933,6 +939,11 @@ struct RenderPerfAccum {
     flushes: u64,
     deforms: u64,
     mesh_uploads: u64,
+    mesh_prepacked_in_place: u64,
+    mesh_prepacked_detached: u64,
+    mesh_prepacked_grow: u64,
+    mesh_upload_slow: u64,
+    mesh_upload_bytes: u64,
     tex_uploads: u64,
     mat_updates: u64,
     bg_creates: u64,

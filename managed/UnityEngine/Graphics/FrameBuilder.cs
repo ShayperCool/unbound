@@ -2606,6 +2606,8 @@ namespace Unbound.Runtime
                                 }
                                 else
                                 {
+                                    if (visCount > 0)
+                                        ParticleSystemRenderer.PrepareBatchNative(context, visBuf, visCount);
                                     for (int i = 0; i < visCount; i++)
                                     {
                                         var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
@@ -4914,6 +4916,9 @@ namespace Unbound.Runtime
                         anyTextMesh, hasWindTrees, context, listItems);
                 }
 
+                if (fallbackCount > 0)
+                    ParticleSystemRenderer.PrepareBatchNative(context, s_FallbackSlotsScratch, fallbackCount);
+
                 visScan = 0;
                 for (int i = 0; i < fallbackCount; i++)
                 {
@@ -5187,6 +5192,9 @@ namespace Unbound.Runtime
                             lightmaps: false, probes: false, proxyVolumes: false, reflections: false,
                             anyTextMesh, hasWindTrees, context, listItems);
                     }
+
+                    if (fallbackCount > 0)
+                        ParticleSystemRenderer.PrepareBatchNative(context, s_FallbackSlotsScratch, fallbackCount);
 
                     visScan = 0;
                     for (int i = 0; i < fallbackCount; i++)

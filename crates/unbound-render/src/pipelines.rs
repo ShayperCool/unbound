@@ -1,9 +1,10 @@
 //! Pipelines: a compiled program's per (Unity render state, topology, target), the viewport
 //! clear and the present blit. Unity's enums map to wgpu's here.
 use super::resources::{
-    Topology, VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_CUV, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
-    VERTEX_STREAM_POS, VERTEX_STREAM_UV0, color_uv123_vertex_layout, extra_vertex_layout,
-    nt_vertex_layout, pos_vertex_layout, uv0_vertex_layout,
+    Topology, VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_COLOR, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
+    VERTEX_STREAM_POS, VERTEX_STREAM_UV0, VERTEX_STREAM_UV1, VERTEX_STREAM_UV2, VERTEX_STREAM_UV3,
+    color_vertex_layout, extra_vertex_layout, nt_vertex_layout, pos_vertex_layout,
+    uv0_vertex_layout, uv1_vertex_layout, uv2_vertex_layout, uv3_vertex_layout,
 };
 use crate::materials::RenderState;
 use crate::vulkan_pipeline_cache::VulkanPipelineCache;
@@ -435,7 +436,10 @@ pub fn vertex_stream_mask(wgsl: &str, vertex_inputs: bool, extra_vertex_inputs: 
         0 => mask |= VERTEX_STREAM_POS,
         4 => mask |= VERTEX_STREAM_UV0,
         1 | 2 => mask |= VERTEX_STREAM_NT,
-        3 | 5 | 6 | 7 => mask |= VERTEX_STREAM_CUV,
+        3 => mask |= VERTEX_STREAM_COLOR,
+        5 => mask |= VERTEX_STREAM_UV1,
+        6 => mask |= VERTEX_STREAM_UV2,
+        7 => mask |= VERTEX_STREAM_UV3,
         8..=11 => mask |= VERTEX_STREAM_EXTRA,
         _ => {}
     };
@@ -626,12 +630,15 @@ fn create_pipeline_inner(
     });
     let triangles = is_patch || key.topology == Topology::Triangles;
     let cull_triangles = triangles || has_geometry;
-    let mask = vertex_stream_mask & 0x1F;
+    let mask = vertex_stream_mask;
     let buffers = [
         (mask & VERTEX_STREAM_POS != 0).then(pos_vertex_layout),
         (mask & VERTEX_STREAM_UV0 != 0).then(uv0_vertex_layout),
         (mask & VERTEX_STREAM_NT != 0).then(nt_vertex_layout),
-        (mask & VERTEX_STREAM_CUV != 0).then(color_uv123_vertex_layout),
+        (mask & VERTEX_STREAM_COLOR != 0).then(color_vertex_layout),
+        (mask & VERTEX_STREAM_UV1 != 0).then(uv1_vertex_layout),
+        (mask & VERTEX_STREAM_UV2 != 0).then(uv2_vertex_layout),
+        (mask & VERTEX_STREAM_UV3 != 0).then(uv3_vertex_layout),
         (mask & VERTEX_STREAM_EXTRA != 0).then(extra_vertex_layout),
     ];
     let buffer_count = if mask == 0 {
@@ -1059,8 +1066,8 @@ mod tests {
     #[test]
     fn vertex_stream_mask_extracts_exact_streams() {
         use super::super::resources::{
-            VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_CUV, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
-            VERTEX_STREAM_POS, VERTEX_STREAM_UV0,
+            VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_COLOR, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
+            VERTEX_STREAM_POS, VERTEX_STREAM_UV0, VERTEX_STREAM_UV1,
         };
         use super::vertex_stream_mask;
 
@@ -1096,13 +1103,14 @@ mod tests {
             VERTEX_STREAM_POS | VERTEX_STREAM_UV0 | VERTEX_STREAM_NT
         );
 
-        // Full lit shader with color/uv1 + extra UV4..7.
+        // Full lit shader with color + uv1 + extra UV4..7.
         let lit_extra = "
             struct In {
                 @location(0) p: vec3<f32>,
                 @location(2) t: vec4<f32>,
                 @location(3) c: vec4<f32>,
                 @location(4) uv0: vec4<f32>,
+                @location(5) uv1: vec4<f32>,
                 @location(8) uv4: vec4<f32>,
             }
             @vertex fn vs(i: In) {}
@@ -1112,7 +1120,8 @@ mod tests {
             VERTEX_STREAM_POS
                 | VERTEX_STREAM_UV0
                 | VERTEX_STREAM_NT
-                | VERTEX_STREAM_CUV
+                | VERTEX_STREAM_COLOR
+                | VERTEX_STREAM_UV1
                 | VERTEX_STREAM_EXTRA
         );
 

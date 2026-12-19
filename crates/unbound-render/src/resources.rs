@@ -4,19 +4,28 @@ use bytemuck::{Pod, Zeroable};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, RwLock};
 
-/// Compact split vertex streams stored in 4 contiguous 16-byte-aligned sections inside a single
-/// mesh vertex buffer so depth-only, shadow, and motion-vector passes fetch only the attributes
-/// their shaders actually read (`12 B/vert` for position-only instead of `120 B/vert`).
+/// Compact split vertex streams stored in contiguous 16-byte-aligned sections inside a single
+/// mesh vertex buffer so depth-only, shadow, unlit, and particle passes fetch only the attributes
+/// their shaders actually read (`12 B/vert` for position-only; `44 B/vert` for unlit colored
+/// particles with aliased UV1..3 instead of `120 B/vert`).
 pub const VERTEX_STREAM_POS: u8 = 1 << 0;
 pub const VERTEX_STREAM_UV0: u8 = 1 << 1;
 pub const VERTEX_STREAM_NT: u8 = 1 << 2;
-pub const VERTEX_STREAM_CUV: u8 = 1 << 3;
-pub const VERTEX_STREAM_EXTRA: u8 = 1 << 4;
-pub const VERTEX_STREAM_BASE_ALL: u8 =
-    VERTEX_STREAM_POS | VERTEX_STREAM_UV0 | VERTEX_STREAM_NT | VERTEX_STREAM_CUV;
+pub const VERTEX_STREAM_COLOR: u8 = 1 << 3;
+pub const VERTEX_STREAM_UV1: u8 = 1 << 4;
+pub const VERTEX_STREAM_UV2: u8 = 1 << 5;
+pub const VERTEX_STREAM_UV3: u8 = 1 << 6;
+pub const VERTEX_STREAM_EXTRA: u8 = 1 << 7;
+pub const VERTEX_STREAM_BASE_ALL: u8 = VERTEX_STREAM_POS
+    | VERTEX_STREAM_UV0
+    | VERTEX_STREAM_NT
+    | VERTEX_STREAM_COLOR
+    | VERTEX_STREAM_UV1
+    | VERTEX_STREAM_UV2
+    | VERTEX_STREAM_UV3;
 
 pub use crate::protocol::{
-    ColorUv123Vertex, ExtraVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
+    ColorVertex, ExtraVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
 };
 
 pub const POS_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
@@ -29,10 +38,16 @@ pub const NT_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_a
     1 => Float32x3,
     2 => Float32x4,
 ];
-pub const COLOR_UV123_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+pub const COLOR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
     3 => Float32x4,
+];
+pub const UV1_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
     5 => Float32x4,
+];
+pub const UV2_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
     6 => Float32x4,
+];
+pub const UV3_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
     7 => Float32x4,
 ];
 
@@ -60,11 +75,35 @@ pub fn nt_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-pub fn color_uv123_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+pub fn color_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
-        array_stride: size_of::<ColorUv123Vertex>() as u64,
+        array_stride: size_of::<ColorVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &COLOR_UV123_VERTEX_ATTRIBUTES,
+        attributes: &COLOR_VERTEX_ATTRIBUTES,
+    }
+}
+
+pub fn uv1_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<Uv0Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &UV1_VERTEX_ATTRIBUTES,
+    }
+}
+
+pub fn uv2_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<Uv0Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &UV2_VERTEX_ATTRIBUTES,
+    }
+}
+
+pub fn uv3_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<Uv0Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &UV3_VERTEX_ATTRIBUTES,
     }
 }
 
@@ -145,11 +184,12 @@ pub struct SubMesh {
 
 pub struct GpuMesh {
     pub vertex: wgpu::Buffer,
-    /// Section offsets of the 4 split SoA attribute streams inside `vertex`.
+    /// Section offsets of the split SoA attribute streams inside `vertex`.
     pub sections: VertexSections,
     /// Channels 4..7 (`ExtraVertex`), when the mesh has them.
     pub extra: Option<wgpu::Buffer>,
     pub index: wgpu::Buffer,
+    pub index_format: wgpu::IndexFormat,
     pub submeshes: Vec<SubMesh>,
     /// True when every vertex position is `(0, 0, 0)` (e.g. procedural stand-in meshes used by
     /// `CommandBuffer.DrawProcedural` / URP `Blitter`, which generate clip positions from
@@ -265,40 +305,65 @@ pub fn write_mesh_soa_into(mesh: &owned::Mesh, sections: VertexSections, out_byt
         &mesh.tangents,
         &mut out_bytes[nt_start..nt_end],
     );
-    let cuv_start = sections.cuv_offset as usize;
-    out_bytes[nt_end..cuv_start].fill(0);
+    let color_start = sections.color_offset as usize;
+    out_bytes[nt_end..color_start].fill(0);
 
-    // Section 3: Color + UV1..3 (64 B/vert)
-    let cuv_end = cuv_start + n * size_of::<ColorUv123Vertex>();
-    let cuv_dst: &mut [ColorUv123Vertex] =
-        bytemuck::cast_slice_mut(&mut out_bytes[cuv_start..cuv_end]);
-    let has_colors = !mesh.colors.is_empty();
-    let any_uv123 = sources[1].is_some() || sources[2].is_some() || sources[3].is_some();
-    if !has_colors && !any_uv123 {
-        let default_v = ColorUv123Vertex {
-            color: [1.0; 4],
-            uv123: [[0.0; 4]; 3],
-        };
-        cuv_dst.fill(default_v);
-    } else if has_colors && !any_uv123 && mesh.colors.len() >= n {
-        for (dst, c) in cuv_dst.iter_mut().zip(&mesh.colors) {
+    // Section 3: Color (16 B/vert)
+    let color_end = color_start + n * size_of::<ColorVertex>();
+    let color_dst: &mut [ColorVertex] =
+        bytemuck::cast_slice_mut(&mut out_bytes[color_start..color_end]);
+    if mesh.colors.is_empty() {
+        color_dst.fill(ColorVertex { color: [1.0; 4] });
+    } else if mesh.colors.len() >= n {
+        for (dst, c) in color_dst.iter_mut().zip(&mesh.colors) {
             dst.color = [c.x, c.y, c.z, c.w];
-            dst.uv123 = [[0.0; 4]; 3];
         }
     } else {
-        for (i, dst) in cuv_dst.iter_mut().enumerate() {
+        for (i, dst) in color_dst.iter_mut().enumerate() {
             dst.color = mesh
                 .colors
                 .get(i)
                 .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
-            for (k, out) in dst.uv123.iter_mut().enumerate() {
-                *out = sources[k + 1]
-                    .and_then(|source| mesh.uv[source].get(i))
-                    .map_or([0.0; 4], |v| [v.x, v.y, v.z, v.w]);
-            }
         }
     }
-    out_bytes[cuv_end..total].fill(0);
+
+    // Sections 4..6: UV1..UV3 (16 B/vert each, copying from the nearest lower present UV channel)
+    let mut cursor = color_end;
+    let uv_offsets = [
+        sections.uv1_offset as usize,
+        sections.uv2_offset as usize,
+        sections.uv3_offset as usize,
+    ];
+    for (k, uv_start) in uv_offsets.into_iter().enumerate() {
+        if uv_start < cursor {
+            continue;
+        }
+        if uv_start > cursor {
+            out_bytes[cursor..uv_start].fill(0);
+        }
+        let uv_end = uv_start + n * size_of::<Uv0Vertex>();
+        if let Some(src_ch) = sources[k + 1] {
+            const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<Uv0Vertex>());
+            const _: () =
+                assert!(align_of::<crate::protocol::Vector4>() == align_of::<Uv0Vertex>());
+            let src = &mesh.uv[src_ch];
+            let copy_n = src.len().min(n);
+            let copy_bytes = copy_n * size_of::<Uv0Vertex>();
+            // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
+            let src_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
+            out_bytes[uv_start..uv_start + copy_bytes].copy_from_slice(src_bytes);
+            if copy_n < n {
+                out_bytes[uv_start + copy_bytes..uv_end].fill(0);
+            }
+        } else {
+            out_bytes[uv_start..uv_end].fill(0);
+        }
+        cursor = uv_end;
+    }
+    if cursor < total {
+        out_bytes[cursor..total].fill(0);
+    }
 }
 
 /// Streams `mesh`'s 4 split SoA attribute sections directly into a `mapped_at_creation`
@@ -393,66 +458,86 @@ pub fn write_mesh_soa_to_mapped(
         off += bytes.len();
         v_idx += count;
     }
-    let cuv_start = sections.cuv_offset as usize;
-    if cuv_start > off {
-        dst.slice(off..cuv_start).fill(0);
+    let color_start = sections.color_offset as usize;
+    if color_start > off {
+        dst.slice(off..color_start).fill(0);
     }
 
-    // Section 3: Color + UV1..3 (64 B/vert) — packed in L1-resident strips.
-    const CUV_STRIP_VERTS: usize = 256; // 256 * 64 = 16 KiB
-    let default_cuv = ColorUv123Vertex {
-        color: [1.0; 4],
-        uv123: [[0.0; 4]; 3],
-    };
-    let mut cuv_strip = [default_cuv; CUV_STRIP_VERTS];
-    let has_colors = !mesh.colors.is_empty();
-    let any_uv123 = sources[1].is_some() || sources[2].is_some() || sources[3].is_some();
-    off = cuv_start;
-    v_idx = 0;
-    if !has_colors && !any_uv123 {
-        let strip_bytes: &[u8] = bytemuck::cast_slice(&cuv_strip);
-        while v_idx < n {
-            let count = (n - v_idx).min(CUV_STRIP_VERTS);
-            let byte_len = count * size_of::<ColorUv123Vertex>();
-            dst.slice(off..off + byte_len)
-                .copy_from_slice(&strip_bytes[..byte_len]);
-            off += byte_len;
-            v_idx += count;
-        }
-    } else if has_colors && !any_uv123 && mesh.colors.len() >= n {
-        while v_idx < n {
-            let count = (n - v_idx).min(CUV_STRIP_VERTS);
-            let strip = &mut cuv_strip[..count];
-            for (out, c) in strip.iter_mut().zip(&mesh.colors[v_idx..v_idx + count]) {
-                out.color = [c.x, c.y, c.z, c.w];
-                out.uv123 = [[0.0; 4]; 3];
-            }
-            let bytes: &[u8] = bytemuck::cast_slice(strip);
-            dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
-            off += bytes.len();
-            v_idx += count;
-        }
+    // Section 3: Color (16 B/vert) — zero-copy when full, L1-strip when default/partial.
+    const COLOR_STRIP_VERTS: usize = 512; // 512 * 16 = 8 KiB
+    let color_bytes = n * size_of::<ColorVertex>();
+    if mesh.colors.len() >= n {
+        const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<ColorVertex>());
+        const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<ColorVertex>());
+        // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `ColorVertex`.
+        let c_src: &[u8] =
+            unsafe { std::slice::from_raw_parts(mesh.colors.as_ptr().cast::<u8>(), color_bytes) };
+        dst.slice(color_start..color_start + color_bytes)
+            .copy_from_slice(c_src);
+        off = color_start + color_bytes;
     } else {
-        while v_idx < n {
-            let count = (n - v_idx).min(CUV_STRIP_VERTS);
-            let strip = &mut cuv_strip[..count];
-            for (k, out) in strip.iter_mut().enumerate() {
-                let i = v_idx + k;
-                out.color = mesh
-                    .colors
-                    .get(i)
-                    .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
-                for (u_idx, uv_out) in out.uv123.iter_mut().enumerate() {
-                    *uv_out = sources[u_idx + 1]
-                        .and_then(|source| mesh.uv[source].get(i))
-                        .map_or([0.0; 4], |v| [v.x, v.y, v.z, v.w]);
-                }
+        let mut color_strip = [ColorVertex { color: [1.0; 4] }; COLOR_STRIP_VERTS];
+        off = color_start;
+        v_idx = 0;
+        if mesh.colors.is_empty() {
+            let strip_bytes: &[u8] = bytemuck::cast_slice(&color_strip);
+            while v_idx < n {
+                let count = (n - v_idx).min(COLOR_STRIP_VERTS);
+                let byte_len = count * size_of::<ColorVertex>();
+                dst.slice(off..off + byte_len)
+                    .copy_from_slice(&strip_bytes[..byte_len]);
+                off += byte_len;
+                v_idx += count;
             }
-            let bytes: &[u8] = bytemuck::cast_slice(strip);
-            dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
-            off += bytes.len();
-            v_idx += count;
+        } else {
+            while v_idx < n {
+                let count = (n - v_idx).min(COLOR_STRIP_VERTS);
+                let strip = &mut color_strip[..count];
+                for (k, out) in strip.iter_mut().enumerate() {
+                    out.color = mesh
+                        .colors
+                        .get(v_idx + k)
+                        .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
+                }
+                let bytes: &[u8] = bytemuck::cast_slice(strip);
+                dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
+                off += bytes.len();
+                v_idx += count;
+            }
         }
+    }
+
+    // Sections 4..6: UV1..UV3 (16 B/vert each) — direct slice copy from nearest lower UV channel.
+    for (k, uv_start) in [
+        sections.uv1_offset as usize,
+        sections.uv2_offset as usize,
+        sections.uv3_offset as usize,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if uv_start < off {
+            continue;
+        }
+        if uv_start > off {
+            dst.slice(off..uv_start).fill(0);
+        }
+        let uv_end = uv_start + n * size_of::<Uv0Vertex>();
+        if let Some(src_ch) = sources[k + 1] {
+            let src = &mesh.uv[src_ch];
+            let copy_n = src.len().min(n);
+            let copy_bytes = copy_n * size_of::<Uv0Vertex>();
+            let uv_src: &[u8] =
+                unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
+            dst.slice(uv_start..uv_start + copy_bytes)
+                .copy_from_slice(uv_src);
+            if uv_start + copy_bytes < uv_end {
+                dst.slice(uv_start + copy_bytes..uv_end).fill(0);
+            }
+        } else {
+            dst.slice(uv_start..uv_end).fill(0);
+        }
+        off = uv_end;
     }
     if total > off {
         dst.slice(off..total).fill(0);
@@ -3567,16 +3652,16 @@ mod tests {
             let uv0: &[Uv0Vertex] = bytemuck::cast_slice(
                 &bytes[sec.uv0_offset as usize..sec.uv0_offset as usize + size_of::<Uv0Vertex>()],
             );
-            let cuv: &[ColorUv123Vertex] = bytemuck::cast_slice(
-                &bytes[sec.cuv_offset as usize
-                    ..sec.cuv_offset as usize + size_of::<ColorUv123Vertex>()],
+            let uv1: &[Uv0Vertex] = bytemuck::cast_slice(
+                &bytes[sec.uv1_offset as usize..sec.uv1_offset as usize + size_of::<Uv0Vertex>()],
             );
-            [
-                uv0[0].uv0[0],
-                cuv[0].uv123[0][0],
-                cuv[0].uv123[1][0],
-                cuv[0].uv123[2][0],
-            ]
+            let uv2: &[Uv0Vertex] = bytemuck::cast_slice(
+                &bytes[sec.uv2_offset as usize..sec.uv2_offset as usize + size_of::<Uv0Vertex>()],
+            );
+            let uv3: &[Uv0Vertex] = bytemuck::cast_slice(
+                &bytes[sec.uv3_offset as usize..sec.uv3_offset as usize + size_of::<Uv0Vertex>()],
+            );
+            [uv0[0].uv0[0], uv1[0].uv0[0], uv2[0].uv0[0], uv3[0].uv0[0]]
         };
         assert_eq!(x(&mesh), [0.1, 0.1, 0.5, 0.5]);
         mesh.uv[0].clear();
@@ -3599,11 +3684,11 @@ mod tests {
         let mut bytes = Vec::new();
         let (sec, indices, submeshes) = build_mesh_soa(&mesh, &mut bytes);
         assert_eq!(sec.vertices, 4);
-        let cuv: &[ColorUv123Vertex] = bytemuck::cast_slice(
-            &bytes[sec.cuv_offset as usize
-                ..sec.cuv_offset as usize + 4 * size_of::<ColorUv123Vertex>()],
+        let colors: &[ColorVertex] = bytemuck::cast_slice(
+            &bytes[sec.color_offset as usize
+                ..sec.color_offset as usize + 4 * size_of::<ColorVertex>()],
         );
-        assert_eq!(cuv[0].color, [1.0; 4]);
+        assert_eq!(colors[0].color, [1.0; 4]);
         assert_eq!(indices[..6], [0, 1, 2, 0, 2, 3]);
         assert_eq!(submeshes[0].start, 0);
         assert_eq!(submeshes[0].count, 6);
@@ -5364,7 +5449,7 @@ mod tests {
     #[test]
     fn build_mesh_soa_packs_aligned_sections_defaults_and_uv_aliasing() {
         use super::{
-            ColorUv123Vertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
+            ColorVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
             build_mesh_soa,
         };
         use crate::protocol::{SubMeshPacket, Vector3, Vector4, owned};
@@ -5420,7 +5505,10 @@ mod tests {
         assert_eq!(sec.vertices, 3);
         assert_eq!(sec.uv0_offset % 16, 0);
         assert_eq!(sec.nt_offset % 16, 0);
-        assert_eq!(sec.cuv_offset % 16, 0);
+        assert_eq!(sec.color_offset % 16, 0);
+        assert_eq!(sec.uv1_offset % 16, 0);
+        assert_eq!(sec.uv2_offset % 16, 0);
+        assert_eq!(sec.uv3_offset % 16, 0);
         assert_eq!(buf.len() as u64, sec.total_bytes);
         assert_eq!(idx, vec![0, 1, 2]);
         assert_eq!(subs.len(), 1);
@@ -5441,19 +5529,31 @@ mod tests {
         assert_eq!(nt[1].normal, [0.0, 0.0, -1.0]);
         assert_eq!(nt[2].tangent, [1.0, 0.0, 0.0, 1.0]);
 
-        let cuv_s = sec.cuv_offset as usize;
-        let cuv: &[ColorUv123Vertex] =
-            bytemuck::cast_slice(&buf[cuv_s..cuv_s + 3 * size_of::<ColorUv123Vertex>()]);
-        assert_eq!(cuv[0].color, [1.0; 4]);
+        let col_s = sec.color_offset as usize;
+        let cols: &[ColorVertex] =
+            bytemuck::cast_slice(&buf[col_s..col_s + 3 * size_of::<ColorVertex>()]);
+        assert_eq!(cols[0].color, [1.0; 4]);
         // UV1 aliases UV0; UV2 uses UV2; UV3 aliases UV2.
-        assert_eq!(cuv[0].uv123[0], [0.1, 0.2, 0.3, 0.4]);
-        assert_eq!(cuv[0].uv123[1], [2.0, 2.1, 2.2, 2.3]);
-        assert_eq!(cuv[0].uv123[2], [2.0, 2.1, 2.2, 2.3]);
+        let uv1_s = sec.uv1_offset as usize;
+        let uv1: &[Uv0Vertex] =
+            bytemuck::cast_slice(&buf[uv1_s..uv1_s + 3 * size_of::<Uv0Vertex>()]);
+        let uv2_s = sec.uv2_offset as usize;
+        let uv2: &[Uv0Vertex] =
+            bytemuck::cast_slice(&buf[uv2_s..uv2_s + 3 * size_of::<Uv0Vertex>()]);
+        let uv3_s = sec.uv3_offset as usize;
+        let uv3: &[Uv0Vertex] =
+            bytemuck::cast_slice(&buf[uv3_s..uv3_s + 3 * size_of::<Uv0Vertex>()]);
+        assert_eq!(uv1[0].uv0, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(uv2[0].uv0, [2.0, 2.1, 2.2, 2.3]);
+        assert_eq!(uv3[0].uv0, [2.0, 2.1, 2.2, 2.3]);
     }
 
     #[test]
-    fn pack_particle_mesh_soa_matches_build_mesh_soa_byte_for_byte_and_dirty_scratch() {
-        use super::{build_extra, build_mesh_soa};
+    fn pack_particle_mesh_soa_matches_build_mesh_soa_per_stream_and_dirty_scratch() {
+        use super::{
+            ColorVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, build_extra,
+            build_mesh_soa,
+        };
         use crate::protocol::{SubMeshPacket, Vector3, Vector4, owned};
 
         const INV_255: f32 = 1.0 / 255.0;
@@ -5602,9 +5702,52 @@ mod tests {
                 &indices,
                 indices.len(),
             );
-            assert_eq!(prepacked.sections, sec_ref);
-            assert_eq!(prepacked.vertex_bytes, dirty_buf);
-            assert_eq!(prepacked.indices, idx_ref);
+            let ps = prepacked.sections;
+            assert_eq!(ps.vertices, sec_ref.vertices);
+            assert_eq!(ps.has_nt(), with_normals || with_tangents);
+            // Position, UV0, Color, UV1, UV2, UV3 slices match build_mesh_soa byte-for-byte.
+            let pos_bytes = 3 * size_of::<PositionVertex>();
+            assert_eq!(
+                &prepacked.vertex_bytes[..pos_bytes],
+                &dirty_buf[..pos_bytes]
+            );
+            let uv_bytes = 3 * size_of::<Uv0Vertex>();
+            assert_eq!(
+                &prepacked.vertex_bytes[ps.uv0_offset as usize..ps.uv0_offset as usize + uv_bytes],
+                &dirty_buf[sec_ref.uv0_offset as usize..sec_ref.uv0_offset as usize + uv_bytes]
+            );
+            if ps.has_nt() {
+                let nt_bytes = 3 * size_of::<NormalTangentVertex>();
+                assert_eq!(
+                    &prepacked.vertex_bytes
+                        [ps.nt_offset as usize..ps.nt_offset as usize + nt_bytes],
+                    &dirty_buf[sec_ref.nt_offset as usize..sec_ref.nt_offset as usize + nt_bytes]
+                );
+            } else {
+                assert!(ps.total_bytes < sec_ref.total_bytes);
+            }
+            let col_bytes = 3 * size_of::<ColorVertex>();
+            assert_eq!(
+                &prepacked.vertex_bytes
+                    [ps.color_offset as usize..ps.color_offset as usize + col_bytes],
+                &dirty_buf
+                    [sec_ref.color_offset as usize..sec_ref.color_offset as usize + col_bytes]
+            );
+            for (p_off, r_off) in [
+                (ps.uv1_offset, sec_ref.uv1_offset),
+                (ps.uv2_offset, sec_ref.uv2_offset),
+                (ps.uv3_offset, sec_ref.uv3_offset),
+            ] {
+                assert_eq!(
+                    &prepacked.vertex_bytes[p_off as usize..p_off as usize + uv_bytes],
+                    &dirty_buf[r_off as usize..r_off as usize + uv_bytes]
+                );
+            }
+            assert!(prepacked.index_is_u16);
+            assert_eq!(
+                prepacked.indices_u16,
+                idx_ref.iter().map(|&i| i as u16).collect::<Vec<_>>()
+            );
             assert!(!prepacked.all_positions_zero);
             match (&prepacked.extra_vertices, &extra_ref) {
                 (None, None) => {}
@@ -5616,7 +5759,7 @@ mod tests {
             }
             // Poison and recycle pooled buffers so subsequent iterations exercise dirty-pool reuse.
             prepacked.vertex_bytes.fill(0x55);
-            prepacked.indices.fill(0xDEAD_BEEF);
+            prepacked.indices_u16.fill(0xBEEF);
             owned::recycle_prepacked_mesh(prepacked);
         }
     }

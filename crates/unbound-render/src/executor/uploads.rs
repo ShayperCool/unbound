@@ -379,6 +379,7 @@ impl UnityRenderer {
                 mesh_buffer_pool: Vec::new(),
                 mesh_buffer_pool_bytes: 0,
                 zero_extra: None,
+                default_nt: None,
                 textures: HashMap::default(),
                 full_resolution: HashMap::default(),
                 texture_mip_biases: HashMap::default(),
@@ -626,6 +627,12 @@ impl UnityRenderer {
     /// A buffer of at least `size` zero bytes, for channels 4..7 of meshes without them.
     pub(super) fn zero_extra(&mut self, size: u64) -> wgpu::Buffer {
         zero_extra_parts(&self.gpu.device, &mut self.resources.zero_extra, size)
+    }
+
+    /// A buffer of at least `size` default normal/tangent vertices, for meshes that omit their
+    /// `NormalTangentVertex` section yet are drawn with a shader declaring NT inputs.
+    pub(super) fn default_nt(&mut self, size: u64) -> wgpu::Buffer {
+        default_nt_parts(&self.gpu.device, &mut self.resources.default_nt, size)
     }
 
     /// Puts a texture's new storage in place of `previous` (its texture and sampler): what
@@ -1397,13 +1404,336 @@ impl UnityRenderer {
         self.gpu.queue.write_buffer(buf, offset, data);
     }
 
+    /// Batched steady-state upload for `Upload::UploadMeshPrepackedBatch`: maps each staging chunk
+    /// once for the entire run of in-place dynamic meshes instead of calling `get_mapped_range_mut`
+    /// twice per mesh, cutting per-mesh wgpu lock and validation overhead on particle-heavy frames.
+    fn apply_prepacked_mesh_batch(
+        &mut self,
+        meshes: Vec<(u64, crate::protocol::owned::PrepackedMesh)>,
+    ) {
+        if meshes.len() <= 1 {
+            for (handle, mesh) in meshes {
+                self.apply_prepacked_mesh(handle, mesh);
+            }
+            return;
+        }
+        let _mesh_scope = crate::stage_profile::scope_mesh();
+        let perf_on = crate::stage_profile::is_enabled();
+
+        struct FastItem {
+            handle: u64,
+            mesh: crate::protocol::owned::PrepackedMesh,
+            vertex_buf: wgpu::Buffer,
+            index_buf: wgpu::Buffer,
+            v_aligned: u64,
+            v_slot: u64,
+            i_aligned: u64,
+            i_slot: u64,
+        }
+
+        let mut fast_items: Vec<FastItem> = Vec::with_capacity(meshes.len());
+        let mut fallback_items: Vec<(u64, crate::protocol::owned::PrepackedMesh)> = Vec::new();
+        let mut total_fast_slot_bytes: u64 = 0;
+
+        let staged_base = self.batch.pre_stage_uploads.len()
+            + self.batch.pre_stage_direct_bytes
+            + self.batch.staging_uploads.len();
+        let mut running_staged = staged_base;
+
+        for (handle, mesh) in meshes {
+            let v_len = mesh.vertex_bytes.len();
+            let v_aligned = v_len.next_multiple_of(4);
+            let v_slot = if v_len > 0 {
+                v_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize)
+            } else {
+                0
+            };
+            let v_size = (v_aligned as u64).max(16);
+            let i_len = mesh.index_bytes().len();
+            let i_aligned = i_len.next_multiple_of(4);
+            let i_slot = if i_len > 0 {
+                i_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize)
+            } else {
+                0
+            };
+            let i_size = (i_aligned as u64).max(16);
+
+            let detached = self.batch.pending_mesh_handles.contains(&handle);
+            let fits_budget = v_slot <= MAX_COALESCED_UPLOAD_BYTES
+                && i_slot <= MAX_COALESCED_UPLOAD_BYTES
+                && running_staged.saturating_add(v_slot).saturating_add(i_slot)
+                    <= MAX_STAGING_BATCH_BYTES;
+
+            if !detached
+                && fits_budget
+                && mesh.extra_vertices.is_none()
+                && !self.mesh_has_gpu_indices(handle)
+                && let Some((vertex_buf, index_buf)) =
+                    self.resources.meshes.get(&handle).and_then(|m| {
+                        if m.extra.is_none()
+                            && m.vertex.size() >= v_size
+                            && m.index.size() >= i_size
+                        {
+                            Some((m.vertex.clone(), m.index.clone()))
+                        } else {
+                            None
+                        }
+                    })
+            {
+                running_staged = running_staged.saturating_add(v_slot).saturating_add(i_slot);
+                total_fast_slot_bytes = total_fast_slot_bytes
+                    .saturating_add(v_slot as u64)
+                    .saturating_add(i_slot as u64);
+                fast_items.push(FastItem {
+                    handle,
+                    mesh,
+                    vertex_buf,
+                    index_buf,
+                    v_aligned: v_aligned as u64,
+                    v_slot: v_slot as u64,
+                    i_aligned: i_aligned as u64,
+                    i_slot: i_slot as u64,
+                });
+            } else {
+                fallback_items.push((handle, mesh));
+            }
+        }
+
+        if !fast_items.is_empty() && total_fast_slot_bytes > 0 {
+            let idx = 0usize;
+            while idx < fast_items.len() {
+                // Ensure the active chunk has room for at least the next item; prefer a chunk
+                // large enough for the remaining batch so the entire batch maps in one call.
+                let first_need = fast_items[idx].v_slot + fast_items[idx].i_slot;
+                let rem_bytes: u64 = fast_items[idx..]
+                    .iter()
+                    .map(|it| it.v_slot + it.i_slot)
+                    .sum();
+                let need_new_chunk =
+                    self.batch.pre_stage_direct_chunks.last().is_none_or(|c| {
+                        c.chunk.buffer.size().saturating_sub(c.written) < first_need
+                    });
+                if need_new_chunk {
+                    let min_chunk =
+                        (256 * 1024u64) << self.batch.pre_stage_direct_chunks.len().min(3);
+                    let req = rem_bytes
+                        .min(MAX_COALESCED_UPLOAD_BYTES as u64 * 4)
+                        .max(first_need)
+                        .max(min_chunk);
+                    let Some(chunk) = self.batch.staging_ring.acquire(
+                        &self.gpu.device,
+                        req,
+                        self.frame.frame_number,
+                    ) else {
+                        // Staging ring unavailable: fall back cleanly for remaining items.
+                        for item in fast_items.drain(idx..) {
+                            self.apply_prepacked_mesh(item.handle, item.mesh);
+                        }
+                        break;
+                    };
+                    self.batch
+                        .pre_stage_direct_chunks
+                        .push(DirectPreStageChunk { chunk, written: 0 });
+                }
+
+                let chunk_idx = self.batch.pre_stage_direct_chunks.len() - 1;
+                let avail = {
+                    let dc = &self.batch.pre_stage_direct_chunks[chunk_idx];
+                    dc.chunk.buffer.size().saturating_sub(dc.written)
+                };
+                let mut end_idx = idx;
+                let mut span_bytes: u64 = 0;
+                while end_idx < fast_items.len() {
+                    let need = fast_items[end_idx].v_slot + fast_items[end_idx].i_slot;
+                    if span_bytes + need > avail {
+                        break;
+                    }
+                    span_bytes += need;
+                    end_idx += 1;
+                }
+                if end_idx == idx {
+                    // Single item larger than available space (should not happen after acquire).
+                    let item = fast_items.remove(idx);
+                    self.apply_prepacked_mesh(item.handle, item.mesh);
+                    continue;
+                }
+
+                // Prune any earlier pending writes targeting buffers in this slice.
+                for item in &fast_items[idx..end_idx] {
+                    for (buf, aligned) in [
+                        (&item.vertex_buf, item.v_aligned),
+                        (&item.index_buf, item.i_aligned),
+                    ] {
+                        if aligned == 0 {
+                            continue;
+                        }
+                        if self.batch.pre_stage_direct_targets.contains(buf) {
+                            self.batch.pre_stage_direct_copies.retain(|c| {
+                                !(c.destination == *buf && c.dst_offset + c.size <= aligned)
+                            });
+                        }
+                        if !self.batch.pre_stage_copies.is_empty() {
+                            self.batch.pre_stage_copies.retain(|c| {
+                                !(c.destination == *buf && c.destination_offset + c.size <= aligned)
+                            });
+                        }
+                        if !self.batch.pre_stage_mesh_copies.is_empty() {
+                            self.batch
+                                .pre_stage_mesh_copies
+                                .retain(|c| c.destination != *buf);
+                        }
+                    }
+                }
+
+                let base_offset = self.batch.pre_stage_direct_chunks[chunk_idx].written;
+                let map_ok = if span_bytes > 0 {
+                    let dc = &mut self.batch.pre_stage_direct_chunks[chunk_idx];
+                    if let Ok(mut mapped) = dc
+                        .chunk
+                        .buffer
+                        .slice(base_offset..base_offset + span_bytes)
+                        .get_mapped_range_mut()
+                    {
+                        let mut rel: u64 = 0;
+                        for item in &fast_items[idx..end_idx] {
+                            let v_len = item.mesh.vertex_bytes.len();
+                            if v_len > 0 {
+                                let r = rel as usize;
+                                let va = item.v_aligned as usize;
+                                mapped
+                                    .slice(r..r + v_len)
+                                    .copy_from_slice(&item.mesh.vertex_bytes);
+                                if va > v_len {
+                                    mapped.slice(r + v_len..r + va).fill(0);
+                                }
+                                rel += item.v_slot;
+                            }
+                            let idx_bytes: &[u8] = item.mesh.index_bytes();
+                            let i_len = idx_bytes.len();
+                            if i_len > 0 {
+                                let r = rel as usize;
+                                let ia = item.i_aligned as usize;
+                                mapped.slice(r..r + i_len).copy_from_slice(idx_bytes);
+                                if ia > i_len {
+                                    mapped.slice(r + i_len..r + ia).fill(0);
+                                }
+                                rel += item.i_slot;
+                            }
+                        }
+                        drop(mapped);
+                        dc.written += span_bytes;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+
+                if !map_ok {
+                    for item in fast_items.drain(idx..end_idx) {
+                        self.apply_prepacked_mesh(item.handle, item.mesh);
+                    }
+                    continue;
+                }
+
+                let mut rel: u64 = 0;
+                self.batch.pre_stage_direct_bytes += span_bytes as usize;
+                for item in fast_items.drain(idx..end_idx) {
+                    if perf_on {
+                        self.frame.perf.mesh_upload_bytes +=
+                            (item.mesh.vertex_bytes.len() + item.mesh.index_bytes().len()) as u64;
+                        self.frame.perf.mesh_prepacked_in_place += 1;
+                    }
+                    if item.v_aligned > 0 {
+                        if !self
+                            .batch
+                            .pre_stage_direct_targets
+                            .contains(&item.vertex_buf)
+                        {
+                            self.batch
+                                .pre_stage_direct_targets
+                                .insert(item.vertex_buf.clone());
+                        }
+                        self.batch.pre_stage_direct_copies.push(DirectPreStageCopy {
+                            chunk_idx,
+                            src_offset: base_offset + rel,
+                            destination: item.vertex_buf,
+                            dst_offset: 0,
+                            size: item.v_aligned,
+                        });
+                        rel += item.v_slot;
+                    }
+                    if item.i_aligned > 0 {
+                        if !self
+                            .batch
+                            .pre_stage_direct_targets
+                            .contains(&item.index_buf)
+                        {
+                            self.batch
+                                .pre_stage_direct_targets
+                                .insert(item.index_buf.clone());
+                        }
+                        self.batch.pre_stage_direct_copies.push(DirectPreStageCopy {
+                            chunk_idx,
+                            src_offset: base_offset + rel,
+                            destination: item.index_buf,
+                            dst_offset: 0,
+                            size: item.i_aligned,
+                        });
+                        rel += item.i_slot;
+                    }
+                    self.invalidate_mesh_buffers(item.handle, false);
+                    if let Some(existing) = self.resources.meshes.get_mut(&item.handle) {
+                        existing.sections = item.mesh.sections;
+                        existing.index_format = if item.mesh.index_is_u16 {
+                            wgpu::IndexFormat::Uint16
+                        } else {
+                            wgpu::IndexFormat::Uint32
+                        };
+                        existing.all_positions_zero = item.mesh.all_positions_zero;
+                        let sub = resources::SubMesh {
+                            start: 0,
+                            count: item.mesh.index_count,
+                            quad_start: 0,
+                            quad_count: 0,
+                            base_vertex: 0,
+                            topology: resources::Topology::Triangles,
+                        };
+                        if existing.submeshes.len() == 1 {
+                            existing.submeshes[0] = sub;
+                        } else {
+                            existing.submeshes.clear();
+                            existing.submeshes.push(sub);
+                        }
+                    }
+                    crate::protocol::owned::recycle_prepacked_mesh(item.mesh);
+                }
+                // `drain(idx..end_idx)` shifted remaining elements down to `idx`.
+            }
+        } else {
+            for item in fast_items {
+                self.apply_prepacked_mesh(item.handle, item.mesh);
+            }
+        }
+
+        for (handle, mesh) in fallback_items {
+            self.apply_prepacked_mesh(handle, mesh);
+        }
+    }
+
     fn apply_prepacked_mesh(
         &mut self,
         handle: u64,
         mut mesh: crate::protocol::owned::PrepackedMesh,
     ) {
         let _mesh_scope = crate::stage_profile::scope_mesh();
+        let perf_on = crate::stage_profile::is_enabled();
         let detached = self.batch.pending_mesh_handles.remove(&handle);
+        if perf_on {
+            self.frame.perf.mesh_upload_bytes +=
+                (mesh.vertex_bytes.len() + mesh.index_bytes().len()) as u64;
+        }
         if detached && self.batch.last_pending_mesh == handle {
             self.batch.last_pending_mesh = 0;
         }
@@ -1414,7 +1744,7 @@ impl UnityRenderer {
         let v_aligned = v_len.next_multiple_of(4);
         let v_slot = v_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
         let v_size = (v_aligned as u64).max(16);
-        let idx_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+        let idx_bytes: &[u8] = mesh.index_bytes();
         let i_len = idx_bytes.len();
         let i_aligned = i_len.next_multiple_of(4);
         let i_slot = i_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
@@ -1472,6 +1802,11 @@ impl UnityRenderer {
                 self.invalidate_mesh_buffers(handle, false);
                 if let Some(existing) = self.resources.meshes.get_mut(&handle) {
                     existing.sections = mesh.sections;
+                    existing.index_format = if mesh.index_is_u16 {
+                        wgpu::IndexFormat::Uint16
+                    } else {
+                        wgpu::IndexFormat::Uint32
+                    };
                     existing.all_positions_zero = mesh.all_positions_zero;
                     let sub = resources::SubMesh {
                         start: 0,
@@ -1489,7 +1824,17 @@ impl UnityRenderer {
                     }
                 }
                 crate::protocol::owned::recycle_prepacked_mesh(mesh);
+                if perf_on {
+                    self.frame.perf.mesh_prepacked_in_place += 1;
+                }
                 return;
+            }
+        }
+        if perf_on {
+            if detached {
+                self.frame.perf.mesh_prepacked_detached += 1;
+            } else {
+                self.frame.perf.mesh_prepacked_grow += 1;
             }
         }
 
@@ -1539,17 +1884,22 @@ impl UnityRenderer {
             && self.mesh_has_gpu_indices(handle)
             && reuse_index
                 .as_ref()
-                .is_some_and(|buffer| buffer.size() >= (mesh.indices.len() as u64 * 4).max(16));
+                .is_some_and(|buffer| buffer.size() >= (mesh.index_bytes().len() as u64).max(16));
         self.invalidate_mesh_buffers(handle, keep_gpu_indices);
         let index = if keep_gpu_indices {
             reuse_index.unwrap()
         } else {
             self.write_mesh_buffer(
                 reuse_index,
-                bytemuck::cast_slice(&mesh.indices),
+                mesh.index_bytes(),
                 MESH_INDEX_USAGE,
                 "unbound indices",
             )
+        };
+        let index_format = if mesh.index_is_u16 && !keep_gpu_indices {
+            wgpu::IndexFormat::Uint16
+        } else {
+            wgpu::IndexFormat::Uint32
         };
         let submeshes = vec![resources::SubMesh {
             start: 0,
@@ -1569,6 +1919,7 @@ impl UnityRenderer {
                 sections,
                 extra,
                 index,
+                index_format,
                 submeshes,
                 all_positions_zero,
             },
@@ -1682,12 +2033,12 @@ impl UnityRenderer {
                             size: uv0_len,
                         });
                     }
-                    let tail_len = sections.total_bytes.saturating_sub(sections.cuv_offset);
+                    let tail_len = sections.total_bytes.saturating_sub(sections.color_offset);
                     if tail_len > 0 {
                         self.batch.pre_stage_mesh_copies.push(MeshSectionCopy {
                             source: vertex_buf.clone(),
                             destination: new_buf.clone(),
-                            offset: sections.cuv_offset,
+                            offset: sections.color_offset,
                             size: tail_len,
                         });
                     }
@@ -1772,6 +2123,9 @@ impl UnityRenderer {
                 );
             }
             Upload::UploadMesh(handle, mesh) => {
+                if crate::stage_profile::is_enabled() {
+                    self.frame.perf.mesh_upload_slow += 1;
+                }
                 let _mesh_scope = crate::stage_profile::scope_mesh();
                 let detached = self.batch.pending_mesh_handles.remove(&handle);
                 if detached && self.batch.last_pending_mesh == handle {
@@ -1898,6 +2252,7 @@ impl UnityRenderer {
                         sections,
                         extra,
                         index,
+                        index_format: wgpu::IndexFormat::Uint32,
                         submeshes,
                         all_positions_zero,
                     },
@@ -1907,9 +2262,7 @@ impl UnityRenderer {
                 self.apply_prepacked_mesh(handle, mesh);
             }
             Upload::UploadMeshPrepackedBatch(meshes) => {
-                for (handle, mesh) in meshes {
-                    self.apply_prepacked_mesh(handle, mesh);
-                }
+                self.apply_prepacked_mesh_batch(meshes);
             }
             Upload::ReleaseMesh(handle) => {
                 self.resources.meshes.remove(&handle);

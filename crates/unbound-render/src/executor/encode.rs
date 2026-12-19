@@ -1145,7 +1145,7 @@ impl UnityRenderer {
             let mut current_group1: Option<&wgpu::BindGroup> = None;
             let mut current_group2: Option<&wgpu::BindGroup> = None;
             let mut current_group3: Option<&wgpu::BindGroup> = None;
-            let mut current_vb: [Option<(&wgpu::Buffer, u64)>; 5] = [None; 5];
+            let mut current_vb: [Option<(&wgpu::Buffer, u64)>; 8] = [None; 8];
             let mut current_ib: Option<(&wgpu::Buffer, wgpu::IndexFormat)> = None;
             let mut current_stencil: Option<u32> = None;
             let mut current_scissor: Option<[u32; 4]> = None;
@@ -1351,29 +1351,63 @@ impl UnityRenderer {
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_NT != 0 {
-                                    let off = d.vertex_sections.nt_offset
-                                        + first
+                                    if let Some(nt_buf) = &d.default_nt {
+                                        let off = first
                                             * size_of::<resources::NormalTangentVertex>() as u64;
-                                    if current_vb[2] != Some((&d.vertex, off)) {
-                                        rp.set_vertex_buffer(2, d.vertex.slice(off..));
-                                        current_vb[2] = Some((&d.vertex, off));
+                                        if current_vb[2] != Some((nt_buf, off)) {
+                                            rp.set_vertex_buffer(2, nt_buf.slice(off..));
+                                            current_vb[2] = Some((nt_buf, off));
+                                        }
+                                    } else {
+                                        let off = d.vertex_sections.nt_offset
+                                            + first
+                                                * size_of::<resources::NormalTangentVertex>()
+                                                    as u64;
+                                        if current_vb[2] != Some((&d.vertex, off)) {
+                                            rp.set_vertex_buffer(2, d.vertex.slice(off..));
+                                            current_vb[2] = Some((&d.vertex, off));
+                                        }
                                     }
                                 }
-                                if mask & resources::VERTEX_STREAM_CUV != 0 {
-                                    let off = d.vertex_sections.cuv_offset
-                                        + first * size_of::<resources::ColorUv123Vertex>() as u64;
+                                if mask & resources::VERTEX_STREAM_COLOR != 0 {
+                                    let off = d.vertex_sections.color_offset
+                                        + first * size_of::<resources::ColorVertex>() as u64;
                                     if current_vb[3] != Some((&d.vertex, off)) {
                                         rp.set_vertex_buffer(3, d.vertex.slice(off..));
                                         current_vb[3] = Some((&d.vertex, off));
+                                    }
+                                }
+                                if mask & resources::VERTEX_STREAM_UV1 != 0 {
+                                    let off = d.vertex_sections.uv1_offset
+                                        + first * size_of::<resources::Uv0Vertex>() as u64;
+                                    if current_vb[4] != Some((&d.vertex, off)) {
+                                        rp.set_vertex_buffer(4, d.vertex.slice(off..));
+                                        current_vb[4] = Some((&d.vertex, off));
+                                    }
+                                }
+                                if mask & resources::VERTEX_STREAM_UV2 != 0 {
+                                    let off = d.vertex_sections.uv2_offset
+                                        + first * size_of::<resources::Uv0Vertex>() as u64;
+                                    if current_vb[5] != Some((&d.vertex, off)) {
+                                        rp.set_vertex_buffer(5, d.vertex.slice(off..));
+                                        current_vb[5] = Some((&d.vertex, off));
+                                    }
+                                }
+                                if mask & resources::VERTEX_STREAM_UV3 != 0 {
+                                    let off = d.vertex_sections.uv3_offset
+                                        + first * size_of::<resources::Uv0Vertex>() as u64;
+                                    if current_vb[6] != Some((&d.vertex, off)) {
+                                        rp.set_vertex_buffer(6, d.vertex.slice(off..));
+                                        current_vb[6] = Some((&d.vertex, off));
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_EXTRA != 0
                                     && let Some(extra) = &d.extra
                                 {
                                     let off = first * size_of::<resources::ExtraVertex>() as u64;
-                                    if current_vb[4] != Some((extra, off)) {
-                                        rp.set_vertex_buffer(4, extra.slice(off..));
-                                        current_vb[4] = Some((extra, off));
+                                    if current_vb[7] != Some((extra, off)) {
+                                        rp.set_vertex_buffer(7, extra.slice(off..));
+                                        current_vb[7] = Some((extra, off));
                                     }
                                 }
                             }

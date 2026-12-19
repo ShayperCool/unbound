@@ -769,8 +769,22 @@ pub mod owned {
         pub sections: super::VertexSections,
         pub extra_vertices: Option<Vec<super::ExtraVertex>>,
         pub indices: Vec<u32>,
+        /// Compact 16-bit indices used when `index_is_u16` is true (`sections.vertices <= 65535`).
+        pub indices_u16: Vec<u16>,
+        pub index_is_u16: bool,
         pub index_count: u32,
         pub all_positions_zero: bool,
+    }
+
+    impl PrepackedMesh {
+        #[inline]
+        pub fn index_bytes(&self) -> &[u8] {
+            if self.index_is_u16 {
+                bytemuck::cast_slice(&self.indices_u16)
+            } else {
+                bytemuck::cast_slice(&self.indices)
+            }
+        }
     }
 
     const PREPACKED_POOL_BUCKETS: usize = 16;
@@ -797,6 +811,8 @@ pub mod owned {
     static PREPACKED_VERTEX_BUCKETS: [std::sync::Mutex<Vec<Vec<u8>>>; PREPACKED_POOL_BUCKETS] =
         [const { std::sync::Mutex::new(Vec::new()) }; PREPACKED_POOL_BUCKETS];
     static PREPACKED_INDEX_BUCKETS: [std::sync::Mutex<Vec<Vec<u32>>>; PREPACKED_POOL_BUCKETS] =
+        [const { std::sync::Mutex::new(Vec::new()) }; PREPACKED_POOL_BUCKETS];
+    static PREPACKED_INDEX16_BUCKETS: [std::sync::Mutex<Vec<Vec<u16>>>; PREPACKED_POOL_BUCKETS] =
         [const { std::sync::Mutex::new(Vec::new()) }; PREPACKED_POOL_BUCKETS];
 
     #[inline(always)]
@@ -882,6 +898,37 @@ pub mod owned {
         buf
     }
 
+    fn take_prepacked_index16_buf(count: usize) -> Vec<u16> {
+        let b = size_bucket(count, PREPACKED_INDEX_MIN_SHIFT);
+        let mut buf = {
+            let mut popped = PREPACKED_INDEX16_BUCKETS[b]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            if popped.is_none() && b + 1 < PREPACKED_POOL_BUCKETS {
+                popped = PREPACKED_INDEX16_BUCKETS[b + 1]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop();
+            }
+            popped.unwrap_or_else(|| {
+                let target_cap = if count <= PREPACKED_POOL_MAX_INDICES {
+                    count
+                        .next_power_of_two()
+                        .max(1usize << PREPACKED_INDEX_MIN_SHIFT)
+                } else {
+                    count
+                };
+                Vec::with_capacity(target_cap)
+            })
+        };
+        buf.clear();
+        if buf.capacity() < count {
+            buf.reserve(count);
+        }
+        buf
+    }
+
     /// Returns consumed [`PrepackedMesh`] buffers to power-of-two sharded pools after GPU staging
     /// copy, eliminating both per-frame `malloc`/`madvise` churn and cross-core mutex contention.
     pub fn recycle_prepacked_mesh(mesh: PrepackedMesh) {
@@ -904,10 +951,19 @@ pub mod owned {
                 pool.push(mesh.indices);
             }
         }
+        let i16cap = mesh.indices_u16.capacity();
+        if i16cap >= (1usize << PREPACKED_INDEX_MIN_SHIFT) && i16cap <= PREPACKED_POOL_MAX_INDICES {
+            let b = cap_bucket(i16cap, PREPACKED_INDEX_MIN_SHIFT);
+            if let Ok(mut pool) = PREPACKED_INDEX16_BUCKETS[b].lock()
+                && pool.len() < prepacked_pool_max_per_bucket(b)
+            {
+                pool.push(mesh.indices_u16);
+            }
+        }
     }
 
     /// Allocates a [`PrepackedMesh`] backed by pooled power-of-two vertex and index buffers
-    /// sized for `vertices` and `index_count`. Callers populate `vertex_bytes` (in 4-section SoA
+    /// sized for `vertices` and `index_count`. Callers populate `vertex_bytes` (in split SoA
     /// layout matching [`super::VertexSections::of`]) and `indices`, then set
     /// `all_positions_zero` before passing to `RenderBackend::upload_mesh_prepacked`.
     pub fn alloc_prepacked_mesh(vertices: u32, index_count: u32) -> PrepackedMesh {
@@ -919,14 +975,17 @@ pub mod owned {
             sections,
             extra_vertices: None,
             indices,
+            indices_u16: Vec::new(),
+            index_is_u16: false,
             index_count,
             all_positions_zero: true,
         }
     }
 
-    /// Packs raw native particle/trail mesh slices straight into the renderer's 4-section SoA
-    /// vertex layout (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`), matching
-    /// `resources::build_mesh_soa` byte-for-byte.
+    /// Packs raw native particle/trail mesh slices straight into the renderer's compact split SoA
+    /// vertex layout (`Position`, `Uv0`, optional `NormalTangent`, `Color`, optional `Uv1..3`),
+    /// aliasing absent UV1..3 channels to the nearest lower channel with zero duplicated bytes and
+    /// packing `u16` indices whenever `positions.len() <= u16::MAX`.
     pub fn pack_particle_mesh_soa(
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
@@ -940,11 +999,13 @@ pub mod owned {
         const INV_255: f32 = 1.0 / 255.0;
 
         let n = positions.len();
-        let sections = super::VertexSections::of(n as u32);
+        let has_nt = !normals.is_empty() || !tangents.is_empty();
+        let has_uv1 = !uvs[1].is_empty();
+        let has_uv2 = !uvs[2].is_empty();
+        let has_uv3 = !uvs[3].is_empty();
+        let sections = super::VertexSections::compact(n as u32, has_nt, has_uv1, has_uv2, has_uv3);
         let total = sections.total_bytes as usize;
         let mut vertex_bytes = take_prepacked_vertex_buf(total);
-        let sources: [Option<usize>; 4] =
-            std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !uvs[c].is_empty()));
 
         let mut all_positions_zero = true;
         if n == 0 {
@@ -964,87 +1025,64 @@ pub mod owned {
             vertex_bytes[pos_bytes..uv0_start].fill(0);
 
             // Section 1: UV0 (16 B/vert) — identical layout to `[f32; 4]`.
-            let nt_start = sections.nt_offset as usize;
-            if let Some(src_ch) = sources[0] {
-                let src = uvs[src_ch];
+            let uv0_end = uv0_start + n * size_of::<super::Uv0Vertex>();
+            if !uvs[0].is_empty() {
+                let src = uvs[0];
                 let copy_n = src.len().min(n);
                 let uv0_copy_end = uv0_start + copy_n * size_of::<super::Uv0Vertex>();
                 vertex_bytes[uv0_start..uv0_copy_end]
                     .copy_from_slice(bytemuck::cast_slice(&src[..copy_n]));
-                vertex_bytes[uv0_copy_end..nt_start].fill(0);
+                vertex_bytes[uv0_copy_end..uv0_end].fill(0);
             } else {
-                vertex_bytes[uv0_start..nt_start].fill(0);
+                vertex_bytes[uv0_start..uv0_end].fill(0);
             }
 
-            // Section 2: Normal + Tangent (28 B/vert).
-            let nt_end = nt_start + n * size_of::<super::NormalTangentVertex>();
-            let nt_dst: &mut [super::NormalTangentVertex] =
-                bytemuck::cast_slice_mut(&mut vertex_bytes[nt_start..nt_end]);
-            if normals.len() >= n && tangents.len() >= n {
-                for ((dst, &nm), &tg) in nt_dst.iter_mut().zip(normals).zip(tangents) {
-                    dst.normal = nm;
-                    dst.tangent = tg;
+            // Section 2: Optional Normal + Tangent (28 B/vert).
+            let color_start = sections.color_offset as usize;
+            if sections.has_nt() {
+                let nt_start = sections.nt_offset as usize;
+                vertex_bytes[uv0_end..nt_start].fill(0);
+                let nt_end = nt_start + n * size_of::<super::NormalTangentVertex>();
+                let nt_dst: &mut [super::NormalTangentVertex] =
+                    bytemuck::cast_slice_mut(&mut vertex_bytes[nt_start..nt_end]);
+                if normals.len() >= n && tangents.len() >= n {
+                    for ((dst, &nm), &tg) in nt_dst.iter_mut().zip(normals).zip(tangents) {
+                        dst.normal = nm;
+                        dst.tangent = tg;
+                    }
+                } else if normals.len() >= n && tangents.is_empty() {
+                    for (dst, &nm) in nt_dst.iter_mut().zip(normals) {
+                        dst.normal = nm;
+                        dst.tangent = [1.0, 0.0, 0.0, 1.0];
+                    }
+                } else {
+                    for (i, dst) in nt_dst.iter_mut().enumerate() {
+                        dst.normal = normals.get(i).copied().unwrap_or([0.0, 0.0, -1.0]);
+                        dst.tangent = tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                    }
                 }
-            } else if normals.len() >= n && tangents.is_empty() {
-                for (dst, &nm) in nt_dst.iter_mut().zip(normals) {
-                    dst.normal = nm;
-                    dst.tangent = [1.0, 0.0, 0.0, 1.0];
-                }
-            } else if normals.is_empty() && tangents.is_empty() {
-                nt_dst.fill(super::NormalTangentVertex {
-                    normal: [0.0, 0.0, -1.0],
-                    tangent: [1.0, 0.0, 0.0, 1.0],
-                });
+                vertex_bytes[nt_end..color_start].fill(0);
             } else {
-                for (i, dst) in nt_dst.iter_mut().enumerate() {
-                    dst.normal = normals.get(i).copied().unwrap_or([0.0, 0.0, -1.0]);
-                    dst.tangent = tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
-                }
+                vertex_bytes[uv0_end..color_start].fill(0);
             }
-            let cuv_start = sections.cuv_offset as usize;
-            vertex_bytes[nt_end..cuv_start].fill(0);
 
-            // Section 3: Color + UV1..3 (64 B/vert).
-            let cuv_end = cuv_start + n * size_of::<super::ColorUv123Vertex>();
-            let cuv_dst: &mut [super::ColorUv123Vertex] =
-                bytemuck::cast_slice_mut(&mut vertex_bytes[cuv_start..cuv_end]);
-            let has_colors = !colors_rgba8.is_empty();
-            let any_uv123 = sources[1].is_some() || sources[2].is_some() || sources[3].is_some();
-            if !has_colors && !any_uv123 {
-                cuv_dst.fill(super::ColorUv123Vertex {
-                    color: [1.0; 4],
-                    uv123: [[0.0; 4]; 3],
-                });
-            } else if has_colors && colors_rgba8.len() >= n && !any_uv123 {
-                for (dst, &c) in cuv_dst.iter_mut().zip(colors_rgba8) {
+            // Section 3: Color (16 B/vert).
+            let color_end = color_start + n * size_of::<super::ColorVertex>();
+            let color_dst: &mut [super::ColorVertex] =
+                bytemuck::cast_slice_mut(&mut vertex_bytes[color_start..color_end]);
+            if colors_rgba8.is_empty() {
+                color_dst.fill(super::ColorVertex { color: [1.0; 4] });
+            } else if colors_rgba8.len() >= n {
+                for (dst, &c) in color_dst.iter_mut().zip(colors_rgba8) {
                     dst.color = [
                         c[0] as f32 * INV_255,
                         c[1] as f32 * INV_255,
                         c[2] as f32 * INV_255,
                         c[3] as f32 * INV_255,
                     ];
-                    dst.uv123 = [[0.0; 4]; 3];
-                }
-            } else if has_colors
-                && colors_rgba8.len() >= n
-                && sources[1] == sources[2]
-                && sources[1] == sources[3]
-                && let Some(src_ch) = sources[1]
-                && uvs[src_ch].len() >= n
-            {
-                // Very common case: only UV0 is present (aliased to UV1..3) with per-vertex colors.
-                let src_uv = uvs[src_ch];
-                for ((dst, &c), &u) in cuv_dst.iter_mut().zip(colors_rgba8).zip(src_uv) {
-                    dst.color = [
-                        c[0] as f32 * INV_255,
-                        c[1] as f32 * INV_255,
-                        c[2] as f32 * INV_255,
-                        c[3] as f32 * INV_255,
-                    ];
-                    dst.uv123 = [u, u, u];
                 }
             } else {
-                for (i, dst) in cuv_dst.iter_mut().enumerate() {
+                for (i, dst) in color_dst.iter_mut().enumerate() {
                     dst.color = colors_rgba8.get(i).map_or([1.0; 4], |&c| {
                         [
                             c[0] as f32 * INV_255,
@@ -1053,14 +1091,39 @@ pub mod owned {
                             c[3] as f32 * INV_255,
                         ]
                     });
-                    for (k, out) in dst.uv123.iter_mut().enumerate() {
-                        *out = sources[k + 1]
-                            .and_then(|source| uvs[source].get(i).copied())
-                            .unwrap_or([0.0; 4]);
-                    }
                 }
             }
-            vertex_bytes[cuv_end..total].fill(0);
+
+            // Optional Sections 4..6: UV1..UV3 (16 B/vert each, only written when non-empty;
+            // absent channels alias the nearest lower channel offset in `sections`).
+            let mut cursor = color_end;
+            for (ch, (present, off)) in [
+                (has_uv1, sections.uv1_offset as usize),
+                (has_uv2, sections.uv2_offset as usize),
+                (has_uv3, sections.uv3_offset as usize),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !present {
+                    continue;
+                }
+                if off > cursor {
+                    vertex_bytes[cursor..off].fill(0);
+                }
+                let src = uvs[ch + 1];
+                let copy_n = src.len().min(n);
+                let copy_end = off + copy_n * size_of::<super::Uv0Vertex>();
+                let sec_end = off + n * size_of::<super::Uv0Vertex>();
+                vertex_bytes[off..copy_end].copy_from_slice(bytemuck::cast_slice(&src[..copy_n]));
+                if copy_end < sec_end {
+                    vertex_bytes[copy_end..sec_end].fill(0);
+                }
+                cursor = sec_end;
+            }
+            if cursor < total {
+                vertex_bytes[cursor..total].fill(0);
+            }
         }
 
         let extra_vertices = if uvs[4..].iter().all(|u| u.is_empty()) {
@@ -1078,14 +1141,24 @@ pub mod owned {
         };
 
         let ic = index_count.min(indices.len());
-        let mut out_indices = take_prepacked_index_buf(ic);
-        out_indices.extend_from_slice(bytemuck::cast_slice::<i32, u32>(&indices[..ic]));
+        let use_u16 = n <= u16::MAX as usize;
+        let (out_indices, out_indices_u16) = if use_u16 {
+            let mut idx16 = take_prepacked_index16_buf(ic);
+            idx16.extend(indices[..ic].iter().map(|&idx| idx as u16));
+            (Vec::new(), idx16)
+        } else {
+            let mut idx32 = take_prepacked_index_buf(ic);
+            idx32.extend_from_slice(bytemuck::cast_slice::<i32, u32>(&indices[..ic]));
+            (idx32, Vec::new())
+        };
 
         PrepackedMesh {
             vertex_bytes,
             sections,
             extra_vertices,
             indices: out_indices,
+            indices_u16: out_indices_u16,
+            index_is_u16: use_u16,
             index_count: ic as u32,
             all_positions_zero,
         }
@@ -1172,36 +1245,113 @@ pub struct NormalTangentVertex {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct ColorUv123Vertex {
+pub struct ColorVertex {
     pub color: [f32; 4],
-    pub uv123: [[f32; 4]; 3],
 }
 
-/// Byte offsets of the 4 SoA attribute sections inside one mesh vertex buffer.
+/// Sentinel offset in [`VertexSections::nt_offset`] indicating that the mesh omitted its
+/// `NormalTangentVertex` section and uses the renderer's shared default normal/tangent buffer.
+pub const VERTEX_SECTION_ABSENT: u64 = u64::MAX;
+
+/// Byte offsets of the split SoA attribute sections inside one mesh vertex buffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VertexSections {
     pub vertices: u32,
     pub uv0_offset: u64,
+    /// Byte offset of `NormalTangentVertex`, or [`VERTEX_SECTION_ABSENT`] when omitted.
     pub nt_offset: u64,
-    pub cuv_offset: u64,
+    pub color_offset: u64,
+    /// Byte offsets of UV1..UV3 (`Uv0Vertex`, 16 B/vert). Absent channels alias the nearest lower
+    /// present UV channel offset (`uv0_offset` when none above UV0 are present).
+    pub uv1_offset: u64,
+    pub uv2_offset: u64,
+    pub uv3_offset: u64,
     pub total_bytes: u64,
 }
 
 impl VertexSections {
+    /// Full non-aliased layout with all 7 base sections present (`pos`, `uv0`, `nt`, `color`,
+    /// `uv1`, `uv2`, `uv3`), used by standard meshes, `MeshBuffers`, and dynamic sprite batches.
     pub fn of(vertices: u32) -> Self {
         let n = u64::from(vertices);
         let uv0_offset = (n * size_of::<PositionVertex>() as u64).next_multiple_of(16);
         let nt_offset = (uv0_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
-        let cuv_offset =
+        let color_offset =
             (nt_offset + n * size_of::<NormalTangentVertex>() as u64).next_multiple_of(16);
-        let total_bytes = (cuv_offset + n * size_of::<ColorUv123Vertex>() as u64).max(16);
+        let uv1_offset = (color_offset + n * size_of::<ColorVertex>() as u64).next_multiple_of(16);
+        let uv2_offset = (uv1_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+        let uv3_offset = (uv2_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+        let total_bytes = (uv3_offset + n * size_of::<Uv0Vertex>() as u64).max(16);
         Self {
             vertices,
             uv0_offset,
             nt_offset,
-            cuv_offset,
+            color_offset,
+            uv1_offset,
+            uv2_offset,
+            uv3_offset,
             total_bytes,
         }
+    }
+
+    /// Compact layout omitting absent `NormalTangent` and aliasing absent `UV1..UV3` channels to
+    /// the nearest lower present UV channel, cutting per-frame upload bandwidth for dynamic meshes.
+    pub fn compact(
+        vertices: u32,
+        has_nt: bool,
+        has_uv1: bool,
+        has_uv2: bool,
+        has_uv3: bool,
+    ) -> Self {
+        let n = u64::from(vertices);
+        let uv0_offset = (n * size_of::<PositionVertex>() as u64).next_multiple_of(16);
+        let mut cursor = (uv0_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+        let nt_offset = if has_nt {
+            let off = cursor;
+            cursor = (off + n * size_of::<NormalTangentVertex>() as u64).next_multiple_of(16);
+            off
+        } else {
+            VERTEX_SECTION_ABSENT
+        };
+        let color_offset = cursor;
+        cursor = (color_offset + n * size_of::<ColorVertex>() as u64).next_multiple_of(16);
+        let uv1_offset = if has_uv1 {
+            let off = cursor;
+            cursor = (off + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+            off
+        } else {
+            uv0_offset
+        };
+        let uv2_offset = if has_uv2 {
+            let off = cursor;
+            cursor = (off + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+            off
+        } else {
+            uv1_offset
+        };
+        let uv3_offset = if has_uv3 {
+            let off = cursor;
+            cursor = (off + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+            off
+        } else {
+            uv2_offset
+        };
+        let total_bytes = cursor.max(16);
+        Self {
+            vertices,
+            uv0_offset,
+            nt_offset,
+            color_offset,
+            uv1_offset,
+            uv2_offset,
+            uv3_offset,
+            total_bytes,
+        }
+    }
+
+    #[inline]
+    pub const fn has_nt(&self) -> bool {
+        self.nt_offset != VERTEX_SECTION_ABSENT
     }
 }
 
@@ -1895,13 +2045,15 @@ mod tests {
             3,
         );
         let expected_bytes = first.vertex_bytes.clone();
-        let expected_indices = first.indices.clone();
+        let expected_indices = first.indices_u16.clone();
+        assert!(first.index_is_u16);
+        assert_eq!(expected_indices, vec![0u16, 1, 2]);
 
         // Poison the entire buffer with 0xAA before recycling to prove `pack_particle_mesh_soa`
         // overwrites every byte including inter-section alignment padding (no stale garbage).
         let mut dirty = first;
         dirty.vertex_bytes.fill(0xAA);
-        dirty.indices.fill(0xDEAD_BEEF);
+        dirty.indices_u16.fill(0xBEEF);
         owned::recycle_prepacked_mesh(dirty);
 
         let second = owned::pack_particle_mesh_soa(
@@ -1916,7 +2068,7 @@ mod tests {
             3,
         );
         assert_eq!(second.vertex_bytes, expected_bytes);
-        assert_eq!(second.indices, expected_indices);
+        assert_eq!(second.indices_u16, expected_indices);
         assert!(!second.all_positions_zero);
         owned::recycle_prepacked_mesh(second);
 
@@ -1925,6 +2077,34 @@ mod tests {
         assert!(empty.vertex_bytes.iter().all(|&b| b == 0));
         assert!(empty.all_positions_zero);
         owned::recycle_prepacked_mesh(empty);
+
+        // Control: > u16::MAX vertices falls back to 32-bit indices (`index_is_u16 == false`),
+        // and omitting normals/tangents + UV1..3 shrinks vertex_bytes well below full 120 B/vert.
+        let big_n = (u16::MAX as usize) + 2;
+        let big_pos = vec![[1.0_f32, 0.0, 0.0]; big_n];
+        let big_uv0 = vec![[0.5_f32, 0.25, 0.0, 0.0]; big_n];
+        let big_col = vec![[255u8, 255, 255, 255]; big_n];
+        let big_idx = [0i32, (big_n - 1) as i32, 1];
+        let big = owned::pack_particle_mesh_soa(
+            &big_pos,
+            &[],
+            &[],
+            &big_col,
+            [
+                &big_uv0, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv,
+            ],
+            &big_idx,
+            3,
+        );
+        assert!(!big.index_is_u16);
+        assert!(big.indices_u16.is_empty());
+        assert_eq!(big.indices, vec![0u32, (big_n - 1) as u32, 1]);
+        assert!(!big.sections.has_nt());
+        assert_eq!(big.sections.uv1_offset, big.sections.uv0_offset);
+        assert_eq!(big.sections.uv2_offset, big.sections.uv0_offset);
+        assert_eq!(big.sections.uv3_offset, big.sections.uv0_offset);
+        assert!(big.sections.total_bytes < VertexSections::of(big_n as u32).total_bytes / 2);
+        owned::recycle_prepacked_mesh(big);
     }
 }
 
@@ -2138,7 +2318,9 @@ mod upload_mesh_packet_tests {
             assert_eq!(uploaded.len(), 1);
             assert_eq!(uploaded[0].0, 77);
             assert_eq!(uploaded[0].1.sections.vertices, 4);
-            assert_eq!(uploaded[0].1.indices.len(), 6);
+            assert!(uploaded[0].1.index_is_u16);
+            assert_eq!(uploaded[0].1.indices_u16.len(), 6);
+            assert_eq!(uploaded[0].1.index_count, 6);
             assert!(!uploaded[0].1.all_positions_zero);
             assert!(prepacked_backend.meshes.lock().unwrap().is_empty());
         }

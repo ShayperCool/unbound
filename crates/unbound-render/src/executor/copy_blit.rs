@@ -919,11 +919,13 @@ impl UnityRenderer {
             && (!filled || resources::filled_depth_copy(copy.texture().format()))
         {
             let dirty = t.depth_copy_dirty;
-            self.batch
-                .depth_reads
-                .entry(handle)
-                .and_modify(|needed| *needed |= dirty)
-                .or_insert(dirty);
+            if dirty || t.native_depth.is_some() {
+                self.batch
+                    .depth_reads
+                    .entry(handle)
+                    .and_modify(|needed| *needed |= dirty)
+                    .or_insert(dirty);
+            }
             return false;
         }
         let Some(depth_format) = t.depth_format() else {

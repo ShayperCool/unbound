@@ -60,9 +60,9 @@ fn component(format: u32, offset: u32) -> String {
 }
 
 const POS_WORDS: u32 = (size_of::<super::resources::PositionVertex>() / 4) as u32;
-const UV0_WORDS: u32 = (size_of::<super::resources::Uv0Vertex>() / 4) as u32;
+const UV_WORDS: u32 = (size_of::<super::resources::Uv0Vertex>() / 4) as u32;
 const NT_WORDS: u32 = (size_of::<super::resources::NormalTangentVertex>() / 4) as u32;
-const CUV_WORDS: u32 = (size_of::<super::resources::ColorUv123Vertex>() / 4) as u32;
+const COLOR_WORDS: u32 = (size_of::<super::resources::ColorVertex>() / 4) as u32;
 const EXTRA_WORDS: u32 = (size_of::<super::resources::ExtraVertex>() / 4) as u32;
 
 const HEADER: &str = "@group(0) @binding(0) var<storage, read> src: array<u32>;\n@group(0) @binding(1) var<storage, read_write> dst: array<u32>;\n";
@@ -77,7 +77,13 @@ fn vertex_shader(
     let stride = m.streams[stream as usize].1;
     let uv0_base = (sections.uv0_offset / 4) as u32;
     let nt_base = (sections.nt_offset / 4) as u32;
-    let cuv_base = (sections.cuv_offset / 4) as u32;
+    let color_base = (sections.color_offset / 4) as u32;
+    let uv_bases = [
+        uv0_base,
+        (sections.uv1_offset / 4) as u32,
+        (sections.uv2_offset / 4) as u32,
+        (sections.uv3_offset / 4) as u32,
+    ];
     let mut code = format!(
         "{HEADER}@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{\nlet v = id.x; if (v >= {}u) {{ return; }}\nlet base = v * {stride}u;\n",
         m.vertices
@@ -109,18 +115,14 @@ fn vertex_shader(
                 0 => targets.push((0, POS_WORDS, 0, 3)),
                 1 => targets.push((nt_base, NT_WORDS, 0, 3)),
                 2 => targets.push((nt_base, NT_WORDS, 3, 4)),
-                3 => targets.push((cuv_base, CUV_WORDS, 0, 4)),
+                3 => targets.push((color_base, COLOR_WORDS, 0, 4)),
                 4..=7 => {
                     for uv in attribute..=7 {
                         if uv > attribute && m.attributes.iter().any(|a| a[0] == uv) {
                             break;
                         }
                         if m.vertex_mask & (1 << uv) != 0 {
-                            if uv == 4 {
-                                targets.push((uv0_base, UV0_WORDS, 0, 4));
-                            } else {
-                                targets.push((cuv_base, CUV_WORDS, 4 + (uv - 5) * 4, 4));
-                            }
+                            targets.push((uv_bases[(uv - 4) as usize], UV_WORDS, 0, 4));
                         }
                     }
                 }
@@ -428,11 +430,13 @@ mod tests {
         validate(&code);
         assert!(code.contains("base + 28u"));
         let uv0_base = sections.uv0_offset / 4;
-        let cuv_base = sections.cuv_offset / 4;
+        let uv1_base = sections.uv1_offset / 4;
+        let uv2_base = sections.uv2_offset / 4;
+        let color_base = sections.color_offset / 4;
         assert!(code.contains(&format!("dst[{uv0_base}u + v * 4u + 0u]")));
-        assert!(code.contains(&format!("dst[{cuv_base}u + v * 16u + 4u]")));
-        assert!(!code.contains(&format!("dst[{cuv_base}u + v * 16u + 8u]")));
-        assert!(!code.contains(&format!("dst[{cuv_base}u + v * 16u + 0u]")));
+        assert!(code.contains(&format!("dst[{uv1_base}u + v * 4u + 0u]")));
+        assert!(!code.contains(&format!("dst[{uv2_base}u + v * 4u + 0u]")));
+        assert!(!code.contains(&format!("dst[{color_base}u + v * 4u + 0u]")));
     }
 
     #[test]

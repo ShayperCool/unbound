@@ -436,6 +436,43 @@ pub(super) fn zero_extra_parts(
     buffer
 }
 
+pub(super) fn default_nt_parts(
+    device: &wgpu::Device,
+    slot: &mut Option<wgpu::Buffer>,
+    size: u64,
+) -> wgpu::Buffer {
+    let elem = size_of::<resources::NormalTangentVertex>() as u64;
+    let size = size.max(elem);
+    if let Some(b) = slot.as_ref()
+        && b.size() >= size
+    {
+        return b.clone();
+    }
+    let count = (size.div_ceil(elem)).next_power_of_two();
+    let alloc_bytes = (count * elem).next_multiple_of(4);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound default normal/tangent vertices"),
+        size: alloc_bytes,
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: true,
+    });
+    if let Ok(mut mapped) = buffer.slice(..).get_mapped_range_mut() {
+        let verts = vec![
+            resources::NormalTangentVertex {
+                normal: [0.0, 0.0, -1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            };
+            count as usize
+        ];
+        mapped
+            .slice(..(count * elem) as usize)
+            .copy_from_slice(bytemuck::cast_slice(&verts));
+    }
+    buffer.unmap();
+    *slot = Some(buffer.clone());
+    buffer
+}
+
 pub(super) fn push_draw_color_uniform_parts(
     uniforms: &mut Vec<DrawUniform>,
     white_draw_uniform: &mut Option<u32>,
@@ -1750,12 +1787,21 @@ impl UnityRenderer {
             let needs_depth_copy_check =
                 entry.is_2d && !slot.comparison && !slot.depth() && !slot.multisampled;
 
-            // Fast path: single `self.resources.textures` lookup for ordinary color textures (no depth
-            // or stencil element, no native depth resolve, no depth-only format, no integer-in-float slot).
+            // Fast path: single `self.resources.textures` lookup for ordinary color textures and
+            // depth-only textures whose float-sampled depth copy already exists and is clean
+            // (`!t.depth_copy_dirty`). When a depth-only texture is later written to,
+            // `t.depth_copy_dirty` becomes `true` and `try_plan_srp_cache_hit` misses once so the
+            // first reader triggers `fill_depth_copy` and clears the dirty flag for all subsequent
+            // readers in the pass.
             if element == handle::Element::Default
                 && let Some(t) = self.resources.textures.get(&base)
                 && t.native_depth.is_none()
-                && !(needs_depth_copy_check && t.format == 5)
+                && (!(needs_depth_copy_check && t.format == 5)
+                    || (!t.depth_copy_dirty
+                        && t.depth_copy.as_ref().is_some_and(|copy| {
+                            !resources::depth_copy_fills_color()
+                                || resources::filled_depth_copy(copy.texture().format())
+                        })))
                 && !(!slot.integer() && resources::is_integer(t.texture.format()))
             {
                 if self.drawn_into_entry(base, t) {

@@ -3383,6 +3383,8 @@ SubShader {
             sections,
             extra_vertices: None,
             indices: mesh.indices.clone(),
+            indices_u16: Vec::new(),
+            index_is_u16: false,
             index_count: mesh.indices.len() as u32,
             all_positions_zero: false,
         }

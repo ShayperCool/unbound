@@ -2405,7 +2405,7 @@ impl UnityRenderer {
                     let avg_gles_drain = p.gles_drain_us as f64 / (1000.0 * n);
                     let avg_plan = (avg_exec - avg_pre - avg_enc - avg_gles_drain).max(0.0);
                     let extra = format!(
-                        "frames={} pre_ms={:.2} plan_ms={:.2} enc_ms={:.2} sub_ms={:.2} poll_ms={:.2} up_ms={:.2} cmds={:.0} draws={:.0} setpass={:.0} passes={:.1} spasses={:.1} sdraws={:.0} flushes={:.1} bg_new={:.1} deforms={:.1} m_up={:.1} t_up={:.1} mat_up={:.1} srp_hit={:.0} srp_miss={:.0}",
+                        "frames={} pre_ms={:.2} plan_ms={:.2} enc_ms={:.2} sub_ms={:.2} poll_ms={:.2} up_ms={:.2} cmds={:.0} draws={:.0} setpass={:.0} passes={:.1} spasses={:.1} sdraws={:.0} flushes={:.1} bg_new={:.1} deforms={:.1} m_up={:.1} (ip={:.1} det={:.1} gr={:.1} sl={:.1} kb={:.0}) t_up={:.1} mat_up={:.1} srp_hit={:.0} srp_miss={:.0}",
                         p.frames,
                         avg_pre,
                         avg_plan,
@@ -2423,6 +2423,11 @@ impl UnityRenderer {
                         p.bg_creates as f64 / n,
                         p.deforms as f64 / n,
                         p.mesh_uploads as f64 / n,
+                        p.mesh_prepacked_in_place as f64 / n,
+                        p.mesh_prepacked_detached as f64 / n,
+                        p.mesh_prepacked_grow as f64 / n,
+                        p.mesh_upload_slow as f64 / n,
+                        (p.mesh_upload_bytes as f64 / 1024.0) / n,
                         p.tex_uploads as f64 / n,
                         p.mat_updates as f64 / n,
                         p.srp_hits as f64 / n,

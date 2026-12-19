@@ -45,7 +45,8 @@ const CACHED_BATCH_IDLE_FRAMES: u64 = 8;
 const POS_BYTES: usize = 12;
 const UV0_BYTES: usize = 16;
 const NT_BYTES: usize = 28;
-const CUV_BYTES: usize = 64;
+const COLOR_BYTES: usize = 16;
+const UV_BYTES: usize = 16;
 
 const DEFAULT_NORMAL: [f32; 3] = [0.0, 0.0, -1.0];
 const DEFAULT_TANGENT: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -58,7 +59,10 @@ pub struct SoaSections {
     pub vertices: u32,
     pub uv0_offset: u64,
     pub nt_offset: u64,
-    pub cuv_offset: u64,
+    pub color_offset: u64,
+    pub uv1_offset: u64,
+    pub uv2_offset: u64,
+    pub uv3_offset: u64,
     pub total_bytes: u64,
 }
 
@@ -68,14 +72,20 @@ impl SoaSections {
         let n = vertices as u64;
         let uv0_offset = (n * POS_BYTES as u64).next_multiple_of(16);
         let nt_offset = (uv0_offset + n * UV0_BYTES as u64).next_multiple_of(16);
-        let cuv_offset = (nt_offset + n * NT_BYTES as u64).next_multiple_of(16);
-        let total = cuv_offset + n * CUV_BYTES as u64;
+        let color_offset = (nt_offset + n * NT_BYTES as u64).next_multiple_of(16);
+        let uv1_offset = (color_offset + n * COLOR_BYTES as u64).next_multiple_of(16);
+        let uv2_offset = (uv1_offset + n * UV_BYTES as u64).next_multiple_of(16);
+        let uv3_offset = (uv2_offset + n * UV_BYTES as u64).next_multiple_of(16);
+        let total = uv3_offset + n * UV_BYTES as u64;
         let total_bytes = if total < 16 { 16 } else { total };
         Self {
             vertices,
             uv0_offset,
             nt_offset,
-            cuv_offset,
+            color_offset,
+            uv1_offset,
+            uv2_offset,
+            uv3_offset,
             total_bytes,
         }
     }
@@ -744,19 +754,31 @@ pub fn pack_sprite_chunk_soa(
     let uv0_end = uv0_start + n * UV0_BYTES;
     let nt_start = sections.nt_offset as usize;
     let nt_end = nt_start + n * NT_BYTES;
-    let cuv_start = sections.cuv_offset as usize;
-    let cuv_end = cuv_start + n * CUV_BYTES;
+    let color_start = sections.color_offset as usize;
+    let color_end = color_start + n * COLOR_BYTES;
+    let uv1_start = sections.uv1_offset as usize;
+    let uv1_end = uv1_start + n * UV_BYTES;
+    let uv2_start = sections.uv2_offset as usize;
+    let uv2_end = uv2_start + n * UV_BYTES;
+    let uv3_start = sections.uv3_offset as usize;
+    let uv3_end = uv3_start + n * UV_BYTES;
     let total = sections.total_bytes as usize;
 
     // Zero any alignment padding gaps between sections.
     vertex_bytes[pos_end..uv0_start].fill(0);
     vertex_bytes[uv0_end..nt_start].fill(0);
-    vertex_bytes[nt_end..cuv_start].fill(0);
-    vertex_bytes[cuv_end..total].fill(0);
+    vertex_bytes[nt_end..color_start].fill(0);
+    vertex_bytes[color_end..uv1_start].fill(0);
+    vertex_bytes[uv1_end..uv2_start].fill(0);
+    vertex_bytes[uv2_end..uv3_start].fill(0);
+    vertex_bytes[uv3_end..total].fill(0);
 
     let (pos_sec, rest) = vertex_bytes.split_at_mut(uv0_start);
     let (uv0_sec, rest) = rest.split_at_mut(nt_start - uv0_start);
-    let (nt_sec, cuv_sec) = rest.split_at_mut(cuv_start - nt_start);
+    let (nt_sec, rest) = rest.split_at_mut(color_start - nt_start);
+    let (color_sec, rest) = rest.split_at_mut(uv1_start - color_start);
+    let (uv1_sec, rest) = rest.split_at_mut(uv2_start - uv1_start);
+    let (uv2_sec, uv3_sec) = rest.split_at_mut(uv3_start - uv2_start);
 
     indices_out.clear();
     indices_out.reserve(total_indices as usize);
@@ -898,14 +920,12 @@ pub fn pack_sprite_chunk_soa(
                     let u0 = if has_uv0 { mesh.uv0[i] } else { ZERO_UV };
                     (u0, u0, u0)
                 };
-                let c_off = (base_v + i) * CUV_BYTES;
-                write_f32s(
-                    &mut cuv_sec[c_off..c_off + CUV_BYTES],
-                    [
-                        c[0], c[1], c[2], c[3], u1[0], u1[1], u1[2], u1[3], u2[0], u2[1], u2[2],
-                        u2[3], u3[0], u3[1], u3[2], u3[3],
-                    ],
-                );
+                let c_off = (base_v + i) * COLOR_BYTES;
+                write_f32s(&mut color_sec[c_off..c_off + COLOR_BYTES], c);
+                let u_off = (base_v + i) * UV_BYTES;
+                write_f32s(&mut uv1_sec[u_off..u_off + UV_BYTES], u1);
+                write_f32s(&mut uv2_sec[u_off..u_off + UV_BYTES], u2);
+                write_f32s(&mut uv3_sec[u_off..u_off + UV_BYTES], u3);
             }
 
             let base_u32 = base_v as u32;
@@ -1027,14 +1047,12 @@ pub fn pack_sprite_chunk_soa(
             } else {
                 (u0, u0, u0)
             };
-            let c_off = dst_v * CUV_BYTES;
-            write_f32s(
-                &mut cuv_sec[c_off..c_off + CUV_BYTES],
-                [
-                    c[0], c[1], c[2], c[3], u1[0], u1[1], u1[2], u1[3], u2[0], u2[1], u2[2], u2[3],
-                    u3[0], u3[1], u3[2], u3[3],
-                ],
-            );
+            let c_off = dst_v * COLOR_BYTES;
+            write_f32s(&mut color_sec[c_off..c_off + COLOR_BYTES], c);
+            let u_off = dst_v * UV_BYTES;
+            write_f32s(&mut uv1_sec[u_off..u_off + UV_BYTES], u1);
+            write_f32s(&mut uv2_sec[u_off..u_off + UV_BYTES], u2);
+            write_f32s(&mut uv3_sec[u_off..u_off + UV_BYTES], u3);
         }
 
         let base_u32 = base_v as u32;
@@ -1307,16 +1325,16 @@ mod tests {
 
         // Sprite 0 baked color: [128/255, 0, 1.0, 0.0]
         let sec = SoaSections::of(8);
-        let c0 = sec.cuv_offset as usize;
+        let c0 = sec.color_offset as usize;
         assert!((read_f32(vb, c0) - 128.0 / 255.0).abs() < 1e-6);
         assert_eq!(read_f32(vb, c0 + 4), 0.0);
         assert_eq!(read_f32(vb, c0 + 8), 1.0);
         assert_eq!(read_f32(vb, c0 + 12), 0.0);
         // UV1 aliases UV0
-        assert_eq!(read_f32(vb, c0 + 16), 0.0);
+        assert_eq!(read_f32(vb, sec.uv1_offset as usize), 0.0);
 
         // Sprite 1 vertex 4 color: mesh [0.5, 1, 1, 1] * quantized([1, 0.502, NaN, 0.3])
-        let c4 = sec.cuv_offset as usize + 4 * CUV_BYTES;
+        let c4 = sec.color_offset as usize + 4 * COLOR_BYTES;
         assert!((read_f32(vb, c4) - 0.5).abs() < 1e-6);
         assert!((read_f32(vb, c4 + 4) - 128.0 / 255.0).abs() < 1e-6);
         assert_eq!(read_f32(vb, c4 + 8), 0.0);

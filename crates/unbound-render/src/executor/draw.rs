@@ -420,7 +420,12 @@ impl UnityRenderer {
         shape: DrawShape,
     ) -> Option<resources::SubMesh> {
         let mut sub = if let Some((first_index, index_count, base_vertex)) = index_range {
-            let max_indices = (mesh.index.size() / 4) as u32;
+            let idx_stride = if mesh.index_format == wgpu::IndexFormat::Uint16 {
+                2
+            } else {
+                4
+            };
+            let max_indices = (mesh.index.size() / idx_stride) as u32;
             let clamped_start = first_index.min(max_indices);
             let clamped_count = index_count.min(max_indices.saturating_sub(clamped_start));
             if clamped_count == 0 {
@@ -517,6 +522,7 @@ impl UnityRenderer {
         let global_buffers_revision = self.shader_state.global_buffers_revision;
         let target_generation = self.targets.target_generation;
 
+        let effective_index16 = shape.index16 || mesh.index_format == wgpu::IndexFormat::Uint16;
         let Some(mat) = self.resources.materials.get_mut(&draw.material) else {
             return SimpleSrpResult::Miss;
         };
@@ -546,7 +552,7 @@ impl UnityRenderer {
                     || texture_overrides_match(overrides, true, &cached.texture_overrides))
                 && (has_texture_override || cached.texture_overrides.is_empty())
                 && cached.topology == sub.topology
-                && cached.index16 == shape.index16
+                && cached.index16 == effective_index16
                 && cached.winding_flip == winding_flip)
             {
                 continue;
@@ -649,6 +655,20 @@ impl UnityRenderer {
         let vertex = mesh.vertex.clone();
         let vertex_sections = mesh.sections;
         let index = mesh.index.clone();
+        let mesh_index_format = mesh.index_format;
+        let default_nt = if (cached.vertex_stream_mask & resources::VERTEX_STREAM_NT != 0)
+            && !vertex_sections.has_nt()
+        {
+            let nt_size = u64::from(vertex_sections.vertices)
+                * size_of::<resources::NormalTangentVertex>() as u64;
+            Some(default_nt_parts(
+                &self.gpu.device,
+                &mut self.resources.default_nt,
+                nt_size,
+            ))
+        } else {
+            None
+        };
         let extra_size =
             u64::from(vertex_sections.vertices) * size_of::<resources::ExtraVertex>() as u64;
         let extra = if cached.extra_vertex_inputs {
@@ -958,9 +978,10 @@ impl UnityRenderer {
             vertex,
             vertex_sections,
             vertex_stream_mask: cached.vertex_stream_mask,
+            default_nt,
             extra,
             index,
-            index_format: wgpu::IndexFormat::Uint32,
+            index_format: mesh_index_format,
             range,
             base_vertex: sub.base_vertex,
             offset,
@@ -1138,7 +1159,12 @@ impl UnityRenderer {
             return None;
         };
         let mut sub = if let Some((first_index, index_count, base_vertex)) = index_range {
-            let max_indices = (mesh.index.size() / 4) as u32;
+            let idx_stride = if mesh.index_format == wgpu::IndexFormat::Uint16 {
+                2
+            } else {
+                4
+            };
+            let max_indices = (mesh.index.size() / idx_stride) as u32;
             let clamped_start = first_index.min(max_indices);
             let clamped_count = index_count.min(max_indices.saturating_sub(clamped_start));
             if clamped_count == 0 {
@@ -1181,12 +1207,14 @@ impl UnityRenderer {
         if shape.count > 0 {
             sub.count = sub.count.min(shape.count);
         }
-        let (vertex, vertex_sections, index, all_positions_zero) = (
+        let (vertex, vertex_sections, index, mesh_index_format, all_positions_zero) = (
             mesh.vertex.clone(),
             mesh.sections,
             mesh.index.clone(),
+            mesh.index_format,
             mesh.all_positions_zero,
         );
+        let effective_index16 = shape.index16 || mesh_index_format == wgpu::IndexFormat::Uint16;
         let has_mesh_extra = mesh.extra.is_some();
         let extra_size =
             u64::from(vertex_sections.vertices) * size_of::<resources::ExtraVertex>() as u64;
@@ -1601,7 +1629,7 @@ impl UnityRenderer {
                         PipelineKey {
                             state,
                             topology: sub.topology,
-                            strip_index: strip_index(sub.topology, shape.index16),
+                            strip_index: strip_index(sub.topology, effective_index16),
                             format: target.format,
                             depth: target.depth_format,
                             samples: target.samples,
@@ -1977,6 +2005,16 @@ impl UnityRenderer {
                         }
                     }
                 }
+            };
+            let vertex_stream_mask = self.shaders.compiled.vertex_stream_mask(id);
+            let default_nt = if (vertex_stream_mask & resources::VERTEX_STREAM_NT != 0)
+                && !vertex_sections.has_nt()
+            {
+                let nt_size = u64::from(vertex_sections.vertices)
+                    * size_of::<resources::NormalTangentVertex>() as u64;
+                Some(self.default_nt(nt_size))
+            } else {
+                None
             };
             let extra = if self.shaders.compiled.program(id).extra_vertex_inputs {
                 Some(if has_mesh_extra {
@@ -2685,7 +2723,7 @@ impl UnityRenderer {
                     texture_override_hash: tex_override_hash,
                     texture_overrides,
                     topology: sub.topology,
-                    index16: shape.index16,
+                    index16: effective_index16,
                     winding_flip,
                     resolved: resolved.clone(),
                     id,
@@ -2783,10 +2821,11 @@ impl UnityRenderer {
                 },
                 vertex: vertex.clone(),
                 vertex_sections,
-                vertex_stream_mask: self.shaders.compiled.vertex_stream_mask(id),
+                vertex_stream_mask,
+                default_nt,
                 extra,
                 index: index.clone(),
-                index_format: wgpu::IndexFormat::Uint32,
+                index_format: mesh_index_format,
                 range,
                 base_vertex: sub.base_vertex,
                 offset: if draw.tint == commands::DrawTint::Vertices
