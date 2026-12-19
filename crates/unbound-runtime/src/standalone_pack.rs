@@ -22,7 +22,12 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
 };
 use unbound_assets::Importer as _;
 use unbound_bundle::utex::{UtexFormat, UtexImage};
@@ -936,6 +941,13 @@ struct AudioPrefetchState {
     generations: HashMap<u64, u64>,
 }
 
+/// Decoded texture entry held temporarily during startup/scene prefetch until consumed by
+/// `import_texture` (at which point it is removed and moved straight to the GPU backend).
+type PrefetchedTexture = (u32, u32, ImportedTextureInfo, owned::Texture);
+
+/// Upper bound on total decoded texture bytes held in `StandalonePack`'s startup prefetch cache.
+const STARTUP_PREFETCH_MAX_BYTES: usize = 192 * 1024 * 1024;
+
 /// Runtime standalone asset pack loaded from `<Data>/` by `unbound-player`.
 pub struct StandalonePack {
     pub data_dir: PathBuf,
@@ -950,6 +962,9 @@ pub struct StandalonePack {
     texture_dimensions: Mutex<HashMap<String, (u32, u32)>>,
     audio_guids_by_handle: Mutex<HashMap<u64, String>>,
     audio_prefetch_state: Arc<Mutex<AudioPrefetchState>>,
+    prefetched_textures: Mutex<HashMap<String, PrefetchedTexture>>,
+    prefetch_bytes: AtomicUsize,
+    prefetch_cancel: AtomicBool,
 }
 
 impl StandalonePack {
@@ -1006,7 +1021,155 @@ impl StandalonePack {
             texture_dimensions: Mutex::new(HashMap::new()),
             audio_guids_by_handle: Mutex::new(HashMap::new()),
             audio_prefetch_state: Arc::new(Mutex::new(AudioPrefetchState::default())),
+            prefetched_textures: Mutex::new(HashMap::new()),
+            prefetch_bytes: AtomicUsize::new(0),
+            prefetch_cancel: AtomicBool::new(false),
         })
+    }
+
+    /// Starts asynchronous background I/O + parallel `.utex` decoding for packed assets so disk
+    /// reads and LZ4 decompression overlap with GPU device init, CoreCLR startup, and domain load.
+    ///
+    /// Uses a single sequential disk reader feeding a bounded pool of CPU decode workers so
+    /// spinning HDDs avoid seek thrashing while CPU cores decode textures in parallel.
+    pub fn start_startup_prefetch(self: &Arc<Self>) {
+        self.prefetch_cancel.store(false, Ordering::Release);
+        let pack = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("unbound-pack-prefetch".into())
+            .spawn(move || {
+                pack.run_startup_prefetch_worker();
+            });
+    }
+
+    /// Cancels any in-flight startup prefetch and drops unconsumed decoded textures so zero
+    /// prefetch memory is retained into steady-state gameplay.
+    pub fn clear_startup_prefetch(&self) {
+        self.prefetch_cancel.store(true, Ordering::Release);
+        if let Ok(mut map) = self.prefetched_textures.lock() {
+            map.clear();
+            map.shrink_to_fit();
+        }
+        self.prefetch_bytes.store(0, Ordering::Release);
+    }
+
+    fn run_startup_prefetch_worker(self: &Arc<Self>) {
+        // 1. Warm the first scene file into the OS page cache first.
+        if let Some(scene) = self.index.scenes.first() {
+            let scene_file = self.data_dir.join(&scene.pack_path);
+            let _ = fs::read(&scene_file);
+        }
+        if self.prefetch_cancel.load(Ordering::Acquire) {
+            return;
+        }
+
+        // Collect texture asset indices + non-texture small binary assets (.umesh/.udoc) to warm.
+        let mut tex_indices: Vec<usize> = Vec::new();
+        let mut warm_paths: Vec<PathBuf> = Vec::new();
+        for (i, a) in self.index.assets.iter().enumerate() {
+            if a.kind == "texture" && a.pack_path.ends_with(".utex") {
+                tex_indices.push(i);
+            } else if a.pack_path.ends_with(".udoc") || a.pack_path.ends_with(".umesh") {
+                warm_paths.push(self.data_dir.join(&a.pack_path));
+            }
+        }
+
+        // 2. Warm .udoc/.umesh files into OS page cache sequentially (small, fast, zero RSS).
+        for path in warm_paths {
+            if self.prefetch_cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = fs::read(&path);
+        }
+
+        if tex_indices.is_empty() || self.prefetch_cancel.load(Ordering::Acquire) {
+            return;
+        }
+
+        // 3. Single sequential reader -> bounded channel -> parallel CPU LZ4 decode workers.
+        let worker_count = thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2)
+            .min(tex_indices.len());
+        let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(16);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(worker_count);
+        for wi in 0..worker_count {
+            let rx_clone = Arc::clone(&shared_rx);
+            let pack_clone = Arc::clone(self);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("unbound-utex-dec-{wi}"))
+                .spawn(move || {
+                    loop {
+                        let item = {
+                            let Ok(guard) = rx_clone.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        let Ok((asset_idx, bytes)) = item else {
+                            break;
+                        };
+                        if pack_clone.prefetch_cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if !unbound_bundle::utex::is_utex(&bytes) {
+                            continue;
+                        }
+                        let Ok(utex) = unbound_bundle::utex::decode(&bytes) else {
+                            continue;
+                        };
+                        let asset = &pack_clone.index.assets[asset_idx];
+                        let (width, height, info, owned_tex) =
+                            build_owned_texture_from_utex(&utex, asset.texture.as_ref());
+                        let tex_bytes = owned_tex.data.len();
+                        let prev = pack_clone
+                            .prefetch_bytes
+                            .fetch_add(tex_bytes, Ordering::AcqRel);
+                        if prev.saturating_add(tex_bytes) > STARTUP_PREFETCH_MAX_BYTES
+                            || pack_clone.prefetch_cancel.load(Ordering::Acquire)
+                        {
+                            pack_clone
+                                .prefetch_bytes
+                                .fetch_sub(tex_bytes, Ordering::AcqRel);
+                            continue;
+                        }
+                        let key = asset.guid.to_ascii_lowercase();
+                        if let Ok(mut map) = pack_clone.prefetched_textures.lock() {
+                            if pack_clone.prefetch_cancel.load(Ordering::Acquire) {
+                                pack_clone
+                                    .prefetch_bytes
+                                    .fetch_sub(tex_bytes, Ordering::AcqRel);
+                            } else if map.insert(key, (width, height, info, owned_tex)).is_some() {
+                                pack_clone
+                                    .prefetch_bytes
+                                    .fetch_sub(tex_bytes, Ordering::AcqRel);
+                            }
+                        }
+                    }
+                })
+            {
+                workers.push(h);
+            }
+        }
+
+        for idx in tex_indices {
+            if self.prefetch_cancel.load(Ordering::Acquire)
+                || self.prefetch_bytes.load(Ordering::Acquire) >= STARTUP_PREFETCH_MAX_BYTES
+            {
+                break;
+            }
+            let file = self.data_dir.join(&self.index.assets[idx].pack_path);
+            if let Ok(bytes) = fs::read(&file)
+                && tx.send((idx, bytes)).is_err()
+            {
+                break;
+            }
+        }
+        drop(tx);
+        for w in workers {
+            let _ = w.join();
+        }
     }
 
     pub fn unity_version(&self) -> unbound_compat::UnityVersion {
@@ -1188,6 +1351,24 @@ impl StandalonePack {
         backend: &dyn RenderBackend,
     ) -> Result<ImportedTextureInfo> {
         let lower = guid.to_ascii_lowercase();
+        let prefetched = self
+            .prefetched_textures
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&lower));
+        if let Some((width, height, info, owned_tex)) = prefetched {
+            let len = owned_tex.data.len();
+            let _ = self
+                .prefetch_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(len))
+                });
+            if let Ok(mut dims) = self.texture_dimensions.lock() {
+                dims.insert(lower, (width, height));
+            }
+            backend.upload_texture(handle, owned_tex);
+            return Ok(info);
+        }
         let asset = self
             .asset_by_guid(&lower)
             .with_context(|| format!("standalone pack: no texture asset {guid}"))?;
@@ -1572,6 +1753,10 @@ impl StandalonePack {
             "sprite-atlases-index" => Some(Ok(r#"{"atlases":[]}"#.to_string())),
             "asset-refresh" => Some(Ok(r#"{"assets":[]}"#.to_string())),
             "startup-new-metas" => Some(Ok("[]".to_string())),
+            "scene-prefetch" => Some(Ok(
+                r#"{"generation":0,"guids":[],"warmPrefabs":0}"#.to_string()
+            )),
+            "assets-prefetch" => Some(Ok(r#"{"generation":0}"#.to_string())),
             _ => None,
         }
     }
@@ -2195,6 +2380,7 @@ type ShutdownFn = unsafe extern "system" fn();
 /// A running self-contained desktop standalone player session (`unbound-player`).
 pub struct StandaloneGame {
     _runtime: ManagedRuntime,
+    pack: Arc<StandalonePack>,
     frame: FrameFn,
     shutdown: ShutdownFn,
     _api: Box<native_api::NativeApi>,
@@ -2221,7 +2407,7 @@ impl StandaloneGame {
             "Unbound.PlayerHost",
         )?;
 
-        state::initialize_standalone(pack, backend)?;
+        state::initialize_standalone(Arc::clone(&pack), backend)?;
 
         let (start, frame, shutdown) = unsafe {
             (
@@ -2247,6 +2433,7 @@ impl StandaloneGame {
         }
         Ok(Self {
             _runtime: runtime,
+            pack,
             frame,
             shutdown,
             _api: api,
@@ -2260,6 +2447,9 @@ impl StandaloneGame {
     pub fn frame(&mut self, input: &FrameInput) -> bool {
         let frame = self.frames;
         self.frames += 1;
+        if frame == 2 {
+            self.pack.clear_startup_prefetch();
+        }
         let mut adjusted = *input;
         if let Some(delta) = self.fixed_delta {
             if frame > 0 {
@@ -2278,6 +2468,7 @@ impl StandaloneGame {
     }
 
     pub fn shutdown(&mut self) {
+        self.pack.clear_startup_prefetch();
         if !self.stopped {
             self.stopped = true;
             unsafe { (self.shutdown)() };
@@ -2850,6 +3041,84 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(next_gen, prev_gen.wrapping_add(1));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_prefetch_decodes_utex_consumes_on_import_and_clears_unused() {
+        use unbound_bundle::utex::UtexFormat;
+
+        let dir =
+            std::env::temp_dir().join(format!("unbound-sp-prefetch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+
+        let make_utex = |r: u8| -> Vec<u8> {
+            let pixels = vec![r, 128, 64, 255].repeat(4);
+            unbound_bundle::utex::encode(UtexFormat::Rgba8, true, 2, 2, &pixels).unwrap()
+        };
+        fs::write(dir.join("assets/a.utex"), make_utex(10)).unwrap();
+        fs::write(dir.join("assets/b.utex"), make_utex(20)).unwrap();
+
+        let idx = DesktopPackIndex {
+            format_version: 2,
+            unity_version: "6000.0.71f1".into(),
+            scenes: Vec::new(),
+            assets: vec![
+                DesktopPackedAsset {
+                    guid: "11111111111111111111111111111111".into(),
+                    unity_path: "Assets/a.png".into(),
+                    pack_path: "assets/a.utex".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: Some("a".into()),
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+                DesktopPackedAsset {
+                    guid: "22222222222222222222222222222222".into(),
+                    unity_path: "Assets/b.png".into(),
+                    pack_path: "assets/b.utex".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: Some("b".into()),
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+            ],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: DesktopAudioSettings::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+
+        let pack = Arc::new(StandalonePack::open(&dir, None).unwrap());
+        pack.run_startup_prefetch_worker();
+        assert_eq!(pack.prefetched_textures.lock().unwrap().len(), 2);
+
+        let backend = crate::render_protocol::NullBackend;
+        let info = pack
+            .import_texture(1, "11111111111111111111111111111111", &backend)
+            .expect("import prefetched texture");
+        assert_eq!((info.width, info.height), (2, 2));
+        // Consumed texture is removed immediately; only unused `b` remains until cleared.
+        assert_eq!(pack.prefetched_textures.lock().unwrap().len(), 1);
+
+        pack.clear_startup_prefetch();
+        assert!(pack.prefetched_textures.lock().unwrap().is_empty());
+        assert_eq!(pack.prefetch_bytes.load(Ordering::Acquire), 0);
+
+        // Control: importing `b` after clear falls back cleanly to reading from disk.
+        let info_b = pack
+            .import_texture(2, "22222222222222222222222222222222", &backend)
+            .expect("import texture after clear");
+        assert_eq!((info_b.width, info_b.height), (2, 2));
         let _ = fs::remove_dir_all(&dir);
     }
 }

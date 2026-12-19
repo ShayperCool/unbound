@@ -507,17 +507,37 @@ fn run() -> Result<i32> {
 
     // Open precompiled shaders (`<Data>/shaders.ushader`) lazily: only the compact metadata TOC
     // stays resident in RAM; individual variant WGSL payloads are decompressed on demand.
+    let stage_prof = std::env::var_os("UNBOUND_STAGE_PROFILE").is_some();
     let shader_bundle_path = data_dir.join("shaders.ushader");
     let (precompiled_index, resolver) = if shader_bundle_path.is_file() {
+        let t_bundle = Instant::now();
         let (index, shader_index) =
             PrecompiledShaderIndex::open_file(&shader_bundle_path, selection_rules)
                 .with_context(|| format!("opening {}", shader_bundle_path.display()))?;
+        if stage_prof {
+            tracing::info!(
+                "[UNBOUND_STAGE] phase=shader_bundle_load dur_ms={:.2} variants={} computes={}",
+                t_bundle.elapsed().as_secs_f64() * 1000.0,
+                index.len(),
+                index.compute_len(),
+            );
+        }
         (Some(Arc::new(index)), Some(Resolver::new(shader_index)))
     } else {
         (None, None)
     };
 
+    let t_pack_start = Instant::now();
     let pack = Arc::new(StandalonePack::open(&data_dir, precompiled_index.clone())?);
+    if !cli.nographics {
+        pack.start_startup_prefetch();
+    }
+    if stage_prof {
+        tracing::info!(
+            "[UNBOUND_STAGE] phase=pack_open dur_ms={:.2}",
+            t_pack_start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 
     // 1. Headless no-graphics path (`-nographics`).
     if cli.nographics {
@@ -612,7 +632,14 @@ fn run() -> Result<i32> {
     unbound_app::initialize_keyboard();
     unbound_app::initialize_ime();
 
+    let t_game_start = Instant::now();
     let game = StandaloneGame::start(pack, &boot_cfg, render_backend, cli.fixed_fps)?;
+    if stage_prof {
+        tracing::info!(
+            "[UNBOUND_STAGE] phase=standalone_game_start dur_ms={:.2}",
+            t_game_start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     tracing::info!(
         "standalone player ready in {:.1}ms ({}x{}, fullscreenMode={})",
         started.elapsed().as_secs_f64() * 1000.0,
