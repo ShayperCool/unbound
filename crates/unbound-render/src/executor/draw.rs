@@ -675,16 +675,6 @@ impl UnityRenderer {
         } else {
             &resolved.lab
         };
-        let (view, projection) = (self.state.view, self.state.projection);
-        let flipped = self.gpu.conventions.flips(target.screen_like);
-        let gpu_projection = match self.state.cached_gpu_projection {
-            Some((cached_flipped, cached_proj)) if cached_flipped == flipped => cached_proj,
-            _ => {
-                let proj = self.gpu.conventions.gpu_projection(&projection, flipped);
-                self.state.cached_gpu_projection = Some((flipped, proj));
-                proj
-            }
-        };
         let offset = push_draw_color_uniform_parts(
             &mut self.batch.uniforms,
             &mut self.batch.white_draw_uniform,
@@ -695,144 +685,6 @@ impl UnityRenderer {
                 vertex_tint(draw.tint, draw.color)
             },
         );
-        let material_props: &owned::Material = &resolved.material;
-        let globals: &[(PropName, owned::PropertyValue)] = &self.shader_state.globals;
-        let textures = &self.resources.textures;
-        let globals_index = &self.shader_state.globals_index;
-        let main_tex_prop = self.shader_state.known_props.main_tex;
-        let main_handle = cached.main_handle;
-        let size = |name: PropName| {
-            let mut handle = if name == main_tex_prop {
-                main_handle
-            } else {
-                layered_texture(overrides, material_props, name)
-            };
-            if handle == 0
-                && !resolved.declares(name.as_str())
-                && let Some(owned::PropertyValue::Texture { handle: h, .. }) =
-                    globals_index.find(globals, name)
-            {
-                handle = *h;
-            }
-            textures
-                .get(&handle::split(handle).0)
-                .map(|t| t.logical.unwrap_or((t.width, t.height)))
-        };
-        let buffers = &self.resources.buffers;
-        let global_buffers = &self.shader_state.global_buffers;
-        let cbuffer_range_names = &self.shader_state.cbuffer_range_names;
-        let mat_has_buffer_props = cached.mat_has_buffer_props;
-        let has_any_cb = self.shader_state.shadow_buffer_count > 0
-            && (mat_has_buffer_props
-                || self.shader_state.has_global_shadow_buffer
-                || dots_data_buf != 0
-                || dots_ind_vis_buf != 0);
-        let dots_data_prop = self.shader_state.known_props.dots_instance_data;
-        let dots_ind_vis_prop = dots_indirect_vis_prop();
-        let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
-            if !has_any_cb {
-                return None;
-            }
-            enum Source {
-                Dots,
-                Material,
-                Global,
-            }
-            let (handle, source) = if dots_data_buf != 0 && name == dots_data_prop {
-                Some((dots_data_buf, Source::Dots))
-            } else if dots_ind_vis_buf != 0 && name == dots_ind_vis_prop {
-                Some((dots_ind_vis_buf, Source::Dots))
-            } else if mat_has_buffer_props
-                && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_buffer_prop(name)
-            {
-                Some((*h, Source::Material))
-            } else {
-                global_buffers
-                    .get(&name)
-                    .copied()
-                    .map(|h| (h, Source::Global))
-            }?;
-            let b = buffers.get(&handle)?;
-            let raw = b.shadow.as_deref()?;
-            let (offset_bytes, size_bytes) = match source {
-                Source::Dots => (0, 0),
-                Source::Material => cbuffer_range_names
-                    .get(&name)
-                    .map(|&(off_name, sz_name)| {
-                        (
-                            material_props
-                                .get_prop(off_name)
-                                .and_then(prop_int)
-                                .unwrap_or(0),
-                            material_props
-                                .get_prop(sz_name)
-                                .and_then(prop_int)
-                                .unwrap_or(0),
-                        )
-                    })
-                    .unwrap_or((0, 0)),
-                Source::Global => cbuffer_range_names
-                    .get(&name)
-                    .map(|&(off_name, sz_name)| {
-                        (
-                            globals_index
-                                .find(globals, off_name)
-                                .and_then(prop_int)
-                                .unwrap_or(0),
-                            globals_index
-                                .find(globals, sz_name)
-                                .and_then(prop_int)
-                                .unwrap_or(0),
-                        )
-                    })
-                    .unwrap_or((0, 0)),
-            };
-            let (offset, bytes) = slice_constant_buffer(raw, offset_bytes, size_bytes);
-            Some(compiled::ConstantBufferRef {
-                handle,
-                revision: b.revision,
-                offset,
-                bytes,
-            })
-        };
-        let (camera_view, camera_proj, camera_clip_planes) =
-            self.state.camera.unwrap_or((view, projection, None));
-        let values = compiled::DrawValues {
-            gizmo_draw: self.state.gizmo_draw,
-            default_rendering_layer: self.targets.default_rendering_layer,
-            color: draw.color,
-            sprite_color: match draw.tint {
-                commands::DrawTint::None => [1.0; 4],
-                _ => draw.color,
-            },
-            model: draw.model,
-            view,
-            proj: projection,
-            gpu_proj: gpu_projection,
-            flipped,
-            reversed_z: self.gpu.conventions.reversed_z,
-            camera_view,
-            camera_proj,
-            camera_clip_planes,
-            screen: [tw as f32, th as f32],
-            time,
-            linear: space == 1,
-            material: material_props,
-            overrides,
-            hidden: (draw.tint == commands::DrawTint::Constant && cached.declares_sprite_color)
-                .then_some(self.shader_state.known_props.renderer_color),
-            lab: draw_lab,
-            globals,
-            globals_index,
-            globals_revision: self.shader_state.globals_revision,
-            textures_generation: self.resources.generation,
-            main_texture_handle: main_handle,
-            texture_size: &size,
-            constant_buffer: &constant_buffer,
-            instance: None,
-            instance_empty: false,
-            element: None,
-        };
         let device = &self.gpu.device;
         let staging_ring = &mut self.batch.staging_ring;
         let frame_number = self.frame.frame_number;
@@ -841,61 +693,255 @@ impl UnityRenderer {
                 .acquire(device, bytes, frame_number)
                 .map(staging::AcquiredChunk::into_parts)
         });
-        let allow_identity = draw_instancing_mode != InstancingMode::GpuBatch
-            && draw_instancing_mode != InstancingMode::MeshReplay;
-        let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
-            vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
-            props_range,
-        });
-        let (program_offsets, metadata_prewritten) = self.shaders.compiled.push_with_hints(
-            id,
-            &values,
-            Some(block),
-            self.shader_state.camera_revision,
-            has_any_cb,
-            allow_identity,
-            dots_hint,
-            props_range,
-        );
-        if let Some((inst, inst_floats)) = instanced_batch {
-            self.shaders.compiled.write_instanced_batch(
-                id,
-                &program_offsets,
-                inst,
-                inst_floats,
-                &values,
-            );
-        }
+        let has_any_cb = self.shader_state.shadow_buffer_count > 0
+            && (cached.mat_has_buffer_props
+                || self.shader_state.has_global_shadow_buffer
+                || dots_data_buf != 0
+                || dots_ind_vis_buf != 0);
+        let main_handle = cached.main_handle;
         let mut window = None;
-        if let Some((dots_draw, visible)) = dots {
+        let fast_offsets = if let Some((dots_draw, visible)) = dots
+            && dots_draw.indirect != 0
+            && visible.is_empty()
+            && instanced_batch.is_none()
+            && !self.state.gizmo_draw
+            && self.targets.default_rendering_layer == 1
+            && draw.tint != commands::DrawTint::Constant
+            && draw.model == IDENTITY
+            && draw.color == [1.0; 4]
+            && let Some(pr) = props_range
+        {
+            self.shaders.compiled.try_push_dots_indirect_fast(
+                id,
+                block,
+                self.shader_state.camera_revision,
+                self.shader_state.globals_revision,
+                self.shader_state.global_buffers_revision,
+                self.shader_state.shadow_buffers_revision,
+                self.resources.generation,
+                main_handle,
+                pr,
+                space == 1,
+                has_any_cb,
+                dots_draw.indirect,
+                &dots_draw.header,
+            )
+        } else {
+            None
+        };
+        let program_offsets = if let Some(program_offsets) = fast_offsets {
             if dots_data_buf != 0 && self.batch.last_pending_buffer != dots_data_buf {
                 self.batch.pending_buffer_handles.insert(dots_data_buf);
                 self.batch.last_pending_buffer = dots_data_buf;
             }
-            let data = (dots_data_buf != 0 && self.shaders.compiled.dots_has_window(id))
-                .then(|| self.resources.buffers.get(&dots_data_buf))
-                .flatten();
-            let data_size = data.map_or(0, |b| b.size);
-            window = self
-                .shaders
-                .compiled
-                .write_dots(
+            program_offsets
+        } else {
+            let (view, projection) = (self.state.view, self.state.projection);
+            let flipped = self.gpu.conventions.flips(target.screen_like);
+            let gpu_projection = match self.state.cached_gpu_projection {
+                Some((cached_flipped, cached_proj)) if cached_flipped == flipped => cached_proj,
+                _ => {
+                    let proj = self.gpu.conventions.gpu_projection(&projection, flipped);
+                    self.state.cached_gpu_projection = Some((flipped, proj));
+                    proj
+                }
+            };
+            let material_props: &owned::Material = &resolved.material;
+            let globals: &[(PropName, owned::PropertyValue)] = &self.shader_state.globals;
+            let textures = &self.resources.textures;
+            let globals_index = &self.shader_state.globals_index;
+            let main_tex_prop = self.shader_state.known_props.main_tex;
+            let size = |name: PropName| {
+                let mut handle = if name == main_tex_prop {
+                    main_handle
+                } else {
+                    layered_texture(overrides, material_props, name)
+                };
+                if handle == 0
+                    && !resolved.declares(name.as_str())
+                    && let Some(owned::PropertyValue::Texture { handle: h, .. }) =
+                        globals_index.find(globals, name)
+                {
+                    handle = *h;
+                }
+                textures
+                    .get(&handle::split(handle).0)
+                    .map(|t| t.logical.unwrap_or((t.width, t.height)))
+            };
+            let buffers = &self.resources.buffers;
+            let global_buffers = &self.shader_state.global_buffers;
+            let cbuffer_range_names = &self.shader_state.cbuffer_range_names;
+            let mat_has_buffer_props = cached.mat_has_buffer_props;
+            let dots_data_prop = self.shader_state.known_props.dots_instance_data;
+            let dots_ind_vis_prop = dots_indirect_vis_prop();
+            let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
+                if !has_any_cb {
+                    return None;
+                }
+                enum Source {
+                    Dots,
+                    Material,
+                    Global,
+                }
+                let (handle, source) = if dots_data_buf != 0 && name == dots_data_prop {
+                    Some((dots_data_buf, Source::Dots))
+                } else if dots_ind_vis_buf != 0 && name == dots_ind_vis_prop {
+                    Some((dots_ind_vis_buf, Source::Dots))
+                } else if mat_has_buffer_props
+                    && let Some(owned::PropertyValue::Buffer(h)) =
+                        material_props.get_buffer_prop(name)
+                {
+                    Some((*h, Source::Material))
+                } else {
+                    global_buffers
+                        .get(&name)
+                        .copied()
+                        .map(|h| (h, Source::Global))
+                }?;
+                let b = buffers.get(&handle)?;
+                let raw = b.shadow.as_deref()?;
+                let (offset_bytes, size_bytes) = match source {
+                    Source::Dots => (0, 0),
+                    Source::Material => cbuffer_range_names
+                        .get(&name)
+                        .map(|&(off_name, sz_name)| {
+                            (
+                                material_props
+                                    .get_prop(off_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                                material_props
+                                    .get_prop(sz_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((0, 0)),
+                    Source::Global => cbuffer_range_names
+                        .get(&name)
+                        .map(|&(off_name, sz_name)| {
+                            (
+                                globals_index
+                                    .find(globals, off_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                                globals_index
+                                    .find(globals, sz_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((0, 0)),
+                };
+                let (offset, bytes) = slice_constant_buffer(raw, offset_bytes, size_bytes);
+                Some(compiled::ConstantBufferRef {
+                    handle,
+                    revision: b.revision,
+                    offset,
+                    bytes,
+                })
+            };
+            let (camera_view, camera_proj, camera_clip_planes) =
+                self.state.camera.unwrap_or((view, projection, None));
+            let values = compiled::DrawValues {
+                gizmo_draw: self.state.gizmo_draw,
+                default_rendering_layer: self.targets.default_rendering_layer,
+                color: draw.color,
+                sprite_color: match draw.tint {
+                    commands::DrawTint::None => [1.0; 4],
+                    _ => draw.color,
+                },
+                model: draw.model,
+                view,
+                proj: projection,
+                gpu_proj: gpu_projection,
+                flipped,
+                reversed_z: self.gpu.conventions.reversed_z,
+                camera_view,
+                camera_proj,
+                camera_clip_planes,
+                screen: [tw as f32, th as f32],
+                time,
+                linear: space == 1,
+                material: material_props,
+                overrides,
+                hidden: (draw.tint == commands::DrawTint::Constant && cached.declares_sprite_color)
+                    .then_some(self.shader_state.known_props.renderer_color),
+                lab: draw_lab,
+                globals,
+                globals_index,
+                globals_revision: self.shader_state.globals_revision,
+                textures_generation: self.resources.generation,
+                main_texture_handle: main_handle,
+                texture_size: &size,
+                constant_buffer: &constant_buffer,
+                instance: None,
+                instance_empty: false,
+                element: None,
+            };
+            let allow_identity = draw_instancing_mode != InstancingMode::GpuBatch
+                && draw_instancing_mode != InstancingMode::MeshReplay;
+            let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
+                vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
+                props_range,
+                global_buffers_revision: self.shader_state.global_buffers_revision,
+                shadow_buffers_revision: self.shader_state.shadow_buffers_revision,
+                indirect_vis: (d.indirect != 0 && vis.is_empty()).then_some((d.indirect, d.header)),
+            });
+            let (program_offsets, metadata_prewritten, visibility_prewritten) =
+                self.shaders.compiled.push_with_hints(
+                    id,
+                    &values,
+                    Some(block),
+                    self.shader_state.camera_revision,
+                    has_any_cb,
+                    allow_identity,
+                    dots_hint,
+                    props_range,
+                );
+            if let Some((inst, inst_floats)) = instanced_batch {
+                self.shaders.compiled.write_instanced_batch(
                     id,
                     &program_offsets,
-                    dots_draw,
-                    visible,
-                    overrides,
-                    data_size,
-                    metadata_prewritten,
-                )
-                .zip(data)
-                .map(|((offset, source_offset, size), b)| WindowCopy {
-                    source: b.buffer.clone(),
-                    source_offset,
-                    offset,
-                    size,
-                });
-        }
+                    inst,
+                    inst_floats,
+                    &values,
+                );
+            }
+            if let Some((dots_draw, visible)) = dots {
+                if dots_data_buf != 0 && self.batch.last_pending_buffer != dots_data_buf {
+                    self.batch.pending_buffer_handles.insert(dots_data_buf);
+                    self.batch.last_pending_buffer = dots_data_buf;
+                }
+                let has_window = self.shaders.compiled.dots_has_window(id);
+                if !(metadata_prewritten && visibility_prewritten && !has_window) {
+                    let data = (dots_data_buf != 0 && has_window)
+                        .then(|| self.resources.buffers.get(&dots_data_buf))
+                        .flatten();
+                    let data_size = data.map_or(0, |b| b.size);
+                    window = self
+                        .shaders
+                        .compiled
+                        .write_dots(
+                            id,
+                            &program_offsets,
+                            dots_draw,
+                            visible,
+                            overrides,
+                            data_size,
+                            metadata_prewritten,
+                        )
+                        .zip(data)
+                        .map(|((offset, source_offset, size), b)| WindowCopy {
+                            source: b.buffer.clone(),
+                            source_offset,
+                            offset,
+                            size,
+                        });
+                }
+            }
+            program_offsets
+        };
         let range = if cached.patch_control_points == 4 && sub.quad_count > 0 {
             let count = if shape.count > 0 {
                 sub.quad_count.min(shape.count)
@@ -2306,17 +2352,21 @@ impl UnityRenderer {
             let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
                 vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
                 props_range,
+                global_buffers_revision: self.shader_state.global_buffers_revision,
+                shadow_buffers_revision: self.shader_state.shadow_buffers_revision,
+                indirect_vis: (d.indirect != 0 && vis.is_empty()).then_some((d.indirect, d.header)),
             });
-            let (program_offsets, metadata_prewritten) = self.shaders.compiled.push_with_hints(
-                id,
-                &values,
-                block,
-                self.shader_state.camera_revision,
-                has_any_cb,
-                allow_identity,
-                dots_hint,
-                props_range,
-            );
+            let (program_offsets, metadata_prewritten, visibility_prewritten) =
+                self.shaders.compiled.push_with_hints(
+                    id,
+                    &values,
+                    block,
+                    self.shader_state.camera_revision,
+                    has_any_cb,
+                    allow_identity,
+                    dots_hint,
+                    props_range,
+                );
             if let Some((inst, inst_floats)) = instanced_batch {
                 self.shaders.compiled.write_instanced_batch(
                     id,
@@ -2336,27 +2386,32 @@ impl UnityRenderer {
                 if let Some(h) = data_handle {
                     self.batch.pending_buffer_handles.insert(h);
                 }
-                let data = data_handle.and_then(|h| self.resources.buffers.get(&h));
-                let size = data.map_or(0, |b| b.size);
-                window = self
-                    .shaders
-                    .compiled
-                    .write_dots(
-                        id,
-                        &program_offsets,
-                        dots,
-                        visible,
-                        overrides,
-                        size,
-                        metadata_prewritten,
-                    )
-                    .zip(data)
-                    .map(|((offset, source_offset, size), b)| WindowCopy {
-                        source: b.buffer.clone(),
-                        source_offset,
-                        offset,
-                        size,
-                    });
+                let has_window = self.shaders.compiled.dots_has_window(id);
+                if !(metadata_prewritten && visibility_prewritten && !has_window) {
+                    let data = (has_window)
+                        .then(|| data_handle.and_then(|h| self.resources.buffers.get(&h)))
+                        .flatten();
+                    let size = data.map_or(0, |b| b.size);
+                    window = self
+                        .shaders
+                        .compiled
+                        .write_dots(
+                            id,
+                            &program_offsets,
+                            dots,
+                            visible,
+                            overrides,
+                            size,
+                            metadata_prewritten,
+                        )
+                        .zip(data)
+                        .map(|((offset, source_offset, size), b)| WindowCopy {
+                            source: b.buffer.clone(),
+                            source_offset,
+                            offset,
+                            size,
+                        });
+                }
             }
             let range = if self.shaders.compiled.patch_control_points(id) == 4 && sub.quad_count > 0
             {

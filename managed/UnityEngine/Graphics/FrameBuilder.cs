@@ -2935,7 +2935,11 @@ namespace Unbound.Runtime
                         // Path 1: Coalesce consecutive static-batched draws with contiguous index ranges
                         // in the combined mesh into a single DrawIndexRange + Draw call.
                         bool notDots = !item.Dots.HasValue;
-                        if (!notDots && !motion && !traceDetail && item.Renderer == null && item.Lighting == null
+                        if (!notDots && !motion && !traceDetail && item.Renderer == null
+                            && (item.Lighting == null
+                                || ((!lightmaps || item.Lighting.LightmapIndex < 0)
+                                    && (!probes || item.Lighting.Probes != LightProbeUsage.BlendProbes)
+                                    && (!checkReflectionProbes || item.Lighting.Reflections == ReflectionProbeUsage.Off)))
                             && item.Masked == null && !item.CanvasDraw && !item.Setup.HasValue
                             && (item.TypedProperties == null || item.TypedProperties.Count == 0)
                             && (!item.RenderingLayerMask.HasValue || item.RenderingLayerMask.Value == DefaultRenderingLayerMask))

@@ -293,6 +293,20 @@ pub fn write_mapped(
     write_mapped_to(layout, draw, visible, overrides, false, out, map);
 }
 
+/// Packs an indirect DOTS draw's visibility header (`draw.indirect != 0`, no CPU visible list)
+/// into its first 4 `uint4` slots (64 bytes): slot 0 holds `(0, indirect, h[0], h[1])`, and
+/// slots 1..3 hold `(0, 0, h[2*i], h[2*i+1])`.
+#[inline]
+pub fn pack_indirect_visibility(indirect: u32, header: &[u32; DOTS_HEADER_WORDS]) -> [u8; 64] {
+    let words: [u32; 16] = [
+        0, indirect, header[0], header[1], 0, 0, header[2], header[3], 0, 0, header[4], header[5],
+        0, 0, header[6], header[7],
+    ];
+    let mut bytes = [0u8; 64];
+    bytes.copy_from_slice(bytemuck::cast_slice(&words));
+    bytes
+}
+
 /// Like [`write_mapped`], writing into any [`ByteWriter`] (CPU slice or mapped GPU staging buffer).
 /// When `skip_metadata` is true, standalone metadata bindings were already written/cached during
 /// uniform packing and only visibility / instance-data blocks are written here.
@@ -329,27 +343,32 @@ pub(crate) fn write_mapped_to<W: ByteWriter + ?Sized>(
     {
         let size = size as usize;
         let elements = size / VISIBLE_STRIDE;
-        if draw.indirect != 0 && elements > 0 {
-            put(out, offset, 0);
-            put(out, offset + 4, draw.indirect);
-        }
-        for (i, index) in visible.iter().take(elements).enumerate() {
-            let at = offset + i * VISIBLE_STRIDE;
-            let words = [*index, 0, 0, 0];
-            out.write_at(at, bytemuck::cast_slice(&words));
-        }
-        // The header in the z and w of the first elements.
-        for (k, word) in draw
-            .header
-            .iter()
-            .enumerate()
-            .take(DOTS_HEADER_WORDS.min(elements * 2))
-        {
-            put(
-                out,
-                offset + (k / 2) * VISIBLE_STRIDE + 8 + (k % 2) * 4,
-                *word,
-            );
+        if draw.indirect != 0 && visible.is_empty() && elements >= 4 {
+            let packed = pack_indirect_visibility(draw.indirect, &draw.header);
+            out.write_at(offset, &packed);
+        } else {
+            if draw.indirect != 0 && elements > 0 {
+                put(out, offset, 0);
+                put(out, offset + 4, draw.indirect);
+            }
+            for (i, index) in visible.iter().take(elements).enumerate() {
+                let at = offset + i * VISIBLE_STRIDE;
+                let words = [*index, 0, 0, 0];
+                out.write_at(at, bytemuck::cast_slice(&words));
+            }
+            // The header in the z and w of the first elements.
+            for (k, word) in draw
+                .header
+                .iter()
+                .enumerate()
+                .take(DOTS_HEADER_WORDS.min(elements * 2))
+            {
+                put(
+                    out,
+                    offset + (k / 2) * VISIBLE_STRIDE + 8 + (k % 2) * 4,
+                    *word,
+                );
+            }
         }
     }
     if let Some((offset, size)) = layout.instance_data

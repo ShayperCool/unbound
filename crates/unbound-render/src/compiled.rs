@@ -342,6 +342,8 @@ pub(super) struct DotsFastDrawKey {
     pub(super) block_id: u64,
     pub(super) camera_id: u64,
     pub(super) globals_revision: u64,
+    pub(super) global_buffers_revision: u64,
+    pub(super) shadow_buffers_revision: u64,
     pub(super) textures_generation: u64,
     pub(super) main_texture_handle: u64,
     pub(super) props_start: u32,
@@ -431,6 +433,14 @@ pub struct DotsPushHint {
     /// Submission-scoped `draw.properties` arena range `(start, len)` when the overrides slice
     /// directly aliases that range, enabling standalone DOTS metadata binding deduplication.
     pub props_range: Option<(u32, u32)>,
+    /// Global buffer-binding revision (`ShaderGlobalState::global_buffers_revision`).
+    pub global_buffers_revision: u64,
+    /// Shadow constant-buffer content revision (`ShaderGlobalState::shadow_buffers_revision`).
+    pub shadow_buffers_revision: u64,
+    /// For indirect DOTS draws with no CPU visible list (`indirect != 0 && visible.is_empty()`),
+    /// `(indirect, header)` so the 64-byte visibility header can be packed directly during uniform
+    /// allocation in one sequential write without a second pass in `write_dots`.
+    pub indirect_vis: Option<(u32, [u32; crate::commands::DOTS_HEADER_WORDS])>,
 }
 
 impl UniformCaches {
@@ -1023,7 +1033,7 @@ impl CompiledPrograms {
     /// comparisons, `has_constant_buffers` to skip cbuffer lookup callbacks when none are bound,
     /// `allow_identity_cache` to enable identity-model per-draw uniform deduplication on bindings
     /// that are not written post-push, and `dots_hint` for compact visibility allocation and DOTS
-    /// metadata binding deduplication. Returns `(offsets, dots_metadata_prewritten)`.
+    /// metadata binding deduplication. Returns `(offsets, metadata_prewritten, visibility_prewritten)`.
     #[allow(clippy::too_many_arguments)]
     pub fn push_with_hints(
         &mut self,
@@ -1035,7 +1045,7 @@ impl CompiledPrograms {
         allow_identity_cache: bool,
         dots_hint: Option<DotsPushHint>,
         props_range: Option<(u32, u32)>,
-    ) -> (DrawOffsets, bool) {
+    ) -> (DrawOffsets, bool, bool) {
         let idx = id as usize;
         if !self.used_mask[idx] {
             self.used_mask[idx] = true;
@@ -1064,6 +1074,101 @@ impl CompiledPrograms {
             props_range,
             &mut self.caches,
         )
+    }
+
+    /// Ultra-fast whole-draw path for plain indirect DOTS draws (`indirect != 0`, no CPU visible
+    /// list, no OpenGL Core uniform window) that avoids constructing `DrawValues` and skips
+    /// `write_dots` when `(program, material block, camera, revisions, props_range)` hits
+    /// `dots_fast_draws`. Writes the 64-byte indirect visibility header + zero padding directly
+    /// into the mapped staging chunk in one sequential burst.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn try_push_dots_indirect_fast(
+        &mut self,
+        id: u32,
+        block: &MaterialBlock,
+        camera_revision: u64,
+        globals_revision: u64,
+        global_buffers_revision: u64,
+        shadow_buffers_revision: u64,
+        textures_generation: u64,
+        main_texture_handle: u64,
+        props_range: (u32, u32),
+        linear: bool,
+        has_constant_buffers: bool,
+        indirect: u32,
+        header: &[u32; crate::commands::DOTS_HEADER_WORDS],
+    ) -> Option<DrawOffsets> {
+        let cam = self.camera_cache.as_ref()?;
+        if camera_revision == 0 || cam.revision != camera_revision {
+            return None;
+        }
+        let idx = id as usize;
+        let gpu = &self.programs[idx];
+        if gpu.has_instancing_keyword || gpu.dots.has_window() {
+            return None;
+        }
+        let fkey = DotsFastDrawKey {
+            program_id: id,
+            block_id: block.id,
+            camera_id: cam.id,
+            globals_revision,
+            global_buffers_revision,
+            shadow_buffers_revision,
+            textures_generation,
+            main_texture_handle,
+            props_start: props_range.0,
+            props_len: props_range.1,
+            flags: u8::from(linear) | (u8::from(has_constant_buffers) << 1),
+        };
+        let entry = if let Some((lk, entry)) = self.caches.last_dots_fast
+            && lk == fkey
+        {
+            entry
+        } else if let Some(&entry) = self.caches.dots_fast_draws.get(&fkey) {
+            self.caches.last_dots_fast = Some((fkey, entry));
+            entry
+        } else {
+            return None;
+        };
+        if entry.vis_size < 64 {
+            return None;
+        }
+        if !self.used_mask[idx] {
+            self.used_mask[idx] = true;
+            self.used_list.push(id);
+        }
+        let full_alloc = binding_alloc_size(entry.vis_size);
+        let compact_alloc = binding_alloc_size(64).min(full_alloc);
+        debug_assert_eq!(compact_alloc, DRAW_SLOT as usize);
+        let mut slot = [0u8; DRAW_SLOT as usize];
+        slot[..64].copy_from_slice(&crate::dots::pack_indirect_visibility(indirect, header));
+        let vis_offset = if let Some(active) = self.caches.mapped_active.as_mut() {
+            let start = active.written;
+            let at = (active.dst_offset + start as u64) as u32;
+            active
+                .view
+                .as_mut()
+                .expect("active mapped view")
+                .slice(start..start + compact_alloc)
+                .copy_from_slice(&slot[..compact_alloc]);
+            active.written = start + compact_alloc;
+            at
+        } else {
+            let at = (self.caches.fallback_dst_offset + self.caches.data.len() as u64) as u32;
+            self.caches.data.extend_from_slice(&slot[..compact_alloc]);
+            at
+        };
+        self.caches.max_tail_pad = self
+            .caches
+            .max_tail_pad
+            .max((full_alloc - compact_alloc) as u64);
+        let mut offsets = entry.offsets;
+        offsets[entry.vis_k as usize] = vis_offset;
+        Some(DrawOffsets {
+            offsets,
+            count: entry.binding_count,
+        })
     }
 
     /// Whether a program reads DOTS instancing data ([`super::dots::DotsLayout::instanced`]).

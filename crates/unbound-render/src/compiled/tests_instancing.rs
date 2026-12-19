@@ -1674,7 +1674,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
     // Control 4: allow_identity_cache=false (used by GPU-instanced draws that mutate
     // uniform slots in place after push) must allocate distinct slots even for identical inputs.
     let empty_dots = crate::dots::DotsLayout::default();
-    let (o_no_id_1, _) = push_program_uniforms_with_hints(
+    let (o_no_id_1, _, _) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -1689,7 +1689,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
         None,
         &mut caches,
     );
-    let (o_no_id_2, _) = push_program_uniforms_with_hints(
+    let (o_no_id_2, _, _) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -1854,11 +1854,15 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         element: None,
     };
     let cam = CachedCamera::compute(1, CameraInput::from_values(&v_a), &v_a);
+    let header_a = [11u32, 22, 33, 44, 55, 66, 77, 88];
     let hint_a = Some(DotsPushHint {
         vis_elements: 4,
         props_range: Some((10, 1)),
+        global_buffers_revision: 1,
+        shadow_buffers_revision: 1,
+        indirect_vis: Some((0x8000_0005, header_a)),
     });
-    let (o1, pre1) = push_program_uniforms_with_hints(
+    let (o1, pre1, vis1) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -1873,7 +1877,15 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         None,
         &mut caches,
     );
-    let (o2, pre2) = push_program_uniforms_with_hints(
+    let header_a2 = [1u32, 2, 3, 4, 5, 6, 7, 8];
+    let hint_a2 = Some(DotsPushHint {
+        vis_elements: 4,
+        props_range: Some((10, 1)),
+        global_buffers_revision: 1,
+        shadow_buffers_revision: 1,
+        indirect_vis: Some((0x8000_0009, header_a2)),
+    });
+    let (o2, pre2, vis2) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -1884,15 +1896,23 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         &cam,
         false,
         true,
-        hint_a,
+        hint_a2,
         None,
         &mut caches,
     );
-    assert!(pre1 && pre2);
+    assert!(pre1 && pre2 && vis1 && vis2);
     // Mixed UnityPerDraw + DOTS metadata binding deduplicates; visibility binding stays per-draw and compact.
     assert_eq!(o1.offsets[0], o2.offsets[0]);
     assert_ne!(o1.offsets[1], o2.offsets[1]);
     assert!(caches.max_tail_pad >= 16384 - 256);
+    assert_eq!(
+        &caches.data[o1.offsets[1] as usize..o1.offsets[1] as usize + 64],
+        &crate::dots::pack_indirect_visibility(0x8000_0005, &header_a),
+    );
+    assert_eq!(
+        &caches.data[o2.offsets[1] as usize..o2.offsets[1] as usize + 64],
+        &crate::dots::pack_indirect_visibility(0x8000_0009, &header_a2),
+    );
     let m1 = u32::from_le_bytes(
         caches.data[o1.offsets[0] as usize + 64..o1.offsets[0] as usize + 68]
             .try_into()
@@ -1908,8 +1928,11 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
     let hint_b = Some(DotsPushHint {
         vis_elements: 4,
         props_range: Some((20, 1)),
+        global_buffers_revision: 1,
+        shadow_buffers_revision: 1,
+        indirect_vis: None,
     });
-    let (o3, pre3) = push_program_uniforms_with_hints(
+    let (o3, pre3, vis3) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -1924,7 +1947,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         None,
         &mut caches,
     );
-    assert!(pre3);
+    assert!(pre3 && !vis3);
     assert_ne!(o3.offsets[0], o1.offsets[0]);
     let m3 = u32::from_le_bytes(
         caches.data[o3.offsets[0] as usize + 64..o3.offsets[0] as usize + 68]
@@ -1940,7 +1963,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
 
     // Interleaved return to props_range A hits `dots_fast_draws` with cached binding 0 and a fresh
     // compact visibility slot at binding 1.
-    let (o4, pre4) = push_program_uniforms_with_hints(
+    let (o4, pre4, vis4) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -1955,10 +1978,34 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         None,
         &mut caches,
     );
-    assert!(pre4);
+    assert!(pre4 && vis4);
     assert_eq!(o4.offsets[0], o1.offsets[0]);
     assert_ne!(o4.offsets[1], o2.offsets[1]);
     assert_ne!(o4.offsets[1], o3.offsets[1]);
+
+    // Control: bumping shadow_buffers_revision misses `dots_fast_draws` (inserting a fresh key).
+    let hint_a_shadow = Some(DotsPushHint {
+        shadow_buffers_revision: 2,
+        ..hint_a.unwrap()
+    });
+    let (o4_shadow, pre4s, vis4s) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_a,
+        &cam,
+        false,
+        true,
+        hint_a_shadow,
+        None,
+        &mut caches,
+    );
+    assert!(pre4s && vis4s);
+    assert_eq!(o4_shadow.offsets[0], o1.offsets[0]);
+    assert_eq!(caches.dots_fast_draws.len(), 3);
 
     // Control: clearing batch property caches invalidates `dots_fast_draws` so a subsequent batch
     // reusing `(10, 1)` with different metadata values writes fresh metadata bytes.
@@ -1969,7 +2016,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         overrides: &ov_c,
         ..v_a
     };
-    let (o5, pre5) = push_program_uniforms_with_hints(
+    let (o5, pre5, vis5) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -1984,7 +2031,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         None,
         &mut caches,
     );
-    assert!(pre5);
+    assert!(pre5 && vis5);
     assert_ne!(o5.offsets[0], o1.offsets[0]);
     let m5 = u32::from_le_bytes(
         caches.data[o5.offsets[0] as usize + 64..o5.offsets[0] as usize + 68]
@@ -2166,7 +2213,7 @@ fn props_range_deduplicates_non_dots_shared_override_binding() {
         element: None,
     };
     let cam = CachedCamera::compute(1, CameraInput::from_values(&v_a), &v_a);
-    let (o1, _) = push_program_uniforms_with_hints(
+    let (o1, _, _) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -2182,7 +2229,7 @@ fn props_range_deduplicates_non_dots_shared_override_binding() {
         &mut caches,
     );
     let len_after_first = caches.data.len();
-    let (o2, _) = push_program_uniforms_with_hints(
+    let (o2, _, _) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -2215,7 +2262,7 @@ fn props_range_deduplicates_non_dots_shared_override_binding() {
         overrides: &ov_b,
         ..v_a
     };
-    let (o3, _) = push_program_uniforms_with_hints(
+    let (o3, _, _) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -2243,7 +2290,7 @@ fn props_range_deduplicates_non_dots_shared_override_binding() {
         hidden: Some(wind_prop),
         ..v_b
     };
-    let (o4, _) = push_program_uniforms_with_hints(
+    let (o4, _, _) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,
@@ -2274,7 +2321,7 @@ fn props_range_deduplicates_non_dots_shared_override_binding() {
         ..v_a
     };
     caches.clear_batch_props_caches();
-    let (o5, _) = push_program_uniforms_with_hints(
+    let (o5, _, _) = push_program_uniforms_with_hints(
         0,
         &program,
         &plan,

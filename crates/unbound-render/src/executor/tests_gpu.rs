@@ -189,7 +189,7 @@ fn mapped_uniform_streaming_rollover_readback_and_idle_shrink() {
                 .acquire(&renderer.gpu.device, bytes, 1)
                 .map(|c| c.into_parts())
         });
-        let (offs, _) = renderer.shaders.compiled.push_with_hints(
+        let (offs, _, _) = renderer.shaders.compiled.push_with_hints(
             pid,
             &values,
             Some(&block),

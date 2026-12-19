@@ -526,6 +526,7 @@ impl UnityRenderer {
                 cbuffer_range_names: Default::default(),
                 global_buffers_revision: 0,
                 shadow_buffer_count: 0,
+                shadow_buffers_revision: 0,
                 has_global_shadow_buffer: false,
                 uav_textures: [0; 8],
                 keywords: Vec::new(),

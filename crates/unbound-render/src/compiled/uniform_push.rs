@@ -787,7 +787,7 @@ pub(super) fn push_program_uniforms_with_hints(
     dots_hint: Option<DotsPushHint>,
     props_range: Option<(u32, u32)>,
     caches: &mut UniformCaches,
-) -> (DrawOffsets, bool) {
+) -> (DrawOffsets, bool, bool) {
     use std::hash::{Hash, Hasher};
 
     let mut offsets = [0u32; MAX_UNIFORM_BINDINGS];
@@ -802,7 +802,7 @@ pub(super) fn push_program_uniforms_with_hints(
             .empty_slot
             .get_or_insert_with(|| sink.append_zeroes(DRAW_SLOT as usize));
         offsets[0] = slot;
-        return (DrawOffsets { offsets, count: 0 }, false);
+        return (DrawOffsets { offsets, count: 0 }, false, false);
     }
 
     let effective_props_range = props_range.or_else(|| dots_hint.and_then(|h| h.props_range));
@@ -832,6 +832,8 @@ pub(super) fn push_program_uniforms_with_hints(
             block_id: block_ref.id,
             camera_id: cam.id,
             globals_revision: values.globals_revision,
+            global_buffers_revision: hint.global_buffers_revision,
+            shadow_buffers_revision: hint.shadow_buffers_revision,
             textures_generation: values.textures_generation,
             main_texture_handle: values.main_texture_handle,
             props_start: p_start,
@@ -856,7 +858,18 @@ pub(super) fn push_program_uniforms_with_hints(
                 .saturating_mul(16)
                 .min(entry.vis_size as usize);
             let compact_alloc = binding_alloc_size(used_bytes as u32).min(full_alloc);
-            cached_offsets[entry.vis_k as usize] = sink.append_zeroes(compact_alloc);
+            let vis_prewritten = if let Some((indirect, header)) = hint.indirect_vis
+                && entry.vis_size >= 64
+                && compact_alloc >= 64
+            {
+                let packed = crate::dots::pack_indirect_visibility(indirect, &header);
+                cached_offsets[entry.vis_k as usize] =
+                    sink.append_slice_padded(&packed, compact_alloc);
+                true
+            } else {
+                cached_offsets[entry.vis_k as usize] = sink.append_zeroes(compact_alloc);
+                false
+            };
             caches.max_tail_pad = caches.max_tail_pad.max((full_alloc - compact_alloc) as u64);
             return (
                 DrawOffsets {
@@ -864,6 +877,7 @@ pub(super) fn push_program_uniforms_with_hints(
                     count: entry.binding_count,
                 },
                 true,
+                vis_prewritten,
             );
         }
         Some((fkey, vis_k))
@@ -967,6 +981,7 @@ pub(super) fn push_program_uniforms_with_hints(
     let mut templated_mask = 0u8;
     let mut cb_present_mask = 0u8;
     let mut dots_metadata_handled_mask = 0u8;
+    let mut visibility_prewritten = false;
     let mut pending_cache: [std::mem::MaybeUninit<(SharedBindingKey, u32)>; MAX_UNIFORM_BINDINGS] =
         [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_count = 0usize;
@@ -1003,7 +1018,16 @@ pub(super) fn push_program_uniforms_with_hints(
         {
             let used_bytes = hint.vis_elements.saturating_mul(16).min(bp.size as usize);
             let compact_alloc = binding_alloc_size(used_bytes as u32).min(alloc);
-            offsets[k] = sink.append_zeroes(compact_alloc);
+            if let Some((indirect, header)) = hint.indirect_vis
+                && bp.size >= 64
+                && compact_alloc >= 64
+            {
+                let packed = crate::dots::pack_indirect_visibility(indirect, &header);
+                offsets[k] = sink.append_slice_padded(&packed, compact_alloc);
+                visibility_prewritten = true;
+            } else {
+                offsets[k] = sink.append_zeroes(compact_alloc);
+            }
             shared_mask |= bit;
             caches.max_tail_pad = caches.max_tail_pad.max((alloc - compact_alloc) as u64);
             continue;
@@ -1701,8 +1725,7 @@ pub(super) fn push_program_uniforms_with_hints(
         && (dots_metadata_handled_mask & layout.dots_metadata_mask) == layout.dots_metadata_mask;
     if let Some((fkey, vis_k)) = dots_fast_key
         && metadata_prewritten
-        && override_mask == 0
-        && cb_present_mask == 0
+        && array_override_mask == 0
         && layout.bindings.len() <= MAX_UNIFORM_BINDINGS
     {
         let all_mask = if layout.bindings.len() == MAX_UNIFORM_BINDINGS {
@@ -1711,7 +1734,8 @@ pub(super) fn push_program_uniforms_with_hints(
             (1u8 << layout.bindings.len()) - 1
         };
         // Every non-visibility binding must be satisfied by a shared/cached offset (either hit
-        // directly or just populated into shared caches above).
+        // directly or just populated into shared caches above, all keyed strictly by inputs in
+        // `DotsFastDrawKey`).
         let mut cached_mask = shared_mask;
         for item in &pending_cache[..pending_count] {
             let (key, _) = unsafe { item.assume_init() };
@@ -1723,6 +1747,10 @@ pub(super) fn push_program_uniforms_with_hints(
         }
         for item in &pending_dots_identity_cache[..pending_dots_identity_count] {
             let (key, _, _, _) = unsafe { item.assume_init() };
+            cached_mask |= 1u8 << key.binding;
+        }
+        for item in &pending_override_cache[..pending_override_count] {
+            let (_, key, _, _, _, _) = unsafe { item.assume_init() };
             cached_mask |= 1u8 << key.binding;
         }
         if (cached_mask & all_mask) == all_mask {
@@ -1742,6 +1770,7 @@ pub(super) fn push_program_uniforms_with_hints(
             count: layout.bindings.len() as u8,
         },
         metadata_prewritten,
+        visibility_prewritten,
     )
 }
 

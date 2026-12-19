@@ -675,12 +675,17 @@ impl UnityRenderer {
                 counter_used: false,
             },
         );
-        if prev.as_ref().is_some_and(|b| b.shadow.is_some()) {
+        let prev_had_shadow = prev.as_ref().is_some_and(|b| b.shadow.is_some());
+        if prev_had_shadow {
             self.shader_state.shadow_buffer_count =
                 self.shader_state.shadow_buffer_count.saturating_sub(1);
         }
         if has_shadow {
             self.shader_state.shadow_buffer_count += 1;
+        }
+        if prev_had_shadow || has_shadow {
+            self.shader_state.shadow_buffers_revision =
+                self.shader_state.shadow_buffers_revision.wrapping_add(1);
         }
         self.refresh_has_global_shadow_buffer();
     }
@@ -1020,15 +1025,21 @@ fn main() {
         }
         let raw_len = (end - offset) as usize;
         let padded_len = raw_len.next_multiple_of(4).min((b.size - offset) as usize);
+        let mut shadow_updated = false;
         if let Some(shadow) = &mut b.shadow {
             let at = offset as usize;
             shadow[at..at + raw_len].copy_from_slice(&data[..raw_len]);
             if padded_len > raw_len {
                 shadow[at + raw_len..at + padded_len].fill(0);
             }
+            shadow_updated = true;
         }
         b.revision = b.revision.wrapping_add(1);
         let dst = b.buffer.clone();
+        if shadow_updated {
+            self.shader_state.shadow_buffers_revision =
+                self.shader_state.shadow_buffers_revision.wrapping_add(1);
+        }
         let slice = &data[..raw_len];
         let hazard = self.batch.pending_buffer_handles.contains(&handle);
         let staged_bytes = self.batch.pre_stage_uploads.len() + self.batch.staging_uploads.len();
@@ -1091,6 +1102,8 @@ fn main() {
             if buffer.shadow.is_some() {
                 self.shader_state.shadow_buffer_count =
                     self.shader_state.shadow_buffer_count.saturating_sub(1);
+                self.shader_state.shadow_buffers_revision =
+                    self.shader_state.shadow_buffers_revision.wrapping_add(1);
                 self.refresh_has_global_shadow_buffer();
             }
             self.shaders.compute_bindings.release_buffer(&buffer.buffer);

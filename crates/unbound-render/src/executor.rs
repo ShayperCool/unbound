@@ -889,6 +889,8 @@ struct ShaderGlobalState {
     global_buffers_revision: u64,
     /// Number of live `GpuBuffer`s with CPU shadow storage (`buffer::CONSTANT`).
     shadow_buffer_count: usize,
+    /// Monotonic revision incremented whenever any shadow constant buffer is created, written, or released.
+    shadow_buffers_revision: u64,
     /// True when at least one buffer currently bound in `global_buffers` has CPU shadow storage.
     has_global_shadow_buffer: bool,
     /// Active random-write render texture handles bound at UAV registers `0..8` (0 when unbound
