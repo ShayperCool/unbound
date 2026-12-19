@@ -1655,6 +1655,94 @@ namespace Unbound.Runtime
             if (s_EmittedPropSets.Count > 0) s_EmittedPropSets.Clear();
         }
 
+        /// <summary>Combined single-reserve fast path for indirect DOTS draws whose immutable
+        /// <paramref name="properties"/> dictionary already matches <see cref="s_LastDrawProps"/>
+        /// or <see cref="s_EmittedPropSets"/>. Emits byte-identical <c>DotsDrawOp</c>,
+        /// <c>DrawShapeOp</c>, <c>DrawSetupOp</c>, and <c>DrawOp</c> records in one fixed block.</summary>
+        internal static bool TryDotsIndirectDrawFast(in Unbound.Runtime.BatchCulling.Header header,
+            uint windowOffset, uint windowSize, uint packedVisibleOffset, MeshTopology? topology,
+            ulong argsBuffer, uint argsOffset, ulong mesh, int submesh, ulong material, int pass,
+            in Matrix4x4 model, Color color, Dictionary<int, object> properties)
+        {
+            if (s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None
+                || properties == null || properties.Count == 0)
+                return false;
+            bool reuseProps = ReferenceEquals(properties, s_LastDrawProps) && properties.Count == s_LastDrawPropsCount;
+            bool reusePropSet = false;
+            uint reusePropSetId = 0;
+            if (!reuseProps)
+            {
+                if (!s_EmittedPropSets.TryGetValue(properties, out var cachedSet) || cachedSet.Count != properties.Count)
+                    return false;
+                reusePropSet = true;
+                reusePropSetId = cachedSet.Id;
+                s_LastDrawProps = properties;
+                s_LastDrawPropsCount = properties.Count;
+            }
+            EnsureStreamSync();
+            if (OnScreen) ScreenWrites++;
+            Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
+            if (mesh != s_LastPendingMesh)
+            {
+                s_PendingMeshes.Add(mesh);
+                s_LastPendingMesh = mesh;
+            }
+            if (material != s_LastPendingMaterial)
+            {
+                s_PendingMaterials.Add(material);
+                s_LastPendingMaterial = material;
+            }
+            s_PendingDrawOrDispatch = true;
+            byte flags = reuseProps ? DrawFlagReuseProperties : DrawFlagReusePropSet;
+            int drawBytes = reuseProps ? 130 : 134;
+            int totalBytes = 49 + 10 + 18 + drawBytes;
+            Reserve(totalBytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+            {
+                // [0..49] DotsDrawOp (count = 0)
+                dst[0] = DotsDrawOp;
+                Unsafe.WriteUnaligned(dst + 1, header.RenderingLayer);
+                Unsafe.WriteUnaligned(dst + 5, header.Flags);
+                Unsafe.WriteUnaligned(dst + 9, header.Center.x);
+                Unsafe.WriteUnaligned(dst + 13, header.Center.y);
+                Unsafe.WriteUnaligned(dst + 17, header.Center.z);
+                Unsafe.WriteUnaligned(dst + 21, header.Extent.x);
+                Unsafe.WriteUnaligned(dst + 25, header.Extent.y);
+                Unsafe.WriteUnaligned(dst + 29, header.Extent.z);
+                Unsafe.WriteUnaligned(dst + 33, windowOffset);
+                Unsafe.WriteUnaligned(dst + 37, windowSize);
+                Unsafe.WriteUnaligned(dst + 41, packedVisibleOffset);
+                Unsafe.WriteUnaligned(dst + 45, 0u);
+                // [49..59] DrawShapeOp (baseVertex = 0, count = 0)
+                dst[49] = DrawShapeOp;
+                dst[50] = topology is MeshTopology t ? (byte)t : DrawShapeMeshTopology;
+                Unsafe.WriteUnaligned(dst + 51, 0);
+                Unsafe.WriteUnaligned(dst + 55, 0u);
+                // [59..77] DrawSetupOp (Instances = 1, Indexed = true, Indices = 0)
+                dst[59] = DrawSetupOp;
+                Unsafe.WriteUnaligned(dst + 60, 1u);
+                Unsafe.WriteUnaligned(dst + 64, argsBuffer);
+                Unsafe.WriteUnaligned(dst + 72, argsOffset);
+                dst[76] = 1;
+                // [77..77+drawBytes] DrawOp
+                byte* d = dst + 77;
+                d[0] = DrawOp;
+                Unsafe.WriteUnaligned(d + 1, mesh);
+                Unsafe.WriteUnaligned(d + 9, submesh);
+                Unsafe.WriteUnaligned(d + 13, material);
+                Unsafe.WriteUnaligned(d + 21, pass);
+                Unsafe.WriteUnaligned(d + 25, model);
+                Unsafe.WriteUnaligned(d + 89, color);
+                Unsafe.WriteUnaligned(d + 105, 0UL);
+                d[113] = flags;
+                Unsafe.WriteUnaligned(d + 114, default(Rect));
+                if (reusePropSet) Unsafe.WriteUnaligned(d + 130, reusePropSetId);
+            }
+            s_Length = pos + totalBytes;
+            return true;
+        }
+
         internal static void Draw(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model, Color color,
             ulong mainTexture = 0, Rect? clip = null, Dictionary<int, object> properties = null, bool rawWinding = false, bool flipWinding = false,
             DrawTint tint = DrawTint.None, bool immutableProperties = false,

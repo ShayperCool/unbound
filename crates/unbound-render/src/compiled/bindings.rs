@@ -102,6 +102,10 @@ pub(super) struct ProgramBindings {
     pub(super) all_dots_metadata_cacheable: bool,
     /// Bitmask of uniform bindings (`< MAX_UNIFORM_BINDINGS`) containing DOTS metadata uniforms.
     pub(super) dots_metadata_mask: u8,
+    /// When this program has exactly one standalone `UnityInstancingDOTS_InstanceVisibility`
+    /// binding (`< MAX_UNIFORM_BINDINGS`) and no other per-draw DOTS bindings, stores its binding
+    /// index so consecutive/repeated DOTS draws can reuse all other binding offsets in O(1).
+    pub(super) standalone_dots_vis_binding: Option<u8>,
 }
 
 impl ProgramBindings {
@@ -399,6 +403,23 @@ impl ProgramBindings {
             }
         });
 
+        let mut standalone_dots_vis_binding: Option<u8> = None;
+        let mut standalone_vis_valid = bindings.len() <= MAX_UNIFORM_BINDINGS;
+        for (k, b) in bindings.iter().enumerate() {
+            if b.is_standalone_dots_visibility {
+                if standalone_dots_vis_binding.is_some() || k >= MAX_UNIFORM_BINDINGS {
+                    standalone_vis_valid = false;
+                } else {
+                    standalone_dots_vis_binding = Some(k as u8);
+                }
+            } else if b.has_per_draw_dots {
+                standalone_vis_valid = false;
+            }
+        }
+        if !standalone_vis_valid {
+            standalone_dots_vis_binding = None;
+        }
+
         let max_draw_bytes = bindings
             .iter()
             .map(|b| binding_alloc_size(b.size))
@@ -421,6 +442,7 @@ impl ProgramBindings {
             all_dots_metadata_standalone,
             all_dots_metadata_cacheable,
             dots_metadata_mask,
+            standalone_dots_vis_binding,
         }
     }
 

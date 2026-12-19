@@ -807,6 +807,70 @@ pub(super) fn push_program_uniforms_with_hints(
 
     let effective_props_range = props_range.or_else(|| dots_hint.and_then(|h| h.props_range));
 
+    // Fast path 00: whole-draw DOTS fast cache when all non-visibility bindings are cached and
+    // only a single standalone `UnityInstancingDOTS_InstanceVisibility` binding needs a compact
+    // per-draw slot allocation. Skips override scanning, binding_cache_key hashing, and per-binding
+    // hash lookups on repeated/interleaved SRP-batched DOTS draws.
+    let dots_fast_key = if let Some(vis_k) = layout.standalone_dots_vis_binding
+        && layout.all_dots_metadata_cacheable
+        && let Some(hint) = dots_hint
+        && let Some((p_start, p_len)) = hint.props_range
+        && let Some(block_ref) = block
+        && allow_identity_cache
+        && values.instance.is_none()
+        && !values.instance_empty
+        && values.element.is_none()
+        && !values.gizmo_draw
+        && values.hidden.is_none()
+        && values.default_rendering_layer == 1
+        && is_identity_matrix(&values.model)
+        && is_white_color(&values.color)
+        && is_white_color(&values.sprite_color)
+    {
+        let fkey = DotsFastDrawKey {
+            program_id,
+            block_id: block_ref.id,
+            camera_id: cam.id,
+            globals_revision: values.globals_revision,
+            textures_generation: values.textures_generation,
+            main_texture_handle: values.main_texture_handle,
+            props_start: p_start,
+            props_len: p_len,
+            flags: u8::from(values.linear) | (u8::from(has_constant_buffers) << 1),
+        };
+        let hit = if let Some((lk, entry)) = caches.last_dots_fast
+            && lk == fkey
+        {
+            Some(entry)
+        } else if let Some(&entry) = caches.dots_fast_draws.get(&fkey) {
+            caches.last_dots_fast = Some((fkey, entry));
+            Some(entry)
+        } else {
+            None
+        };
+        if let Some(entry) = hit {
+            let mut cached_offsets = entry.offsets;
+            let full_alloc = binding_alloc_size(entry.vis_size);
+            let used_bytes = hint
+                .vis_elements
+                .saturating_mul(16)
+                .min(entry.vis_size as usize);
+            let compact_alloc = binding_alloc_size(used_bytes as u32).min(full_alloc);
+            cached_offsets[entry.vis_k as usize] = sink.append_zeroes(compact_alloc);
+            caches.max_tail_pad = caches.max_tail_pad.max((full_alloc - compact_alloc) as u64);
+            return (
+                DrawOffsets {
+                    offsets: cached_offsets,
+                    count: entry.binding_count,
+                },
+                true,
+            );
+        }
+        Some((fkey, vis_k))
+    } else {
+        None
+    };
+
     // Resolve all taken draw overrides against `layout.override_targets` in one pass using integer
     // `PropName` IDs so later stages avoid re-hashing every override name. When consecutive draws
     // alias the same immutable submission `draw.properties` slice (e.g. `DRAW_FLAG_REUSE_PROPERTIES`
@@ -989,6 +1053,7 @@ pub(super) fn push_program_uniforms_with_hints(
             && cb.bytes.len() >= bp.size as usize
         {
             shared_mask |= bit;
+            cb_present_mask |= bit;
             let key = (cb.handle, cb.revision, cb.offset, bp.size);
             offsets[k] = *caches.shared_constants.entry(key).or_insert_with(|| {
                 let n = bp.size as usize;
@@ -1634,6 +1699,43 @@ pub(super) fn push_program_uniforms_with_hints(
 
     let metadata_prewritten = layout.all_dots_metadata_cacheable
         && (dots_metadata_handled_mask & layout.dots_metadata_mask) == layout.dots_metadata_mask;
+    if let Some((fkey, vis_k)) = dots_fast_key
+        && metadata_prewritten
+        && override_mask == 0
+        && cb_present_mask == 0
+        && layout.bindings.len() <= MAX_UNIFORM_BINDINGS
+    {
+        let all_mask = if layout.bindings.len() == MAX_UNIFORM_BINDINGS {
+            u8::MAX
+        } else {
+            (1u8 << layout.bindings.len()) - 1
+        };
+        // Every non-visibility binding must be satisfied by a shared/cached offset (either hit
+        // directly or just populated into shared caches above).
+        let mut cached_mask = shared_mask;
+        for item in &pending_cache[..pending_count] {
+            let (key, _) = unsafe { item.assume_init() };
+            cached_mask |= 1u8 << key.binding;
+        }
+        for item in &pending_identity_cache[..pending_identity_count] {
+            let (key, _) = unsafe { item.assume_init() };
+            cached_mask |= 1u8 << key.binding;
+        }
+        for item in &pending_dots_identity_cache[..pending_dots_identity_count] {
+            let (key, _, _, _) = unsafe { item.assume_init() };
+            cached_mask |= 1u8 << key.binding;
+        }
+        if (cached_mask & all_mask) == all_mask {
+            let entry = DotsFastDrawEntry {
+                offsets,
+                vis_k,
+                binding_count: layout.bindings.len() as u8,
+                vis_size: layout.bindings[vis_k as usize].size,
+            };
+            caches.dots_fast_draws.insert(fkey, entry);
+            caches.last_dots_fast = Some((fkey, entry));
+        }
+    }
     (
         DrawOffsets {
             offsets,

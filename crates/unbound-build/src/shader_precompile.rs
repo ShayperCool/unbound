@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 22;
+const PRECOMPILE_CACHE_VERSION: u32 = 23;
 
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
@@ -1611,12 +1611,29 @@ fn build_candidate_keyword_sets_with_profile(
             } else {
                 &[false]
             };
+            // Include both the configured cascade+soft-shadow tier AND single-cascade
+            // `_MAIN_LIGHT_SHADOWS` + `_SHADOWS_SOFT` + shadowless combinations so URP 6000.0
+            // Forward+/APV scenes hit exact variants across shadow and pre-shadow passes.
+            let mut shadow_pairs: Vec<(Option<&str>, Option<&str>)> = vec![
+                (None, None),
+                (Some("_MAIN_LIGHT_SHADOWS"), Some("_SHADOWS_SOFT")),
+                (Some("_MAIN_LIGHT_SHADOWS_CASCADE"), Some("_SHADOWS_SOFT")),
+            ];
             for &soft in &soft_tiers {
+                if soft != "_SHADOWS_SOFT" {
+                    shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS_CASCADE"), Some(soft)));
+                }
+            }
+            for &(sh, soft) in &shadow_pairs {
                 for &probe in &probe_opts {
                     for &with_ssao in ssao_opts {
-                        let mut kws = Vec::with_capacity(9);
-                        kws.push("_MAIN_LIGHT_SHADOWS_CASCADE");
-                        kws.push(soft);
+                        let mut kws = Vec::with_capacity(10);
+                        if let Some(s) = sh {
+                            kws.push(s);
+                        }
+                        if let Some(sf) = soft {
+                            kws.push(sf);
+                        }
                         if urp_profile.forward_plus {
                             kws.push("_FORWARD_PLUS");
                         }
@@ -1633,17 +1650,30 @@ fn build_candidate_keyword_sets_with_profile(
                             kws.push(p);
                         }
                         active_profile_extras.push(kws.clone());
-                        if !with_ssao {
+                        if urp_profile.gpu_resident_drawer {
+                            let mut with_legacy_lm = kws.clone();
+                            with_legacy_lm.push("USE_LEGACY_LIGHTMAPS");
+                            active_profile_extras.push(with_legacy_lm);
+                        }
+                        if !with_ssao && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE") {
                             let mut with_fog = kws.clone();
                             with_fog.push("FOG_LINEAR");
                             active_profile_extras.push(with_fog);
                         }
-                        if probe.is_none() {
+                        if probe.is_none() && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE") {
                             let mut with_lm = kws;
                             with_lm.push("LIGHTMAP_ON");
                             active_profile_extras.push(with_lm);
                         }
                     }
+                }
+            }
+            if shader_name == "Universal Render Pipeline/Terrain/Lit" {
+                let n = active_profile_extras.len();
+                for i in 0..n {
+                    let mut terrain = active_profile_extras[i].clone();
+                    terrain.push("_TERRAIN_INSTANCED_PERPIXEL_NORMAL");
+                    active_profile_extras.push(terrain);
                 }
             }
             for base in &base_sets {

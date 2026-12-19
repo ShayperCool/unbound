@@ -57,6 +57,13 @@ impl DotsLayout {
         self.visibility.is_some()
     }
 
+    /// Whether the program uses uniform-buffer window copies for `unity_DOTSInstanceData`
+    /// (OpenGL Core constant-buffer mode; false on Vulkan/Metal storage-buffer mode).
+    #[inline]
+    pub fn has_window(&self) -> bool {
+        self.instance_data.is_some()
+    }
+
     /// Whether a cbuffer is written per draw by the DOTS instancing path (must stay per-draw).
     pub fn uses_block(name: &str) -> bool {
         name == VISIBILITY_BLOCK

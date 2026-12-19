@@ -2842,6 +2842,11 @@ namespace Unbound.Runtime
                 int lastPassCount = 1;
                 int lastSrpPassIndex = -1;
                 bool lastHasDisabledTagPass = false;
+                Material lastDotsKeyMat = null;
+                int lastDotsKeyPass = int.MinValue;
+                bool lastDotsKeyFlip = false;
+                ulong lastDotsSrpKey = 0;
+                bool traceDetail = Trace.RenderDetailOn;
                 bool hasOverride = overrideMaterial != null || overrideShader != null;
                 bool profileDraw = overrideMaterial == null;
                 bool isTaggedPass = pass == GfxStream.TaggedPasses;
@@ -2930,6 +2935,40 @@ namespace Unbound.Runtime
                         // Path 1: Coalesce consecutive static-batched draws with contiguous index ranges
                         // in the combined mesh into a single DrawIndexRange + Draw call.
                         bool notDots = !item.Dots.HasValue;
+                        if (!notDots && !motion && !traceDetail && item.Renderer == null && item.Lighting == null
+                            && item.Masked == null && !item.CanvasDraw && !item.Setup.HasValue
+                            && (item.TypedProperties == null || item.TypedProperties.Count == 0)
+                            && (!item.RenderingLayerMask.HasValue || item.RenderingLayerMask.Value == DefaultRenderingLayerMask))
+                        {
+                            var dots = item.Dots.Value;
+                            uint targetBits = keywords.GlobalBits;
+                            if (measureDotsCrossFade)
+                            {
+                                if (dots.LodCrossFadeKeyword) targetBits |= BakedLighting.KeywordLodFadeCrossFade;
+                                else targetBits &= ~BakedLighting.KeywordLodFadeCrossFade;
+                            }
+                            keywords.Apply(targetBits);
+                            s_DrawCount++;
+                            ulong dotsSrpKey = 0UL;
+                            if (srpBatcherSetPass)
+                            {
+                                bool flip = (dots.Header.Flags & 1u) != 0;
+                                if (ReferenceEquals(effectiveDrawMat, lastDotsKeyMat) && srpPassIndex == lastDotsKeyPass && flip == lastDotsKeyFlip)
+                                {
+                                    dotsSrpKey = lastDotsSrpKey;
+                                }
+                                else
+                                {
+                                    lastDotsKeyMat = effectiveDrawMat;
+                                    lastDotsKeyPass = srpPassIndex;
+                                    lastDotsKeyFlip = flip;
+                                    dotsSrpKey = lastDotsSrpKey = ComputeSrpSetPassKey(effectiveDrawMat, srpPassIndex, flip, drawMode: 2u);
+                                }
+                            }
+                            Unbound.Runtime.BatchCulling.Draw(in item, dots, materialHandles[i], pass, item.Properties, drawnPasses,
+                                manageCrossFadeKeyword: false, srpSetPassKey: dotsSrpKey);
+                            continue;
+                        }
                         if (notDots && allowCoalescing && item.StaticBatchIndexCount > 0 && i + 1 < count
                             && CanCoalesceStaticBatch(in item, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
                                 out var headSbMr, out bool headSbLm, out var headSbWind, out bool headSbWindDrawn, out bool headSbWindMotion))

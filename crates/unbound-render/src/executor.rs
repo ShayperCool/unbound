@@ -819,6 +819,10 @@ struct DrawBatchAndStagingState {
     pending_texture_storage: rustc_hash::FxHashSet<wgpu::Texture>,
     /// Buffer handles referenced by unsubmitted ops in `deferred_passes`.
     pending_buffer_handles: rustc_hash::FxHashSet<u64>,
+    last_pending_buffer: u64,
+    /// 1-entry MRU cache for validated indirect arguments buffers (`handle, byte_size, buffer`),
+    /// invalidated on `CreateBuffer`, `ReleaseBuffer`, and `reset_pending_batch`.
+    last_indirect_args: Option<(u64, u64, wgpu::Buffer)>,
     /// Depth copies the dispatch being planned needs updated before it.
     dispatch_fills: Vec<u64>,
     /// Copies the pass being planned needs before it (integer copies of its textures).

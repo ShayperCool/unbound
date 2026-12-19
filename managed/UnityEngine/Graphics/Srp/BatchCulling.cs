@@ -1290,12 +1290,18 @@ namespace Unbound.Runtime
                     var command = d.indirectDrawCommands[dots.Command];
                     var batch = dots.Batch ?? group?.GetBatch(command.batchID);
                     if (batch == null || !PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out uint packed)) return;
-                    GfxStream.DotsDraw(dots.Header, batch.Offset, batch.Window, packed, null, 0);
-                    GfxStream.DrawShape(IndirectTopology(command.topology), 0);
-                    GfxStream.DrawSetup(new DrawSetup { Instances = 1, Args = command.indirectArgsBufferHandle.value, Offset = command.indirectArgsBufferOffset, Indexed = true });
+                    var topo = IndirectTopology(command.topology);
                     Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                     if (srpSetPassKey != 0) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(srpSetPassKey);
-                    GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties, immutableProperties: ReferenceEquals(properties, item.Properties));
+                    bool immutable = ReferenceEquals(properties, item.Properties);
+                    if (immutable && GfxStream.TryDotsIndirectDrawFast(dots.Header, batch.Offset, batch.Window, packed, topo,
+                        command.indirectArgsBufferHandle.value, command.indirectArgsBufferOffset,
+                        item.Mesh, item.Submesh, material, pass, item.Model, item.Color, properties))
+                        return;
+                    GfxStream.DotsDraw(dots.Header, batch.Offset, batch.Window, packed, null, 0);
+                    GfxStream.DrawShape(topo, 0);
+                    GfxStream.DrawSetup(new DrawSetup { Instances = 1, Args = command.indirectArgsBufferHandle.value, Offset = command.indirectArgsBufferOffset, Indexed = true });
+                    GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties, immutableProperties: immutable);
                     return;
                 }
                 case CommandKind.ProceduralIndirect:

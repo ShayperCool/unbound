@@ -1105,17 +1105,41 @@ impl UnityRenderer {
                         // draws), and GPU-instanced SRP draws (including the first draw of a pass
                         // when `!open`): avoids `planned_scratch` and falls back to `plan_draw` on
                         // cache miss.
+                        let mut cached_indirect_args: Option<(u64, wgpu::Buffer)> = None;
                         let simple_draw_setup_ok = match self.state.draw_setup {
                             None => true,
                             Some((_, 0, _, _)) => true,
                             Some((_, args, offset, indexed)) => {
-                                self.gpu.indirect_execution
+                                let size = if indexed { INDIRECT_ARGS_SLOT } else { 16 };
+                                if self.gpu.indirect_execution
                                     && self.gpu.conventions.indirect_instance_id_from_start
-                                    && self.resources.buffers.get(&args).is_some_and(|b| {
-                                        let size = if indexed { INDIRECT_ARGS_SLOT } else { 16 };
-                                        u64::from(offset) % 4 == 0
-                                            && u64::from(offset) + size <= b.buffer.size()
-                                    })
+                                    && u64::from(offset) % 4 == 0
+                                {
+                                    let entry = if let Some((h, sz, buf)) =
+                                        &self.batch.last_indirect_args
+                                        && *h == args
+                                    {
+                                        Some((*sz, buf.clone()))
+                                    } else if let Some(b) = self.resources.buffers.get(&args) {
+                                        let sz = b.buffer.size();
+                                        let buf = b.buffer.clone();
+                                        self.batch.last_indirect_args =
+                                            Some((args, sz, buf.clone()));
+                                        Some((sz, buf))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((sz, buf)) = entry
+                                        && u64::from(offset) + size <= sz
+                                    {
+                                        cached_indirect_args = Some((args, buf));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
                             }
                         };
                         if !self.targets.framebuffer_dirty
@@ -1176,14 +1200,14 @@ impl UnityRenderer {
                                             self.state.draw_setup.take()
                                         {
                                             if args != 0 {
-                                                self.batch.pending_buffer_handles.insert(args);
-                                                let source = self
-                                                    .resources
-                                                    .buffers
-                                                    .get(&args)
+                                                if self.batch.last_pending_buffer != args {
+                                                    self.batch.pending_buffer_handles.insert(args);
+                                                    self.batch.last_pending_buffer = args;
+                                                }
+                                                let source = cached_indirect_args
+                                                    .take()
                                                     .expect("validated indirect args")
-                                                    .buffer
-                                                    .clone();
+                                                    .1;
                                                 d.instances = instances.max(1);
                                                 d.indirect =
                                                     Some((source, u64::from(offset), indexed));
@@ -1282,14 +1306,14 @@ impl UnityRenderer {
                                             self.state.draw_setup.take()
                                         {
                                             if args != 0 {
-                                                self.batch.pending_buffer_handles.insert(args);
-                                                let source = self
-                                                    .resources
-                                                    .buffers
-                                                    .get(&args)
+                                                if self.batch.last_pending_buffer != args {
+                                                    self.batch.pending_buffer_handles.insert(args);
+                                                    self.batch.last_pending_buffer = args;
+                                                }
+                                                let source = cached_indirect_args
+                                                    .take()
                                                     .expect("validated indirect args")
-                                                    .buffer
-                                                    .clone();
+                                                    .1;
                                                 d.instances = instances.max(1);
                                                 d.indirect =
                                                     Some((source, u64::from(offset), indexed));
@@ -1842,6 +1866,14 @@ impl UnityRenderer {
                         size,
                         usage,
                     } => {
+                        if self
+                            .batch
+                            .last_indirect_args
+                            .as_ref()
+                            .is_some_and(|(h, _, _)| *h == handle)
+                        {
+                            self.batch.last_indirect_args = None;
+                        }
                         // Allocates a fresh `wgpu::Buffer`; unsubmitted ops keep their cloned
                         // references to any earlier buffer of this handle.
                         self.create_buffer(handle, size, usage);
@@ -1860,6 +1892,14 @@ impl UnityRenderer {
                         );
                     }
                     &Command::ReleaseBuffer(handle) => {
+                        if self
+                            .batch
+                            .last_indirect_args
+                            .as_ref()
+                            .is_some_and(|(h, _, _)| *h == handle)
+                        {
+                            self.batch.last_indirect_args = None;
+                        }
                         // Unsubmitted ops hold cloned `wgpu::Buffer` references until `encode()`.
                         self.release_buffer(handle);
                     }

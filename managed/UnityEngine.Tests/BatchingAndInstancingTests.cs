@@ -802,5 +802,59 @@ namespace UnityEngine.Tests
                 FrameBuilder.Sources.AddRange(prevSources);
             }
         }
+
+        [Fact]
+        public unsafe void TryDotsIndirectDrawFast_MatchesStandardFourCallStreamBytes()
+        {
+            var header = new Unbound.Runtime.BatchCulling.Header
+            {
+                RenderingLayer = 1u,
+                Flags = 3u,
+                Center = new Vector3(1f, 2f, 3f),
+                Extent = new Vector3(4f, 5f, 6f),
+            };
+            var propsA = new Dictionary<int, object> { [Shader.PropertyToID("_BaseColor")] = new Vector4(1f, 0.5f, 0.25f, 1f) };
+            var propsB = new Dictionary<int, object> { [Shader.PropertyToID("_BaseColor")] = new Vector4(0.25f, 0.5f, 1f, 1f) };
+            var model = Matrix4x4.identity;
+            var color = Color.white;
+
+            // Record reference stream using the 4-call path: define A, reuse A (consecutive), define B, reuse A (interleaved).
+            GfxStream.Flush();
+            GfxStream.Draw(11UL, 0, 21UL, GfxStream.TaggedPasses, model, color, 0, null, propsA, immutableProperties: true);
+            GfxStream.DotsDraw(header, 16u, 64u, 7u, null, 0);
+            GfxStream.DrawShape(MeshTopology.Triangles, 0);
+            GfxStream.DrawSetup(new Unbound.Runtime.DrawSetup { Instances = 1, Args = 99UL, Offset = 40u, Indexed = true });
+            GfxStream.Draw(12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, 0, null, propsA, immutableProperties: true);
+            GfxStream.Draw(13UL, 0, 23UL, GfxStream.TaggedPasses, model, color, 0, null, propsB, immutableProperties: true);
+            GfxStream.DotsDraw(header, 32u, 128u, 9u, null, 0);
+            GfxStream.DrawShape(null, 0);
+            GfxStream.DrawSetup(new Unbound.Runtime.DrawSetup { Instances = 1, Args = 99UL, Offset = 80u, Indexed = true });
+            GfxStream.Draw(14UL, 2, 24UL, GfxStream.TaggedPasses, model, color, 0, null, propsA, immutableProperties: true);
+            byte[] expected = GfxStream.Recorded.ToArray();
+
+            // Record fast-path stream for the same sequence.
+            GfxStream.Flush();
+            // Control: unseen properties return false.
+            Assert.False(GfxStream.TryDotsIndirectDrawFast(header, 16u, 64u, 7u, MeshTopology.Triangles, 99UL, 40u, 12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, propsA));
+            GfxStream.Draw(11UL, 0, 21UL, GfxStream.TaggedPasses, model, color, 0, null, propsA, immutableProperties: true);
+            Assert.True(GfxStream.TryDotsIndirectDrawFast(header, 16u, 64u, 7u, MeshTopology.Triangles, 99UL, 40u, 12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, propsA));
+            GfxStream.Draw(13UL, 0, 23UL, GfxStream.TaggedPasses, model, color, 0, null, propsB, immutableProperties: true);
+            Assert.True(GfxStream.TryDotsIndirectDrawFast(header, 32u, 128u, 9u, null, 99UL, 80u, 14UL, 2, 24UL, GfxStream.TaggedPasses, model, color, propsA));
+            byte[] actual = GfxStream.Recorded.ToArray();
+
+            Assert.Equal(expected, actual);
+
+            // Control: active scissor forces fallback.
+            GfxStream.Scissor(new Rect(0, 0, 10, 10));
+            try
+            {
+                Assert.False(GfxStream.TryDotsIndirectDrawFast(header, 16u, 64u, 7u, MeshTopology.Triangles, 99UL, 40u, 12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, propsA));
+            }
+            finally
+            {
+                GfxStream.Scissor(null);
+                GfxStream.Flush();
+            }
+        }
     }
 }

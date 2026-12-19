@@ -490,6 +490,8 @@ impl UnityRenderer {
                 pending_texture_handles: Default::default(),
                 pending_texture_storage: Default::default(),
                 pending_buffer_handles: Default::default(),
+                last_pending_buffer: 0,
+                last_indirect_args: None,
                 dispatch_fills: Vec::new(),
                 pre_draw: Vec::new(),
                 pre_copies: Vec::new(),
@@ -872,6 +874,8 @@ impl UnityRenderer {
         self.batch.pending_texture_handles.clear();
         self.batch.pending_texture_storage.clear();
         self.batch.pending_buffer_handles.clear();
+        self.batch.last_pending_buffer = 0;
+        self.batch.last_indirect_args = None;
     }
 
     pub(super) fn texture_storage_pending(&self, handle: u64) -> bool {

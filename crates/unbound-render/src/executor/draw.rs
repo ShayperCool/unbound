@@ -493,7 +493,8 @@ impl UnityRenderer {
         let dots_flip = dots.is_some_and(|(d, _)| {
             d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
         });
-        let mirrored = !draw.raw_winding && determinant3(&draw.model) < 0.0;
+        let mirrored =
+            !draw.raw_winding && draw.model != IDENTITY && determinant3(&draw.model) < 0.0;
         let winding_flip = ((mirrored != draw.flip_winding) != top_down) != dots_flip;
         let tex_override_hash = if has_texture_override {
             texture_overrides_hash(overrides, true, draw.main_texture)
@@ -867,10 +868,11 @@ impl UnityRenderer {
         }
         let mut window = None;
         if let Some((dots_draw, visible)) = dots {
-            if dots_data_buf != 0 {
+            if dots_data_buf != 0 && self.batch.last_pending_buffer != dots_data_buf {
                 self.batch.pending_buffer_handles.insert(dots_data_buf);
+                self.batch.last_pending_buffer = dots_data_buf;
             }
-            let data = (dots_data_buf != 0)
+            let data = (dots_data_buf != 0 && self.shaders.compiled.dots_has_window(id))
                 .then(|| self.resources.buffers.get(&dots_data_buf))
                 .flatten();
             let data_size = data.map_or(0, |b| b.size);

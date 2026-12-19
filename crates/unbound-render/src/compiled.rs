@@ -334,6 +334,29 @@ const FALLBACK_DATA_SHRINK_CAP: usize = 256 * 1024;
 const TEMPLATE_ARENA_SHRINK_CAP: usize = 1024 * 1024;
 
 /// Reusable per-submission uniform data slab, sharing caches, and pass-wide base templates.
+/// Key for whole-draw uniform-offset caching on plain identity-model DOTS draws that share
+/// all non-visibility bindings and only allocate a fresh standalone visibility slot per draw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DotsFastDrawKey {
+    pub(super) program_id: u32,
+    pub(super) block_id: u64,
+    pub(super) camera_id: u64,
+    pub(super) globals_revision: u64,
+    pub(super) textures_generation: u64,
+    pub(super) main_texture_handle: u64,
+    pub(super) props_start: u32,
+    pub(super) props_len: u32,
+    pub(super) flags: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DotsFastDrawEntry {
+    pub(super) offsets: [u32; MAX_UNIFORM_BINDINGS],
+    pub(super) vis_k: u8,
+    pub(super) binding_count: u8,
+    pub(super) vis_size: u32,
+}
+
 #[derive(Default)]
 struct UniformCaches {
     /// Fallback/test CPU uniform bytes for the current submission.
@@ -394,6 +417,9 @@ struct UniformCaches {
     /// Per-binding 1-entry MRU cache mapping `(SharedBindingKey, props_start, props_len) -> offset`
     /// for Fast Path 3 shared override bindings, avoiding signature building and hashing on repeats.
     last_override_props: [Option<(SharedBindingKey, u32, u32, u32)>; MAX_UNIFORM_BINDINGS],
+    /// Submission-scoped whole-draw fast cache for DOTS draws with a standalone visibility binding.
+    dots_fast_draws: HashMap<DotsFastDrawKey, DotsFastDrawEntry>,
+    last_dots_fast: Option<(DotsFastDrawKey, DotsFastDrawEntry)>,
 }
 
 /// Optional per-draw hints for DOTS instancing uniform packing.
@@ -428,6 +454,8 @@ impl UniformCaches {
         self.override_scratch.clear();
         self.last_override_scan = None;
         self.last_override_props = [None; MAX_UNIFORM_BINDINGS];
+        self.dots_fast_draws.clear();
+        self.last_dots_fast = None;
     }
 
     fn clear(&mut self) {
@@ -458,6 +486,8 @@ impl UniformCaches {
         self.override_scratch.clear();
         self.last_override_scan = None;
         self.last_override_props = [None; MAX_UNIFORM_BINDINGS];
+        self.dots_fast_draws.clear();
+        self.last_dots_fast = None;
     }
 }
 
@@ -1041,6 +1071,12 @@ impl CompiledPrograms {
         self.programs[id as usize].dots.instanced()
     }
 
+    /// Whether a program copies a `unity_DOTSInstanceData` uniform window per draw (OpenGL Core).
+    #[inline]
+    pub fn dots_has_window(&self, id: u32) -> bool {
+        self.programs[id as usize].dots.has_window()
+    }
+
     /// Whether a program reads hardware GPU instancing arrays compatible with `flags` and
     /// `count`, and has all used instancing fields supported by [`Self::write_instanced_batch`].
     pub fn gpu_instanced(&self, id: u32, flags: u8, count: u32) -> bool {
@@ -1102,10 +1138,11 @@ impl CompiledPrograms {
     /// Ensures an active mapped staging chunk has room for one draw of `id`, acquiring or rolling
     /// over through `acquire` as needed. Falls back cleanly to CPU `caches.data` if `acquire`
     /// returns `None` or mapping fails.
+    #[inline]
     pub fn ensure_mapped_chunk(
         &mut self,
         id: u32,
-        mut acquire: impl FnMut(u64) -> Option<(wgpu::Buffer, u64, u64)>,
+        acquire: impl FnMut(u64) -> Option<(wgpu::Buffer, u64, u64)>,
     ) {
         if !self.caches.data.is_empty() {
             return;
@@ -1116,6 +1153,16 @@ impl CompiledPrograms {
         {
             return;
         }
+        self.ensure_mapped_chunk_slow(need, acquire);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_mapped_chunk_slow(
+        &mut self,
+        need: usize,
+        mut acquire: impl FnMut(u64) -> Option<(wgpu::Buffer, u64, u64)>,
+    ) {
         let next_dst = if let Some(active) = self.caches.mapped_active.take() {
             if active.written > 0 {
                 let end = active.dst_offset + active.written as u64;

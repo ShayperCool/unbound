@@ -1932,6 +1932,66 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
             .unwrap(),
     );
     assert_eq!(m3, 0x00AB_CDEF);
+    assert_eq!(
+        caches.dots_fast_draws.len(),
+        2,
+        "whole-draw DOTS fast cache must hold both distinct props_range entries"
+    );
+
+    // Interleaved return to props_range A hits `dots_fast_draws` with cached binding 0 and a fresh
+    // compact visibility slot at binding 1.
+    let (o4, pre4) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_a,
+        &cam,
+        false,
+        true,
+        hint_a,
+        None,
+        &mut caches,
+    );
+    assert!(pre4);
+    assert_eq!(o4.offsets[0], o1.offsets[0]);
+    assert_ne!(o4.offsets[1], o2.offsets[1]);
+    assert_ne!(o4.offsets[1], o3.offsets[1]);
+
+    // Control: clearing batch property caches invalidates `dots_fast_draws` so a subsequent batch
+    // reusing `(10, 1)` with different metadata values writes fresh metadata bytes.
+    caches.clear_batch_props_caches();
+    assert!(caches.dots_fast_draws.is_empty());
+    let ov_c = vec![(meta_key, PropertyValue::Int(0x00CA_FEBA))];
+    let v_c = DrawValues {
+        overrides: &ov_c,
+        ..v_a
+    };
+    let (o5, pre5) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_c,
+        &cam,
+        false,
+        true,
+        hint_a,
+        None,
+        &mut caches,
+    );
+    assert!(pre5);
+    assert_ne!(o5.offsets[0], o1.offsets[0]);
+    let m5 = u32::from_le_bytes(
+        caches.data[o5.offsets[0] as usize + 64..o5.offsets[0] as usize + 68]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(m5, 0x00CA_FEBA);
 }
 
 #[test]
