@@ -104,11 +104,61 @@ namespace Unbound.Runtime
         internal uint* OutResults;
     }
 
+    /// <summary>Per-system culling and world bounds batch job mirroring <c>NativeParticleBoundsJob</c>
+    /// in <c>crates/unbound-world/src/particles.rs</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeParticleBoundsJob
+    {
+        internal ParticleSystem.Particle* Particles;
+        internal uint Count;
+        internal uint Flags;
+        internal uint CurveBase;
+        internal uint Pad0;
+        internal Matrix4x4 ToWorld;
+        internal Vector3 LinearScale;
+        internal float Reach;
+        internal Vector3 Emitter;
+        internal float SpeedReach;
+        internal Vector2 SizeBySpeedRange;
+        internal float MaxScale;
+        internal float HalfMaxScale;
+    }
+
+    /// <summary>Output culling and world bounds mirroring <c>NativeParticleBoundsResult</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeParticleBoundsResult
+    {
+        internal Vector3 CullCenter;
+        internal uint HasCull;
+        internal Vector3 CullSize;
+        internal uint HasWorld;
+        internal Vector3 WorldCenter;
+        internal uint Pad0;
+        internal Vector3 WorldSize;
+        internal uint Pad1;
+    }
+
+    /// <summary>Parallel bounds batch request mirroring <c>NativeParticleBoundsBatchRequest</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeParticleBoundsBatchRequest
+    {
+        internal uint StructSize;
+        internal uint JobSize;
+        internal NativeParticleBoundsJob* Jobs;
+        internal uint JobCount;
+        internal uint CurveCount;
+        internal NativeParticleCurve* Curves;
+        internal NativeParticleKeyframe* Keys;
+        internal uint KeyCount;
+        internal uint Pad0;
+        internal NativeParticleBoundsResult* OutResults;
+    }
+
     /// <summary>Native particle simulation C function table (<c>crates/unbound-world/src/particles.rs</c>).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ParticleApi
     {
-        internal const uint CurrentVersion = 3;
+        internal const uint CurrentVersion = 4;
 
         internal uint Version;
         internal uint ParticleSize;
@@ -119,6 +169,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<ParticleSystem.Particle*, uint, NativeParticleStepConfig*, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, UnityEngine.Random.State*, byte*, Vector3*, float*, uint> StepParticles;
         internal delegate* unmanaged[Cdecl]<void*> MeshApi;
         internal delegate* unmanaged[Cdecl]<NativeParticleStepBatchRequest*, uint> StepParticlesBatch;
+        internal delegate* unmanaged[Cdecl]<NativeParticleBoundsBatchRequest*, uint> ComputeBoundsBatch;
     }
 
     /// <summary>
@@ -214,9 +265,31 @@ namespace Unbound.Runtime
         [ThreadStatic] static NativeParticleCurve[] t_Curves;
         [ThreadStatic] static NativeParticleKeyframe[] t_Keys;
 
+        internal const int BoundsCurveSizeX = 0;
+        internal const int BoundsCurveSizeY = 1;
+        internal const int BoundsCurveSizeZ = 2;
+        internal const int BoundsCurveSizeBySpeedX = 3;
+        internal const int BoundsCurveSizeBySpeedY = 4;
+        internal const int BoundsCurveSizeBySpeedZ = 5;
+        internal const int BoundsCurveNoiseSizeAmount = 6;
+        internal const int BoundsCurveSlotsPerJob = 7;
+
+        internal const uint BoundsFlagWorldSpace = 1u << 0;
+        internal const uint BoundsFlagStorage3DSize = 1u << 1;
+        internal const uint BoundsFlagHasNonUniformSizes = 1u << 2;
+        internal const uint BoundsFlagSizeEnabled = 1u << 3;
+        internal const uint BoundsFlagSizeSeparateAxes = 1u << 4;
+        internal const uint BoundsFlagSizeBySpeedEnabled = 1u << 5;
+        internal const uint BoundsFlagSizeBySpeedSeparateAxes = 1u << 6;
+        internal const uint BoundsFlagNoiseEnabled = 1u << 7;
+        internal const uint BoundsFlagHierarchyLocalAligned = 1u << 8;
+        internal const uint BoundsFlagSpeedWorldTransform = 1u << 9;
+        internal const uint BoundsFlagComputeCulling = 1u << 10;
+
         internal static bool HasNative => s_Api != null;
         internal static bool Enabled => s_Api != null && !ForceManagedFallback;
         internal static bool HasStepBatch => Enabled && s_Api->StepParticlesBatch != null;
+        internal static bool HasBoundsBatch => Enabled && s_Api->ComputeBoundsBatch != null;
 
         internal static void Install(void* table)
         {
@@ -391,6 +464,13 @@ namespace Unbound.Runtime
             if (!HasStepBatch) return false;
             var copy = request;
             return s_Api->StepParticlesBatch(&copy) != 0;
+        }
+
+        internal static bool ComputeBoundsBatch(in NativeParticleBoundsBatchRequest request)
+        {
+            if (!HasBoundsBatch) return false;
+            var copy = request;
+            return s_Api->ComputeBoundsBatch(&copy) != 0;
         }
     }
 }

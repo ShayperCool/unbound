@@ -1506,6 +1506,7 @@ namespace Unbound.Runtime
             s_InSyncDynamicRenderers = true;
             try
             {
+                ParticleSystemRenderer.PrepareBoundsBatchNative(s_DynamicRenderers, maskToSync, prepare);
                 for (int i = 0; i < s_DynamicRenderers.Count; i++)
                 {
                     var r = s_DynamicRenderers[i];
@@ -1561,6 +1562,7 @@ namespace Unbound.Runtime
         internal static void PrepareDynamicRenderersForWillRender(int cullingMask)
         {
             if (HasNative) RenderRegistry.Renderers.EnsureNativeSynced();
+            ParticleSystemRenderer.PrepareBoundsBatchNative(s_DynamicRenderers, (uint)cullingMask, prepareCulling: true);
             for (int i = 0; i < s_DynamicRenderers.Count; i++)
             {
                 var r = s_DynamicRenderers[i];

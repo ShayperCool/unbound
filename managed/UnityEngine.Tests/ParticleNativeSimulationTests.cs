@@ -1179,5 +1179,98 @@ namespace UnityEngine.Tests
                     if (go != null) Object.DestroyImmediate(go);
             }
         }
+
+        [Fact]
+        public void PrepareBoundsBatchNativeMatchesManagedCullingAndWorldBounds()
+        {
+            Assert.True(ParticleNative.HasBoundsBatch, "libunbound_world ParticleApi v4 bounds batch should be loaded");
+
+            static (Bounds[] culling, Bounds[] world) RunBounds(bool forceManaged)
+            {
+                var objects = new System.Collections.Generic.List<GameObject>();
+                var renderers = new System.Collections.Generic.List<Renderer>();
+                try
+                {
+                    ParticleNative.ForceManagedFallback = forceManaged;
+                    for (int s = 0; s < 4; s++)
+                    {
+                        var go = new GameObject($"BoundsSys_{s}");
+                        go.transform.position = new Vector3(s * 5f - 3f, s * 1.25f, -s * 2f);
+                        go.transform.rotation = Quaternion.Euler(0f, s * 30f, 0f);
+                        go.transform.localScale = new Vector3(1f + s * 0.25f, 1.5f, 0.75f + s * 0.1f);
+                        objects.Add(go);
+
+                        var ps = go.AddComponent<ParticleSystem>();
+                        ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                        ps.useAutoRandomSeed = false;
+                        ps.randomSeed = (uint)(4242 + s * 19);
+                        var main = ps.main;
+                        main.playOnAwake = false;
+                        main.simulationSpace = (s & 1) == 0 ? ParticleSystemSimulationSpace.Local : ParticleSystemSimulationSpace.World;
+                        main.startLifetime = 2f;
+                        main.startSpeed = 3f;
+                        main.startSize3D = s == 2;
+                        main.startSize = 0.8f + s * 0.3f;
+                        if (s == 1 || s == 3)
+                        {
+                            var sol = ps.sizeOverLifetime;
+                            sol.enabled = true;
+                            sol.size = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0f, 0.5f), new Keyframe(1f, 2.0f)));
+                        }
+                        if (s == 3)
+                        {
+                            var sbs = ps.sizeBySpeed;
+                            sbs.enabled = true;
+                            sbs.range = new Vector2(0f, 5f);
+                            sbs.size = new ParticleSystem.MinMaxCurve(1.5f);
+                        }
+                        var psr = go.GetComponent<ParticleSystemRenderer>();
+                        if (s == 1)
+                        {
+                            psr.renderMode = ParticleSystemRenderMode.Stretch;
+                            psr.velocityScale = 0.4f;
+                            psr.lengthScale = 1.5f;
+                        }
+                        ps.Emit(48);
+                        ps.Simulate(0.35f, withChildren: false, restart: false);
+                        renderers.Add(psr);
+                    }
+
+                    if (!forceManaged)
+                        ParticleSystemRenderer.PrepareBoundsBatchNative(renderers, ~0u, prepareCulling: true);
+
+                    var culling = new Bounds[renderers.Count];
+                    var world = new Bounds[renderers.Count];
+                    for (int i = 0; i < renderers.Count; i++)
+                    {
+                        renderers[i].PrepareCullingBounds();
+                        culling[i] = renderers[i].CullingBounds;
+                        world[i] = renderers[i].bounds;
+                    }
+                    return (culling, world);
+                }
+                finally
+                {
+                    ParticleNative.ForceManagedFallback = false;
+                    foreach (var go in objects)
+                        if (go != null) Object.DestroyImmediate(go);
+                }
+            }
+
+            var managed = RunBounds(forceManaged: true);
+            var native = RunBounds(forceManaged: false);
+
+            for (int i = 0; i < managed.culling.Length; i++)
+            {
+                Assert.True((managed.culling[i].center - native.culling[i].center).magnitude < 1e-4f,
+                    $"System {i} culling center mismatch: managed={managed.culling[i].center} native={native.culling[i].center}");
+                Assert.True((managed.culling[i].size - native.culling[i].size).magnitude < 1e-4f,
+                    $"System {i} culling size mismatch: managed={managed.culling[i].size} native={native.culling[i].size}");
+                Assert.True((managed.world[i].center - native.world[i].center).magnitude < 1e-4f,
+                    $"System {i} world center mismatch: managed={managed.world[i].center} native={native.world[i].center}");
+                Assert.True((managed.world[i].size - native.world[i].size).magnitude < 1e-4f,
+                    $"System {i} world size mismatch: managed={managed.world[i].size} native={native.world[i].size}");
+            }
+        }
     }
 }

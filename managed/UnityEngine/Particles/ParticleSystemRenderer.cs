@@ -486,7 +486,13 @@ namespace UnityEngine
             {
                 return m_CachedLocalBounds;
             }
-            var world = WorldBounds(ps, in toWorld, scale);
+            var world = (ReferenceEquals(ps, m_CachedWorldBoundsSystem)
+                && psVer == m_CachedWorldBoundsVersion
+                && count == m_CachedWorldBoundsCount
+                && FloatBits.Same(scale, m_CachedWorldBoundsScale)
+                && SameMatrixBits(in toWorld, in m_CachedWorldBoundsToWorld))
+                ? m_CachedWorldBounds
+                : WorldBounds(ps, in toWorld, scale);
             // The world box back in the transform's space (its corners' box).
             var inv = t.worldToLocalMatrix;
             var c = inv.MultiplyPoint3x4(world.center);
@@ -511,6 +517,262 @@ namespace UnityEngine
         }
 
         // ------------------------------------------------------------------ culling bounds
+
+        ParticleSystem m_CachedWorldBoundsSystem;
+        int m_CachedWorldBoundsVersion = -1, m_CachedWorldBoundsCount = -1;
+        Matrix4x4 m_CachedWorldBoundsToWorld;
+        Vector3 m_CachedWorldBoundsScale;
+        Bounds m_CachedWorldBounds;
+
+        struct PendingBoundsJob
+        {
+            internal ParticleSystemRenderer Renderer;
+            internal ParticleSystem System;
+            internal Matrix4x4 ToWorld;
+            internal Vector3 EmitterScale;
+            internal int Frame;
+            internal int StateVersion;
+            internal int Count;
+            internal float TotalTime;
+            internal bool ComputeCulling;
+        }
+
+        static PendingBoundsJob[] s_BoundsPending = new PendingBoundsJob[64];
+        static NativeParticleBoundsJob[] s_BoundsJobs = new NativeParticleBoundsJob[64];
+        static NativeParticleBoundsResult[] s_BoundsResults = new NativeParticleBoundsResult[64];
+        static NativeParticleCurve[] s_BoundsCurves = new NativeParticleCurve[64 * ParticleNative.BoundsCurveSlotsPerJob];
+
+        /// <summary>Batch-computes culling and world bounds for all dirty eligible
+        /// <see cref="ParticleSystemRenderer"/>s in <paramref name="dynamicRenderers"/> in one
+        /// parallel native Rust pass, populating both <see cref="m_CullingBounds"/> and the
+        /// <see cref="GetLocalBounds"/> world-bounds cache to eliminate redundant per-frame
+        /// managed particle loops across culling and dynamic-renderer sync.</summary>
+        internal static unsafe void PrepareBoundsBatchNative(List<Renderer> dynamicRenderers, uint cullingMask, bool prepareCulling)
+        {
+            if (dynamicRenderers == null || dynamicRenderers.Count == 0 || cullingMask == 0 || !ParticleNative.HasBoundsBatch)
+                return;
+
+            int frame = Time.frameCount;
+            bool measuredTrailsBake = Compat.ParticleTrailsAndBakeMeasured;
+            var keys = ParticleNative.EnsureKeys(0);
+            int keyCount = 0;
+            int curveCount = 0;
+            int jobCount = 0;
+
+            for (int i = 0; i < dynamicRenderers.Count; i++)
+            {
+                if (dynamicRenderers[i] is not ParticleSystemRenderer r || r.m_Destroyed || r.forceRenderingOff || !r.m_Enabled)
+                    continue;
+                var go = r.m_GameObject;
+                if (go == null || (cullingMask & (1u << go.m_Layer)) == 0 || !go.ActiveInHierarchyNoThrow)
+                    continue;
+                var ps = r.System;
+                if (ps == null || ps.m_DrawPending || ps.m_Count <= 0 || ps.m_Particles.Length < ps.m_Count)
+                    continue;
+
+                bool wantCull = false;
+                if (prepareCulling)
+                {
+                    if (!(ps.m_BoundsFrozen && r.m_CullingBoundsFrame >= 0 && r.m_CullingBoundsGeneration == ps.m_BoundsGeneration))
+                    {
+                        bool cullCached = frame == r.m_CullingBoundsFrame
+                            && ps.m_TotalTime == r.m_CullingBoundsTime
+                            && ps.m_Count == r.m_CullingBoundsCount;
+                        if (!cullCached && r.BoundsCoverDraw(ps))
+                            wantCull = true;
+                    }
+                }
+
+                var toWorld = ps.SimulationToWorld();
+                var scale = ps.EmitterScale();
+                int psVer = ps.m_ParticleStateVersion;
+                int count = ps.m_Count;
+                bool worldCached = ReferenceEquals(ps, r.m_CachedWorldBoundsSystem)
+                    && psVer == r.m_CachedWorldBoundsVersion
+                    && count == r.m_CachedWorldBoundsCount
+                    && FloatBits.Same(scale, r.m_CachedWorldBoundsScale)
+                    && SameMatrixBits(in toWorld, in r.m_CachedWorldBoundsToWorld);
+
+                if (!wantCull && worldCached)
+                    continue;
+
+                if (s_BoundsPending.Length <= jobCount)
+                {
+                    int next = global::System.Math.Max(jobCount + 1, s_BoundsPending.Length * 2);
+                    global::System.Array.Resize(ref s_BoundsPending, next);
+                    global::System.Array.Resize(ref s_BoundsJobs, next);
+                    global::System.Array.Resize(ref s_BoundsResults, next);
+                }
+
+                uint flags = 0u;
+                if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.World)
+                    flags |= ParticleNative.BoundsFlagWorldSpace;
+                if (ps.m_Storage3DSize)
+                    flags |= ParticleNative.BoundsFlagStorage3DSize;
+                if (ps.hasNonUniformParticleSizes)
+                    flags |= ParticleNative.BoundsFlagHasNonUniformSizes;
+                if (measuredTrailsBake)
+                    flags |= ParticleNative.BoundsFlagSpeedWorldTransform;
+
+                uint curveBase = 0u;
+                bool anyCurve = ps.m_Size.enabled || ps.m_SizeBySpeed.enabled || ps.m_Noise.enabled;
+                if (anyCurve)
+                {
+                    int neededCurves = curveCount + ParticleNative.BoundsCurveSlotsPerJob;
+                    if (s_BoundsCurves.Length < neededCurves)
+                    {
+                        int next = global::System.Math.Max(neededCurves, s_BoundsCurves.Length * 2);
+                        global::System.Array.Resize(ref s_BoundsCurves, next);
+                    }
+                    curveBase = (uint)curveCount;
+                    if (ps.m_Size.enabled)
+                    {
+                        flags |= ParticleNative.BoundsFlagSizeEnabled;
+                        ParticleNative.PackModuleCurve(in ps.m_Size.x, ps.m_Size.x.mode, ref s_BoundsCurves[curveCount + ParticleNative.BoundsCurveSizeX], ref keys, ref keyCount);
+                        if (ps.m_Size.separateAxes)
+                        {
+                            flags |= ParticleNative.BoundsFlagSizeSeparateAxes;
+                            ParticleNative.PackModuleCurve(in ps.m_Size.y, ps.m_Size.y.mode, ref s_BoundsCurves[curveCount + ParticleNative.BoundsCurveSizeY], ref keys, ref keyCount);
+                            ParticleNative.PackModuleCurve(in ps.m_Size.z, ps.m_Size.z.mode, ref s_BoundsCurves[curveCount + ParticleNative.BoundsCurveSizeZ], ref keys, ref keyCount);
+                        }
+                    }
+                    if (ps.m_SizeBySpeed.enabled)
+                    {
+                        flags |= ParticleNative.BoundsFlagSizeBySpeedEnabled;
+                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.x, ps.m_SizeBySpeed.x.mode, ref s_BoundsCurves[curveCount + ParticleNative.BoundsCurveSizeBySpeedX], ref keys, ref keyCount);
+                        if (ps.m_SizeBySpeed.separateAxes)
+                        {
+                            flags |= ParticleNative.BoundsFlagSizeBySpeedSeparateAxes;
+                            ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.y, ps.m_SizeBySpeed.y.mode, ref s_BoundsCurves[curveCount + ParticleNative.BoundsCurveSizeBySpeedY], ref keys, ref keyCount);
+                            ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.z, ps.m_SizeBySpeed.z.mode, ref s_BoundsCurves[curveCount + ParticleNative.BoundsCurveSizeBySpeedZ], ref keys, ref keyCount);
+                        }
+                    }
+                    if (ps.m_Noise.enabled)
+                    {
+                        flags |= ParticleNative.BoundsFlagNoiseEnabled;
+                        ParticleNative.PackModuleCurve(in ps.m_Noise.sizeAmount, ps.m_Noise.sizeAmount.mode, ref s_BoundsCurves[curveCount + ParticleNative.BoundsCurveNoiseSizeAmount], ref keys, ref keyCount);
+                    }
+                    curveCount = neededCurves;
+                }
+
+                float reach = 0f;
+                float speedReach = 0f;
+                Vector3 linearScale = Vector3.zero;
+                Vector3 emitter = Vector3.zero;
+                if (wantCull)
+                {
+                    flags |= ParticleNative.BoundsFlagComputeCulling;
+                    switch (r.m_RenderMode)
+                    {
+                        case ParticleSystemRenderMode.Stretch: reach = HalfCubeDiagonal + Mathf.Abs(r.m_LengthScale); break;
+                        case ParticleSystemRenderMode.Mesh: reach = r.MeshReach(); break;
+                        case ParticleSystemRenderMode.None: reach = 0f; break;
+                        default: reach = HalfCubeDiagonal; break;
+                    }
+                    if (!(measuredTrailsBake && r.m_RenderMode == ParticleSystemRenderMode.Mesh))
+                        reach += r.m_RenderMode == ParticleSystemRenderMode.Stretch
+                            ? Mathf.Abs(r.m_Pivot.x) + 2f * Mathf.Abs(r.m_Pivot.y)
+                            : r.m_Pivot.magnitude;
+                    speedReach = r.m_RenderMode == ParticleSystemRenderMode.Stretch ? Mathf.Abs(r.m_VelocityScale) : 0f;
+                    bool hierarchyLocalAligned = measuredTrailsBake
+                        && ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy
+                        && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local
+                        && r.m_RenderAlignment == ParticleSystemRenderSpace.Local
+                        && (r.m_RenderMode == ParticleSystemRenderMode.Billboard || r.m_RenderMode == ParticleSystemRenderMode.Mesh);
+                    if (hierarchyLocalAligned)
+                    {
+                        flags |= ParticleNative.BoundsFlagHierarchyLocalAligned;
+                        linearScale = new Vector3(RowLength(toWorld, 0), RowLength(toWorld, 1), RowLength(toWorld, 2));
+                    }
+                    emitter = go.m_Transform.position;
+                }
+
+                float maxScale = LargestAxis(scale);
+                s_BoundsPending[jobCount] = new PendingBoundsJob
+                {
+                    Renderer = r,
+                    System = ps,
+                    ToWorld = toWorld,
+                    EmitterScale = scale,
+                    Frame = frame,
+                    StateVersion = psVer,
+                    Count = count,
+                    TotalTime = ps.m_TotalTime,
+                    ComputeCulling = wantCull,
+                };
+                s_BoundsJobs[jobCount] = new NativeParticleBoundsJob
+                {
+                    Particles = (ParticleSystem.Particle*)global::System.Runtime.CompilerServices.Unsafe.AsPointer(
+                        ref global::System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_Particles)),
+                    Count = (uint)count,
+                    Flags = flags,
+                    CurveBase = curveBase,
+                    ToWorld = toWorld,
+                    LinearScale = linearScale,
+                    Reach = reach,
+                    Emitter = emitter,
+                    SpeedReach = speedReach,
+                    SizeBySpeedRange = ps.m_SizeBySpeed.range,
+                    MaxScale = maxScale,
+                    HalfMaxScale = 0.5f * maxScale,
+                };
+                jobCount++;
+            }
+
+            if (jobCount == 0) return;
+
+            fixed (NativeParticleBoundsJob* jobsPtr = s_BoundsJobs)
+            fixed (NativeParticleCurve* curvesPtr = curveCount > 0 ? s_BoundsCurves : null)
+            fixed (NativeParticleKeyframe* keysPtr = keyCount > 0 ? keys : null)
+            fixed (NativeParticleBoundsResult* outPtr = s_BoundsResults)
+            {
+                var req = new NativeParticleBoundsBatchRequest
+                {
+                    StructSize = (uint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<NativeParticleBoundsBatchRequest>(),
+                    JobSize = (uint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<NativeParticleBoundsJob>(),
+                    Jobs = jobsPtr,
+                    JobCount = (uint)jobCount,
+                    CurveCount = (uint)curveCount,
+                    Curves = curvesPtr,
+                    Keys = keysPtr,
+                    KeyCount = (uint)keyCount,
+                    OutResults = outPtr,
+                };
+                if (ParticleNative.ComputeBoundsBatch(in req))
+                {
+                    for (int j = 0; j < jobCount; j++)
+                    {
+                        ref readonly var p = ref s_BoundsPending[j];
+                        ref readonly var res = ref s_BoundsResults[j];
+                        var r = p.Renderer;
+                        var ps = p.System;
+                        if (res.HasWorld != 0)
+                        {
+                            r.m_CachedWorldBoundsSystem = ps;
+                            r.m_CachedWorldBoundsVersion = p.StateVersion;
+                            r.m_CachedWorldBoundsCount = p.Count;
+                            r.m_CachedWorldBoundsToWorld = p.ToWorld;
+                            r.m_CachedWorldBoundsScale = p.EmitterScale;
+                            r.m_CachedWorldBounds = new Bounds(res.WorldCenter, res.WorldSize);
+                        }
+                        if (p.ComputeCulling && res.HasCull != 0)
+                        {
+                            if (!ps.m_HasBounds && !ps.m_DrawPending) ps.m_HasBounds = true;
+                            r.m_CullingBoundsGeneration = ps.m_BoundsGeneration;
+                            r.m_CullingBoundsFrame = p.Frame;
+                            r.m_CullingBoundsTime = p.TotalTime;
+                            r.m_CullingBoundsCount = p.Count;
+                            r.m_CullingBoundsCoverDraw = true;
+                            r.m_ComputedApproximateBounds = false;
+                            r.m_CullingBounds = new Bounds(res.CullCenter, res.CullSize);
+                            r.m_ComputedCullingBounds = r.m_CullingBounds;
+                            r.m_CullingBoundsToWorld = p.ToWorld;
+                        }
+                    }
+                }
+            }
+            global::System.Array.Clear(s_BoundsPending, 0, jobCount);
+        }
 
         Bounds m_CullingBounds;
         bool m_CullingBoundsCoverDraw, m_ComputedApproximateBounds;

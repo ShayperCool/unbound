@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Version of [`ParticleApi`]; both Rust and managed sides verify this before installing.
-pub const PARTICLE_API_VERSION: u32 = 3;
+pub const PARTICLE_API_VERSION: u32 = 4;
 
 // Particle flag bits (mirrored in `managed/UnityEngine/Particles/ParticleTypes.cs`).
 pub const FLAG_FLIP_ROTATION: u32 = 2;
@@ -347,6 +347,80 @@ pub struct NativeParticleStepBatchRequest {
 }
 
 /// C API table for native particle simulation (`WorldApi.particle_api`).
+/// Fixed curve slot indices inside a bounds job (`curves[curve_base + slot]`).
+pub const BOUNDS_CURVE_SIZE_X: usize = 0;
+pub const BOUNDS_CURVE_SIZE_Y: usize = 1;
+pub const BOUNDS_CURVE_SIZE_Z: usize = 2;
+pub const BOUNDS_CURVE_SIZE_BY_SPEED_X: usize = 3;
+pub const BOUNDS_CURVE_SIZE_BY_SPEED_Y: usize = 4;
+pub const BOUNDS_CURVE_SIZE_BY_SPEED_Z: usize = 5;
+pub const BOUNDS_CURVE_NOISE_SIZE_AMOUNT: usize = 6;
+pub const BOUNDS_CURVE_SLOTS_PER_JOB: usize = 7;
+
+// Bounds job flags (`NativeParticleBoundsJob.flags`).
+pub const BOUNDS_FLAG_WORLD_SPACE: u32 = 1 << 0;
+pub const BOUNDS_FLAG_STORAGE_3D_SIZE: u32 = 1 << 1;
+pub const BOUNDS_FLAG_HAS_NON_UNIFORM_SIZES: u32 = 1 << 2;
+pub const BOUNDS_FLAG_SIZE_ENABLED: u32 = 1 << 3;
+pub const BOUNDS_FLAG_SIZE_SEPARATE_AXES: u32 = 1 << 4;
+pub const BOUNDS_FLAG_SIZE_BY_SPEED_ENABLED: u32 = 1 << 5;
+pub const BOUNDS_FLAG_SIZE_BY_SPEED_SEPARATE_AXES: u32 = 1 << 6;
+pub const BOUNDS_FLAG_NOISE_ENABLED: u32 = 1 << 7;
+pub const BOUNDS_FLAG_HIERARCHY_LOCAL_ALIGNED: u32 = 1 << 8;
+pub const BOUNDS_FLAG_SPEED_WORLD_TRANSFORM: u32 = 1 << 9;
+pub const BOUNDS_FLAG_COMPUTE_CULLING: u32 = 1 << 10;
+
+/// Per-system culling + world bounds job mirroring `NativeParticleBoundsJob` in
+/// `managed/UnityEngine/Particles/ParticleNative.cs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeParticleBoundsJob {
+    pub particles: *const NativeParticle,
+    pub count: u32,
+    pub flags: u32,
+    pub curve_base: u32,
+    pub _pad0: u32,
+    pub to_world: [f32; 16],
+    pub linear_scale: [f32; 3],
+    pub reach: f32,
+    pub emitter: [f32; 3],
+    pub speed_reach: f32,
+    pub size_by_speed_range: [f32; 2],
+    pub max_scale: f32,
+    pub half_max_scale: f32,
+}
+
+/// Output culling + world bounds for one particle system.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeParticleBoundsResult {
+    pub cull_center: [f32; 3],
+    pub has_cull: u32,
+    pub cull_size: [f32; 3],
+    pub has_world: u32,
+    pub world_center: [f32; 3],
+    pub _pad0: u32,
+    pub world_size: [f32; 3],
+    pub _pad1: u32,
+}
+
+/// Parallel bounds batch request mirroring `NativeParticleBoundsBatchRequest` in
+/// `managed/UnityEngine/Particles/ParticleNative.cs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeParticleBoundsBatchRequest {
+    pub struct_size: u32,
+    pub job_size: u32,
+    pub jobs: *const NativeParticleBoundsJob,
+    pub job_count: u32,
+    pub curve_count: u32,
+    pub curves: *const NativeCurve,
+    pub keys: *const NativeKeyframe,
+    pub key_count: u32,
+    pub _pad0: u32,
+    pub out_results: *mut NativeParticleBoundsResult,
+}
+
 #[repr(C)]
 pub struct ParticleApi {
     pub version: u32,
@@ -381,6 +455,8 @@ pub struct ParticleApi {
     ) -> u32,
     pub mesh_api: extern "C" fn() -> *const ParticleMeshApi,
     pub step_particles_batch: extern "C" fn(request: *const NativeParticleStepBatchRequest) -> u32,
+    pub compute_bounds_batch:
+        extern "C" fn(request: *const NativeParticleBoundsBatchRequest) -> u32,
 }
 
 extern "C" fn ffi_mesh_api() -> *const ParticleMeshApi {
@@ -397,6 +473,7 @@ static PARTICLE_API: ParticleApi = ParticleApi {
     step_particles: ffi_step_particles,
     mesh_api: ffi_mesh_api,
     step_particles_batch: ffi_step_particles_batch,
+    compute_bounds_batch: ffi_compute_particle_bounds_batch,
 };
 
 pub fn api() -> &'static ParticleApi {
@@ -2334,12 +2411,383 @@ extern "C" fn ffi_step_particles(
     }
 }
 
+#[inline]
+fn mat4_mul_point3x4(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+#[inline]
+fn mat4_mul_vector3(m: &[f32; 16], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+        m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+        m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+    ]
+}
+
+#[inline]
+fn largest_axis_3(v: [f32; 3]) -> f32 {
+    v[0].abs().max(v[1].abs()).max(v[2].abs())
+}
+
+#[inline]
+fn bounds_current_size_3d(
+    p: &NativeParticle,
+    flags: u32,
+    size_by_speed_range: [f32; 2],
+    curves: &[NativeCurve],
+    keys: &[NativeKeyframe],
+) -> [f32; 3] {
+    let mut size = if (flags & BOUNDS_FLAG_STORAGE_3D_SIZE) != 0 {
+        p.start_size
+    } else {
+        [p.start_size[0], p.start_size[0], p.start_size[0]]
+    };
+    let seed = p.random_seed;
+    if (flags & BOUNDS_FLAG_SIZE_ENABLED) != 0 {
+        let age = particle_age01(p);
+        let r = module_value(seed, SIZE_OVER_LIFETIME_SALT);
+        if (flags & BOUNDS_FLAG_SIZE_SEPARATE_AXES) != 0 {
+            let sx = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_X], keys, age, r);
+            let sy = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_Y], keys, age, r);
+            let sz = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_Z], keys, age, r);
+            size = vec3_scale(size, [sx, sy, sz]);
+        } else {
+            let s = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_X], keys, age, r);
+            size = vec3_scale_scalar(size, s);
+        }
+    }
+    if (flags & BOUNDS_FLAG_SIZE_BY_SPEED_ENABLED) != 0 {
+        let speed = vec3_mag(vec3_add(p.velocity, p.animated_velocity));
+        let s = inverse_lerp(size_by_speed_range[0], size_by_speed_range[1], speed);
+        let r = module_value(seed, SIZE_BY_SPEED_SALT);
+        if (flags & BOUNDS_FLAG_SIZE_BY_SPEED_SEPARATE_AXES) != 0 {
+            let sx = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_BY_SPEED_X], keys, s, r);
+            let sy = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_BY_SPEED_Y], keys, s, r);
+            let sz = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_BY_SPEED_Z], keys, s, r);
+            size = vec3_scale(size, [sx, sy, sz]);
+        } else {
+            let sv = evaluate_curve(&curves[BOUNDS_CURVE_SIZE_BY_SPEED_X], keys, s, r);
+            size = vec3_scale_scalar(size, sv);
+        }
+    }
+    if (flags & BOUNDS_FLAG_NOISE_ENABLED) != 0 {
+        let amount = 0.5_f32
+            * evaluate_curve(
+                &curves[BOUNDS_CURVE_NOISE_SIZE_AMOUNT],
+                keys,
+                particle_age01(p),
+                module_value(seed, NOISE_SIZE_SALT),
+            );
+        let n = p.noise_impulse;
+        if (flags & BOUNDS_FLAG_HAS_NON_UNIFORM_SIZES) != 0 {
+            size = vec3_scale(
+                size,
+                [
+                    (1.0_f32 + amount * n[0]).max(0.0_f32),
+                    (1.0_f32 + amount * n[1]).max(0.0_f32),
+                    (1.0_f32 + amount * n[2]).max(0.0_f32),
+                ],
+            );
+        } else {
+            let factor = (1.0_f32 + amount * n[0]).max(0.0_f32);
+            size = vec3_scale_scalar(size, factor);
+        }
+    }
+    size
+}
+
+fn compute_particle_bounds_job(
+    job: &NativeParticleBoundsJob,
+    particles: &[NativeParticle],
+    curves: &[NativeCurve],
+    keys: &[NativeKeyframe],
+) -> NativeParticleBoundsResult {
+    const MIN_CULLING_EXTENT: f32 = 1e-4_f32;
+    let flags = job.flags;
+    let compute_culling = (flags & BOUNDS_FLAG_COMPUTE_CULLING) != 0;
+    let world_space = (flags & BOUNDS_FLAG_WORLD_SPACE) != 0;
+    let storage_3d = (flags & BOUNDS_FLAG_STORAGE_3D_SIZE) != 0;
+    let constant_size = (flags
+        & (BOUNDS_FLAG_SIZE_ENABLED
+            | BOUNDS_FLAG_SIZE_BY_SPEED_ENABLED
+            | BOUNDS_FLAG_NOISE_ENABLED))
+        == 0;
+    let hierarchy_local_aligned = (flags & BOUNDS_FLAG_HIERARCHY_LOCAL_ALIGNED) != 0;
+    let speed_world_transform = (flags & BOUNDS_FLAG_SPEED_WORLD_TRANSFORM) != 0;
+    let job_curves = if constant_size {
+        &[][..]
+    } else {
+        let base = job.curve_base as usize;
+        &curves[base..base + BOUNDS_CURVE_SLOTS_PER_JOB]
+    };
+
+    let mut w_min = [f32::MAX; 3];
+    let mut w_max = [-f32::MAX; 3];
+    let mut c_min = [f32::MAX; 3];
+    let mut c_max = [-f32::MAX; 3];
+    let mut any_cull = false;
+
+    for p in particles {
+        let w = if world_space {
+            p.position
+        } else {
+            mat4_mul_point3x4(&job.to_world, p.position)
+        };
+        let largest_size = if constant_size {
+            if storage_3d {
+                largest_axis_3(p.start_size)
+            } else {
+                p.start_size[0].abs()
+            }
+        } else {
+            largest_axis_3(bounds_current_size_3d(
+                p,
+                flags,
+                job.size_by_speed_range,
+                job_curves,
+                keys,
+            ))
+        };
+
+        let wr = job.half_max_scale * largest_size;
+        let wlx = w[0] - wr;
+        let wly = w[1] - wr;
+        let wlz = w[2] - wr;
+        let whx = w[0] + wr;
+        let why = w[1] + wr;
+        let whz = w[2] + wr;
+        if wlx < w_min[0] {
+            w_min[0] = wlx;
+        }
+        if wly < w_min[1] {
+            w_min[1] = wly;
+        }
+        if wlz < w_min[2] {
+            w_min[2] = wlz;
+        }
+        if whx > w_max[0] {
+            w_max[0] = whx;
+        }
+        if why > w_max[1] {
+            w_max[1] = why;
+        }
+        if whz > w_max[2] {
+            w_max[2] = whz;
+        }
+
+        if compute_culling && (p.flags & FLAG_ORPHAN_TRAIL) == 0 {
+            let base_reach = job.reach * largest_size;
+            let mut r = base_reach * job.max_scale;
+            if job.speed_reach > 0.0_f32 {
+                let vel = vec3_add(p.velocity, p.animated_velocity);
+                let vmag = if speed_world_transform && !world_space {
+                    vec3_mag(mat4_mul_vector3(&job.to_world, vel))
+                } else {
+                    vec3_mag(vel)
+                };
+                r += job.speed_reach * vmag;
+            }
+            let (ex, ey, ez) = if hierarchy_local_aligned {
+                (
+                    r.max(job.linear_scale[0] * base_reach),
+                    r.max(job.linear_scale[1] * base_reach),
+                    r.max(job.linear_scale[2] * base_reach),
+                )
+            } else {
+                (r, r, r)
+            };
+            let clx = w[0] - ex;
+            let cly = w[1] - ey;
+            let clz = w[2] - ez;
+            let chx = w[0] + ex;
+            let chy = w[1] + ey;
+            let chz = w[2] + ez;
+            if clx < c_min[0] {
+                c_min[0] = clx;
+            }
+            if cly < c_min[1] {
+                c_min[1] = cly;
+            }
+            if clz < c_min[2] {
+                c_min[2] = clz;
+            }
+            if chx > c_max[0] {
+                c_max[0] = chx;
+            }
+            if chy > c_max[1] {
+                c_max[1] = chy;
+            }
+            if chz > c_max[2] {
+                c_max[2] = chz;
+            }
+            any_cull = true;
+        }
+    }
+
+    let has_world = u32::from(!particles.is_empty());
+    let (world_center, world_size) = if has_world != 0 {
+        (
+            [
+                (w_min[0] + w_max[0]) * 0.5_f32,
+                (w_min[1] + w_max[1]) * 0.5_f32,
+                (w_min[2] + w_max[2]) * 0.5_f32,
+            ],
+            [
+                w_max[0] - w_min[0],
+                w_max[1] - w_min[1],
+                w_max[2] - w_min[2],
+            ],
+        )
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+
+    let (cull_center, cull_size) = if compute_culling {
+        if any_cull {
+            (
+                [
+                    (c_min[0] + c_max[0]) * 0.5_f32,
+                    (c_min[1] + c_max[1]) * 0.5_f32,
+                    (c_min[2] + c_max[2]) * 0.5_f32,
+                ],
+                [
+                    (c_max[0] - c_min[0]).max(MIN_CULLING_EXTENT),
+                    (c_max[1] - c_min[1]).max(MIN_CULLING_EXTENT),
+                    (c_max[2] - c_min[2]).max(MIN_CULLING_EXTENT),
+                ],
+            )
+        } else {
+            (job.emitter, [MIN_CULLING_EXTENT; 3])
+        }
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+
+    NativeParticleBoundsResult {
+        cull_center,
+        has_cull: u32::from(compute_culling),
+        cull_size,
+        has_world,
+        world_center,
+        _pad0: 0,
+        world_size,
+        _pad1: 0,
+    }
+}
+
+/// Computes culling and world AABBs for a batch of particle systems in parallel across
+/// `unbound-jobs`, returning `1` on success or `0` on ABI/pointer validation failure.
+///
+/// # Safety
+/// All per-job `particles` slices and shared `jobs`, `curves`, `keys`, `out_results` buffers must
+/// remain valid for the duration of the call.
+pub unsafe fn compute_particle_bounds_batch_parallel(
+    req: &NativeParticleBoundsBatchRequest,
+) -> u32 {
+    if req.struct_size as usize != std::mem::size_of::<NativeParticleBoundsBatchRequest>()
+        || req.job_size as usize != std::mem::size_of::<NativeParticleBoundsJob>()
+    {
+        return 0;
+    }
+    let job_count = req.job_count as usize;
+    if job_count == 0 {
+        return 1;
+    }
+    if req.jobs.is_null() || req.out_results.is_null() {
+        return 0;
+    }
+    let jobs = unsafe { std::slice::from_raw_parts(req.jobs, job_count) };
+    let total_curves = req.curve_count as usize;
+    let mut total_particles: usize = 0;
+    for job in jobs {
+        if job.count > 0 && job.particles.is_null() {
+            return 0;
+        }
+        let needs_curves = (job.flags
+            & (BOUNDS_FLAG_SIZE_ENABLED
+                | BOUNDS_FLAG_SIZE_BY_SPEED_ENABLED
+                | BOUNDS_FLAG_NOISE_ENABLED))
+            != 0;
+        if needs_curves
+            && (req.curves.is_null()
+                || (job.curve_base as usize)
+                    .checked_add(BOUNDS_CURVE_SLOTS_PER_JOB)
+                    .is_none_or(|end| end > total_curves))
+        {
+            return 0;
+        }
+        total_particles = total_particles.saturating_add(job.count as usize);
+    }
+
+    #[derive(Clone, Copy)]
+    struct SyncBoundsReq(*const NativeParticleBoundsBatchRequest);
+    impl SyncBoundsReq {
+        #[inline(always)]
+        fn get(self) -> *const NativeParticleBoundsBatchRequest {
+            self.0
+        }
+    }
+    unsafe impl Send for SyncBoundsReq {}
+    unsafe impl Sync for SyncBoundsReq {}
+
+    let sync_req = SyncBoundsReq(req as *const NativeParticleBoundsBatchRequest);
+    let run_one = |job_idx: usize| {
+        let req = unsafe { &*sync_req.get() };
+        let job = unsafe { &*req.jobs.add(job_idx) };
+        let particles = if job.count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(job.particles, job.count as usize) }
+        };
+        let curves = if req.curves.is_null() || req.curve_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(req.curves, req.curve_count as usize) }
+        };
+        let keys = if req.keys.is_null() || req.key_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(req.keys, req.key_count as usize) }
+        };
+        let res = compute_particle_bounds_job(job, particles, curves, keys);
+        unsafe {
+            *req.out_results.add(job_idx) = res;
+        }
+    };
+
+    if job_count == 1 || total_particles < 512 {
+        for j in 0..job_count {
+            run_one(j);
+        }
+        return 1;
+    }
+
+    unbound_jobs::parallel_for(job_count, run_one);
+    1
+}
+
 extern "C" fn ffi_step_particles_batch(request: *const NativeParticleStepBatchRequest) -> u32 {
     crate::ffi::ffi_guard!("ffi_step_particles_batch", 0, {
         if request.is_null() {
             return 0;
         }
         unsafe { step_particles_batch_parallel(&*request) }
+    })
+}
+
+extern "C" fn ffi_compute_particle_bounds_batch(
+    request: *const NativeParticleBoundsBatchRequest,
+) -> u32 {
+    crate::ffi::ffi_guard!("ffi_compute_particle_bounds_batch", 0, {
+        if request.is_null() {
+            return 0;
+        }
+        unsafe { compute_particle_bounds_batch_parallel(&*request) }
     })
 }
 
@@ -3117,5 +3565,115 @@ mod tests {
         let mut bad_req = req;
         bad_req.struct_size = 0;
         assert_eq!(unsafe { step_particles_batch_parallel(&bad_req) }, 0);
+    }
+
+    #[test]
+    fn compute_particle_bounds_batch_parallel_handles_curves_trails_and_abi_guards() {
+        let mut p0 = NativeParticle::default();
+        p0.position = [1.0, 2.0, 3.0];
+        p0.start_size = [2.0, 2.0, 2.0];
+        p0.start_lifetime = 2.0;
+        p0.lifetime = 1.0;
+        p0.age_percent = 50.0;
+        p0.velocity = [0.0, 4.0, 0.0];
+
+        // Trail carrier must contribute to WorldBounds but be skipped by CullingBounds.
+        let mut p1 = NativeParticle::default();
+        p1.position = [100.0, 0.0, 0.0];
+        p1.start_size = [1.0, 1.0, 1.0];
+        p1.flags = FLAG_ORPHAN_TRAIL;
+
+        let particles_a = [p0, p1];
+        let mut curves = vec![NativeCurve::default(); BOUNDS_CURVE_SLOTS_PER_JOB];
+        // Size-over-lifetime constant multiplier = 2.5 -> effective size for p0 = 2.0 * 2.5 = 5.0.
+        curves[BOUNDS_CURVE_SIZE_X] = NativeCurve {
+            mode: CURVE_MODE_CONSTANT,
+            scalar: 2.5,
+            ..Default::default()
+        };
+
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        // Translated local-space matrix (+10, 0, 0).
+        let mut translated = identity;
+        translated[12] = 10.0;
+
+        let jobs = [
+            NativeParticleBoundsJob {
+                particles: particles_a.as_ptr(),
+                count: 2,
+                flags: BOUNDS_FLAG_WORLD_SPACE
+                    | BOUNDS_FLAG_SIZE_ENABLED
+                    | BOUNDS_FLAG_COMPUTE_CULLING,
+                curve_base: 0,
+                _pad0: 0,
+                to_world: identity,
+                linear_scale: [0.0; 3],
+                reach: 1.0,
+                emitter: [0.0; 3],
+                speed_reach: 0.5,
+                size_by_speed_range: [0.0, 1.0],
+                max_scale: 1.0,
+                half_max_scale: 0.5,
+            },
+            NativeParticleBoundsJob {
+                particles: particles_a.as_ptr(),
+                count: 1,
+                flags: BOUNDS_FLAG_COMPUTE_CULLING,
+                curve_base: 0,
+                _pad0: 0,
+                to_world: translated,
+                linear_scale: [0.0; 3],
+                reach: 0.5,
+                emitter: [10.0, 0.0, 0.0],
+                speed_reach: 0.0,
+                size_by_speed_range: [0.0, 1.0],
+                max_scale: 2.0,
+                half_max_scale: 1.0,
+            },
+        ];
+        let mut results = [NativeParticleBoundsResult::default(); 2];
+        let req = NativeParticleBoundsBatchRequest {
+            struct_size: size_of::<NativeParticleBoundsBatchRequest>() as u32,
+            job_size: size_of::<NativeParticleBoundsJob>() as u32,
+            jobs: jobs.as_ptr(),
+            job_count: jobs.len() as u32,
+            curve_count: curves.len() as u32,
+            curves: curves.as_ptr(),
+            keys: std::ptr::null(),
+            key_count: 0,
+            _pad0: 0,
+            out_results: results.as_mut_ptr(),
+        };
+        assert_eq!(ffi_compute_particle_bounds_batch(&req), 1);
+
+        // Job 0 culling bounds exclude p1 (trail carrier): centered on p0 (1,2,3) with r = 5.0*1.0 + 0.5*4.0 = 7.0 -> size 14.0.
+        assert_eq!(results[0].has_cull, 1);
+        assert_eq!(results[0].has_world, 1);
+        assert!((results[0].cull_center[0] - 1.0).abs() < 1e-5);
+        assert!((results[0].cull_size[0] - 14.0).abs() < 1e-5);
+        // Job 0 world bounds include p1 at x=100 (r=0.5*2.5=1.25 -> max x = 101.25; p0 min x = 1 - 2.5 = -1.5).
+        assert!((results[0].world_center[0] - 49.875).abs() < 1e-4);
+        assert!((results[0].world_size[0] - 102.75).abs() < 1e-4);
+
+        // Job 1 translated local space (+10): p0 at (11,2,3), constant start_size=2, reach=0.5, max_scale=2 -> r=2 -> size=4.
+        assert!((results[1].cull_center[0] - 11.0).abs() < 1e-5);
+        assert!((results[1].cull_size[0] - 4.0).abs() < 1e-5);
+        assert!((results[1].world_center[0] - 11.0).abs() < 1e-5);
+        assert!((results[1].world_size[0] - 4.0).abs() < 1e-5);
+
+        // Control: out-of-range curve_base and bad struct_size are rejected cleanly.
+        let mut bad_jobs = jobs;
+        bad_jobs[0].curve_base = u32::MAX;
+        let bad_curve_req = NativeParticleBoundsBatchRequest {
+            jobs: bad_jobs.as_ptr(),
+            ..req
+        };
+        assert_eq!(ffi_compute_particle_bounds_batch(&bad_curve_req), 0);
+
+        let mut bad_abi = req;
+        bad_abi.struct_size = 0;
+        assert_eq!(ffi_compute_particle_bounds_batch(&bad_abi), 0);
     }
 }
