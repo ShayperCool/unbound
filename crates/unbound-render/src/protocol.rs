@@ -1370,6 +1370,12 @@ pub trait RenderBackend: Send + Sync {
     fn supports_prepacked_mesh(&self) -> bool {
         false
     }
+    /// Returns whether the renderer requires `NormalTangent` vertex streams for `material_handle`.
+    /// Defaults to `true` (conservative) until a compiled pass of `material_handle` is observed
+    /// and confirms the material does not read `VERTEX_STREAM_NT`.
+    fn material_needs_normal_tangent(&self, _material_handle: u64) -> bool {
+        true
+    }
     /// Uploads an already-SoA-packed mesh (e.g. from native particle builders) directly to the GPU.
     fn upload_mesh_prepacked(&self, _handle: u64, _mesh: owned::PrepackedMesh) {}
     /// Uploads a batch of already-SoA-packed meshes under a single render-queue submission.
@@ -1867,17 +1873,21 @@ pub unsafe fn build_and_upload_particle_meshes_batch<B: RenderBackend + ?Sized>(
     }
     if backend.supports_prepacked_mesh() {
         let uploads = unsafe {
-            unbound_world::particle_mesh::build_batch_parallel(req, |_, _, snap| {
-                Some(owned::pack_particle_mesh_soa(
-                    snap.positions,
-                    snap.normals,
-                    snap.tangents,
-                    snap.colors,
-                    snap.uvs,
-                    snap.indices,
-                    snap.index_count,
-                ))
-            })
+            unbound_world::particle_mesh::build_batch_parallel_filtered(
+                req,
+                |mat_handle| !backend.material_needs_normal_tangent(mat_handle),
+                |_, _, snap| {
+                    Some(owned::pack_particle_mesh_soa(
+                        snap.positions,
+                        snap.normals,
+                        snap.tangents,
+                        snap.colors,
+                        snap.uvs,
+                        snap.indices,
+                        snap.index_count,
+                    ))
+                },
+            )
         };
         let Some(uploads) = uploads else {
             return 0;

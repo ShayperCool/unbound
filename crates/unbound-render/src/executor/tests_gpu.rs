@@ -3914,3 +3914,223 @@ Shader "Tests/SrpCacheManyOverrides" {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn material_stream_masks_tracks_unlit_vs_lit_and_clears_on_update() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let unlit_shader = r#"
+Shader "Tests/UnlitStreamMask" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; float4 color : COLOR; };
+            struct v2f { float4 pos : SV_POSITION; float4 col : COLOR; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.col = v.color; return o; }
+            float4 frag(v2f i) : SV_Target { return i.col; }
+            ENDHLSL
+        }
+    }
+}"#;
+    let lit_shader = r#"
+Shader "Tests/LitStreamMask" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; float3 normal : NORMAL; };
+            struct v2f { float4 pos : SV_POSITION; float3 n : TEXCOORD0; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.n = v.normal; return o; }
+            float4 frag(v2f i) : SV_Target { return float4(i.n * 0.5 + 0.5, 1.0); }
+            ENDHLSL
+        }
+    }
+}"#;
+
+    let dir = std::env::temp_dir().join(format!("unbound_stream_mask_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("UnlitStreamMask.shader"), unlit_shader).unwrap();
+    std::fs::write(dir.join("LitStreamMask.shader"), lit_shader).unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+    let (rt_h, mesh_h, mat_unlit, mat_lit) = (501u64, 502u64, 503u64, 504u64);
+    let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            format: 0,
+            mip_count: 1,
+            data: Vec::new(),
+            filter_mode: 1,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: true,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 0,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        owned::Mesh {
+            positions: vec![v3(-1.0, -1.0, 0.0), v3(1.0, -1.0, 0.0), v3(0.0, 1.0, 0.0)],
+            normals: vec![v3(0.0, 0.0, 1.0); 3],
+            tangents: Vec::new(),
+            colors: vec![
+                crate::protocol::Vector4 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 1.0,
+                    w: 1.0,
+                };
+                3
+            ],
+            uv: Default::default(),
+            indices: vec![0, 1, 2],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_unlit,
+        owned::Material {
+            shader: "Tests/UnlitStreamMask".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_lit,
+        owned::Material {
+            shader: "Tests/LitStreamMask".into(),
+            ..Default::default()
+        },
+    ));
+
+    let mut batch = CommandBatch::new();
+    batch.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    batch.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    batch.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+    for mat in [mat_unlit, mat_lit] {
+        batch.push(Command::Draw(commands::Draw {
+            mesh: mesh_h,
+            submesh: 0,
+            material: mat,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+        }));
+    }
+    batch.push(Command::EndFrame);
+    renderer.execute(batch);
+
+    let masks = renderer.material_stream_masks();
+    {
+        let guard = masks.read().unwrap();
+        let unlit_mask = *guard
+            .get(&mat_unlit)
+            .expect("unlit material stream mask must be published after draw");
+        let lit_mask = *guard
+            .get(&mat_lit)
+            .expect("lit material stream mask must be published after draw");
+        assert_eq!(
+            unlit_mask & crate::resources::VERTEX_STREAM_NT,
+            0,
+            "unlit shader must not request VERTEX_STREAM_NT (mask={unlit_mask:#x})"
+        );
+        assert_ne!(
+            lit_mask & crate::resources::VERTEX_STREAM_NT,
+            0,
+            "lit normal-reading shader must request VERTEX_STREAM_NT (mask={lit_mask:#x})"
+        );
+    }
+
+    // Control: updating the unlit material to the lit shader invalidates its cached mask.
+    renderer.apply(Upload::UpdateMaterial(
+        mat_unlit,
+        owned::Material {
+            shader: "Tests/LitStreamMask".into(),
+            ..Default::default()
+        },
+    ));
+    assert!(
+        !masks.read().unwrap().contains_key(&mat_unlit),
+        "updating a material must clear its published vertex stream mask"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

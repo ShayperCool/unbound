@@ -5801,6 +5801,7 @@ pub const BATCH_JOB_TRAILS: u8 = 2;
 #[derive(Clone, Copy, Debug)]
 pub struct NativeParticleMeshBatchJob {
     pub mesh_handle: u64,
+    pub material_handle: u64,
     pub particles: *const NativeParticle,
     pub custom1: *const [f32; 4],
     pub custom2: *const [f32; 4],
@@ -5885,6 +5886,21 @@ pub unsafe fn build_batch_parallel<T: Send>(
     req: &NativeParticleMeshBatchRequest,
     pack_job: impl Fn(usize, u64, &NativeParticleMeshSnapshot<'_>) -> Option<T> + Sync,
 ) -> Option<Vec<(u64, T)>> {
+    unsafe { build_batch_parallel_filtered(req, |_| false, pack_job) }
+}
+
+/// Like [`build_batch_parallel`], with a per-material predicate (`skip_nt_for_material`) that
+/// omits computing and uploading `NormalTangent` streams when the renderer has confirmed the
+/// material's compiled shader passes never declare normal or tangent vertex inputs.
+///
+/// # Safety
+/// All non-null pointers in `req` and its `jobs` must remain valid and immutable (outputs disjoint
+/// and writable) for the duration of this synchronous call.
+pub unsafe fn build_batch_parallel_filtered<T: Send>(
+    req: &NativeParticleMeshBatchRequest,
+    skip_nt_for_material: impl Fn(u64) -> bool + Sync,
+    pack_job: impl Fn(usize, u64, &NativeParticleMeshSnapshot<'_>) -> Option<T> + Sync,
+) -> Option<Vec<(u64, T)>> {
     if req.struct_size as usize != std::mem::size_of::<NativeParticleMeshBatchRequest>()
         || req.job_size as usize != std::mem::size_of::<NativeParticleMeshBatchJob>()
     {
@@ -5933,6 +5949,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
     let sync_req = SyncReq(req as *const NativeParticleMeshBatchRequest);
     let sync_slots = SyncSlots(slots.as_mut_ptr());
     let pack_ref = &pack_job;
+    let skip_nt_ref = &skip_nt_for_material;
 
     let run_one = |job_idx: usize, allow_inner_parallel: bool| {
         let req = unsafe { &*sync_req.get() };
@@ -5942,7 +5959,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
 
         let packed = WORKER_MESH_BUF.with(|cell| {
             let mut buf = cell.borrow_mut();
-            let (has_normals, has_tangents, has_colors, job_stream_count) = match job.kind {
+            let (mut has_normals, mut has_tangents, has_colors, job_stream_count) = match job.kind {
                 BATCH_JOB_QUADS | BATCH_JOB_MESHES => {
                     if req.quad_cfgs.is_null() || job.cfg_index >= req.quad_cfg_count {
                         return None;
@@ -5969,6 +5986,13 @@ pub unsafe fn build_batch_parallel<T: Send>(
                 }
                 _ => return None,
             };
+            if (has_normals || has_tangents)
+                && job.material_handle != 0
+                && skip_nt_ref(job.material_handle)
+            {
+                has_normals = false;
+                has_tangents = false;
+            }
 
             if job_stream_count > 0
                 && (req.streams.is_null()
@@ -7530,7 +7554,7 @@ mod tests {
     fn parallel_batch_matches_single_system_quads_and_trails() {
         use crate::particles::CURVE_MODE_CONSTANT;
         use std::mem::size_of;
-        assert_eq!(size_of::<NativeParticleMeshBatchJob>(), 104);
+        assert_eq!(size_of::<NativeParticleMeshBatchJob>(), 112);
 
         let particles: Vec<NativeParticle> = (0..16usize)
             .map(|i| {
@@ -7685,6 +7709,7 @@ mod tests {
         let jobs = [
             NativeParticleMeshBatchJob {
                 mesh_handle: 101,
+                material_handle: 0,
                 particles: particles.as_ptr(),
                 custom1: std::ptr::null(),
                 custom2: std::ptr::null(),
@@ -7712,6 +7737,7 @@ mod tests {
             },
             NativeParticleMeshBatchJob {
                 mesh_handle: 102,
+                material_handle: 0,
                 particles: std::ptr::null(),
                 custom1: std::ptr::null(),
                 custom2: std::ptr::null(),
@@ -7739,6 +7765,7 @@ mod tests {
             },
             NativeParticleMeshBatchJob {
                 mesh_handle: 103,
+                material_handle: 0,
                 particles: particles.as_ptr(),
                 custom1: std::ptr::null(),
                 custom2: std::ptr::null(),
@@ -8062,6 +8089,7 @@ mod tests {
         let jobs = [
             NativeParticleMeshBatchJob {
                 mesh_handle: 201,
+                material_handle: 0,
                 particles: large_particles.as_ptr(),
                 custom1: std::ptr::null(),
                 custom2: std::ptr::null(),
@@ -8089,6 +8117,7 @@ mod tests {
             },
             NativeParticleMeshBatchJob {
                 mesh_handle: 202,
+                material_handle: 0,
                 particles: mesh_particles.as_ptr(),
                 custom1: std::ptr::null(),
                 custom2: std::ptr::null(),
@@ -8116,6 +8145,7 @@ mod tests {
             },
             NativeParticleMeshBatchJob {
                 mesh_handle: 203,
+                material_handle: 0,
                 particles: min_particles.as_ptr(),
                 custom1: std::ptr::null(),
                 custom2: std::ptr::null(),
@@ -8143,6 +8173,7 @@ mod tests {
             },
             NativeParticleMeshBatchJob {
                 mesh_handle: 204,
+                material_handle: 0,
                 particles: min_particles.as_ptr(),
                 custom1: std::ptr::null(),
                 custom2: std::ptr::null(),
@@ -8531,5 +8562,171 @@ mod tests {
             m_out_uv0[0]
         );
         assert!((m_out_uv0[0][3] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn batch_parallel_filtered_omits_normals_and_tangents_for_unlit_materials() {
+        let mut p = sample_particle(11);
+        p.position = [1.0, 2.0, 3.0];
+        let particles = [p];
+        let cfg = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED
+                | BUILD_FLAG_STREAM_NORMALS
+                | BUILD_FLAG_STREAM_TANGENTS
+                | BUILD_FLAG_STREAM_COLORS
+                | BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: RENDER_MODE_BILLBOARD,
+            alignment: ALIGN_VIEW,
+            stream_count: 5,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0, 1.0, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            min_particle_size: 0.0,
+            max_particle_size: 0.5,
+            normal_direction: 1.0,
+            view: default_view(),
+            ..Default::default()
+        };
+        let curves = vec![NativeCurve::default(); MESH_CURVE_SLOTS];
+        let gradients = vec![NativeGradient::default(); MESH_GRADIENT_SLOTS];
+        let streams: [u8; 5] = [
+            STREAM_POSITION,
+            STREAM_NORMAL,
+            STREAM_TANGENT,
+            STREAM_COLOR,
+            STREAM_UV,
+        ];
+        let quad_cfgs = [cfg];
+        let jobs = [
+            NativeParticleMeshBatchJob {
+                mesh_handle: 301,
+                material_handle: 1001, // unlit -> filter omits normals/tangents
+                particles: particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: 1,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: 4,
+                needed_indices: 6,
+                cfg_index: 0,
+                curve_offset: 0,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: 0,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 0,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_QUADS,
+                uv_channel_mask: 1,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            NativeParticleMeshBatchJob {
+                mesh_handle: 302,
+                material_handle: 1002, // lit control -> preserves normals/tangents
+                particles: particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: 1,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: 4,
+                needed_indices: 6,
+                cfg_index: 0,
+                curve_offset: 0,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: 0,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 0,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_QUADS,
+                uv_channel_mask: 1,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        ];
+        let mut out_results = [NativeParticleMeshResult::default(); 2];
+        let mut out_status = [0u8; 2];
+        let req = NativeParticleMeshBatchRequest {
+            struct_size: size_of::<NativeParticleMeshBatchRequest>() as u32,
+            job_size: size_of::<NativeParticleMeshBatchJob>() as u32,
+            jobs: jobs.as_ptr(),
+            job_count: jobs.len() as u32,
+            quad_cfg_count: quad_cfgs.len() as u32,
+            quad_cfgs: quad_cfgs.as_ptr(),
+            trail_cfgs: std::ptr::null(),
+            trail_cfg_count: 0,
+            curve_count: curves.len() as u32,
+            curves: curves.as_ptr(),
+            keys: std::ptr::null(),
+            key_count: 0,
+            gradient_count: gradients.len() as u32,
+            gradients: gradients.as_ptr(),
+            color_keys: std::ptr::null(),
+            color_key_count: 0,
+            alpha_key_count: 0,
+            alpha_keys: std::ptr::null(),
+            sprite_rects: std::ptr::null(),
+            sprite_rect_count: 0,
+            stream_count: streams.len() as u32,
+            streams: streams.as_ptr(),
+            source_meshes: std::ptr::null(),
+            source_mesh_count: 0,
+            trail_input_count: 0,
+            trail_inputs: std::ptr::null(),
+            trail_points: std::ptr::null(),
+            trail_point_count: 0,
+            trail_time_count: 0,
+            trail_times: std::ptr::null(),
+            ribbon_widths: std::ptr::null(),
+            ribbon_colors: std::ptr::null(),
+            ribbon_elem_count: 0,
+            _pad: 0,
+            out_results: out_results.as_mut_ptr(),
+            out_status: out_status.as_mut_ptr(),
+        };
+        let results = unsafe {
+            build_batch_parallel_filtered(
+                &req,
+                |mat| mat == 1001,
+                |_, _, snap| {
+                    Some((
+                        snap.positions.len(),
+                        snap.normals.len(),
+                        snap.tangents.len(),
+                        snap.colors.len(),
+                    ))
+                },
+            )
+        }
+        .expect("filtered batch build succeeded");
+        assert_eq!(out_status, [1, 1]);
+        assert_eq!(results.len(), 2);
+        let unlit = results.iter().find(|r| r.0 == 301).unwrap().1;
+        let lit = results.iter().find(|r| r.0 == 302).unwrap().1;
+        assert_eq!(unlit.0, 4);
+        assert_eq!(unlit.1, 0, "filtered unlit job must omit normals");
+        assert_eq!(unlit.2, 0, "filtered unlit job must omit tangents");
+        assert_eq!(unlit.3, 4, "filtered unlit job must preserve colors");
+        assert_eq!(lit.0, 4);
+        assert_eq!(lit.1, 4, "unfiltered lit control job must preserve normals");
+        assert_eq!(
+            lit.2, 4,
+            "unfiltered lit control job must preserve tangents"
+        );
+        assert_eq!(lit.3, 4);
     }
 }

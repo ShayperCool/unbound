@@ -205,6 +205,7 @@ namespace Unbound.Runtime
         internal const byte KindTrails = 2;
 
         internal ulong MeshHandle;
+        internal ulong MaterialHandle;
         internal ParticleSystem.Particle* Particles;
         internal Vector4* Custom1;
         internal Vector4* Custom2;

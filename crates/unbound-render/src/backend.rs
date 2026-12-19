@@ -132,6 +132,11 @@ trait Rendering: Send + 'static {
     fn readback_hub(&self) -> Option<Arc<AsyncReadbackHub>> {
         None
     }
+    fn material_stream_masks(
+        &self,
+    ) -> Option<Arc<std::sync::RwLock<rustc_hash::FxHashMap<u64, u8>>>> {
+        None
+    }
     fn enqueue_async_readback(&mut self, _request: AsyncReadbackRequest) {}
 }
 
@@ -181,6 +186,12 @@ impl Rendering for UnityRenderer {
 
     fn readback_hub(&self) -> Option<Arc<AsyncReadbackHub>> {
         Some(UnityRenderer::readback_hub(self))
+    }
+
+    fn material_stream_masks(
+        &self,
+    ) -> Option<Arc<std::sync::RwLock<rustc_hash::FxHashMap<u64, u8>>>> {
+        Some(UnityRenderer::material_stream_masks(self))
     }
 
     fn enqueue_async_readback(&mut self, request: AsyncReadbackRequest) {
@@ -713,6 +724,10 @@ struct Backend<R: Rendering> {
     fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     /// Asynchronous GPU readback coordinator shared with `UnityRenderer`.
     readback_hub: std::sync::OnceLock<Arc<AsyncReadbackHub>>,
+    /// Observed per-material vertex stream masks shared with `UnityRenderer` so particle mesh
+    /// packing can omit unused `NormalTangent` streams on unlit materials.
+    material_stream_masks:
+        std::sync::OnceLock<Arc<std::sync::RwLock<rustc_hash::FxHashMap<u64, u8>>>>,
     /// When true (headless runs without swapchain/VSync pacing), `poll_async_readbacks` flushes
     /// queued readbacks and waits for mapped staging copies so frame-to-frame readback timing is
     /// deterministic. Interactive windowed runs leave this false for non-blocking polling.
@@ -735,6 +750,7 @@ impl<R: Rendering> Default for Backend<R> {
             vulkan_timing: std::sync::OnceLock::new(),
             fence_completed: std::sync::OnceLock::new(),
             readback_hub: std::sync::OnceLock::new(),
+            material_stream_masks: std::sync::OnceLock::new(),
             deterministic_readback_poll: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -896,6 +912,9 @@ impl<R: Rendering> Backend<R> {
         }
         if let Some(hub) = renderer.readback_hub() {
             let _ = self.readback_hub.set(hub);
+        }
+        if let Some(masks) = renderer.material_stream_masks() {
+            let _ = self.material_stream_masks.set(masks);
         }
         let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
         let staging_flusher = self.staging_flusher.get().cloned();
@@ -1384,6 +1403,20 @@ impl RenderBackend for GpuBackend {
 
     fn supports_prepacked_mesh(&self) -> bool {
         true
+    }
+
+    fn material_needs_normal_tangent(&self, handle: u64) -> bool {
+        if handle == 0 {
+            return true;
+        }
+        let Some(masks) = self.0.material_stream_masks.get() else {
+            return true;
+        };
+        masks
+            .read()
+            .ok()
+            .and_then(|map| map.get(&handle).copied())
+            .is_none_or(|mask| (mask & crate::resources::VERTEX_STREAM_NT) != 0)
     }
 
     fn upload_mesh_prepacked(&self, handle: u64, mesh: owned::PrepackedMesh) {

@@ -2007,6 +2007,18 @@ impl UnityRenderer {
                 }
             };
             let vertex_stream_mask = self.shaders.compiled.vertex_stream_mask(id);
+            if !is_async_placeholder
+                && !errored
+                && let Some(mat) = self.resources.materials.get_mut(&draw.material)
+            {
+                let merged = mat.published_stream_mask.unwrap_or(0) | vertex_stream_mask;
+                if mat.published_stream_mask != Some(merged) {
+                    mat.published_stream_mask = Some(merged);
+                    if let Ok(mut masks) = self.resources.material_stream_masks.write() {
+                        masks.insert(draw.material, merged);
+                    }
+                }
+            }
             let default_nt = if (vertex_stream_mask & resources::VERTEX_STREAM_NT != 0)
                 && !vertex_sections.has_nt()
             {

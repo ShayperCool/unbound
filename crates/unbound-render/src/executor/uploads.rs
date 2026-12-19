@@ -392,6 +392,7 @@ impl UnityRenderer {
                 integer_array_defaults: HashMap::default(),
                 samplers: HashMap::default(),
                 materials: HashMap::default(),
+                material_stream_masks: Arc::new(std::sync::RwLock::new(HashMap::default())),
                 buffers: HashMap::default(),
                 empty_storage: None,
                 anisotropy: [1, 9, 16],
@@ -2425,6 +2426,15 @@ impl UnityRenderer {
                         self.ensure_cbuffer_range_names(*prop_name);
                     }
                 }
+                let had_published = self
+                    .resources
+                    .materials
+                    .get(&handle)
+                    .is_some_and(|m| m.published_stream_mask.is_some());
+                if had_published && let Ok(mut masks) = self.resources.material_stream_masks.write()
+                {
+                    masks.remove(&handle);
+                }
                 if let Some(existing) = self.resources.materials.get_mut(&handle)
                     && existing.resolved.material.shader == material.shader
                 {
@@ -2437,9 +2447,19 @@ impl UnityRenderer {
                 }
             }
             Upload::ReleaseMaterial(handle) => {
-                self.resources.materials.remove(&handle);
+                if let Some(prev) = self.resources.materials.remove(&handle)
+                    && prev.published_stream_mask.is_some()
+                    && let Ok(mut masks) = self.resources.material_stream_masks.write()
+                {
+                    masks.remove(&handle);
+                }
             }
         }
+    }
+
+    /// Shared map of observed per-material vertex stream masks (`VERTEX_STREAM_*`).
+    pub fn material_stream_masks(&self) -> Arc<std::sync::RwLock<HashMap<u64, u8>>> {
+        self.resources.material_stream_masks.clone()
     }
 
     /// The top mips a texture drops: the quality level's limit, at most the texture's own; a

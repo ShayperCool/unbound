@@ -814,6 +814,9 @@ pub(super) struct GpuMaterial {
     pub(super) fast_texture_bgs: rustc_hash::FxHashMap<(u32, u64), FastTextureBindGroup>,
     /// Per-material multi-pass SRP fast-path cache (1-slot MRU + O(1) hash map).
     pub(super) srp_cache: SrpMaterialCacheMap,
+    /// Last OR'd `vertex_stream_mask` published to `resources.material_stream_masks` (`None` until
+    /// observed or after `UpdateMaterial` invalidation).
+    pub(super) published_stream_mask: Option<u8>,
     /// 1-entry inline cache for the common no-UAV variant lookup `(pass_index, keyword_set, flags)`.
     pub(super) last_variant: Option<((usize, u32, u8), (Option<u32>, bool))>,
     /// Compact variant map when no random-write UAV textures are bound (`uav_textures == [0; 8]`),
@@ -855,6 +858,7 @@ impl GpuMaterial {
             texture_plans: Default::default(),
             fast_texture_bgs: Default::default(),
             srp_cache: Default::default(),
+            published_stream_mask: None,
             last_variant: None,
             variants_no_uav: Default::default(),
             variants: Default::default(),
@@ -864,6 +868,7 @@ impl GpuMaterial {
 
     pub(super) fn update_same_shader(&mut self, material: owned::Material) {
         self.srp_cache = Default::default();
+        self.published_stream_mask = None;
         self.blocks.clear();
         let resolved = Arc::make_mut(&mut self.resolved);
         let (keywords_same, _state_same, textures_same) =

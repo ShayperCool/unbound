@@ -234,7 +234,7 @@ namespace UnityEngine
                             if (trailMat != null && !FrameBuilder.CollectingListDrops(trailMat))
                             {
                                 TryEnqueueTrailsJob(
-                                    psr, ps, in view, camera, epoch, scratch,
+                                    psr, ps, in view, camera, epoch, trailMat.m_Handle, scratch,
                                     ref keys, ref keyCount,
                                     ref colorKeys, ref colorKeyCount,
                                     ref alphaKeys, ref alphaKeyCount);
@@ -262,7 +262,7 @@ namespace UnityEngine
                             if (mat != null && !FrameBuilder.CollectingListDrops(mat))
                             {
                                 TryEnqueueMainJob(
-                                    psr, ps, in view, camera, epoch, scratch,
+                                    psr, ps, in view, camera, epoch, mat.m_Handle, scratch,
                                     ref keys, ref keyCount,
                                     ref colorKeys, ref colorKeyCount,
                                     ref alphaKeys, ref alphaKeyCount);
@@ -421,6 +421,7 @@ namespace UnityEngine
             in View view,
             Camera camera,
             long epoch,
+            ulong materialHandle,
             CameraBatchScratch scratch,
             ref NativeParticleKeyframe[] keys, ref int keyCount,
             ref GradientColorKey[] colorKeys, ref int colorKeyCount,
@@ -439,7 +440,7 @@ namespace UnityEngine
             }
 
             if (!geom.TryPackBatchMainJob(
-                r, ps, in view, camera, epoch, meshHandle, transformVersion, sourceMeshesStamp,
+                r, ps, in view, camera, epoch, meshHandle, materialHandle, transformVersion, sourceMeshesStamp,
                 in toWorld, in emitterScale, scratch,
                 ref keys, ref keyCount,
                 ref colorKeys, ref colorKeyCount,
@@ -455,6 +456,7 @@ namespace UnityEngine
             in View view,
             Camera camera,
             long epoch,
+            ulong materialHandle,
             CameraBatchScratch scratch,
             ref NativeParticleKeyframe[] keys, ref int keyCount,
             ref GradientColorKey[] colorKeys, ref int colorKeyCount,
@@ -474,7 +476,7 @@ namespace UnityEngine
             }
 
             geom.TryPackBatchTrailsJob(
-                r, ps, in view, streams, camera, epoch, meshHandle, transformVersion, trailTimeBits,
+                r, ps, in view, streams, camera, epoch, meshHandle, materialHandle, transformVersion, trailTimeBits,
                 in toWorld, in emitterScale, scratch,
                 ref keys, ref keyCount,
                 ref colorKeys, ref colorKeyCount,
@@ -490,6 +492,7 @@ namespace UnityEngine
                 Camera camera,
                 long epoch,
                 ulong meshHandle,
+                ulong materialHandle,
                 int transformVersion,
                 ulong sourceMeshesStamp,
                 in Matrix4x4 toWorld,
@@ -710,6 +713,7 @@ namespace UnityEngine
                 scratch.Jobs[jobIdx] = new NativeParticleMeshBatchJob
                 {
                     MeshHandle = meshHandle,
+                    MaterialHandle = materialHandle,
                     Particles = (ParticleSystem.Particle*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(ps.m_Particles)),
                     Custom1 = c1 != null && c1.Length > 0 ? (Vector4*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(c1)) : null,
                     Custom2 = c2 != null && c2.Length > 0 ? (Vector4*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(c2)) : null,
@@ -754,6 +758,7 @@ namespace UnityEngine
                 Camera camera,
                 long epoch,
                 ulong meshHandle,
+                ulong materialHandle,
                 int transformVersion,
                 long trailTimeBits,
                 in Matrix4x4 toWorld,
@@ -871,6 +876,7 @@ namespace UnityEngine
                 scratch.Jobs[jobIdx] = new NativeParticleMeshBatchJob
                 {
                     MeshHandle = meshHandle,
+                    MaterialHandle = materialHandle,
                     NeededVerts = (uint)maxVertsLong,
                     NeededIndices = (uint)maxIndicesLong,
                     CfgIndex = (uint)cfgIdx,

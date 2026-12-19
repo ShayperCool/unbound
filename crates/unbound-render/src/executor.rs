@@ -605,6 +605,10 @@ struct ResourceTables {
         HashMap<(bool, bool), (wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)>,
     samplers: HashMap<SamplerKey, wgpu::Sampler>,
     materials: HashMap<u64, GpuMaterial>,
+    /// Shared map of observed per-material vertex stream masks (`VERTEX_STREAM_*`), updated only
+    /// when a material's shader variant is first compiled or changes so main-thread particle mesh
+    /// packing can omit unused `NormalTangent` streams on unlit materials without locking per draw.
+    material_stream_masks: Arc<std::sync::RwLock<HashMap<u64, u8>>>,
     buffers: HashMap<u64, compute::GpuBuffer>,
     /// Bound for a buffer a draw reads that nothing set: zeros.
     empty_storage: Option<wgpu::Buffer>,
