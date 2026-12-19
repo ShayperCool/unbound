@@ -1021,7 +1021,7 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
     }
     let raw = std::fs::read(&full_path)
         .with_context(|| format!("reading packed document {}", full_path.display()))?;
-    if raw.len() >= 4 && &raw[..4] == unbound_bundle::udoc::UDOC_LZ4_MAGIC {
+    if unbound_bundle::udoc::is_udoc(&raw) && &raw[..4] != unbound_bundle::udoc::UDOC_RAW_MAGIC {
         return unbound_bundle::udoc::decode(&raw)
             .with_context(|| format!("decompressing packed document {}", full_path.display()));
     }

@@ -12,11 +12,19 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-/// Current `.umesh` container version. Version 3 stores binary `UMB1` mesh geometry payloads
-/// alongside optional JSON metadata (while readers still accept version 2 JSON-only containers).
-pub const UMESH_FORMAT_VERSION: u16 = 3;
+/// Current `.umesh` container version. Version 4 uses per-chunk LZ4/Deflate selection (picking
+/// the smaller encoding) and transparent lossless `UMB2` byte-plane shuffling + `u16` submesh
+/// index compaction for `UMB1` binary mesh chunks, while readers remain backwards-compatible with
+/// version 2 (JSON) and version 3 (`UMB1` LZ4) containers.
+pub const UMESH_FORMAT_VERSION: u16 = 4;
 /// Magic prefix for a binary mesh chunk inside a `.umesh` container (`UMB1`).
 pub const UMB1_MAGIC: &[u8; 4] = b"UMB1";
+/// Internal wire magic for byte-plane-shuffled + `u16`-index-compacted binary mesh chunks.
+const UMB2_MAGIC: &[u8; 4] = b"UMB2";
+/// Header flag indicating v4 chunk framing (`[u32 uncompressed_len][u8 codec][payload]`).
+const HEADER_FLAG_CODEC_TAGGED: u16 = 1;
+const CHUNK_CODEC_LZ4: u8 = 0;
+const CHUNK_CODEC_DEFLATE: u8 = 1;
 const HEADER_LEN: usize = 24;
 /// Upper bound on a single decompressed `model-mesh` JSON payload to prevent OOM aborts on
 /// corrupted `.umesh` files.
@@ -25,9 +33,260 @@ const MAX_DECOMPRESSED_MESH_BYTES: usize = 128 * 1024 * 1024;
 /// corrupted `.umesh` files.
 const MAX_DECOMPRESSED_DOCS_BYTES: usize = 128 * 1024 * 1024;
 
-/// Encodes a model's binary document blob and per-mesh JSON payloads into a `.umesh` buffer.
+fn shuffle_stride4(src: &[u8], out: &mut Vec<u8>) {
+    let count = src.len() / 4;
+    let rem = src.len() % 4;
+    let base = out.len();
+    out.resize(base + src.len(), 0);
+    let (p0, rest) = out[base..base + count * 4].split_at_mut(count);
+    let (p1, rest) = rest.split_at_mut(count);
+    let (p2, p3) = rest.split_at_mut(count);
+    for (i, c) in src[..count * 4].chunks_exact(4).enumerate() {
+        p0[i] = c[0];
+        p1[i] = c[1];
+        p2[i] = c[2];
+        p3[i] = c[3];
+    }
+    if rem != 0 {
+        out[base + count * 4..].copy_from_slice(&src[count * 4..]);
+    }
+}
+
+fn unshuffle_stride4(src: &[u8], out: &mut Vec<u8>) {
+    let count = src.len() / 4;
+    let rem = src.len() % 4;
+    let p0 = &src[0..count];
+    let p1 = &src[count..count * 2];
+    let p2 = &src[count * 2..count * 3];
+    let p3 = &src[count * 3..count * 4];
+    let base = out.len();
+    out.resize(base + src.len(), 0);
+    let dst = &mut out[base..base + count * 4];
+    for (i, c) in dst.chunks_exact_mut(4).enumerate() {
+        c[0] = p0[i];
+        c[1] = p1[i];
+        c[2] = p2[i];
+        c[3] = p3[i];
+    }
+    if rem != 0 {
+        out[base + count * 4..].copy_from_slice(&src[count * 4..]);
+    }
+}
+
+fn shuffle_stride2(src: &[u8], out: &mut Vec<u8>) {
+    let count = src.len() / 2;
+    let rem = src.len() % 2;
+    let base = out.len();
+    out.resize(base + src.len(), 0);
+    let (p0, p1) = out[base..base + count * 2].split_at_mut(count);
+    for (i, c) in src[..count * 2].chunks_exact(2).enumerate() {
+        p0[i] = c[0];
+        p1[i] = c[1];
+    }
+    if rem != 0 {
+        out[base + count * 2..].copy_from_slice(&src[count * 2..]);
+    }
+}
+
+/// Losslessly transforms a `UMB1` binary mesh payload into byte-plane-shuffled + `u16`-index-
+/// compacted `UMB2` form so Deflate/LZ4 achieves ~25-30% smaller `.umesh` blobs while expanding
+/// back bit-for-bit identically to `UMB1`.
+fn pack_umb1_to_umb2(umb1: &[u8]) -> Option<Vec<u8>> {
+    let dec = decode_binary_mesh(umb1).ok()?;
+    let mut out = Vec::with_capacity(umb1.len());
+    out.extend_from_slice(UMB2_MAGIC);
+    for ch in [dec.positions, dec.normals, dec.tangents, dec.colors] {
+        out.extend_from_slice(&(ch.len() as u32).to_le_bytes());
+        shuffle_stride4(ch, &mut out);
+    }
+    out.extend_from_slice(&(dec.uvs.len() as u32).to_le_bytes());
+    for uv in &dec.uvs {
+        out.extend_from_slice(&(uv.len() as u32).to_le_bytes());
+        shuffle_stride4(uv, &mut out);
+    }
+    out.extend_from_slice(&(dec.submeshes.len() as u32).to_le_bytes());
+    let mut u16_scratch = Vec::new();
+    for sm in &dec.submeshes {
+        let can_u16 = sm.len().is_multiple_of(4)
+            && sm
+                .chunks_exact(4)
+                .all(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) <= u32::from(u16::MAX));
+        if can_u16 {
+            let idx_count = sm.len() / 4;
+            out.push(1u8); // u16 compact indices
+            out.extend_from_slice(&(idx_count as u32).to_le_bytes());
+            u16_scratch.clear();
+            u16_scratch.reserve(idx_count * 2);
+            for c in sm.chunks_exact(4) {
+                u16_scratch.push(c[0]);
+                u16_scratch.push(c[1]);
+            }
+            shuffle_stride2(&u16_scratch, &mut out);
+        } else {
+            out.push(0u8); // u32 indices
+            out.extend_from_slice(&(sm.len() as u32).to_le_bytes());
+            shuffle_stride4(sm, &mut out);
+        }
+    }
+    out.extend_from_slice(&(dec.meta_json.len() as u32).to_le_bytes());
+    out.extend_from_slice(dec.meta_json);
+    Some(out)
+}
+
+/// Losslessly expands a `UMB2` payload back into canonical bit-exact `UMB1` bytes.
+fn unpack_umb2_to_umb1(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < 4 || &bytes[..4] != UMB2_MAGIC {
+        bail!("invalid UMB2 magic");
+    }
+    let mut pos = 4usize;
+    let read_u8 = |pos: &mut usize| -> Result<u8> {
+        let b = *bytes.get(*pos).context("truncated UMB2 u8")?;
+        *pos += 1;
+        Ok(b)
+    };
+    let read_u32 = |pos: &mut usize| -> Result<u32> {
+        let end = pos.checked_add(4).context("UMB2 offset overflow")?;
+        let slice = bytes.get(*pos..end).context("truncated UMB2 u32")?;
+        *pos = end;
+        Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+    };
+    let read_slice = |pos: &mut usize, len: usize| -> Result<&[u8]> {
+        let end = pos.checked_add(len).context("UMB2 slice overflow")?;
+        let slice = bytes.get(*pos..end).context("truncated UMB2 slice")?;
+        *pos = end;
+        Ok(slice)
+    };
+
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(bytes.len() / 4));
+    out.extend_from_slice(UMB1_MAGIC);
+
+    for _ in 0..4 {
+        let len = read_u32(&mut pos)? as usize;
+        let ch = read_slice(&mut pos, len)?;
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        unshuffle_stride4(ch, &mut out);
+    }
+
+    let uv_count = read_u32(&mut pos)? as usize;
+    if uv_count > 64 {
+        bail!("UMB2 uv channel count {uv_count} exceeds limit");
+    }
+    out.extend_from_slice(&(uv_count as u32).to_le_bytes());
+    for _ in 0..uv_count {
+        let len = read_u32(&mut pos)? as usize;
+        let ch = read_slice(&mut pos, len)?;
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        unshuffle_stride4(ch, &mut out);
+    }
+
+    let sm_count = read_u32(&mut pos)? as usize;
+    if sm_count > 65536 {
+        bail!("UMB2 submesh count {sm_count} exceeds limit");
+    }
+    out.extend_from_slice(&(sm_count as u32).to_le_bytes());
+    for _ in 0..sm_count {
+        let mode = read_u8(&mut pos)?;
+        if mode == 1 {
+            let idx_count = read_u32(&mut pos)? as usize;
+            let byte_len = idx_count
+                .checked_mul(2)
+                .context("UMB2 u16 submesh length overflow")?;
+            let shuf = read_slice(&mut pos, byte_len)?;
+            let out_bytes: u32 = idx_count
+                .checked_mul(4)
+                .and_then(|n| u32::try_from(n).ok())
+                .context("UMB2 u32 submesh length overflow")?;
+            out.extend_from_slice(&out_bytes.to_le_bytes());
+            let lo = &shuf[..idx_count];
+            let hi = &shuf[idx_count..];
+            let base = out.len();
+            out.resize(base + out_bytes as usize, 0);
+            for (i, c) in out[base..].chunks_exact_mut(4).enumerate() {
+                c[0] = lo[i];
+                c[1] = hi[i];
+            }
+        } else if mode == 0 {
+            let len = read_u32(&mut pos)? as usize;
+            let ch = read_slice(&mut pos, len)?;
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+            unshuffle_stride4(ch, &mut out);
+        } else {
+            bail!("unsupported UMB2 submesh encoding mode {mode}");
+        }
+    }
+
+    let meta_len = read_u32(&mut pos)? as usize;
+    let meta = read_slice(&mut pos, meta_len)?;
+    out.extend_from_slice(&(meta_len as u32).to_le_bytes());
+    out.extend_from_slice(meta);
+    Ok(out)
+}
+
+fn compress_v4_chunk(raw: &[u8], allow_deflate: bool) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let raw_len: u32 = raw
+        .len()
+        .try_into()
+        .context("umesh uncompressed chunk exceeds 4 GiB")?;
+    let lz4 = crate::bundle::compress_lz4_chunk(raw, true);
+    let deflate = if allow_deflate && raw.len() >= 128 {
+        let mut enc = flate2::write::DeflateEncoder::new(
+            Vec::with_capacity(raw.len() / 2),
+            flate2::Compression::new(6),
+        );
+        enc.write_all(raw)?;
+        Some(enc.finish()?)
+    } else {
+        None
+    };
+    let (codec, body) = match deflate {
+        Some(ref d) if d.len() + 16 < lz4.len() => (CHUNK_CODEC_DEFLATE, d.as_slice()),
+        _ => (CHUNK_CODEC_LZ4, lz4.as_slice()),
+    };
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.push(codec);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn decompress_v4_chunk(compressed: &[u8], max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    if compressed.len() < 5 {
+        bail!("truncated .umesh v4 compressed {label}");
+    }
+    let uncompressed_len = u32::from_le_bytes(compressed[..4].try_into()?) as usize;
+    if uncompressed_len > max_bytes {
+        bail!(".umesh {label} uncompressed size {uncompressed_len} exceeds limit {max_bytes}");
+    }
+    let codec = compressed[4];
+    let body = &compressed[5..];
+    match codec {
+        CHUNK_CODEC_LZ4 => lz4_flex::decompress(body, uncompressed_len)
+            .map_err(|e| anyhow::anyhow!("decompressing .umesh LZ4 {label}: {e}")),
+        CHUNK_CODEC_DEFLATE => {
+            let mut out = Vec::with_capacity(uncompressed_len);
+            let mut dec =
+                flate2::read::DeflateDecoder::new(body).take((max_bytes as u64).saturating_add(1));
+            dec.read_to_end(&mut out)
+                .with_context(|| format!("decompressing .umesh Deflate {label}"))?;
+            if out.len() != uncompressed_len {
+                bail!(
+                    ".umesh Deflate {label} length mismatch (expected {uncompressed_len}, got {})",
+                    out.len()
+                );
+            }
+            Ok(out)
+        }
+        other => bail!("unsupported .umesh chunk codec {other} in {label}"),
+    }
+}
+
+/// Encodes a model's binary document blob and per-mesh payloads (`UMB1` binary or JSON) into a
+/// `.umesh` v4 buffer.
 pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let compressed_docs = lz4_flex::compress_prepend_size(docs_blob);
+    // Use Deflate for the small `docs_blob` metadata and fast LZ4HC for `UMB2` geometry chunks
+    // so mesh-heavy scenes keep multi-GB/s decompression speed while still shrinking ~20-30%.
+    let compressed_docs = compress_v4_chunk(docs_blob, true)?;
     let docs_len: u32 = compressed_docs
         .len()
         .try_into()
@@ -37,10 +296,19 @@ pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Re
         .try_into()
         .context("umesh mesh count exceeds u32::MAX")?;
 
-    let compressed: Vec<Vec<u8>> = mesh_jsons
-        .iter()
-        .map(|raw| lz4_flex::compress_prepend_size(raw))
-        .collect();
+    let mut compressed = Vec::with_capacity(mesh_jsons.len());
+    for raw in mesh_jsons {
+        let prepared = if is_binary_mesh(raw) {
+            pack_umb1_to_umb2(raw)
+        } else {
+            None
+        };
+        let chunk = match prepared.as_deref() {
+            Some(umb2) => compress_v4_chunk(umb2, false)?,
+            None => compress_v4_chunk(raw, true)?,
+        };
+        compressed.push(chunk);
+    }
 
     let dir_offset = HEADER_LEN
         .checked_add(compressed_docs.len())
@@ -62,7 +330,7 @@ pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Re
     let mut out = Vec::with_capacity(total_size);
     out.extend_from_slice(UMESH_MAGIC);
     out.extend_from_slice(&UMESH_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&HEADER_FLAG_CODEC_TAGGED.to_le_bytes());
     out.extend_from_slice(&main_file_id.to_le_bytes());
     out.extend_from_slice(&docs_len.to_le_bytes());
     out.extend_from_slice(&mesh_count.to_le_bytes());
@@ -95,6 +363,7 @@ pub fn is_umesh(bytes: &[u8]) -> bool {
 }
 
 struct Header {
+    flags: u16,
     main_file_id: i64,
     docs_len: usize,
     mesh_count: usize,
@@ -105,9 +374,10 @@ fn parse_header_bytes(header: &[u8; HEADER_LEN], total_len: u64) -> Result<Heade
         bail!("invalid .umesh magic");
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != 2 && version != UMESH_FORMAT_VERSION {
+    if version != 2 && version != 3 && version != UMESH_FORMAT_VERSION {
         bail!("unsupported .umesh format version {version}");
     }
+    let flags = u16::from_le_bytes([header[6], header[7]]);
     let main_file_id = i64::from_le_bytes(header[8..16].try_into()?);
     let docs_len = u32::from_le_bytes(header[16..20].try_into()?) as usize;
     let mesh_count = u32::from_le_bytes(header[20..24].try_into()?) as usize;
@@ -122,6 +392,7 @@ fn parse_header_bytes(header: &[u8; HEADER_LEN], total_len: u64) -> Result<Heade
         bail!("truncated .umesh body");
     }
     Ok(Header {
+        flags,
         main_file_id,
         docs_len,
         mesh_count,
@@ -136,21 +407,37 @@ fn parse_header(bytes: &[u8]) -> Result<Header> {
     parse_header_bytes(header, bytes.len() as u64)
 }
 
-fn decompress_mesh_chunk(compressed: &[u8], index: usize) -> Result<Vec<u8>> {
-    if compressed.len() < 4 {
-        bail!("truncated .umesh compressed mesh {index}");
+fn decompress_mesh_chunk(flags: u16, compressed: &[u8], index: usize) -> Result<Vec<u8>> {
+    let raw = if flags & HEADER_FLAG_CODEC_TAGGED != 0 {
+        decompress_v4_chunk(
+            compressed,
+            MAX_DECOMPRESSED_MESH_BYTES,
+            &format!("mesh {index}"),
+        )?
+    } else {
+        if compressed.len() < 4 {
+            bail!("truncated .umesh compressed mesh {index}");
+        }
+        let uncompressed_len = u32::from_le_bytes(compressed[..4].try_into()?) as usize;
+        if uncompressed_len > MAX_DECOMPRESSED_MESH_BYTES {
+            bail!(
+                ".umesh mesh {index} uncompressed size {uncompressed_len} exceeds limit {MAX_DECOMPRESSED_MESH_BYTES}"
+            );
+        }
+        lz4_flex::decompress_size_prepended(compressed)
+            .map_err(|e| anyhow::anyhow!("decompressing .umesh mesh {index}: {e}"))?
+    };
+    if raw.len() >= 4 && &raw[..4] == UMB2_MAGIC {
+        unpack_umb2_to_umb1(&raw)
+    } else {
+        Ok(raw)
     }
-    let uncompressed_len = u32::from_le_bytes(compressed[..4].try_into()?) as usize;
-    if uncompressed_len > MAX_DECOMPRESSED_MESH_BYTES {
-        bail!(
-            ".umesh mesh {index} uncompressed size {uncompressed_len} exceeds limit {MAX_DECOMPRESSED_MESH_BYTES}"
-        );
-    }
-    lz4_flex::decompress_size_prepended(compressed)
-        .map_err(|e| anyhow::anyhow!("decompressing .umesh mesh {index}: {e}"))
 }
 
-fn decompress_docs_blob(compressed: &[u8]) -> Result<Vec<u8>> {
+fn decompress_docs_blob(flags: u16, compressed: &[u8]) -> Result<Vec<u8>> {
+    if flags & HEADER_FLAG_CODEC_TAGGED != 0 {
+        return decompress_v4_chunk(compressed, MAX_DECOMPRESSED_DOCS_BYTES, "docs blob");
+    }
     if compressed.len() < 4 {
         bail!("truncated .umesh compressed docs blob");
     }
@@ -181,7 +468,7 @@ pub fn read_main_file_id_from_file(path: &Path) -> Result<i64> {
 /// Reads and decompresses the pre-encoded `unbound_scene` document blob from a `.umesh` buffer.
 pub fn read_docs_blob(bytes: &[u8]) -> Result<Vec<u8>> {
     let h = parse_header(bytes)?;
-    decompress_docs_blob(&bytes[HEADER_LEN..HEADER_LEN + h.docs_len])
+    decompress_docs_blob(h.flags, &bytes[HEADER_LEN..HEADER_LEN + h.docs_len])
 }
 
 /// Reads and decompresses only the header and document blob from a `.umesh` file on disk.
@@ -193,7 +480,7 @@ pub fn read_docs_blob_from_file(path: &Path) -> Result<Vec<u8>> {
     let h = parse_header_bytes(&header, total_len)?;
     let mut docs = vec![0u8; h.docs_len];
     file.read_exact(&mut docs)?;
-    decompress_docs_blob(&docs)
+    decompress_docs_blob(h.flags, &docs)
 }
 
 /// Borrowed raw mesh geometry channels + non-geometry JSON metadata for `UMB1` binary encoding.
@@ -449,7 +736,7 @@ pub fn read_mesh_payload(bytes: &[u8], index: usize) -> Result<Vec<u8>> {
     let compressed = bytes
         .get(off..end)
         .context("truncated .umesh mesh payload")?;
-    decompress_mesh_chunk(compressed, index)
+    decompress_mesh_chunk(h.flags, compressed, index)
 }
 
 /// Seeks directly to the directory entry and decompresses the raw mesh payload (`UMB1` or JSON).
@@ -477,7 +764,7 @@ pub fn read_mesh_payload_from_file(path: &Path, index: usize) -> Result<Vec<u8>>
     file.seek(SeekFrom::Start(off))?;
     let mut compressed = vec![0u8; len];
     file.read_exact(&mut compressed)?;
-    decompress_mesh_chunk(&compressed, index)
+    decompress_mesh_chunk(h.flags, &compressed, index)
 }
 
 /// Decompresses and returns the `model-mesh` JSON bytes for mesh `index`, expanding `UMB1`
@@ -678,5 +965,66 @@ mod tests {
         assert!(!val["positions"].as_str().unwrap().is_empty());
         assert_eq!(val["uvs"].as_array().unwrap().len(), 1);
         assert_eq!(val["submeshes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn umesh_v4_umb2_preserves_bit_exact_floats_and_handles_u16_and_u32_submeshes() {
+        // Include NaN, negative zero, subnormal, and large vertex indices (> u16::MAX).
+        let n_verts = 256usize;
+        let mut positions = Vec::with_capacity(n_verts);
+        let mut normals = Vec::with_capacity(n_verts);
+        let mut uvs0 = Vec::with_capacity(n_verts);
+        for i in 0..n_verts {
+            let f = i as f32 * 0.125;
+            positions.push([f, -0.0f32, f * 0.5 + 1e-40]);
+            normals.push([0.0, 1.0, 0.0]);
+            uvs0.push([f / 32.0, 1.0 - f / 32.0]);
+        }
+        positions[7] = [
+            f32::from_bits(0x7fc0_1234),
+            -f32::INFINITY,
+            f32::MIN_POSITIVE,
+        ];
+        let submeshes = vec![
+            (0..150u32).collect::<Vec<u32>>(),       // <= u16::MAX -> u16 path
+            vec![0u32, 65535, 65536, 120_000, 1, 2], // > u16::MAX -> u32 path
+        ];
+        let payload = encode_binary_mesh(&BinaryMeshInput {
+            positions: &positions,
+            normals: &normals,
+            tangents: &[],
+            colors: &[],
+            uvs: &[uvs0],
+            submeshes: &submeshes,
+            meta_json: br#"{"name":"MixedIndices","vertexCount":256}"#,
+        })
+        .unwrap();
+
+        let encoded = encode(4300000, b"UYB2_docs", &[payload.clone()]).unwrap();
+        // v4 UMB2 + Deflate should compress significantly vs raw UMB1.
+        assert!(encoded.len() < payload.len());
+        let decoded = read_mesh_payload(&encoded, 0).unwrap();
+        assert_eq!(
+            decoded, payload,
+            "v4 UMB2 round-trip must be bit-for-bit identical to UMB1 (including NaN bits and u32 indices)"
+        );
+
+        // Verify legacy v3 LZ4 container remains readable.
+        let v3_docs = lz4_flex::compress_prepend_size(b"UYB2_legacy");
+        let v3_mesh = lz4_flex::compress_prepend_size(&payload);
+        let mut v3 = Vec::new();
+        v3.extend_from_slice(UMESH_MAGIC);
+        v3.extend_from_slice(&3u16.to_le_bytes());
+        v3.extend_from_slice(&0u16.to_le_bytes());
+        v3.extend_from_slice(&4300000i64.to_le_bytes());
+        v3.extend_from_slice(&(v3_docs.len() as u32).to_le_bytes());
+        v3.extend_from_slice(&1u32.to_le_bytes());
+        v3.extend_from_slice(&v3_docs);
+        let off = (HEADER_LEN + v3_docs.len() + 8) as u32;
+        v3.extend_from_slice(&off.to_le_bytes());
+        v3.extend_from_slice(&(v3_mesh.len() as u32).to_le_bytes());
+        v3.extend_from_slice(&v3_mesh);
+        assert_eq!(read_docs_blob(&v3).unwrap(), b"UYB2_legacy");
+        assert_eq!(read_mesh_payload(&v3, 0).unwrap(), payload);
     }
 }

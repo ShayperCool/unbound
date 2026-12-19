@@ -5565,6 +5565,7 @@ dependencies = [
  "bcdec_rs",
  "cc",
  "crc32fast",
+ "flate2",
  "liblzma",
  "lz4-sys",
  "lz4_flex",
@@ -5868,6 +5869,7 @@ version = "6.0.6"
 dependencies = [
  "anyhow",
  "blake3",
+ "liblzma",
  "lz4_flex",
  "naga",
  "rayon",

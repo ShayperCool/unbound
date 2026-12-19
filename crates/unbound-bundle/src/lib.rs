@@ -11,3 +11,4 @@ pub mod specular;
 pub mod udoc;
 pub mod umesh;
 pub mod utex;
+pub mod vorbis;

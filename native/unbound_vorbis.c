@@ -137,3 +137,234 @@ void uav_decoder_free(void *decoder) {
     vorbis_info_clear(&d->vi);
     free(d);
 }
+
+void uav_free(void *ptr) {
+    free(ptr);
+}
+
+typedef struct {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+} uav_byte_buf;
+
+static int uav_buf_append(uav_byte_buf *b, const unsigned char *src, size_t n) {
+    if (n == 0) return 0;
+    if (b->len + n > b->cap) {
+        size_t next = b->cap ? b->cap * 2 : 16384;
+        while (next < b->len + n) next *= 2;
+        unsigned char *p = realloc(b->data, next);
+        if (!p) return -1;
+        b->data = p;
+        b->cap = next;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 0;
+}
+
+static int uav_flush_pages(ogg_stream_state *os, uav_byte_buf *out, int force_flush) {
+    ogg_page og;
+    for (;;) {
+        int got = force_flush ? ogg_stream_flush(os, &og) : ogg_stream_pageout(os, &og);
+        if (got == 0) break;
+        if (uav_buf_append(out, og.header, (size_t)og.header_len) != 0) return -1;
+        if (uav_buf_append(out, og.body, (size_t)og.body_len) != 0) return -1;
+    }
+    return 0;
+}
+
+/* Encodes interleaved float PCM (`frames * channels` samples) into a standard Ogg Vorbis stream
+ * using libvorbisenc VBR at `quality` (-0.1..=1.0). On success returns 0 and writes a malloc'd
+ * buffer to `*out_buf` (free with `uav_free`) and its byte length to `*out_len`. */
+int uav_encode_ogg(int channels, long rate, float quality, const float *interleaved_pcm,
+                   size_t frames, unsigned char **out_buf, size_t *out_len) {
+    vorbis_info vi;
+    vorbis_comment vc;
+    vorbis_dsp_state vd;
+    vorbis_block vb;
+    ogg_stream_state os;
+    ogg_packet hdr_id, hdr_comm, hdr_code, op;
+    uav_byte_buf out = { NULL, 0, 0 };
+    int dsp_init = 0, block_init = 0, stream_init = 0;
+    int rc = -1;
+
+    if (!out_buf || !out_len || channels <= 0 || rate <= 0) return -1;
+    if (frames > 0 && !interleaved_pcm) return -1;
+    *out_buf = NULL;
+    *out_len = 0;
+
+    if (quality < -0.1f) quality = -0.1f;
+    if (quality > 1.0f) quality = 1.0f;
+
+    vorbis_info_init(&vi);
+    vorbis_comment_init(&vc);
+    if (vorbis_encode_init_vbr(&vi, channels, rate, quality) != 0) goto cleanup;
+    if (vorbis_analysis_init(&vd, &vi) != 0) goto cleanup;
+    dsp_init = 1;
+    if (vorbis_block_init(&vd, &vb) != 0) goto cleanup;
+    block_init = 1;
+    /* Deterministic serial number so identical inputs produce identical Ogg bytes for caching. */
+    if (ogg_stream_init(&os, 0x554E4244) != 0) goto cleanup;
+    stream_init = 1;
+
+    if (vorbis_analysis_headerout(&vd, &vc, &hdr_id, &hdr_comm, &hdr_code) != 0) goto cleanup;
+    ogg_stream_packetin(&os, &hdr_id);
+    ogg_stream_packetin(&os, &hdr_comm);
+    ogg_stream_packetin(&os, &hdr_code);
+    if (uav_flush_pages(&os, &out, 1) != 0) goto cleanup;
+
+    size_t pos = 0;
+    int eos = 0;
+    while (!eos) {
+        size_t chunk = frames - pos;
+        if (chunk > 4096) chunk = 4096;
+        if (chunk > 0) {
+            float **buf = vorbis_analysis_buffer(&vd, (int)chunk);
+            if (!buf) goto cleanup;
+            for (size_t i = 0; i < chunk; i++) {
+                const float *frame = interleaved_pcm + (pos + i) * (size_t)channels;
+                for (int c = 0; c < channels; c++) {
+                    buf[c][i] = frame[c];
+                }
+            }
+            vorbis_analysis_wrote(&vd, (int)chunk);
+            pos += chunk;
+        } else {
+            vorbis_analysis_wrote(&vd, 0);
+        }
+
+        while (vorbis_analysis_blockout(&vd, &vb) == 1) {
+            vorbis_analysis(&vb, NULL);
+            vorbis_bitrate_addblock(&vb);
+            while (vorbis_bitrate_flushpacket(&vd, &op)) {
+                ogg_stream_packetin(&os, &op);
+                if (uav_flush_pages(&os, &out, 0) != 0) goto cleanup;
+                if (op.e_o_s) eos = 1;
+            }
+        }
+        if (chunk == 0 && !eos) {
+            /* Ensure termination even for 0-frame inputs. */
+            if (uav_flush_pages(&os, &out, 1) != 0) goto cleanup;
+            eos = 1;
+        }
+    }
+    if (uav_flush_pages(&os, &out, 1) != 0) goto cleanup;
+
+    *out_buf = out.data;
+    *out_len = out.len;
+    out.data = NULL;
+    rc = 0;
+
+cleanup:
+    free(out.data);
+    if (stream_init) ogg_stream_clear(&os);
+    if (block_init) vorbis_block_clear(&vb);
+    if (dsp_init) vorbis_dsp_clear(&vd);
+    vorbis_comment_clear(&vc);
+    vorbis_info_clear(&vi);
+    return rc;
+}
+
+/* Decodes a complete in-memory Ogg Vorbis stream into interleaved float PCM.
+ * On success returns 0 and writes a malloc'd float buffer to `*out_pcm` (free with `uav_free`). */
+int uav_decode_ogg(const unsigned char *ogg_bytes, size_t ogg_len,
+                   int *out_channels, long *out_rate,
+                   float **out_pcm, size_t *out_frames) {
+    ogg_sync_state oy;
+    ogg_stream_state os;
+    ogg_page og;
+    ogg_packet op;
+    vorbis_info vi;
+    vorbis_comment vc;
+    vorbis_dsp_state vd;
+    vorbis_block vb;
+    int stream_init = 0, dsp_init = 0, block_init = 0;
+    int headers_read = 0;
+    float *pcm_out = NULL;
+    size_t pcm_frames = 0, pcm_cap_frames = 0;
+    int rc = -1;
+
+    if (!ogg_bytes || ogg_len == 0 || !out_channels || !out_rate || !out_pcm || !out_frames) {
+        return -1;
+    }
+    *out_channels = 0;
+    *out_rate = 0;
+    *out_pcm = NULL;
+    *out_frames = 0;
+
+    ogg_sync_init(&oy);
+    vorbis_info_init(&vi);
+    vorbis_comment_init(&vc);
+
+    char *sync_buf = ogg_sync_buffer(&oy, (long)ogg_len);
+    if (!sync_buf) goto cleanup;
+    memcpy(sync_buf, ogg_bytes, ogg_len);
+    ogg_sync_wrote(&oy, (long)ogg_len);
+
+    while (ogg_sync_pageout(&oy, &og) == 1) {
+        if (!stream_init) {
+            if (ogg_stream_init(&os, ogg_page_serialno(&og)) != 0) goto cleanup;
+            stream_init = 1;
+        }
+        if (ogg_stream_pagein(&os, &og) != 0) continue;
+
+        while (ogg_stream_packetout(&os, &op) == 1) {
+            if (headers_read < 3) {
+                if (vorbis_synthesis_headerin(&vi, &vc, &op) != 0) goto cleanup;
+                headers_read++;
+                if (headers_read == 3) {
+                    if (vi.channels <= 0 || vi.rate <= 0) goto cleanup;
+                    if (vorbis_synthesis_init(&vd, &vi) != 0) goto cleanup;
+                    dsp_init = 1;
+                    if (vorbis_block_init(&vd, &vb) != 0) goto cleanup;
+                    block_init = 1;
+                }
+            } else {
+                if (vorbis_synthesis(&vb, &op) == 0) {
+                    vorbis_synthesis_blockin(&vd, &vb);
+                }
+                float **pcm = NULL;
+                int avail;
+                int ch = vi.channels;
+                while ((avail = vorbis_synthesis_pcmout(&vd, &pcm)) > 0) {
+                    size_t need = pcm_frames + (size_t)avail;
+                    if (need > pcm_cap_frames) {
+                        size_t next = pcm_cap_frames ? pcm_cap_frames * 2 : 16384;
+                        while (next < need) next *= 2;
+                        float *p = realloc(pcm_out, next * (size_t)ch * sizeof(float));
+                        if (!p) goto cleanup;
+                        pcm_out = p;
+                        pcm_cap_frames = next;
+                    }
+                    float *dst = pcm_out + pcm_frames * (size_t)ch;
+                    for (int i = 0; i < avail; i++) {
+                        for (int c = 0; c < ch; c++) {
+                            dst[i * ch + c] = pcm[c][i];
+                        }
+                    }
+                    pcm_frames += (size_t)avail;
+                    vorbis_synthesis_read(&vd, avail);
+                }
+            }
+        }
+    }
+
+    if (headers_read < 3) goto cleanup;
+    *out_channels = vi.channels;
+    *out_rate = vi.rate;
+    *out_pcm = pcm_out;
+    *out_frames = pcm_frames;
+    pcm_out = NULL;
+    rc = 0;
+
+cleanup:
+    free(pcm_out);
+    if (block_init) vorbis_block_clear(&vb);
+    if (dsp_init) vorbis_dsp_clear(&vd);
+    if (stream_init) ogg_stream_clear(&os);
+    vorbis_comment_clear(&vc);
+    vorbis_info_clear(&vi);
+    ogg_sync_clear(&oy);
+    return rc;
+}

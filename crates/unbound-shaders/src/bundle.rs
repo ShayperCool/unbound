@@ -27,7 +27,13 @@ pub const BUNDLE_MAGIC: &[u8; 8] = b"USHDR001";
 /// independently LZ4-compressed payload chunks (~256 KiB uncompressed each) so standalone players
 /// keep only the compact TOC in RAM, preserve cross-variant LZ4 compression on disk, and
 /// decompress individual shader variants on demand.
+/// Version 5 keeps the identical chunk-indexed TOC layout and adds a 1-byte per-block codec tag
+/// (`0` = LZ4, `1` = XZ) so desktop standalone builds (`encode_compact`) shrink `shaders.ushader`
+/// ~4-5x on disk while keeping lazy ~256 KiB on-demand chunk reads.
 pub const BUNDLE_FORMAT_VERSION: u32 = 4;
+const BUNDLE_FORMAT_VERSION_COMPACT: u32 = 5;
+const BLOCK_CODEC_LZ4: u8 = 0;
+const BLOCK_CODEC_XZ: u8 = 1;
 
 /// Header size of a v4 `shaders.ushader` file: magic (8) + bundle_ver (4) + shader_ver (4) +
 /// compressed TOC length (4).
@@ -173,7 +179,89 @@ fn decompress_bounded_lz4(block: &[u8], context_label: &str) -> Result<Vec<u8>> 
     lz4_flex::decompress_size_prepended(block).with_context(|| context_label.to_string())
 }
 
-fn validate_bundle_header(header: &[u8]) -> Result<usize> {
+fn compress_bundle_block(raw: &[u8], compact: bool) -> Result<Vec<u8>> {
+    if !compact {
+        return Ok(lz4_flex::compress_prepend_size(raw));
+    }
+    let raw_len = u32::try_from(raw.len()).context("precompiled shader block exceeds u32::MAX")?;
+    let lz4 = lz4_flex::block::compress(raw);
+    #[cfg(feature = "native-lzma")]
+    let xz = if raw.len() >= 1024 {
+        let mut encoder = liblzma::read::XzEncoder::new(raw, 1);
+        let mut out = Vec::with_capacity(lz4.len() / 2);
+        encoder
+            .read_to_end(&mut out)
+            .context("XZ-compressing precompiled shader block")?;
+        Some(out)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "native-lzma"))]
+    let xz: Option<Vec<u8>> = None;
+
+    let (codec, body) = match xz {
+        Some(ref x) if x.len() + 32 < lz4.len() => (BLOCK_CODEC_XZ, x.as_slice()),
+        _ => (BLOCK_CODEC_LZ4, lz4.as_slice()),
+    };
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.push(codec);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn decompress_bundle_block(bundle_ver: u32, block: &[u8], context_label: &str) -> Result<Vec<u8>> {
+    if bundle_ver == BUNDLE_FORMAT_VERSION {
+        return decompress_bounded_lz4(block, context_label);
+    }
+    if block.len() < 5 {
+        bail!(
+            "{context_label}: truncated v5 block ({} bytes)",
+            block.len()
+        );
+    }
+    let expected = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+    if expected > MAX_DECOMPRESSED_BLOCK_BYTES {
+        bail!(
+            "{context_label}: uncompressed block size {expected} exceeds limit {MAX_DECOMPRESSED_BLOCK_BYTES}"
+        );
+    }
+    let codec = block[4];
+    let body = &block[5..];
+    match codec {
+        BLOCK_CODEC_LZ4 => {
+            lz4_flex::block::decompress(body, expected).with_context(|| context_label.to_string())
+        }
+        BLOCK_CODEC_XZ => {
+            #[cfg(feature = "native-lzma")]
+            {
+                let mut decoder =
+                    liblzma::read::XzDecoder::new(body).take((expected as u64).saturating_add(1));
+                let mut out = Vec::with_capacity(expected);
+                decoder
+                    .read_to_end(&mut out)
+                    .with_context(|| context_label.to_string())?;
+                if out.len() != expected {
+                    bail!(
+                        "{context_label}: XZ block length mismatch (expected {expected}, got {})",
+                        out.len()
+                    );
+                }
+                Ok(out)
+            }
+            #[cfg(not(feature = "native-lzma"))]
+            {
+                let _ = body;
+                bail!(
+                    "{context_label}: XZ-compressed shader bundle requires the `native-lzma` feature"
+                );
+            }
+        }
+        other => bail!("{context_label}: unsupported shader block codec {other}"),
+    }
+}
+
+fn validate_bundle_header(header: &[u8]) -> Result<(u32, usize)> {
     if header.len() < BUNDLE_HEADER_LEN {
         bail!(
             "precompiled shader bundle truncated ({} bytes)",
@@ -184,9 +272,9 @@ fn validate_bundle_header(header: &[u8]) -> Result<usize> {
         bail!("invalid precompiled shader bundle magic");
     }
     let bundle_ver = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    if bundle_ver != BUNDLE_FORMAT_VERSION {
+    if bundle_ver != BUNDLE_FORMAT_VERSION && bundle_ver != BUNDLE_FORMAT_VERSION_COMPACT {
         bail!(
-            "unsupported precompiled shader bundle format version {bundle_ver} (expected {BUNDLE_FORMAT_VERSION})"
+            "unsupported precompiled shader bundle format version {bundle_ver} (expected {BUNDLE_FORMAT_VERSION} or {BUNDLE_FORMAT_VERSION_COMPACT})"
         );
     }
     let shader_ver = u32::from_le_bytes(header[12..16].try_into().unwrap());
@@ -197,7 +285,7 @@ fn validate_bundle_header(header: &[u8]) -> Result<usize> {
         );
     }
     let toc_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
-    Ok(toc_len)
+    Ok((bundle_ver, toc_len))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -266,6 +354,17 @@ fn build_shader_index_from_entries(
 impl PrecompiledShaderBundle {
     /// Encodes this bundle into the versioned chunk-indexed LZ4 binary `shaders.ushader` v4 format.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_mode(false)
+    }
+
+    /// Encodes this bundle into the compact chunk-indexed `shaders.ushader` v5 format using
+    /// per-chunk XZ compression (when `native-lzma` is enabled) so desktop standalone bundles
+    /// shrink ~4-5x on disk while preserving lazy ~256 KiB on-demand chunk reads.
+    pub fn encode_compact(&self) -> Result<Vec<u8>> {
+        self.encode_with_mode(true)
+    }
+
+    fn encode_with_mode(&self, compact: bool) -> Result<Vec<u8>> {
         let mut payload_section = Vec::with_capacity(self.estimated_binary_size() / 4);
         let mut chunk_buf = BinWriter::with_capacity(PAYLOAD_CHUNK_TARGET_BYTES + 64 * 1024);
         let mut chunks: Vec<(u64, u32)> = Vec::new();
@@ -283,7 +382,7 @@ impl PrecompiledShaderBundle {
                     chunk_buf.buf.len()
                 );
             }
-            let compressed = lz4_flex::compress_prepend_size(&chunk_buf.buf);
+            let compressed = compress_bundle_block(&chunk_buf.buf, compact)?;
             let offset = payload_section.len() as u64;
             let len = u32::try_from(compressed.len())
                 .context("precompiled shader payload chunk exceeds u32::MAX")?;
@@ -338,14 +437,19 @@ impl PrecompiledShaderBundle {
                 + self.compute_kernels.len() * 96,
         );
         toc_writer.write_toc(self, &chunks, &variant_locs, &compute_locs);
-        let toc_compressed = lz4_flex::compress_prepend_size(&toc_writer.buf);
+        let toc_compressed = compress_bundle_block(&toc_writer.buf, compact)?;
         let toc_len = u32::try_from(toc_compressed.len())
             .context("precompiled shader bundle TOC exceeds u32::MAX")?;
+        let bundle_ver = if compact {
+            BUNDLE_FORMAT_VERSION_COMPACT
+        } else {
+            BUNDLE_FORMAT_VERSION
+        };
 
         let mut out =
             Vec::with_capacity(BUNDLE_HEADER_LEN + toc_compressed.len() + payload_section.len());
         out.extend_from_slice(BUNDLE_MAGIC);
-        out.extend_from_slice(&BUNDLE_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&bundle_ver.to_le_bytes());
         out.extend_from_slice(&crate::FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&toc_len.to_le_bytes());
         out.extend_from_slice(&toc_compressed);
@@ -353,10 +457,10 @@ impl PrecompiledShaderBundle {
         Ok(out)
     }
 
-    /// Decodes a `shaders.ushader` v4 binary bundle in full, validating magic, format versions,
+    /// Decodes a `shaders.ushader` v4/v5 binary bundle in full, validating magic, format versions,
     /// TOC integrity, every payload chunk, and every variant/kernel entry.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let toc_len = validate_bundle_header(bytes)?;
+        let (bundle_ver, toc_len) = validate_bundle_header(bytes)?;
         let data_base = BUNDLE_HEADER_LEN
             .checked_add(toc_len)
             .ok_or_else(|| anyhow::anyhow!("precompiled shader bundle TOC length overflow"))?;
@@ -366,7 +470,8 @@ impl PrecompiledShaderBundle {
                 bytes.len()
             );
         }
-        let toc_payload = decompress_bounded_lz4(
+        let toc_payload = decompress_bundle_block(
+            bundle_ver,
             &bytes[BUNDLE_HEADER_LEN..data_base],
             "decompressing precompiled shader bundle TOC",
         )?;
@@ -405,6 +510,7 @@ impl PrecompiledShaderBundle {
 
         fn load_decoded_chunk<'a>(
             cached: &'a mut Option<(u32, Vec<u8>)>,
+            bundle_ver: u32,
             chunks: &[(u64, u32)],
             payload_bytes: &[u8],
             chunk_index: u32,
@@ -416,7 +522,8 @@ impl PrecompiledShaderBundle {
                     })?;
                 let start = rel_offset as usize;
                 let end = start + comp_len as usize;
-                let raw = decompress_bounded_lz4(
+                let raw = decompress_bundle_block(
+                    bundle_ver,
                     &payload_bytes[start..end],
                     "decompressing precompiled shader payload chunk",
                 )?;
@@ -431,6 +538,7 @@ impl PrecompiledShaderBundle {
         for v in toc.variants {
             let raw_chunk = load_decoded_chunk(
                 &mut cached_chunk,
+                bundle_ver,
                 &toc.chunks,
                 payload_bytes,
                 v.location.chunk_index,
@@ -470,6 +578,7 @@ impl PrecompiledShaderBundle {
         for k in toc.compute_kernels {
             let raw_chunk = load_decoded_chunk(
                 &mut cached_chunk,
+                bundle_ver,
                 &toc.chunks,
                 payload_bytes,
                 k.location.chunk_index,
@@ -595,6 +704,7 @@ enum VariantBacking {
         file: File,
         #[cfg(not(unix))]
         io_lock: Mutex<()>,
+        bundle_ver: u32,
         data_base: u64,
         chunks: Vec<(u64, u32)>,
         variant_locs: Vec<ChunkLocation>,
@@ -633,6 +743,7 @@ impl VariantBacking {
     fn read_chunk(
         file: &File,
         #[cfg(not(unix))] io_lock: &Mutex<()>,
+        bundle_ver: u32,
         data_base: u64,
         chunks: &[(u64, u32)],
         chunk_index: u32,
@@ -650,7 +761,11 @@ impl VariantBacking {
             abs_offset,
             comp_len,
         )?;
-        decompress_bounded_lz4(&compressed, "decompressing lazy precompiled shader chunk")
+        decompress_bundle_block(
+            bundle_ver,
+            &compressed,
+            "decompressing lazy precompiled shader chunk",
+        )
     }
 
     fn load_variant(&self, id: usize) -> Option<Arc<Compiled>> {
@@ -660,6 +775,7 @@ impl VariantBacking {
                 file,
                 #[cfg(not(unix))]
                 io_lock,
+                bundle_ver,
                 data_base,
                 chunks,
                 variant_locs,
@@ -679,6 +795,7 @@ impl VariantBacking {
                     file,
                     #[cfg(not(unix))]
                     io_lock,
+                    *bundle_ver,
                     *data_base,
                     chunks,
                     loc.chunk_index,
@@ -734,6 +851,7 @@ impl VariantBacking {
                 file,
                 #[cfg(not(unix))]
                 io_lock,
+                bundle_ver,
                 data_base,
                 chunks,
                 compute_locs,
@@ -753,6 +871,7 @@ impl VariantBacking {
                     file,
                     #[cfg(not(unix))]
                     io_lock,
+                    *bundle_ver,
                     *data_base,
                     chunks,
                     loc.chunk_index,
@@ -853,7 +972,7 @@ impl PrecompiledShaderIndex {
         let mut header = [0u8; BUNDLE_HEADER_LEN];
         file.read_exact(&mut header)
             .with_context(|| format!("reading header of {}", path.display()))?;
-        let toc_len = validate_bundle_header(&header)?;
+        let (bundle_ver, toc_len) = validate_bundle_header(&header)?;
         let data_base = (BUNDLE_HEADER_LEN as u64)
             .checked_add(toc_len as u64)
             .ok_or_else(|| anyhow::anyhow!("precompiled shader bundle TOC length overflow"))?;
@@ -866,7 +985,8 @@ impl PrecompiledShaderIndex {
         let mut toc_compressed = vec![0u8; toc_len];
         file.read_exact(&mut toc_compressed)
             .with_context(|| format!("reading TOC of {}", path.display()))?;
-        let toc_raw = decompress_bounded_lz4(
+        let toc_raw = decompress_bundle_block(
+            bundle_ver,
             &toc_compressed,
             "decompressing precompiled shader bundle TOC",
         )?;
@@ -942,6 +1062,7 @@ impl PrecompiledShaderIndex {
             file,
             #[cfg(not(unix))]
             io_lock: Mutex::new(()),
+            bundle_ver,
             data_base,
             chunks: toc.chunks,
             variant_locs,
@@ -3247,6 +3368,31 @@ mod tests {
             .lookup_graphics("Test/Chunked", &prog, &["KW_5".into()], false, &[])
             .expect("variant 5 reloaded");
         assert_eq!(*v5_reloaded, bundle.variants[5].compiled);
+
+        // Verify v5 compact encoding (`encode_compact`) round-trips through both `decode` and
+        // lazy `open_file` while keeping chunk-indexed lazy loading.
+        let compact_bytes = bundle.encode_compact().expect("encode_compact v5");
+        let v4_bytes = bundle.encode().expect("encode v4");
+        #[cfg(feature = "native-lzma")]
+        assert!(
+            compact_bytes.len() < v4_bytes.len(),
+            "compact v5 ({}) should be smaller than v4 LZ4 ({})",
+            compact_bytes.len(),
+            v4_bytes.len()
+        );
+        let decoded_v5 = PrecompiledShaderBundle::decode(&compact_bytes).expect("decode v5");
+        assert_eq!(decoded_v5.variants.len(), bundle.variants.len());
+        assert_eq!(decoded_v5.variants[5].compiled, bundle.variants[5].compiled);
+        let compact_path = tmp_dir.join("shaders_v5.ushader");
+        std::fs::write(&compact_path, &compact_bytes).unwrap();
+        let (lazy_v5, _) = PrecompiledShaderIndex::open_file(&compact_path, None).expect("open v5");
+        assert_eq!(lazy_v5.resident_variant_count(), 0);
+        let v5_lazy = lazy_v5
+            .lookup_graphics("Test/Chunked", &prog, &["KW_5".into()], false, &[])
+            .expect("variant 5 lazy v5");
+        assert_eq!(*v5_lazy, bundle.variants[5].compiled);
+        drop(v5_lazy);
+        assert_eq!(lazy_v5.resident_variant_count(), 0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

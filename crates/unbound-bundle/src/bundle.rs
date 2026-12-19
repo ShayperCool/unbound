@@ -1898,17 +1898,17 @@ impl Bundle {
     }
 }
 
-fn compress_lz4_chunk(chunk: &[u8], hc: bool) -> Vec<u8> {
+pub(crate) fn compress_lz4_chunk(chunk: &[u8], hc: bool) -> Vec<u8> {
     #[cfg(feature = "lz4-hc")]
-    if hc {
-        let bound = unsafe { lz4_sys::LZ4_compressBound(chunk.len() as i32) };
+    if hc && let Ok(len) = i32::try_from(chunk.len()) {
+        let bound = unsafe { lz4_sys::LZ4_compressBound(len) };
         if bound > 0 {
             let mut out = vec![0u8; bound as usize];
             let written = unsafe {
                 lz4_sys::LZ4_compress_HC(
                     chunk.as_ptr() as *const std::ffi::c_char,
                     out.as_mut_ptr() as *mut std::ffi::c_char,
-                    chunk.len() as i32,
+                    len,
                     bound,
                     9,
                 )
