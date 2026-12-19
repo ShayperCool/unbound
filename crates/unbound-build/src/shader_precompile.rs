@@ -279,13 +279,157 @@ impl UrpPrecompileProfile {
     }
 }
 
-fn detect_urp_precompile_profile(assets_root: &Path, has_urp: bool) -> UrpPrecompileProfile {
+fn quality_platform_key(target_name: &str) -> &'static str {
+    if target_name.eq_ignore_ascii_case("android") {
+        "Android"
+    } else if target_name.eq_ignore_ascii_case("ios") || target_name.eq_ignore_ascii_case("iphone")
+    {
+        "iPhone"
+    } else if target_name.eq_ignore_ascii_case("webgl") {
+        "WebGL"
+    } else {
+        "Standalone"
+    }
+}
+
+/// Resolves the active URP pipeline asset GUID for `target_name` from `QualitySettings.asset`
+/// (platform default quality level's `customRenderPipeline`) falling back to `GraphicsSettings.asset`
+/// (`m_CustomRenderPipeline`).
+fn active_urp_pipeline_guid(project_root: &Path, target_name: &str) -> Option<String> {
+    let qs_path = project_root.join("ProjectSettings/QualitySettings.asset");
+    if let Ok(text) = fs::read_to_string(&qs_path)
+        && let Ok(docs) = unbound_yaml::parse_documents(&text)
+    {
+        for doc in docs {
+            if doc.type_name != "QualitySettings" {
+                continue;
+            }
+            let platform_key = quality_platform_key(target_name);
+            let level = doc
+                .body
+                .get("m_PerPlatformDefaultQuality")
+                .and_then(|m| m.get(platform_key))
+                .and_then(|v| v.as_i64())
+                .or_else(|| doc.body.get("m_CurrentQuality").and_then(|v| v.as_i64()))
+                .unwrap_or(0)
+                .max(0) as usize;
+            if let Some(levels) = doc.body.get("m_QualitySettings").and_then(|v| v.as_seq())
+                && let Some(entry) = levels.get(level)
+                && let Some(guid) = entry
+                    .get("customRenderPipeline")
+                    .and_then(|r| r.get("guid"))
+                    .and_then(|g| g.as_str())
+                && !guid.is_empty()
+            {
+                return Some(guid.to_ascii_lowercase());
+            }
+        }
+    }
+    let gs_path = project_root.join("ProjectSettings/GraphicsSettings.asset");
+    if let Ok(text) = fs::read_to_string(&gs_path)
+        && let Ok(docs) = unbound_yaml::parse_documents(&text)
+    {
+        for doc in docs {
+            if doc.type_name != "GraphicsSettings" {
+                continue;
+            }
+            if let Some(guid) = doc
+                .body
+                .get("m_CustomRenderPipeline")
+                .and_then(|r| r.get("guid"))
+                .and_then(|g| g.as_str())
+                && !guid.is_empty()
+            {
+                return Some(guid.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn collect_asset_guids(assets_root: &Path) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    for entry in WalkDir::new(assets_root)
+        .into_iter()
+        .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".asset.meta") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines() {
+                if let Some(g) = line.trim().strip_prefix("guid:") {
+                    let guid = g.trim().to_ascii_lowercase();
+                    if !guid.is_empty() {
+                        let asset_path = path.with_extension("");
+                        if asset_path.is_file() {
+                            map.insert(guid, asset_path);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    map
+}
+
+fn detect_urp_precompile_profile(
+    project: &Project,
+    target_name: &str,
+    has_urp: bool,
+) -> UrpPrecompileProfile {
     let mut profile = UrpPrecompileProfile::default();
-    if !has_urp || !assets_root.is_dir() {
+    if !has_urp || !project.assets.is_dir() {
         return profile;
     }
     const MAX_ASSET_SCAN_BYTES: u64 = 1024 * 1024;
-    for entry in WalkDir::new(assets_root)
+    if let Some(pipe_guid) = active_urp_pipeline_guid(&project.root, target_name) {
+        let asset_guids = collect_asset_guids(&project.assets);
+        if let Some(pipe_path) = asset_guids.get(&pipe_guid)
+            && let Ok(pipe_text) = fs::read_to_string(pipe_path)
+        {
+            profile.scan_yaml_text(&pipe_text);
+            // Follow `m_RendererDataList` / `m_RendererData` GUID references to the active
+            // renderer asset(s) (Forward+, SSAO, etc.) without pulling in unused quality tiers.
+            if let Ok(docs) = unbound_yaml::parse_documents(&pipe_text) {
+                for doc in docs {
+                    if let Some(list) = doc.body.get("m_RendererDataList").and_then(|v| v.as_seq())
+                    {
+                        for item in list {
+                            if let Some(rg) = item.get("guid").and_then(|v| v.as_str())
+                                && let Some(rpath) = asset_guids.get(&rg.to_ascii_lowercase())
+                                && let Ok(rtext) = fs::read_to_string(rpath)
+                            {
+                                profile.scan_yaml_text(&rtext);
+                            }
+                        }
+                    }
+                    if let Some(rg) = doc
+                        .body
+                        .get("m_RendererData")
+                        .and_then(|v| v.get("guid"))
+                        .and_then(|v| v.as_str())
+                        && let Some(rpath) = asset_guids.get(&rg.to_ascii_lowercase())
+                        && let Ok(rtext) = fs::read_to_string(rpath)
+                    {
+                        profile.scan_yaml_text(&rtext);
+                    }
+                }
+            }
+            return profile;
+        }
+    }
+    // Fallback when no active pipeline asset was referenced in ProjectSettings.
+    for entry in WalkDir::new(&project.assets)
         .into_iter()
         .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
         .filter_map(|e| e.ok())
@@ -390,7 +534,7 @@ pub fn precompile_project_shaders(
     let builtin_file_ids = collect_builtin_shader_file_ids(&project.install.data);
     let (material_usage, instanced_shaders) =
         harvest_material_keywords(project, &guid_to_shader_name, &builtin_file_ids);
-    let urp_profile = detect_urp_precompile_profile(&project.assets, has_urp);
+    let urp_profile = detect_urp_precompile_profile(project, target.target_name, has_urp);
 
     // 3. Build the closed set of shader names to pack and precompile.
     let mut wanted: BTreeSet<String> = BTreeSet::new();
@@ -1424,7 +1568,8 @@ fn build_candidate_keyword_sets_with_profile(
     }
 
     // Project-driven URP 6000.0 Forward+ / APV / soft-shadow tier / SSAO / reflection-blending
-    // combinations detected from the project's URP pipeline & renderer `.asset` files.
+    // combinations detected from the active URP pipeline & renderer `.asset` files.
+    let mut active_profile_extras: Vec<Vec<&str>> = Vec::new();
     if has_urp
         && (mode_lower == "universalforward"
             || mode_lower == "universalforwardonly"
@@ -1466,44 +1611,43 @@ fn build_candidate_keyword_sets_with_profile(
             } else {
                 &[false]
             };
-            let mut profile_extras: Vec<Vec<&str>> = Vec::new();
             for &soft in &soft_tiers {
                 for &probe in &probe_opts {
                     for &with_ssao in ssao_opts {
-                        for &fog in &[None, Some("FOG_LINEAR"), Some("FOG_EXP2")] {
-                            for &lightmap in &[false, true] {
-                                let mut kws = Vec::with_capacity(10);
-                                kws.push("_MAIN_LIGHT_SHADOWS_CASCADE");
-                                kws.push(soft);
-                                if urp_profile.forward_plus {
-                                    kws.push("_FORWARD_PLUS");
-                                }
-                                if urp_profile.reflection_probe_blending {
-                                    kws.push("_REFLECTION_PROBE_BLENDING");
-                                }
-                                if urp_profile.reflection_probe_box_projection {
-                                    kws.push("_REFLECTION_PROBE_BOX_PROJECTION");
-                                }
-                                if with_ssao {
-                                    kws.push("_SCREEN_SPACE_OCCLUSION");
-                                }
-                                if let Some(p) = probe {
-                                    kws.push(p);
-                                }
-                                if let Some(f) = fog {
-                                    kws.push(f);
-                                }
-                                if lightmap {
-                                    kws.push("LIGHTMAP_ON");
-                                }
-                                profile_extras.push(kws);
-                            }
+                        let mut kws = Vec::with_capacity(9);
+                        kws.push("_MAIN_LIGHT_SHADOWS_CASCADE");
+                        kws.push(soft);
+                        if urp_profile.forward_plus {
+                            kws.push("_FORWARD_PLUS");
+                        }
+                        if urp_profile.reflection_probe_blending {
+                            kws.push("_REFLECTION_PROBE_BLENDING");
+                        }
+                        if urp_profile.reflection_probe_box_projection {
+                            kws.push("_REFLECTION_PROBE_BOX_PROJECTION");
+                        }
+                        if with_ssao {
+                            kws.push("_SCREEN_SPACE_OCCLUSION");
+                        }
+                        if let Some(p) = probe {
+                            kws.push(p);
+                        }
+                        active_profile_extras.push(kws.clone());
+                        if !with_ssao {
+                            let mut with_fog = kws.clone();
+                            with_fog.push("FOG_LINEAR");
+                            active_profile_extras.push(with_fog);
+                        }
+                        if probe.is_none() {
+                            let mut with_lm = kws;
+                            with_lm.push("LIGHTMAP_ON");
+                            active_profile_extras.push(with_lm);
                         }
                     }
                 }
             }
             for base in &base_sets {
-                for extra in &profile_extras {
+                for extra in &active_profile_extras {
                     let mut combined = base.clone();
                     combined.extend(extra.iter().map(|s| (*s).to_string()));
                     push(combined);
@@ -1512,10 +1656,10 @@ fn build_candidate_keyword_sets_with_profile(
         }
     }
 
-    // GPU Resident Drawer (BatchRendererGroup DOTS instancing): when any URP pipeline asset
-    // enables GRD (`m_GPUResidentDrawerMode: 1|2`), add `DOTS_INSTANCING_ON` variants for all
-    // GRD-rendered passes (and `USE_LEGACY_LIGHTMAPS` for lit forward/gbuffer passes). Passes
-    // whose pragmas do not declare `DOTS_INSTANCING_ON` collapse cheaply inside `pragmas.select`.
+    // GPU Resident Drawer (BatchRendererGroup DOTS instancing): when the active URP pipeline asset
+    // enables GRD (`m_GPUResidentDrawerMode: 1|2`), add `DOTS_INSTANCING_ON` variants for the
+    // active profile + base material keyword sets (and `USE_LEGACY_LIGHTMAPS` on lit passes).
+    // Passes whose pragmas do not declare `DOTS_INSTANCING_ON` collapse cheaply in `pragmas.select`.
     let is_grd_pass = has_urp
         && urp_profile.gpu_resident_drawer
         && !is_ui
@@ -1539,28 +1683,46 @@ fn build_candidate_keyword_sets_with_profile(
             mode_lower.as_str(),
             "universalforward" | "universalforwardonly" | "universalgbuffer"
         );
-        let existing_len = out.len();
-        for i in 0..existing_len {
-            let mut dots = out[i].clone();
-            dots.push("DOTS_INSTANCING_ON".to_string());
-            dots.sort();
-            dots.dedup();
-            if seen.insert(dots.clone()) {
-                out.push(dots.clone());
+        let mut dots_extras: Vec<Vec<&str>> = vec![Vec::new()];
+        if mode_lower == "shadowcaster" {
+            dots_extras.push(vec!["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
+        } else if is_lit_pass {
+            if !active_profile_extras.is_empty() {
+                dots_extras.extend(active_profile_extras.iter().cloned());
+            } else {
+                dots_extras.push(vec!["_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"]);
+                dots_extras.push(vec![
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                ]);
             }
-            if is_lit_pass {
-                dots.push("USE_LEGACY_LIGHTMAPS".to_string());
+        }
+        for base in &base_sets {
+            for extra in &dots_extras {
+                let mut dots = base.clone();
+                dots.extend(extra.iter().map(|s| (*s).to_string()));
+                dots.push("DOTS_INSTANCING_ON".to_string());
                 dots.sort();
                 dots.dedup();
                 if seen.insert(dots.clone()) {
-                    out.push(dots);
+                    out.push(dots.clone());
+                }
+                if is_lit_pass {
+                    dots.push("USE_LEGACY_LIGHTMAPS".to_string());
+                    dots.sort();
+                    dots.dedup();
+                    if seen.insert(dots.clone()) {
+                        out.push(dots);
+                    }
                 }
             }
         }
     }
 
     // Hardware GPU instancing batches (`Material.enableInstancing` -> `INSTANCING_ON` +
-    // `UNBOUND_GPU_INSTANCING_BATCH`): precompile instanced variants for materials that opt in.
+    // `UNBOUND_GPU_INSTANCING_BATCH`): precompile instanced variants for materials that opt in
+    // across their base sets and active lighting extras.
     if material_instancing
         && !is_ui
         && !shader_name.starts_with("Hidden/")
@@ -1578,18 +1740,36 @@ fn build_candidate_keyword_sets_with_profile(
                 | ""
         )
     {
-        let existing_len = out.len();
-        for i in 0..existing_len {
-            if out[i].iter().any(|k| k == "DOTS_INSTANCING_ON") {
-                continue;
+        let mut inst_extras: Vec<Vec<&str>> = vec![Vec::new()];
+        if mode_lower == "forwardbase" || mode_lower.is_empty() {
+            inst_extras.push(vec!["DIRECTIONAL"]);
+            inst_extras.push(vec!["DIRECTIONAL", "SHADOWS_SCREEN"]);
+        } else if mode_lower == "shadowcaster" {
+            inst_extras.push(vec!["SHADOWS_DEPTH"]);
+            if has_urp {
+                inst_extras.push(vec!["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
             }
-            let mut inst = out[i].clone();
-            inst.push("INSTANCING_ON".to_string());
-            inst.push(unbound_shaders::GPU_INSTANCING_BATCH.to_string());
-            inst.sort();
-            inst.dedup();
-            if seen.insert(inst.clone()) {
-                out.push(inst);
+        } else if !active_profile_extras.is_empty() {
+            inst_extras.extend(active_profile_extras.iter().cloned());
+        } else if has_urp {
+            inst_extras.push(vec!["_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"]);
+            inst_extras.push(vec![
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_SHADOWS_SOFT",
+                "_FORWARD_PLUS",
+            ]);
+        }
+        for base in &base_sets {
+            for extra in &inst_extras {
+                let mut inst = base.clone();
+                inst.extend(extra.iter().map(|s| (*s).to_string()));
+                inst.push("INSTANCING_ON".to_string());
+                inst.push(unbound_shaders::GPU_INSTANCING_BATCH.to_string());
+                inst.sort();
+                inst.dedup();
+                if seen.insert(inst.clone()) {
+                    out.push(inst);
+                }
             }
         }
     }
