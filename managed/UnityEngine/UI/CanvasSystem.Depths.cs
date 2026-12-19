@@ -33,6 +33,8 @@ namespace Unbound.Runtime
         static List<CanvasRenderer> s_Numbered = new List<CanvasRenderer>();
         static List<CanvasRenderer> s_NumberedBefore = new List<CanvasRenderer>();
         static int s_DepthPass;
+        static long s_LastDepthsHierarchyRev = -1;
+        static int s_LastDepthsStructureVer = -1;
 
         /// <summary>Clears cached canvas depth lists and scratch buffers across a domain reload so
         /// destroyed canvases/renderers cannot retain an unloading collectible AssemblyLoadContext.</summary>
@@ -48,11 +50,20 @@ namespace Unbound.Runtime
             s_OverlayFallbackScratch.Clear();
             s_Numbered.Clear();
             s_NumberedBefore.Clear();
+            s_LastDepthsHierarchyRev = -1;
+            s_LastDepthsStructureVer = -1;
+            ResetCaches();
         }
 
         /// <summary>Numbers every canvas renderer; those numbered last time and not now get -1.</summary>
         internal static void UpdateDepths()
         {
+            long hierarchyRev = SceneRegistry.HierarchyRevision;
+            int structureVer = s_StructureVersion;
+            if (s_LastDepthsHierarchyRev == hierarchyRev && s_LastDepthsStructureVer == structureVer)
+                return;
+            s_LastDepthsHierarchyRev = hierarchyRev;
+            s_LastDepthsStructureVer = structureVer;
             s_DepthPass++;
             (s_Numbered, s_NumberedBefore) = (s_NumberedBefore, s_Numbered);
             s_Numbered.Clear();

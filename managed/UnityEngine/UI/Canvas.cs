@@ -44,6 +44,20 @@ namespace UnityEngine
         internal int m_DepthPass;
         internal bool m_NumbersRenderers;
 
+        /// <summary>Cached per-canvas draw queue range and world-space culling bounds populated by
+        /// <see cref="CanvasSystem"/> so static WorldSpace canvases can be skipped by queue range
+        /// and frustum-culled without walking their hierarchy every pass.</summary>
+        internal int m_CachedDrawStructureVer;
+        internal long m_CachedDrawHierarchyRev;
+        internal int m_CachedDrawVisualVer;
+        internal int m_CachedDrawRectVer;
+        internal int m_CachedDrawRootTransformVer;
+        internal bool m_CachedAllRectTransforms;
+        internal int m_CachedMinQueue = int.MaxValue;
+        internal int m_CachedMaxQueue = int.MinValue;
+        internal bool m_CachedHasCullBounds;
+        internal Bounds m_CachedCullBounds;
+
         internal override void OnAttached() => m_AddedActive = m_GameObject.ActiveInHierarchyNoThrow;
 
         public Canvas() { }
@@ -197,7 +211,16 @@ namespace UnityEngine
             }
         }
         public bool overridePixelPerfect { get => m_OverridePixelPerfect; set => m_OverridePixelPerfect = value; }
-        public bool vertexColorAlwaysGammaSpace { get => m_VertexColorAlwaysGammaSpace; set => m_VertexColorAlwaysGammaSpace = value; }
+        public bool vertexColorAlwaysGammaSpace
+        {
+            get => m_VertexColorAlwaysGammaSpace;
+            set
+            {
+                if (m_VertexColorAlwaysGammaSpace == value) return;
+                m_VertexColorAlwaysGammaSpace = value;
+                CanvasSystem.MarkVisualDirty();
+            }
+        }
 
         public bool pixelPerfect
         {
@@ -258,10 +281,15 @@ namespace UnityEngine
                 {
                     if (renderMode == RenderMode.ScreenSpaceOverlay) return;
                     if (!isRootCanvas && !m_OverrideSorting) return;
-                    m_SortingLayerID = SortingLayer.IsValid(value) ? value : 0;
+                    int next = SortingLayer.IsValid(value) ? value : 0;
+                    if (m_SortingLayerID == next) return;
+                    m_SortingLayerID = next;
+                    CanvasSystem.MarkRenderOrderDirty();
                     return;
                 }
+                if (m_SortingLayerID == value) return;
                 m_SortingLayerID = value;
+                CanvasSystem.MarkRenderOrderDirty();
             }
         }
 
@@ -445,6 +473,7 @@ namespace UnityEngine
         /// <summary>Unity sends OnCanvasGroupChanged to the subtree.</summary>
         void GroupChanged()
         {
+            CanvasSystem.MarkVisualDirty();
             if (m_GameObject == null || !m_GameObject.activeInHierarchy) return;
             Messaging.SendToHierarchy(transform, "OnCanvasGroupChanged");
         }
@@ -525,7 +554,12 @@ namespace UnityEngine
             get => m_MaterialCount;
             set
             {
-                m_MaterialCount = Math.Max(0, value);
+                int next = Math.Max(0, value);
+                if (m_MaterialCount != next)
+                {
+                    m_MaterialCount = next;
+                    CanvasSystem.MarkVisualDirty();
+                }
                 if (m_Materials.Length < m_MaterialCount) Array.Resize(ref m_Materials, m_MaterialCount);
             }
         }
@@ -535,7 +569,12 @@ namespace UnityEngine
             get => m_PopMaterialCount;
             set
             {
-                m_PopMaterialCount = Math.Max(0, value);
+                int next = Math.Max(0, value);
+                if (m_PopMaterialCount != next)
+                {
+                    m_PopMaterialCount = next;
+                    CanvasSystem.MarkVisualDirty();
+                }
                 if (m_PopMaterials.Length < m_PopMaterialCount) Array.Resize(ref m_PopMaterials, m_PopMaterialCount);
             }
         }
@@ -543,24 +582,53 @@ namespace UnityEngine
         public int absoluteDepth => m_AbsoluteDepth;
         [Unbound.EditorFaithful("no-op is equivalent: answering true only makes RectMask2D re-cull, which gives the same result")]
         public bool hasMoved => true;
-        public bool cullTransparentMesh { get => m_CullTransparentMesh; set => m_CullTransparentMesh = value; }
+        public bool cullTransparentMesh
+        {
+            get => m_CullTransparentMesh;
+            set
+            {
+                if (m_CullTransparentMesh == value) return;
+                m_CullTransparentMesh = value;
+                CanvasSystem.MarkVisualDirty();
+            }
+        }
         public bool hasRectClipping => m_HasRectClipping;
         public int relativeDepth => m_RelativeDepth;
-        public bool cull { get => m_Cull; set => m_Cull = value; }
+        public bool cull
+        {
+            get => m_Cull;
+            set
+            {
+                if (m_Cull == value) return;
+                m_Cull = value;
+                CanvasSystem.MarkVisualDirty();
+            }
+        }
         public Vector2 clippingSoftness { get => m_ClippingSoftness; set => m_ClippingSoftness = value; }
 
         [Obsolete("isMask is no longer supported.See EnableClipping for vertex clipping configuration", false)]
         public bool isMask { get; set; }
 
-        public void SetColor(Color color) => m_Color = color;
+        public void SetColor(Color color)
+        {
+            if (m_Color == color) return;
+            m_Color = color;
+            CanvasSystem.MarkVisualDirty();
+        }
         public Color GetColor() => m_Color;
         public void EnableRectClipping(Rect rect)
         {
             m_HasRectClipping = true;
             m_ClipRect = rect;
+            CanvasSystem.MarkVisualDirty();
         }
 
-        public void DisableRectClipping() => m_HasRectClipping = false;
+        public void DisableRectClipping()
+        {
+            if (!m_HasRectClipping) return;
+            m_HasRectClipping = false;
+            CanvasSystem.MarkVisualDirty();
+        }
 
         public void SetMaterial(Material material, int index)
         {
@@ -568,6 +636,7 @@ namespace UnityEngine
             if (index >= m_Materials.Length) Array.Resize(ref m_Materials, index + 1);
             m_Materials[index] = material;
             if (m_MaterialCount <= index) m_MaterialCount = index + 1;
+            CanvasSystem.MarkVisualDirty();
         }
 
         public void SetMaterial(Material material, Texture texture)
@@ -592,13 +661,19 @@ namespace UnityEngine
                 return;
             }
             m_PopMaterials[index] = material;
+            CanvasSystem.MarkVisualDirty();
         }
 
         /// <summary>A pop material; a destroyed one reads as null, by analogy with a destroyed
         /// material (unmeasured for pop materials).</summary>
         public Material GetPopMaterial(int index) => index >= 0 && index < m_PopMaterials.Length && m_PopMaterials[index] != null ? m_PopMaterials[index] : null;
 
-        public void SetTexture(Texture texture) => m_Texture = texture;
+        public void SetTexture(Texture texture)
+        {
+            if (ReferenceEquals(m_Texture, texture)) return;
+            m_Texture = texture;
+            CanvasSystem.MarkVisualDirty();
+        }
 
         /// <summary>The texture each draw of this renderer passes to the shader as <c>_AlphaTex</c>
         /// (6000.0 Scripting API); null passes none; the last call wins (tests/projects/uialphaborders
@@ -609,7 +684,11 @@ namespace UnityEngine
             bool had = !ReferenceEquals(m_AlphaTexture, null);
             bool has = !ReferenceEquals(texture, null);
             if (had != has) s_AlphaTextureCount += has ? 1 : -1;
-            m_AlphaTexture = texture;
+            if (!ReferenceEquals(m_AlphaTexture, texture))
+            {
+                m_AlphaTexture = texture;
+                CanvasSystem.MarkVisualDirty();
+            }
         }
 
         /// <summary>The geometry is copied, as in Unity: uGUI fills one shared worker mesh for
@@ -625,6 +704,7 @@ namespace UnityEngine
                 return;
             }
             m_MeshVersion++;
+            CanvasSystem.MarkVisualDirty();
             if (mesh == null)
             {
                 m_Mesh = null;
@@ -659,6 +739,7 @@ namespace UnityEngine
             m_PreparedMesh = null;
             m_Own = null;
             m_Mesh = null;
+            CanvasSystem.MarkVisualDirty();
         }
 
         public void Clear()
@@ -675,11 +756,17 @@ namespace UnityEngine
                 m_AlphaTexture = null;
             }
             m_MaterialCount = 0;
+            CanvasSystem.MarkVisualDirty();
         }
 
         public float GetAlpha() => m_Color.a;
 
-        public void SetAlpha(float alpha) => m_Color.a = alpha;
+        public void SetAlpha(float alpha)
+        {
+            if (m_Color.a == alpha) return;
+            m_Color.a = alpha;
+            CanvasSystem.MarkVisualDirty();
+        }
 
         /// <summary>The product of the alphas of the CanvasGroups above, as Unity applies it.</summary>
         public float GetInheritedAlpha()

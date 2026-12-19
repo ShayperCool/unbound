@@ -24,10 +24,46 @@ namespace Unbound.Runtime
         static readonly List<Canvas> s_OverlayBuffer = new List<Canvas>();
         static readonly Comparison<Canvas> s_MeasuredOrder = CompareMeasuredOrder;
         static bool s_RenderOrderDirty = true;
+        static int s_StructureVersion = 1;
+        static int s_VisualVersion = 1;
+        static long s_RenderOrderHierarchyRev = -1;
+        static bool s_HasScreenSpaceCameraCanvas;
+        static long s_NestedDriverHierarchyRev = -1;
+        static int s_NestedDriverStructureVer = -1;
         static int s_ActiveSortingCount;
         static readonly int s_AlphaTexProperty = Shader.PropertyToID("_AlphaTex");
 
-        internal static void MarkRenderOrderDirty() => s_RenderOrderDirty = true;
+        static Camera s_CachedCamTarget;
+        static bool s_CachedCamSceneView;
+        static ulong s_CachedCamSceneMask;
+        static int s_CachedCamStructureVer = -1;
+        static long s_CachedCamHierarchyRev = -1;
+        static int s_CachedCamRectVer = -1;
+        static bool s_CachedCamMeasured;
+        static int[] s_CachedCamTransformVersions = Array.Empty<int>();
+
+        internal static void MarkRenderOrderDirty()
+        {
+            s_RenderOrderDirty = true;
+            s_StructureVersion++;
+        }
+
+        internal static void MarkVisualDirty() => s_VisualVersion++;
+
+        static void ResetCaches()
+        {
+            s_RenderOrderDirty = true;
+            s_StructureVersion++;
+            s_VisualVersion++;
+            s_RenderOrderHierarchyRev = -1;
+            s_HasScreenSpaceCameraCanvas = false;
+            s_NestedDriverHierarchyRev = -1;
+            s_NestedDriverStructureVer = -1;
+            s_CachedCamTarget = null;
+            s_CachedCamStructureVer = -1;
+            s_CachedCamHierarchyRev = -1;
+            s_CachedCamRectVer = -1;
+        }
 
         static CanvasSystem()
         {
@@ -84,7 +120,7 @@ namespace Unbound.Runtime
                 s_Canvases.Add(canvas);
                 s_Order[canvas] = s_RegistrationOrder++;
             }
-            s_RenderOrderDirty = true;
+            MarkRenderOrderDirty();
         }
 
         internal static void Unregister(Canvas canvas)
@@ -94,7 +130,7 @@ namespace Unbound.Runtime
             s_RenderOrder.Remove(canvas);
             s_SortedCanvases.Remove(canvas);
             s_OverlayBuffer.Remove(canvas);
-            s_RenderOrderDirty = true;
+            MarkRenderOrderDirty();
         }
 
         internal static void MarkLayoutDirty(Canvas canvas) => DriveRootRect(canvas);
@@ -134,20 +170,26 @@ namespace Unbound.Runtime
         /// and non-overriding nested canvases receive <see cref="s_ActiveSortingCount"/>.</summary>
         static void EnsureRenderOrder()
         {
-            if (!s_RenderOrderDirty) return;
+            long hierarchyRev = SceneRegistry.HierarchyRevision;
+            if (!s_RenderOrderDirty && s_RenderOrderHierarchyRev == hierarchyRev) return;
             s_SortedCanvases.Clear();
             s_RenderOrder.Clear();
+            bool hasCameraSpace = false;
             for (int i = 0; i < s_Canvases.Count; i++)
             {
                 var canvas = s_Canvases[i];
                 if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
                 if (!canvas.m_OverrideSorting && !canvas.isRootCanvas) continue;
+                if (canvas.m_RenderMode == RenderMode.ScreenSpaceCamera && canvas.m_Camera != null)
+                    hasCameraSpace = true;
                 s_SortedCanvases.Add(canvas);
             }
             s_SortedCanvases.Sort(s_MeasuredOrder);
             s_ActiveSortingCount = s_SortedCanvases.Count;
             for (int i = 0; i < s_ActiveSortingCount; i++)
                 s_RenderOrder[s_SortedCanvases[i]] = i;
+            s_HasScreenSpaceCameraCanvas = hasCameraSpace;
+            s_RenderOrderHierarchyRev = hierarchyRev;
             s_RenderOrderDirty = false;
         }
 
@@ -175,7 +217,8 @@ namespace Unbound.Runtime
         /// measured: tests/projects/uidepth <c>forced.now</c>).</summary>
         static void UpdateCanvases()
         {
-            s_RenderOrderDirty = true;
+            if (s_HasScreenSpaceCameraCanvas || s_RenderOrderHierarchyRev != SceneRegistry.HierarchyRevision)
+                s_RenderOrderDirty = true;
             SendWillRenderCanvases();
             UpdateDepths();
         }
@@ -204,7 +247,16 @@ namespace Unbound.Runtime
             int count = s_Canvases.Count;
             if (count == 0) return;
             s_DriveScratch.Clear();
-            s_DriveScratch.AddRange(s_Canvases);
+            for (int i = 0; i < count; i++)
+            {
+                var canvas = s_Canvases[i];
+                if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
+                if (canvas.m_RenderMode == RenderMode.WorldSpace
+                    && (canvas.transform is not RectTransform rt || rt.m_DrivenBy != canvas))
+                    continue;
+                s_DriveScratch.Add(canvas);
+            }
+            if (s_DriveScratch.Count == 0) return;
             try
             {
                 for (int i = 0; i < s_DriveScratch.Count; i++)
@@ -273,8 +325,13 @@ namespace Unbound.Runtime
                 rect.MarkChanged(layoutChanged: true, deferDirty: false);
             }
             // A root update also releases the driver of canvases which have become nested.
-            if (s_Canvases.Count > 1)
+            long hRev = SceneRegistry.HierarchyRevision;
+            int sVer = s_StructureVersion;
+            if (s_Canvases.Count > 1
+                && (s_NestedDriverHierarchyRev != hRev || s_NestedDriverStructureVer != sVer))
             {
+                s_NestedDriverHierarchyRev = hRev;
+                s_NestedDriverStructureVer = sVer;
                 for (int i = 0; i < s_Canvases.Count; i++)
                 {
                     var nested = s_Canvases[i];
@@ -348,15 +405,41 @@ namespace Unbound.Runtime
 
         internal static List<Canvas> DrawnCameraCanvases(Camera targetCamera)
         {
-            var list = s_CameraCanvasesScratch;
-            list.Clear();
             bool measured = Compat.CanvasRenderOrderMeasured;
             bool isSceneView = targetCamera != null && targetCamera.cameraType == CameraType.SceneView;
             ulong camSceneMask = targetCamera != null ? targetCamera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
+            long hierarchyRev = SceneRegistry.HierarchyRevision;
+            int structureVer = s_StructureVersion;
+            int rectVer = RectTransform.s_TransformVersion;
+
+            var list = s_CameraCanvasesScratch;
+            if (ReferenceEquals(s_CachedCamTarget, targetCamera)
+                && s_CachedCamSceneView == isSceneView
+                && s_CachedCamSceneMask == camSceneMask
+                && s_CachedCamStructureVer == structureVer
+                && s_CachedCamHierarchyRev == hierarchyRev
+                && s_CachedCamRectVer == rectVer
+                && s_CachedCamMeasured == measured)
+            {
+                bool posesUnchanged = true;
+                int cachedCount = list.Count;
+                for (int i = 0; i < cachedCount; i++)
+                {
+                    var c = list[i];
+                    if (c == null || c.m_Destroyed || c.transform.SyncedVersion != s_CachedCamTransformVersions[i])
+                    {
+                        posesUnchanged = false;
+                        break;
+                    }
+                }
+                if (posesUnchanged) return list;
+            }
+
+            list.Clear();
             for (int i = 0; i < s_Canvases.Count; i++)
             {
                 var canvas = s_Canvases[i];
-                if (!canvas || !canvas.isActiveAndEnabled) continue;
+                if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
                 var cgo = canvas.m_GameObject;
                 if (cgo != null && (cgo.EffectiveStageSceneCullingMask & camSceneMask) == 0UL) continue;
                 if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
@@ -372,6 +455,17 @@ namespace Unbound.Runtime
                 list.Add(canvas);
             }
             if (list.Count > 1) list.Sort(s_CompareCanvases);
+            if (s_CachedCamTransformVersions.Length < list.Count)
+                s_CachedCamTransformVersions = new int[Math.Max(list.Count, 16)];
+            for (int i = 0; i < list.Count; i++)
+                s_CachedCamTransformVersions[i] = list[i].transform.SyncedVersion;
+            s_CachedCamTarget = targetCamera;
+            s_CachedCamSceneView = isSceneView;
+            s_CachedCamSceneMask = camSceneMask;
+            s_CachedCamStructureVer = structureVer;
+            s_CachedCamHierarchyRev = hierarchyRev;
+            s_CachedCamRectVer = rectVer;
+            s_CachedCamMeasured = measured;
             return list;
         }
 
@@ -420,43 +514,116 @@ namespace Unbound.Runtime
             }
         }
 
-        internal bool HasActiveCameraDraws(FrameBuilder.CameraContext camera)
+        static bool HasValidDrawSummary(Canvas canvas, long hierarchyRev, int structureVer, int visualVer)
+        {
+            return canvas.m_CachedDrawStructureVer == structureVer
+                && canvas.m_CachedDrawHierarchyRev == hierarchyRev
+                && canvas.m_CachedDrawVisualVer == visualVer;
+        }
+
+        static bool HasValidCullBounds(Canvas canvas, long hierarchyRev, int structureVer, int visualVer, int rectVer)
+        {
+            return canvas.m_CachedHasCullBounds
+                && canvas.m_CachedAllRectTransforms
+                && canvas.m_CachedDrawStructureVer == structureVer
+                && canvas.m_CachedDrawHierarchyRev == hierarchyRev
+                && canvas.m_CachedDrawVisualVer == visualVer
+                && canvas.m_CachedDrawRectVer == rectVer
+                && canvas.m_CachedDrawRootTransformVer == canvas.transform.SyncedVersion;
+        }
+
+        static bool CanSkipCameraCanvas(
+            Canvas canvas,
+            bool isSceneView,
+            bool hasFrustum,
+            in Matrix4x4 viewProj,
+            int rangeLow,
+            int rangeHigh,
+            long hierarchyRev,
+            int structureVer,
+            int visualVer,
+            int rectVer)
+        {
+            if (isSceneView) return false;
+            if (!HasValidDrawSummary(canvas, hierarchyRev, structureVer, visualVer)) return false;
+            if (canvas.m_CachedMaxQueue < rangeLow || canvas.m_CachedMinQueue > rangeHigh) return true;
+            if (hasFrustum
+                && canvas.m_RenderMode == RenderMode.WorldSpace
+                && HasValidCullBounds(canvas, hierarchyRev, structureVer, visualVer, rectVer)
+                && !FrameBuilder.InFrustum(viewProj, canvas.m_CachedCullBounds, allowEmpty: true))
+                return true;
+            return false;
+        }
+
+        internal bool HasActiveCameraDraws(FrameBuilder.CameraContext camera) =>
+            HasActiveCameraDraws(camera, int.MinValue, int.MaxValue, ~0);
+
+        internal bool HasActiveCameraDraws(FrameBuilder.CameraContext camera, int rangeLow, int rangeHigh, int layerMask)
         {
             if (camera.CanvasCopies <= 0 || camera.Camera == null) return false;
             var cameraCanvases = DrawnCameraCanvases(camera.Camera);
-            int mask = camera.Camera.cullingMask;
-            for (int ci = 0; ci < cameraCanvases.Count; ci++)
+            int count = cameraCanvases.Count;
+            if (count == 0) return false;
+            int mask = camera.Camera.cullingMask & layerMask;
+            if (mask == 0) return false;
+            bool isSceneView = camera.Camera.cameraType == CameraType.SceneView;
+            bool hasFrustum = !isSceneView && !camera.Projection.Equals(Matrix4x4.zero);
+            Matrix4x4 viewProj = hasFrustum ? camera.Projection * camera.View : default;
+            long hierarchyRev = SceneRegistry.HierarchyRevision;
+            int structureVer = s_StructureVersion;
+            int visualVer = s_VisualVersion;
+            int rectVer = RectTransform.s_TransformVersion;
+            for (int ci = 0; ci < count; ci++)
             {
-                if ((mask & (1 << cameraCanvases[ci].m_GameObject.m_Layer)) != 0)
-                    return true;
+                var canvas = cameraCanvases[ci];
+                if ((mask & (1 << canvas.m_GameObject.m_Layer)) == 0) continue;
+                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, visualVer, rectVer))
+                    continue;
+                return true;
             }
             return false;
         }
 
-        public void CollectCameraDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+        public void CollectCameraDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into) =>
+            CollectCameraDraws(camera, into, int.MinValue, int.MaxValue, ~0);
+
+        internal void CollectCameraDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into, int rangeLow, int rangeHigh, int layerMask)
         {
             // A Preview camera's scriptable culling draws no canvases unless UI geometry was
             // emitted for it; each emission draws them once more (Unbound.Runtime.Culling.EmitUI).
             if (camera.CanvasCopies <= 0) return;
             int first = into.Count;
             var cameraCanvases = DrawnCameraCanvases(camera.Camera);
-            for (int ci = 0; ci < cameraCanvases.Count; ci++)
+            int count = cameraCanvases.Count;
+            if (count == 0) return;
+            int camMask = camera.Camera != null ? camera.Camera.cullingMask : ~0;
+            int mask = camMask & layerMask;
+            bool isSceneView = camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
+            bool hasFrustum = !isSceneView && camera.Camera != null && !camera.Projection.Equals(Matrix4x4.zero);
+            Matrix4x4 viewProj = hasFrustum ? camera.Projection * camera.View : default;
+            long hierarchyRev = SceneRegistry.HierarchyRevision;
+            int structureVer = s_StructureVersion;
+            int visualVer = s_VisualVersion;
+            int rectVer = RectTransform.s_TransformVersion;
+            for (int ci = 0; ci < count; ci++)
             {
                 var canvas = cameraCanvases[ci];
-                if ((camera.Camera.cullingMask & (1 << canvas.m_GameObject.m_Layer)) == 0)
+                if ((mask & (1 << canvas.m_GameObject.m_Layer)) == 0)
                 {
-                    if (Trace.RenderDetailOn && Time.frameCount % 60 == 1)
-                        Trace.Render($"  canvas '{canvas.name}' culled by camera '{camera.Camera.name}' (layer {canvas.m_GameObject.m_Layer})");
+                    if (Trace.RenderDetailOn && Time.frameCount % 60 == 1 && (camMask & (1 << canvas.m_GameObject.m_Layer)) == 0)
+                        Trace.Render($"  canvas '{canvas.name}' culled by camera '{camera.Camera?.name}' (layer {canvas.m_GameObject.m_Layer})");
                     continue;
                 }
+                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, visualVer, rectVer))
+                    continue;
                 CollectCanvas(canvas, camera, into);
             }
             // The further copies draw the same geometry again, each copy after the one before where
             // the sort leaves them tied (the order between copies is unmeasured: one blended draw
             // over another of the same colour gives the same result either way).
-            int count = into.Count - first;
+            int added = into.Count - first;
             for (int copy = 1; copy < camera.CanvasCopies; copy++)
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < added; i++)
                 {
                     var item = into[first + i];
                     item.Sequence = FrameBuilder.NextSequence();
@@ -479,6 +646,10 @@ namespace Unbound.Runtime
             int order = canvas.sortingOrder;
             int first = into.Count;
             s_HasDrawnBounds = false;
+            s_HasCullBounds = false;
+            s_WalkMinQueue = int.MaxValue;
+            s_WalkMaxQueue = int.MinValue;
+            s_WalkAllRectTransforms = true;
             // Nothing the walk does moves the root: its matrices once for the whole canvas.
             var placement = new RootPlacement(root.transform);
             if (m_Batches.HasEntries) m_Batches.Clear();
@@ -488,6 +659,19 @@ namespace Unbound.Runtime
             bool isSceneView = camera != null && camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
             ulong camSceneMask = isSceneView ? camera.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             Walk(canvas.transform, canvas, placement, camera, into, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask);
+            if (camera != null && !isSceneView)
+            {
+                canvas.m_CachedDrawStructureVer = s_StructureVersion;
+                canvas.m_CachedDrawHierarchyRev = SceneRegistry.HierarchyRevision;
+                canvas.m_CachedDrawVisualVer = s_VisualVersion;
+                canvas.m_CachedDrawRectVer = RectTransform.s_TransformVersion;
+                canvas.m_CachedDrawRootTransformVer = canvas.transform.SyncedVersion;
+                canvas.m_CachedAllRectTransforms = s_WalkAllRectTransforms;
+                canvas.m_CachedMinQueue = s_WalkMinQueue;
+                canvas.m_CachedMaxQueue = s_WalkMaxQueue;
+                canvas.m_CachedHasCullBounds = s_HasCullBounds;
+                canvas.m_CachedCullBounds = s_CullBounds;
+            }
             if (camera == null || first == into.Count) return;
             // Among the camera's draws a canvas sorts as one unit, at the centre of the bounds of
             // what it draws (not at its own transform): a canvas whose content lies behind its root
@@ -504,8 +688,13 @@ namespace Unbound.Runtime
         /// <summary>The world bounds of the canvas being collected, so far.</summary>
         static Bounds s_DrawnBounds;
         static bool s_HasDrawnBounds;
+        static Bounds s_CullBounds;
+        static bool s_HasCullBounds;
+        static int s_WalkMinQueue;
+        static int s_WalkMaxQueue;
+        static bool s_WalkAllRectTransforms;
 
-        static void AddDrawnBounds(Bounds local, Matrix4x4 model)
+        static void AddBoundsInto(ref Bounds accum, ref bool hasBounds, Bounds local, Matrix4x4 model)
         {
             var c = model.MultiplyPoint3x4(local.center);
             var e = local.extents;
@@ -517,9 +706,15 @@ namespace Unbound.Runtime
                 Math.Abs(x.y) + Math.Abs(y.y) + Math.Abs(z.y),
                 Math.Abs(x.z) + Math.Abs(y.z) + Math.Abs(z.z));
             var world = new Bounds(c, extents * 2f);
-            if (s_HasDrawnBounds) s_DrawnBounds.Encapsulate(world);
-            else { s_DrawnBounds = world; s_HasDrawnBounds = true; }
+            if (hasBounds) accum.Encapsulate(world);
+            else { accum = world; hasBounds = true; }
         }
+
+        static void AddDrawnBounds(Bounds local, Matrix4x4 model) =>
+            AddBoundsInto(ref s_DrawnBounds, ref s_HasDrawnBounds, local, model);
+
+        static void AddCullBounds(Bounds local, Matrix4x4 model) =>
+            AddBoundsInto(ref s_CullBounds, ref s_HasCullBounds, local, model);
 
         /// <summary>Whether a canvas lies under a disabled one: nothing there is drawn, enabled
         /// canvases included (measured, 6000.0, tests/projects/sorting).</summary>
@@ -567,6 +762,7 @@ namespace Unbound.Runtime
         {
             var go = t.m_GameObject;
             if (!go.m_IsActive) return;
+            if (t is not RectTransform) s_WalkAllRectTransforms = false;
             bool hiddenInSceneView = isSceneView && (go.EffectiveSceneCullingMask & camSceneMask) == 0UL;
             var comps = go.m_Components;
             int compCount = comps.Count;
@@ -661,7 +857,12 @@ namespace Unbound.Runtime
             ulong mesh = preparedMesh.Sync();
             ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
             int submeshes = Math.Max(1, cr.m_Mesh.subMeshCount);
-            if (camera != null) AddDrawnBounds(cr.m_Mesh.bounds, localToWorld);
+            if (camera != null)
+            {
+                AddDrawnBounds(cr.m_Mesh.bounds, localToWorld);
+                if (preparedMesh.m_Vertices != null && preparedMesh.m_Vertices.Length > 0)
+                    AddCullBounds(preparedMesh.bounds, model);
+            }
             // Each material slot of each renderer is a draw of its own. A renderer with the same
             // single material and texture as an earlier one of the canvas takes that one's alpha
             // texture (see AlphaBatches).
@@ -680,6 +881,9 @@ namespace Unbound.Runtime
                 var alphaTexture = useAlphaBatches ? m_Batches.AlphaFor(canvas, material, cr, matCount) : null;
                 int submesh = Math.Min(i, submeshes - 1);
                 Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, submesh, 1, out long tris, out long verts);
+                int queue = material.renderQueue;
+                if (queue < s_WalkMinQueue) s_WalkMinQueue = queue;
+                if (queue > s_WalkMaxQueue) s_WalkMaxQueue = queue;
                 into.Add(new FrameBuilder.DrawItem
                 {
                     Mesh = mesh,
@@ -692,7 +896,7 @@ namespace Unbound.Runtime
                     Color = Color.white,
                     Properties = DrawProperties(cr, alwaysGamma, alphaTexture, cr.m_Texture, i),
                     MainTexture = texture,
-                    Queue = material.renderQueue,
+                    Queue = queue,
                     SortingLayer = layer,
                     SortingOrder = order,
                     Sequence = FrameBuilder.NextSequence(),
@@ -717,6 +921,9 @@ namespace Unbound.Runtime
                 var material = cr.m_PopMaterials[i];
                 if (material == null) continue;
                 var drawMaterial = cr.CanvasMaterial(material);
+                int popQueue = material.renderQueue;
+                if (popQueue < s_WalkMinQueue) s_WalkMinQueue = popQueue;
+                if (popQueue > s_WalkMaxQueue) s_WalkMaxQueue = popQueue;
                 into.Add(new FrameBuilder.DrawItem
                 {
                     Mesh = mesh,
@@ -729,7 +936,7 @@ namespace Unbound.Runtime
                     Color = Color.white,
                     Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, cr.m_Texture, cr.m_MaterialCount + i),
                     MainTexture = texture,
-                    Queue = material.renderQueue,
+                    Queue = popQueue,
                     SortingLayer = layer,
                     SortingOrder = order,
                     Sequence = FrameBuilder.NextSequence(),

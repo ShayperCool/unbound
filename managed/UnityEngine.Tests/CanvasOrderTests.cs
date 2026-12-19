@@ -317,5 +317,101 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(ob.transform.parent.gameObject);
             }
         }
+
+        [Fact]
+        public void WorldSpaceCanvasQueueFilterAndFrustumCullingInvalidateOnMaterialAndTransformChanges()
+        {
+            var camGo = new GameObject("ws_cull_cam");
+            var cam = camGo.AddComponent<Camera>();
+            cam.transform.position = Vector3.zero;
+            cam.transform.rotation = Quaternion.identity; // looks along +Z
+            cam.nearClipPlane = 0.3f;
+            cam.farClipPlane = 100f;
+            cam.fieldOfView = 60f;
+            cam.aspect = 16f / 9f;
+
+            var parentGo = new GameObject("ws_cull_parent");
+            parentGo.transform.position = new Vector3(0f, 0f, 10f); // in front of camera
+            var canvasGo = new GameObject("ws_cull_canvas", typeof(RectTransform));
+            canvasGo.transform.SetParent(parentGo.transform, false);
+            var canvas = canvasGo.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            var cr = canvasGo.AddComponent<CanvasRenderer>();
+            var mesh = new Mesh();
+            mesh.vertices = new[]
+            {
+                new Vector3(-1f, -1f, 0f),
+                new Vector3(1f, -1f, 0f),
+                new Vector3(1f, 1f, 0f),
+                new Vector3(-1f, 1f, 0f),
+            };
+            mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+            mesh.RecalculateBounds();
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/WorldSpaceCullUi\" { SubShader { Tags { \"Queue\"=\"Transparent\" } Pass { } } }");
+            var mat = new Material(shader);
+            mat.renderQueue = 3000;
+            cr.SetMesh(mesh);
+            cr.materialCount = 1;
+            cr.SetMaterial(mat, 0);
+
+            var ctx = new FrameBuilder.CameraContext
+            {
+                Camera = cam,
+                Position = cam.transform.position,
+                Forward = cam.transform.forward,
+                View = cam.worldToCameraMatrix,
+                Projection = cam.projectionMatrix,
+                CullingMask = cam.cullingMask,
+                CanvasCopies = 1,
+            };
+            var draws = new System.Collections.Generic.List<FrameBuilder.DrawItem>();
+            try
+            {
+                // First collection populates the cached queue range (3000..3000) and world bounds.
+                CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 2501, 5000, ~0);
+                Assert.Single(draws);
+
+                // Opaque queue range (0..2500) must skip the transparent WorldSpace canvas.
+                Assert.False(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 0, 2500, ~0));
+                Assert.True(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 2501, 5000, ~0));
+
+                // Control 1: changing material.renderQueue to opaque (2000) invalidates the cache.
+                mat.renderQueue = 2000;
+                Assert.True(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 0, 2500, ~0));
+                draws.Clear();
+                CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 0, 2500, ~0);
+                Assert.Single(draws);
+                Assert.False(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 2501, 5000, ~0));
+
+                // Restore transparent queue and move parent Transform behind the camera (-Z).
+                mat.renderQueue = 3000;
+                draws.Clear();
+                CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 2501, 5000, ~0);
+                Assert.Single(draws);
+
+                parentGo.transform.position = new Vector3(0f, 0f, -20f);
+                // After moving behind the camera, the first pass refreshes bounds and then frustum-culls it.
+                draws.Clear();
+                CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 2501, 5000, ~0);
+                Assert.False(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 2501, 5000, ~0));
+                draws.Clear();
+                CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 2501, 5000, ~0);
+                Assert.Empty(draws);
+
+                // Control 2: moving the plain parent Transform back in front of the camera invalidates bounds.
+                parentGo.transform.position = new Vector3(0f, 0f, 12f);
+                Assert.True(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 2501, 5000, ~0));
+                draws.Clear();
+                CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 2501, 5000, ~0);
+                Assert.Single(draws);
+            }
+            finally
+            {
+                Object.DestroyImmediate(parentGo);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(mat);
+            }
+        }
     }
 }

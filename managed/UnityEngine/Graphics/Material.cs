@@ -1037,7 +1037,11 @@ namespace UnityEngine
                 var previousShader = m_Shader;
                 bool changed = value != previousShader;
                 m_Shader = value;
-                if (changed) RecordProfilerShaderSwap(previousShader, value);
+                if (changed)
+                {
+                    CanvasSystem.MarkVisualDirty();
+                    RecordProfilerShaderSwap(previousShader, value);
+                }
                 // A model's material owes the validation of the Editor's own editors only; a loaded
                 // asset is validated by the new shader's editor as the shader is set (below).
                 if (changed && PendingEditorValidation == PendingValidation.Imported && !EditorHooks.Current.MaterialUsesBuiltinEditor(value))
@@ -1192,6 +1196,7 @@ namespace UnityEngine
                     m_State.m_OwnSerialized |= MaterialSerializedProperty.CustomRenderQueue;
                     m_InheritQueue = false;
                 }
+                CanvasSystem.MarkVisualDirty();
                 MarkDirty();
             }
         }
@@ -4069,6 +4074,7 @@ namespace UnityEngine
             if (clipVariant != null && !clipVariant.m_Destroyed)
                 DestroyImmediate(clipVariant, true);
             m_State.m_ProfilerBlockSource = null;
+            CanvasSystem.MarkVisualDirty();
             Native.ReleaseMaterial(m_Handle);
             m_Handle = 0;
         }

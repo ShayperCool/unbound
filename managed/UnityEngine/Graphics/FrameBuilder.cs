@@ -4768,7 +4768,7 @@ namespace Unbound.Runtime
             {
                 if (Sources[si] is CanvasSystem cs)
                 {
-                    if (cs.HasActiveCameraDraws(context)) { hasActiveSources = true; break; }
+                    if (cs.HasActiveCameraDraws(context, rangeLow, rangeHigh, layerMask)) { hasActiveSources = true; break; }
                 }
                 else
                 {
@@ -4963,7 +4963,13 @@ namespace Unbound.Runtime
             }
             for (int sIdx = 0; sIdx < Sources.Count; sIdx++)
             {
-                try { Sources[sIdx].CollectCameraDraws(context, listItems); }
+                try
+                {
+                    if (Sources[sIdx] is CanvasSystem cs)
+                        cs.CollectCameraDraws(context, listItems, rangeLow, rangeHigh, layerMask);
+                    else
+                        Sources[sIdx].CollectCameraDraws(context, listItems);
+                }
                 catch (Exception e) { Debug.LogException(e); }
             }
 
@@ -5335,7 +5341,7 @@ namespace Unbound.Runtime
             {
                 if (Sources[si] is CanvasSystem cs)
                 {
-                    if (cs.HasActiveCameraDraws(context)) return false;
+                    if (cs.HasActiveCameraDraws(context, rangeLow, rangeHigh, ~0)) return false;
                 }
                 else
                 {

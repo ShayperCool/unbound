@@ -269,16 +269,31 @@ namespace UnityEngine
 
         internal override void OnEngineDisable() => SendReapplyDrivenProperties(this);
 
-        internal override void OnLocalChanged() => NotifyIfRectChanged();
+        internal static int s_TransformVersion = 1;
+
+        internal override void OnLocalChanged()
+        {
+            s_TransformVersion++;
+            NotifyIfRectChanged();
+        }
 
         internal override void OnLocalChanged(bool layoutChanged)
         {
+            s_TransformVersion++;
             if (layoutChanged || !m_HasLastRect) NotifyIfRectChanged();
         }
 
-        internal override void OnParentChanged() => NotifyIfRectChanged();
+        internal override void OnParentChanged()
+        {
+            s_TransformVersion++;
+            NotifyIfRectChanged();
+        }
 
-        internal override void OnHierarchyChanged() => NotifyIfRectChanged();
+        internal override void OnHierarchyChanged()
+        {
+            s_TransformVersion++;
+            NotifyIfRectChanged();
+        }
 
         void NotifyIfRectChanged()
         {
