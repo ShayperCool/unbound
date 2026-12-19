@@ -518,8 +518,8 @@ fn run() -> Result<i32> {
             tracing::info!(
                 "[UNBOUND_STAGE] phase=shader_bundle_load dur_ms={:.2} variants={} computes={}",
                 t_bundle.elapsed().as_secs_f64() * 1000.0,
-                index.len(),
-                index.compute_len(),
+                index.variant_count(),
+                index.compute_kernel_count(),
             );
         }
         (Some(Arc::new(index)), Some(Resolver::new(shader_index)))

@@ -5023,6 +5023,7 @@ mod tests {
             main_name: Some("Lightmap-0_comp_light".to_string()),
             shader_name: None,
             texture: None,
+            audio: None,
         };
 
         // 1. Default Gamma color space (no ProjectSettings.asset -> m_ActiveColorSpace = 0):
