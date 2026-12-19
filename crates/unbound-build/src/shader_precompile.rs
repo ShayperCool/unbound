@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 23;
+const PRECOMPILE_CACHE_VERSION: u32 = 24;
 
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
@@ -1269,6 +1269,13 @@ fn build_candidate_keyword_sets_with_profile(
                 "USE_SHAPE_LIGHT_TYPE_3",
             ] {
                 push(vec![shape.to_string()]);
+                push(vec![shape.to_string(), "USE_ADDITIVE_BLENDING".to_string()]);
+                push(vec![shape.to_string(), "USE_SHADOW_MAP".to_string()]);
+                push(vec![
+                    shape.to_string(),
+                    "USE_ADDITIVE_BLENDING".to_string(),
+                    "USE_SHADOW_MAP".to_string(),
+                ]);
                 push(vec![shape.to_string(), "USE_NORMAL_MAP".to_string()]);
                 push(vec![
                     shape.to_string(),
@@ -1287,6 +1294,7 @@ fn build_candidate_keyword_sets_with_profile(
                     "USE_SHADOW_MAP".to_string(),
                 ]);
             }
+            push(vec!["USE_VOLUMETRIC".to_string()]);
             push(vec![
                 "USE_NORMAL_MAP".to_string(),
                 "USE_VOLUMETRIC".to_string(),
@@ -1354,6 +1362,12 @@ fn build_candidate_keyword_sets_with_profile(
             dynamic_extras.push(&["_REFLECTION_PROBE_BLENDING"]);
             dynamic_extras.push(&["_RENDER_PASS_ENABLED", "_REFLECTION_PROBE_BLENDING"]);
             dynamic_extras.push(&[
+                "_MAIN_LIGHT_SHADOWS",
+                "_SHADOWS_SOFT",
+                "_REFLECTION_PROBE_BLENDING",
+                "_RENDER_PASS_ENABLED",
+            ]);
+            dynamic_extras.push(&[
                 "_MAIN_LIGHT_SHADOWS_CASCADE",
                 "_SHADOWS_SOFT",
                 "_REFLECTION_PROBE_BLENDING",
@@ -1365,6 +1379,22 @@ fn build_candidate_keyword_sets_with_profile(
             dynamic_extras.push(&[
                 "LIGHTMAP_ON",
                 "DIRLIGHTMAP_COMBINED",
+                "_RENDER_PASS_ENABLED",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_MAIN_LIGHT_SHADOWS",
+                "_SHADOWS_SOFT",
+                "_REFLECTION_PROBE_BLENDING",
+                "_RENDER_PASS_ENABLED",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_SHADOWS_SOFT",
+                "_REFLECTION_PROBE_BLENDING",
                 "_RENDER_PASS_ENABLED",
             ]);
             dynamic_extras.push(&[
@@ -1547,15 +1577,46 @@ fn build_candidate_keyword_sets_with_profile(
                 "DYNAMICLIGHTMAP_ON",
                 "FOG_LINEAR",
             ]);
-            dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
-            dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
-            dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_3"]);
-            dynamic_extras.push(&["ETC1_EXTERNAL_ALPHA", "USE_SHAPE_LIGHT_TYPE_0"]);
-            dynamic_extras.push(&[
-                "ETC1_EXTERNAL_ALPHA",
-                "USE_SHAPE_LIGHT_TYPE_0",
-                "USE_SHAPE_LIGHT_TYPE_3",
-            ]);
+            if mode_lower == "universal2d" {
+                // URP 2D Light2D blend-style channel combinations (4 blend styles, bitmask 1..15).
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_2"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_3"]);
+                dynamic_extras.push(&[
+                    "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_1",
+                    "USE_SHAPE_LIGHT_TYPE_2",
+                ]);
+                dynamic_extras.push(&[
+                    "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_1",
+                    "USE_SHAPE_LIGHT_TYPE_3",
+                ]);
+                dynamic_extras.push(&[
+                    "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_2",
+                    "USE_SHAPE_LIGHT_TYPE_3",
+                ]);
+                dynamic_extras.push(&[
+                    "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_1",
+                    "USE_SHAPE_LIGHT_TYPE_2",
+                    "USE_SHAPE_LIGHT_TYPE_3",
+                ]);
+                dynamic_extras.push(&["ETC1_EXTERNAL_ALPHA", "USE_SHAPE_LIGHT_TYPE_0"]);
+                dynamic_extras.push(&[
+                    "ETC1_EXTERNAL_ALPHA",
+                    "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_3",
+                ]);
+                dynamic_extras.push(&[
+                    "ETC1_EXTERNAL_ALPHA",
+                    "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_2",
+                    "USE_SHAPE_LIGHT_TYPE_3",
+                ]);
+            }
         }
     }
 
@@ -1650,9 +1711,27 @@ fn build_candidate_keyword_sets_with_profile(
                             kws.push(p);
                         }
                         active_profile_extras.push(kws.clone());
+                        if mode_lower == "universalgbuffer" {
+                            // Deferred GBuffer passes with Native RenderPass enabled require
+                            // `_RENDER_PASS_ENABLED` to match `StencilDeferred`, plus baked
+                            // lightmap variants (`LIGHTMAP_ON` + `DIRLIGHTMAP_COMBINED`) so
+                            // `pick_best_variant` never drops lightmaps or render-pass encoding.
+                            let mut with_rp = kws.clone();
+                            with_rp.push("_RENDER_PASS_ENABLED");
+                            active_profile_extras.push(with_rp.clone());
+                            if probe.is_none() && sh.is_some() {
+                                let mut with_lm_rp = with_rp;
+                                with_lm_rp.push("LIGHTMAP_ON");
+                                with_lm_rp.push("DIRLIGHTMAP_COMBINED");
+                                active_profile_extras.push(with_lm_rp);
+                            }
+                        }
                         if urp_profile.gpu_resident_drawer {
                             let mut with_legacy_lm = kws.clone();
                             with_legacy_lm.push("USE_LEGACY_LIGHTMAPS");
+                            if mode_lower == "universalgbuffer" {
+                                with_legacy_lm.push("_RENDER_PASS_ENABLED");
+                            }
                             active_profile_extras.push(with_legacy_lm);
                         }
                         if !with_ssao && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE") {
@@ -3655,6 +3734,56 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             "INSTANCING_ON".to_string(),
             unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
             "_NORMALMAP".to_string(),
+        ]));
+
+        // Deferred UniversalGBuffer with reflection probe blending includes `_RENDER_PASS_ENABLED`
+        // and baked directional lightmap keywords so GBuffer stays in sync with `StencilDeferred`.
+        let mut deferred_profile = UrpPrecompileProfile::default();
+        deferred_profile.reflection_probe_blending = true;
+        let lit_gbuf = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalGBuffer"),
+            &[vec!["_NORMALMAP".to_string()]],
+            true,
+            deferred_profile,
+            false,
+        );
+        assert!(lit_gbuf.contains(&vec![
+            "DIRLIGHTMAP_COMBINED".to_string(),
+            "LIGHTMAP_ON".to_string(),
+            "_MAIN_LIGHT_SHADOWS".to_string(),
+            "_NORMALMAP".to_string(),
+            "_REFLECTION_PROBE_BLENDING".to_string(),
+            "_RENDER_PASS_ENABLED".to_string(),
+            "_SHADOWS_SOFT".to_string(),
+        ]));
+
+        // URP 2D Universal2D includes all 4 Light2D blend-style channel combinations, and
+        // Hidden/Light2D includes non-normal-map additive/shadow combinations.
+        let sprite_2d = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/2D/Sprite-Lit-Default",
+            Some("Universal2D"),
+            &[vec![]],
+            true,
+            UrpPrecompileProfile::default(),
+            false,
+        );
+        assert!(sprite_2d.contains(&vec![
+            "USE_SHAPE_LIGHT_TYPE_0".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_2".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_3".to_string(),
+        ]));
+        let light_2d = build_candidate_keyword_sets_with_profile(
+            "Hidden/Light2D",
+            None,
+            &[vec![]],
+            true,
+            UrpPrecompileProfile::default(),
+            false,
+        );
+        assert!(light_2d.contains(&vec![
+            "USE_ADDITIVE_BLENDING".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_2".to_string(),
         ]));
 
         // Control: default profile without GRD/APV/instancing does not emit DOTS or APV variants.
