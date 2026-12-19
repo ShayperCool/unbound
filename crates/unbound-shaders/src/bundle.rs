@@ -1315,9 +1315,56 @@ impl PrecompiledShaderIndex {
         .to_string()
     }
 
+    /// Collects the sorted, deduplicated non-empty keywords bundled for a single ShaderLab pass,
+    /// resolving `UsePass "Shader/Pass"` references up to a bounded depth. Returns `None` for
+    /// grab passes or passes with no precompiled variants in this bundle.
+    fn pass_bundled_keywords(&self, pass: &shaderlab::PassInfo, depth: u8) -> Option<Vec<String>> {
+        if pass.grab.is_some() {
+            return None;
+        }
+        if let Some(prog) = pass.program.as_ref() {
+            let raw_light_mode = pass.states.tags.get("LightMode").map(String::as_str);
+            let light_mode = if prog.surface {
+                raw_light_mode.or(Some("ForwardBase"))
+            } else {
+                raw_light_mode
+            };
+            let base = extract_precompiled_key(&prog.code)
+                .map(str::to_string)
+                .unwrap_or_else(|| program_key(prog.cg, &prog.code));
+            let key = qualify_program_key(&base, light_mode);
+            let variants = self.by_program.get(&key)?;
+            let mut kws = Vec::new();
+            for v in variants {
+                for kw in &v.keywords {
+                    if !kw.is_empty() && !kws.contains(kw) {
+                        kws.push(kw.clone());
+                    }
+                }
+            }
+            kws.sort();
+            return Some(kws);
+        }
+        if depth < 4
+            && let Some(use_pass) = pass.use_pass.as_deref()
+            && let Some((target_shader, target_pass)) = use_pass.rsplit_once('/')
+            && let Some(target_src) = self.shader_sources_by_name.get(target_shader)
+            && let Some(parsed) = shaderlab::ShaderLab::parse(target_src)
+        {
+            for sub in &parsed.subshaders {
+                for target_p in &sub.passes {
+                    if target_p.name.eq_ignore_ascii_case(target_pass) {
+                        return self.pass_bundled_keywords(target_p, depth + 1);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Returns a `ShaderDeclarations`-compatible JSON object for a precompiled graphics shader by
     /// parsing its packed stripped ShaderLab (SubShader/Pass tags, names, GrabPass, LOD) and
-    /// collecting all keywords present in its precompiled variants.
+    /// collecting per-pass and shader-wide keywords present in its precompiled variants.
     pub fn shader_declarations_json(&self, name: &str) -> String {
         let Some(source) = self.shader_sources_by_name.get(name) else {
             return serde_json::json!({
@@ -1371,10 +1418,34 @@ impl PrecompiledShaderIndex {
                                 .collect();
                             ptags.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
                             let pass_name = (!p.name.is_empty()).then_some(p.name.as_str());
+                            let (kw_sets, kw_reason, instancing, procedural) = if p.grab.is_some() {
+                                (serde_json::Value::Null, "grab", Some(false), Some(false))
+                            } else if let Some(pass_kws) = self.pass_bundled_keywords(p, 0) {
+                                let has_instancing = pass_kws.iter().any(|k| k == "INSTANCING_ON");
+                                let has_procedural =
+                                    pass_kws.iter().any(|k| k == "PROCEDURAL_INSTANCING_ON");
+                                let sets: Vec<serde_json::Value> = pass_kws
+                                    .iter()
+                                    .map(|kw| serde_json::json!(["_", kw]))
+                                    .collect();
+                                (
+                                    serde_json::Value::Array(sets),
+                                    "",
+                                    Some(has_instancing),
+                                    Some(has_procedural),
+                                )
+                            } else {
+                                (serde_json::Value::Null, "not precompiled", None, None)
+                            };
                             serde_json::json!({
                                 "name": pass_name,
                                 "tags": ptags,
                                 "is_grab_pass": p.grab.is_some(),
+                                "keyword_sets": kw_sets,
+                                "keyword_sets_reason": kw_reason,
+                                "keyword_sets_transient": false,
+                                "instancing": instancing,
+                                "procedural_instancing": procedural,
                             })
                         })
                         .collect();
@@ -3175,5 +3246,124 @@ mod tests {
             .expect("variant 5 reloaded");
         assert_eq!(*v5_reloaded, bundle.variants[5].compiled);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn shader_declarations_json_emits_per_pass_keyword_sets_and_instancing() {
+        let raw_shader = r#"Shader "Test/DotsAndPlain" {
+            SubShader {
+                Tags { "RenderPipeline"="UniversalPipeline" }
+                Pass {
+                    Name "ForwardLit"
+                    Tags { "LightMode"="UniversalForward" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    void vert() {}
+                    void frag() {}
+                    ENDHLSL
+                }
+                Pass {
+                    Name "Meta"
+                    Tags { "LightMode"="Meta" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    void vert() {}
+                    void frag() {}
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let stripped = strip_shaderlab_for_bundle(raw_shader);
+        let parsed = shaderlab::ShaderLab::parse(&stripped).expect("parse stripped");
+        let fwd_prog = parsed.subshaders[0].passes[0]
+            .program
+            .as_ref()
+            .expect("fwd program");
+        let meta_prog = parsed.subshaders[0].passes[1]
+            .program
+            .as_ref()
+            .expect("meta program");
+        let fwd_key = qualify_program_key(
+            extract_precompiled_key(&fwd_prog.code).expect("fwd marker"),
+            Some("UniversalForward"),
+        );
+        let meta_key = qualify_program_key(
+            extract_precompiled_key(&meta_prog.code).expect("meta marker"),
+            Some("Meta"),
+        );
+
+        let use_pass_shader = r#"Shader "Test/UseForward" {
+            SubShader {
+                UsePass "Test/DotsAndPlain/FORWARDLIT"
+            }
+        }"#;
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![
+                PackedShaderEntry {
+                    name: "Test/DotsAndPlain".into(),
+                    guid: None,
+                    virtual_path: "precompiled/DotsAndPlain.shader".into(),
+                    stripped_shaderlab: stripped,
+                },
+                PackedShaderEntry {
+                    name: "Test/UseForward".into(),
+                    guid: None,
+                    virtual_path: "precompiled/UseForward.shader".into(),
+                    stripped_shaderlab: strip_shaderlab_for_bundle(use_pass_shader),
+                },
+            ],
+            variants: vec![
+                PrecompiledVariant {
+                    shader_name: "Test/DotsAndPlain".into(),
+                    program_key: fwd_key,
+                    keywords: vec!["DOTS_INSTANCING_ON".into(), "INSTANCING_ON".into()],
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: dummy_compiled("fwd", &["DOTS_INSTANCING_ON", "INSTANCING_ON"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/DotsAndPlain".into(),
+                    program_key: meta_key,
+                    keywords: vec![],
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: dummy_compiled("meta", &[]),
+                },
+            ],
+            compute_kernels: Vec::new(),
+        };
+
+        let index = PrecompiledShaderIndex::from_bundle(bundle);
+        let decl: serde_json::Value =
+            serde_json::from_str(&index.shader_declarations_json("Test/DotsAndPlain"))
+                .expect("valid json");
+        let passes = decl["subshaders"][0]["passes"].as_array().expect("passes");
+        assert_eq!(passes.len(), 2);
+        assert_eq!(
+            passes[0]["keyword_sets"],
+            serde_json::json!([["_", "DOTS_INSTANCING_ON"], ["_", "INSTANCING_ON"]])
+        );
+        assert_eq!(passes[0]["instancing"], serde_json::json!(true));
+        assert_eq!(passes[0]["procedural_instancing"], serde_json::json!(false));
+        assert_eq!(passes[1]["keyword_sets"], serde_json::json!([]));
+        assert_eq!(passes[1]["instancing"], serde_json::json!(false));
+
+        // Control: UsePass resolves through to the referenced pass's bundled keyword_sets.
+        let use_decl: serde_json::Value =
+            serde_json::from_str(&index.shader_declarations_json("Test/UseForward"))
+                .expect("valid json");
+        let use_passes = use_decl["subshaders"][0]["passes"]
+            .as_array()
+            .expect("use passes");
+        assert_eq!(
+            use_passes[0]["keyword_sets"],
+            serde_json::json!([["_", "DOTS_INSTANCING_ON"], ["_", "INSTANCING_ON"]])
+        );
+        assert_eq!(use_passes[0]["instancing"], serde_json::json!(true));
     }
 }

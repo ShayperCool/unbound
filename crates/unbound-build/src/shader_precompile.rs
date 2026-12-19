@@ -186,8 +186,133 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
     "Hidden/PostProcessing/TemporalAntialiasing",
 ];
 
-/// Cache version for host-side mobile shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 21;
+/// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
+const PRECOMPILE_CACHE_VERSION: u32 = 22;
+
+/// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
+/// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
+/// Forward+, Adaptive Probe Volumes, soft-shadow quality tiers, reflection probe blending, SSAO)
+/// without unnecessary variant explosion on projects that do not enable them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UrpPrecompileProfile {
+    gpu_resident_drawer: bool,
+    forward_plus: bool,
+    probe_volumes_l1: bool,
+    probe_volumes_l2: bool,
+    reflection_probe_blending: bool,
+    reflection_probe_box_projection: bool,
+    soft_shadows_low: bool,
+    soft_shadows_medium: bool,
+    soft_shadows_high: bool,
+    ssao: bool,
+}
+
+impl UrpPrecompileProfile {
+    fn fold_into(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&[
+            u8::from(self.gpu_resident_drawer),
+            u8::from(self.forward_plus),
+            u8::from(self.probe_volumes_l1),
+            u8::from(self.probe_volumes_l2),
+            u8::from(self.reflection_probe_blending),
+            u8::from(self.reflection_probe_box_projection),
+            u8::from(self.soft_shadows_low),
+            u8::from(self.soft_shadows_medium),
+            u8::from(self.soft_shadows_high),
+            u8::from(self.ssao),
+        ]);
+    }
+
+    fn scan_yaml_text(&mut self, text: &str) {
+        let mut has_probe_volumes = false;
+        let mut sh_bands: Option<i32> = None;
+        let mut soft_shadows_supported = false;
+        let mut soft_shadow_quality: Option<i32> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("m_GPUResidentDrawerMode:") {
+                if matches!(val.trim(), "1" | "2") {
+                    self.gpu_resident_drawer = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_RenderingMode:") {
+                if val.trim() == "2" {
+                    self.forward_plus = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_LightProbeSystem:") {
+                if val.trim() == "1" {
+                    has_probe_volumes = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_ProbeVolumeSHBands:") {
+                sh_bands = val.trim().parse::<i32>().ok();
+            } else if let Some(val) = trimmed.strip_prefix("m_ReflectionProbeBlending:") {
+                if val.trim() == "1" {
+                    self.reflection_probe_blending = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_ReflectionProbeBoxProjection:") {
+                if val.trim() == "1" {
+                    self.reflection_probe_box_projection = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_SoftShadowsSupported:") {
+                if val.trim() == "1" {
+                    soft_shadows_supported = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_SoftShadowQuality:") {
+                soft_shadow_quality = val.trim().parse::<i32>().ok();
+            } else if trimmed == "m_Name: ScreenSpaceAmbientOcclusion" {
+                self.ssao = true;
+            }
+        }
+        if has_probe_volumes {
+            match sh_bands {
+                Some(2) => self.probe_volumes_l2 = true,
+                _ => self.probe_volumes_l1 = true,
+            }
+        }
+        if soft_shadows_supported {
+            match soft_shadow_quality {
+                Some(1) => self.soft_shadows_low = true,
+                Some(2) => self.soft_shadows_medium = true,
+                Some(3) => self.soft_shadows_high = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn detect_urp_precompile_profile(assets_root: &Path, has_urp: bool) -> UrpPrecompileProfile {
+    let mut profile = UrpPrecompileProfile::default();
+    if !has_urp || !assets_root.is_dir() {
+        return profile;
+    }
+    const MAX_ASSET_SCAN_BYTES: u64 = 1024 * 1024;
+    for entry in WalkDir::new(assets_root)
+        .into_iter()
+        .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+        {
+            continue;
+        }
+        if entry
+            .metadata()
+            .is_ok_and(|m| m.len() > MAX_ASSET_SCAN_BYTES)
+        {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(path) {
+            profile.scan_yaml_text(&text);
+        }
+    }
+    profile
+}
 
 /// Maps a precompile target name (`"android"`, `"Android"`, `"webgl"`, ...) to the canonical Unity
 /// `BuildTargetGroup` expected by [`unbound_project::Settings::shader_defines`].
@@ -263,8 +388,9 @@ pub fn precompile_project_shaders(
     let mut guid_to_shader_name = collect_shader_guids(&roots);
     add_compat_shader_guid_aliases(project, &mut guid_to_shader_name);
     let builtin_file_ids = collect_builtin_shader_file_ids(&project.install.data);
-    let material_usage =
+    let (material_usage, instanced_shaders) =
         harvest_material_keywords(project, &guid_to_shader_name, &builtin_file_ids);
+    let urp_profile = detect_urp_precompile_profile(&project.assets, has_urp);
 
     // 3. Build the closed set of shader names to pack and precompile.
     let mut wanted: BTreeSet<String> = BTreeSet::new();
@@ -340,6 +466,7 @@ pub fn precompile_project_shaders(
         u8::from(has_urp),
         u8::from(has_postprocessing),
     ]);
+    urp_profile.fold_into(&mut cache_hasher);
     cache_hasher.update(active_pipeline.as_bytes());
     cache_hasher.update(project.version.to_string().as_bytes());
     let define_group = shader_define_group(target.target_name);
@@ -388,6 +515,12 @@ pub fn precompile_project_shaders(
                 cache_hasher.update(b";");
             }
         }
+        if instanced_shaders.contains(name)
+            || unbound_shaders::bundle::strip_content_key_suffix(name)
+                .is_some_and(|base| instanced_shaders.contains(base))
+        {
+            cache_hasher.update(b"inst\0");
+        }
         shader_sources.push((name.clone(), path, guid, text));
     }
 
@@ -427,10 +560,12 @@ pub fn precompile_project_shaders(
     let (packed_entries, compile_jobs) = build_compile_jobs(
         &shader_sources,
         &material_usage,
+        &instanced_shaders,
         &active_pipeline,
         target.device,
         linear,
         has_urp,
+        urp_profile,
     );
 
     // 6. Compile all graphics pass variants and compute shader kernels in parallel using rayon +
@@ -533,10 +668,12 @@ struct PassCompileJob {
 fn build_compile_jobs(
     shader_sources: &[(String, PathBuf, Option<String>, String)],
     material_usage: &BTreeMap<String, BTreeSet<Vec<String>>>,
+    instanced_shaders: &BTreeSet<String>,
     active_pipeline: &str,
     device: GraphicsDevice,
     linear: bool,
     has_urp: bool,
+    urp_profile: UrpPrecompileProfile,
 ) -> (Vec<PackedShaderEntry>, Vec<PassCompileJob>) {
     let mut entries = Vec::with_capacity(shader_sources.len());
     let mut jobs_by_key: HashMap<(String, bool), (PassCompileJob, HashSet<Vec<String>>)> =
@@ -580,6 +717,9 @@ fn build_compile_jobs(
             })
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
+        let material_instancing = instanced_shaders.contains(name)
+            || unbound_shaders::bundle::strip_content_key_suffix(name)
+                .is_some_and(|base| instanced_shaders.contains(base));
 
         for pipe in pipelines_to_scan {
             lab.select(pipe);
@@ -610,8 +750,14 @@ fn build_compile_jobs(
                     }
                 };
                 let key = qualify_program_key(&program_key(cg, &source), light_mode.as_deref());
-                let candidates =
-                    build_candidate_keyword_sets(name, light_mode.as_deref(), &mat_sets, has_urp);
+                let candidates = build_candidate_keyword_sets_with_profile(
+                    name,
+                    light_mode.as_deref(),
+                    &mat_sets,
+                    has_urp,
+                    urp_profile,
+                    material_instancing,
+                );
                 let (entry, entry_seen) =
                     jobs_by_key.entry((key.clone(), linear)).or_insert_with(|| {
                         (
@@ -645,11 +791,30 @@ fn build_compile_jobs(
     )
 }
 
+#[cfg(test)]
 fn build_candidate_keyword_sets(
     shader_name: &str,
     light_mode: Option<&str>,
     material_sets: &[Vec<String>],
     has_urp: bool,
+) -> Vec<Vec<String>> {
+    build_candidate_keyword_sets_with_profile(
+        shader_name,
+        light_mode,
+        material_sets,
+        has_urp,
+        UrpPrecompileProfile::default(),
+        false,
+    )
+}
+
+fn build_candidate_keyword_sets_with_profile(
+    shader_name: &str,
+    light_mode: Option<&str>,
+    material_sets: &[Vec<String>],
+    has_urp: bool,
+    urp_profile: UrpPrecompileProfile,
+    material_instancing: bool,
 ) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut seen: HashSet<Vec<String>> = HashSet::new();
@@ -1255,6 +1420,177 @@ fn build_candidate_keyword_sets(
             let mut combined = base.clone();
             combined.extend(extra.iter().map(|s| (*s).to_string()));
             push(combined);
+        }
+    }
+
+    // Project-driven URP 6000.0 Forward+ / APV / soft-shadow tier / SSAO / reflection-blending
+    // combinations detected from the project's URP pipeline & renderer `.asset` files.
+    if has_urp
+        && (mode_lower == "universalforward"
+            || mode_lower == "universalforwardonly"
+            || mode_lower == "universalgbuffer")
+    {
+        let mut soft_tiers: Vec<&str> = Vec::new();
+        if urp_profile.soft_shadows_high {
+            soft_tiers.push("_SHADOWS_SOFT_HIGH");
+        }
+        if urp_profile.soft_shadows_medium {
+            soft_tiers.push("_SHADOWS_SOFT_MEDIUM");
+        }
+        if urp_profile.soft_shadows_low {
+            soft_tiers.push("_SHADOWS_SOFT_LOW");
+        }
+        let has_modern_profile = urp_profile.forward_plus
+            || urp_profile.probe_volumes_l1
+            || urp_profile.probe_volumes_l2
+            || !soft_tiers.is_empty()
+            || urp_profile.ssao
+            || urp_profile.reflection_probe_blending
+            || urp_profile.reflection_probe_box_projection;
+        if has_modern_profile {
+            if soft_tiers.is_empty() {
+                soft_tiers.push("_SHADOWS_SOFT");
+            }
+            let mut probe_opts: Vec<Option<&str>> = Vec::new();
+            if urp_profile.probe_volumes_l1 {
+                probe_opts.push(Some("PROBE_VOLUMES_L1"));
+            }
+            if urp_profile.probe_volumes_l2 {
+                probe_opts.push(Some("PROBE_VOLUMES_L2"));
+            }
+            if probe_opts.is_empty() {
+                probe_opts.push(None);
+            }
+            let ssao_opts: &[bool] = if urp_profile.ssao {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            let mut profile_extras: Vec<Vec<&str>> = Vec::new();
+            for &soft in &soft_tiers {
+                for &probe in &probe_opts {
+                    for &with_ssao in ssao_opts {
+                        for &fog in &[None, Some("FOG_LINEAR"), Some("FOG_EXP2")] {
+                            for &lightmap in &[false, true] {
+                                let mut kws = Vec::with_capacity(10);
+                                kws.push("_MAIN_LIGHT_SHADOWS_CASCADE");
+                                kws.push(soft);
+                                if urp_profile.forward_plus {
+                                    kws.push("_FORWARD_PLUS");
+                                }
+                                if urp_profile.reflection_probe_blending {
+                                    kws.push("_REFLECTION_PROBE_BLENDING");
+                                }
+                                if urp_profile.reflection_probe_box_projection {
+                                    kws.push("_REFLECTION_PROBE_BOX_PROJECTION");
+                                }
+                                if with_ssao {
+                                    kws.push("_SCREEN_SPACE_OCCLUSION");
+                                }
+                                if let Some(p) = probe {
+                                    kws.push(p);
+                                }
+                                if let Some(f) = fog {
+                                    kws.push(f);
+                                }
+                                if lightmap {
+                                    kws.push("LIGHTMAP_ON");
+                                }
+                                profile_extras.push(kws);
+                            }
+                        }
+                    }
+                }
+            }
+            for base in &base_sets {
+                for extra in &profile_extras {
+                    let mut combined = base.clone();
+                    combined.extend(extra.iter().map(|s| (*s).to_string()));
+                    push(combined);
+                }
+            }
+        }
+    }
+
+    // GPU Resident Drawer (BatchRendererGroup DOTS instancing): when any URP pipeline asset
+    // enables GRD (`m_GPUResidentDrawerMode: 1|2`), add `DOTS_INSTANCING_ON` variants for all
+    // GRD-rendered passes (and `USE_LEGACY_LIGHTMAPS` for lit forward/gbuffer passes). Passes
+    // whose pragmas do not declare `DOTS_INSTANCING_ON` collapse cheaply inside `pragmas.select`.
+    let is_grd_pass = has_urp
+        && urp_profile.gpu_resident_drawer
+        && !is_ui
+        && !shader_name.starts_with("Hidden/")
+        && !shader_name.starts_with("Skybox/")
+        && matches!(
+            mode_lower.as_str(),
+            "universalforward"
+                | "universalforwardonly"
+                | "universalgbuffer"
+                | "shadowcaster"
+                | "depthonly"
+                | "depthnormals"
+                | "depthnormalsonly"
+                | "motionvectors"
+                | "gbuffer"
+                | ""
+        );
+    if is_grd_pass {
+        let is_lit_pass = matches!(
+            mode_lower.as_str(),
+            "universalforward" | "universalforwardonly" | "universalgbuffer"
+        );
+        let existing_len = out.len();
+        for i in 0..existing_len {
+            let mut dots = out[i].clone();
+            dots.push("DOTS_INSTANCING_ON".to_string());
+            dots.sort();
+            dots.dedup();
+            if seen.insert(dots.clone()) {
+                out.push(dots.clone());
+            }
+            if is_lit_pass {
+                dots.push("USE_LEGACY_LIGHTMAPS".to_string());
+                dots.sort();
+                dots.dedup();
+                if seen.insert(dots.clone()) {
+                    out.push(dots);
+                }
+            }
+        }
+    }
+
+    // Hardware GPU instancing batches (`Material.enableInstancing` -> `INSTANCING_ON` +
+    // `UNBOUND_GPU_INSTANCING_BATCH`): precompile instanced variants for materials that opt in.
+    if material_instancing
+        && !is_ui
+        && !shader_name.starts_with("Hidden/")
+        && matches!(
+            mode_lower.as_str(),
+            "forwardbase"
+                | "forwardadd"
+                | "shadowcaster"
+                | "depthonly"
+                | "depthnormals"
+                | "depthnormalsonly"
+                | "universalforward"
+                | "universalforwardonly"
+                | "universalgbuffer"
+                | ""
+        )
+    {
+        let existing_len = out.len();
+        for i in 0..existing_len {
+            if out[i].iter().any(|k| k == "DOTS_INSTANCING_ON") {
+                continue;
+            }
+            let mut inst = out[i].clone();
+            inst.push("INSTANCING_ON".to_string());
+            inst.push(unbound_shaders::GPU_INSTANCING_BATCH.to_string());
+            inst.sort();
+            inst.dedup();
+            if seen.insert(inst.clone()) {
+                out.push(inst);
+            }
         }
     }
 
@@ -2020,8 +2356,9 @@ fn harvest_material_keywords(
     project: &Project,
     guid_to_shader_name: &HashMap<String, String>,
     builtin_file_ids: &HashMap<(String, i64), String>,
-) -> BTreeMap<String, BTreeSet<Vec<String>>> {
+) -> (BTreeMap<String, BTreeSet<Vec<String>>>, BTreeSet<String>) {
     let mut out: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+    let mut instanced_shaders: BTreeSet<String> = BTreeSet::new();
     let mut scan_roots = vec![project.assets.clone()];
     for pkg in &project.packages {
         scan_roots.push(pkg.root.clone());
@@ -2079,13 +2416,20 @@ fn harvest_material_keywords(
                         }
                     }
                 }
+                if mat
+                    .get("m_EnableInstancingVariants")
+                    .and_then(|v| v.as_i64())
+                    == Some(1)
+                {
+                    instanced_shaders.insert(shader_name.clone());
+                }
                 kws.sort();
                 kws.dedup();
                 out.entry(shader_name).or_default().insert(kws);
             }
         }
     }
-    out
+    (out, instanced_shaders)
 }
 
 fn resolve_material_shader_name(
@@ -2258,8 +2602,16 @@ mod tests {
             Some("deadbeef".to_string()),
             source.to_string(),
         )];
-        let (entries, jobs) =
-            build_compile_jobs(&sources, &mat_usage, "", GraphicsDevice::Metal, true, false);
+        let (entries, jobs) = build_compile_jobs(
+            &sources,
+            &mat_usage,
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Metal,
+            true,
+            false,
+            UrpPrecompileProfile::default(),
+        );
         assert_eq!(entries.len(), 1);
         assert_eq!(jobs.len(), 1);
 
@@ -2439,10 +2791,12 @@ SubShader {
         let (entries, jobs) = build_compile_jobs(
             &sources,
             &BTreeMap::new(),
+            &BTreeSet::new(),
             "",
             GraphicsDevice::Metal,
             false,
             false,
+            UrpPrecompileProfile::default(),
         );
         assert_eq!(entries.len(), 2);
         assert_eq!(
@@ -2493,10 +2847,12 @@ SubShader {
         let (_entries, jobs) = build_compile_jobs(
             &sources,
             &BTreeMap::new(),
+            &BTreeSet::new(),
             "",
             GraphicsDevice::Metal,
             false,
             false,
+            UrpPrecompileProfile::default(),
         );
         let base_job = jobs
             .iter()
@@ -3033,5 +3389,79 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         assert!(!high_defines.contains(&"UNITY_LIGHTMAP_DLDR_ENCODING"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urp_precompile_profile_adds_grd_forward_plus_apv_and_instancing_variants() {
+        let mut profile = UrpPrecompileProfile::default();
+        profile.scan_yaml_text(
+            "  m_GPUResidentDrawerMode: 1\n  m_RenderingMode: 2\n  m_LightProbeSystem: 1\n  m_ProbeVolumeSHBands: 1\n  m_ReflectionProbeBlending: 1\n  m_SoftShadowsSupported: 1\n  m_SoftShadowQuality: 3\n  m_Name: ScreenSpaceAmbientOcclusion\n",
+        );
+        assert!(profile.gpu_resident_drawer);
+        assert!(profile.forward_plus);
+        assert!(profile.probe_volumes_l1);
+        assert!(!profile.probe_volumes_l2);
+        assert!(profile.reflection_probe_blending);
+        assert!(profile.soft_shadows_high);
+        assert!(profile.ssao);
+
+        let lit_fwd = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            &[vec!["_NORMALMAP".to_string()]],
+            true,
+            profile,
+            true,
+        );
+        // Active Desktop URP Forward+ + APV + SSAO + SoftHigh + GRD + LegacyLightmaps combo.
+        assert!(lit_fwd.contains(&vec![
+            "DOTS_INSTANCING_ON".to_string(),
+            "PROBE_VOLUMES_L1".to_string(),
+            "USE_LEGACY_LIGHTMAPS".to_string(),
+            "_FORWARD_PLUS".to_string(),
+            "_MAIN_LIGHT_SHADOWS_CASCADE".to_string(),
+            "_NORMALMAP".to_string(),
+            "_REFLECTION_PROBE_BLENDING".to_string(),
+            "_SCREEN_SPACE_OCCLUSION".to_string(),
+            "_SHADOWS_SOFT_HIGH".to_string(),
+        ]));
+        // ShadowCaster gets DOTS_INSTANCING_ON without USE_LEGACY_LIGHTMAPS.
+        let lit_shadow = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("ShadowCaster"),
+            &[],
+            true,
+            profile,
+            false,
+        );
+        assert!(lit_shadow.contains(&vec!["DOTS_INSTANCING_ON".to_string()]));
+        assert!(
+            !lit_shadow
+                .iter()
+                .any(|set| set.iter().any(|k| k == "USE_LEGACY_LIGHTMAPS"))
+        );
+        // Material with m_EnableInstancingVariants: 1 gets hardware GPU instancing batch keywords.
+        assert!(lit_fwd.contains(&vec![
+            "INSTANCING_ON".to_string(),
+            unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
+            "_NORMALMAP".to_string(),
+        ]));
+
+        // Control: default profile without GRD/APV/instancing does not emit DOTS or APV variants.
+        let plain_fwd = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            &[vec!["_NORMALMAP".to_string()]],
+            true,
+            UrpPrecompileProfile::default(),
+            false,
+        );
+        assert!(
+            !plain_fwd
+                .iter()
+                .any(|set| set.iter().any(|k| k == "DOTS_INSTANCING_ON"
+                    || k == "PROBE_VOLUMES_L1"
+                    || k == "INSTANCING_ON"))
+        );
     }
 }
