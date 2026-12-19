@@ -60,9 +60,19 @@ pub fn encode_ogg(
         bail!("unsupported Vorbis sample rate {sample_rate}");
     }
     let frames = interleaved_pcm.len() / channels;
+    let safe_quality = if libvorbis_quality.is_finite() {
+        libvorbis_quality.clamp(-0.1, 1.0)
+    } else {
+        0.4
+    };
     // Sanitize NaN/Inf so libvorbis never sees non-finite floats.
     let mut sanitized: Option<Vec<f32>> = None;
-    let ptr = if interleaved_pcm.iter().any(|s| !s.is_finite()) {
+    let ptr = if frames == 0 {
+        std::ptr::null()
+    } else if interleaved_pcm[..frames * channels]
+        .iter()
+        .any(|s| !s.is_finite())
+    {
         let clean: Vec<f32> = interleaved_pcm[..frames * channels]
             .iter()
             .map(|&s| {
@@ -73,11 +83,8 @@ pub fn encode_ogg(
                 }
             })
             .collect();
-        let p = clean.as_ptr();
         sanitized = Some(clean);
-        p
-    } else if frames == 0 {
-        std::ptr::null()
+        sanitized.as_ref().unwrap().as_ptr()
     } else {
         interleaved_pcm.as_ptr()
     };
@@ -88,7 +95,7 @@ pub fn encode_ogg(
         uav_encode_ogg(
             channels as std::ffi::c_int,
             sample_rate as std::ffi::c_long,
-            libvorbis_quality,
+            safe_quality,
             ptr,
             frames,
             &mut out_ptr,
@@ -243,5 +250,37 @@ mod tests {
 
         assert!(encode_ogg(0, 44_100, 0.4, &[]).is_err());
         assert!(decode_ogg(b"not ogg data").is_err());
+        // NaN quality is sanitized instead of failing C validation.
+        let nan_q = encode_ogg(1, 44_100, f32::NAN, &pcm).unwrap();
+        assert_eq!(decode_ogg(&nan_q).unwrap().frames, 2048);
+        // Chained Ogg streams with a valid second logical serial must return Err so callers fall
+        // back to the full decoder instead of silently truncating.
+        let mut second = a.clone();
+        let seg_count = second[26] as usize;
+        let body_len: usize = second[27..27 + seg_count]
+            .iter()
+            .map(|&b| usize::from(b))
+            .sum();
+        let page0_len = 27 + seg_count + body_len;
+        second[14] ^= 0xFF;
+        second[22..26].fill(0);
+        let mut crc = 0u32;
+        for &byte in &second[..page0_len] {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = if (crc & 0x8000_0000) != 0 {
+                    (crc << 1) ^ 0x04C1_1DB7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        second[22..26].copy_from_slice(&crc.to_le_bytes());
+        let mut chained = a.clone();
+        chained.extend_from_slice(&second[..page0_len]);
+        assert!(
+            decode_ogg(&chained).is_err(),
+            "chained Ogg stream with a second serial number must return Err"
+        );
     }
 }

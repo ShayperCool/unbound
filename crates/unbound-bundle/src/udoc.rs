@@ -121,7 +121,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
         use std::io::Read as _;
         let mut out = Vec::with_capacity(uncompressed_len);
         let mut dec = flate2::read::DeflateDecoder::new(&bytes[HEADER_LEN..])
-            .take((MAX_DECOMPRESSED_UDOC_BYTES as u64).saturating_add(1));
+            .take((uncompressed_len as u64).saturating_add(1));
         dec.read_to_end(&mut out)
             .context("decompressing UDZ2 .udoc payload")?;
         if out.len() != uncompressed_len {

@@ -297,54 +297,70 @@ int uav_decode_ogg(const unsigned char *ogg_bytes, size_t ogg_len,
     vorbis_info_init(&vi);
     vorbis_comment_init(&vc);
 
-    char *sync_buf = ogg_sync_buffer(&oy, (long)ogg_len);
-    if (!sync_buf) goto cleanup;
-    memcpy(sync_buf, ogg_bytes, ogg_len);
-    ogg_sync_wrote(&oy, (long)ogg_len);
+    int expected_serial = 0;
+    size_t offset = 0;
+    while (offset < ogg_len) {
+        size_t chunk = ogg_len - offset;
+        if (chunk > 65536) chunk = 65536;
+        char *sync_buf = ogg_sync_buffer(&oy, (long)chunk);
+        if (!sync_buf) goto cleanup;
+        memcpy(sync_buf, ogg_bytes + offset, chunk);
+        if (ogg_sync_wrote(&oy, (long)chunk) != 0) goto cleanup;
+        offset += chunk;
 
-    while (ogg_sync_pageout(&oy, &og) == 1) {
-        if (!stream_init) {
-            if (ogg_stream_init(&os, ogg_page_serialno(&og)) != 0) goto cleanup;
-            stream_init = 1;
-        }
-        if (ogg_stream_pagein(&os, &og) != 0) continue;
+        int page_rc;
+        while ((page_rc = ogg_sync_pageout(&oy, &og)) != 0) {
+            if (page_rc < 0) continue; /* recapture skipped bytes */
+            int serial = ogg_page_serialno(&og);
+            if (!stream_init) {
+                if (ogg_stream_init(&os, serial) != 0) goto cleanup;
+                expected_serial = serial;
+                stream_init = 1;
+            } else if (serial != expected_serial) {
+                /* Chained/multiplexed logical stream: fail so caller falls back to full decoder. */
+                goto cleanup;
+            }
+            if (ogg_stream_pagein(&os, &og) != 0) goto cleanup;
 
-        while (ogg_stream_packetout(&os, &op) == 1) {
-            if (headers_read < 3) {
-                if (vorbis_synthesis_headerin(&vi, &vc, &op) != 0) goto cleanup;
-                headers_read++;
-                if (headers_read == 3) {
-                    if (vi.channels <= 0 || vi.rate <= 0) goto cleanup;
-                    if (vorbis_synthesis_init(&vd, &vi) != 0) goto cleanup;
-                    dsp_init = 1;
-                    if (vorbis_block_init(&vd, &vb) != 0) goto cleanup;
-                    block_init = 1;
-                }
-            } else {
-                if (vorbis_synthesis(&vb, &op) == 0) {
-                    vorbis_synthesis_blockin(&vd, &vb);
-                }
-                float **pcm = NULL;
-                int avail;
-                int ch = vi.channels;
-                while ((avail = vorbis_synthesis_pcmout(&vd, &pcm)) > 0) {
-                    size_t need = pcm_frames + (size_t)avail;
-                    if (need > pcm_cap_frames) {
-                        size_t next = pcm_cap_frames ? pcm_cap_frames * 2 : 16384;
-                        while (next < need) next *= 2;
-                        float *p = realloc(pcm_out, next * (size_t)ch * sizeof(float));
-                        if (!p) goto cleanup;
-                        pcm_out = p;
-                        pcm_cap_frames = next;
+            int pkt_rc;
+            while ((pkt_rc = ogg_stream_packetout(&os, &op)) != 0) {
+                if (pkt_rc < 0) continue; /* gap/recapture */
+                if (headers_read < 3) {
+                    if (vorbis_synthesis_headerin(&vi, &vc, &op) != 0) goto cleanup;
+                    headers_read++;
+                    if (headers_read == 3) {
+                        if (vi.channels <= 0 || vi.rate <= 0) goto cleanup;
+                        if (vorbis_synthesis_init(&vd, &vi) != 0) goto cleanup;
+                        dsp_init = 1;
+                        if (vorbis_block_init(&vd, &vb) != 0) goto cleanup;
+                        block_init = 1;
                     }
-                    float *dst = pcm_out + pcm_frames * (size_t)ch;
-                    for (int i = 0; i < avail; i++) {
-                        for (int c = 0; c < ch; c++) {
-                            dst[i * ch + c] = pcm[c][i];
+                } else {
+                    if (vorbis_synthesis(&vb, &op) == 0) {
+                        vorbis_synthesis_blockin(&vd, &vb);
+                    }
+                    float **pcm = NULL;
+                    int avail;
+                    int ch = vi.channels;
+                    while ((avail = vorbis_synthesis_pcmout(&vd, &pcm)) > 0) {
+                        size_t need = pcm_frames + (size_t)avail;
+                        if (need > pcm_cap_frames) {
+                            size_t next = pcm_cap_frames ? pcm_cap_frames * 2 : 16384;
+                            while (next < need) next *= 2;
+                            float *p = realloc(pcm_out, next * (size_t)ch * sizeof(float));
+                            if (!p) goto cleanup;
+                            pcm_out = p;
+                            pcm_cap_frames = next;
                         }
+                        float *dst = pcm_out + pcm_frames * (size_t)ch;
+                        for (int i = 0; i < avail; i++) {
+                            for (int c = 0; c < ch; c++) {
+                                dst[i * ch + c] = pcm[c][i];
+                            }
+                        }
+                        pcm_frames += (size_t)avail;
+                        vorbis_synthesis_read(&vd, avail);
                     }
-                    pcm_frames += (size_t)avail;
-                    vorbis_synthesis_read(&vd, avail);
                 }
             }
         }

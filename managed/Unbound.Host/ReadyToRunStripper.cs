@@ -38,9 +38,12 @@ internal static class ReadyToRunStripper
             throw new ArgumentException("OutputDir must not be empty");
 
         Directory.CreateDirectory(request.OutputDir);
-        string srcFull = Path.GetFullPath(request.SourceDir);
-        string dstFull = Path.GetFullPath(request.OutputDir);
-        bool inPlace = string.Equals(srcFull, dstFull, StringComparison.Ordinal);
+        string srcFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(request.SourceDir));
+        string dstFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(request.OutputDir));
+        var pathComparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        bool inPlace = string.Equals(srcFull, dstFull, pathComparison);
 
         string[] files = Directory.GetFiles(srcFull, "*.dll");
         Array.Sort(files, StringComparer.OrdinalIgnoreCase);

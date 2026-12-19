@@ -74,7 +74,7 @@ const DESKTOP_UTEX_CACHE_VERSION: u32 = 2;
 const DESKTOP_AUDIO_CACHE_VERSION: u32 = 3;
 
 /// Cache format version for R2R-stripped IL-only `.NET` CoreCLR BCL assemblies.
-const DESKTOP_DOTNET_IL_CACHE_VERSION: u32 = 1;
+const DESKTOP_DOTNET_IL_CACHE_VERSION: u32 = 2;
 
 /// Supported standalone desktop build targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2855,6 +2855,20 @@ fn bake_desktop_audio(
         source_path: PathBuf,
     }
 
+    enum BakedAudioOutcome {
+        Baked {
+            index: usize,
+            new_pack_path: String,
+            meta: DesktopPackedAudioMeta,
+            payload: Vec<u8>,
+        },
+        RawFallback {
+            index: usize,
+            pack_path: String,
+            payload: Vec<u8>,
+        },
+    }
+
     let mut jobs = Vec::new();
     for (idx, entry) in assets.iter().enumerate() {
         if entry.kind != "audio" {
@@ -2862,6 +2876,13 @@ fn bake_desktop_audio(
         }
         let source_path = resolve_unity_source_path(project, &entry.unity_path);
         if !source_path.is_file() {
+            if !data_dir.join(&entry.pack_path).is_file() {
+                bail!(
+                    "missing audio source file {} for packed asset {}",
+                    source_path.display(),
+                    entry.unity_path
+                );
+            }
             continue;
         }
         jobs.push(AudioJob {
@@ -2892,7 +2913,7 @@ fn bake_desktop_audio(
     let total_source_bytes = AtomicUsize::new(0);
     let total_packed_bytes = AtomicUsize::new(0);
 
-    let results: Vec<Result<(usize, String, DesktopPackedAudioMeta, Vec<u8>)>> = jobs
+    let results: Vec<Result<BakedAudioOutcome>> = jobs
         .into_par_iter()
         .map(|job| {
             let source_bytes = fs::read(&job.source_path)
@@ -2922,9 +2943,21 @@ fn bake_desktop_audio(
                     .ok()
                     .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
                     .unwrap_or(unbound_yaml::Value::Null);
-                let imported = importer
-                    .import(&job.source_path, &source_bytes, &meta_val)
-                    .with_context(|| format!("importing audio {}", job.unity_path))?;
+                let imported = match importer.import(&job.source_path, &source_bytes, &meta_val) {
+                    Ok(imp) => imp,
+                    Err(err) => {
+                        tracing::warn!(
+                            "desktop audio bake: skipping compression for {} ({err:#}); copying raw source",
+                            job.unity_path
+                        );
+                        total_packed_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
+                        return Ok(BakedAudioOutcome::RawFallback {
+                            index: job.index,
+                            pack_path: job.old_pack_path,
+                            payload: source_bytes,
+                        });
+                    }
+                };
                 let meta = DesktopPackedAudioMeta {
                     frames: imported.frames() as i32,
                     channels: i32::from(imported.channels),
@@ -2962,23 +2995,48 @@ fn bake_desktop_audio(
             } else {
                 format!("{}{}", job.old_pack_path, ext_suffix)
             };
-            Ok((job.index, new_pack_path, meta, payload))
+            Ok(BakedAudioOutcome::Baked {
+                index: job.index,
+                new_pack_path,
+                meta,
+                payload,
+            })
         })
         .collect();
 
     let mut baked = 0usize;
     for res in results {
-        let (idx, new_pack, meta, bytes) =
-            res.context("baking audio asset for desktop standalone pack")?;
-        let new_file = data_dir.join(&new_pack);
-        if let Some(parent) = new_file.parent() {
-            fs::create_dir_all(parent)?;
+        match res.context("baking audio asset for desktop standalone pack")? {
+            BakedAudioOutcome::Baked {
+                index: idx,
+                new_pack_path: new_pack,
+                meta,
+                payload: bytes,
+            } => {
+                let new_file = data_dir.join(&new_pack);
+                if let Some(parent) = new_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&new_file, &bytes)?;
+                assets[idx].pack_path = new_pack;
+                assets[idx].main_file_id = unbound_assets::audio::AUDIO_CLIP_FILE_ID;
+                assets[idx].audio = Some(meta);
+                baked += 1;
+            }
+            BakedAudioOutcome::RawFallback {
+                index: idx,
+                pack_path,
+                payload: bytes,
+            } => {
+                let raw_file = data_dir.join(&pack_path);
+                if let Some(parent) = raw_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&raw_file, &bytes)?;
+                assets[idx].pack_path = pack_path;
+                assets[idx].audio = None;
+            }
         }
-        fs::write(&new_file, &bytes)?;
-        assets[idx].pack_path = new_pack;
-        assets[idx].main_file_id = unbound_assets::audio::AUDIO_CLIP_FILE_ID;
-        assets[idx].audio = Some(meta);
-        baked += 1;
     }
     if baked > 0 {
         let src_mb = total_source_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
@@ -4036,18 +4094,22 @@ struct StripReadyToRunReport {
     #[serde(default)]
     stripped: usize,
     #[serde(default)]
+    failed: usize,
+    #[serde(default)]
     bytes_before: u64,
     #[serde(default)]
     bytes_after: u64,
 }
 
-fn compute_dotnet_app_fingerprint(app_src: &Path, target: DesktopTarget, app_ver: &str) -> String {
-    let mut entries: Vec<(String, u64, u64)> = fs::read_dir(app_src)
-        .into_iter()
-        .flatten()
-        .flatten()
+fn compute_dotnet_app_fingerprint(
+    app_src: &Path,
+    target: DesktopTarget,
+    app_ver: &str,
+) -> Result<String> {
+    let mut entries: Vec<(String, PathBuf)> = fs::read_dir(app_src)
+        .with_context(|| format!("reading .NET runtime directory {}", app_src.display()))?
         .filter_map(|e| {
-            let p = e.path();
+            let p = e.ok()?.path();
             if !p.is_file() {
                 return None;
             }
@@ -4057,30 +4119,27 @@ fn compute_dotnet_app_fingerprint(app_src: &Path, target: DesktopTarget, app_ver
             {
                 return None;
             }
-            let meta = fs::metadata(&p).ok()?;
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            Some((name, meta.len(), mtime))
+            Some((name, p))
         })
         .collect();
-    entries.sort_unstable();
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut h = blake3::Hasher::new();
     h.update(&DESKTOP_DOTNET_IL_CACHE_VERSION.to_le_bytes());
     h.update(target.as_str().as_bytes());
     h.update(b"\0");
     h.update(app_ver.as_bytes());
     h.update(b"\0");
-    for (name, len, mtime) in entries {
+    for (name, path) in entries {
         h.update(name.as_bytes());
         h.update(b"\0");
-        h.update(&len.to_le_bytes());
-        h.update(&mtime.to_le_bytes());
+        let mut f = fs::File::open(&path).with_context(|| format!("hashing {}", path.display()))?;
+        let mut file_hasher = blake3::Hasher::new();
+        let bytes_len = std::io::copy(&mut f, &mut file_hasher)
+            .with_context(|| format!("reading {}", path.display()))?;
+        h.update(&bytes_len.to_le_bytes());
+        h.update(file_hasher.finalize().as_bytes());
     }
-    h.finalize().to_hex()[..24].to_string()
+    Ok(h.finalize().to_hex()[..24].to_string())
 }
 
 fn ensure_cached_il_dotnet_dlls(
@@ -4089,7 +4148,7 @@ fn ensure_cached_il_dotnet_dlls(
     app_ver: &str,
     managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<PathBuf> {
-    let key = compute_dotnet_app_fingerprint(app_src, target, app_ver);
+    let key = compute_dotnet_app_fingerprint(app_src, target, app_ver)?;
     let cache_dir = unbound_project::cache_root()
         .join("desktop-dotnet-il-cache")
         .join(format!(
@@ -4124,8 +4183,12 @@ fn ensure_cached_il_dotnet_dlls(
             }),
         )
         .context("stripping ReadyToRun native images from bundled .NET BCL assemblies")?;
-    fs::write(&sentinel.with_file_name(".ready_tmp"), b"ok").ok();
-    let _ = fs::remove_file(&sentinel.with_file_name(".ready_tmp"));
+    if report.failed > 0 {
+        tracing::warn!(
+            "R2R stripper fell back to verbatim copy for {} bundled .NET BCL assembly(ies)",
+            report.failed
+        );
+    }
     fs::write(tmp_dir.join(".ready"), b"ok")?;
 
     if let Some(parent) = cache_dir.parent() {

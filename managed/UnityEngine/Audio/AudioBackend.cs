@@ -887,19 +887,6 @@ namespace Unbound.Runtime
             return true;
         }
 
-        internal override void PrefetchClipData(ulong handle)
-        {
-            if (handle == 0 || (!Native.IsReady && Native.CallOverride == null)) return;
-            try
-            {
-                _ = Native.Call("audio-prefetch-clip", "{\"handle\":" + handle + "}");
-            }
-            catch
-            {
-                // Non-fatal: CompleteBackgroundLoad will fall back to synchronous LoadClipData.
-            }
-        }
-
         internal override bool UnloadClipData(ulong handle)
         {
             if (IsClipInUse(handle)) return false;

@@ -364,7 +364,7 @@ def package_playback_engine(
     )
     if not binary.exists():
         sys.exit(
-            f'package: {binary} is missing; run `cargo build --release --locked -p unbound-player` first'
+            f'package: {binary} is missing; run `cargo build --profile player-release --locked -p unbound-player` first'
         )
     missing_managed = validate_playback_managed_dir(managed, platform_name)
     if missing_managed:

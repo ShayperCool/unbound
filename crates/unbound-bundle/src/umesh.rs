@@ -265,8 +265,8 @@ fn decompress_v4_chunk(compressed: &[u8], max_bytes: usize, label: &str) -> Resu
             .map_err(|e| anyhow::anyhow!("decompressing .umesh LZ4 {label}: {e}")),
         CHUNK_CODEC_DEFLATE => {
             let mut out = Vec::with_capacity(uncompressed_len);
-            let mut dec =
-                flate2::read::DeflateDecoder::new(body).take((max_bytes as u64).saturating_add(1));
+            let mut dec = flate2::read::DeflateDecoder::new(body)
+                .take((uncompressed_len as u64).saturating_add(1));
             dec.read_to_end(&mut out)
                 .with_context(|| format!("decompressing .umesh Deflate {label}"))?;
             if out.len() != uncompressed_len {
@@ -1001,7 +1001,7 @@ mod tests {
         .unwrap();
 
         let encoded = encode(4300000, b"UYB2_docs", &[payload.clone()]).unwrap();
-        // v4 UMB2 + Deflate should compress significantly vs raw UMB1.
+        // v4 UMB2 + LZ4HC should compress significantly vs raw UMB1.
         assert!(encoded.len() < payload.len());
         let decoded = read_mesh_payload(&encoded, 0).unwrap();
         assert_eq!(

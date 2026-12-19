@@ -11441,6 +11441,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(feature = "runtime-shader-compile")]
     #[test]
     fn shader_passes_and_compute_kernel_threads_preserve_null_backend_and_reset_pipeline() {
         struct MockRenderer;
@@ -11599,6 +11600,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(feature = "runtime-shader-compile")]
     #[test]
     fn refresh_assets_hot_reloads_added_and_modified_shaders_and_invalidates_backend() {
         use std::sync::atomic::{AtomicUsize, Ordering};
