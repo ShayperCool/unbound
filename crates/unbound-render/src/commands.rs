@@ -279,6 +279,13 @@ pub const INSTANCED_BATCH_STILL_MOTION: u8 = 8;
 /// [`op::DRAW`] flag bit: reuse the previous draw's property list in this stream (0 property bytes
 /// follow).
 pub const DRAW_FLAG_REUSE_PROPERTIES: u8 = 32;
+/// [`op::DRAW`] flag bit: register this draw's inline property list in the stream's reusable
+/// property-set table (`prop_sets`) so later draws in the same stream can reference it via
+/// [`DRAW_FLAG_REUSE_PROP_SET`].
+pub const DRAW_FLAG_DEFINE_PROP_SET: u8 = 64;
+/// [`op::DRAW`] flag bit: reuse a previously defined property set from `prop_sets` by its `u32`
+/// index (4 bytes follow instead of an inline property list).
+pub const DRAW_FLAG_REUSE_PROP_SET: u8 = 128;
 
 /// Per-instance payload for a hardware GPU instanced draw batch (`Command::InstancedBatch`).
 ///
@@ -1370,6 +1377,7 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
     let bytes = r.bytes;
     let mut out = CommandBatch::acquire();
     let mut last_draw_props: Option<ArenaRange> = None;
+    let mut prop_sets: Vec<ArenaRange> = Vec::new();
     while r.at < bytes.len() {
         let opcode = r.u8()?;
         if opcode == op::DEFINE_STRING {
@@ -1657,9 +1665,22 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                 let main_texture = r.texture("a draw's main texture")?;
                 let draw_flags = r.u8()?;
                 let clip: [f32; 4] = r.floats()?;
-                let properties = if draw_flags & DRAW_FLAG_REUSE_PROPERTIES != 0 {
+                let reuse_prev = draw_flags & DRAW_FLAG_REUSE_PROPERTIES != 0;
+                let define_set = draw_flags & DRAW_FLAG_DEFINE_PROP_SET != 0;
+                let reuse_set = draw_flags & DRAW_FLAG_REUSE_PROP_SET != 0;
+                if (reuse_prev && (define_set || reuse_set)) || (define_set && reuse_set) {
+                    return Err("Draw has conflicting property-reuse flags".into());
+                }
+                let properties = if reuse_prev {
                     last_draw_props
                         .ok_or("Draw with REUSE_PROPERTIES before any prior draw in this stream")?
+                } else if reuse_set {
+                    let set_id = r.u32()? as usize;
+                    let range = *prop_sets
+                        .get(set_id)
+                        .ok_or("Draw with REUSE_PROP_SET references unknown property set")?;
+                    last_draw_props = Some(range);
+                    range
                 } else {
                     let count = r.u32()? as usize;
                     let prop_start = out.properties.len() as u32;
@@ -1673,6 +1694,9 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                         start: prop_start,
                         len: count as u32,
                     };
+                    if define_set {
+                        prop_sets.push(range);
+                    }
                     last_draw_props = Some(range);
                     range
                 };
@@ -3438,6 +3462,69 @@ mod tests {
         orphan.push(32);
         orphan.extend_from_slice(&[0u8; 16]);
         assert!(parse(&orphan).is_err());
+    }
+
+    #[test]
+    fn decode_draw_define_and_reuse_prop_set_interleaved() {
+        let mut w = Writer::default();
+        let write_draw_header = |buf: &mut Vec<u8>, mesh: u64, flags: u8| {
+            buf.push(op::DRAW);
+            buf.extend_from_slice(&mesh.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&10u64.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 64 + 16 + 8]);
+            buf.push(flags);
+            buf.extend_from_slice(&[0u8; 16]);
+        };
+        let s_a = w.intern(PropName::from("_A"));
+        let s_b = w.intern(PropName::from("_B"));
+        // Draw 0: defines prop set 0 (_A = 1.0)
+        write_draw_header(&mut w.bytes, 1, DRAW_FLAG_DEFINE_PROP_SET);
+        w.bytes.extend_from_slice(&1u32.to_le_bytes());
+        w.bytes.extend_from_slice(&s_a.to_le_bytes());
+        w.bytes.push(kind::FLOAT);
+        w.bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        // Draw 1: defines prop set 1 (_B = 2.0)
+        write_draw_header(&mut w.bytes, 2, DRAW_FLAG_DEFINE_PROP_SET);
+        w.bytes.extend_from_slice(&1u32.to_le_bytes());
+        w.bytes.extend_from_slice(&s_b.to_le_bytes());
+        w.bytes.push(kind::FLOAT);
+        w.bytes.extend_from_slice(&2.0f32.to_le_bytes());
+        // Draw 2: reuses prop set 0 across interleaved Draw 1
+        write_draw_header(&mut w.bytes, 3, DRAW_FLAG_REUSE_PROP_SET);
+        w.bytes.extend_from_slice(&0u32.to_le_bytes());
+        // Draw 3: reuses previous draw (prop set 0)
+        write_draw_header(&mut w.bytes, 4, DRAW_FLAG_REUSE_PROPERTIES);
+
+        let decoded = parse(&w.bytes).expect("decode interleaved prop sets");
+        assert_eq!(decoded.commands().len(), 4);
+        let ranges: Vec<ArenaRange> = decoded
+            .commands()
+            .iter()
+            .map(|c| match c {
+                Command::Draw(d) => d.properties,
+                other => panic!("expected Draw, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ranges[0], ranges[2]);
+        assert_eq!(ranges[0], ranges[3]);
+        assert_ne!(ranges[0], ranges[1]);
+        assert_eq!(decoded.properties(ranges[0]), decoded.properties(ranges[2]));
+
+        // Reject out-of-range prop set ID and conflicting flags.
+        let mut bad_id = Vec::new();
+        write_draw_header(&mut bad_id, 1, DRAW_FLAG_REUSE_PROP_SET);
+        bad_id.extend_from_slice(&0u32.to_le_bytes());
+        assert!(parse(&bad_id).is_err());
+
+        let mut bad_flags = Vec::new();
+        write_draw_header(
+            &mut bad_flags,
+            1,
+            DRAW_FLAG_DEFINE_PROP_SET | DRAW_FLAG_REUSE_PROP_SET,
+        );
+        assert!(parse(&bad_flags).is_err());
     }
 
     #[test]

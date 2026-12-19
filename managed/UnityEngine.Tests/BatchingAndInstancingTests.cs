@@ -124,6 +124,8 @@ namespace UnityEngine.Tests
         {
             internal int Draws;
             internal int ReusePropertyDraws;
+            internal int DefinePropSetDraws;
+            internal int ReusePropSetDraws;
             internal int InstancedBatches;
             internal int TotalInstancedCount;
             internal byte LastInstancedFlags;
@@ -169,8 +171,14 @@ namespace UnityEngine.Tests
                         {
                             s.ReusePropertyDraws++;
                         }
+                        else if ((flags & 128) != 0)
+                        {
+                            s.ReusePropSetDraws++;
+                            pos += 4; // propSetId
+                        }
                         else
                         {
+                            if ((flags & 64) != 0) s.DefinePropSetDraws++;
                             uint n = BitConverter.ToUInt32(buf.Slice(pos, 4));
                             pos += 4;
                             for (uint i = 0; i < n; i++) pos = SkipProperty(buf, pos);
@@ -571,6 +579,34 @@ namespace UnityEngine.Tests
             var poolSummary = ScanStream(GfxStream.Recorded);
             Assert.Equal(2, poolSummary.Draws);
             Assert.Equal(0, poolSummary.ReusePropertyDraws);
+            Assert.Equal(0, poolSummary.ReusePropSetDraws);
+
+            // Interleaved immutable property sets (e.g. multiple BatchRendererGroup batches)
+            // define once and reuse across interleaved draws via DrawFlagReusePropSet, while
+            // InvalidateDrawPropertyReuse safely forces re-definition with a fresh id.
+            var propsA = new Dictionary<int, object>
+            {
+                [Shader.PropertyToID("_BaseColor")] = new Vector4(0.2f, 0.4f, 0.6f, 1f),
+            };
+            var propsB = new Dictionary<int, object>
+            {
+                [Shader.PropertyToID("_BaseColor")] = new Vector4(0.8f, 0.1f, 0.3f, 1f),
+            };
+            GfxStream.Flush();
+            GfxStream.Draw(1, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsA, immutableProperties: true);
+            GfxStream.Draw(2, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsB, immutableProperties: true);
+            GfxStream.Draw(3, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsA, immutableProperties: true);
+            GfxStream.Draw(4, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsA, immutableProperties: true);
+            GfxStream.Draw(5, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsB, immutableProperties: true);
+            GfxStream.InvalidateDrawPropertyReuse();
+            GfxStream.Draw(6, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsA, immutableProperties: true);
+            GfxStream.Draw(7, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsB, immutableProperties: true);
+            GfxStream.Draw(8, 0, 10, 0, Matrix4x4.identity, Color.white, 0, null, propsA, immutableProperties: true);
+            var interleaved = ScanStream(GfxStream.Recorded);
+            Assert.Equal(8, interleaved.Draws);
+            Assert.Equal(4, interleaved.DefinePropSetDraws); // A(0), B(1), post-invalidate A(2), B(3)
+            Assert.Equal(3, interleaved.ReusePropSetDraws);  // draw 3(A), draw 5(B), draw 8(A)
+            Assert.Equal(1, interleaved.ReusePropertyDraws); // draw 4(consecutive A)
         }
 
         [Fact]

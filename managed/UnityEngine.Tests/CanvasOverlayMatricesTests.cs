@@ -300,10 +300,16 @@ namespace UnityEngine.Tests
                         var model = MemoryMarshal.Read<Matrix4x4>(span.Slice(p + 24, 64));
                         byte drawFlags = span[p + 112];
                         bool reuseProps = (drawFlags & DrawFlagReuseProperties) != 0;
+                        bool reusePropSet = (drawFlags & 128) != 0;
                         s_Draws.Add(new DrawRecord(mesh, mat, model, s_Cameras.Count - 1));
                         if (reuseProps)
                         {
                             p += 129;
+                            break;
+                        }
+                        if (reusePropSet)
+                        {
+                            p += 133;
                             break;
                         }
                         if (p + 133 > span.Length) return;

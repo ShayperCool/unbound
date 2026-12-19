@@ -22,6 +22,7 @@ impl UnityRenderer {
         }
         let resuming = self.has_pending_work();
         self.batch.last_prop_summary = None;
+        self.batch.prop_summaries.clear();
         if !resuming {
             self.reset_pending_batch();
         } else {

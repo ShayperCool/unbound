@@ -464,20 +464,20 @@ namespace Unbound.Runtime
         static string s_LastDotsOkPipeline;
         static int s_LastDotsOkLodEpoch = -1;
 
-        internal static void LogMissingDotsPasses(List<string> lightModes, RenderQueueRange queues, Material material, BatchMaterialID materialId, Mesh mesh, BatchMeshID meshId, BatchID batchId)
+        internal static bool LogMissingDotsPasses(List<string> lightModes, RenderQueueRange queues, Material material, BatchMaterialID materialId, Mesh mesh, BatchMeshID meshId, BatchID batchId)
         {
             var shader = material.shader;
-            if (lightModes == null || shader == null) return;
+            if (lightModes == null || shader == null) return true;
             // Only a list that draws the material (its queue in range) uses its passes.
             int queue = material.renderQueue;
-            if (queue < queues.lowerBound || queue > queues.upperBound) return;
+            if (queue < queues.lowerBound || queue > queues.upperBound) return false;
             string pipeline = Shader.globalRenderPipeline;
             int lodEpoch = Shader.s_LodEpoch;
             if (s_InCollect && ReferenceEquals(shader, s_LastDotsOkShader) && ReferenceEquals(lightModes, s_LastDotsOkModes)
                 && ReferenceEquals(pipeline, s_LastDotsOkPipeline) && lodEpoch == s_LastDotsOkLodEpoch)
-                return;
+                return true;
             var info = ShaderPassInfo.Of(shader);
-            if (info == null || !info.Known) return;
+            if (info == null || !info.Known) return false;
             bool anyMissing = false;
             bool allLasting = true;
             for (int i = 0; i < info.Passes.Count; i++)
@@ -503,7 +503,9 @@ namespace Unbound.Runtime
                 s_LastDotsOkModes = lightModes;
                 s_LastDotsOkPipeline = pipeline;
                 s_LastDotsOkLodEpoch = lodEpoch;
+                return true;
             }
+            return false;
         }
 
         /// <summary>Whether the pass named <paramref name="pass"/> of the first SubShader for the
@@ -719,12 +721,16 @@ namespace Unbound.Runtime
             uint lastMeshId = 0;
             Mesh lastMesh = null;
             ulong lastMeshHandle = 0;
+            int lastSubmeshIndex = -1;
+            long lastSubmeshTris = 0;
+            long lastSubmeshVerts = 0;
             uint lastMatId = 0;
             Material lastMat = null;
             int lastMatQueue = 0;
             bool lastMatHasPass = true;
             bool lastMatLodHidden = false;
             bool lastMatPreFiltered = false;
+            bool lastMatDotsOk = false;
             int lowQ = s_ListQueues.lowerBound;
             int highQ = s_ListQueues.upperBound;
             for (long c = range.drawCommandsBegin; c < end; c++)
@@ -756,6 +762,7 @@ namespace Unbound.Runtime
                     lastMesh = mesh;
                     meshHandle = mesh != null ? mesh.Sync() : 0;
                     lastMeshHandle = meshHandle;
+                    lastSubmeshIndex = -1;
                 }
                 Material material;
                 int queue;
@@ -769,6 +776,7 @@ namespace Unbound.Runtime
                     material = group.GetRegisteredMaterial(command.materialID);
                     lastMatId = command.materialID.value;
                     lastMat = material;
+                    lastMatDotsOk = false;
                     if (material != null)
                     {
                         queue = material.renderQueue;
@@ -794,9 +802,16 @@ namespace Unbound.Runtime
                 if ((long)command.visibleOffset + command.visibleCount > d.visibleInstanceCount) continue;
                 if (queue < lowQ || queue > highQ) continue;
                 if (!lastMatHasPass) continue;
-                LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
+                if (!lastMatDotsOk)
+                    lastMatDotsOk = LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
                 if (lastMatLodHidden) continue;
-                var item = Item(output, batch, (int)c, CommandKind.Direct, mesh, meshHandle, command.submeshIndex, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
+                int clampedSubmesh = Math.Min(command.submeshIndex, Math.Max(0, mesh.subMeshCount - 1));
+                if (clampedSubmesh != lastSubmeshIndex)
+                {
+                    lastSubmeshIndex = clampedSubmesh;
+                    Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, clampedSubmesh, 1, out lastSubmeshTris, out lastSubmeshVerts);
+                }
+                var item = Item(output, batch, (int)c, CommandKind.Direct, mesh, meshHandle, clampedSubmesh, lastSubmeshTris, lastSubmeshVerts, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
             }
         }
@@ -853,7 +868,7 @@ namespace Unbound.Runtime
                 if ((long)command.visibleOffset + command.visibleCount > d.visibleInstanceCount) continue;
                 LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, null, default, command.batchID);
                 if (!ProceduralShape(command.topology, command.indexBufferHandle, command.indexOffsetBytes, command.elementCount, false, out var mesh, out _)) continue;
-                var item = Item(output, batch, (int)c, CommandKind.Procedural, mesh, mesh.Sync(), 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
+                var item = Item(output, batch, (int)c, CommandKind.Procedural, mesh, mesh.Sync(), 0, 0, 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
             }
         }
@@ -998,7 +1013,7 @@ namespace Unbound.Runtime
                 if (RefusedWindow(command.visibleInstancesBufferWindowOffset, command.visibleInstancesBufferWindowSizeBytes)) continue;
                 if (!PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out _)) continue;
                 if (!ProceduralShape(command.topology, command.indexBufferHandle, 0, 0, true, out var mesh, out _)) continue;
-                var item = Item(output, batch, (int)c, CommandKind.ProceduralIndirect, mesh, mesh.Sync(), 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex,
+                var item = Item(output, batch, (int)c, CommandKind.ProceduralIndirect, mesh, mesh.Sync(), 0, 0, 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex,
                     batch.WithVisibility(command.visibleInstancesBufferHandle), filter, main, ref sequence);
                 item.Distance = IndirectDistance(camera, ref d, command.flags, command.sortingPosition);
                 into.Add(item);
@@ -1031,6 +1046,7 @@ namespace Unbound.Runtime
             bool lastMatHasPass = true;
             bool lastMatLodHidden = false;
             bool lastMatPreFiltered = false;
+            bool lastMatDotsOk = false;
             uint lastVisBuf = 0;
             Dictionary<int, object> lastVisProps = null;
             int lowQ = s_ListQueues.lowerBound;
@@ -1078,6 +1094,7 @@ namespace Unbound.Runtime
                     material = group.GetRegisteredMaterial(command.materialID);
                     lastMatId = command.materialID.value;
                     lastMat = material;
+                    lastMatDotsOk = false;
                     if (material != null)
                     {
                         queue = material.renderQueue;
@@ -1096,8 +1113,8 @@ namespace Unbound.Runtime
                 if (batch == null || mesh == null || material == null) continue;
                 // A shadow split's list (splitBit set) draws the commands visible in the split.
                 if (splitBit != 0 && (command.splitVisibilityMask & splitBit) == 0) continue;
-                if (lastMatHasPass)
-                    LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
+                if (lastMatHasPass && !lastMatDotsOk)
+                    lastMatDotsOk = LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
                 if (IndirectTopology(command.topology) is null)
                 {
                     WarnOnce(UnsupportedIndirectTopology);
@@ -1120,7 +1137,7 @@ namespace Unbound.Runtime
                 }
                 // The arguments give the indices (the first one and the count): the mesh's whole
                 // index buffer is read.
-                var item = Item(output, batch, (int)c, CommandKind.Indirect, mesh, meshHandle, 0, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex,
+                var item = Item(output, batch, (int)c, CommandKind.Indirect, mesh, meshHandle, 0, 0, 0, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex,
                     props, filter, main, ref sequence);
                 item.Distance = IndirectDistance(camera, ref d, command.flags, command.sortingPosition);
                 into.Add(item);
@@ -1167,7 +1184,7 @@ namespace Unbound.Runtime
         /// <summary>A command's draw item: its mesh (a procedural command's stand-in), submesh and
         /// material at the default sorting layer, its batch's properties and its header, whose
         /// mesh bounds are <paramref name="bounds"/> (a procedural command's: none).</summary>
-        static FrameBuilder.DrawItem Item(Output output, BatchRendererGroup.Batch batch, int command, CommandKind kind, Mesh mesh, ulong meshHandle, int submesh, in Bounds bounds, Material material, int queue, bool preFiltered, BatchDrawCommandFlags commandFlags,
+        static FrameBuilder.DrawItem Item(Output output, BatchRendererGroup.Batch batch, int command, CommandKind kind, Mesh mesh, ulong meshHandle, int clampedSubmesh, long tris, long verts, in Bounds bounds, Material material, int queue, bool preFiltered, BatchDrawCommandFlags commandFlags,
             ushort lightmapIndex, Dictionary<int, object> properties, in BatchFilterSettings filter, Light main, ref long sequence)
         {
             uint motion = filter.motionMode switch
@@ -1198,10 +1215,6 @@ namespace Unbound.Runtime
                 Extent = bounds.extents,
             };
             var group = output.Group;
-            int clampedSubmesh = Math.Min(submesh, Math.Max(0, mesh.subMeshCount - 1));
-            long tris = 0, verts = 0;
-            if (kind == CommandKind.Direct)
-                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, clampedSubmesh, 1, out tris, out verts);
             return new FrameBuilder.DrawItem
             {
                 Mesh = meshHandle,

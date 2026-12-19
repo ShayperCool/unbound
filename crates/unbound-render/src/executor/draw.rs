@@ -930,6 +930,33 @@ impl UnityRenderer {
         })
     }
 
+    #[inline]
+    fn draw_property_summary(
+        &mut self,
+        props_range: Option<(u32, u32)>,
+        overrides: &[(PropName, owned::PropertyValue)],
+    ) -> DrawPropertySummary {
+        if overrides.is_empty() {
+            return DrawPropertySummary::default();
+        }
+        if let Some(prop_key) = props_range {
+            if let Some((k, summary)) = self.batch.last_prop_summary
+                && k == prop_key
+            {
+                return summary;
+            }
+            if let Some(&summary) = self.batch.prop_summaries.get(&prop_key) {
+                self.batch.last_prop_summary = Some((prop_key, summary));
+                return summary;
+            }
+            let summary = scan_draw_properties(overrides);
+            self.batch.last_prop_summary = Some((prop_key, summary));
+            self.batch.prop_summaries.insert(prop_key, summary);
+            return summary;
+        }
+        scan_draw_properties(overrides)
+    }
+
     /// Direct SRP cache-hit planner for simple, DOTS (including indirect GPU-culled), and
     /// GPU-instanced draws (no custom index buffer, mesh-instance replay, or UAVs). Borrows
     /// `&Target` without cloning `Arc<Target>` (on open passes) or touching `planned_scratch`.
@@ -962,17 +989,7 @@ impl UnityRenderer {
             return SimpleSrpResult::Skip;
         }
         let prop_key = (draw.properties.start, draw.properties.len);
-        let prop_summary = if let Some((k, summary)) = self.batch.last_prop_summary
-            && k == prop_key
-        {
-            summary
-        } else {
-            let summary = scan_draw_properties(overrides);
-            if prop_key.1 > 0 {
-                self.batch.last_prop_summary = Some((prop_key, summary));
-            }
-            summary
-        };
+        let prop_summary = self.draw_property_summary(Some(prop_key), overrides);
         let draw_instancing_mode = if dots.is_some() {
             InstancingMode::Dots
         } else if instanced_batch.is_some() {
@@ -1154,18 +1171,7 @@ impl UnityRenderer {
         };
         let top_down = self.gpu.conventions.top_down(target.screen_like);
         // Single scan of the draw's per-draw properties.
-        let prop_key = (draw.properties.start, draw.properties.len);
-        let prop_summary = if let Some((k, summary)) = self.batch.last_prop_summary
-            && k == prop_key
-        {
-            summary
-        } else {
-            let summary = scan_draw_properties(overrides);
-            if prop_key.1 > 0 {
-                self.batch.last_prop_summary = Some((prop_key, summary));
-            }
-            summary
-        };
+        let prop_summary = self.draw_property_summary(props_range, overrides);
         let no_uav = self.shader_state.uav_textures == [0; 8];
         let draw_instancing_mode = if dots.is_some() {
             InstancingMode::Dots

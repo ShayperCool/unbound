@@ -46,6 +46,33 @@ impl UnityRenderer {
         }
     }
 
+    /// Returns `true` when `op` is a render pass with no draws, no clears, no resolves, no
+    /// deferred mip generation, and no side-effect copies — a pure GPU no-op that can be dropped.
+    pub(super) fn is_noop_empty_pass(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::Pass(p)
+                if p.items.is_empty()
+                    && p.args.is_empty()
+                    && p.windows.is_empty()
+                    && p.seed.is_none()
+                    && p.native_depth.is_none()
+                    && matches!(p.color_load, wgpu::LoadOp::Load)
+                    && p.extra_color_loads
+                        .iter()
+                        .all(|l| matches!(l, wgpu::LoadOp::Load))
+                    && p.depth_clear.is_none()
+                    && p.target.resolve.is_none()
+                    && !p.target.auto_mips
+                    && p.target.native_packed == wgpu::MetalPackedFormat::None
+                    && p.target.extra.iter().all(|e| {
+                        e.resolve.is_none()
+                            && !e.auto_mips
+                            && e.native_packed == wgpu::MetalPackedFormat::None
+                    })
+        )
+    }
+
     /// Folds consecutive empty clear-only render passes into the immediately following draw pass
     /// when that pass binds the same color/depth attachments (avoiding standalone clear-store +
     /// reload DRAM round-trips on tile-based GPUs, including multi-RT G-buffer clear runs).
@@ -231,6 +258,9 @@ impl UnityRenderer {
             }
             self.recycle_passes_scratch(passes);
             return false;
+        }
+        if !self.frame.frame_debug_active {
+            passes.retain(|op| !Self::is_noop_empty_pass(op));
         }
         Self::coalesce_empty_clear_passes(&mut passes);
         let device = self.gpu.device.clone();
@@ -1107,6 +1137,11 @@ impl UnityRenderer {
             let mut current_viewport = None;
             let mut current_srp_bundle: Option<*const SrpBindBundle> = None;
             let mut current_pipeline: Option<&wgpu::RenderPipeline> = None;
+            let mut current_group0: Option<(
+                &wgpu::BindGroup,
+                [u32; compiled::MAX_UNIFORM_BINDINGS + 1],
+                usize,
+            )> = None;
             let mut current_group1: Option<&wgpu::BindGroup> = None;
             let mut current_group2: Option<&wgpu::BindGroup> = None;
             let mut current_group3: Option<&wgpu::BindGroup> = None;
@@ -1170,6 +1205,7 @@ impl UnityRenderer {
                         }
                         rp.set_bind_group(0, draw_bg.as_ref().unwrap(), &[*offset]);
                         current_srp_bundle = None;
+                        current_group0 = None;
                         current_group1 = None;
                         current_group2 = None;
                         current_group3 = None;
@@ -1207,16 +1243,35 @@ impl UnityRenderer {
                                 DrawBindings::Srp(bundle)
                                     if current_srp_bundle == Some(Arc::as_ptr(bundle)) =>
                                 {
-                                    rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                    let same_g0 =
+                                        current_group0.as_ref().is_some_and(|(bg, po, pc)| {
+                                            *bg == uniform_group
+                                                && *pc == count
+                                                && po[..count] == offsets[..count]
+                                        });
+                                    if !same_g0 {
+                                        rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                        current_group0 = Some((uniform_group, offsets, count));
+                                    }
                                 }
                                 DrawBindings::Srp(bundle) => {
                                     if current_pipeline != Some(&bundle.pipeline) {
                                         rp.set_pipeline(&bundle.pipeline);
                                         current_pipeline = Some(&bundle.pipeline);
+                                        current_group0 = None;
                                         self.frame.frame_stats.set_pass_calls =
                                             self.frame.frame_stats.set_pass_calls.saturating_add(1);
                                     }
-                                    rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                    let same_g0 =
+                                        current_group0.as_ref().is_some_and(|(bg, po, pc)| {
+                                            *bg == uniform_group
+                                                && *pc == count
+                                                && po[..count] == offsets[..count]
+                                        });
+                                    if !same_g0 {
+                                        rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                        current_group0 = Some((uniform_group, offsets, count));
+                                    }
                                     if current_group1 != Some(&bundle.material) {
                                         rp.set_bind_group(1, &bundle.material, &[]);
                                         current_group1 = Some(&bundle.material);
@@ -1245,10 +1300,20 @@ impl UnityRenderer {
                                     if current_pipeline != Some(pipeline) {
                                         rp.set_pipeline(pipeline);
                                         current_pipeline = Some(pipeline);
+                                        current_group0 = None;
                                         self.frame.frame_stats.set_pass_calls =
                                             self.frame.frame_stats.set_pass_calls.saturating_add(1);
                                     }
-                                    rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                    let same_g0 =
+                                        current_group0.as_ref().is_some_and(|(bg, po, pc)| {
+                                            *bg == uniform_group
+                                                && *pc == count
+                                                && po[..count] == offsets[..count]
+                                        });
+                                    if !same_g0 {
+                                        rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                        current_group0 = Some((uniform_group, offsets, count));
+                                    }
                                     if current_group1 != Some(material) {
                                         rp.set_bind_group(1, material, &[]);
                                         current_group1 = Some(material);

@@ -3347,6 +3347,15 @@ fn block_layout(modules: &[&Module], read_uniforms: Option<&HashSet<String>>) ->
 /// avoid being merged with per-draw uniforms and can be shared across draws without copying.
 const STANDALONE_CBUFFER_BYTES: u32 = 16384;
 
+/// Whether a cbuffer should occupy its own uniform binding when within [`MAX_SPLIT_BINDINGS`]:
+/// large constant buffers (`>= STANDALONE_CBUFFER_BYTES`) and the per-draw DOTS visibility array
+/// (`UnityInstancingDOTS_InstanceVisibility`, 4 KB on Unity 6000.0) so DOTS draws can allocate
+/// only their active visibility prefix while caching `UnityPerDraw`/`UnityPerMaterial`/metadata.
+fn is_standalone_block(name: &str, span: u32) -> bool {
+    span >= STANDALONE_CBUFFER_BYTES
+        || crate::scopes::canonical_cbuffer_name(name) == "UnityInstancingDOTS_InstanceVisibility"
+}
+
 /// Minimum combined size of shared (non-per-draw) cbuffers before separating them from per-draw
 /// cbuffers into their own uniform binding so the renderer can cache and reuse them across draws.
 const SHARED_SPLIT_MIN_BYTES: u32 = 1024;
@@ -3441,7 +3450,7 @@ fn binding_layout(blocks: Vec<(String, u32, bool)>) -> BlockLayout {
     let mut shared = Vec::new();
     let mut large = Vec::new();
     for (name, span, is_draw) in &blocks {
-        if *span >= STANDALONE_CBUFFER_BYTES {
+        if is_standalone_block(name, *span) {
             large.push((name.clone(), *span));
         } else if *is_draw {
             per_draw.push((name.clone(), *span));
@@ -3505,7 +3514,7 @@ fn binding_layout(blocks: Vec<(String, u32, bool)>) -> BlockLayout {
     } else {
         let small: Vec<(String, u32)> = blocks
             .iter()
-            .filter(|(_, span, _)| *span < STANDALONE_CBUFFER_BYTES)
+            .filter(|(n, span, _)| !is_standalone_block(n, *span))
             .map(|(n, s, _)| (n.clone(), *s))
             .collect();
         let small_bins = sequential_binding_count(&small);
@@ -3528,15 +3537,49 @@ fn binding_layout(blocks: Vec<(String, u32, bool)>) -> BlockLayout {
                 &mut size,
             );
         } else {
-            let flat: Vec<(String, u32)> = blocks.into_iter().map(|(n, s, _)| (n, s)).collect();
-            pack_sequential(
-                &flat,
-                &mut bases,
-                &mut spans,
-                &mut binding_of,
-                &mut bindings,
-                &mut size,
-            );
+            let mut dots_vis = Vec::new();
+            let mut rest = Vec::new();
+            for (n, s, _) in &blocks {
+                if crate::scopes::canonical_cbuffer_name(n)
+                    == "UnityInstancingDOTS_InstanceVisibility"
+                {
+                    dots_vis.push((n.clone(), *s));
+                } else {
+                    rest.push((n.clone(), *s));
+                }
+            }
+            let rest_bins = sequential_binding_count(&rest);
+            if !dots_vis.is_empty()
+                && !rest.is_empty()
+                && rest_bins + dots_vis.len() <= MAX_SPLIT_BINDINGS
+            {
+                pack_sequential(
+                    &rest,
+                    &mut bases,
+                    &mut spans,
+                    &mut binding_of,
+                    &mut bindings,
+                    &mut size,
+                );
+                pack_large(
+                    dots_vis,
+                    &mut bases,
+                    &mut spans,
+                    &mut binding_of,
+                    &mut bindings,
+                    &mut size,
+                );
+            } else {
+                let flat: Vec<(String, u32)> = blocks.into_iter().map(|(n, s, _)| (n, s)).collect();
+                pack_sequential(
+                    &flat,
+                    &mut bases,
+                    &mut spans,
+                    &mut binding_of,
+                    &mut bindings,
+                    &mut size,
+                );
+            }
         }
     }
 

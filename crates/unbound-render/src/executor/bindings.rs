@@ -276,7 +276,7 @@ impl MaterialTexturePlan {
 
 /// Summary extracted from a single scan of a draw's per-draw `properties` (`MaterialPropertyBlock`,
 /// per-renderer overrides, or mesh-instancing limits).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct DrawPropertySummary {
     /// `Some(handle)` when `_MainTex` appeared in `properties` (last wins; `Some(0)` if the last
     /// entry was a non-texture or handle 0), `None` if `_MainTex` did not appear.

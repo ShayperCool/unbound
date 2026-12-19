@@ -841,9 +841,13 @@ struct DrawBatchAndStagingState {
     precompile_keywords: Vec<PropName>,
     /// Reusable override scratch buffer for GPU instanced fallback replay with per-instance props.
     instanced_fallback_overrides: Vec<(PropName, owned::PropertyValue)>,
-    /// Per-batch 1-entry cache of `scan_draw_properties` keyed by `draw.properties` arena range
-    /// `(start, len)`, invalidated at the start of each `execute()` call.
+    /// Per-batch 1-entry fast cache of `scan_draw_properties` keyed by `draw.properties` arena
+    /// range `(start, len)`, invalidated at the start of each `execute()` call.
     last_prop_summary: Option<((u32, u32), DrawPropertySummary)>,
+    /// Per-batch map of `scan_draw_properties` keyed by `draw.properties` arena range `(start, len)`
+    /// so interleaved draws reusing immutable property sets (`DRAW_FLAG_REUSE_PROP_SET`) avoid
+    /// rescanning their property slices.
+    prop_summaries: HashMap<(u32, u32), DrawPropertySummary>,
     /// Monotonic counter bumped on each `reset_pending_batch` for once-per-batch texture marking.
     batch_id: u64,
     draw_buffer: Option<wgpu::Buffer>,

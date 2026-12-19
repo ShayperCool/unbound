@@ -203,7 +203,11 @@ namespace UnityEngine.Tests
                     pos += 24 + 64 + 16 + 8;
                     byte flags = buf[pos++];
                     pos += 16; // clip
-                    if ((flags & 32) == 0)
+                    if ((flags & 128) != 0)
+                    {
+                        pos += 4;
+                    }
+                    else if ((flags & 32) == 0)
                     {
                         uint n = BitConverter.ToUInt32(buf.Slice(pos, 4));
                         pos += 4;

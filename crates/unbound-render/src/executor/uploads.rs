@@ -503,6 +503,7 @@ impl UnityRenderer {
                 precompile_keywords: Vec::new(),
                 instanced_fallback_overrides: Vec::new(),
                 last_prop_summary: None,
+                prop_summaries: HashMap::default(),
                 batch_id: 1,
                 draw_buffer: None,
                 draw_buffer_gen: 0,

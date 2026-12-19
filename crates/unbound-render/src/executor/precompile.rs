@@ -59,6 +59,24 @@ impl ScanTarget {
             packed_formats: t.packed_formats(),
         }
     }
+
+    #[inline]
+    fn format_key(&self) -> TargetFormatKey {
+        let mut alpha_one_mask = u8::from(self.alpha_one);
+        for (i, &a) in self.extra_alpha_one.iter().enumerate() {
+            if a {
+                alpha_one_mask |= 1u8 << (i + 1);
+            }
+        }
+        TargetFormatKey {
+            format: self.format,
+            depth: self.depth_format,
+            samples: self.samples,
+            extra: self.extra_formats,
+            packed: self.packed_formats,
+            alpha_one_mask,
+        }
+    }
 }
 
 #[cfg(feature = "runtime-shader-compile")]
@@ -672,6 +690,70 @@ impl UnityRenderer {
                         continue;
                     }
 
+                    let mode = if dots_flip.is_some() {
+                        InstancingMode::Dots
+                    } else if has_instanced_batch {
+                        InstancingMode::GpuBatch
+                    } else if has_mesh_instance {
+                        InstancingMode::MeshReplay
+                    } else {
+                        let overrides = batch.properties(draw.properties);
+                        if overrides
+                            .iter()
+                            .any(|&(name, _)| name == mesh_batch_limits_prop())
+                        {
+                            InstancingMode::MeshReplay
+                        } else {
+                            InstancingMode::None
+                        }
+                    };
+                    let linear = scan.color_space == 1;
+                    let multisampled = target.samples > 1;
+                    let no_uav = scan.uav_textures == [0; 8];
+                    let topology = shape.topology.unwrap_or(sub_topology);
+                    let top_down = self.gpu.conventions.top_down(target.screen_like);
+                    let mirrored = !draw.raw_winding && determinant3(&draw.model) < 0.0;
+                    let flip = dots_flip.unwrap_or(false);
+                    let winding_turned = ((mirrored != draw.flip_winding) != top_down) != flip;
+
+                    // Steady-state warm-frame fast path: a matching per-material SRP cache slot
+                    // guarantees that the single pass's variant and render pipeline are already
+                    // compiled and cached, avoiding pass-index resolution and pipeline-key hashing.
+                    if no_uav
+                        && let Some(kw_id) = scan.kw_set_id
+                        && (draw.pass != -3 || scan.pass_tags_id.is_some())
+                    {
+                        let state_flags = pack_state_flags(
+                            scan.overlay,
+                            scan.invert_culling,
+                            scan.wireframe,
+                            scan.point_mode,
+                        );
+                        let depth_bias_bits = scan.depth_bias.map(f32::to_bits);
+                        let target_format_key = target.format_key();
+                        let srp_warm = material.srp_cache.iter().any(|slot| {
+                            let Some(cached) = slot.as_deref() else {
+                                return false;
+                            };
+                            cached.pass == draw.pass
+                                && (draw.pass != -3
+                                    || Some(cached.pass_tags_id) == scan.pass_tags_id)
+                                && cached.keyword_set == kw_id
+                                && cached.instancing_mode == mode
+                                && cached.color_space == scan.color_space
+                                && cached.state_flags == state_flags
+                                && cached.depth_bias == depth_bias_bits
+                                && cached.state_override == scan.state_override
+                                && cached.target_format_key == target_format_key
+                                && cached.topology == topology
+                                && cached.index16 == shape.index16
+                                && cached.winding_flip == winding_turned
+                        });
+                        if srp_warm {
+                            continue;
+                        }
+                    }
+
                     let resolved = &material.resolved;
                     let forward = resolved.passes.len();
                     let (explicit_all, explicit_source) = match &resolved.explicit_all {
@@ -731,28 +813,6 @@ impl UnityRenderer {
                     if pass_indices.is_empty() {
                         continue;
                     }
-
-                    let overrides = batch.properties(draw.properties);
-                    let batch_limits_prop = mesh_batch_limits_prop();
-                    let has_mesh_batch_limits =
-                        overrides.iter().any(|&(name, _)| name == batch_limits_prop);
-                    let mode = if dots_flip.is_some() {
-                        InstancingMode::Dots
-                    } else if has_instanced_batch {
-                        InstancingMode::GpuBatch
-                    } else if has_mesh_instance || has_mesh_batch_limits {
-                        InstancingMode::MeshReplay
-                    } else {
-                        InstancingMode::None
-                    };
-                    let linear = scan.color_space == 1;
-                    let multisampled = target.samples > 1;
-                    let no_uav = scan.uav_textures == [0; 8];
-                    let topology = shape.topology.unwrap_or(sub_topology);
-                    let top_down = self.gpu.conventions.top_down(target.screen_like);
-                    let mirrored = !draw.raw_winding && determinant3(&draw.model) < 0.0;
-                    let flip = dots_flip.unwrap_or(false);
-                    let winding_turned = ((mirrored != draw.flip_winding) != top_down) != flip;
 
                     for &(raw_index, source) in &pass_indices {
                         let (pass_index, pass) = match source {

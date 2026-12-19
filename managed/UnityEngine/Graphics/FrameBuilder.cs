@@ -7282,7 +7282,7 @@ namespace Unbound.Runtime
                     bool mirrored = (scratch != null && (it.Dots.HasValue || (it.StaticBatchIndexCount > 0 && it.Renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null)))
                         ? false : IsMirrored(in it.Model);
                     uint stateBits = (mirrored ? 1u : 0u) | modeBit | ((uint)(ushort)(lm + 1) << 2);
-                    int matId = it.Material != null ? it.Material.GetInstanceID() : 0;
+                    int matId = it.Material != null ? it.Material.m_InstanceID : 0;
                     stateMat = ((ulong)stateBits << 32) | ((uint)matId ^ 0x80000000u);
                     meshHandle = it.Mesh;
                     submeshOrStart = it.StaticBatchIndexCount > 0 ? it.StaticBatchIndexStart : (uint)it.Submesh;

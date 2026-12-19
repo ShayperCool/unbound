@@ -285,6 +285,46 @@ fn large_cbuffers_get_aligned_standalone_bindings_within_budget() {
         ("L5", 16384),
     ]);
     assert!(many.bindings.len() <= 3, "{:?}", many.bindings);
+
+    // The 4 KB DOTS visibility array (`UnityInstancingDOTS_InstanceVisibility`) is isolated into
+    // its own standalone uniform binding even below STANDALONE_CBUFFER_BYTES so DOTS draws can
+    // allocate compact visibility slices while caching UnityPerDraw/UnityPerMaterial/metadata.
+    let dots = binding_layout(vec![
+        ("UnityPerDraw".into(), 720, true),
+        ("UnityPerMaterial".into(), 256, true),
+        ("UnityDOTSInstancing_Props".into(), 64, true),
+        ("UnityInstancingDOTS_InstanceVisibility".into(), 4096, true),
+        ("$Global".into(), 1536, false),
+        ("urp_ZBinBuffer".into(), 16384, false),
+        ("urp_TileBuffer".into(), 65536, false),
+    ]);
+    let vis_b = dots
+        .binding("UnityInstancingDOTS_InstanceVisibility")
+        .expect("dots vis binding");
+    assert_eq!(dots.bindings[vis_b].size, 4096);
+    assert_ne!(dots.binding("UnityPerDraw"), Some(vis_b));
+    assert_ne!(dots.binding("UnityDOTSInstancing_Props"), Some(vis_b));
+    assert_ne!(dots.binding("$Global"), Some(vis_b));
+    assert_eq!(dots.bindings.len(), 5);
+
+    // Even when large non-DOTS buffers would exceed MAX_SPLIT_BINDINGS, DOTS visibility stays
+    // isolated so per-draw DOTS metadata remains cacheable.
+    let dots_many = binding_layout(vec![
+        ("UnityPerDraw".into(), 720, true),
+        ("UnityInstancingDOTS_InstanceVisibility".into(), 4096, true),
+        ("L0".into(), 16384, false),
+        ("L1".into(), 16384, false),
+        ("L2".into(), 16384, false),
+        ("L3".into(), 16384, false),
+        ("L4".into(), 16384, false),
+        ("L5".into(), 16384, false),
+    ]);
+    let vis_many_b = dots_many
+        .binding("UnityInstancingDOTS_InstanceVisibility")
+        .expect("dots vis binding");
+    assert_eq!(dots_many.bindings[vis_many_b].size, 4096);
+    assert_ne!(dots_many.binding("UnityPerDraw"), Some(vis_many_b));
+    assert!(dots_many.bindings.len() <= MAX_SPLIT_BINDINGS);
 }
 
 /// A cbuffer larger than a binding holds is a binding of its own, which the renderer then

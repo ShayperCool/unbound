@@ -72,6 +72,8 @@ namespace Unbound.Runtime
         internal const byte InstancedBatchHasTerrainPatchData = 4;
         internal const byte InstancedBatchStillMotion = 8;
         const byte DrawFlagReuseProperties = 32;
+        const byte DrawFlagDefinePropSet = 64;
+        const byte DrawFlagReusePropSet = 128;
         internal const int MaxGpuInstancesPerBatch = 64;
 
         /// <summary><see cref="DrawShape"/>'s topology byte for the drawn submesh's own.</summary>
@@ -208,6 +210,8 @@ namespace Unbound.Runtime
             s_InternWatermark = s_Length;
             if (s_OverflowStrings.Count > 0) s_OverflowStrings.Clear();
             s_LastDrawProps = null;
+            if (s_EmittedPropSets.Count > 0) s_EmittedPropSets.Clear();
+            s_NextPropSetId = 0;
             s_StreamEpoch++;
             if (s_StreamEpoch == 0)
             {
@@ -551,6 +555,8 @@ namespace Unbound.Runtime
             s_PendingPlugin = false;
             s_PendingEndFrames = 0;
             s_LastDrawProps = null;
+            if (s_EmittedPropSets.Count > 0) s_EmittedPropSets.Clear();
+            s_NextPropSetId = 0;
             if (s_Buffer.Length > BufferTrimThreshold)
             {
                 if (flushed <= BufferTrimTarget)
@@ -589,6 +595,9 @@ namespace Unbound.Runtime
 
         static Dictionary<int, object> s_LastDrawProps;
         static int s_LastDrawPropsCount;
+        static readonly Dictionary<Dictionary<int, object>, (uint Id, int Count)> s_EmittedPropSets =
+            new Dictionary<Dictionary<int, object>, (uint Id, int Count)>(ReferenceEqualityComparer.Instance);
+        static uint s_NextPropSetId;
 
         static void Reserve(int bytes)
         {
@@ -857,23 +866,29 @@ namespace Unbound.Runtime
         /// offset (else 0), with no visible instances.</summary>
         internal static void DotsDraw(in Unbound.Runtime.BatchCulling.Header header, uint windowOffset, uint windowSize, uint indirect, int* visible, int count)
         {
-            U8(DotsDrawOp);
-            U32(header.RenderingLayer);
-            U32(header.Flags);
-            F32(header.Center.x);
-            F32(header.Center.y);
-            F32(header.Center.z);
-            F32(header.Extent.x);
-            F32(header.Extent.y);
-            F32(header.Extent.z);
-            U32(windowOffset);
-            U32(windowSize);
-            U32(indirect);
-            U32((uint)count);
-            if (count == 0) return;
-            Reserve(count * 4);
-            new ReadOnlySpan<byte>(visible, count * 4).CopyTo(new Span<byte>(s_Buffer, s_Length, count * 4));
-            s_Length += count * 4;
+            int payloadBytes = count * 4;
+            int totalBytes = 49 + payloadBytes;
+            Reserve(totalBytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+            {
+                dst[0] = DotsDrawOp;
+                Unsafe.WriteUnaligned(dst + 1, header.RenderingLayer);
+                Unsafe.WriteUnaligned(dst + 5, header.Flags);
+                Unsafe.WriteUnaligned(dst + 9, header.Center.x);
+                Unsafe.WriteUnaligned(dst + 13, header.Center.y);
+                Unsafe.WriteUnaligned(dst + 17, header.Center.z);
+                Unsafe.WriteUnaligned(dst + 21, header.Extent.x);
+                Unsafe.WriteUnaligned(dst + 25, header.Extent.y);
+                Unsafe.WriteUnaligned(dst + 29, header.Extent.z);
+                Unsafe.WriteUnaligned(dst + 33, windowOffset);
+                Unsafe.WriteUnaligned(dst + 37, windowSize);
+                Unsafe.WriteUnaligned(dst + 41, indirect);
+                Unsafe.WriteUnaligned(dst + 45, (uint)count);
+                if (payloadBytes > 0)
+                    Buffer.MemoryCopy(visible, dst + 49, payloadBytes, payloadBytes);
+            }
+            s_Length = pos + totalBytes;
         }
 
         /// <summary>How the next draw reads its indices: as <paramref name="topology"/> (Triangles,
@@ -882,10 +897,16 @@ namespace Unbound.Runtime
         /// first <paramref name="count"/> of its submesh's indices (0: all of them).</summary>
         internal static void DrawShape(MeshTopology? topology, int baseVertex, uint count = 0)
         {
-            U8(DrawShapeOp);
-            U8(topology is MeshTopology t ? (byte)t : DrawShapeMeshTopology);
-            I32(baseVertex);
-            U32(count);
+            Reserve(10);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+            {
+                dst[0] = DrawShapeOp;
+                dst[1] = topology is MeshTopology t ? (byte)t : DrawShapeMeshTopology;
+                Unsafe.WriteUnaligned(dst + 2, baseVertex);
+                Unsafe.WriteUnaligned(dst + 6, count);
+            }
+            s_Length = pos + 10;
         }
 
         /// <summary>Precedes a <see cref="Draw"/> to turn it into a hardware GPU instanced draw of
@@ -1042,17 +1063,26 @@ namespace Unbound.Runtime
         {
             if (setup.MeshInstance is uint index) MeshInstance(index, setup.MeshInstanceCount, setup.MeshInstanceCall);
             s_PendingCommand = setup.Command ?? -1;
-            U8(DrawSetupOp);
-            U32(setup.Instances);
-            U64(setup.Args);
-            U32(setup.Offset);
-            U8(setup.Indexed ? (byte)1 : (byte)0);
-            if (setup.Indices == 0) return;
-            U8(DrawIndicesOp);
-            U64(setup.Indices);
-            U8(setup.IndexSize == DrawIndex32Size ? DrawIndex32Size : DrawIndexSize);
-            U32(setup.FirstIndex);
-            U32(setup.IndexCount);
+            int totalBytes = setup.Indices == 0 ? 18 : 36;
+            Reserve(totalBytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+            {
+                dst[0] = DrawSetupOp;
+                Unsafe.WriteUnaligned(dst + 1, setup.Instances);
+                Unsafe.WriteUnaligned(dst + 5, setup.Args);
+                Unsafe.WriteUnaligned(dst + 13, setup.Offset);
+                dst[17] = setup.Indexed ? (byte)1 : (byte)0;
+                if (setup.Indices != 0)
+                {
+                    dst[18] = DrawIndicesOp;
+                    Unsafe.WriteUnaligned(dst + 19, setup.Indices);
+                    dst[27] = setup.IndexSize == DrawIndex32Size ? DrawIndex32Size : DrawIndexSize;
+                    Unsafe.WriteUnaligned(dst + 28, setup.FirstIndex);
+                    Unsafe.WriteUnaligned(dst + 32, setup.IndexCount);
+                }
+            }
+            s_Length = pos + totalBytes;
         }
 
         internal static void Clear(byte flags, Color color, float depth = 1f, uint stencil = 0)
@@ -1617,21 +1647,40 @@ namespace Unbound.Runtime
         /// draws the passes the built-in forward renderer draws, <see cref="AllPasses"/> every pass,
         /// else that pass of the shader. <paramref name="properties"/> override the material's for
         /// this draw (a MaterialPropertyBlock's values).</summary>
-        internal static void InvalidateDrawPropertyReuse() => s_LastDrawProps = null;
+        internal static void InvalidateDrawPropertyReuse()
+        {
+            s_LastDrawProps = null;
+            // Clear the dictionary-to-id cache without resetting s_NextPropSetId so any subsequent
+            // DrawFlagDefinePropSet receives the next sequential id matching Rust's prop_sets table.
+            if (s_EmittedPropSets.Count > 0) s_EmittedPropSets.Clear();
+        }
 
         internal static void Draw(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model, Color color,
             ulong mainTexture = 0, Rect? clip = null, Dictionary<int, object> properties = null, bool rawWinding = false, bool flipWinding = false,
             DrawTint tint = DrawTint.None, bool immutableProperties = false,
             DrawPropertyBuffer typedProperties = null, DrawPropertyBuffer extraProperties = null)
         {
+            EnsureStreamSync();
             if (s_State.Scissor is Rect scissor) clip = clip.HasValue ? Intersect(clip.Value, scissor) : scissor;
             bool hasTyped = typedProperties != null && typedProperties.Count > 0;
             bool hasExtra = extraProperties != null && extraProperties.Count > 0;
             bool hasInternalPending = s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None || hasTyped || hasExtra;
-            bool reuseProps = immutableProperties && !hasInternalPending && properties != null && properties.Count > 0
+            bool immutableNonEmpty = immutableProperties && !hasInternalPending && properties != null && properties.Count > 0;
+            bool reuseProps = immutableNonEmpty
                 && ReferenceEquals(properties, s_LastDrawProps) && properties.Count == s_LastDrawPropsCount;
+            bool reusePropSet = false;
+            uint reusePropSetId = 0;
+            bool definePropSet = false;
+            if (!reuseProps && immutableNonEmpty
+                && s_EmittedPropSets.TryGetValue(properties, out var cachedSet) && cachedSet.Count == properties.Count)
+            {
+                reusePropSet = true;
+                reusePropSetId = cachedSet.Id;
+                s_LastDrawProps = properties;
+                s_LastDrawPropsCount = properties.Count;
+            }
             Span<PropertyValue> props = default;
-            if (!reuseProps)
+            if (!reuseProps && !reusePropSet)
             {
                 if (!hasInternalPending && (properties == null || properties.Count == 0))
                 {
@@ -1649,8 +1698,10 @@ namespace Unbound.Runtime
                         for (int i = 0; i < props.Length; i++)
                             props[i].StreamStringId = InternPropertyIdFast(props[i].PropertyId);
                     }
-                    if (immutableProperties && !hasInternalPending && properties != null && properties.Count > 0)
+                    if (immutableNonEmpty)
                     {
+                        definePropSet = true;
+                        s_EmittedPropSets[properties] = (s_NextPropSetId++, properties.Count);
                         s_LastDrawProps = properties;
                         s_LastDrawPropsCount = properties.Count;
                     }
@@ -1675,11 +1726,13 @@ namespace Unbound.Runtime
             s_PendingDrawOrDispatch = true;
             byte flags = (byte)((clip.HasValue ? 1 : 0) | (rawWinding ? 2 : 0) | (flipWinding ? 4 : 0)
                 | (tint == DrawTint.Vertices ? 8 : 0) | (tint == DrawTint.Constant ? 16 : 0)
-                | (reuseProps ? DrawFlagReuseProperties : 0));
+                | (reuseProps ? DrawFlagReuseProperties : 0)
+                | (definePropSet ? DrawFlagDefinePropSet : 0)
+                | (reusePropSet ? DrawFlagReusePropSet : 0));
             var clipRect = clip ?? default;
             int headerBytes = reuseProps ? 130 : 134;
             int fixedPropBytes = 0;
-            bool allFixedProps = !reuseProps && props.Length > 0;
+            bool allFixedProps = !reuseProps && !reusePropSet && props.Length > 0;
             if (allFixedProps)
             {
                 for (int i = 0; i < props.Length; i++)
@@ -1711,7 +1764,8 @@ namespace Unbound.Runtime
                 Unsafe.WriteUnaligned(dst + 105, mainTexture);
                 dst[113] = flags;
                 Unsafe.WriteUnaligned(dst + 114, clipRect);
-                if (!reuseProps) Unsafe.WriteUnaligned(dst + 130, (uint)props.Length);
+                if (reusePropSet) Unsafe.WriteUnaligned(dst + 130, reusePropSetId);
+                else if (!reuseProps) Unsafe.WriteUnaligned(dst + 130, (uint)props.Length);
                 if (allFixedProps)
                 {
                     byte* wp = dst + headerBytes;
@@ -1752,7 +1806,7 @@ namespace Unbound.Runtime
                 }
             }
             s_Length = pos + reserveBytes;
-            if (reuseProps || props.Length == 0 || allFixedProps) return;
+            if (reuseProps || reusePropSet || props.Length == 0 || allFixedProps) return;
             for (int i = 0; i < props.Length; i++)
             {
                 ref readonly var p = ref props[i];
