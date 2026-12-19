@@ -186,11 +186,7 @@ impl UnityRenderer {
                             for mat in self.resources.materials.values_mut() {
                                 mat.fast_texture_bgs
                                     .retain(|_, entry| entry.last_frame >= cutoff);
-                                for slot in &mut mat.srp_cache {
-                                    if slot.as_deref().is_some_and(|c| c.last_frame < cutoff) {
-                                        *slot = None;
-                                    }
-                                }
+                                mat.srp_cache.retain(|c| c.last_frame >= cutoff);
                             }
                             let transient_cutoff = self
                                 .frame
@@ -860,7 +856,7 @@ impl UnityRenderer {
                             self.shaders.program_texture_groups.clear();
                             for mat in self.resources.materials.values_mut() {
                                 mat.fast_texture_bgs.clear();
-                                mat.srp_cache = Default::default();
+                                mat.srp_cache.clear();
                             }
                             for texture in self
                                 .resources

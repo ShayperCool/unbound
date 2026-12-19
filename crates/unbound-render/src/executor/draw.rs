@@ -523,45 +523,48 @@ impl UnityRenderer {
         let target_generation = self.targets.target_generation;
 
         let effective_index16 = shape.index16 || mesh.index_format == wgpu::IndexFormat::Uint16;
+        let key = SrpCacheKey {
+            pass: draw.pass,
+            pass_tags_id: if draw.pass == -3 {
+                self.shader_state.pass_tags_id
+            } else {
+                0
+            },
+            keyword_set: self.shader_state.keyword_set,
+            instancing_mode: draw_instancing_mode,
+            dots_data_buffer: dots_data_buf,
+            dots_indirect_vis_buffer: dots_ind_vis_buf,
+            dots_indirect,
+            state_flags,
+            depth_bias: depth_bias_bits,
+            has_state_override: self.state.state_override.is_some(),
+            target_format_key,
+            color_space: space,
+            main_texture: draw.main_texture,
+            texture_override_hash: tex_override_hash,
+            topology: sub.topology,
+            index16: effective_index16,
+            winding_flip,
+        };
         let Some(mat) = self.resources.materials.get_mut(&draw.material) else {
             return SimpleSrpResult::Miss;
         };
-        let mut found = None;
-        for (i, slot) in mat.srp_cache.iter().enumerate() {
-            let Some(cached) = slot.as_deref() else {
-                continue;
-            };
-            if !(cached.pass == draw.pass
-                && (draw.pass != -3 || cached.pass_tags_id == self.shader_state.pass_tags_id)
-                && cached.keyword_set == self.shader_state.keyword_set
-                && cached.instancing_mode == draw_instancing_mode
-                && cached.dots_data_buffer == dots_data_buf
-                && cached.dots_indirect_vis_buffer == dots_ind_vis_buf
-                && cached.dots_indirect == dots_indirect
-                && cached.state_flags == state_flags
-                && cached.depth_bias == depth_bias_bits
-                && cached.state_override == self.state.state_override
+        let cached = mat.srp_cache.get_mut(&key).filter(|cached| {
+            if !(cached.state_override == self.state.state_override
                 && cached.texture_group_epoch == self.shaders.texture_group_epoch
                 && cached.buffer_group_epoch == self.shaders.buffer_group_epoch
-                && cached.target_format_key == target_format_key
                 && (cached.can_cross_batch || cached.pending_batch == self.batch.batch_id)
-                && cached.color_space == space
-                && cached.main_texture == draw.main_texture
-                && cached.texture_override_hash == tex_override_hash
                 && (!has_texture_override
                     || texture_overrides_match(overrides, true, &cached.texture_overrides))
-                && (has_texture_override || cached.texture_overrides.is_empty())
-                && cached.topology == sub.topology
-                && cached.index16 == effective_index16
-                && cached.winding_flip == winding_flip)
+                && (has_texture_override || cached.texture_overrides.is_empty()))
             {
-                continue;
+                return false;
             }
             if cached.any_global_texture
                 && cached.global_textures_revision != global_textures_revision
             {
                 if !cached.has_exact_global_textures {
-                    continue;
+                    return false;
                 }
                 let ok = cached
                     .global_texture_bindings
@@ -574,14 +577,14 @@ impl UnityRenderer {
                         cur == expected
                     });
                 if !ok {
-                    continue;
+                    return false;
                 }
             }
             if cached.bindings.buffers.is_some()
                 && cached.global_buffers_revision != global_buffers_revision
             {
                 if !cached.has_exact_global_buffers {
-                    continue;
+                    return false;
                 }
                 let ok = cached
                     .global_buffer_bindings
@@ -590,12 +593,12 @@ impl UnityRenderer {
                         global_buffers.get(&prop).copied().unwrap_or(0) == expected
                     });
                 if !ok {
-                    continue;
+                    return false;
                 }
             }
             if cached.any_render_target && cached.target_generation != target_generation {
                 if !cached.can_cross_batch {
-                    continue;
+                    return false;
                 }
                 let ok = cached.bound_texture_handles.iter().all(|&h| {
                     let Some(t) = textures.get(&h) else {
@@ -620,13 +623,12 @@ impl UnityRenderer {
                         .any(|e| e.texture.as_ref().is_some_and(|(x, ..)| *x == t.texture))
                 });
                 if !ok {
-                    continue;
+                    return false;
                 }
             }
-            found = Some(i);
-            break;
-        }
-        let Some(idx) = found else {
+            true
+        });
+        let Some(cached) = cached else {
             if crate::stage_profile::is_enabled() {
                 self.frame.perf.srp_misses += 1;
             }
@@ -635,10 +637,6 @@ impl UnityRenderer {
         if crate::stage_profile::is_enabled() {
             self.frame.perf.srp_hits += 1;
         }
-        if idx > 0 {
-            mat.srp_cache[0..=idx].rotate_right(1);
-        }
-        let cached = mat.srp_cache[0].as_deref_mut().expect("srp cache hit");
         cached.global_textures_revision = global_textures_revision;
         cached.global_buffers_revision = global_buffers_revision;
         cached.target_generation = target_generation;
@@ -2744,30 +2742,26 @@ impl UnityRenderer {
                     use_explicit_lab: source == 2,
                 });
                 if let Some(mat) = self.resources.materials.get_mut(&draw.material) {
-                    let target_slot = mat
-                        .srp_cache
-                        .iter()
-                        .position(|s| {
-                            s.as_deref().is_some_and(|c| {
-                                c.pass == entry.pass
-                                    && c.pass_tags_id == entry.pass_tags_id
-                                    && c.keyword_set == entry.keyword_set
-                                    && c.target_format_key == entry.target_format_key
-                                    && c.instancing_mode == entry.instancing_mode
-                                    && c.dots_data_buffer == entry.dots_data_buffer
-                                    && c.dots_indirect_vis_buffer == entry.dots_indirect_vis_buffer
-                                    && c.dots_indirect == entry.dots_indirect
-                                    && c.texture_override_hash == entry.texture_override_hash
-                                    && c.texture_overrides == entry.texture_overrides
-                                    && c.winding_flip == entry.winding_flip
-                            })
-                        })
-                        .or_else(|| mat.srp_cache.iter().position(Option::is_none))
-                        .unwrap_or(SRP_CACHE_SLOTS - 1);
-                    mat.srp_cache[target_slot] = Some(entry);
-                    if target_slot > 0 {
-                        mat.srp_cache[0..=target_slot].rotate_right(1);
-                    }
+                    let key = SrpCacheKey {
+                        pass: entry.pass,
+                        pass_tags_id: entry.pass_tags_id,
+                        keyword_set: entry.keyword_set,
+                        instancing_mode: entry.instancing_mode,
+                        dots_data_buffer: entry.dots_data_buffer,
+                        dots_indirect_vis_buffer: entry.dots_indirect_vis_buffer,
+                        dots_indirect: entry.dots_indirect,
+                        state_flags: entry.state_flags,
+                        depth_bias: entry.depth_bias,
+                        has_state_override: entry.state_override.is_some(),
+                        target_format_key: entry.target_format_key,
+                        color_space: entry.color_space,
+                        main_texture: entry.main_texture,
+                        texture_override_hash: entry.texture_override_hash,
+                        topology: entry.topology,
+                        index16: entry.index16,
+                        winding_flip: entry.winding_flip,
+                    };
+                    mat.srp_cache.insert(key, entry);
                 }
             }
             let debug_meta = if crate::frame_debugger::is_enabled() {

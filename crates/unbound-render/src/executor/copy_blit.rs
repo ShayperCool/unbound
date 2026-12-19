@@ -981,11 +981,13 @@ impl UnityRenderer {
         if let Some(view) = &t.depth_copy {
             let view = view.clone();
             let needed = t.depth_copy_dirty;
-            self.batch
-                .depth_reads
-                .entry(handle)
-                .and_modify(|flag| *flag |= needed)
-                .or_insert(needed);
+            if needed || t.native_depth.is_some() {
+                self.batch
+                    .depth_reads
+                    .entry(handle)
+                    .and_modify(|flag| *flag |= needed)
+                    .or_insert(needed);
+            }
             return Some(view);
         }
         let (width, height) = (t.width, t.height);

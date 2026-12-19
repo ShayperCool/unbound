@@ -995,13 +995,13 @@ SubShader {
         .resources
         .materials
         .get(&mat_a)
-        .and_then(|m| m.srp_cache[0].as_deref())
+        .and_then(|m| m.srp_cache.first())
         .expect("mat_a should retain its per-material SRP cache entry after mat_b drew");
     let cache_b = renderer
         .resources
         .materials
         .get(&mat_b)
-        .and_then(|m| m.srp_cache[0].as_deref())
+        .and_then(|m| m.srp_cache.first())
         .expect("mat_b should retain its own per-material SRP cache entry");
     assert!(!cache_a.any_render_target);
     assert!(!cache_b.any_render_target);
@@ -1278,7 +1278,7 @@ SubShader {
         .resources
         .materials
         .get(&mat_tex)
-        .and_then(|m| m.srp_cache[0].as_deref())
+        .and_then(|m| m.srp_cache.first())
         .expect("mat_tex should populate srp_cache on default texture");
     assert!(!c1.any_render_target);
     assert!(c1.can_cross_batch);
@@ -1316,7 +1316,7 @@ SubShader {
         .resources
         .materials
         .get(&mat_tex)
-        .and_then(|m| m.srp_cache[0].as_deref())
+        .and_then(|m| m.srp_cache.first())
         .expect("mat_tex should update srp_cache when sampling rt_1");
     assert!(
         c2.any_render_target,
@@ -1363,7 +1363,7 @@ SubShader {
         .resources
         .materials
         .get(&mat_tex)
-        .and_then(|m| m.srp_cache[0].as_deref())
+        .and_then(|m| m.srp_cache.first())
         .expect("mat_tex should retain srp_cache after rt_1 update");
     assert!(c3.any_render_target);
     assert!(
@@ -1403,7 +1403,7 @@ SubShader {
         .resources
         .materials
         .get(&mat_buf_global)
-        .and_then(|m| m.srp_cache[0].as_deref())
+        .and_then(|m| m.srp_cache.first())
         .expect("mat_buf_global should cache");
     assert!(cg.can_cross_batch);
     assert_eq!(&*cg.bound_buffer_handles, &[buf_1]);
@@ -1412,7 +1412,7 @@ SubShader {
         .resources
         .materials
         .get(&mat_buf_local)
-        .and_then(|m| m.srp_cache[0].as_deref())
+        .and_then(|m| m.srp_cache.first())
         .expect("mat_buf_local should cache");
     assert!(
         !cl.can_cross_batch,
@@ -3141,7 +3141,7 @@ SubShader {
             .resources
             .materials
             .get(&mat_h)
-            .and_then(|m| m.srp_cache[0].as_deref())
+            .and_then(|m| m.srp_cache.first())
             .is_some(),
         "Built-in RP draw with SrpBatching(false) must populate per-material cache"
     );
@@ -3667,4 +3667,249 @@ SubShader {
         vec![0, 255, 255, 255],
         "Built-in RP srp_cache hit with cyan MaterialPropertyBlock override + pooled mesh must render cyan"
     );
+}
+
+#[test]
+fn srp_cache_map_retains_32_texture_overrides_without_thrashing() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let shader = r#"
+Shader "Tests/SrpCacheManyOverrides" {
+    Properties { _MainTex ("Tex", 2D) = "white" {} }
+    SubShader {
+        Pass {
+            Tags { "LightMode" = "UniversalForward" }
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.uv = v.uv; return o; }
+            float4 frag(v2f i) : SV_Target { return _MainTex.Sample(sampler_MainTex, i.uv); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-srp-cache-many-overrides-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SrpCacheManyOverrides.shader"), shader).unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let rt_h = 9001u64;
+    let mesh_h = 9002u64;
+    let mat_h = 9003u64;
+    let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+    let v4 = |x, y| crate::protocol::Vector4 {
+        x,
+        y,
+        z: 0.0,
+        w: 0.0,
+    };
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            format: 0,
+            mip_count: 1,
+            data: Vec::new(),
+            filter_mode: 1,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: true,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 0,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        owned::Mesh {
+            positions: vec![v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)],
+            normals: vec![v3(0.0, 0.0, 1.0); 3],
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: [
+                vec![v4(0.0, 0.0), v4(1.0, 0.0), v4(0.0, 1.0)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            indices: vec![0, 1, 2],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/SrpCacheManyOverrides".into(),
+            ..Default::default()
+        },
+    ));
+
+    // Upload 32 distinct textures (> old 24-slot limit) bound via per-draw overrides on one material.
+    let tex_base = 9100u64;
+    for i in 0..32u64 {
+        renderer.apply(Upload::UploadTexture(
+            tex_base + i,
+            owned::Texture {
+                width: 1,
+                height: 1,
+                format: 0,
+                mip_count: 1,
+                data: vec![(i as u8).saturating_mul(7), 20, 40, 255],
+                filter_mode: 0,
+                wrap_u: 1,
+                wrap_v: 1,
+                wrap_w: 1,
+                aniso_level: 1,
+                render_target: false,
+                random_write: false,
+                auto_generate_mips: false,
+                defer_mips: false,
+                retain_resolve: false,
+                bind_ms: false,
+                depth_compare: None,
+                samples: 1,
+                depth_bits: 0,
+                layers: 1,
+                dimension: 2,
+                logical: None,
+                screen_order: false,
+                blue_first: false,
+                packed: 0,
+            },
+        ));
+    }
+
+    let draw_32 = |renderer: &mut UnityRenderer| {
+        let mut batch = CommandBatch::new();
+        batch.push(Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SrpBatching(true));
+        batch.push(Command::SetTarget {
+            color: rt_h,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        let tags = batch.push_names([PropName::from("UniversalForward")]);
+        batch.push(Command::PassTags(tags));
+        for i in 0..32u64 {
+            let props = batch.push_properties([(
+                PropName::from("_MainTex"),
+                owned::PropertyValue::Texture {
+                    handle: tex_base + i,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            )]);
+            batch.push(Command::Draw(commands::Draw {
+                mesh: mesh_h,
+                submesh: 0,
+                material: mat_h,
+                pass: -3,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                properties: props,
+                main_texture: 0,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+            }));
+        }
+        batch.push(Command::EndFrame);
+        renderer.execute(batch);
+    };
+
+    // Frame 1 populates all 32 entries without evicting any.
+    draw_32(&mut renderer);
+    let cache_len = renderer.resources.materials[&mat_h].srp_cache.len();
+    assert_eq!(
+        cache_len, 32,
+        "O(1) srp_cache map must retain all 32 per-object texture overrides without thrashing"
+    );
+
+    // Frame 2 must hit all 32 entries with zero evictions and zero new entries.
+    draw_32(&mut renderer);
+    assert_eq!(renderer.resources.materials[&mat_h].srp_cache.len(), 32);
+
+    // Control: evicting texture 0 removes only its SRP cache entry, keeping the other 31 intact.
+    renderer.evict_texture_groups(tex_base);
+    assert_eq!(
+        renderer.resources.materials[&mat_h].srp_cache.len(),
+        31,
+        "evicting one texture handle must drop only the affected srp_cache entry"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -600,7 +600,7 @@ pub(super) fn pack_variant_flags(linear: bool, mode: InstancingMode, multisample
 }
 
 /// Target attachment properties that affect a graphics pipeline key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TargetFormatKey {
     pub(super) format: Option<wgpu::TextureFormat>,
     pub(super) depth: Option<wgpu::TextureFormat>,
@@ -610,8 +610,98 @@ pub(super) struct TargetFormatKey {
     pub(super) alpha_one_mask: u8,
 }
 
-/// Number of per-material SRP cache slots (covers shadow, depth/normals, forward, lightmap, and mirrored passes).
-pub(super) const SRP_CACHE_SLOTS: usize = 24;
+/// Maximum entries retained in one material's O(1) SRP cache map (covers shadow, depth/normals,
+/// forward, per-object lightmap/reflection-probe overrides, and mirrored windings without
+/// thrashing on shared scene materials).
+pub(super) const SRP_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Static pipeline/material lookup key for per-material SRP cache entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SrpCacheKey {
+    pub(super) pass: i32,
+    pub(super) pass_tags_id: u32,
+    pub(super) keyword_set: u32,
+    pub(super) instancing_mode: InstancingMode,
+    pub(super) dots_data_buffer: u64,
+    pub(super) dots_indirect_vis_buffer: u64,
+    pub(super) dots_indirect: bool,
+    pub(super) state_flags: u8,
+    pub(super) depth_bias: [u32; 2],
+    pub(super) has_state_override: bool,
+    pub(super) target_format_key: TargetFormatKey,
+    pub(super) color_space: i32,
+    pub(super) main_texture: u64,
+    pub(super) texture_override_hash: u64,
+    pub(super) topology: resources::Topology,
+    pub(super) index16: bool,
+    pub(super) winding_flip: bool,
+}
+
+/// Per-material O(1) SRP cache with a 1-slot inline MRU entry for consecutive identical draws
+/// (zero hashing) backed by an `FxHashMap` capped at [`SRP_CACHE_MAX_ENTRIES`].
+#[derive(Default)]
+pub(super) struct SrpMaterialCacheMap {
+    last: Option<(SrpCacheKey, Box<SrpMaterialCache>)>,
+    entries: rustc_hash::FxHashMap<SrpCacheKey, Box<SrpMaterialCache>>,
+}
+
+impl SrpMaterialCacheMap {
+    #[inline]
+    pub(super) fn get_mut(&mut self, key: &SrpCacheKey) -> Option<&mut SrpMaterialCache> {
+        if let Some((k, v)) = self.last.as_mut()
+            && k == key
+        {
+            return Some(v.as_mut());
+        }
+        self.entries.get_mut(key).map(Box::as_mut)
+    }
+
+    pub(super) fn insert(&mut self, key: SrpCacheKey, entry: Box<SrpMaterialCache>) {
+        if let Some((prev_key, prev_entry)) = self.last.replace((key, entry))
+            && prev_key != key
+        {
+            if self.entries.len() >= SRP_CACHE_MAX_ENTRIES
+                && !self.entries.contains_key(&prev_key)
+                && let Some(&oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_frame)
+                    .map(|(k, _)| k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+            self.entries.insert(prev_key, prev_entry);
+        }
+        self.entries.remove(&key);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.last = None;
+        self.entries.clear();
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&SrpMaterialCache) -> bool) {
+        if let Some((_, v)) = self.last.as_ref()
+            && !keep(v)
+        {
+            self.last = None;
+        }
+        self.entries.retain(|_, v| keep(v));
+    }
+
+    #[cfg(test)]
+    pub(super) fn first(&self) -> Option<&SrpMaterialCache> {
+        self.last
+            .as_ref()
+            .map(|(_, v)| v.as_ref())
+            .or_else(|| self.entries.values().next().map(Box::as_ref))
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        usize::from(self.last.is_some()) + self.entries.len()
+    }
+}
 
 #[inline]
 pub(super) fn pack_state_flags(
@@ -720,8 +810,8 @@ pub(super) struct GpuMaterial {
     /// Per-(program, override signature hash) fast texture bind group cache avoiding per-slot
     /// texture/global lookups on repeated material draws with identical global/texture/target state.
     pub(super) fast_texture_bgs: rustc_hash::FxHashMap<(u32, u64), FastTextureBindGroup>,
-    /// Per-material multi-pass SRP fast-path cache (MRU ordered).
-    pub(super) srp_cache: [Option<Box<SrpMaterialCache>>; SRP_CACHE_SLOTS],
+    /// Per-material multi-pass SRP fast-path cache (1-slot MRU + O(1) hash map).
+    pub(super) srp_cache: SrpMaterialCacheMap,
     /// 1-entry inline cache for the common no-UAV variant lookup `(pass_index, keyword_set, flags)`.
     pub(super) last_variant: Option<((usize, u32, u8), (Option<u32>, bool))>,
     /// Compact variant map when no random-write UAV textures are bound (`uav_textures == [0; 8]`),
@@ -807,13 +897,8 @@ impl UnityRenderer {
         for mat in self.resources.materials.values_mut() {
             mat.fast_texture_bgs
                 .retain(|_, entry| !entry.bound_handles.contains(&handle));
-            for slot in &mut mat.srp_cache {
-                if slot.as_deref().is_some_and(|c| {
-                    !c.can_cross_batch || c.bound_texture_handles.contains(&handle)
-                }) {
-                    *slot = None;
-                }
-            }
+            mat.srp_cache
+                .retain(|c| c.can_cross_batch && !c.bound_texture_handles.contains(&handle));
         }
         self.shaders.program_buffer_groups.retain(|key, _| {
             !key.slots
@@ -829,14 +914,10 @@ impl UnityRenderer {
             .fast_buffer_bgs
             .retain(|_, entry| !entry.bound_handles.contains(&handle));
         for mat in self.resources.materials.values_mut() {
-            for slot in &mut mat.srp_cache {
-                if slot.as_deref().is_some_and(|c| {
-                    c.bindings.buffers.is_some()
-                        && (!c.can_cross_batch || c.bound_buffer_handles.contains(&handle))
-                }) {
-                    *slot = None;
-                }
-            }
+            mat.srp_cache.retain(|c| {
+                c.bindings.buffers.is_none()
+                    || (c.can_cross_batch && !c.bound_buffer_handles.contains(&handle))
+            });
         }
         self.shaders.program_buffer_groups.retain(|key, _| {
             !key.slots
@@ -1793,16 +1874,22 @@ impl UnityRenderer {
             // `t.depth_copy_dirty` becomes `true` and `try_plan_srp_cache_hit` misses once so the
             // first reader triggers `fill_depth_copy` and clears the dirty flag for all subsequent
             // readers in the pass.
-            if element == handle::Element::Default
+            let fast_depth_element = element == handle::Element::Depth
+                && !slot.multisampled
+                && slot.sample == SampleKind::Float
+                && entry.is_2d;
+            if (element == handle::Element::Default || fast_depth_element)
                 && let Some(t) = self.resources.textures.get(&base)
                 && t.native_depth.is_none()
-                && (!(needs_depth_copy_check && t.format == 5)
+                && (!(fast_depth_element || (needs_depth_copy_check && t.format == 5))
                     || (!t.depth_copy_dirty
                         && t.depth_copy.as_ref().is_some_and(|copy| {
-                            !resources::depth_copy_fills_color()
+                            fast_depth_element
+                                || !resources::depth_copy_fills_color()
                                 || resources::filled_depth_copy(copy.texture().format())
                         })))
-                && !(!slot.integer() && resources::is_integer(t.texture.format()))
+                && (fast_depth_element
+                    || !(!slot.integer() && resources::is_integer(t.texture.format())))
             {
                 if self.drawn_into_entry(base, t) {
                     cached = false;
