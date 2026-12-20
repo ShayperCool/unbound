@@ -736,7 +736,7 @@ pub struct UnboundPackageIndex {
 
 impl UnboundPackageIndex {
     pub fn scan(dirs: &[PathBuf]) -> Self {
-        Self::scan_roots(dirs, false)
+        Self::scan_roots(dirs, hub::grants().is_some())
     }
 
     fn scan_roots(dirs: &[PathBuf], exact: bool) -> Self {
@@ -928,12 +928,15 @@ impl UnboundPackageIndex {
         if let Some(exact) = candidates.iter().find(|c| c.version == requested_version) {
             return Some(exact);
         }
+        // Bare versions allow a newer release on the same major line. An explicit range
+        // in a replacement's dependencies must constrain the selection as written.
         let req_ver = semver::Version::parse(requested_version);
         candidates
             .iter()
             .filter(|c| match (&req_ver, &c.pkg_ver) {
                 (Some(r), Some(v)) => v.major() == r.major() && v >= r,
-                _ => true,
+                (None, Some(_)) => semver::matches_range(requested_version, &c.version),
+                _ => false,
             })
             .max_by(|a, b| {
                 (a.pinned, a.pkg_ver.as_ref(), Reverse(a.dir_idx)).cmp(&(

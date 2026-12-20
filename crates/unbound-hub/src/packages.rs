@@ -64,7 +64,6 @@ impl Index {
                 "Invalid package catalog entry for {}",
                 entry.name
             );
-            semver::Version::parse(&entry.version)?;
             ensure!(
                 names.insert((&entry.name, &entry.version))
                     && hashes.insert(&entry.artifact.sha256),
@@ -298,10 +297,16 @@ impl Entry {
         self.verify(&next)?;
         let digest = content_hash(&next, cancelled)?;
         check(cancelled)?;
+        let previous = staging.path().join("previous");
         if path.exists() {
-            fs::rename(path, staging.path().join("previous"))?;
+            fs::rename(path, &previous)?;
         }
-        fs::rename(next, path)?;
+        if let Err(error) = fs::rename(next, path) {
+            if previous.exists() {
+                fs::rename(previous, path).context("Could not restore the previous package")?;
+            }
+            return Err(error.into());
+        }
         fs::write(stamp, digest)?;
         Ok(())
     }
@@ -311,6 +316,7 @@ impl Entry {
         struct Package {
             name: String,
             version: String,
+            license: String,
             #[serde(default)]
             dependencies: BTreeMap<String, String>,
         }
@@ -320,6 +326,7 @@ impl Entry {
         ensure!(
             pkg.name == self.name
                 && pkg.version == self.version
+                && pkg.license == self.license
                 && pkg.dependencies == self.dependencies
                 && compat.schema_version == 1
                 && compat.replaces == self.replaces

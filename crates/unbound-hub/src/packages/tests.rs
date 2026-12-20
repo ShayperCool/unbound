@@ -6,8 +6,7 @@ use std::cell::Cell;
 fn entry(root: &Path, name: &str, version: &str, dependencies: Value) -> Value {
     let compat = json!({"schemaVersion":1,"replaces":format!("com.unity.{name}"),
         "compatVersion":"1.0.0","supportedVersions":">=1.0.0 <2.0.0"});
-    let pkg =
-        json!({"name":format!("com.unbound.{name}"),"version":version,"dependencies":dependencies});
+    let pkg = json!({"name":format!("com.unbound.{name}"),"version":version,"license":"MIT","dependencies":dependencies});
     let filename = format!("com.unbound.{name}-{version}.tar.gz");
     let artifact = tar_file(
         root,
@@ -94,12 +93,16 @@ fn exercise(root: &Path) {
         root,
         "first",
         "1.0.0",
-        json!({"com.unbound.referenced":"1.0.0"}),
+        json!({"com.unbound.referenced":">=1.0.0 <2.0.0"}),
     );
     let other = entry(root, "referenced", "1.0.0", json!({}));
+    let incompatible = entry(root, "referenced", "2.0.0", json!({}));
     let unused = entry(root, "unused", "1.0.0", json!({}));
     fs::remove_file(root.join("com.unbound.unused-1.0.0.tar.gz")).unwrap();
-    write_index(&dir, json!({"schema":1,"packages":[first,other,unused]}));
+    write_index(
+        &dir,
+        json!({"schema":1,"packages":[first,other,incompatible,unused]}),
+    );
     refresh_index().unwrap();
     assert_eq!(
         inspect("6.0.6", PackageProvider::Unbound)
@@ -111,6 +114,18 @@ fn exercise(root: &Path) {
     let initial = strict().unwrap();
     assert!(initial.unity.is_empty());
     assert_eq!(initial.packages.len(), 2);
+    assert!(
+        initial
+            .packages
+            .iter()
+            .all(|(_, entry)| entry.version == "1.0.0")
+    );
+    assert!(
+        !initial
+            .packages
+            .iter()
+            .any(|(_, entry)| entry.version == "2.0.0")
+    );
     let files = Cell::new(0);
     let progress = |label: &str, _, _| {
         if label.starts_with("Downloading") {
@@ -182,4 +197,27 @@ fn catalog_rejects_bad_hash_paths_and_duplicate_identities() {
     assert!(validate(json!([invalid_license])).is_err());
     one["sha256"] = json!("../outside");
     assert!(validate(json!([one])).is_err());
+}
+
+#[test]
+fn unpacked_metadata_must_match_catalog_identity_license_and_compatibility_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let entry: Entry =
+        serde_json::from_value(entry(temp.path(), "example", "1.0.0", json!({}))).unwrap();
+    let pkg = temp.path().join("package.json");
+    let compat = temp.path().join("unbound-compat.json");
+    let metadata = |license: &str| {
+        json!({"name":"com.unbound.example","version":"1.0.0","license":license}).to_string()
+    };
+    let replacement = |schema: u32| {
+        json!({"schemaVersion":schema,"replaces":"com.unity.example","compatVersion":"1.0.0","supportedVersions":">=1.0.0 <2.0.0"}).to_string()
+    };
+    fs::write(&pkg, metadata("MIT")).unwrap();
+    fs::write(&compat, replacement(1)).unwrap();
+    entry.verify(temp.path()).unwrap();
+    fs::write(&compat, replacement(2)).unwrap();
+    assert!(entry.verify(temp.path()).is_err());
+    fs::write(&compat, replacement(1)).unwrap();
+    fs::write(&pkg, metadata("Other")).unwrap();
+    assert!(entry.verify(temp.path()).is_err());
 }
