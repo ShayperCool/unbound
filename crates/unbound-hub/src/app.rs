@@ -121,6 +121,7 @@ struct Hub {
     store: ProjectsStore,
     prefs: Settings,
     selected: Option<PathBuf>,
+    reveal_selection: bool,
     search: String,
     page: Page,
     dialog: Option<Dialog>,
@@ -215,6 +216,7 @@ impl Hub {
             store,
             prefs,
             selected,
+            reveal_selection: true,
             search: String::new(),
             page: Page::Projects,
             dialog: None,
@@ -452,6 +454,7 @@ impl Hub {
                         self.error("Could not update recent projects", message);
                     }
                     self.save_store();
+                    self.reveal_selection = true;
                     self.history.push_front(History {
                         label: format!("{} · Launch", file_name(&path)),
                         result: "Editor ready".into(),

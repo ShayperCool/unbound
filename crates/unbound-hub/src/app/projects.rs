@@ -212,6 +212,7 @@ impl Hub {
             for (alpha, name) in [(false, "Last opened"), (true, "Project name")] {
                 if choice(ui, self.prefs.alphabetical == alpha, name) {
                     self.prefs.alphabetical = alpha;
+                    self.reveal_selection = true;
                     self.save();
                     self.save_store();
                 }
@@ -271,6 +272,13 @@ impl Hub {
                         }
                         let (_, r) = ui.allocate_space(vec2(ui.available_width(), 64.));
                         let selected = Some(&p.path) == self.selected.as_ref();
+                        if selected && std::mem::take(&mut self.reveal_selection) {
+                            ui.scroll_to_rect_animation(
+                                r,
+                                None,
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
                         let res = click(ui, r, &p.name).on_hover_text(p.path.display().to_string());
                         if selected || res.hovered() || res.has_focus() {
                             let edge = if selected || res.has_focus() {
@@ -476,6 +484,7 @@ impl Hub {
                     .clicked()
                     {
                         self.store.toggle_pin(path);
+                        self.reveal_selection = true;
                         self.save_store();
                     }
                     let more =

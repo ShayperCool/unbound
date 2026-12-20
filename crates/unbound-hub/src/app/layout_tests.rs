@@ -332,3 +332,22 @@ fn library_shows_the_engine_and_both_project_details_at_minimum_size() {
         }
     }
 }
+
+#[test]
+fn newly_selected_project_is_visible_below_the_fold() {
+    let (mut hub, ctx) = fixture();
+    for i in 0..12 {
+        hub.store.projects.push(ProjectEntry {
+            path: format!("project{i}").into(),
+            name: format!("Project {i}"),
+            unity_version: String::new(),
+            render_pipeline: "Built-in".into(),
+            last_opened_unix: 0,
+            pinned: false,
+        });
+    }
+    hub.selected = Some("project11".into());
+    let screen = Screen::draw(&ctx, vec2(700., 480.), &mut hub);
+    assert!(screen.0.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "Project 11" && t.pos.x < 260. && s.clip_rect.contains_rect(t.visual_bounding_rect()))));
+}

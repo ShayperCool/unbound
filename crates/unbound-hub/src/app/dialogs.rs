@@ -153,6 +153,7 @@ impl Hub {
         }
         self.refresh_paths();
         self.selected = Some(path.clone());
+        self.reveal_selection = true;
         self.search.clear();
         self.page = Page::Projects;
         if open {
@@ -711,6 +712,7 @@ impl Hub {
                         }
                         if t.action(ui, width, "Change engine", Some(Icon::Box), Kind::Secondary) {
                             self.selected = Some(path.clone());
+                            self.reveal_selection = true;
                             self.page = Page::Projects;
                             close = true;
                         }
@@ -732,6 +734,7 @@ impl Hub {
                         self.store.remove_path(&p.path);
                         self.prefs.projects.remove(&p.path);
                         self.selected = self.store.projects.first().map(|p| p.path.clone());
+                        self.reveal_selection = true;
                         self.save_store();
                         self.save();
                         close = true;
