@@ -1567,5 +1567,14 @@ namespace UnityEngine.Tests
             }
             return values;
         }
+
+        [Fact]
+        public void DirectSubmitThresholdCoalescesSmallSegmentsIntoPendingStream()
+        {
+            Assert.False(FrameBuilder.ShouldDirectSubmitSegment(canDirectSubmit: false, streamPending: false, byteLen: 1024));
+            Assert.True(FrameBuilder.ShouldDirectSubmitSegment(canDirectSubmit: true, streamPending: false, byteLen: 256));
+            Assert.False(FrameBuilder.ShouldDirectSubmitSegment(canDirectSubmit: true, streamPending: true, byteLen: FrameBuilder.DirectSubmitMinBytes - 1));
+            Assert.True(FrameBuilder.ShouldDirectSubmitSegment(canDirectSubmit: true, streamPending: true, byteLen: FrameBuilder.DirectSubmitMinBytes));
+        }
     }
 }

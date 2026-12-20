@@ -4356,6 +4356,14 @@ namespace Unbound.Runtime
             return matSlot;
         }
 
+        /// <summary>Minimum native segment size (bytes) that justifies flushing a non-empty
+        /// managed <see cref="GfxStream"/> to submit directly from Rust instead of appending
+        /// into the pending command buffer.</summary>
+        internal const uint DirectSubmitMinBytes = 32768u;
+
+        internal static bool ShouldDirectSubmitSegment(bool canDirectSubmit, bool streamPending, uint byteLen) =>
+            canDirectSubmit && (!streamPending || byteLen >= DirectSubmitMinBytes);
+
         static unsafe void EmitNativeDirectResult(NativeDrawTableState table, List<string> passTags, in NativeShadowEmitResult res, bool setPassTags = true)
         {
             if (res.StreamBytesLen == 0 || res.SegmentCount == 0) return;
@@ -4369,7 +4377,7 @@ namespace Unbound.Runtime
             {
                 if (setPassTags && passTags != null && passTags.Count > 0)
                     GfxStream.PassTags(PassTagArrayFor(passTags));
-                if (GfxStream.CanDirectSubmitNative)
+                if (ShouldDirectSubmitSegment(GfxStream.CanDirectSubmitNative, GfxStream.Pending, seg.ByteLen))
                 {
                     GfxStream.Flush();
                     if (RenderWorldNative.DrawTableSubmitSegment(table.TableId, 0u))
@@ -4620,16 +4628,19 @@ namespace Unbound.Runtime
                             seg = ref mixRes.SegmentsPtr[si];
                         }
                         if (anyFallback) keywords.Apply(keywords.GlobalBits);
-                        if (canDirectSubmit)
+                        if (ShouldDirectSubmitSegment(canDirectSubmit, GfxStream.Pending, seg.ByteLen))
                         {
                             GfxStream.Flush();
                             if (RenderWorldNative.DrawTableSubmitSegment(table.TableId, (uint)si))
                                 GfxStream.RecordDirectNativeDraws((int)seg.DrawCommands);
                             else
+                            {
                                 GfxStream.AppendNativeDrawBytes(
                                     mixRes.StreamBytesPtr + seg.ByteOffset, (int)seg.ByteLen, (int)seg.DrawCommands,
                                     attachedPendingHandles ? null : mixRes.UsedMaterialsPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMaterialsCount,
                                     attachedPendingHandles ? null : mixRes.UsedMeshesPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMeshesCount);
+                                attachedPendingHandles = true;
+                            }
                         }
                         else
                         {
