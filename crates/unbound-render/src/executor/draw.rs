@@ -665,39 +665,14 @@ impl UnityRenderer {
         } else {
             None
         };
-        let needs_uv = ((stream_mask & resources::VERTEX_STREAM_UV0 != 0)
-            && vertex_sections.uv0_offset == resources::SECTION_ABSENT)
-            || ((stream_mask & resources::VERTEX_STREAM_UV1 != 0)
-                && vertex_sections.uv1_offset == resources::SECTION_ABSENT)
-            || ((stream_mask & resources::VERTEX_STREAM_UV2 != 0)
-                && vertex_sections.uv2_offset == resources::SECTION_ABSENT)
-            || ((stream_mask & resources::VERTEX_STREAM_UV3 != 0)
-                && vertex_sections.uv3_offset == resources::SECTION_ABSENT);
-        let default_uv = needs_uv.then(|| {
-            zero_uv_parts(
-                &self.gpu.device,
-                &mut self.resources.zero_uv,
-                vertex_sections.vertices,
-            )
-        });
-        let default_nt = ((stream_mask & resources::VERTEX_STREAM_NT != 0)
-            && !vertex_sections.has_nt())
-        .then(|| {
-            default_nt_parts(
-                &self.gpu.device,
-                &mut self.resources.default_nt,
-                vertex_sections.vertices,
-            )
-        });
-        let default_color = ((stream_mask & resources::VERTEX_STREAM_COLOR != 0)
-            && !vertex_sections.has_color())
-        .then(|| {
-            white_color_parts(
-                &self.gpu.device,
-                &mut self.resources.white_color,
-                vertex_sections.vertices,
-            )
-        });
+        let (default_uv, default_nt, default_color) = resolve_default_vertex_buffers(
+            &self.gpu.device,
+            &mut self.resources.zero_uv,
+            &mut self.resources.default_nt,
+            &mut self.resources.white_color,
+            stream_mask,
+            vertex_sections,
+        );
         cached.last_frame = self.frame.frame_number;
         if cached.pending_batch != self.batch.batch_id {
             cached.pending_batch = self.batch.batch_id;
@@ -2042,15 +2017,6 @@ impl UnityRenderer {
                     }
                 }
             }
-            let default_nt = if (vertex_stream_mask & resources::VERTEX_STREAM_NT != 0)
-                && !vertex_sections.has_nt()
-            {
-                let nt_size = u64::from(vertex_sections.vertices)
-                    * size_of::<resources::NormalTangentVertex>() as u64;
-                Some(self.default_nt(nt_size))
-            } else {
-                None
-            };
             let extra = if self.shaders.compiled.program(id).extra_vertex_inputs {
                 Some(if has_mesh_extra {
                     self.resources
@@ -2846,39 +2812,14 @@ impl UnityRenderer {
                 None
             };
             let stream_mask = self.shaders.compiled.vertex_stream_mask(id);
-            let needs_uv = ((stream_mask & resources::VERTEX_STREAM_UV0 != 0)
-                && vertex_sections.uv0_offset == resources::SECTION_ABSENT)
-                || ((stream_mask & resources::VERTEX_STREAM_UV1 != 0)
-                    && vertex_sections.uv1_offset == resources::SECTION_ABSENT)
-                || ((stream_mask & resources::VERTEX_STREAM_UV2 != 0)
-                    && vertex_sections.uv2_offset == resources::SECTION_ABSENT)
-                || ((stream_mask & resources::VERTEX_STREAM_UV3 != 0)
-                    && vertex_sections.uv3_offset == resources::SECTION_ABSENT);
-            let default_uv = needs_uv.then(|| {
-                zero_uv_parts(
-                    &self.gpu.device,
-                    &mut self.resources.zero_uv,
-                    vertex_sections.vertices,
-                )
-            });
-            let default_nt = ((stream_mask & resources::VERTEX_STREAM_NT != 0)
-                && !vertex_sections.has_nt())
-            .then(|| {
-                default_nt_parts(
-                    &self.gpu.device,
-                    &mut self.resources.default_nt,
-                    vertex_sections.vertices,
-                )
-            });
-            let default_color = ((stream_mask & resources::VERTEX_STREAM_COLOR != 0)
-                && !vertex_sections.has_color())
-            .then(|| {
-                white_color_parts(
-                    &self.gpu.device,
-                    &mut self.resources.white_color,
-                    vertex_sections.vertices,
-                )
-            });
+            let (default_uv, default_nt, default_color) = resolve_default_vertex_buffers(
+                &self.gpu.device,
+                &mut self.resources.zero_uv,
+                &mut self.resources.default_nt,
+                &mut self.resources.white_color,
+                stream_mask,
+                vertex_sections,
+            );
             planned.push(Planned::Draw(PlannedDraw {
                 bindings: DrawBindings::Owned {
                     pipeline,

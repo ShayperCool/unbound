@@ -82,7 +82,7 @@ pub(crate) struct ProgramGpu {
     /// Whether the vertex program reads vertex inputs: one that reads none (built from its
     /// vertex and instance ids) draws without vertex buffers.
     vertex_inputs: bool,
-    /// 5-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by the vertex shader.
+    /// 8-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by the vertex shader.
     pub(crate) vertex_stream_mask: u8,
     /// Whether the program declares `unity_SpriteColor` (a renderer's own color reaches it there,
     /// read or not: URP's shader library declares it for every program).
@@ -956,7 +956,7 @@ impl CompiledPrograms {
         self.programs[id as usize].vertex_inputs
     }
 
-    /// 5-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by program `id`.
+    /// 8-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by program `id`.
     pub fn vertex_stream_mask(&self, id: u32) -> u8 {
         self.programs[id as usize].vertex_stream_mask
     }

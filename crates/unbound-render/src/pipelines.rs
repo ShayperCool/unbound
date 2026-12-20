@@ -390,7 +390,7 @@ fn scan_wgsl_locations(slice: &str, mut record: impl FnMut(u32)) {
     }
 }
 
-/// Computes the exact 5-bit vertex stream mask (`VERTEX_STREAM_*`) read by `wgsl`'s vertex entry
+/// Computes the exact 8-bit vertex stream mask (`VERTEX_STREAM_*`) read by `wgsl`'s vertex entry
 /// point, falling back conservatively to all base streams (plus extra if `extra_vertex_inputs`) if
 /// the shader is not WGSL or cannot be inspected.
 pub fn vertex_stream_mask(wgsl: &str, vertex_inputs: bool, extra_vertex_inputs: bool) -> u8 {

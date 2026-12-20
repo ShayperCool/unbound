@@ -634,12 +634,6 @@ impl UnityRenderer {
         zero_extra_parts(&self.gpu.device, &mut self.resources.zero_extra, size)
     }
 
-    /// A buffer of at least `size` default normal/tangent vertices, for meshes that omit their
-    /// `NormalTangentVertex` section yet are drawn with a shader declaring NT inputs.
-    pub(super) fn default_nt(&mut self, size: u64) -> wgpu::Buffer {
-        default_nt_parts(&self.gpu.device, &mut self.resources.default_nt, size)
-    }
-
     /// Puts a texture's new storage in place of `previous` (its texture and sampler): what
     /// referred to the previous texture is released, the new one's mips and resolve history
     /// prepared. `packet` describes it.

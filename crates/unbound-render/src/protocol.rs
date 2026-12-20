@@ -1468,8 +1468,18 @@ impl VertexSections {
     /// True if all 7 base streams are present as distinct non-aliased Float32 sections (`Self::all`).
     #[inline]
     pub const fn is_full(&self) -> bool {
-        !self.color_unorm8
-            && self.has_uv0()
+        if self.color_unorm8 {
+            return false;
+        }
+        if self.vertices == 0 {
+            return self.uv0_offset != SECTION_ABSENT
+                && self.nt_offset != SECTION_ABSENT
+                && self.color_offset != SECTION_ABSENT
+                && self.uv1_offset != SECTION_ABSENT
+                && self.uv2_offset != SECTION_ABSENT
+                && self.uv3_offset != SECTION_ABSENT;
+        }
+        self.has_uv0()
             && self.has_nt()
             && self.has_color()
             && self.has_own_uv1()

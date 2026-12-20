@@ -2,9 +2,9 @@
 //!
 //! Caches small single-submesh triangle meshes (`Sprite.RenderMesh()`, `FlippedMesh`,
 //! `SlicedMesh`, deformed sprite meshes, and `TilemapRenderer` individual cell meshes) on
-//! upload, and merges runs of compatible adjacent 2D draws into pooled 4-section SoA vertex
-//! and 32-bit index buffers (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`) matching
-//! `unbound-render`'s mesh layout byte-for-byte.
+//! upload, and merges runs of compatible adjacent 2D draws into pooled 7-section SoA vertex
+//! and 32-bit index buffers (`Position`, `Uv0`, `NormalTangent`, `Color`, `Uv1`, `Uv2`, `Uv3`)
+//! matching `unbound-render`'s mesh layout byte-for-byte.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -203,8 +203,8 @@ impl SpriteMeshCache {
     #[inline]
     fn sync_global_count(&self) {
         if self.is_global {
-            GLOBAL_CACHED_MESH_COUNT.store(self.meshes.len(), Ordering::Relaxed);
             GLOBAL_CACHED_BYTES.store(self.total_bytes, Ordering::Relaxed);
+            GLOBAL_CACHED_MESH_COUNT.store(self.meshes.len(), Ordering::Release);
         }
     }
 
@@ -461,6 +461,7 @@ impl SpriteMeshCache {
             .total_bytes
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
+        self.sync_global_count();
         self.evict_if_over_budget(handle);
     }
 
@@ -792,12 +793,12 @@ pub fn global_cache() -> &'static RwLock<SpriteMeshCache> {
 /// Fast lock-free check of whether the global [`SpriteMeshCache`] currently holds any entries.
 #[inline]
 pub fn has_cached_meshes() -> bool {
-    GLOBAL_CACHED_MESH_COUNT.load(Ordering::Relaxed) != 0
+    GLOBAL_CACHED_MESH_COUNT.load(Ordering::Acquire) != 0
 }
 
 #[inline]
 pub fn global_cached_mesh_count() -> usize {
-    GLOBAL_CACHED_MESH_COUNT.load(Ordering::Relaxed)
+    GLOBAL_CACHED_MESH_COUNT.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -888,7 +889,7 @@ fn normalize_or_fallback(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Packs `items[start..end]` directly into 4-section SoA `vertex_bytes` and `indices_out`.
+/// Packs `items[start..end]` directly into 7-section SoA `vertex_bytes` and `indices_out`.
 /// Returns `all_positions_zero`.
 pub fn pack_sprite_chunk_soa(
     cache: &SpriteMeshCache,

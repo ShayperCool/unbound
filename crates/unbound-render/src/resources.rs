@@ -197,7 +197,7 @@ pub struct SubMesh {
 
 pub struct GpuMesh {
     pub vertex: wgpu::Buffer,
-    /// Section offsets of the split SoA attribute streams inside `vertex`.
+    /// Section offsets of the 7 split SoA attribute streams inside `vertex`.
     pub sections: VertexSections,
     /// Channels 4..7 (`ExtraVertex`), when the mesh has them.
     pub extra: Option<wgpu::Buffer>,
@@ -5711,7 +5711,10 @@ mod tests {
                     &dirty_buf[sec_ref.nt_offset as usize..sec_ref.nt_offset as usize + nt_bytes]
                 );
             } else {
-                assert!(ps.total_bytes < sec_ref.total_bytes);
+                assert!(ps.total_bytes < super::VertexSections::all(ps.vertices).total_bytes);
+                if with_colors {
+                    assert!(ps.total_bytes < sec_ref.total_bytes);
+                }
             }
             assert!(ps.color_unorm8);
             let col_u8 =
@@ -5815,5 +5818,7 @@ mod tests {
         let full = VertexSections::all(n);
         assert_eq!(full.total_bytes, 120_000);
         assert!(full.is_full());
+        assert!(VertexSections::all(0).is_full());
+        assert!(!VertexSections::default().is_full());
     }
 }

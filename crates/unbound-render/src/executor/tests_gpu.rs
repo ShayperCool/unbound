@@ -4906,5 +4906,136 @@ SubShader {
         vec![255, 0, 255, 255],
         "UploadMeshDeformed upgrading a no-NT compact mesh must preserve UV0 and apply new normals"
     );
+
+    // Control: `Command::MeshBuffers` promotes a compact UV0-only mesh to a full 7-section layout
+    // while preserving UV0 and initializing default NT & white Color, and repeated binds on a
+    // 0-vertex mesh never reallocate its GPU vertex buffer.
+    let mesh_mb_h = 9003u64;
+    let mesh_empty_h = 9004u64;
+    let src_buf_h = 9101u64;
+    let mut uv_mb: [Vec<Vector4>; 8] = Default::default();
+    uv_mb[0] = vec![
+        Vector4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        };
+        4
+    ];
+    let mb_pos = quad_pos(-1.0, 0.0);
+    renderer.apply(Upload::UploadMesh(
+        mesh_mb_h,
+        owned::Mesh {
+            positions: mb_pos.clone(),
+            normals: vec![],
+            tangents: vec![],
+            colors: vec![],
+            uv: uv_mb,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 6,
+                base_vertex: 0,
+                topology: 0,
+            }],
+        },
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_empty_h,
+        owned::Mesh {
+            positions: vec![],
+            normals: vec![],
+            tangents: vec![],
+            colors: vec![],
+            uv: Default::default(),
+            indices: vec![],
+            submeshes: vec![],
+        },
+    ));
+    renderer.flush_deferred();
+
+    assert!(!renderer.resources.meshes[&mesh_mb_h].sections.is_full());
+    let empty_buf_before = renderer.resources.meshes[&mesh_empty_h].vertex.clone();
+
+    let mut frame3 = CommandBatch::new();
+    frame3.push(Command::BeginFrame {
+        screen_width: 16,
+        screen_height: 16,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    let mut pos_bytes = Vec::with_capacity(4 * 12);
+    for p in &mb_pos {
+        pos_bytes.extend_from_slice(&p.x.to_le_bytes());
+        pos_bytes.extend_from_slice(&p.y.to_le_bytes());
+        pos_bytes.extend_from_slice(&p.z.to_le_bytes());
+    }
+    frame3.push(Command::CreateBuffer {
+        handle: src_buf_h,
+        size: pos_bytes.len() as u64,
+        usage: commands::buffer::VERTEX | commands::buffer::STRUCTURED,
+    });
+    let pos_data = frame3.push_bytes(&pos_bytes);
+    frame3.push(Command::BufferData {
+        handle: src_buf_h,
+        offset: 0,
+        data: pos_data,
+    });
+    frame3.push(Command::MeshBuffers(Box::new(commands::MeshBuffers {
+        mesh: mesh_mb_h,
+        source_slot: 0,
+        vertex_mask: 1,
+        vertices: 4,
+        streams: [(src_buf_h, 12), (0, 0), (0, 0), (0, 0)],
+        attributes: vec![[0, 0, 3, 0]],
+        indices: 0,
+        index_size: 4,
+        index_count: 0,
+        submeshes: vec![],
+    })));
+    frame3.push(Command::MeshBuffers(Box::new(commands::MeshBuffers {
+        mesh: mesh_empty_h,
+        source_slot: 0,
+        vertex_mask: 1,
+        vertices: 0,
+        streams: [(src_buf_h, 12), (0, 0), (0, 0), (0, 0)],
+        attributes: vec![[0, 0, 3, 0]],
+        indices: 0,
+        index_size: 4,
+        index_count: 0,
+        submeshes: vec![],
+    })));
+    frame3.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    frame3.push(Command::Clear {
+        flags: 1,
+        color: [0.0, 0.0, 0.0, 0.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    frame3.push(make_draw(mesh_mb_h));
+    frame3.push(Command::EndFrame);
+    renderer.execute(frame3);
+
+    assert!(
+        renderer.resources.meshes[&mesh_mb_h].sections.is_full(),
+        "Command::MeshBuffers must promote a compact mesh to full 7-section layout"
+    );
+    assert_eq!(
+        renderer.resources.meshes[&mesh_empty_h].vertex, empty_buf_before,
+        "Command::MeshBuffers on a 0-vertex mesh must not reallocate its vertex buffer"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [4, 8, 1, 1], false).unwrap(),
+        vec![255, 255, 255, 255],
+        "promoted compact mesh must preserve UV0 and default NT/white Color after MeshBuffers bind"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

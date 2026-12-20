@@ -190,7 +190,7 @@ impl UnityRenderer {
         else {
             return;
         };
-        if !old_sections.is_full() {
+        if old_sections.vertices > 0 && !old_sections.is_full() {
             // Promote compact mesh to a full non-aliased 7-section buffer so GPU compute writes
             // to any vertex attribute channel (including previously absent Color/NT/UV1..3) land
             // in dedicated storage without clobbering aliased channels.

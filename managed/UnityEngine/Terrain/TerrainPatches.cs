@@ -163,7 +163,20 @@ namespace UnityEngine
             }
         }
 
+        sealed class PatchStampComparer : IComparer<long>
+        {
+            internal Dictionary<long, int> Stamps;
+
+            public int Compare(long a, long b)
+            {
+                int sa = Stamps != null && Stamps.TryGetValue(a, out int va) ? va : int.MinValue;
+                int sb = Stamps != null && Stamps.TryGetValue(b, out int vb) ? vb : int.MinValue;
+                return sa.CompareTo(sb);
+            }
+        }
+
         static readonly List<long> s_StalePatchKeys = new List<long>();
+        static readonly PatchStampComparer s_PatchStampComparer = new PatchStampComparer();
         NeighborNormalStamp m_NeighborNormalStamp;
 
         static void InvalidateBorderPatchMeshes(
@@ -208,12 +221,15 @@ namespace UnityEngine
             int excess = tree.Meshes.Count - MaxCachedFallbackPatchMeshes;
             if (s_StalePatchKeys.Count > excess)
             {
-                s_StalePatchKeys.Sort((a, b) =>
+                s_PatchStampComparer.Stamps = tree.MeshUseStamp;
+                try
                 {
-                    int sa = tree.MeshUseStamp.TryGetValue(a, out int va) ? va : int.MinValue;
-                    int sb = tree.MeshUseStamp.TryGetValue(b, out int vb) ? vb : int.MinValue;
-                    return sa.CompareTo(sb);
-                });
+                    s_StalePatchKeys.Sort(s_PatchStampComparer);
+                }
+                finally
+                {
+                    s_PatchStampComparer.Stamps = null;
+                }
             }
             int removeCount = Math.Min(excess, s_StalePatchKeys.Count);
             for (int i = 0; i < removeCount; i++)

@@ -548,6 +548,38 @@ pub(super) fn default_nt_parts(
     buffer
 }
 
+/// Resolves shared default GPU vertex buffers for any optional streams required by `stream_mask`
+/// that are omitted from `vertex_sections`.
+#[inline]
+pub(super) fn resolve_default_vertex_buffers(
+    device: &wgpu::Device,
+    zero_uv: &mut Option<wgpu::Buffer>,
+    default_nt: &mut Option<wgpu::Buffer>,
+    white_color: &mut Option<wgpu::Buffer>,
+    stream_mask: u8,
+    vertex_sections: resources::VertexSections,
+) -> (
+    Option<wgpu::Buffer>,
+    Option<wgpu::Buffer>,
+    Option<wgpu::Buffer>,
+) {
+    let needs_uv = ((stream_mask & resources::VERTEX_STREAM_UV0 != 0)
+        && vertex_sections.uv0_offset == resources::SECTION_ABSENT)
+        || ((stream_mask & resources::VERTEX_STREAM_UV1 != 0)
+            && vertex_sections.uv1_offset == resources::SECTION_ABSENT)
+        || ((stream_mask & resources::VERTEX_STREAM_UV2 != 0)
+            && vertex_sections.uv2_offset == resources::SECTION_ABSENT)
+        || ((stream_mask & resources::VERTEX_STREAM_UV3 != 0)
+            && vertex_sections.uv3_offset == resources::SECTION_ABSENT);
+    let uv = needs_uv.then(|| zero_uv_parts(device, zero_uv, vertex_sections.vertices));
+    let nt = ((stream_mask & resources::VERTEX_STREAM_NT != 0) && !vertex_sections.has_nt())
+        .then(|| default_nt_parts(device, default_nt, vertex_sections.vertices));
+    let color = ((stream_mask & resources::VERTEX_STREAM_COLOR != 0)
+        && !vertex_sections.has_color())
+    .then(|| white_color_parts(device, white_color, vertex_sections.vertices));
+    (uv, nt, color)
+}
+
 pub(super) fn push_draw_color_uniform_parts(
     uniforms: &mut Vec<DrawUniform>,
     white_draw_uniform: &mut Option<u32>,

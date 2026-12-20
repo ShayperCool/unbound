@@ -3535,8 +3535,7 @@ mod tests {
         let plain_v = dummy_compiled("plain", &[]);
         let gpu_batch_v =
             dummy_compiled("gpu_batch", &["INSTANCING_ON", crate::GPU_INSTANCING_BATCH]);
-        let replay_v =
-            dummy_compiled("replay", &["INSTANCING_ON", crate::MESH_INSTANCE_REPLAY]);
+        let replay_v = dummy_compiled("replay", &["INSTANCING_ON", crate::MESH_INSTANCE_REPLAY]);
 
         let bundle = PrecompiledShaderBundle {
             device: "Vulkan".into(),
