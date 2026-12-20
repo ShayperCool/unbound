@@ -4,11 +4,16 @@
 Unity 6 projects. Open your existing project, edit scenes and prefabs, and see changes to
 your C# scripts while the game runs. You can open the same files again in the Unity Editor.
 
+[![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/PWeDB9STqA)
+[![Latest Release](https://img.shields.io/github/v/release/ShayperCool/unbound?label=Release)](https://github.com/ShayperCool/unbound/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 ![Unbound Editor showing a selected hot air balloon above floating islands, with the Hierarchy and Inspector on either side](docs/images/unbound-editor.png)
 
 [Website](https://shaypercool.github.io/unbound-site/) · [Discord](https://discord.gg/PWeDB9STqA) ·
 [Install](#install) · [Open a project](#open-a-project) · [Try the example](#try-the-example) ·
-[CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity)
+[CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity) ·
+[Community](#community)
 
 ## Install
 
@@ -352,6 +357,17 @@ Windows builds have less test coverage.
   - [ ] 🚧 Interactive Editor windows and unmeasured built-in menus
 
 </details>
+
+## Community
+
+Join the [Unbound Discord server](https://discord.gg/PWeDB9STqA) to get help, share projects,
+and follow development:
+
+- **`#help`** — questions and troubleshooting when running Unity projects in Unbound
+- **`#showcase`** — screenshots, clips, and games running on Unbound
+- **`#ideas-and-packages`** — feature ideas and `com.unbound.*` package priorities
+- **`#contributors`** — Rust, C#, parity probes, and PR coordination
+- **`#general-en` / `#general-ru`** — general chat in English and Russian
 
 ## Reporting issues & requesting packages
 
