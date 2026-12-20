@@ -14,7 +14,7 @@ RECEIPT = 'release-index.json'
 
 
 def empty():
-    return dict(schema=1, engines=[], hub=[])
+    return dict(schema=1, engines=[], hub=[], modules=[])
 
 
 def stable_tag(tag):
@@ -52,6 +52,22 @@ def receipt(tag, dist):
             artifact['url'] = f'{RELEASES}/download/{tag}/{name}'
             result[product].append(dict(version=version, platform=platform,
                                         protocol=1, artifact=artifact))
+    if not tag.startswith('hub-'):
+        engine_version = tag[1:]
+        for module in package.ALL_PLAYBACK_MODULES:
+            name = package.playback_archive_filename(module)
+            path = dist / name
+            if not path.is_file():
+                continue
+            with path.open('rb') as source:
+                artifact = registry.check_artifact(source)
+            sha_path = dist / f'{name}.sha256'
+            if not sha_path.is_file() or sha_path.read_text().split() != [artifact['sha256'], name]:
+                raise ValueError(f'Checksum mismatch for {name}')
+            artifact['url'] = f'{RELEASES}/download/{tag}/{name}'
+            result['modules'].append(
+                dict(version=engine_version, module=module, artifact=artifact)
+            )
     return result
 
 
@@ -106,6 +122,38 @@ def promote(tag, release, previous):
                 previous[product].append(entry)
             elif saved['artifact']['sha256'] != entry['artifact']['sha256']:
                 raise ValueError(f'Cannot replace released {product} {version} on {platform}')
+
+    previous.setdefault('modules', [])
+    module_entries = release.get('modules', [])
+    if tag.startswith('hub-'):
+        if module_entries:
+            raise ValueError('Hub release cannot publish playback modules')
+        return previous
+
+    valid_modules = set(package.ALL_PLAYBACK_MODULES)
+    seen_modules = set()
+    for entry in module_entries:
+        version = entry['version']
+        module = entry['module']
+        if module not in valid_modules:
+            raise ValueError(f'Unsupported playback module {module!r}')
+        if not re.fullmatch(VERSION, version) or tag != 'v' + version:
+            raise ValueError('Module version does not match the requested tag')
+        key = (version, module)
+        if key in seen_modules:
+            raise ValueError(f'Duplicate playback module entry for {module} {version}')
+        seen_modules.add(key)
+        name = package.playback_archive_filename(module)
+        url = f'{RELEASES}/download/{tag}/{name}'
+        if entry['artifact'] != dict(registry.fetch(url), url=url):
+            raise ValueError(f'Published module archive does not match receipt for {name}')
+        saved = next((r for r in previous['modules'] if
+                      r['version'] == version and r['module'] == module), None)
+        if saved is None:
+            previous['modules'].append(entry)
+        elif saved['artifact']['sha256'] != entry['artifact']['sha256'] or \
+                saved['artifact']['size'] != entry['artifact']['size']:
+            raise ValueError(f'Cannot replace released module {module} {version}')
     return previous
 
 

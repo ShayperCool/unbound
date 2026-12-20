@@ -115,6 +115,82 @@ class CatalogTests(unittest.TestCase):
             self.promote('hub-v1.0.0')
         self.assertEqual(registry.previous_index()[1], index)
 
+    def module_archive(self, version, modules=None):
+        for mod in (modules or catalog.package.ALL_PLAYBACK_MODULES):
+            name = catalog.package.playback_archive_filename(mod)
+            contents = f'{name} {version}'.encode()
+            (self.dist / name).write_bytes(contents)
+            sha = hashlib.sha256(contents).hexdigest()
+            (self.dist / f'{name}.sha256').write_text(f'{sha}  {name}\n')
+
+    def test_modules_receipt_promote_and_hub_tag_preserves_modules(self):
+        self.archive('1.0.0', 'hub')
+        self.archive('6.0.7', 'engines')
+        self.module_archive('6.0.7')
+        _, index = self.promote('v6.0.7')
+        self.assertEqual(len(index['modules']), 5)
+        self.assertEqual(
+            {m['module'] for m in index['modules']},
+            set(catalog.package.ALL_PLAYBACK_MODULES),
+        )
+        for m in index['modules']:
+            self.assertEqual(m['version'], '6.0.7')
+            expected_name = catalog.package.playback_archive_filename(m['module'])
+            self.assertEqual(
+                m['artifact']['url'],
+                f'{catalog.RELEASES}/download/v6.0.7/{expected_name}',
+            )
+
+        # Hub-only tag must leave existing modules completely untouched.
+        for f in self.dist.glob('unbound-hub-*'):
+            f.unlink()
+        for f in self.dist.glob('unbound-player-*'):
+            f.unlink()
+        self.archive('1.0.1', 'hub')
+        _, after_hub = self.promote('hub-v1.0.1')
+        self.assertEqual(after_hub['modules'], index['modules'])
+
+    def test_modules_reject_duplicates_tampering_wrong_url_and_replacement(self):
+        self.archive('1.0.0', 'hub')
+        self.archive('6.0.7', 'engines')
+        self.module_archive('6.0.7', ('android', 'ios'))
+        release = catalog.receipt('v6.0.7', self.dist)
+
+        # Duplicate (version, module) in a receipt is rejected.
+        dup = dict(release, modules=list(release['modules']) + [release['modules'][0]])
+        with patch.object(registry, 'fetch', self.read_asset):
+            with self.assertRaisesRegex(ValueError, 'Duplicate'):
+                catalog.promote('v6.0.7', dup, catalog.empty())
+
+        # Hub tag cannot carry playback modules.
+        hub_receipt = catalog.receipt('hub-v1.0.0', self.dist)
+        hub_with_mod = dict(hub_receipt, modules=release['modules'])
+        with patch.object(registry, 'fetch', self.read_asset):
+            with self.assertRaisesRegex(ValueError, 'Hub release cannot publish'):
+                catalog.promote('hub-v1.0.0', hub_with_mod, catalog.empty())
+
+        # Wrong URL/tag on module artifact is rejected.
+        bad_url_mod = dict(release['modules'][0])
+        bad_url_mod['artifact'] = dict(
+            bad_url_mod['artifact'],
+            url=bad_url_mod['artifact']['url'].replace('v6.0.7', 'v6.0.6'),
+        )
+        bad_url_release = dict(release, modules=[bad_url_mod])
+        with patch.object(registry, 'fetch', self.read_asset):
+            with self.assertRaisesRegex(ValueError, 'does not match receipt'):
+                catalog.promote('v6.0.7', bad_url_release, catalog.empty())
+
+        # Promote cleanly, then verify replacing an already-released module fails.
+        _, promoted = self.promote('v6.0.7')
+        android_file = self.dist / 'unbound-player-android.tar.gz'
+        android_file.write_bytes(b'tampered android archive')
+        (self.dist / f'{android_file.name}.sha256').write_text(
+            f'{hashlib.sha256(android_file.read_bytes()).hexdigest()}  {android_file.name}\n'
+        )
+        with self.assertRaisesRegex(ValueError, 'Cannot replace released module'):
+            self.promote('v6.0.7')
+        self.assertEqual(registry.previous_index()[1], promoted)
+
 
 if __name__ == '__main__':
     unittest.main()

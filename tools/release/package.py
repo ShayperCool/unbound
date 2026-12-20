@@ -37,6 +37,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 PLAYBACK_ENGINE_FORMAT = 'unbound-playback-engine-v1'
+ANDROID_PLAYBACK_FORMAT = 'unbound-android-playback-v1'
+IOS_PLAYBACK_FORMAT = 'unbound-ios-playback-v1'
 DOTNET_MAJOR = 10
 
 PLATFORM_DOTNET_RIDS = {
@@ -44,6 +46,49 @@ PLATFORM_DOTNET_RIDS = {
     'windows-x86_64': 'win-x64',
     'macos-arm64': 'osx-arm64',
 }
+
+MOBILE_PLAYBACK_PLATFORMS = ('android', 'ios')
+ALL_PLAYBACK_MODULES = (*PLATFORM_DOTNET_RIDS.keys(), *MOBILE_PLAYBACK_PLATFORMS)
+
+ANDROID_ABI_RUST_TRIPLES = {
+    'arm64-v8a': 'aarch64-linux-android',
+    'x86_64': 'x86_64-linux-android',
+    'armeabi-v7a': 'armv7-linux-androideabi',
+}
+
+REQUIRED_ANDROID_DOTNET_FILES = (
+    'libcoreclr.so',
+    'Unbound.AndroidHost.dll',
+    'UnityEngine.CoreModule.dll',
+)
+
+SKIPPED_ANDROID_DOTNET_NATIVE_LIBS = frozenset({
+    'libhostfxr.so',
+    'libhostpolicy.so',
+    'libmscordaccore.so',
+    'libmscordbi.so',
+})
+
+IOS_SDK_SPECS = {
+    'iphoneos': ('device', 'aarch64-apple-ios'),
+    'iphonesimulator': ('simulator', 'aarch64-apple-ios-sim'),
+}
+
+IOS_TEMPLATE_DIRECTORY_BUILD_PROPS = """<Project>
+  <PropertyGroup>
+    <BaseIntermediateOutputPath Condition="'$(UnboundIosIntermediateDir)' != ''">$(UnboundIosIntermediateDir)/</BaseIntermediateOutputPath>
+    <BaseOutputPath Condition="'$(UnboundIosOutputDir)' != ''">$(UnboundIosOutputDir)/</BaseOutputPath>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>
+"""
 
 
 def is_windows_platform(platform_name):
@@ -519,6 +564,358 @@ def package_playback_engine(
     return archive
 
 
+def build_android_playback_manifest(version, abis):
+    """Build the `manifest.json` dictionary for an Android PlaybackEngine archive."""
+    return {
+        'platform': 'android',
+        'version': version,
+        'format': ANDROID_PLAYBACK_FORMAT,
+        'abis': list(abis),
+    }
+
+
+def build_ios_playback_manifest(version, sdks):
+    """Build the `manifest.json` dictionary for an iOS PlaybackEngine archive."""
+    return {
+        'platform': 'ios',
+        'version': version,
+        'format': IOS_PLAYBACK_FORMAT,
+        'sdks': list(sdks),
+    }
+
+
+def rewrite_ios_host_csproj_for_template(csproj_text):
+    """Convert `Unbound.IosHost.csproj` from a source-tree ProjectReference to a standalone Reference."""
+    project_ref = '<ProjectReference Include="../UnityEngine/UnityEngine.csproj" />'
+    standalone_ref = (
+        '<Reference Include="UnityEngine.CoreModule">\n'
+        '      <HintPath>../UnityEngine.CoreModule.dll</HintPath>\n'
+        '    </Reference>'
+    )
+    if project_ref not in csproj_text:
+        raise ValueError(
+            'Unbound.IosHost.csproj does not contain the expected UnityEngine ProjectReference'
+        )
+    return csproj_text.replace(project_ref, standalone_ref, 1)
+
+
+def _resolve_android_so(target, abi, android_libs_dir=None):
+    if android_libs_dir is not None:
+        candidate = Path(android_libs_dir) / abi / 'libunbound.so'
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f'missing {candidate}')
+    triple = ANDROID_ABI_RUST_TRIPLES[abi]
+    for profile in ('android-release', 'release'):
+        candidate = target / triple / profile / 'libunbound.so'
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f'missing libunbound.so for {abi} under {target / triple / "android-release"} '
+        f'(or release); build `cargo build --profile android-release -p unbound-android --target {triple}` first'
+    )
+
+
+def _find_optional_android_extra(abi, filename, search_dirs):
+    for base in search_dirs:
+        if base is None:
+            continue
+        candidate = Path(base) / abi / filename
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def package_android_playback_engine(
+    out,
+    target,
+    version,
+    abis=('arm64-v8a', 'x86_64'),
+    android_libs_dir=None,
+    android_dotnet_dir=None,
+    android_physx_dir=None,
+    ndk_strip=None,
+    dry_run=False,
+):
+    """Stage and archive `unbound-player-android.tar.gz` + `.sha256`."""
+    abi_list = [a.strip() for a in abis if a.strip()]
+    if not abi_list:
+        sys.exit('package: --android-abis must specify at least one ABI')
+    for abi in abi_list:
+        if abi not in ANDROID_ABI_RUST_TRIPLES:
+            supported = ', '.join(sorted(ANDROID_ABI_RUST_TRIPLES))
+            sys.exit(f'package: unsupported Android ABI "{abi}" (expected one of: {supported})')
+
+    dotnet_base = (
+        Path(android_dotnet_dir).resolve()
+        if android_dotnet_dir is not None
+        else (target / 'android-runtime')
+    )
+    resolved_abis = {}
+    for abi in abi_list:
+        try:
+            lib_so = _resolve_android_so(target, abi, android_libs_dir=android_libs_dir)
+        except FileNotFoundError as exc:
+            sys.exit(f'package: {exc}')
+        abi_dotnet = dotnet_base / abi
+        if not abi_dotnet.is_dir():
+            sys.exit(
+                f'package: missing pre-published .NET 10 Android runtime directory {abi_dotnet}; '
+                f'publish managed/Unbound.AndroidHost for {abi} first'
+            )
+        missing_dotnet = [
+            f for f in REQUIRED_ANDROID_DOTNET_FILES if not (abi_dotnet / f).is_file()
+        ]
+        if missing_dotnet:
+            sys.exit(
+                f'package: {abi_dotnet} is missing required runtime file(s): {", ".join(missing_dotnet)}'
+            )
+        physx_so = _find_optional_android_extra(
+            abi, 'libunbound_physx.so', (android_physx_dir, android_libs_dir)
+        )
+        cpp_shared = _find_optional_android_extra(
+            abi, 'libc++_shared.so', (android_physx_dir, android_libs_dir)
+        )
+        resolved_abis[abi] = {
+            'libunbound': lib_so,
+            'dotnet': abi_dotnet,
+            'physx': physx_so,
+            'cpp_shared': cpp_shared,
+        }
+
+    archive = out / playback_archive_filename('android')
+    root_name = 'unbound-player-android'
+    manifest = build_android_playback_manifest(version, abi_list)
+    if dry_run:
+        print(
+            json.dumps(
+                {
+                    'archive': str(archive),
+                    'rootName': root_name,
+                    'manifest': manifest,
+                    'abis': {
+                        abi: {
+                            'libunbound': str(info['libunbound']),
+                            'dotnet': str(info['dotnet']),
+                            'physx': str(info['physx']) if info['physx'] else None,
+                            'cppShared': str(info['cpp_shared']) if info['cpp_shared'] else None,
+                        }
+                        for abi, info in resolved_abis.items()
+                    },
+                },
+                indent=2,
+            )
+        )
+        return archive
+
+    out.mkdir(parents=True, exist_ok=True)
+    stage = out / 'stage-player-android'
+    shutil.rmtree(stage, ignore_errors=True)
+    package = stage / root_name
+    package.mkdir(parents=True)
+
+    for abi, info in resolved_abis.items():
+        lib_dest = package / 'lib' / abi
+        lib_dest.mkdir(parents=True, exist_ok=True)
+        packed_so = lib_dest / 'libunbound.so'
+        shutil.copy2(info['libunbound'], packed_so)
+        if ndk_strip is not None:
+            subprocess.run([str(ndk_strip), '--strip-debug', str(packed_so)], check=True)
+        if info['physx'] is not None:
+            packed_px = lib_dest / 'libunbound_physx.so'
+            shutil.copy2(info['physx'], packed_px)
+            if ndk_strip is not None:
+                subprocess.run([str(ndk_strip), '--strip-unneeded', str(packed_px)], check=True)
+        if info['cpp_shared'] is not None:
+            shutil.copy2(info['cpp_shared'], lib_dest / 'libc++_shared.so')
+
+        dotnet_dest = package / 'dotnet' / abi
+        dotnet_dest.mkdir(parents=True, exist_ok=True)
+        for src in sorted(info['dotnet'].iterdir()):
+            if not src.is_file():
+                continue
+            name = src.name
+            if name in SKIPPED_ANDROID_DOTNET_NATIVE_LIBS:
+                continue
+            if name.endswith(('.pdb', '.dbg')):
+                continue
+            if name.endswith(('.so', '.dll', '.jar')):
+                shutil.copy2(src, dotnet_dest / name)
+
+    shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE')
+    (package / 'VERSION').write_text(version + '\n', encoding='utf-8')
+    (package / 'manifest.json').write_text(
+        json.dumps(manifest, indent=2) + '\n', encoding='utf-8'
+    )
+    subprocess.run(
+        [sys.executable, ROOT / 'tools/release/notices.py',
+         '--out', package / 'THIRD_PARTY_NOTICES.md'],
+        check=True,
+    )
+
+    _write_archive(package, archive, 'android')
+    shutil.rmtree(stage)
+    return archive
+
+
+def _resolve_ios_staticlib(target, sdk_name, ios_libs_dir=None):
+    sdk_dir, rust_target = IOS_SDK_SPECS[sdk_name]
+    if ios_libs_dir is not None:
+        candidate = Path(ios_libs_dir) / sdk_dir / 'libunbound_ios.a'
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f'missing {candidate}')
+    for profile in ('ios-release', 'release'):
+        candidate = target / rust_target / profile / 'libunbound_ios.a'
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f'missing libunbound_ios.a for {sdk_name} under {target / rust_target / "ios-release"} '
+        f'(or release); build `cargo build --profile ios-release -p unbound-ios --target {rust_target}` first'
+    )
+
+
+def _find_optional_ios_physx(sdk_name, search_dirs):
+    sdk_dir, _ = IOS_SDK_SPECS[sdk_name]
+    for base in search_dirs:
+        if base is None:
+            continue
+        candidate = Path(base) / sdk_dir / 'libunbound_physx.a'
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def package_ios_playback_engine(
+    out,
+    target,
+    version,
+    sdks=('iphoneos', 'iphonesimulator'),
+    ios_libs_dir=None,
+    ios_physx_dir=None,
+    ios_managed_dir=None,
+    dry_run=False,
+):
+    """Stage and archive `unbound-player-ios.tar.gz` + `.sha256`."""
+    sdk_list = [s.strip() for s in sdks if s.strip()]
+    if not sdk_list:
+        sys.exit('package: --ios-sdks must specify at least one iOS SDK')
+    for sdk_name in sdk_list:
+        if sdk_name not in IOS_SDK_SPECS:
+            supported = ', '.join(sorted(IOS_SDK_SPECS))
+            sys.exit(f'package: unsupported iOS SDK "{sdk_name}" (expected one of: {supported})')
+
+    resolved_sdks = {}
+    for sdk_name in sdk_list:
+        try:
+            lib_ios = _resolve_ios_staticlib(target, sdk_name, ios_libs_dir=ios_libs_dir)
+        except FileNotFoundError as exc:
+            sys.exit(f'package: {exc}')
+        lib_physx = _find_optional_ios_physx(sdk_name, (ios_physx_dir, ios_libs_dir))
+        resolved_sdks[sdk_name] = {
+            'subdir': IOS_SDK_SPECS[sdk_name][0],
+            'libunbound_ios': lib_ios,
+            'libunbound_physx': lib_physx,
+        }
+
+    if ios_managed_dir is not None:
+        managed_src = Path(ios_managed_dir).resolve()
+    elif (target / 'managed-player' / 'UnityEngine.CoreModule.dll').is_file():
+        managed_src = target / 'managed-player'
+    else:
+        managed_src = target / 'managed'
+    if not (managed_src / 'UnityEngine.CoreModule.dll').is_file():
+        sys.exit(
+            f'package: {managed_src / "UnityEngine.CoreModule.dll"} is missing; '
+            'build managed/UnityEngine or pass --ios-managed-dir'
+        )
+
+    ios_host_src = ROOT / 'managed' / 'Unbound.IosHost'
+    csproj_src = ios_host_src / 'Unbound.IosHost.csproj'
+    trim_roots_src = ROOT / 'managed' / 'TrimRoots.xml'
+    bf_rd_src = ROOT / 'managed' / 'BinaryFormatterRd.xml'
+    for req in (csproj_src, trim_roots_src, bf_rd_src):
+        if not req.is_file():
+            sys.exit(f'package: missing required iOS managed host input {req}')
+
+    archive = out / playback_archive_filename('ios')
+    root_name = 'unbound-player-ios'
+    manifest = build_ios_playback_manifest(version, sdk_list)
+    if dry_run:
+        print(
+            json.dumps(
+                {
+                    'archive': str(archive),
+                    'rootName': root_name,
+                    'manifest': manifest,
+                    'managedSrc': str(managed_src),
+                    'sdks': {
+                        sdk_name: {
+                            'subdir': info['subdir'],
+                            'libunboundIos': str(info['libunbound_ios']),
+                            'libunboundPhysx': (
+                                str(info['libunbound_physx']) if info['libunbound_physx'] else None
+                            ),
+                        }
+                        for sdk_name, info in resolved_sdks.items()
+                    },
+                },
+                indent=2,
+            )
+        )
+        return archive
+
+    out.mkdir(parents=True, exist_ok=True)
+    stage = out / 'stage-player-ios'
+    shutil.rmtree(stage, ignore_errors=True)
+    package = stage / root_name
+    package.mkdir(parents=True)
+
+    for info in resolved_sdks.values():
+        sdk_dest = package / info['subdir']
+        sdk_dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(info['libunbound_ios'], sdk_dest / 'libunbound_ios.a')
+        if info['libunbound_physx'] is not None:
+            shutil.copy2(info['libunbound_physx'], sdk_dest / 'libunbound_physx.a')
+
+    managed_dest = package / 'managed'
+    ios_host_dest = managed_dest / 'Unbound.IosHost'
+    ios_host_dest.mkdir(parents=True, exist_ok=True)
+    for cs in sorted(ios_host_src.glob('*.cs')):
+        shutil.copy2(cs, ios_host_dest / cs.name)
+    rewritten_csproj = rewrite_ios_host_csproj_for_template(
+        csproj_src.read_text(encoding='utf-8')
+    )
+    (ios_host_dest / 'Unbound.IosHost.csproj').write_text(rewritten_csproj, encoding='utf-8')
+    (managed_dest / 'Directory.Build.props').write_text(
+        IOS_TEMPLATE_DIRECTORY_BUILD_PROPS, encoding='utf-8'
+    )
+    shutil.copy2(trim_roots_src, managed_dest / 'TrimRoots.xml')
+    shutil.copy2(bf_rd_src, managed_dest / 'BinaryFormatterRd.xml')
+    shutil.copy2(
+        managed_src / 'UnityEngine.CoreModule.dll',
+        managed_dest / 'UnityEngine.CoreModule.dll',
+    )
+    for facade in sorted(managed_src.glob('UnityEngine.*.dll')):
+        if facade.name != 'UnityEngine.CoreModule.dll':
+            shutil.copy2(facade, managed_dest / facade.name)
+
+    shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE')
+    (package / 'VERSION').write_text(version + '\n', encoding='utf-8')
+    (package / 'manifest.json').write_text(
+        json.dumps(manifest, indent=2) + '\n', encoding='utf-8'
+    )
+    subprocess.run(
+        [sys.executable, ROOT / 'tools/release/notices.py',
+         '--out', package / 'THIRD_PARTY_NOTICES.md'],
+        check=True,
+    )
+
+    _write_archive(package, archive, 'ios')
+    shutil.rmtree(stage)
+    return archive
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -541,6 +938,51 @@ def main():
         help='explicit .NET 10 runtime installation root for --playback-engine',
     )
     parser.add_argument(
+        '--android-abis',
+        default='arm64-v8a,x86_64',
+        help='comma-separated Android ABIs to bundle for --playback-engine --platform android',
+    )
+    parser.add_argument(
+        '--android-libs-dir',
+        type=Path,
+        help='optional directory containing <abi>/libunbound.so (and optional libunbound_physx.so)',
+    )
+    parser.add_argument(
+        '--android-dotnet-dir',
+        type=Path,
+        help='directory containing <abi>/ pre-published Unbound.AndroidHost .NET 10 Android runtime',
+    )
+    parser.add_argument(
+        '--android-physx-dir',
+        type=Path,
+        help='optional directory containing <abi>/libunbound_physx.so (and libc++_shared.so)',
+    )
+    parser.add_argument(
+        '--ndk-strip',
+        type=Path,
+        help='optional path to NDK llvm-strip to strip debug info from Android .so files',
+    )
+    parser.add_argument(
+        '--ios-sdks',
+        default='iphoneos,iphonesimulator',
+        help='comma-separated iOS SDKs to bundle for --playback-engine --platform ios',
+    )
+    parser.add_argument(
+        '--ios-libs-dir',
+        type=Path,
+        help='optional directory containing device/ and simulator/ libunbound_ios.a archives',
+    )
+    parser.add_argument(
+        '--ios-physx-dir',
+        type=Path,
+        help='optional directory containing device/ and simulator/ libunbound_physx.a archives',
+    )
+    parser.add_argument(
+        '--ios-managed-dir',
+        type=Path,
+        help='optional directory containing UnityEngine.CoreModule.dll for iOS NativeAOT template',
+    )
+    parser.add_argument(
         '--dry-run',
         action='store_true',
         help='validate inputs and print planned layout JSON without writing archives (--playback-engine)',
@@ -559,6 +1001,31 @@ def main():
         return
 
     if args.playback_engine:
+        if args.platform == 'android':
+            package_android_playback_engine(
+                out=out,
+                target=target,
+                version=version,
+                abis=args.android_abis.split(','),
+                android_libs_dir=args.android_libs_dir,
+                android_dotnet_dir=args.android_dotnet_dir,
+                android_physx_dir=args.android_physx_dir,
+                ndk_strip=args.ndk_strip,
+                dry_run=args.dry_run,
+            )
+            return
+        if args.platform == 'ios':
+            package_ios_playback_engine(
+                out=out,
+                target=target,
+                version=version,
+                sdks=args.ios_sdks.split(','),
+                ios_libs_dir=args.ios_libs_dir,
+                ios_physx_dir=args.ios_physx_dir,
+                ios_managed_dir=args.ios_managed_dir,
+                dry_run=args.dry_run,
+            )
+            return
         package_playback_engine(
             platform_name=args.platform,
             out=out,

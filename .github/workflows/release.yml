@@ -323,12 +323,233 @@ jobs:
             dist/unbound-player-${{ matrix.platform }}.*
           if-no-files-found: error
 
+  playback-android:
+    if: "!startsWith(github.ref, 'refs/tags/hub-v')"
+    name: playback-engine (android)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/tests/
+      - name: Free disk space (keep Android SDK/NDK)
+        run: |
+          sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
+          wait
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config python3
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-android-${{ hashFiles('managed/**/*.csproj', 'managed/Directory.Build.props') }}
+          restore-keys: |
+            nuget-android-
+      - name: Install Rust toolchain and Android targets
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+          rustc --version
+      - name: Cache Rust build artifacts (Android)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-playback-android
+          cache-all-crates: true
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+      - name: Cache Unity 6000.0 API reference
+        id: unity-ref-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/unbound-cache/editors
+          key: unity-ref-linux-x86_64-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
+      - name: Fetch Unity 6000.0 API reference
+        if: steps.unity-ref-cache.outputs.cache-hit != 'true'
+        env:
+          UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+        run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
+      - name: Save Unity 6000.0 API reference cache
+        if: steps.unity-ref-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/unbound-cache/editors
+          key: unity-ref-linux-x86_64-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
+      - name: Build Android libunbound.so, PhysX, and .NET 10 CoreCLR runtime
+        env:
+          UNBOUND_REQUIRE_API_REFERENCE: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_ROOT" ]; then
+            NDK_ROOT="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          test -d "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export ANDROID_NDK_HOME="$NDK_ROOT"
+          LLVM_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          # Cross-compile Rust libunbound.so for arm64-v8a and x86_64.
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM_BIN/aarch64-linux-android24-clang" \
+          CC_aarch64_linux_android="$LLVM_BIN/aarch64-linux-android24-clang" \
+          CXX_aarch64_linux_android="$LLVM_BIN/aarch64-linux-android24-clang++" \
+          AR_aarch64_linux_android="$LLVM_BIN/llvm-ar" \
+            cargo build --profile android-release --locked -p unbound-android --target aarch64-linux-android
+
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$LLVM_BIN/x86_64-linux-android24-clang" \
+          CC_x86_64_linux_android="$LLVM_BIN/x86_64-linux-android24-clang" \
+          CXX_x86_64_linux_android="$LLVM_BIN/x86_64-linux-android24-clang++" \
+          AR_x86_64_linux_android="$LLVM_BIN/llvm-ar" \
+            cargo build --profile android-release --locked -p unbound-android --target x86_64-linux-android
+
+          # Build precompiled Android PhysX + NvCloth + Mbed TLS + libtess2 (+ libc++_shared.so).
+          cargo run --release --locked -p unbound-build --bin build-mobile-physx -- \
+            android --abi arm64-v8a --out target/android-physx/arm64-v8a
+          cargo run --release --locked -p unbound-build --bin build-mobile-physx -- \
+            android --abi x86_64 --out target/android-physx/x86_64
+
+          # Pre-publish .NET 10 CoreCLR Android runtimes (ReadyToRun).
+          dotnet publish managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj \
+            -c Release -r android-arm64 --self-contained true \
+            -p:UseMonoRuntime=false -p:PublishReadyToRun=true \
+            -o target/android-runtime/arm64-v8a
+          dotnet publish managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj \
+            -c Release -r android-x64 --self-contained true \
+            -p:UseMonoRuntime=false -p:PublishReadyToRun=true \
+            -o target/android-runtime/x86_64
+
+          tag=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag=(--tag "$GITHUB_REF_NAME"); fi
+          python3 tools/release/package.py \
+            --playback-engine --platform android \
+            --android-abis arm64-v8a,x86_64 \
+            --android-dotnet-dir target/android-runtime \
+            --android-physx-dir target/android-physx \
+            --ndk-strip "$LLVM_BIN/llvm-strip" \
+            --out dist "${tag[@]}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: playback-android
+          path: dist/unbound-player-android.*
+          if-no-files-found: error
+
+  playback-ios:
+    if: "!startsWith(github.ref, 'refs/tags/hub-v')"
+    name: playback-engine (ios)
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/tests/
+      - name: Install CMake and Ninja
+        run: brew install cmake ninja || true
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-ios-${{ hashFiles('managed/**/*.csproj', 'managed/Directory.Build.props') }}
+          restore-keys: |
+            nuget-ios-
+      - name: Install Rust toolchain and iOS targets
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustc --version
+      - name: Cache Rust build artifacts (iOS)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-playback-ios
+          cache-all-crates: true
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+      - name: Cache Unity 6000.0 API reference
+        id: unity-ref-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/unbound-cache/editors
+          key: unity-ref-macos-arm64-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
+      - name: Fetch Unity 6000.0 API reference
+        if: steps.unity-ref-cache.outputs.cache-hit != 'true'
+        env:
+          UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+        run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
+      - name: Save Unity 6000.0 API reference cache
+        if: steps.unity-ref-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/unbound-cache/editors
+          key: unity-ref-macos-arm64-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
+      - name: Build iOS libunbound_ios.a, PhysX, and managed NativeAOT template
+        env:
+          UNBOUND_REQUIRE_API_REFERENCE: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+        run: |
+          cargo build --profile ios-release --locked -p unbound-ios --target aarch64-apple-ios
+          cargo build --profile ios-release --locked -p unbound-ios --target aarch64-apple-ios-sim
+
+          cargo run --release --locked -p unbound-build --bin build-mobile-physx -- \
+            ios --sdk iphoneos --out target/ios-physx/device
+          cargo run --release --locked -p unbound-build --bin build-mobile-physx -- \
+            ios --sdk iphonesimulator --out target/ios-physx/simulator
+
+          dotnet build managed/UnityEngine/UnityEngine.csproj -c Release -o target/ios-managed
+
+          tag=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag=(--tag "$GITHUB_REF_NAME"); fi
+          python3 tools/release/package.py \
+            --playback-engine --platform ios \
+            --ios-sdks iphoneos,iphonesimulator \
+            --ios-physx-dir target/ios-physx \
+            --ios-managed-dir target/ios-managed \
+            --out dist "${tag[@]}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: playback-ios
+          path: dist/unbound-player-ios.*
+          if-no-files-found: error
+
   release:
-    needs: [hub, build]
+    needs: [hub, build, playback-android, playback-ios]
     if: >-
       always() && github.event_name == 'push' && needs.hub.result == 'success' &&
-      (needs.build.result == 'success' ||
-       (startsWith(github.ref, 'refs/tags/hub-v') && needs.build.result == 'skipped'))
+      ((needs.build.result == 'success' &&
+        needs.playback-android.result == 'success' &&
+        needs.playback-ios.result == 'success') ||
+       (startsWith(github.ref, 'refs/tags/hub-v') &&
+        needs.build.result == 'skipped' &&
+        needs.playback-android.result == 'skipped' &&
+        needs.playback-ios.result == 'skipped'))
     runs-on: ubuntu-latest
     environment: release
     permissions:

@@ -412,6 +412,143 @@ class PackageHelperTests(unittest.TestCase):
             self.assertEqual(sign_idx, strip_idx + 1)
             self.assertEqual(verify_idx, sign_idx + 1)
 
+    def test_android_playback_engine_packaging_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'target'
+            dotnet_dir = root / 'android-runtime'
+            physx_dir = root / 'android-physx'
+            out = root / 'dist'
+
+            for abi, triple in (('arm64-v8a', 'aarch64-linux-android'), ('x86_64', 'x86_64-linux-android')):
+                so_dir = target / triple / 'android-release'
+                so_dir.mkdir(parents=True)
+                (so_dir / 'libunbound.so').write_bytes(f'ELF-{abi}'.encode())
+
+                px_abi = physx_dir / abi
+                px_abi.mkdir(parents=True)
+                (px_abi / 'libunbound_physx.so').write_bytes(f'PX-{abi}'.encode())
+                (px_abi / 'libc++_shared.so').write_bytes(b'CPP')
+
+                rt_abi = dotnet_dir / abi
+                rt_abi.mkdir(parents=True)
+                (rt_abi / 'libcoreclr.so').write_bytes(b'CORECLR')
+                (rt_abi / 'libhostfxr.so').write_bytes(b'SKIP_ME')
+                (rt_abi / 'Unbound.AndroidHost.dll').write_bytes(b'HOST')
+                (rt_abi / 'UnityEngine.CoreModule.dll').write_bytes(b'CORE')
+                (rt_abi / 'System.Private.CoreLib.dll').write_bytes(b'BCL')
+                (rt_abi / 'debug.pdb').write_bytes(b'PDB_SKIP')
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                package.package_android_playback_engine(
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    abis=('arm64-v8a', 'x86_64'),
+                    android_dotnet_dir=dotnet_dir,
+                    android_physx_dir=physx_dir,
+                    dry_run=True,
+                )
+            plan = json.loads(buf.getvalue())
+            self.assertEqual(plan['rootName'], 'unbound-player-android')
+            self.assertEqual(plan['manifest']['format'], 'unbound-android-playback-v1')
+            self.assertEqual(plan['manifest']['abis'], ['arm64-v8a', 'x86_64'])
+            self.assertFalse((out / 'unbound-player-android.tar.gz').exists())
+
+            def fake_run(cmd, **_kwargs):
+                if len(cmd) >= 4 and str(cmd[1]).endswith('notices.py'):
+                    Path(cmd[3]).write_text('notices\n', encoding='utf-8')
+                return mock.Mock(returncode=0, stdout='')
+
+            with mock.patch.object(package.subprocess, 'run', side_effect=fake_run):
+                archive = package.package_android_playback_engine(
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    abis=('arm64-v8a', 'x86_64'),
+                    android_dotnet_dir=dotnet_dir,
+                    android_physx_dir=physx_dir,
+                )
+
+            self.assertEqual(archive.name, 'unbound-player-android.tar.gz')
+            self.assertTrue((out / 'unbound-player-android.tar.gz.sha256').is_file())
+            with tarfile.open(archive, 'r:gz') as tf:
+                names = set(tf.getnames())
+                self.assertIn('unbound-player-android/lib/arm64-v8a/libunbound.so', names)
+                self.assertIn('unbound-player-android/lib/arm64-v8a/libunbound_physx.so', names)
+                self.assertIn('unbound-player-android/lib/arm64-v8a/libc++_shared.so', names)
+                self.assertIn('unbound-player-android/lib/x86_64/libunbound.so', names)
+                self.assertIn('unbound-player-android/dotnet/arm64-v8a/libcoreclr.so', names)
+                self.assertIn('unbound-player-android/dotnet/arm64-v8a/Unbound.AndroidHost.dll', names)
+                self.assertNotIn('unbound-player-android/dotnet/arm64-v8a/libhostfxr.so', names)
+                self.assertNotIn('unbound-player-android/dotnet/arm64-v8a/debug.pdb', names)
+                manifest = json.loads(
+                    tf.extractfile('unbound-player-android/manifest.json').read().decode('utf-8')
+                )
+                self.assertEqual(manifest['format'], 'unbound-android-playback-v1')
+                self.assertEqual(manifest['abis'], ['arm64-v8a', 'x86_64'])
+
+    def test_ios_playback_engine_packaging_and_csproj_rewrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'target'
+            physx_dir = root / 'ios-physx'
+            managed_dir = root / 'ios-managed'
+            out = root / 'dist'
+
+            for sdk_name, (subdir, rust_target) in package.IOS_SDK_SPECS.items():
+                lib_dir = target / rust_target / 'ios-release'
+                lib_dir.mkdir(parents=True)
+                (lib_dir / 'libunbound_ios.a').write_bytes(f'AR-{sdk_name}'.encode())
+                px_dir = physx_dir / subdir
+                px_dir.mkdir(parents=True)
+                (px_dir / 'libunbound_physx.a').write_bytes(f'PX-{sdk_name}'.encode())
+
+            managed_dir.mkdir(parents=True)
+            (managed_dir / 'UnityEngine.CoreModule.dll').write_bytes(b'CORE')
+            (managed_dir / 'UnityEngine.PhysicsModule.dll').write_bytes(b'PHYS')
+
+            def fake_run(cmd, **_kwargs):
+                if len(cmd) >= 4 and str(cmd[1]).endswith('notices.py'):
+                    Path(cmd[3]).write_text('notices\n', encoding='utf-8')
+                return mock.Mock(returncode=0, stdout='')
+
+            with mock.patch.object(package.subprocess, 'run', side_effect=fake_run):
+                archive = package.package_ios_playback_engine(
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    sdks=('iphoneos', 'iphonesimulator'),
+                    ios_physx_dir=physx_dir,
+                    ios_managed_dir=managed_dir,
+                )
+
+            self.assertEqual(archive.name, 'unbound-player-ios.tar.gz')
+            self.assertTrue((out / 'unbound-player-ios.tar.gz.sha256').is_file())
+            with tarfile.open(archive, 'r:gz') as tf:
+                names = set(tf.getnames())
+                self.assertIn('unbound-player-ios/device/libunbound_ios.a', names)
+                self.assertIn('unbound-player-ios/device/libunbound_physx.a', names)
+                self.assertIn('unbound-player-ios/simulator/libunbound_ios.a', names)
+                self.assertIn('unbound-player-ios/simulator/libunbound_physx.a', names)
+                self.assertIn('unbound-player-ios/managed/UnityEngine.CoreModule.dll', names)
+                self.assertIn('unbound-player-ios/managed/UnityEngine.PhysicsModule.dll', names)
+                self.assertIn('unbound-player-ios/managed/Directory.Build.props', names)
+                self.assertIn('unbound-player-ios/managed/TrimRoots.xml', names)
+                self.assertIn('unbound-player-ios/managed/BinaryFormatterRd.xml', names)
+                self.assertIn('unbound-player-ios/managed/Unbound.IosHost/Unbound.IosHost.csproj', names)
+                csproj = tf.extractfile(
+                    'unbound-player-ios/managed/Unbound.IosHost/Unbound.IosHost.csproj'
+                ).read().decode('utf-8')
+                self.assertNotIn('ProjectReference', csproj)
+                self.assertIn('<HintPath>../UnityEngine.CoreModule.dll</HintPath>', csproj)
+                manifest = json.loads(
+                    tf.extractfile('unbound-player-ios/manifest.json').read().decode('utf-8')
+                )
+                self.assertEqual(manifest['format'], 'unbound-ios-playback-v1')
+                self.assertEqual(manifest['sdks'], ['iphoneos', 'iphonesimulator'])
+
 
 if __name__ == '__main__':
     unittest.main()
