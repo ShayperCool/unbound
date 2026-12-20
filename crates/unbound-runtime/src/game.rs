@@ -8,15 +8,75 @@ use crate::{
     watch::{Changes, ProjectWatcher},
 };
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::{
     collections::BTreeMap,
+    fmt,
+    str::FromStr,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Instant,
 };
+
+/// Controls whether per-frame GPU rendering executes on every simulation tick, lazily on explicit
+/// capture/render requests, or never (pure CPU simulation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderMode {
+    /// Render every frame normally (default).
+    #[default]
+    Always,
+    /// Skip GPU initialization and per-frame rendering during simulation ticks; lazily initialize
+    /// the offscreen renderer on first explicit render/screenshot request, render one frame, and
+    /// immediately resume zero-render ticking.
+    OnDemand,
+    /// Pure CPU simulation: zero GPU initialization and zero frame rendering unless explicitly
+    /// forced or switched to another mode mid-session.
+    None,
+}
+
+impl RenderMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Ok(Self::Always),
+            "on-demand" | "on_demand" | "ondemand" => Ok(Self::OnDemand),
+            "none" | "no-render" | "no_render" => Ok(Self::None),
+            other => Err(format!(
+                "invalid render mode '{other}': expected 'always', 'on-demand' (or 'on_demand'), or 'none'"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::OnDemand => "on_demand",
+            Self::None => "none",
+        }
+    }
+
+    /// Whether normal simulation ticks skip GPU rendering in this mode.
+    pub const fn skips_frame_render(self) -> bool {
+        !matches!(self, Self::Always)
+    }
+}
+
+impl FromStr for RenderMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for RenderMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Set when an edit cannot be patched into the running game: the session stops and the caller
 /// starts the game again with the new code, as the Editor's "Stop Playing and Recompile" does.
@@ -359,6 +419,13 @@ impl FrameInput {
     /// When [`Self::EDITOR_FLAG_VSYNC_OVERRIDE`] is set: `1` enables display-refresh VSync pacing
     /// (Edit Mode, Paused Play Mode, or Game View VSync ON); `0` runs uncapped (Game View VSync OFF).
     pub const EDITOR_FLAG_VSYNC_ENABLED: u32 = 1 << 2;
+    /// Skips per-frame camera rendering, SRP/URP passes, overlay canvas GPU draws, and Editor Scene
+    /// View rendering on this tick while preserving full gameplay simulation (`FixedUpdate`,
+    /// `Update`, `LateUpdate`, `Animator`, `Canvas` layout, `Camera` matrices, `WaitForEndOfFrame`).
+    pub const EDITOR_FLAG_SKIP_RENDER: u32 = 1 << 3;
+    /// Executes one full Play simulation tick even while `EditorApplication.isPaused` is true,
+    /// without requiring a per-frame managed JSON/FFI step call during tight batch stepping.
+    pub const EDITOR_FLAG_FORCE_STEP: u32 = 1 << 4;
 }
 
 /// A macOS Cocoa tablet proximity or point event; the layout matches `PenEvent` in the managed
@@ -1103,6 +1170,23 @@ impl Game {
         self.frames as u32
     }
 
+    /// Configured fixed frame delta in seconds (`1.0 / fixed_fps`), when deterministic fixed-rate
+    /// stepping is active.
+    pub fn fixed_delta(&self) -> Option<f64> {
+        self.fixed_delta
+    }
+
+    /// Configured fixed frame rate in frames per second, when deterministic fixed-rate stepping is
+    /// active.
+    pub fn fixed_fps(&self) -> Option<f64> {
+        self.fixed_delta.map(|d| 1.0 / d)
+    }
+
+    /// Number of completed GPU frames (`Command::EndFrame`) submitted to the active render backend.
+    pub fn gpu_submitted_frames(&self) -> u64 {
+        state::backend().gpu_submitted_frame_id()
+    }
+
     /// Invokes a managed host control method with raw JSON request/response bytes.
     pub fn call_managed_raw(&self, method: &str, body: &[u8]) -> Result<Vec<u8>> {
         self.runtime.call_raw(method, body)
@@ -1120,6 +1204,18 @@ impl Game {
     /// Runs a single headless frame with zero hardware input, merged with any queued scripted or
     /// live inputs inside [`Game::frame`]. Returns `false` when the game asked to quit.
     pub fn step_headless_frame(&mut self, width: i32, height: i32) -> bool {
+        self.step_headless_frame_with_flags(width, height, 0)
+    }
+
+    /// Runs a single headless frame with explicit [`FrameInput::editor_flags`] (such as
+    /// [`FrameInput::EDITOR_FLAG_SKIP_RENDER`] or [`FrameInput::EDITOR_FLAG_FORCE_STEP`]).
+    /// Returns `false` when the game asked to quit.
+    pub fn step_headless_frame_with_flags(
+        &mut self,
+        width: i32,
+        height: i32,
+        editor_flags: u32,
+    ) -> bool {
         let fixed_step = self.fixed_delta.unwrap_or(0.0);
         let dt = if self.frames == 0 {
             0.0
@@ -1156,7 +1252,7 @@ impl Game {
             warp_y: 0.0,
             pen_events: std::ptr::null(),
             pen_event_count: 0,
-            editor_flags: 0,
+            editor_flags,
             fixed_step,
         };
         self.frame(&input)
@@ -1385,6 +1481,17 @@ impl Game {
 
     /// Runs frames without a window: for tests and for checking that a game boots.
     pub fn run_headless(&mut self, frames: u32, width: i32, height: i32) {
+        self.run_headless_with_flags(frames, width, height, 0);
+    }
+
+    /// Runs `frames` headless frames with explicit [`FrameInput::editor_flags`].
+    pub fn run_headless_with_flags(
+        &mut self,
+        frames: u32,
+        width: i32,
+        height: i32,
+        editor_flags: u32,
+    ) {
         let started = Instant::now();
         let mut last = Instant::now();
         for i in 0..frames {
@@ -1423,7 +1530,7 @@ impl Game {
                 warp_y: 0.0,
                 pen_events: std::ptr::null(),
                 pen_event_count: 0,
-                editor_flags: 0,
+                editor_flags,
                 fixed_step: 0.0,
             };
             self.apply_changes();

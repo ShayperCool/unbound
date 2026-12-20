@@ -66,6 +66,27 @@ pub struct RenderResources {
 /// The renderer's GPU device, made once by [`start`] before the game boots.
 static STARTED: std::sync::Mutex<Option<RenderResources>> = std::sync::Mutex::new(None);
 
+/// Forces selection of a wgpu software/fallback adapter (e.g. Mesa Lavapipe / Windows WARP)
+/// when set via `--software-gpu` or `UNBOUND_SOFTWARE_GPU=1`.
+static SOFTWARE_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Configures explicit CPU software adapter fallback (`--software-gpu`).
+pub fn set_software_gpu(enabled: bool) {
+    SOFTWARE_GPU.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns true when explicit CPU software rendering was requested via [`set_software_gpu`] or
+/// `UNBOUND_SOFTWARE_GPU=1`.
+pub fn software_gpu() -> bool {
+    if SOFTWARE_GPU.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    std::env::var("UNBOUND_SOFTWARE_GPU").is_ok_and(|v| {
+        let trimmed = v.trim();
+        !(trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
+    })
+}
+
 /// Whether `$DISPLAY` (its value) names an X11 display.
 fn names_x11_display(display: Option<&std::ffi::OsStr>) -> bool {
     display.is_some_and(|name| !name.is_empty())
@@ -102,8 +123,9 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
         },
     });
 
-    let force_fallback_adapter = std::env::var("WGPU_FORCE_FALLBACK_ADAPTER")
-        .map_or(false, |v| !(v.is_empty() || v == "0" || v == "false"));
+    let force_fallback_adapter = software_gpu()
+        || std::env::var("WGPU_FORCE_FALLBACK_ADAPTER")
+            .map_or(false, |v| !(v.is_empty() || v == "0" || v == "false"));
     let desired_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
         .ok()
         .filter(|name| !name.is_empty())
@@ -132,7 +154,21 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
             force_fallback_adapter,
             apply_limit_buckets: false,
         }))
-        .ok();
+        .ok()
+        .filter(adapter_usable);
+
+        // If no usable hardware adapter was found and software fallback wasn't already tried,
+        // fall back cleanly to a wgpu software adapter (e.g. Mesa Lavapipe / Windows WARP).
+        if selected_adapter.is_none() && !force_fallback_adapter {
+            selected_adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+            .ok()
+            .filter(adapter_usable);
+        }
     }
 
     let adapter = selected_adapter?;
@@ -373,13 +409,32 @@ pub fn start(device: GraphicsDevice) -> bool {
 /// [`start`], knowing whether `device` was explicitly forced on the command line (e.g.
 /// `--force-vulkan`, which skips Windows' automatic DX12 fallback).
 pub fn start_with_forced(device: GraphicsDevice, forced: bool) -> bool {
-    let candidates = candidate_backends(
+    start_internal(device, forced, false)
+}
+
+/// Starts a headless/offscreen graphics device for `device`. When running on Linux with
+/// `--software-gpu` or when OpenGL Core cannot start (e.g. headless container without `$DISPLAY`
+/// or without hardware GL), falls back cleanly to Vulkan (hardware or software Lavapipe).
+pub fn start_headless_with_forced(device: GraphicsDevice, forced: bool) -> bool {
+    start_internal(device, forced, true)
+}
+
+fn start_internal(device: GraphicsDevice, forced: bool, headless: bool) -> bool {
+    let mut candidates = candidate_backends(
         device,
         unbound_compat::HostOs::current(),
         cfg!(windows),
         forced,
         wgpu::Backends::from_env(),
     );
+    if headless && unbound_compat::HostOs::current() == unbound_compat::HostOs::Linux {
+        if software_gpu() && !forced {
+            // Mesa Lavapipe exposes a Vulkan software adapter and works without X11 $DISPLAY.
+            candidates = vec![wgpu::Backends::VULKAN];
+        } else if !forced && !candidates.contains(&wgpu::Backends::VULKAN) {
+            candidates.push(wgpu::Backends::VULKAN);
+        }
+    }
     if candidates.is_empty() {
         return false;
     }
@@ -394,7 +449,7 @@ pub fn start_with_forced(device: GraphicsDevice, forced: bool) -> bool {
                 "the {device} graphics device draws into an X11 window and $DISPLAY names no X11 \
                  display (under Wayland: Xwayland)"
             );
-            return false;
+            continue;
         }
         if let Some(resources) = initialize_renderer(backends) {
             used_backend = backends;
@@ -428,6 +483,16 @@ pub fn try_take_started(device: GraphicsDevice) -> Option<RenderResources> {
     let started = || STARTED.lock().unwrap_or_else(|e| e.into_inner()).take();
     started().or_else(|| {
         start(device);
+        started()
+    })
+}
+
+/// Like [`try_take_started`], using headless/offscreen fallback rules (including Vulkan software
+/// adapter fallback on GPU-less Linux hosts or when `--software-gpu` is enabled).
+pub fn try_take_started_headless(device: GraphicsDevice, forced: bool) -> Option<RenderResources> {
+    let started = || STARTED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    started().or_else(|| {
+        start_headless_with_forced(device, forced);
         started()
     })
 }

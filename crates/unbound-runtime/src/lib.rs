@@ -91,10 +91,10 @@ pub mod watch;
 pub use config::GameOptions;
 pub use game::{
     DEFINES_VARIABLE, FRAME_STATUS_ENTERING_PLAY, FRAME_STATUS_PAUSED, FRAME_STATUS_PLAYING,
-    FrameInput, Game, KeyEvent, PenEvent, SCRIPT_RELOAD_VARIABLE, SESSION_STATE_FILE_VARIABLE,
-    STARTUP_COMPILE_RELAUNCHES_VARIABLE, has_custom_editor_windows, hierarchy_revision,
-    play_state_flags, restart_in_debug, restart_requested, scripting_define_overrides,
-    startup_compile_restart_requested, take_session_state_snapshot,
+    FrameInput, Game, KeyEvent, PenEvent, RenderMode, SCRIPT_RELOAD_VARIABLE,
+    SESSION_STATE_FILE_VARIABLE, STARTUP_COMPILE_RELAUNCHES_VARIABLE, has_custom_editor_windows,
+    hierarchy_revision, play_state_flags, restart_in_debug, restart_requested,
+    scripting_define_overrides, startup_compile_restart_requested, take_session_state_snapshot,
 };
 pub use native_api::{LogSink, set_log_sink};
 pub use plugin_import::{prepare_plugins, prepare_plugins_and_scan};

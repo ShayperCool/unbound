@@ -490,6 +490,25 @@ pub fn start_device_with_forced(device: unbound_compat::GraphicsDevice, forced: 
     render::device::start_with_forced(device, forced)
 }
 
+/// Starts a headless/offscreen graphics device, allowing automatic Vulkan / CPU software adapter
+/// fallback when no hardware GPU or X11 display is available (or when `--software-gpu` is set).
+pub fn start_headless_device_with_forced(
+    device: unbound_compat::GraphicsDevice,
+    forced: bool,
+) -> bool {
+    render::device::start_headless_with_forced(device, forced)
+}
+
+/// Configures explicit CPU software adapter fallback (`--software-gpu`).
+pub fn set_software_gpu(enabled: bool) {
+    render::device::set_software_gpu(enabled);
+}
+
+/// Returns whether explicit CPU software adapter rendering is enabled.
+pub fn software_gpu() -> bool {
+    render::device::software_gpu()
+}
+
 /// Offers the graphics device's own plugin interfaces (`IUnityGraphicsVulkan` on Vulkan,
 /// `IUnityGraphicsMetal` on Metal), before any plugin loads; their device handles are filled
 /// once the renderer is up. On OpenGL Core the Vulkan interfaces are answered too, as the Editor
@@ -602,6 +621,21 @@ pub struct HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
+    /// Returns `"software"` when backed by a CPU software adapter (e.g. Lavapipe/WARP) and `"gpu"`
+    /// for hardware-accelerated adapters.
+    pub fn backend_kind(&self) -> &'static str {
+        if self.resources.adapter_info.device_type == wgpu::DeviceType::Cpu {
+            "software"
+        } else {
+            "gpu"
+        }
+    }
+
+    /// Returns the human-readable wgpu adapter name.
+    pub fn adapter_name(&self) -> &str {
+        &self.resources.adapter_info.name
+    }
+
     /// Captures the latest rendered offscreen frame as a lossless PNG file at `path`.
     pub fn capture_png(&self, width: u32, height: u32, path: &std::path::Path) -> Result<()> {
         render::capture_latest_png(&self.resources, &self.captures, (width, height), path)
@@ -688,8 +722,50 @@ pub fn init_headless_renderer_with_precompiled(
     precompiled: Option<Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
     metal_packed_measured: bool,
 ) -> Result<HeadlessRenderer> {
-    let resources = render::device::try_take_started(unbound_runtime::graphics_device::get())
-        .context("no graphics device available for headless rendering")?;
+    init_headless_renderer_internal(
+        backend,
+        shader_roots,
+        shader_compiler,
+        precompiled,
+        metal_packed_measured,
+        false,
+    )
+}
+
+/// Lazily initializes an offscreen [`HeadlessRenderer`] (used by `RenderMode::OnDemand`), starting
+/// the headless graphics device on demand (hardware GPU first, falling back to CPU software
+/// adapter when unavailable or when `--software-gpu` is enabled) and draining any queued uploads
+/// in `backend` into the newly created renderer.
+pub fn init_headless_renderer_lazy(
+    backend: &Arc<GpuBackend>,
+    shader_roots: &[PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    metal_packed_measured: bool,
+    forced_device: bool,
+) -> Result<HeadlessRenderer> {
+    init_headless_renderer_internal(
+        backend,
+        shader_roots,
+        shader_compiler,
+        None,
+        metal_packed_measured,
+        forced_device,
+    )
+}
+
+fn init_headless_renderer_internal(
+    backend: &Arc<GpuBackend>,
+    shader_roots: &[PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    precompiled: Option<Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
+    metal_packed_measured: bool,
+    forced_device: bool,
+) -> Result<HeadlessRenderer> {
+    let resources = render::device::try_take_started_headless(
+        unbound_runtime::graphics_device::get(),
+        forced_device,
+    )
+    .context("no graphics device available for headless rendering")?;
     publish_gpu_mobile_texture_bypass(resources.device.features());
     backend.set_gpu_upload_flusher(
         resources.device.clone(),
