@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 mod archive;
 mod engines;
+mod update;
 pub use engines::{Engine, engines, import, install, lease, remove, verify};
+pub use update::{bootstrap, failed_version, ready, stage_hub, staged_version};
 
 const PROTOCOL: u32 = 1;
 type Progress<'a> = dyn Fn(&str, u64, u64) + 'a;
@@ -156,9 +158,9 @@ impl Store {
                 .filter(|p| p.is_absolute())
         };
         // A local fixture repository is available for development and integration tests only.
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         let fixtures = absolute("UNBOUND_HUB_FIXTURES");
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(debug_assertions, test)))]
         let fixtures: Option<PathBuf> = None;
         let custom =
             absolute("UNBOUND_HUB_HOME").or_else(|| fixtures.as_ref().map(|d| d.join(".hub")));
@@ -279,7 +281,17 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn lock(path: &Path) -> Result<File> {
+struct ChangeLock(File);
+
+impl Drop for ChangeLock {
+    fn drop(&mut self) {
+        // On Unix a concurrently starting process can hold a copy of the file
+        // descriptor until exec. Drop the lock rather than waiting for it to close.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path) -> Result<ChangeLock> {
     let file = File::options()
         .create(true)
         .truncate(false)
@@ -288,8 +300,8 @@ fn lock(path: &Path) -> Result<File> {
         .open(path)?;
     file.try_lock()
         .context("Another Hub is already changing this installation. Try again shortly.")?;
-    Ok(file)
+    Ok(ChangeLock(file))
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

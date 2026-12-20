@@ -15,7 +15,7 @@ fn fixture() -> (TempDir, Store) {
     (temp, store)
 }
 
-fn tar_file(dir: &Path, name: &str, files: &[(&str, &[u8])]) -> Artifact {
+pub(crate) fn tar_file(dir: &Path, name: &str, files: &[(&str, &[u8])]) -> Artifact {
     let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
         flate2::Compression::fast(),
@@ -40,7 +40,7 @@ fn artifact(dir: &Path, name: &str, data: &[u8]) -> Artifact {
     }
 }
 
-fn signed_index(dir: &Path, index: serde_json::Value) -> PathBuf {
+pub(crate) fn signed_index(dir: &Path, index: serde_json::Value) -> PathBuf {
     let key = Ed25519KeyPair::from_seed_unchecked(&[3; 32]).unwrap();
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("public.key"), STANDARD.encode(key.public_key())).unwrap();
@@ -126,7 +126,8 @@ fn resumed_and_cached_archives_are_verified_again() {
     fs::remove_file(temp.path().join("demo.tgz")).unwrap();
     assert!(unpack().is_ok());
     fs::write(&path, vec![0; bytes.len()]).unwrap();
-    assert!(unpack().is_err());
+    let error = unpack().unwrap_err();
+    assert!(error.to_string().contains("did not match"), "{error:#}");
     assert!(!path.exists());
     fs::write(temp.path().join("demo.tgz"), &bytes[..4]).unwrap();
     assert!(unpack().is_err());
@@ -284,4 +285,128 @@ fn importing_legacy_engines_neither_bypasses_consent_nor_takes_ownership() {
     assert!(path.is_file());
     assert!(store.engines(vec![path.clone()]).unwrap().is_empty());
     assert_eq!(store.import(&path).unwrap(), imported);
+}
+
+#[cfg(unix)]
+fn hub_release(dir: &Path, version: &str, launch: &str) -> Release {
+    let data = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo unbound-hub {version}; exit 0; fi\n{launch}\n"
+    );
+    Release {
+        version: version.into(),
+        protocol: PROTOCOL,
+        platform: platform(),
+        artifact: tar_file(
+            dir,
+            &format!("hub-{version}.tar.gz"),
+            &[("unbound-hub/bin/unbound-hub", data.as_bytes())],
+        ),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_switch_requires_a_ready_window_and_rolls_back_to_the_working_child() {
+    let (temp, store) = fixture();
+    let stage = |version, command| {
+        store
+            .stage_hub(
+                &hub_release(temp.path(), version, command),
+                &|_, _, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+    };
+    let state = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(store.root.join("updates/state.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let start = || store.bootstrap(Duration::from_secs(2));
+    assert!(!start().unwrap());
+    stage(
+        "100.0.0",
+        r#"echo "$UNBOUND_HUB_ROLLBACK" > "$(dirname "$0")/result"
+: > "$UNBOUND_HUB_READY""#,
+    );
+    assert!(state()["active"].is_null());
+    assert_eq!(state()["pending"]["version"], "100.0.0");
+    assert!(start().unwrap());
+    let active = state()["active"].clone();
+    assert_eq!(active["version"], "100.0.0");
+    assert!(state()["pending"].is_null());
+    stage("100.0.1", "exit 9");
+    assert!(start().unwrap());
+    assert_eq!(state()["active"], active);
+    assert_eq!(state()["failed"], "100.0.1");
+    let bin = store
+        .root
+        .join("updates")
+        .join(active["directory"].as_str().unwrap())
+        .join("app/bin");
+    assert!(
+        fs::read_to_string(bin.join("result"))
+            .unwrap()
+            .contains("Restored the previous version")
+    );
+    fs::write(bin.join("unbound-hub"), b"changed").unwrap();
+    assert!(
+        start()
+            .unwrap_err()
+            .to_string()
+            .contains("executable has changed")
+    );
+    assert!(!start().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn silent_hub_startup_cannot_replace_a_working_launcher_or_cause_a_loop() {
+    let (temp, store) = fixture();
+    let release = hub_release(temp.path(), "100.0.0", "exec sleep 10");
+    store
+        .stage_hub(&release, &|_, _, _| {}, &AtomicBool::new(false))
+        .unwrap();
+    let start = || store.bootstrap(Duration::from_millis(80));
+    assert!(start().unwrap_err().to_string().contains("Timed out"));
+    assert!(!start().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_an_installation_releases_the_lock_even_with_a_pending_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mutation.lock");
+    let change = lock(&path).unwrap();
+    assert!(lock(&path).is_err());
+    // Like an inherited file descriptor in the interval before exec.
+    let inherited = change.0.try_clone().unwrap();
+    drop(change);
+    let _next = lock(&path).unwrap();
+    drop(inherited);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_lived_write_handle_does_not_invalidate_a_newly_extracted_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("unbound");
+    let mut output = File::create_new(&path).unwrap();
+    output
+        .write_all(b"#!/bin/sh\necho unbound 1.0.0\n")
+        .unwrap();
+    output
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .unwrap();
+    let waiter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(35));
+        drop(output);
+    });
+    assert_eq!(
+        engines::output(&path, "--version").unwrap(),
+        "unbound 1.0.0"
+    );
+    waiter.join().unwrap();
 }

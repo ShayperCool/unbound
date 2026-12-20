@@ -60,18 +60,22 @@ pub fn engines() -> Result<Vec<Engine>> {
     if let Some(explicit) = env::var_os("UNBOUND_HUB_ENGINE") {
         search.push(PathBuf::from(explicit));
     }
-    // Never launch a program from the working directory or a project found via PATH.
-    let hub = env::current_exe()?;
-    let bin = hub.parent().context("Missing Hub directory")?;
-    if bin.join("../managed/Unbound.Host.dll").is_file()
-        || (cfg!(debug_assertions) && bin.ends_with("debug"))
-    {
-        search.push(bin.join(binary("unbound")));
+    if let Some(path) = adjacent() {
+        search.push(path);
     }
     if let Some(home) = env::home_dir() {
         search.push(home.join(".unbound/bin").join(binary("unbound")));
     }
     store.engines(search)
+}
+
+// Never launch a program from the working directory or a project found via PATH.
+pub(super) fn adjacent() -> Option<PathBuf> {
+    let hub = env::current_exe().ok()?;
+    let bin = hub.parent()?;
+    (bin.join("../managed/Unbound.Host.dll").is_file()
+        || (cfg!(debug_assertions) && bin.ends_with("debug")))
+    .then(|| bin.join(binary("unbound")))
 }
 
 pub fn import(path: &Path) -> Result<Engine> {
@@ -325,6 +329,20 @@ fn probe(executable: &Path) -> Result<Engine> {
     })
 }
 
+// Linux can briefly refuse exec while another starting process still has an
+// inherited write descriptor from extraction. Only retry that transient error.
+pub(super) fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+    for _ in 0..10 {
+        match command.spawn() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            outcome => return outcome,
+        }
+    }
+    command.spawn()
+}
+
 pub(super) fn output(executable: &Path, arg: &str) -> Result<String> {
     let mut cmd = Command::new(executable);
     #[cfg(windows)]
@@ -333,15 +351,14 @@ pub(super) fn output(executable: &Path, arg: &str) -> Result<String> {
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let mut stdout = tempfile::tempfile()?;
-    let mut child = cmd
-        .arg(arg)
+    cmd.arg(arg)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(stdout.try_clone()?)
         .env_remove("UNBOUND_HUB_ENGINE_LEASE")
-        .env_remove("UNBOUND_HUB_STATUS")
-        .spawn()
-        .with_context(|| format!("Cannot start {}", executable.display()))?;
+        .env_remove("UNBOUND_HUB_STATUS");
+    let mut child =
+        spawn(&mut cmd).with_context(|| format!("Cannot start {}", executable.display()))?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
