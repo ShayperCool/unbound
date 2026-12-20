@@ -1476,7 +1476,8 @@ namespace Unbound.Runtime
                 && s_StandaloneRuntimeHidden.Contains(name);
             if (!knownBuiltin && !standaloneFallback)
                 return null;
-            shader = UnityEngine.Shader.Create(name, DefaultQueue(name));
+            using (ObjectRegistry.AsAssets())
+                shader = UnityEngine.Shader.Create(name, DefaultQueue(name));
             shader.m_QueueFromSource = true;
             shader.hideFlags = UnityEngine.HideFlags.NotEditable;
             ApplySource(shader, Source(name));
@@ -1499,7 +1500,8 @@ namespace Unbound.Runtime
             if (IsBuiltin(name)) return ByName(name);
             string source = Source(name);
             if (Native.IsReady && string.IsNullOrEmpty(source)) return null;
-            shader = UnityEngine.Shader.Create(name, !string.IsNullOrEmpty(source) ? ShaderLab.Queue(source) : DefaultQueue(name));
+            using (ObjectRegistry.AsAssets())
+                shader = UnityEngine.Shader.Create(name, !string.IsNullOrEmpty(source) ? ShaderLab.Queue(source) : DefaultQueue(name));
             shader.m_QueueFromSource = true;
             if (name.StartsWith("Hidden/Unbound/", StringComparison.Ordinal))
                 shader.m_Variant = true;

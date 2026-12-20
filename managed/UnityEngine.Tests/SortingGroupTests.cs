@@ -189,6 +189,16 @@ namespace UnityEngine.Tests
                 Assert.Equal(
                     RenderWorldNative.SortModeBuiltinCamera | RenderWorldNative.SortModeBuiltinNoDistanceSort,
                     FrameBuilder.BuiltinCameraSortCriteria(UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort));
+
+                // Built-in shaders resolved via Shader.Find must receive positive ascending asset
+                // instance IDs (just like BuiltinObjects.Get), not negative descending runtime IDs
+                // that would invert FrontToBack opaque shader tie-breaking order.
+                var detailA = Shader.Find("Hidden/TerrainEngine/Details/WavingDoublePass");
+                var detailB = Shader.Find("Hidden/TerrainEngine/Details/BillboardWavingDoublePass");
+                Assert.NotNull(detailA);
+                Assert.NotNull(detailB);
+                Assert.True(detailA.GetInstanceID() > 0, $"Expected positive asset ID for {detailA.name}, got {detailA.GetInstanceID()}");
+                Assert.True(detailB.GetInstanceID() > 0, $"Expected positive asset ID for {detailB.name}, got {detailB.GetInstanceID()}");
             }
             finally
             {
