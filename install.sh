@@ -6,7 +6,7 @@
 # Environment:
 #   UNBOUND_VERSION      release tag to install (e.g. v0.2.0); the latest release by default
 #   UNBOUND_INSTALL_DIR  where to unpack (default ~/.unbound); replaced on reinstall
-#   UNBOUND_BIN_DIR      where to link the `unbound` command (default ~/.local/bin)
+#   UNBOUND_BIN_DIR      where to link unbound and unbound-hub (default ~/.local/bin)
 #   UNBOUND_DOWNLOAD_URL where the archives are instead of the release (testing; file:// works)
 set -eu
 
@@ -75,6 +75,12 @@ fi
 if [ -e "$bin_dir/unbound" ] && [ ! -L "$bin_dir/unbound" ]; then
   fail "$bin_dir/unbound exists and is not a link to an installation; remove it or set UNBOUND_BIN_DIR"
 fi
+if [ -x "$tmp/unbound/bin/unbound-hub" ]; then
+  if [ -e "$bin_dir/unbound-hub" ] && [ ! -L "$bin_dir/unbound-hub" ]; then
+    fail "$bin_dir/unbound-hub exists; remove it or set UNBOUND_BIN_DIR"
+  fi
+  "$tmp/unbound/bin/unbound-hub" --version || fail "could not start Unbound Hub"
+fi
 
 # Put the new tree beside the old one, then swap, so an interruption leaves one of them in place.
 mkdir -p "$(dirname "$install_dir")"
@@ -94,6 +100,13 @@ mkdir -p "$bin_dir"
 ln -sf "$install_dir/bin/unbound" "$bin_dir/unbound"
 say "Installed $("$install_dir/bin/unbound" --version) to $install_dir"
 say "Linked $bin_dir/unbound"
+if [ -x "$install_dir/bin/unbound-hub" ]; then
+  ln -sf "$install_dir/bin/unbound-hub" "$bin_dir/unbound-hub"
+  say "Linked $bin_dir/unbound-hub"
+elif [ -L "$bin_dir/unbound-hub" ] && [ "$(readlink "$bin_dir/unbound-hub")" = "$install_dir/bin/unbound-hub" ]; then
+  # Installing an older, combined release may leave a dangling link.
+  rm "$bin_dir/unbound-hub"
+fi
 
 case ":$PATH:" in
   *":$bin_dir:"*) ;;

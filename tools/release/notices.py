@@ -245,14 +245,14 @@ def host_triple():
     return next(line.split(': ', 1)[1] for line in out.splitlines() if line.startswith('host: '))
 
 
-def rust_section(triple):
+def rust_section(triple, binary='unbound'):
     metadata = json.loads(subprocess.run(
         ['cargo', 'metadata', '--format-version', '1', '--locked', '--filter-platform', triple],
         check=True, capture_output=True, text=True, encoding='utf-8', cwd=ROOT).stdout)
     packages = {p['id']: p for p in metadata['packages']}
     nodes = {n['id']: n for n in metadata['resolve']['nodes']}
     root = next(p['id'] for p in metadata['packages']
-                if p['name'] == 'unbound' and p['source'] is None)
+                if p['name'] == binary and p['source'] is None)
     workspace = set(metadata['workspace_members'])
     seen, stack = set(), [root]
     while stack:
@@ -264,7 +264,7 @@ def rust_section(triple):
             if any(kind['kind'] is None for kind in dep['dep_kinds']):
                 stack.append(dep['pkg'])
     section = Section('Rust crates',
-                      'Linked into `bin/unbound`. A -sys crate\'s entry includes the licenses of '
+                      f'Linked into `bin/{binary}`. A -sys crate\'s entry includes the licenses of '
                       'the C/C++ library it compiles in.')
     for package in sorted((packages[i] for i in seen - workspace),
                           key=lambda p: (p['name'], p['version'])):
@@ -316,14 +316,25 @@ def nuget_section():
     return section
 
 
+def hub_assets():
+    section = Section('Hub artwork', 'Icons and fonts embedded into `bin/unbound-hub`.')
+    section.add('Lucide and Feather', None, [read_text(ROOT / 'crates/unbound-hub/icons/LICENSE')])
+    for font in ['PlexSans', 'PlexMono']:
+        path = ROOT / 'crates/unbound-editor-ui/fonts' / f'{font}.LICENSE'
+        section.add(font, None, [read_text(path)])
+    return section
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--triple', help='Rust target triple (default: the host)')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--hub', action='store_true', help='only the standalone Hub dependencies')
     args = parser.parse_args()
-    sections = [native_section(), ported_section(), rust_section(args.triple or host_triple()),
-                nuget_section()]
+    triple = args.triple or host_triple()
+    sections = ([hub_assets(), rust_section(triple, 'unbound-hub')] if args.hub else
+                [native_section(), ported_section(), rust_section(triple), nuget_section()])
     header = ('# Third-party notices\n\nUnbound itself is licensed under the MIT License '
               '(`LICENSE`). This archive also contains the following third-party software, '
               'each under its own license.\n')

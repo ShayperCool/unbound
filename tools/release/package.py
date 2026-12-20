@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Pack a built `unbound` (or `--playback-engine` template) into a release archive.
+"""Pack Unbound, its standalone Hub or a PlaybackEngine template.
 
-Default mode expects a finished release build (`cargo build --release --locked -p unbound`), which
-also builds the managed engine into `<target>/managed`. Produces
+Default mode expects a finished engine build, including managed output, plus the Hub
+build or a verified --hub-archive. Use --hub for an independent Hub build.
 
-    <out>/unbound-<platform>.tar.gz          unbound/{bin/unbound, managed/, LICENSE,
+    <out>/unbound-<platform>.tar.gz          unbound/{bin/{unbound,unbound-hub}, managed/, LICENSE,
     <out>/unbound-<platform>.tar.gz.sha256            THIRD_PARTY_NOTICES.md, README.md, VERSION}
 
 With `--playback-engine`, packs a self-contained cross-platform PlaybackEngine template from
@@ -17,6 +17,7 @@ The binary finds `managed/` next to its own directory (`crates/unbound-host`), s
 directory works from any location. Debug info is stripped from the binary (symbols stay, so
 panics keep function names); macOS gets an ad-hoc signature again afterwards.
 
+    python3 tools/release/package.py --hub --platform linux-x86_64 --out dist
     python3 tools/release/package.py --platform linux-x86_64 --out dist [--tag v0.2.0]
     python3 tools/release/package.py --playback-engine --platform linux-x86_64 --out dist
 """
@@ -330,6 +331,21 @@ def workspace_version():
     return re.search(r'^version\s*=\s*"([^"]+)"', table, re.M).group(1)
 
 
+def hub_version():
+    manifest = (ROOT / 'crates/unbound-hub/Cargo.toml').read_text(encoding='utf-8')
+    table = manifest.split('[package]', 1)[1].split('\n[', 1)[0]
+    return re.search(r'^version\s*=\s*"([^"]+)"', table, re.M).group(1)
+
+
+def hub_filename(platform_name):
+    return 'unbound-hub.exe' if is_windows_platform(platform_name) else 'unbound-hub'
+
+
+def hub_archive_filename(platform_name, version):
+    ext = 'zip' if is_windows_platform(platform_name) else 'tar.gz'
+    return f'unbound-hub-{version}-{platform_name}.{ext}'
+
+
 def _strip_binary_for_host(packed_binary, platform_name):
     if is_windows_platform(platform_name):
         return
@@ -339,6 +355,72 @@ def _strip_binary_for_host(packed_binary, platform_name):
         subprocess.run(['codesign', '--verify', '--strict', packed_binary], check=True)
     elif host.system() == 'Linux' and platform_name.startswith('linux-'):
         subprocess.run(['strip', '--strip-debug', packed_binary], check=True)
+
+
+def _write_archive(package, archive, platform_name):
+    if is_windows_platform(platform_name):
+        write_zip_archive(package, archive, root_name=package.name)
+    else:
+        with tarfile.open(archive, 'w:gz', compresslevel=9, dereference=True) as tar:
+            tar.add(package, arcname=package.name)
+    digest = hashlib.sha256()
+    with archive.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    checksum = digest.hexdigest()
+    (archive.parent / f'{archive.name}.sha256').write_text(
+        f'{checksum}  {archive.name}\n', encoding='utf-8')
+    print(f'package: {archive} ({archive.stat().st_size / 1e6:.1f} MB), sha256 {checksum}')
+    return archive
+
+
+def _verify_version(binary, name, version):
+    reported = subprocess.run([binary, '--version'], check=True, capture_output=True, text=True,
+                              encoding='utf-8', timeout=30).stdout.strip()
+    if reported != f'{name} {version}':
+        sys.exit(f'package: the packed binary reports "{reported}", expected {name} {version}')
+
+
+def package_hub(platform_name, out, target):
+    """Build an archive with no dependency on managed output, the engine or Unity files."""
+    version = hub_version()
+    binary = target / 'release' / hub_filename(platform_name)
+    if not binary.is_file():
+        sys.exit(f'package: missing {binary}, build unbound-hub first')
+    stage = out / 'stage-hub'
+    shutil.rmtree(stage, ignore_errors=True)
+    package = stage / 'unbound-hub'
+    (package / 'bin').mkdir(parents=True)
+    packed = package / 'bin' / binary.name
+    shutil.copy2(binary, packed)
+    _strip_binary_for_host(packed, platform_name)
+    _verify_version(packed, 'unbound-hub', version)
+    shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE')
+    (package / 'VERSION').write_text(version + '\n', encoding='utf-8')
+    subprocess.run([sys.executable, ROOT / 'tools/release/notices.py',
+                    '--out', package / 'THIRD_PARTY_NOTICES.md', '--hub'], check=True)
+    archive = _write_archive(package, out / hub_archive_filename(platform_name, version), platform_name)
+    shutil.rmtree(stage)
+    return archive
+
+
+def include_hub(platform_name, package, archive):
+    """Take the exact Hub executable and notices from its standalone archive."""
+    binary = hub_filename(platform_name)
+    windows = is_windows_platform(platform_name)
+    with (zipfile.ZipFile(archive) if windows else tarfile.open(archive, 'r:gz')) as source:
+        read = source.open if windows else source.extractfile
+        for name, dest in [(f'bin/{binary}', f'bin/{binary}'), ('VERSION', 'HUB_VERSION'),
+                           ('THIRD_PARTY_NOTICES.md', 'HUB_THIRD_PARTY_NOTICES.md')]:
+            with read(f'unbound-hub/{name}') as stream, (package / dest).open('wb') as output:
+                shutil.copyfileobj(stream, output)
+    version = (package / 'HUB_VERSION').read_text(encoding='utf-8').strip()
+    if archive.name != hub_archive_filename(platform_name, version):
+        sys.exit('package: Hub archive version or platform does not match its filename')
+    packed = package / 'bin' / binary
+    if not windows:
+        packed.chmod(0o755)
+    _verify_version(packed, 'unbound-hub', version)
 
 
 def package_playback_engine(
@@ -352,7 +434,6 @@ def package_playback_engine(
     """Stage and archive a self-contained PlaybackEngine template for `platform_name`."""
     # Validate platform -> RID early.
     rid = dotnet_rid_for_platform(platform_name)
-    windows = is_windows_platform(platform_name)
     bin_name = player_binary_filename(platform_name)
     player_release_binary = target / 'player-release' / bin_name
     binary = player_release_binary if player_release_binary.is_file() else target / 'release' / bin_name
@@ -433,19 +514,8 @@ def package_playback_engine(
         check=True,
     )
 
-    if windows:
-        write_zip_archive(package, archive, root_name=root_name)
-    else:
-        with tarfile.open(archive, 'w:gz', compresslevel=9) as tar:
-            tar.add(package, arcname=root_name)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (out / f'{archive.name}.sha256').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
+    _write_archive(package, archive, platform_name)
     shutil.rmtree(stage)
-    size = archive.stat().st_size / 1e6
-    print(
-        f'package: {archive} ({size:.0f} MB), unbound-player {version} '
-        f'({platform_name}, dotnet {dotnet_ver}), sha256 {digest}'
-    )
     return archive
 
 
@@ -456,8 +526,11 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--target-dir', type=Path, default=Path(
         os.environ.get('CARGO_TARGET_DIR') or ROOT / 'target'))
-    parser.add_argument('--tag', help='release tag; must be v<workspace version>')
-    parser.add_argument(
+    parser.add_argument('--tag', help='release tag, v<engine version> or hub-v<Hub version>')
+    parser.add_argument('--hub-archive', type=Path, help='verified standalone Hub archive to bundle')
+    product = parser.add_mutually_exclusive_group()
+    product.add_argument('--hub', action='store_true', help='pack only the standalone Hub')
+    product.add_argument(
         '--playback-engine',
         action='store_true',
         help='pack a self-contained PlaybackEngine template archive (`unbound-player-<platform>`)',
@@ -474,12 +547,16 @@ def main():
     )
     args = parser.parse_args()
 
-    version = workspace_version()
-    if args.tag is not None and args.tag != f'v{version}':
-        sys.exit(f'package: tag {args.tag} does not match the workspace version {version} '
-                 '(Cargo.toml [workspace.package] version)')
+    version = hub_version() if args.hub else workspace_version()
+    expected = f'hub-v{version}' if args.hub else f'v{version}'
+    if args.tag is not None and args.tag != expected:
+        sys.exit(f'package: tag {args.tag} does not match the expected tag {expected}')
     target = args.target_dir.resolve()
     out = args.out.resolve()
+
+    if args.hub:
+        package_hub(args.platform, out, target)
+        return
 
     if args.playback_engine:
         package_playback_engine(
@@ -492,7 +569,6 @@ def main():
         )
         return
 
-    windows = is_windows_platform(args.platform)
     bin_name = binary_filename(args.platform)
     binary = target / 'release' / bin_name
     managed = target / 'managed'
@@ -512,7 +588,8 @@ def main():
     packed_binary = package / 'bin' / bin_name
     shutil.copy2(binary, packed_binary)
     _strip_binary_for_host(packed_binary, args.platform)
-    shutil.copytree(managed, package / 'managed', symlinks=not windows)
+    include_hub(args.platform, package, args.hub_archive or package_hub(args.platform, out, target))
+    shutil.copytree(managed, package / 'managed', symlinks=False)
     if host.system() == 'Darwin':
         dylib_errors = verify_macos_dylib_install_names(package / 'managed')
         if dylib_errors:
@@ -526,22 +603,9 @@ def main():
     subprocess.run([sys.executable, ROOT / 'tools/release/notices.py',
                     '--out', package / 'THIRD_PARTY_NOTICES.md'], check=True)
 
-    reported = subprocess.run([packed_binary, '--version'], check=True,
-                              capture_output=True, text=True, encoding='utf-8').stdout.strip()
-    if not re.fullmatch(rf'unbound {re.escape(version)}', reported):
-        sys.exit(f'package: the packed binary reports "{reported}", expected unbound {version}')
-
-    archive = out / archive_filename(args.platform)
-    if windows:
-        write_zip_archive(package, archive)
-    else:
-        with tarfile.open(archive, 'w:gz', compresslevel=9) as tar:
-            tar.add(package, arcname='unbound')
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (out / f'{archive.name}.sha256').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
+    _verify_version(packed_binary, 'unbound', version)
+    _write_archive(package, out / archive_filename(args.platform), args.platform)
     shutil.rmtree(stage)
-    size = archive.stat().st_size / 1e6
-    print(f'package: {archive} ({size:.0f} MB), unbound {version}, sha256 {digest}')
 
 
 if __name__ == '__main__':
