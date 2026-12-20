@@ -53,7 +53,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -420,6 +420,17 @@ struct Driver {
 }
 
 impl Driver {
+    fn reset_locked_cursor_state(&mut self, mark_released: bool) {
+        self.pending_locked_warp_jump = None;
+        self.linux_locked_engaged = false;
+        self.linux_locked_anchor = None;
+        self.linux_locked_size = None;
+        self.pending_linux_locked_warp_delta = None;
+        if mark_released {
+            self.cursor_released = true;
+        }
+    }
+
     fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
@@ -504,8 +515,7 @@ pub fn provide_plugin_interfaces(device: unbound_compat::GraphicsDevice) {
 static ALLOW_DESKTOP_MOBILE_TEXTURE_BYPASS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn env_flag_truthy(name: &str) -> Option<bool> {
-    let value = std::env::var(name).ok()?;
+fn parse_env_flag_truthy(value: &str) -> Option<bool> {
     let trimmed = value.trim();
     if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
     {
@@ -518,6 +528,19 @@ fn env_flag_truthy(name: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+fn env_flag_truthy(name: &str) -> Option<bool> {
+    let value = std::env::var(name).ok()?;
+    parse_env_flag_truthy(&value)
+}
+
+static NO_CURSOR_LOCK: OnceLock<bool> = OnceLock::new();
+
+/// Whether `UNBOUND_NO_CURSOR_LOCK` (`1`/`true`/`yes`) suppresses OS-level cursor grabbing,
+/// hiding, and warping (cached once per process so per-frame paths do zero env lookups).
+fn no_cursor_lock() -> bool {
+    *NO_CURSOR_LOCK.get_or_init(|| env_flag_truthy("UNBOUND_NO_CURSOR_LOCK") == Some(true))
 }
 
 /// Configures whether desktop Editor/Play rendering skips CPU software encoding of mobile block
@@ -1123,6 +1146,16 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 self.window_state.focused = focused;
                 if !focused {
+                    let released = release_window_cursor(&window, &mut self.window_state);
+                    let main_wants_lock_or_hide = self.cursor_lock_window.is_none()
+                        && self
+                            .driver
+                            .cursor
+                            .as_ref()
+                            .is_some_and(|c| c.lock != 0 || !c.visible);
+                    if released || main_wants_lock_or_hide {
+                        self.reset_locked_cursor_driver_state(true);
+                    }
                     self.pending_modifiers = None;
                     for (key_code, logical_key) in self.pressed_keys.drain() {
                         self.pending_events.push(PendingWindowEvent::KeyboardInput {
@@ -1329,14 +1362,7 @@ impl App {
     }
 
     fn reset_locked_cursor_driver_state(&mut self, mark_released: bool) {
-        self.driver.pending_locked_warp_jump = None;
-        self.driver.linux_locked_engaged = false;
-        self.driver.linux_locked_anchor = None;
-        self.driver.linux_locked_size = None;
-        self.driver.pending_linux_locked_warp_delta = None;
-        if mark_released {
-            self.driver.cursor_released = true;
-        }
+        self.driver.reset_locked_cursor_state(mark_released);
     }
 
     fn sync_overlay_monitors(&mut self, event_loop: &ActiveEventLoop) {
@@ -1507,13 +1533,9 @@ impl App {
                 surface,
                 ..
             } = host;
-            let had_grab = state.grab_mode != CursorGrabMode::None;
-            if had_grab {
-                set_grab_mode(&window, &mut state, CursorGrabMode::None);
-                set_cursor_visible(&window, &mut state, true);
-            }
-            if had_grab || was_cursor_lock_window {
-                let mark_released = had_grab
+            let released = release_window_cursor(&window, &mut state);
+            if released || was_cursor_lock_window {
+                let mark_released = released
                     || self
                         .driver
                         .cursor
@@ -1626,10 +1648,23 @@ impl App {
                 }
             }
             WindowEvent::Focused(focused) => {
+                let mut released = false;
                 if let Some(host) = self.secondary_windows.get_mut(&window_id) {
                     host.state.focused = focused;
+                    if !focused {
+                        released = release_window_cursor(&host.window, &mut host.state);
+                    }
                 }
                 if !focused {
+                    let sec_wants_lock_or_hide = self.cursor_lock_window == Some(sec_id)
+                        && self
+                            .driver
+                            .cursor
+                            .as_ref()
+                            .is_some_and(|c| c.lock != 0 || !c.visible);
+                    if released || sec_wants_lock_or_hide {
+                        self.reset_locked_cursor_driver_state(true);
+                    }
                     self.pending_modifiers = None;
                     for (key_code, logical_key) in self.pressed_keys.drain() {
                         self.pending_events.push(PendingWindowEvent::KeyboardInput {
@@ -2308,10 +2343,12 @@ impl App {
         // Elsewhere, winit supplies the pointer while it is over the window, measured Linux X11
         // also accepts unclamped `CursorMoved` events delivered during X11 drags outside the
         // window, and AppKit supplies the unlocked pointer outside the window on unmeasured macOS.
+        let no_cursor_lock = no_cursor_lock();
         let linux_x11_measured = cfg!(target_os = "linux")
             && self.driver.linux_warp_measured
             && active_pointer_window.is_x11();
-        let cursor_locked = active_pointer_state.grab_mode == CursorGrabMode::Locked;
+        let cursor_locked = active_pointer_state.grab_mode == CursorGrabMode::Locked
+            && allows_os_cursor_control(active_pointer_state.focused, no_cursor_lock);
         let host_position = if self.driver.mac_warp_measured {
             host_pointer::position(active_pointer_window)
         } else {
@@ -2651,21 +2688,10 @@ impl App {
             if let Some(prev_sec_id) = self.cursor_lock_window
                 && let Some(&prev_wid) = self.secondary_id_to_winit.get(&prev_sec_id)
                 && let Some(prev_host) = self.secondary_windows.get_mut(&prev_wid)
-                && prev_host.state.grab_mode != CursorGrabMode::None
             {
-                set_grab_mode(
-                    &prev_host.window,
-                    &mut prev_host.state,
-                    CursorGrabMode::None,
-                );
-                set_cursor_visible(&prev_host.window, &mut prev_host.state, true);
-                released_grab = true;
-            } else if self.cursor_lock_window.is_none()
-                && self.window_state.grab_mode != CursorGrabMode::None
-            {
-                set_grab_mode(&window, &mut self.window_state, CursorGrabMode::None);
-                set_cursor_visible(&window, &mut self.window_state, true);
-                released_grab = true;
+                released_grab = release_window_cursor(&prev_host.window, &mut prev_host.state);
+            } else if self.cursor_lock_window.is_none() {
+                released_grab = release_window_cursor(&window, &mut self.window_state);
             }
             if released_grab {
                 self.reset_locked_cursor_driver_state(true);
@@ -2700,18 +2726,19 @@ impl App {
                     cursor_window_state,
                     self.driver.mac_warp_measured,
                     cursor_linux_x11_measured,
+                    no_cursor_lock,
                     &mut self.driver.cursor_images,
                 );
-                self.driver.cursor_released = false;
+                self.driver.cursor_released = cursor_released_after_apply(
+                    &cursor,
+                    cursor_window_state.focused,
+                    no_cursor_lock,
+                );
             }
             self.driver.cursor = Some(cursor);
             let locked = cursor_window_state.grab_mode == CursorGrabMode::Locked;
             if !locked {
-                self.driver.pending_locked_warp_jump = None;
-                self.driver.linux_locked_engaged = false;
-                self.driver.linux_locked_anchor = None;
-                self.driver.linux_locked_size = None;
-                self.driver.pending_linux_locked_warp_delta = None;
+                self.driver.reset_locked_cursor_state(false);
             }
             if let Some(warp) = warp {
                 let size = (
@@ -2725,6 +2752,7 @@ impl App {
                     warp,
                     self.driver.mac_warp_measured,
                     self.driver.linux_warp_measured,
+                    no_cursor_lock,
                     was_locked,
                     locked,
                     self.driver.linux_locked_engaged,
@@ -2794,29 +2822,28 @@ impl App {
             // Escape gives the pointer back, a click in the window takes it again (the Editor's
             // game view does so).
             if !self.driver.cursor_released && just_pressed_escape {
-                set_grab_mode(&cursor_window, cursor_window_state, CursorGrabMode::None);
-                set_cursor_visible(&cursor_window, cursor_window_state, true);
-                self.driver.cursor_released = true;
-                self.driver.pending_locked_warp_jump = None;
-                self.driver.linux_locked_engaged = false;
-                self.driver.linux_locked_anchor = None;
-                self.driver.linux_locked_size = None;
-                self.driver.pending_linux_locked_warp_delta = None;
+                release_window_cursor(&cursor_window, cursor_window_state);
+                self.driver.reset_locked_cursor_state(true);
             } else if self.driver.cursor_released
                 && just_pressed_left_mouse
                 && pass_pointer_for_overlay
+                && allows_os_cursor_control(cursor_window_state.focused, no_cursor_lock)
             {
-                let mode = grab_mode(
+                let mode = effective_grab_mode(
                     cursor.lock,
                     self.driver.mac_warp_measured,
                     cursor_linux_x11_measured,
+                    cursor_window_state.focused,
+                    no_cursor_lock,
+                );
+                let visible = effective_cursor_visible(
+                    cursor,
+                    cursor_linux_x11_measured,
+                    cursor_window_state.focused,
+                    no_cursor_lock,
                 );
                 set_grab_mode(&cursor_window, cursor_window_state, mode);
-                set_cursor_visible(
-                    &cursor_window,
-                    cursor_window_state,
-                    cursor_visible(cursor, cursor_linux_x11_measured),
-                );
+                set_cursor_visible(&cursor_window, cursor_window_state, visible);
                 self.driver.cursor_released = false;
                 if cursor_linux_x11_measured
                     && cursor_window_state.grab_mode == CursorGrabMode::Locked
@@ -3141,6 +3168,9 @@ fn attempt_grab(window: &Window, mode: CursorGrabMode) -> Result<(), winit::erro
 }
 
 fn set_grab_mode(window: &Window, state: &mut WindowState, mode: CursorGrabMode) {
+    if state.grab_mode == mode {
+        return;
+    }
     if let Err(error) = attempt_grab(window, mode) {
         tracing::warn!("could not set cursor grab mode {mode:?}: {error}");
     } else {
@@ -3155,11 +3185,69 @@ fn set_cursor_visible(window: &Window, state: &mut WindowState, visible: bool) {
     }
 }
 
+fn release_window_cursor(window: &Window, state: &mut WindowState) -> bool {
+    let had_grab = state.grab_mode != CursorGrabMode::None;
+    let was_hidden = !state.cursor_visible;
+    if had_grab {
+        set_grab_mode(window, state, CursorGrabMode::None);
+    }
+    if was_hidden {
+        set_cursor_visible(window, state, true);
+    }
+    had_grab || was_hidden
+}
+
+/// Whether the host window may apply OS-level cursor grabbing, hiding, or warping: requires the
+/// window to be focused and `UNBOUND_NO_CURSOR_LOCK` to be off.
+fn allows_os_cursor_control(focused: bool, no_cursor_lock: bool) -> bool {
+    focused && !no_cursor_lock
+}
+
 /// Hardware cursor visibility: per Unity 6000.0 `CursorLockMode.Locked` documentation, a locked
 /// cursor is hidden regardless of `Cursor.visible`; applied on measured Linux X11 6000.0 while
 /// unmeasured releases and Wayland retain `cursor.visible`.
 fn cursor_visible(cursor: &unbound_runtime::cursor::CursorState, linux_x11_measured: bool) -> bool {
     cursor.visible && !(cfg!(target_os = "linux") && linux_x11_measured && cursor.lock == 1)
+}
+
+/// Effective OS cursor visibility: keeps the OS cursor visible while the window is unfocused or
+/// `UNBOUND_NO_CURSOR_LOCK` is enabled.
+fn effective_cursor_visible(
+    cursor: &unbound_runtime::cursor::CursorState,
+    linux_x11_measured: bool,
+    focused: bool,
+    no_cursor_lock: bool,
+) -> bool {
+    if !allows_os_cursor_control(focused, no_cursor_lock) {
+        return true;
+    }
+    cursor_visible(cursor, linux_x11_measured)
+}
+
+/// Effective OS grab mode: suppresses OS grabbing (`CursorGrabMode::None`) while the window is
+/// unfocused or `UNBOUND_NO_CURSOR_LOCK` is enabled.
+fn effective_grab_mode(
+    lock: i32,
+    mac_warp_measured: bool,
+    linux_warp_measured: bool,
+    focused: bool,
+    no_cursor_lock: bool,
+) -> CursorGrabMode {
+    if !allows_os_cursor_control(focused, no_cursor_lock) {
+        return CursorGrabMode::None;
+    }
+    grab_mode(lock, mac_warp_measured, linux_warp_measured)
+}
+
+/// Whether `Driver::cursor_released` remains true after recording `cursor`: true when OS cursor
+/// control is suppressed (unfocused window or `UNBOUND_NO_CURSOR_LOCK`) and the script asked for
+/// a cursor lock or hidden cursor, so click-to-reacquire resumes once focused.
+fn cursor_released_after_apply(
+    cursor: &unbound_runtime::cursor::CursorState,
+    focused: bool,
+    no_cursor_lock: bool,
+) -> bool {
+    !allows_os_cursor_control(focused, no_cursor_lock) && (cursor.lock != 0 || !cursor.visible)
 }
 
 /// The game's cursor on the window: Unity's lock modes as grab modes (X11 confines a locked
@@ -3172,17 +3260,25 @@ fn apply_cursor(
     window_state: &mut WindowState,
     mac_warp_measured: bool,
     linux_warp_measured: bool,
+    no_cursor_lock: bool,
     cursor_images: &mut CursorImages,
 ) {
+    let focused = window_state.focused;
     set_grab_mode(
         window,
         window_state,
-        grab_mode(cursor.lock, mac_warp_measured, linux_warp_measured),
+        effective_grab_mode(
+            cursor.lock,
+            mac_warp_measured,
+            linux_warp_measured,
+            focused,
+            no_cursor_lock,
+        ),
     );
     set_cursor_visible(
         window,
         window_state,
-        cursor_visible(cursor, linux_warp_measured),
+        effective_cursor_visible(cursor, linux_warp_measured, focused, no_cursor_lock),
     );
     let icon: Cursor = match &cursor.image {
         None => CursorIcon::Default.into(),
@@ -3354,6 +3450,7 @@ fn warp_cursor(
     warp: unbound_runtime::cursor::CursorWarp,
     mac_warp_measured: bool,
     linux_warp_measured: bool,
+    no_cursor_lock: bool,
     was_locked: bool,
     locked: bool,
     linux_locked_engaged: bool,
@@ -3366,6 +3463,7 @@ fn warp_cursor(
         warp,
         mac_warp_measured,
         linux_warp_measured,
+        no_cursor_lock,
         was_locked,
         locked,
         linux_locked_engaged,
@@ -3390,6 +3488,7 @@ fn warp_cursor_with(
     warp: unbound_runtime::cursor::CursorWarp,
     mac_warp_measured: bool,
     linux_warp_measured: bool,
+    no_cursor_lock: bool,
     was_locked: bool,
     locked: bool,
     linux_locked_engaged: bool,
@@ -3405,6 +3504,9 @@ fn warp_cursor_with(
         bool,
     ) -> Option<Option<host_pointer::X11WarpOutcome>>,
 ) -> WarpAction {
+    if !allows_os_cursor_control(window.focused, no_cursor_lock) {
+        return WarpAction::None;
+    }
     let [x, y] = warp.position;
     if mac_warp_measured && warp.mac_measured {
         match mac_host_warp(x, y, was_locked, locked) {
@@ -4065,6 +4167,7 @@ mod warp_cursor_tests {
             false,
             false,
             false,
+            false,
             Vec2::ZERO,
             &mut warned,
             |x, y| last_set = Some((x, y)),
@@ -4103,6 +4206,7 @@ mod warp_cursor_tests {
                 mac_measured: true,
                 linux_measured: true,
             },
+            false,
             false,
             false,
             false,
@@ -4154,6 +4258,7 @@ mod warp_cursor_tests {
             true,
             false,
             false,
+            false,
             true,
             false,
             Vec2::ZERO,
@@ -4201,6 +4306,7 @@ mod warp_cursor_tests {
             false,
             false,
             false,
+            false,
             Vec2::new(120.0, 280.0),
             &mut warned,
             |_, _| panic!("measured X11 warp should not use winit cursor position"),
@@ -4230,6 +4336,7 @@ mod warp_cursor_tests {
             },
             false,
             true,
+            false,
             false,
             true,
             false,
@@ -4266,6 +4373,7 @@ mod warp_cursor_tests {
             },
             false,
             true,
+            false,
             true,
             true,
             true,
@@ -4305,6 +4413,7 @@ mod warp_cursor_tests {
                 },
                 false,
                 true,
+                false,
                 true,
                 false,
                 true,
@@ -4343,6 +4452,7 @@ mod warp_cursor_tests {
             },
             true,
             true,
+            false,
             false,
             false,
             false,
@@ -4612,6 +4722,250 @@ mod warp_cursor_tests {
         assert_eq!(grab_mode(2, false, true), CursorGrabMode::None);
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert_eq!(grab_mode(2, true, true), CursorGrabMode::Confined);
+    }
+
+    #[test]
+    fn unfocused_window_suppresses_cursor_grab_hide_and_warp() {
+        let locked_hidden = unbound_runtime::cursor::CursorState {
+            visible: false,
+            lock: 1,
+            image: None,
+            warp: None,
+        };
+        let locked_visible = unbound_runtime::cursor::CursorState {
+            visible: true,
+            lock: 1,
+            image: None,
+            warp: None,
+        };
+        let unlocked_hidden = unbound_runtime::cursor::CursorState {
+            visible: false,
+            lock: 0,
+            image: None,
+            warp: None,
+        };
+        let unlocked_visible = unbound_runtime::cursor::CursorState {
+            visible: true,
+            lock: 0,
+            image: None,
+            warp: None,
+        };
+
+        // Unfocused window: effective grab is always None, OS cursor stays visible, and
+        // cursor_released stays true for lock/hide requests so click-to-reacquire resumes once focused.
+        assert!(!allows_os_cursor_control(false, false));
+        assert_eq!(
+            effective_grab_mode(1, false, false, false, false),
+            CursorGrabMode::None
+        );
+        assert_eq!(
+            effective_grab_mode(1, true, true, false, false),
+            CursorGrabMode::None
+        );
+        assert_eq!(
+            effective_grab_mode(2, false, false, false, false),
+            CursorGrabMode::None
+        );
+        assert!(effective_cursor_visible(&locked_hidden, true, false, false));
+        assert!(effective_cursor_visible(
+            &locked_visible,
+            true,
+            false,
+            false
+        ));
+        assert!(effective_cursor_visible(
+            &unlocked_hidden,
+            false,
+            false,
+            false
+        ));
+        assert!(cursor_released_after_apply(&locked_hidden, false, false));
+        assert!(cursor_released_after_apply(&locked_visible, false, false));
+        assert!(cursor_released_after_apply(&unlocked_hidden, false, false));
+        assert!(!cursor_released_after_apply(
+            &unlocked_visible,
+            false,
+            false
+        ));
+
+        // Unfocused window skips every OS warp path (winit, measured macOS, measured Linux X11,
+        // and LinuxDeferUnlock) without mutating cursor position or warning state.
+        let mut window = test_window();
+        window.focused = false;
+        let mut warned = false;
+        let action = warp_cursor_with(
+            &mut window,
+            PointerWindow::None,
+            CursorWarp {
+                position: [120.0, 80.0],
+                mac_measured: true,
+                linux_measured: true,
+            },
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Vec2::ZERO,
+            &mut warned,
+            |_, _| panic!("unfocused window must not call winit set_cursor_position"),
+            |_, _, _, _| panic!("unfocused window must not call macOS host warp"),
+            |_, _, _, _, _| panic!("unfocused window must not call Linux X11 host warp"),
+        );
+        assert_eq!(action, WarpAction::None);
+        assert!(!warned);
+        assert_eq!(window.physical_cursor_position(), None);
+
+        #[cfg(target_os = "linux")]
+        {
+            let defer_action = warp_cursor_with(
+                &mut window,
+                PointerWindow::X11(42),
+                CursorWarp {
+                    position: [-40.0, 80.0],
+                    mac_measured: false,
+                    linux_measured: true,
+                },
+                false,
+                true,
+                false,
+                true,
+                false,
+                true,
+                Vec2::new(320.0, 180.0),
+                &mut warned,
+                |_, _| panic!("unfocused window must not warp"),
+                |_, _, _, _| panic!("unfocused window must not warp"),
+                |_, _, _, _, _| panic!("unfocused window must not warp"),
+            );
+            assert_eq!(defer_action, WarpAction::None);
+        }
+
+        // Control: when focused (and opt-out disabled), grab/visibility/warp apply normally.
+        assert!(allows_os_cursor_control(true, false));
+        assert_eq!(
+            effective_grab_mode(1, false, false, true, false),
+            CursorGrabMode::Locked
+        );
+        assert_eq!(
+            effective_grab_mode(2, false, false, true, false),
+            CursorGrabMode::Confined
+        );
+        assert!(!effective_cursor_visible(
+            &locked_hidden,
+            false,
+            true,
+            false
+        ));
+        assert!(!effective_cursor_visible(
+            &unlocked_hidden,
+            false,
+            true,
+            false
+        ));
+        assert!(!cursor_released_after_apply(&locked_hidden, true, false));
+
+        window.focused = true;
+        let mut last_set = None;
+        let focused_action = warp_cursor_with(
+            &mut window,
+            PointerWindow::None,
+            CursorWarp {
+                position: [120.0, 80.0],
+                mac_measured: false,
+                linux_measured: false,
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Vec2::ZERO,
+            &mut warned,
+            |x, y| last_set = Some((x, y)),
+            |_, _, _, _| None,
+            |_, _, _, _, _| None,
+        );
+        assert_eq!(focused_action, WarpAction::None);
+        assert_eq!(last_set, Some((120.0, 280.0)));
+        assert_eq!(
+            window.physical_cursor_position(),
+            Some(Vec2::new(120.0, 280.0))
+        );
+    }
+
+    #[test]
+    fn no_cursor_lock_opt_out_suppresses_grab_hide_and_warp_even_when_focused() {
+        let locked_hidden = unbound_runtime::cursor::CursorState {
+            visible: false,
+            lock: 1,
+            image: None,
+            warp: None,
+        };
+        let unlocked_visible = unbound_runtime::cursor::CursorState {
+            visible: true,
+            lock: 0,
+            image: None,
+            warp: None,
+        };
+
+        assert!(!allows_os_cursor_control(true, true));
+        assert_eq!(
+            effective_grab_mode(1, false, false, true, true),
+            CursorGrabMode::None
+        );
+        assert_eq!(
+            effective_grab_mode(1, true, true, true, true),
+            CursorGrabMode::None
+        );
+        assert_eq!(
+            effective_grab_mode(2, false, false, true, true),
+            CursorGrabMode::None
+        );
+        assert!(effective_cursor_visible(&locked_hidden, true, true, true));
+        assert!(effective_cursor_visible(&locked_hidden, false, true, true));
+        assert!(cursor_released_after_apply(&locked_hidden, true, true));
+        assert!(!cursor_released_after_apply(&unlocked_visible, true, true));
+
+        let mut window = test_window();
+        assert!(window.focused);
+        let mut warned = false;
+        let action = warp_cursor_with(
+            &mut window,
+            PointerWindow::None,
+            CursorWarp {
+                position: [120.0, 80.0],
+                mac_measured: true,
+                linux_measured: true,
+            },
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            Vec2::ZERO,
+            &mut warned,
+            |_, _| panic!("UNBOUND_NO_CURSOR_LOCK must suppress winit set_cursor_position"),
+            |_, _, _, _| panic!("UNBOUND_NO_CURSOR_LOCK must suppress macOS host warp"),
+            |_, _, _, _, _| panic!("UNBOUND_NO_CURSOR_LOCK must suppress Linux X11 host warp"),
+        );
+        assert_eq!(action, WarpAction::None);
+        assert!(!warned);
+        assert_eq!(window.physical_cursor_position(), None);
+
+        // Verify truthy/falsy parsing used by UNBOUND_NO_CURSOR_LOCK.
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "Yes"] {
+            assert_eq!(parse_env_flag_truthy(truthy), Some(true), "for {truthy:?}");
+        }
+        for falsy in ["0", " 0 ", "false", "FALSE", "no", "No"] {
+            assert_eq!(parse_env_flag_truthy(falsy), Some(false), "for {falsy:?}");
+        }
+        for other in ["", "  ", "2", "on"] {
+            assert_eq!(parse_env_flag_truthy(other), None, "for {other:?}");
+        }
     }
 
     #[test]
