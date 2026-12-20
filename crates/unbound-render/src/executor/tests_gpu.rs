@@ -5499,3 +5499,33 @@ SubShader {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn state_override_hash_separates_distinct_overrides_in_srp_cache() {
+    let ov_a = commands::StateOverride {
+        mask: commands::state_mask::DEPTH,
+        blend: [0; 7],
+        cull: 0,
+        offset_units: 0,
+        offset_factor: 0.0,
+        conservative: false,
+        zwrite: false,
+        ztest: 4,
+        stencil_enabled: false,
+        stencil_ref: 0,
+        stencil_read_mask: 0xFF,
+        stencil_write_mask: 0xFF,
+        stencil: [0; 8],
+    };
+    let ov_b = commands::StateOverride { ztest: 8, ..ov_a };
+    let h_none = state_override_hash(None);
+    let h_a = state_override_hash(Some(&ov_a));
+    let h_b = state_override_hash(Some(&ov_b));
+    assert_eq!(h_none, 0);
+    assert_ne!(h_a, 0);
+    assert_ne!(h_b, 0);
+    assert_ne!(
+        h_a, h_b,
+        "distinct StateOverrides must produce distinct SrpCacheKey hashes"
+    );
+}

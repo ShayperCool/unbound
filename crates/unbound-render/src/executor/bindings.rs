@@ -734,7 +734,7 @@ pub(super) struct SrpCacheKey {
     pub(super) dots_indirect: bool,
     pub(super) state_flags: u8,
     pub(super) depth_bias: [u32; 2],
-    pub(super) has_state_override: bool,
+    pub(super) state_override_hash: u64,
     pub(super) target_format_key: TargetFormatKey,
     pub(super) color_space: i32,
     pub(super) main_texture: u64,
@@ -857,6 +857,40 @@ pub(super) fn pack_state_flags(
         | (u8::from(invert_culling) << 1)
         | (u8::from(wireframe) << 2)
         | (u8::from(point_mode) << 3)
+}
+
+#[inline]
+pub(super) fn state_override_hash(ov: Option<&commands::StateOverride>) -> u64 {
+    let Some(o) = ov else {
+        return 0;
+    };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    #[inline(always)]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mix(&mut h, u64::from(o.mask));
+    mix(
+        &mut h,
+        u64::from(o.offset_units as u32) | (u64::from(o.offset_factor.to_bits()) << 32),
+    );
+    let mut b0 = 0u64;
+    for (i, &byte) in o.blend.iter().enumerate() {
+        b0 |= u64::from(byte) << (i * 8);
+    }
+    b0 |= u64::from(o.cull) << 56;
+    mix(&mut h, b0);
+    let flags = u64::from(o.conservative)
+        | (u64::from(o.zwrite) << 8)
+        | (u64::from(o.ztest) << 16)
+        | (u64::from(o.stencil_enabled) << 24)
+        | (u64::from(o.stencil_ref) << 32)
+        | (u64::from(o.stencil_read_mask) << 40)
+        | (u64::from(o.stencil_write_mask) << 48);
+    mix(&mut h, flags);
+    mix(&mut h, u64::from_le_bytes(o.stencil));
+    if h == 0 { 1 } else { h }
 }
 
 /// Outcome of [`UnityRenderer::try_plan_simple_srp_draw`].
