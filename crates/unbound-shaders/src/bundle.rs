@@ -1611,17 +1611,35 @@ impl PrecompiledShaderIndex {
 pub fn normalize_compute_file_key(file: &str) -> String {
     let slash = file.replace('\\', "/");
     let lower = slash.to_ascii_lowercase();
+    let trimmed = lower.trim_start_matches("./");
+    if trimmed.starts_with("packages/")
+        || trimmed.starts_with("generatedshaders/")
+        || trimmed.starts_with("assets/")
+    {
+        return trimmed.to_string();
+    }
+    // Standalone packs unpack Unity asset trees under `<Data>/assets/<UnityPath>`, producing
+    // paths with a lowercase `/assets/` pack dir before `Packages/` or `Assets/`. Strip only that
+    // pack prefix so authored project paths like `/proj/Assets/Packages/...` stay under `assets/`.
+    if let Some(idx) = ["/assets/Packages/", "/assets/Assets/"]
+        .iter()
+        .filter_map(|marker| slash.rfind(marker))
+        .max()
+    {
+        return slash[idx + "/assets/".len()..].to_ascii_lowercase();
+    }
+    // Otherwise pick the outermost matching Unity root (using `rfind` per root so an ancestor
+    // directory with the same name as that root does not shadow the project's own root, while
+    // `.min()` preserves nested paths like `/proj/Packages/pkg/Assets/...` and
+    // `/proj/Assets/Packages/...`).
     if let Some(idx) = ["/generatedshaders/", "/packages/", "/assets/"]
         .iter()
         .filter_map(|marker| lower.rfind(marker))
-        .max()
+        .min()
     {
         return lower[idx + 1..].to_string();
     }
-    lower
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
+    trimmed.trim_start_matches('/').to_string()
 }
 
 /// Unrequested keywords that fundamentally alter lighting, lightmap sampling, shadows, or fog
@@ -3540,6 +3558,24 @@ mod tests {
         assert_eq!(
             normalize_compute_file_key("/opt/game/Game_Data/assets/Assets/Shaders/Sim.compute"),
             "assets/shaders/sim.compute"
+        );
+        // Relative package path containing an inner `Assets/` folder must keep `packages/...`.
+        assert_eq!(
+            normalize_compute_file_key("Packages/com.vendor.pkg/Assets/Shaders/Sim.compute"),
+            "packages/com.vendor.pkg/assets/shaders/sim.compute"
+        );
+        // Absolute and relative authored compute paths under `Assets/Packages/...` must keep `assets/...`.
+        assert_eq!(
+            normalize_compute_file_key("/proj/Assets/Packages/Tool/Sim.compute"),
+            "assets/packages/tool/sim.compute"
+        );
+        assert_eq!(
+            normalize_compute_file_key("Assets/Packages/Tool/Sim.compute"),
+            "assets/packages/tool/sim.compute"
+        );
+        assert_eq!(
+            normalize_compute_file_key("/proj/Packages/com.vendor.pkg/Assets/Sim.compute"),
+            "packages/com.vendor.pkg/assets/sim.compute"
         );
     }
 }

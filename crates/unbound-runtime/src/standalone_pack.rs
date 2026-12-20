@@ -976,7 +976,7 @@ pub struct StandalonePack {
     prefetched_textures: Mutex<HashMap<String, PrefetchedTexture>>,
     prefetch_bytes: AtomicUsize,
     prefetch_cancel: AtomicBool,
-    traced_texels: Mutex<Option<(String, u32, u32, Option<Vec<u8>>)>>,
+    traced_texels: Mutex<Option<(String, u32, u32, Option<Arc<[u8]>>)>>,
 }
 
 impl StandalonePack {
@@ -2129,12 +2129,12 @@ impl StandalonePack {
                             sub.height,
                             &sub.data,
                         )?;
-                        (sub.width, sub.height, Some(data))
+                        (sub.width, sub.height, Some(Arc::<[u8]>::from(data)))
                     }
                 } else {
                     let mut img = unbound_assets::image_io::decode_for_path(&file, &bytes)?;
                     flip_rows_rgba8(&mut img.rgba, img.width as usize, img.height as usize);
-                    (img.width, img.height, Some(img.rgba))
+                    (img.width, img.height, Some(Arc::<[u8]>::from(img.rgba)))
                 };
                 if let Ok(mut guard) = self.traced_texels.lock() {
                     *guard = Some((guid.clone(), decoded.0, decoded.1, decoded.2.clone()));
@@ -3474,6 +3474,11 @@ mod tests {
             expected.physics.len(),
             "utex-traced physics shape count must match raw RGBA tracing"
         );
+
+        // 3b. Second call for the same GUID exercises the zero-copy Arc cache-hit path.
+        let cached_resp: serde_json::Value =
+            serde_json::from_str(&pack.rpc_sprite_geometry(&geom_req).unwrap().unwrap()).unwrap();
+        assert_eq!(cached_resp, geom_resp);
 
         // 4. Control: inline RGBA Sprite.Create request returns None so shared runtime handles it.
         let inline_req = json!({

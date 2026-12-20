@@ -421,6 +421,9 @@ namespace UnityEngine.Tests
                 var restoredMat = Assert.IsType<Material>(restoredVfx.m_Data.Processors[0][1]);
                 Assert.NotNull(restoredMat.shader);
                 Assert.Equal("Hidden/VFX/TestFlame/Output", restoredMat.shader.name);
+
+                var restoredTexVal = Assert.IsType<VFXExpressionValueContainerDesc<Texture>>(restoredVfx.m_Data.Values[1]);
+                Assert.Same(extTex, restoredTexVal.value);
             }
             finally
             {
