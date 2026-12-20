@@ -91,6 +91,12 @@ pub const MESH_PACKET_DEFORMED_NATIVE: i32 = -2;
 /// `(vertex_count as u32) | ((index_count as u32 as u64) << 32)`.
 pub const MESH_PACKET_PARTICLE_NATIVE: i32 = -3;
 
+/// Flag bit OR'd into non-negative `MeshPacket::submesh_count` to mark a 2D sprite, UI canvas,
+/// or tilemap mesh eligible for retention in `unbound_world::sprite_batch::SpriteMeshCache`.
+/// Ordinary 3D, terrain, and prop meshes leave this bit cleared so they never allocate dead CPU
+/// copies in the sprite batch cache.
+pub const MESH_PACKET_FLAG_SPRITE_BATCHABLE: i32 = 1 << 30;
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct MeshPacket {
@@ -543,6 +549,11 @@ pub mod owned {
         /// The packet's pointers must be valid as the protocol describes.
         pub unsafe fn from_packet(p: &MeshPacket) -> Self {
             let n = p.vertex_count;
+            let submesh_count = if p.submesh_count >= 0 {
+                p.submesh_count & !MESH_PACKET_FLAG_SPRITE_BATCHABLE
+            } else {
+                0
+            };
             unsafe {
                 Self {
                     positions: slice(p.positions, n).to_vec(),
@@ -551,7 +562,7 @@ pub mod owned {
                     colors: slice(p.colors, n).to_vec(),
                     uv: std::array::from_fn(|c| slice(p.uv[c], n).to_vec()),
                     indices: slice(p.indices, p.index_count).to_vec(),
-                    submeshes: slice(p.submeshes, p.submesh_count).to_vec(),
+                    submeshes: slice(p.submeshes, submesh_count).to_vec(),
                 }
             }
         }
@@ -963,11 +974,11 @@ pub mod owned {
     }
 
     /// Allocates a [`PrepackedMesh`] backed by pooled power-of-two vertex and index buffers
-    /// sized for `vertices` and `index_count`. Callers populate `vertex_bytes` (in split SoA
-    /// layout matching [`super::VertexSections::of`]) and `indices`, then set
+    /// sized for `vertices` and `index_count`. Callers populate `vertex_bytes` (in full 7-section
+    /// SoA layout matching [`super::VertexSections::all`]) and `indices`, then set
     /// `all_positions_zero` before passing to `RenderBackend::upload_mesh_prepacked`.
     pub fn alloc_prepacked_mesh(vertices: u32, index_count: u32) -> PrepackedMesh {
-        let sections = super::VertexSections::of(vertices);
+        let sections = super::VertexSections::all(vertices);
         let vertex_bytes = take_prepacked_vertex_buf(sections.total_bytes as usize);
         let indices = take_prepacked_index_buf(index_count as usize);
         PrepackedMesh {
@@ -983,9 +994,9 @@ pub mod owned {
     }
 
     /// Packs raw native particle/trail mesh slices straight into the renderer's compact split SoA
-    /// vertex layout (`Position`, `Uv0`, optional `NormalTangent`, `Color`, optional `Uv1..3`),
-    /// aliasing absent UV1..3 channels to the nearest lower channel with zero duplicated bytes and
-    /// packing `u16` indices whenever `positions.len() <= u16::MAX`.
+    /// vertex layout (`Position`, optional `Uv0`, optional `NormalTangent`, `Unorm8x4` `Color`,
+    /// optional `Uv1..3`), aliasing absent UV1..3 channels to the nearest lower channel with zero
+    /// duplicated bytes and packing `u16` indices whenever `positions.len() <= u16::MAX`.
     pub fn pack_particle_mesh_soa(
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
@@ -998,12 +1009,14 @@ pub mod owned {
         use bytemuck::Zeroable;
 
         let n = positions.len();
+        let has_uv0 = !uvs[0].is_empty();
         let has_nt = !normals.is_empty() || !tangents.is_empty();
         let has_uv1 = !uvs[1].is_empty();
         let has_uv2 = !uvs[2].is_empty();
         let has_uv3 = !uvs[3].is_empty();
-        let sections =
-            super::VertexSections::compact(n as u32, has_nt, true, has_uv1, has_uv2, has_uv3);
+        let sections = super::VertexSections::for_channels_with_color_format(
+            n as u32, has_uv0, has_nt, true, true, has_uv1, has_uv2, has_uv3,
+        );
         let total = sections.total_bytes as usize;
         let mut vertex_bytes = take_prepacked_vertex_buf(total);
 
@@ -1021,27 +1034,29 @@ pub mod owned {
             // Section 0: Position (12 B/vert) — identical layout to `[f32; 3]`.
             let pos_bytes = n * size_of::<super::PositionVertex>();
             vertex_bytes[..pos_bytes].copy_from_slice(bytemuck::cast_slice(positions));
-            let uv0_start = sections.uv0_offset as usize;
-            vertex_bytes[pos_bytes..uv0_start].fill(0);
+            let mut cursor = pos_bytes;
 
-            // Section 1: UV0 (16 B/vert) — identical layout to `[f32; 4]`.
-            let uv0_end = uv0_start + n * size_of::<super::Uv0Vertex>();
-            if !uvs[0].is_empty() {
-                let src = uvs[0];
-                let copy_n = src.len().min(n);
-                let uv0_copy_end = uv0_start + copy_n * size_of::<super::Uv0Vertex>();
-                vertex_bytes[uv0_start..uv0_copy_end]
-                    .copy_from_slice(bytemuck::cast_slice(&src[..copy_n]));
-                vertex_bytes[uv0_copy_end..uv0_end].fill(0);
-            } else {
-                vertex_bytes[uv0_start..uv0_end].fill(0);
+            let write_uv_section =
+                |bytes: &mut [u8], cursor: &mut usize, offset: u64, src: &[[f32; 4]]| {
+                    let start = offset as usize;
+                    bytes[*cursor..start].fill(0);
+                    let end = start + n * size_of::<super::Uv0Vertex>();
+                    let copy_n = src.len().min(n);
+                    let copy_end = start + copy_n * size_of::<super::Uv0Vertex>();
+                    bytes[start..copy_end].copy_from_slice(bytemuck::cast_slice(&src[..copy_n]));
+                    bytes[copy_end..end].fill(0);
+                    *cursor = end;
+                };
+
+            // Section 1: UV0 (16 B/vert, optional).
+            if sections.has_uv0() {
+                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv0_offset, uvs[0]);
             }
 
-            // Section 2: Optional Normal + Tangent (28 B/vert).
-            let color_start = sections.color_offset as usize;
+            // Section 2: Normal + Tangent (28 B/vert, optional).
             if sections.has_nt() {
                 let nt_start = sections.nt_offset as usize;
-                vertex_bytes[uv0_end..nt_start].fill(0);
+                vertex_bytes[cursor..nt_start].fill(0);
                 let nt_end = nt_start + n * size_of::<super::NormalTangentVertex>();
                 let nt_dst: &mut [super::NormalTangentVertex] =
                     bytemuck::cast_slice_mut(&mut vertex_bytes[nt_start..nt_end]);
@@ -1061,13 +1076,13 @@ pub mod owned {
                         dst.tangent = tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
                     }
                 }
-                vertex_bytes[nt_end..color_start].fill(0);
-            } else {
-                vertex_bytes[uv0_end..color_start].fill(0);
+                cursor = nt_end;
             }
 
             // Section 3: Compact RGBA8 (`Unorm8x4`, 4 B/vert) vertex color — direct byte copy
             // matching GPU `vec4<f32>` normalization (`u8 / 255.0`) without CPU float expansion.
+            let color_start = sections.color_offset as usize;
+            vertex_bytes[cursor..color_start].fill(0);
             let color_end = color_start + n * 4;
             let color_dst = &mut vertex_bytes[color_start..color_end];
             if colors_rgba8.is_empty() {
@@ -1080,37 +1095,19 @@ pub mod owned {
                 color_dst[..copy_bytes].copy_from_slice(bytemuck::cast_slice(colors_rgba8));
                 color_dst[copy_bytes..].fill(255u8);
             }
+            cursor = color_end;
 
-            // Optional Sections 4..6: UV1..UV3 (16 B/vert each, only written when non-empty;
-            // absent channels alias the nearest lower channel offset in `sections`).
-            let mut cursor = color_end;
-            for (ch, (present, off)) in [
-                (has_uv1, sections.uv1_offset as usize),
-                (has_uv2, sections.uv2_offset as usize),
-                (has_uv3, sections.uv3_offset as usize),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if !present {
-                    continue;
-                }
-                if off > cursor {
-                    vertex_bytes[cursor..off].fill(0);
-                }
-                let src = uvs[ch + 1];
-                let copy_n = src.len().min(n);
-                let copy_end = off + copy_n * size_of::<super::Uv0Vertex>();
-                let sec_end = off + n * size_of::<super::Uv0Vertex>();
-                vertex_bytes[off..copy_end].copy_from_slice(bytemuck::cast_slice(&src[..copy_n]));
-                if copy_end < sec_end {
-                    vertex_bytes[copy_end..sec_end].fill(0);
-                }
-                cursor = sec_end;
+            // Sections 4..6: UV1..UV3 (16 B/vert each, only when own distinct channel exists).
+            if sections.has_own_uv1() {
+                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv1_offset, uvs[1]);
             }
-            if cursor < total {
-                vertex_bytes[cursor..total].fill(0);
+            if sections.has_own_uv2() {
+                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv2_offset, uvs[2]);
             }
+            if sections.has_own_uv3() {
+                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv3_offset, uvs[3]);
+            }
+            vertex_bytes[cursor..total].fill(0);
         }
 
         let extra_vertices = if uvs[4..].iter().all(|u| u.is_empty()) {
@@ -1236,20 +1233,24 @@ pub struct ColorVertex {
     pub color: [f32; 4],
 }
 
-/// Sentinel offset in [`VertexSections::nt_offset`] indicating that the mesh omitted its
-/// `NormalTangentVertex` section and uses the renderer's shared default normal/tangent buffer.
-pub const VERTEX_SECTION_ABSENT: u64 = u64::MAX;
+/// Sentinel offset in [`VertexSections`] indicating a vertex stream is omitted from the mesh's
+/// GPU vertex buffer and binds the renderer's shared default vertex buffer instead.
+pub const SECTION_ABSENT: u64 = u64::MAX;
+/// Alias for [`SECTION_ABSENT`].
+pub const VERTEX_SECTION_ABSENT: u64 = SECTION_ABSENT;
 
-/// Byte offsets of the split SoA attribute sections inside one mesh vertex buffer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Byte offsets of the compact split SoA attribute sections inside one mesh vertex buffer.
+///
+/// Position (`12 B/vert`) is always at offset `0`. Every optional stream (`uv0`, `nt`, `color`,
+/// `uv1`, `uv2`, `uv3`) is either a 16-byte-aligned offset into the mesh's vertex buffer or
+/// [`SECTION_ABSENT`]. Absent `uv1..uv3` channels alias the nearest present lower UV channel's
+/// offset at zero memory cost (matching Unity's UV fallback semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VertexSections {
     pub vertices: u32,
     pub uv0_offset: u64,
-    /// Byte offset of `NormalTangentVertex`, or [`VERTEX_SECTION_ABSENT`] when omitted.
     pub nt_offset: u64,
     pub color_offset: u64,
-    /// Byte offsets of UV1..UV3 (`Uv0Vertex`, 16 B/vert). Absent channels alias the nearest lower
-    /// present UV channel offset (`uv0_offset` when none above UV0 are present).
     pub uv1_offset: u64,
     pub uv2_offset: u64,
     pub uv3_offset: u64,
@@ -1259,35 +1260,28 @@ pub struct VertexSections {
     pub color_unorm8: bool,
 }
 
+impl Default for VertexSections {
+    fn default() -> Self {
+        Self::for_channels(0, false, false, false, false, false, false)
+    }
+}
+
 impl VertexSections {
-    /// Full non-aliased layout with all 7 base sections present (`pos`, `uv0`, `nt`, `color`,
-    /// `uv1`, `uv2`, `uv3`), used by standard meshes, `MeshBuffers`, and dynamic sprite batches.
+    /// Full non-aliased 7-section layout (`Pos`, `Uv0`, `Nt`, `Color`, `Uv1`, `Uv2`, `Uv3`),
+    /// used by GPU-written `MeshBuffers` and dynamic 2D `SpriteBatch` chunks.
+    pub fn all(vertices: u32) -> Self {
+        Self::for_channels(vertices, true, true, true, true, true, true)
+    }
+
+    /// Alias for [`Self::all`].
+    #[inline]
     pub fn of(vertices: u32) -> Self {
-        let n = u64::from(vertices);
-        let uv0_offset = (n * size_of::<PositionVertex>() as u64).next_multiple_of(16);
-        let nt_offset = (uv0_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
-        let color_offset =
-            (nt_offset + n * size_of::<NormalTangentVertex>() as u64).next_multiple_of(16);
-        let uv1_offset = (color_offset + n * size_of::<ColorVertex>() as u64).next_multiple_of(16);
-        let uv2_offset = (uv1_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
-        let uv3_offset = (uv2_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
-        let total_bytes = (uv3_offset + n * size_of::<Uv0Vertex>() as u64).max(16);
-        Self {
-            vertices,
-            uv0_offset,
-            nt_offset,
-            color_offset,
-            uv1_offset,
-            uv2_offset,
-            uv3_offset,
-            total_bytes,
-            color_unorm8: false,
-        }
+        Self::all(vertices)
     }
 
     /// Compact layout omitting absent `NormalTangent`, optionally storing `Unorm8x4` (4 B/vert)
     /// vertex colors, and aliasing absent `UV1..UV3` channels to the nearest lower present UV
-    /// channel, cutting per-frame upload bandwidth for dynamic particle meshes.
+    /// channel.
     pub fn compact(
         vertices: u32,
         has_nt: bool,
@@ -1296,23 +1290,74 @@ impl VertexSections {
         has_uv2: bool,
         has_uv3: bool,
     ) -> Self {
+        Self::for_channels_with_color_format(
+            vertices,
+            true,
+            has_nt,
+            true,
+            color_unorm8,
+            has_uv1,
+            has_uv2,
+            has_uv3,
+        )
+    }
+
+    /// Compact layout allocating only the attribute channels actually present in a mesh.
+    /// Absent `uv1..3` channels alias the nearest present lower UV channel's offset (or
+    /// [`SECTION_ABSENT`] if no lower UV channel exists).
+    pub fn for_channels(
+        vertices: u32,
+        has_uv0: bool,
+        has_nt: bool,
+        has_color: bool,
+        has_uv1: bool,
+        has_uv2: bool,
+        has_uv3: bool,
+    ) -> Self {
+        Self::for_channels_with_color_format(
+            vertices, has_uv0, has_nt, has_color, false, has_uv1, has_uv2, has_uv3,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_channels_with_color_format(
+        vertices: u32,
+        has_uv0: bool,
+        has_nt: bool,
+        has_color: bool,
+        color_unorm8: bool,
+        has_uv1: bool,
+        has_uv2: bool,
+        has_uv3: bool,
+    ) -> Self {
         let n = u64::from(vertices);
-        let uv0_offset = (n * size_of::<PositionVertex>() as u64).next_multiple_of(16);
-        let mut cursor = (uv0_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+        let mut cursor = (n * size_of::<PositionVertex>() as u64).next_multiple_of(16);
+        let uv0_offset = if has_uv0 {
+            let off = cursor;
+            cursor = (off + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+            off
+        } else {
+            SECTION_ABSENT
+        };
         let nt_offset = if has_nt {
             let off = cursor;
             cursor = (off + n * size_of::<NormalTangentVertex>() as u64).next_multiple_of(16);
             off
         } else {
-            VERTEX_SECTION_ABSENT
+            SECTION_ABSENT
         };
-        let color_offset = cursor;
-        let color_stride = if color_unorm8 {
-            4u64
+        let color_offset = if has_color {
+            let off = cursor;
+            let color_stride = if color_unorm8 {
+                4u64
+            } else {
+                size_of::<ColorVertex>() as u64
+            };
+            cursor = (off + n * color_stride).next_multiple_of(16);
+            off
         } else {
-            size_of::<ColorVertex>() as u64
+            SECTION_ABSENT
         };
-        cursor = (color_offset + n * color_stride).next_multiple_of(16);
         let uv1_offset = if has_uv1 {
             let off = cursor;
             cursor = (off + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
@@ -1334,7 +1379,6 @@ impl VertexSections {
         } else {
             uv2_offset
         };
-        let total_bytes = cursor.max(16);
         Self {
             vertices,
             uv0_offset,
@@ -1343,14 +1387,94 @@ impl VertexSections {
             uv1_offset,
             uv2_offset,
             uv3_offset,
-            total_bytes,
-            color_unorm8,
+            total_bytes: cursor.max(16),
+            color_unorm8: has_color && color_unorm8,
         }
+    }
+
+    pub fn for_mesh(mesh: &owned::Mesh) -> Self {
+        Self::for_channels(
+            mesh.positions.len() as u32,
+            !mesh.uv[0].is_empty(),
+            !mesh.normals.is_empty() || !mesh.tangents.is_empty(),
+            !mesh.colors.is_empty(),
+            !mesh.uv[1].is_empty(),
+            !mesh.uv[2].is_empty(),
+            !mesh.uv[3].is_empty(),
+        )
+    }
+
+    #[inline]
+    pub const fn has_uv0(&self) -> bool {
+        self.uv0_offset != SECTION_ABSENT
     }
 
     #[inline]
     pub const fn has_nt(&self) -> bool {
-        self.nt_offset != VERTEX_SECTION_ABSENT
+        self.nt_offset != SECTION_ABSENT
+    }
+
+    #[inline]
+    pub const fn has_color(&self) -> bool {
+        self.color_offset != SECTION_ABSENT
+    }
+
+    #[inline]
+    pub const fn has_own_uv1(&self) -> bool {
+        self.uv1_offset != SECTION_ABSENT && self.uv1_offset != self.uv0_offset
+    }
+
+    #[inline]
+    pub const fn has_own_uv2(&self) -> bool {
+        self.uv2_offset != SECTION_ABSENT && self.uv2_offset != self.uv1_offset
+    }
+
+    #[inline]
+    pub const fn has_own_uv3(&self) -> bool {
+        self.uv3_offset != SECTION_ABSENT && self.uv3_offset != self.uv2_offset
+    }
+
+    /// Returns a layout with the same channels plus `nt` enabled (for mid-frame deformed updates
+    /// that introduce normals/tangents on a mesh initially uploaded without them).
+    pub fn with_nt(&self) -> Self {
+        Self::for_channels_with_color_format(
+            self.vertices,
+            self.has_uv0(),
+            true,
+            self.has_color(),
+            self.color_unorm8,
+            self.has_own_uv1(),
+            self.has_own_uv2(),
+            self.has_own_uv3(),
+        )
+    }
+
+    /// Byte offset of the first static section located after `nt` (`color` or own `uv1..3`), if any.
+    #[inline]
+    pub const fn tail_offset(&self) -> Option<u64> {
+        if self.has_color() {
+            Some(self.color_offset)
+        } else if self.has_own_uv1() {
+            Some(self.uv1_offset)
+        } else if self.has_own_uv2() {
+            Some(self.uv2_offset)
+        } else if self.has_own_uv3() {
+            Some(self.uv3_offset)
+        } else {
+            None
+        }
+    }
+
+    /// True if all 7 base streams are present as distinct non-aliased Float32 sections (`Self::all`).
+    #[inline]
+    pub const fn is_full(&self) -> bool {
+        !self.color_unorm8
+            && self.has_uv0()
+            && self.has_nt()
+            && self.has_color()
+            && self.has_own_uv1()
+            && self.has_own_uv2()
+            && self.has_own_uv3()
     }
 }
 
@@ -1606,20 +1730,32 @@ pub unsafe fn upload_mesh_packet<B: RenderBackend + ?Sized>(
     if packet.submesh_count == MESH_PACKET_PARTICLE_NATIVE {
         let buffer_id =
             (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
-        if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+        if unbound_world::sprite_batch::has_cached_meshes()
+            && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+        {
             cache.remove_mesh(handle);
         }
         upload_particle_mesh_native(backend, handle, buffer_id);
         return;
     }
+    let sprite_batchable = packet.submesh_count >= 0
+        && (packet.submesh_count & MESH_PACKET_FLAG_SPRITE_BATCHABLE) != 0;
     let owned_mesh = unsafe { owned::Mesh::from_packet(packet) };
-    cache_owned_mesh_for_sprite_batch(handle, &owned_mesh);
+    if sprite_batchable {
+        cache_owned_mesh_for_sprite_batch(handle, &owned_mesh);
+    } else if unbound_world::sprite_batch::has_cached_meshes()
+        && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+    {
+        cache.remove_mesh(handle);
+    }
     backend.upload_mesh(handle, owned_mesh);
 }
 
 /// Releases a GPU mesh handle from `backend` and removes its CPU sprite-batch cache entry.
 pub fn release_mesh_packet<B: RenderBackend + ?Sized>(backend: &B, handle: u64) {
-    if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+    if unbound_world::sprite_batch::has_cached_meshes()
+        && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+    {
         cache.remove_mesh(handle);
     }
     backend.release_mesh(handle);
@@ -1681,6 +1817,9 @@ fn update_sprite_cache_deformed(
     normals: &[Vector3],
     tangents: &[Vector4],
 ) {
+    if !unbound_world::sprite_batch::has_cached_meshes() {
+        return;
+    }
     let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() else {
         return;
     };
@@ -1698,6 +1837,9 @@ fn update_sprite_cache_deformed_raw(
     normals: &[[f32; 3]],
     tangents: &[[f32; 4]],
 ) {
+    if !unbound_world::sprite_batch::has_cached_meshes() {
+        return;
+    }
     let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() else {
         return;
     };
@@ -2466,5 +2608,79 @@ mod upload_mesh_packet_tests {
         assert_eq!(prepacked_backend.raw_streams.lock().unwrap().len(), 1);
         assert_eq!(submit_direct_world_stream(&plain_backend, &draw_bytes), 1);
         assert_eq!(plain_backend.batches.lock().unwrap().as_slice(), &[1]);
+    }
+
+    #[test]
+    fn upload_mesh_packet_gates_sprite_cache_on_sprite_batchable_flag() {
+        let backend = RecordingBackend::new(false, false);
+        let positions = [
+            Vector3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vector3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vector3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ];
+        let indices = [0u32, 1, 2];
+        let submesh = [SubMeshPacket {
+            index_start: 0,
+            index_count: 3,
+            topology: 0,
+            base_vertex: 0,
+        }];
+        let mut pkt: MeshPacket = unsafe { std::mem::zeroed() };
+        pkt.vertex_count = 3;
+        pkt.positions = positions.as_ptr();
+        pkt.index_count = 3;
+        pkt.indices = indices.as_ptr();
+        pkt.submeshes = submesh.as_ptr();
+
+        // Use unique high handles to avoid colliding with parallel tests touching global_cache().
+        let non_sprite_handle = 0x1000_0000_0001u64;
+        let sprite_handle = 0x1000_0000_0002u64;
+
+        // 1. Ordinary 3D/terrain mesh (<= 4096 verts, flag cleared) must NOT enter SpriteMeshCache.
+        pkt.submesh_count = 1;
+        unsafe { upload_mesh_packet(&backend, non_sprite_handle, &pkt) };
+        {
+            let cache = unbound_world::sprite_batch::global_cache().read().unwrap();
+            assert!(
+                cache.get(non_sprite_handle).is_none(),
+                "non-sprite mesh must not be copied into SpriteMeshCache"
+            );
+        }
+
+        // 2. 2D sprite/canvas/tilemap mesh (flag set) enters SpriteMeshCache with clean submesh count.
+        pkt.submesh_count = 1 | MESH_PACKET_FLAG_SPRITE_BATCHABLE;
+        unsafe { upload_mesh_packet(&backend, sprite_handle, &pkt) };
+        {
+            let cache = unbound_world::sprite_batch::global_cache().read().unwrap();
+            assert!(
+                cache.get(sprite_handle).is_some(),
+                "sprite-batchable mesh must be cached in SpriteMeshCache"
+            );
+        }
+
+        // 3. Re-uploading the same handle without the flag evicts its stale cache entry.
+        pkt.submesh_count = 1;
+        unsafe { upload_mesh_packet(&backend, sprite_handle, &pkt) };
+        {
+            let cache = unbound_world::sprite_batch::global_cache().read().unwrap();
+            assert!(
+                cache.get(sprite_handle).is_none(),
+                "re-upload without sprite-batchable flag must evict stale SpriteMeshCache entry"
+            );
+        }
+        release_mesh_packet(&backend, non_sprite_handle);
+        release_mesh_packet(&backend, sprite_handle);
     }
 }

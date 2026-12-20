@@ -436,37 +436,112 @@ pub(super) fn zero_extra_parts(
     buffer
 }
 
-pub(super) fn default_nt_parts(
+pub(super) fn zero_uv_parts(
     device: &wgpu::Device,
     slot: &mut Option<wgpu::Buffer>,
-    size: u64,
+    vertices: u32,
 ) -> wgpu::Buffer {
-    let elem = size_of::<resources::NormalTangentVertex>() as u64;
-    let size = size.max(elem);
+    let stride = size_of::<resources::Uv0Vertex>() as u64;
+    let size = (u64::from(vertices) * stride).max(stride);
     if let Some(b) = slot.as_ref()
         && b.size() >= size
     {
         return b.clone();
     }
-    let count = (size.div_ceil(elem)).next_power_of_two();
-    let alloc_bytes = (count * elem).next_multiple_of(4);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("unbound default normal/tangent vertices"),
-        size: alloc_bytes,
+        label: Some("unbound zero uv vertices"),
+        size: size.next_power_of_two(),
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    *slot = Some(buffer.clone());
+    buffer
+}
+
+pub(super) fn white_color_parts(
+    device: &wgpu::Device,
+    slot: &mut Option<wgpu::Buffer>,
+    vertices: u32,
+) -> wgpu::Buffer {
+    let stride = size_of::<resources::ColorVertex>() as u64;
+    let count = u64::from(vertices).max(1).next_power_of_two();
+    let size = count * stride;
+    if let Some(b) = slot.as_ref()
+        && b.size() >= size
+    {
+        return b.clone();
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound white color vertices"),
+        size,
         usage: wgpu::BufferUsages::VERTEX,
         mapped_at_creation: true,
     });
-    if let Ok(mut mapped) = buffer.slice(..).get_mapped_range_mut() {
-        let verts = vec![
-            resources::NormalTangentVertex {
-                normal: [0.0, 0.0, -1.0],
-                tangent: [1.0, 0.0, 0.0, 1.0],
-            };
-            count as usize
-        ];
-        mapped
-            .slice(..(count * elem) as usize)
-            .copy_from_slice(bytemuck::cast_slice(&verts));
+    {
+        let mut mapped = buffer
+            .slice(0..size)
+            .get_mapped_range_mut()
+            .expect("white color buffer mapped_at_creation");
+        const STRIP: usize = 512;
+        let strip = [resources::ColorVertex { color: [1.0; 4] }; STRIP];
+        let strip_bytes: &[u8] = bytemuck::cast_slice(&strip);
+        let mut off = 0usize;
+        let total = size as usize;
+        while off < total {
+            let chunk = (total - off).min(strip_bytes.len());
+            mapped
+                .slice(off..off + chunk)
+                .copy_from_slice(&strip_bytes[..chunk]);
+            off += chunk;
+        }
+    }
+    buffer.unmap();
+    *slot = Some(buffer.clone());
+    buffer
+}
+
+pub(super) fn default_nt_parts(
+    device: &wgpu::Device,
+    slot: &mut Option<wgpu::Buffer>,
+    vertices: u32,
+) -> wgpu::Buffer {
+    let stride = size_of::<resources::NormalTangentVertex>() as u64;
+    let count = u64::from(vertices).max(1).next_power_of_two();
+    let size = (count * stride).next_multiple_of(4);
+    if let Some(b) = slot.as_ref()
+        && b.size() >= size
+    {
+        return b.clone();
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound default normal tangent vertices"),
+        size,
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = buffer
+            .slice(0..size)
+            .get_mapped_range_mut()
+            .expect("default nt buffer mapped_at_creation");
+        const STRIP: usize = 512;
+        let strip = [resources::NormalTangentVertex {
+            normal: [0.0, 0.0, -1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+        }; STRIP];
+        let strip_bytes: &[u8] = bytemuck::cast_slice(&strip);
+        let mut off = 0usize;
+        let total = (count * stride) as usize;
+        while off < total {
+            let chunk = (total - off).min(strip_bytes.len());
+            mapped
+                .slice(off..off + chunk)
+                .copy_from_slice(&strip_bytes[..chunk]);
+            off += chunk;
+        }
+        if (size as usize) > total {
+            mapped.slice(total..size as usize).fill(0);
+        }
     }
     buffer.unmap();
     *slot = Some(buffer.clone());

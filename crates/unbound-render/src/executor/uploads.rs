@@ -42,11 +42,13 @@ const MESH_EXTRA_USAGE: wgpu::BufferUsages =
 const MESH_INDEX_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::STORAGE);
 
-/// GPU-to-GPU static vertex section copy scheduled when detaching a deformed mesh mid-frame.
+/// GPU-to-GPU static vertex section copy scheduled when detaching a deformed mesh mid-frame
+/// or expanding compact vertex sections.
 pub(super) struct MeshSectionCopy {
     pub(super) source: wgpu::Buffer,
     pub(super) destination: wgpu::Buffer,
-    pub(super) offset: u64,
+    pub(super) src_offset: u64,
+    pub(super) dst_offset: u64,
     pub(super) size: u64,
 }
 
@@ -379,6 +381,8 @@ impl UnityRenderer {
                 mesh_buffer_pool: Vec::new(),
                 mesh_buffer_pool_bytes: 0,
                 zero_extra: None,
+                zero_uv: None,
+                white_color: None,
                 default_nt: None,
                 textures: HashMap::default(),
                 full_resolution: HashMap::default(),
@@ -1231,7 +1235,9 @@ impl UnityRenderer {
         }
         if !self.batch.pre_stage_mesh_copies.is_empty() {
             self.batch.pre_stage_mesh_copies.retain(|c| {
-                !(c.destination == *buffer && c.offset < end_dst && c.offset + c.size > dst_offset)
+                !(c.destination == *buffer
+                    && c.dst_offset < end_dst
+                    && c.dst_offset + c.size > dst_offset)
             });
         }
         let need_new_chunk = self
@@ -1379,9 +1385,9 @@ impl UnityRenderer {
                 && (c.dst_offset < offset || c.dst_offset + c.size > end)
         }) || self.batch.pre_stage_mesh_copies.iter().any(|c| {
             c.destination == *buf
-                && c.offset < end
-                && c.offset + c.size > offset
-                && (c.offset < offset || c.offset + c.size > end)
+                && c.dst_offset < end
+                && c.dst_offset + c.size > offset
+                && (c.dst_offset < offset || c.dst_offset + c.size > end)
         });
         if has_partial_overlap {
             // An earlier staged copy extends outside `[offset, end)` (for example a full
@@ -1398,7 +1404,9 @@ impl UnityRenderer {
             });
             if !self.batch.pre_stage_mesh_copies.is_empty() {
                 self.batch.pre_stage_mesh_copies.retain(|c| {
-                    !(c.destination == *buf && c.offset >= offset && c.offset + c.size <= end)
+                    !(c.destination == *buf
+                        && c.dst_offset >= offset
+                        && c.dst_offset + c.size <= end)
                 });
             }
         }
@@ -1940,7 +1948,9 @@ impl UnityRenderer {
             let staged = unbound_world::skinning::with_deformed_output(
                 skin_output_id,
                 |positions, normals, tangents| {
-                    if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+                    if unbound_world::sprite_batch::has_cached_meshes()
+                        && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+                    {
                         cache.update_mesh_deformed(handle, positions, normals, tangents);
                     }
                     positions.len().saturating_mul(
@@ -1967,7 +1977,9 @@ impl UnityRenderer {
         let staged = unbound_world::skinning::with_deformed_output(
             skin_output_id,
             |positions, normals, tangents| {
-                if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+                if unbound_world::sprite_batch::has_cached_meshes()
+                    && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+                {
                     cache.update_mesh_deformed(handle, positions, normals, tangents);
                 }
                 self.apply_mesh_deformed_slices(handle, positions, normals, tangents);
@@ -2003,21 +2015,30 @@ impl UnityRenderer {
                 None
             }
         });
-        if let Some((mut vertex_buf, sections)) = target {
+        if let Some((mut vertex_buf, mut sections)) = target {
             if n > 0 {
+                let needs_nt_upgrade =
+                    !sections.has_nt() && (!normals.is_empty() || !tangents.is_empty());
+                let target_sections = if needs_nt_upgrade {
+                    sections.with_nt()
+                } else {
+                    sections
+                };
                 // Only remove from `pending_mesh_handles` when actually detaching and writing the
                 // deformed slices; skipped/empty deforms leave the existing in-flight buffer bound.
                 let detached = self.batch.pending_mesh_handles.remove(&handle);
                 if detached && self.batch.last_pending_mesh == handle {
                     self.batch.last_pending_mesh = 0;
                 }
-                if detached {
-                    let need_size = sections.total_bytes.max(16).next_multiple_of(4);
+                if detached || needs_nt_upgrade {
+                    let need_size = target_sections.total_bytes.max(16).next_multiple_of(4);
                     let new_buf = self
                         .take_pooled_mesh_buffer(MESH_VERTEX_USAGE, need_size)
                         .unwrap_or_else(|| {
-                            let alloc_size =
-                                resources::buffer_alloc_size(sections.total_bytes as usize, true);
+                            let alloc_size = resources::buffer_alloc_size(
+                                target_sections.total_bytes as usize,
+                                true,
+                            );
                             self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                                 label: Some("unbound vertices"),
                                 size: alloc_size,
@@ -2025,56 +2046,74 @@ impl UnityRenderer {
                                 mapped_at_creation: false,
                             })
                         });
-                    let uv0_len = sections.nt_offset.saturating_sub(sections.uv0_offset);
-                    if uv0_len > 0 {
-                        self.batch.pre_stage_mesh_copies.push(MeshSectionCopy {
-                            source: vertex_buf.clone(),
-                            destination: new_buf.clone(),
-                            offset: sections.uv0_offset,
-                            size: uv0_len,
-                        });
+                    if sections.has_uv0() {
+                        let uv0_len = (n as u64 * size_of::<resources::Uv0Vertex>() as u64)
+                            .next_multiple_of(4);
+                        if uv0_len > 0 {
+                            self.batch.pre_stage_mesh_copies.push(MeshSectionCopy {
+                                source: vertex_buf.clone(),
+                                destination: new_buf.clone(),
+                                src_offset: sections.uv0_offset,
+                                dst_offset: target_sections.uv0_offset,
+                                size: uv0_len,
+                            });
+                        }
                     }
-                    let tail_len = sections.total_bytes.saturating_sub(sections.color_offset);
-                    if tail_len > 0 {
-                        self.batch.pre_stage_mesh_copies.push(MeshSectionCopy {
-                            source: vertex_buf.clone(),
-                            destination: new_buf.clone(),
-                            offset: sections.color_offset,
-                            size: tail_len,
-                        });
+                    if let (Some(src_tail), Some(dst_tail)) =
+                        (sections.tail_offset(), target_sections.tail_offset())
+                    {
+                        let tail_len = sections.total_bytes.saturating_sub(src_tail);
+                        if tail_len > 0 {
+                            self.batch.pre_stage_mesh_copies.push(MeshSectionCopy {
+                                source: vertex_buf.clone(),
+                                destination: new_buf.clone(),
+                                src_offset: src_tail,
+                                dst_offset: dst_tail,
+                                size: tail_len,
+                            });
+                        }
                     }
                     if let Some(m) = self.resources.meshes.get_mut(&handle) {
                         m.vertex = new_buf.clone();
+                        m.sections = target_sections;
                     }
                     self.retire_mesh_buffer(MESH_VERTEX_USAGE, vertex_buf);
                     vertex_buf = new_buf;
+                    sections = target_sections;
                 }
                 let pos_slice: &[u8] = bytemuck::cast_slice(positions);
                 if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
                     self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
                 }
-                // Pack normals+tangents in L1-cached scratch first so the write into write-combined
-                // mapped GPU staging memory is a single sequential vectorized `memcpy`.
-                let nt_bytes = n * size_of::<resources::NormalTangentVertex>();
-                let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
-                scratch.resize(nt_bytes, 0);
-                resources::write_normal_tangent_section_raw(
-                    n,
-                    normals,
-                    tangents,
-                    &mut scratch[..nt_bytes],
-                );
-                if !self.stage_direct_write(&vertex_buf, sections.nt_offset, &scratch[..nt_bytes]) {
-                    self.fallback_write_partial_mesh_buffer(
+                if sections.has_nt() {
+                    // Pack normals+tangents in L1-cached scratch first so the write into
+                    // write-combined mapped GPU staging memory is a single sequential vectorized
+                    // `memcpy`.
+                    let nt_bytes = n * size_of::<resources::NormalTangentVertex>();
+                    let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
+                    scratch.resize(nt_bytes, 0);
+                    resources::write_normal_tangent_section_raw(
+                        n,
+                        normals,
+                        tangents,
+                        &mut scratch[..nt_bytes],
+                    );
+                    if !self.stage_direct_write(
                         &vertex_buf,
                         sections.nt_offset,
                         &scratch[..nt_bytes],
-                    );
+                    ) {
+                        self.fallback_write_partial_mesh_buffer(
+                            &vertex_buf,
+                            sections.nt_offset,
+                            &scratch[..nt_bytes],
+                        );
+                    }
+                    if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
+                        scratch = Vec::new();
+                    }
+                    self.resources.mesh_build_scratch = scratch;
                 }
-                if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
-                    scratch = Vec::new();
-                }
-                self.resources.mesh_build_scratch = scratch;
             }
             self.invalidate_mesh_buffers(handle, true);
         }
@@ -2132,7 +2171,7 @@ impl UnityRenderer {
                 if detached && self.batch.last_pending_mesh == handle {
                     self.batch.last_pending_mesh = 0;
                 }
-                let sections = resources::VertexSections::of(mesh.positions.len() as u32);
+                let sections = resources::VertexSections::for_mesh(&mesh);
                 let total_bytes = sections.total_bytes as usize;
                 let (indices, submeshes) = resources::build_mesh_indices_cow(&mesh);
                 let extra_vertices = resources::build_extra(&mesh);

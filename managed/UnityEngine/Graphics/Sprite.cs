@@ -992,6 +992,7 @@ namespace UnityEngine
         {
             if (m_Mesh != null) return m_Mesh;
             var mesh = GeometryMesh("Sprite " + m_Name, colors: true);
+            mesh.m_SpriteBatchable = true;
             SpriteVertexFrames(mesh, mesh.m_Vertices.Length, m_Normals, m_Tangents);
             m_Mesh = mesh;
             return mesh;

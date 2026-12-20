@@ -661,7 +661,7 @@ namespace UnityEngine
                 return m_DeformMesh;
             }
 
-            m_DeformMesh ??= new Mesh { name = "Deformed " + m_Sprite.name, hideFlags = HideFlags.HideAndDontSave };
+            m_DeformMesh ??= new Mesh { name = "Deformed " + m_Sprite.name, hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
             m_DeformMesh.Clear();
             m_DeformMesh.AdoptDeformedGeometry(positions, normals, tangents, bounds);
             m_DeformMesh.uv = m_Sprite.m_UV;

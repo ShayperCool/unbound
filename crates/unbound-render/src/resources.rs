@@ -4,10 +4,11 @@ use bytemuck::{Pod, Zeroable};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, RwLock};
 
-/// Compact split vertex streams stored in contiguous 16-byte-aligned sections inside a single
-/// mesh vertex buffer so depth-only, shadow, unlit, and particle passes fetch only the attributes
-/// their shaders actually read (`12 B/vert` for position-only; `44 B/vert` for unlit colored
-/// particles with aliased UV1..3 instead of `120 B/vert`).
+/// Compact split vertex streams stored in up to 7 contiguous 16-byte-aligned sections inside a
+/// single mesh vertex buffer (`Pos`, optional `Uv0`, `NormalTangent`, `Color` [Float32x4 or
+/// Unorm8x4], `Uv1`, `Uv2`, `Uv3`) plus optional `Extra` (`UV4..7`). Absent optional streams are
+/// omitted from the mesh's GPU buffer (0 B/vert) and bind shared default buffers or alias a lower
+/// UV section in hardware.
 pub const VERTEX_STREAM_POS: u8 = 1 << 0;
 pub const VERTEX_STREAM_UV0: u8 = 1 << 1;
 pub const VERTEX_STREAM_NT: u8 = 1 << 2;
@@ -25,7 +26,8 @@ pub const VERTEX_STREAM_BASE_ALL: u8 = VERTEX_STREAM_POS
     | VERTEX_STREAM_UV3;
 
 pub use crate::protocol::{
-    ColorVertex, ExtraVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
+    ColorVertex, ExtraVertex, NormalTangentVertex, PositionVertex, SECTION_ABSENT, Uv0Vertex,
+    VertexSections,
 };
 
 pub const POS_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
@@ -264,8 +266,8 @@ pub fn write_normal_tangent_section(
     write_normal_tangent_section_raw(n, raw_normals, raw_tangents, out);
 }
 
-/// Packs `mesh`'s 4 split SoA attribute sections (`Position`, `Uv0`, `NormalTangent`,
-/// `ColorUv123`) directly into `out_bytes[..sections.total_bytes]`.
+/// Packs `mesh`'s present split SoA attribute sections (`Position` + present optional `Uv0`,
+/// `NormalTangent`, `Color`, `Uv1..3`) directly into `out_bytes[..sections.total_bytes]`.
 /// Callers can point `out_bytes` straight at a `mapped_at_creation` `wgpu::Buffer` slice to
 /// avoid an intermediate scratch buffer and full-mesh copy.
 pub fn write_mesh_soa_into(mesh: &owned::Mesh, sections: VertexSections, out_bytes: &mut [u8]) {
@@ -273,115 +275,114 @@ pub fn write_mesh_soa_into(mesh: &owned::Mesh, sections: VertexSections, out_byt
     let total = sections.total_bytes as usize;
     let out_bytes = &mut out_bytes[..total];
 
-    let sources: [Option<usize>; 4] =
-        std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
-
     if n == 0 {
         out_bytes.fill(0);
         return;
     }
 
+    let sources: [Option<usize>; 4] =
+        std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
+
     // Section 0: Position (12 B/vert)
     let pos_bytes = n * size_of::<PositionVertex>();
     write_positions_section(&mesh.positions, &mut out_bytes[..pos_bytes]);
-    let uv0_start = sections.uv0_offset as usize;
-    out_bytes[pos_bytes..uv0_start].fill(0);
+    let mut cursor = pos_bytes;
 
-    // Section 1: UV0 (16 B/vert)
-    let nt_start = sections.nt_offset as usize;
-    if let Some(src_ch) = sources[0] {
-        const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<Uv0Vertex>());
-        const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<Uv0Vertex>());
-        let src = &mesh.uv[src_ch];
-        let uv0_end = uv0_start + n * size_of::<Uv0Vertex>();
-        let copy_n = src.len().min(n);
-        let copy_bytes = copy_n * size_of::<Uv0Vertex>();
-        // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
-        let src_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
-        out_bytes[uv0_start..uv0_start + copy_bytes].copy_from_slice(src_bytes);
-        if copy_n < n {
-            out_bytes[uv0_start + copy_bytes..uv0_end].fill(0);
-        }
-        out_bytes[uv0_end..nt_start].fill(0);
-    } else {
-        out_bytes[uv0_start..nt_start].fill(0);
-    }
-
-    // Section 2: Normal + Tangent (28 B/vert)
-    let nt_end = nt_start + n * size_of::<NormalTangentVertex>();
-    write_normal_tangent_section(
-        n,
-        &mesh.normals,
-        &mesh.tangents,
-        &mut out_bytes[nt_start..nt_end],
-    );
-    let color_start = sections.color_offset as usize;
-    out_bytes[nt_end..color_start].fill(0);
-
-    // Section 3: Color (16 B/vert)
-    let color_end = color_start + n * size_of::<ColorVertex>();
-    let color_dst: &mut [ColorVertex] =
-        bytemuck::cast_slice_mut(&mut out_bytes[color_start..color_end]);
-    if mesh.colors.is_empty() {
-        color_dst.fill(ColorVertex { color: [1.0; 4] });
-    } else if mesh.colors.len() >= n {
-        for (dst, c) in color_dst.iter_mut().zip(&mesh.colors) {
-            dst.color = [c.x, c.y, c.z, c.w];
-        }
-    } else {
-        for (i, dst) in color_dst.iter_mut().enumerate() {
-            dst.color = mesh
-                .colors
-                .get(i)
-                .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
-        }
-    }
-
-    // Sections 4..6: UV1..UV3 (16 B/vert each, copying from the nearest lower present UV channel)
-    let mut cursor = color_end;
-    let uv_offsets = [
-        sections.uv1_offset as usize,
-        sections.uv2_offset as usize,
-        sections.uv3_offset as usize,
-    ];
-    for (k, uv_start) in uv_offsets.into_iter().enumerate() {
-        if uv_start < cursor {
-            continue;
-        }
-        if uv_start > cursor {
-            out_bytes[cursor..uv_start].fill(0);
-        }
-        let uv_end = uv_start + n * size_of::<Uv0Vertex>();
-        if let Some(src_ch) = sources[k + 1] {
+    let write_uv_section =
+        |bytes: &mut [u8], cursor: &mut usize, offset: u64, src_ch: Option<usize>| {
             const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<Uv0Vertex>());
             const _: () =
                 assert!(align_of::<crate::protocol::Vector4>() == align_of::<Uv0Vertex>());
-            let src = &mesh.uv[src_ch];
-            let copy_n = src.len().min(n);
-            let copy_bytes = copy_n * size_of::<Uv0Vertex>();
-            // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
-            let src_bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
-            out_bytes[uv_start..uv_start + copy_bytes].copy_from_slice(src_bytes);
-            if copy_n < n {
-                out_bytes[uv_start + copy_bytes..uv_end].fill(0);
+            let start = offset as usize;
+            bytes[*cursor..start].fill(0);
+            let end = start + n * size_of::<Uv0Vertex>();
+            if let Some(ch) = src_ch {
+                let src = &mesh.uv[ch];
+                let copy_n = src.len().min(n);
+                let copy_bytes = copy_n * size_of::<Uv0Vertex>();
+                // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
+                let src_bytes: &[u8] =
+                    unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
+                bytes[start..start + copy_bytes].copy_from_slice(src_bytes);
+                if copy_n < n {
+                    bytes[start + copy_bytes..end].fill(0);
+                }
+            } else {
+                bytes[start..end].fill(0);
             }
+            *cursor = end;
+        };
+
+    // Section 1: UV0 (16 B/vert, optional)
+    if sections.has_uv0() {
+        write_uv_section(out_bytes, &mut cursor, sections.uv0_offset, sources[0]);
+    }
+
+    // Section 2: Normal + Tangent (28 B/vert, optional)
+    if sections.has_nt() {
+        let nt_start = sections.nt_offset as usize;
+        out_bytes[cursor..nt_start].fill(0);
+        let nt_end = nt_start + n * size_of::<NormalTangentVertex>();
+        write_normal_tangent_section(
+            n,
+            &mesh.normals,
+            &mesh.tangents,
+            &mut out_bytes[nt_start..nt_end],
+        );
+        cursor = nt_end;
+    }
+
+    // Section 3: Color (16 B/vert, optional)
+    if sections.has_color() {
+        const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<ColorVertex>());
+        const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<ColorVertex>());
+        let color_start = sections.color_offset as usize;
+        out_bytes[cursor..color_start].fill(0);
+        let color_end = color_start + n * size_of::<ColorVertex>();
+        let color_dst: &mut [ColorVertex] =
+            bytemuck::cast_slice_mut(&mut out_bytes[color_start..color_end]);
+        if mesh.colors.len() >= n {
+            // SAFETY: `Vector4` is layout-identical to `ColorVertex`.
+            let src_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    mesh.colors.as_ptr().cast::<u8>(),
+                    n * size_of::<ColorVertex>(),
+                )
+            };
+            out_bytes[color_start..color_end].copy_from_slice(src_bytes);
+        } else if mesh.colors.is_empty() {
+            color_dst.fill(ColorVertex { color: [1.0; 4] });
         } else {
-            out_bytes[uv_start..uv_end].fill(0);
+            for (i, dst) in color_dst.iter_mut().enumerate() {
+                dst.color = mesh
+                    .colors
+                    .get(i)
+                    .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
+            }
         }
-        cursor = uv_end;
+        cursor = color_end;
     }
-    if cursor < total {
-        out_bytes[cursor..total].fill(0);
+
+    // Sections 4..6: UV1..UV3 (16 B/vert each, only when present as a distinct section)
+    if sections.has_own_uv1() {
+        write_uv_section(out_bytes, &mut cursor, sections.uv1_offset, sources[1]);
     }
+    if sections.has_own_uv2() {
+        write_uv_section(out_bytes, &mut cursor, sections.uv2_offset, sources[2]);
+    }
+    if sections.has_own_uv3() {
+        write_uv_section(out_bytes, &mut cursor, sections.uv3_offset, sources[3]);
+    }
+    out_bytes[cursor..total].fill(0);
 }
 
-/// Streams `mesh`'s 4 split SoA attribute sections directly into a `mapped_at_creation`
+/// Streams `mesh`'s present split SoA attribute sections directly into a `mapped_at_creation`
 /// `wgpu::WriteOnly` GPU buffer view:
-/// - `positions` and `uv0` copy straight from `owned::Mesh` with zero intermediate buffer;
-/// - `NormalTangent` and `ColorUv123` pack through small L1-resident stack strips so every write
-///   into write-combined GPU memory is a sequential vectorized `memcpy` with zero heap allocation.
+/// - `positions`, `uv0..3`, and full `colors` copy straight from `owned::Mesh` with zero
+///   intermediate buffer;
+/// - `NormalTangent` (and partial `colors`) pack through small L1-resident stack strips so every
+///   write into write-combined GPU memory is a sequential vectorized `memcpy` with zero heap
+///   allocation.
 pub fn write_mesh_soa_to_mapped(
     mesh: &owned::Mesh,
     sections: VertexSections,
@@ -405,105 +406,114 @@ pub fn write_mesh_soa_to_mapped(
     let pos_src: &[u8] =
         unsafe { std::slice::from_raw_parts(mesh.positions.as_ptr().cast::<u8>(), pos_bytes) };
     dst.slice(..pos_bytes).copy_from_slice(pos_src);
-    let uv0_start = sections.uv0_offset as usize;
-    if uv0_start > pos_bytes {
-        dst.slice(pos_bytes..uv0_start).fill(0);
-    }
+    let mut cursor = pos_bytes;
 
-    // Section 1: UV0 (16 B/vert) — zero-copy straight from `mesh.uv[src_ch]`.
-    let nt_start = sections.nt_offset as usize;
-    if let Some(src_ch) = sources[0] {
+    let write_uv_mapped = |dst: &mut wgpu::WriteOnly<'_, [u8]>,
+                           cursor: &mut usize,
+                           offset: u64,
+                           src_ch: Option<usize>| {
         const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<Uv0Vertex>());
         const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<Uv0Vertex>());
-        let src = &mesh.uv[src_ch];
-        let copy_n = src.len().min(n);
-        let copy_bytes = copy_n * size_of::<Uv0Vertex>();
-        // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
-        let uv_src: &[u8] =
-            unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
-        dst.slice(uv0_start..uv0_start + copy_bytes)
-            .copy_from_slice(uv_src);
-        if uv0_start + copy_bytes < nt_start {
-            dst.slice(uv0_start + copy_bytes..nt_start).fill(0);
+        let start = offset as usize;
+        if start > *cursor {
+            dst.slice(*cursor..start).fill(0);
         }
-    } else if nt_start > uv0_start {
-        dst.slice(uv0_start..nt_start).fill(0);
-    }
-
-    // Section 2: Normal + Tangent (28 B/vert) — packed in L1-resident strips.
-    const NT_STRIP_VERTS: usize = 512; // 512 * 28 = 14 KiB
-    let mut nt_strip = [NormalTangentVertex {
-        normal: [0.0, 0.0, -1.0],
-        tangent: [1.0, 0.0, 0.0, 1.0],
-    }; NT_STRIP_VERTS];
-    let mut off = nt_start;
-    let mut v_idx = 0usize;
-    let fast_nt = mesh.normals.len() >= n && mesh.tangents.len() >= n;
-    while v_idx < n {
-        let count = (n - v_idx).min(NT_STRIP_VERTS);
-        let strip = &mut nt_strip[..count];
-        if fast_nt {
-            for ((out, nm), tg) in strip
-                .iter_mut()
-                .zip(&mesh.normals[v_idx..v_idx + count])
-                .zip(&mesh.tangents[v_idx..v_idx + count])
-            {
-                out.normal = [nm.x, nm.y, nm.z];
-                out.tangent = [tg.x, tg.y, tg.z, tg.w];
+        let end = start + n * size_of::<Uv0Vertex>();
+        if let Some(ch) = src_ch {
+            let src = &mesh.uv[ch];
+            let copy_n = src.len().min(n);
+            let copy_bytes = copy_n * size_of::<Uv0Vertex>();
+            // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
+            let uv_src: &[u8] =
+                unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
+            dst.slice(start..start + copy_bytes).copy_from_slice(uv_src);
+            if start + copy_bytes < end {
+                dst.slice(start + copy_bytes..end).fill(0);
             }
         } else {
-            for (k, out) in strip.iter_mut().enumerate() {
-                let i = v_idx + k;
-                out.normal = mesh
-                    .normals
-                    .get(i)
-                    .map_or([0.0, 0.0, -1.0], |nm| [nm.x, nm.y, nm.z]);
-                out.tangent = mesh
-                    .tangents
-                    .get(i)
-                    .map_or([1.0, 0.0, 0.0, 1.0], |tg| [tg.x, tg.y, tg.z, tg.w]);
-            }
+            dst.slice(start..end).fill(0);
         }
-        let bytes: &[u8] = bytemuck::cast_slice(strip);
-        dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
-        off += bytes.len();
-        v_idx += count;
-    }
-    let color_start = sections.color_offset as usize;
-    if color_start > off {
-        dst.slice(off..color_start).fill(0);
+        *cursor = end;
+    };
+
+    // Section 1: UV0 (16 B/vert, optional)
+    if sections.has_uv0() {
+        write_uv_mapped(&mut dst, &mut cursor, sections.uv0_offset, sources[0]);
     }
 
-    // Section 3: Color (16 B/vert) — zero-copy when full, L1-strip when default/partial.
-    const COLOR_STRIP_VERTS: usize = 512; // 512 * 16 = 8 KiB
-    let color_bytes = n * size_of::<ColorVertex>();
-    if mesh.colors.len() >= n {
+    // Section 2: Normal + Tangent (28 B/vert, optional) — packed in L1-resident strips.
+    if sections.has_nt() {
+        let nt_start = sections.nt_offset as usize;
+        if nt_start > cursor {
+            dst.slice(cursor..nt_start).fill(0);
+        }
+        const NT_STRIP_VERTS: usize = 512; // 512 * 28 = 14 KiB
+        let mut nt_strip = [NormalTangentVertex {
+            normal: [0.0, 0.0, -1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+        }; NT_STRIP_VERTS];
+        let mut off = nt_start;
+        let mut v_idx = 0usize;
+        let fast_nt = mesh.normals.len() >= n && mesh.tangents.len() >= n;
+        while v_idx < n {
+            let count = (n - v_idx).min(NT_STRIP_VERTS);
+            let strip = &mut nt_strip[..count];
+            if fast_nt {
+                for ((out, nm), tg) in strip
+                    .iter_mut()
+                    .zip(&mesh.normals[v_idx..v_idx + count])
+                    .zip(&mesh.tangents[v_idx..v_idx + count])
+                {
+                    out.normal = [nm.x, nm.y, nm.z];
+                    out.tangent = [tg.x, tg.y, tg.z, tg.w];
+                }
+            } else {
+                for (k, out) in strip.iter_mut().enumerate() {
+                    let i = v_idx + k;
+                    out.normal = mesh
+                        .normals
+                        .get(i)
+                        .map_or([0.0, 0.0, -1.0], |nm| [nm.x, nm.y, nm.z]);
+                    out.tangent = mesh
+                        .tangents
+                        .get(i)
+                        .map_or([1.0, 0.0, 0.0, 1.0], |tg| [tg.x, tg.y, tg.z, tg.w]);
+                }
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(strip);
+            dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
+            off += bytes.len();
+            v_idx += count;
+        }
+        cursor = off;
+    }
+
+    // Section 3: Color (16 B/vert, optional)
+    if sections.has_color() {
         const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<ColorVertex>());
         const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<ColorVertex>());
-        // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `ColorVertex`.
-        let c_src: &[u8] =
-            unsafe { std::slice::from_raw_parts(mesh.colors.as_ptr().cast::<u8>(), color_bytes) };
-        dst.slice(color_start..color_start + color_bytes)
-            .copy_from_slice(c_src);
-        off = color_start + color_bytes;
-    } else {
-        let mut color_strip = [ColorVertex { color: [1.0; 4] }; COLOR_STRIP_VERTS];
-        off = color_start;
-        v_idx = 0;
-        if mesh.colors.is_empty() {
-            let strip_bytes: &[u8] = bytemuck::cast_slice(&color_strip);
-            while v_idx < n {
-                let count = (n - v_idx).min(COLOR_STRIP_VERTS);
-                let byte_len = count * size_of::<ColorVertex>();
-                dst.slice(off..off + byte_len)
-                    .copy_from_slice(&strip_bytes[..byte_len]);
-                off += byte_len;
-                v_idx += count;
-            }
+        let color_start = sections.color_offset as usize;
+        if color_start > cursor {
+            dst.slice(cursor..color_start).fill(0);
+        }
+        let color_end = color_start + n * size_of::<ColorVertex>();
+        if mesh.colors.len() >= n {
+            // SAFETY: `Vector4` is layout-identical to `ColorVertex`.
+            let src_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    mesh.colors.as_ptr().cast::<u8>(),
+                    n * size_of::<ColorVertex>(),
+                )
+            };
+            dst.slice(color_start..color_end).copy_from_slice(src_bytes);
         } else {
+            const COLOR_STRIP_VERTS: usize = 512; // 512 * 16 = 8 KiB
+            let mut strip_buf = [ColorVertex { color: [1.0; 4] }; COLOR_STRIP_VERTS];
+            let mut off = color_start;
+            let mut v_idx = 0usize;
             while v_idx < n {
                 let count = (n - v_idx).min(COLOR_STRIP_VERTS);
-                let strip = &mut color_strip[..count];
+                let strip = &mut strip_buf[..count];
                 for (k, out) in strip.iter_mut().enumerate() {
                     out.color = mesh
                         .colors
@@ -516,42 +526,22 @@ pub fn write_mesh_soa_to_mapped(
                 v_idx += count;
             }
         }
+        cursor = color_end;
     }
 
-    // Sections 4..6: UV1..UV3 (16 B/vert each) — direct slice copy from nearest lower UV channel.
-    for (k, uv_start) in [
-        sections.uv1_offset as usize,
-        sections.uv2_offset as usize,
-        sections.uv3_offset as usize,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if uv_start < off {
-            continue;
-        }
-        if uv_start > off {
-            dst.slice(off..uv_start).fill(0);
-        }
-        let uv_end = uv_start + n * size_of::<Uv0Vertex>();
-        if let Some(src_ch) = sources[k + 1] {
-            let src = &mesh.uv[src_ch];
-            let copy_n = src.len().min(n);
-            let copy_bytes = copy_n * size_of::<Uv0Vertex>();
-            let uv_src: &[u8] =
-                unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
-            dst.slice(uv_start..uv_start + copy_bytes)
-                .copy_from_slice(uv_src);
-            if uv_start + copy_bytes < uv_end {
-                dst.slice(uv_start + copy_bytes..uv_end).fill(0);
-            }
-        } else {
-            dst.slice(uv_start..uv_end).fill(0);
-        }
-        off = uv_end;
+    // Sections 4..6: UV1..UV3 (16 B/vert each, only when present as a distinct section)
+    if sections.has_own_uv1() {
+        write_uv_mapped(&mut dst, &mut cursor, sections.uv1_offset, sources[1]);
     }
-    if total > off {
-        dst.slice(off..total).fill(0);
+    if sections.has_own_uv2() {
+        write_uv_mapped(&mut dst, &mut cursor, sections.uv2_offset, sources[2]);
+    }
+    if sections.has_own_uv3() {
+        write_uv_mapped(&mut dst, &mut cursor, sections.uv3_offset, sources[3]);
+    }
+
+    if total > cursor {
+        dst.slice(cursor..total).fill(0);
     }
 }
 
@@ -559,8 +549,7 @@ pub fn build_mesh_soa(
     mesh: &owned::Mesh,
     out_bytes: &mut Vec<u8>,
 ) -> (VertexSections, Vec<u32>, Vec<SubMesh>) {
-    let n = mesh.positions.len();
-    let sections = VertexSections::of(n as u32);
+    let sections = VertexSections::for_mesh(mesh);
     let total = sections.total_bytes as usize;
     if out_bytes.len() < total {
         out_bytes.resize(total, 0);
@@ -3660,19 +3649,22 @@ mod tests {
         let x = |m: &owned::Mesh| {
             let mut bytes = Vec::new();
             let (sec, _, _) = build_mesh_soa(m, &mut bytes);
-            let uv0: &[Uv0Vertex] = bytemuck::cast_slice(
-                &bytes[sec.uv0_offset as usize..sec.uv0_offset as usize + size_of::<Uv0Vertex>()],
-            );
-            let uv1: &[Uv0Vertex] = bytemuck::cast_slice(
-                &bytes[sec.uv1_offset as usize..sec.uv1_offset as usize + size_of::<Uv0Vertex>()],
-            );
-            let uv2: &[Uv0Vertex] = bytemuck::cast_slice(
-                &bytes[sec.uv2_offset as usize..sec.uv2_offset as usize + size_of::<Uv0Vertex>()],
-            );
-            let uv3: &[Uv0Vertex] = bytemuck::cast_slice(
-                &bytes[sec.uv3_offset as usize..sec.uv3_offset as usize + size_of::<Uv0Vertex>()],
-            );
-            [uv0[0].uv0[0], uv1[0].uv0[0], uv2[0].uv0[0], uv3[0].uv0[0]]
+            let read_uv = |off: u64| -> f32 {
+                if off == SECTION_ABSENT {
+                    0.0
+                } else {
+                    let uv: &[Uv0Vertex] = bytemuck::cast_slice(
+                        &bytes[off as usize..off as usize + size_of::<Uv0Vertex>()],
+                    );
+                    uv[0].uv0[0]
+                }
+            };
+            [
+                read_uv(sec.uv0_offset),
+                read_uv(sec.uv1_offset),
+                read_uv(sec.uv2_offset),
+                read_uv(sec.uv3_offset),
+            ]
         };
         assert_eq!(x(&mesh), [0.1, 0.1, 0.5, 0.5]);
         mesh.uv[0].clear();
@@ -3695,11 +3687,10 @@ mod tests {
         let mut bytes = Vec::new();
         let (sec, indices, submeshes) = build_mesh_soa(&mesh, &mut bytes);
         assert_eq!(sec.vertices, 4);
-        let colors: &[ColorVertex] = bytemuck::cast_slice(
-            &bytes[sec.color_offset as usize
-                ..sec.color_offset as usize + 4 * size_of::<ColorVertex>()],
-        );
-        assert_eq!(colors[0].color, [1.0; 4]);
+        assert!(!sec.has_color());
+        assert!(!sec.has_uv0());
+        assert!(!sec.has_nt());
+        assert_eq!(sec.total_bytes, 4 * size_of::<PositionVertex>() as u64);
         assert_eq!(indices[..6], [0, 1, 2, 0, 2, 3]);
         assert_eq!(submeshes[0].start, 0);
         assert_eq!(submeshes[0].count, 6);
@@ -5460,7 +5451,7 @@ mod tests {
     #[test]
     fn build_mesh_soa_packs_aligned_sections_defaults_and_uv_aliasing() {
         use super::{
-            ColorVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
+            NormalTangentVertex, PositionVertex, SECTION_ABSENT, Uv0Vertex, VertexSections,
             build_mesh_soa,
         };
         use crate::protocol::{SubMeshPacket, Vector3, Vector4, owned};
@@ -5468,7 +5459,7 @@ mod tests {
         let v3 = |x, y, z| Vector3 { x, y, z };
         let v4 = |x, y, z, w| Vector4 { x, y, z, w };
 
-        // Empty mesh produces a zeroed 16-byte minimum buffer with zeroed section offsets.
+        // Empty mesh produces a zeroed 16-byte minimum buffer with absent optional sections.
         let empty = owned::Mesh {
             positions: Vec::new(),
             normals: Vec::new(),
@@ -5480,13 +5471,14 @@ mod tests {
         };
         let mut buf = vec![0xAA; 32];
         let (sec, idx, subs) = build_mesh_soa(&empty, &mut buf);
-        assert_eq!(sec, VertexSections::of(0));
+        assert_eq!(sec, VertexSections::default());
         assert_eq!(buf, vec![0u8; 16]);
         assert!(idx.is_empty());
         assert_eq!(subs.len(), 1);
         assert_eq!(subs[0].count, 0);
 
-        // Non-power-of-two vertex count (3) checks 16-byte section alignment, defaults, and UV0->UV1..3 aliasing.
+        // Non-power-of-two vertex count (3) checks 16-byte section alignment, compact omission of
+        // empty color, and zero-cost hardware aliasing of UV1->UV0 and UV3->UV2.
         let mut uv: [Vec<Vector4>; 8] = Default::default();
         uv[0] = vec![
             v4(0.1, 0.2, 0.3, 0.4),
@@ -5502,7 +5494,7 @@ mod tests {
             positions: vec![v3(1.0, 2.0, 3.0), v3(4.0, 5.0, 6.0), v3(7.0, 8.0, 9.0)],
             normals: vec![v3(0.0, 1.0, 0.0)], // partial: vertices 1..2 use default [0, 0, -1]
             tangents: Vec::new(),             // empty: all use default [1, 0, 0, 1]
-            colors: Vec::new(),               // empty: all use default [1, 1, 1, 1]
+            colors: Vec::new(),               // empty: omitted from vertex buffer (shared white)
             uv,
             indices: vec![0, 1, 2],
             submeshes: vec![SubMeshPacket {
@@ -5516,10 +5508,10 @@ mod tests {
         assert_eq!(sec.vertices, 3);
         assert_eq!(sec.uv0_offset % 16, 0);
         assert_eq!(sec.nt_offset % 16, 0);
-        assert_eq!(sec.color_offset % 16, 0);
-        assert_eq!(sec.uv1_offset % 16, 0);
+        assert_eq!(sec.color_offset, SECTION_ABSENT);
+        assert_eq!(sec.uv1_offset, sec.uv0_offset);
         assert_eq!(sec.uv2_offset % 16, 0);
-        assert_eq!(sec.uv3_offset % 16, 0);
+        assert_eq!(sec.uv3_offset, sec.uv2_offset);
         assert_eq!(buf.len() as u64, sec.total_bytes);
         assert_eq!(idx, vec![0, 1, 2]);
         assert_eq!(subs.len(), 1);
@@ -5540,23 +5532,10 @@ mod tests {
         assert_eq!(nt[1].normal, [0.0, 0.0, -1.0]);
         assert_eq!(nt[2].tangent, [1.0, 0.0, 0.0, 1.0]);
 
-        let col_s = sec.color_offset as usize;
-        let cols: &[ColorVertex] =
-            bytemuck::cast_slice(&buf[col_s..col_s + 3 * size_of::<ColorVertex>()]);
-        assert_eq!(cols[0].color, [1.0; 4]);
-        // UV1 aliases UV0; UV2 uses UV2; UV3 aliases UV2.
-        let uv1_s = sec.uv1_offset as usize;
-        let uv1: &[Uv0Vertex] =
-            bytemuck::cast_slice(&buf[uv1_s..uv1_s + 3 * size_of::<Uv0Vertex>()]);
         let uv2_s = sec.uv2_offset as usize;
         let uv2: &[Uv0Vertex] =
             bytemuck::cast_slice(&buf[uv2_s..uv2_s + 3 * size_of::<Uv0Vertex>()]);
-        let uv3_s = sec.uv3_offset as usize;
-        let uv3: &[Uv0Vertex] =
-            bytemuck::cast_slice(&buf[uv3_s..uv3_s + 3 * size_of::<Uv0Vertex>()]);
-        assert_eq!(uv1[0].uv0, [0.1, 0.2, 0.3, 0.4]);
         assert_eq!(uv2[0].uv0, [2.0, 2.1, 2.2, 2.3]);
-        assert_eq!(uv3[0].uv0, [2.0, 2.1, 2.2, 2.3]);
     }
 
     #[test]
@@ -5805,5 +5784,36 @@ mod tests {
             buffer_alloc_size(static_mesh_bytes, true),
             (static_mesh_bytes as u64).next_power_of_two()
         );
+    }
+
+    #[test]
+    fn compact_vertex_sections_omit_absent_optional_streams_and_alias_uvs() {
+        let n = 1000u32;
+        // Position-only mesh: 12 B/vert (90% smaller than 120 B/vert).
+        let pos_only = VertexSections::for_channels(n, false, false, false, false, false, false);
+        assert_eq!(pos_only.total_bytes, 12_000);
+        assert!(!pos_only.has_uv0() && !pos_only.has_nt() && !pos_only.has_color());
+        assert_eq!(pos_only.uv1_offset, SECTION_ABSENT);
+
+        // Standard 3D mesh (pos + uv0 + normal/tangent, no color, no uv1..3): 56 B/vert.
+        let std_3d = VertexSections::for_channels(n, true, true, false, false, false, false);
+        assert_eq!(std_3d.total_bytes, 56_000);
+        assert!(!std_3d.has_color());
+        assert_eq!(std_3d.uv1_offset, std_3d.uv0_offset);
+        assert_eq!(std_3d.uv2_offset, std_3d.uv0_offset);
+        assert_eq!(std_3d.uv3_offset, std_3d.uv0_offset);
+
+        // Lightmapped 3D mesh (+ uv1): 72 B/vert; uv2 and uv3 alias uv1.
+        let lm_3d = VertexSections::for_channels(n, true, true, false, true, false, false);
+        assert_eq!(lm_3d.total_bytes, 72_000);
+        assert!(lm_3d.has_own_uv1());
+        assert!(!lm_3d.has_own_uv2());
+        assert_eq!(lm_3d.uv2_offset, lm_3d.uv1_offset);
+        assert_eq!(lm_3d.uv3_offset, lm_3d.uv1_offset);
+
+        // Full 7-section layout: 120 B/vert.
+        let full = VertexSections::all(n);
+        assert_eq!(full.total_bytes, 120_000);
+        assert!(full.is_full());
     }
 }

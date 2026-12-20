@@ -55,7 +55,7 @@ namespace UnityEngine
                 return m_PreparedMesh;
             if (m_PreparedMesh == null)
                 using (ObjectRegistry.AsAssets())
-                    m_PreparedMesh = new Mesh { name = "CanvasRenderer prepared colors", hideFlags = HideFlags.HideAndDontSave };
+                    m_PreparedMesh = new Mesh { name = "CanvasRenderer prepared colors", hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
             if (geometryChanged)
             {
                 m_PreparedMesh.CopyGeometryFrom(m_Mesh, reuseArrays: true);

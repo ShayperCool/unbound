@@ -487,9 +487,9 @@ impl UnityRenderer {
         for copy in &mesh_section_copies {
             encoder.copy_buffer_to_buffer(
                 &copy.source,
-                copy.offset,
+                copy.src_offset,
                 &copy.destination,
-                copy.offset,
+                copy.dst_offset,
                 copy.size,
             );
         }
@@ -1335,6 +1335,7 @@ impl UnityRenderer {
                             let mask = d.vertex_stream_mask;
                             if mask != 0 {
                                 let first = u64::from(d.first_bound_vertex);
+                                let uv_stride = size_of::<resources::Uv0Vertex>() as u64;
                                 if mask & resources::VERTEX_STREAM_POS != 0 {
                                     let off = first * size_of::<resources::PositionVertex>() as u64;
                                     if current_vb[0] != Some((&d.vertex, off)) {
@@ -1343,66 +1344,135 @@ impl UnityRenderer {
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_UV0 != 0 {
-                                    let off = d.vertex_sections.uv0_offset
-                                        + first * size_of::<resources::Uv0Vertex>() as u64;
-                                    if current_vb[1] != Some((&d.vertex, off)) {
-                                        rp.set_vertex_buffer(1, d.vertex.slice(off..));
-                                        current_vb[1] = Some((&d.vertex, off));
+                                    let (buf, off) = if d.vertex_sections.uv0_offset
+                                        != resources::SECTION_ABSENT
+                                    {
+                                        (
+                                            &d.vertex,
+                                            d.vertex_sections.uv0_offset + first * uv_stride,
+                                        )
+                                    } else {
+                                        (
+                                            d.default_uv
+                                                .as_ref()
+                                                .expect("default_uv bound for absent UV0"),
+                                            first * uv_stride,
+                                        )
+                                    };
+                                    if current_vb[1] != Some((buf, off)) {
+                                        rp.set_vertex_buffer(1, buf.slice(off..));
+                                        current_vb[1] = Some((buf, off));
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_NT != 0 {
-                                    if let Some(nt_buf) = &d.default_nt {
-                                        let off = first
-                                            * size_of::<resources::NormalTangentVertex>() as u64;
-                                        if current_vb[2] != Some((nt_buf, off)) {
-                                            rp.set_vertex_buffer(2, nt_buf.slice(off..));
-                                            current_vb[2] = Some((nt_buf, off));
-                                        }
+                                    let nt_stride =
+                                        size_of::<resources::NormalTangentVertex>() as u64;
+                                    let (buf, off) = if d.vertex_sections.nt_offset
+                                        != resources::SECTION_ABSENT
+                                    {
+                                        (&d.vertex, d.vertex_sections.nt_offset + first * nt_stride)
                                     } else {
-                                        let off = d.vertex_sections.nt_offset
-                                            + first
-                                                * size_of::<resources::NormalTangentVertex>()
-                                                    as u64;
-                                        if current_vb[2] != Some((&d.vertex, off)) {
-                                            rp.set_vertex_buffer(2, d.vertex.slice(off..));
-                                            current_vb[2] = Some((&d.vertex, off));
-                                        }
+                                        (
+                                            d.default_nt
+                                                .as_ref()
+                                                .expect("default_nt bound for absent NT"),
+                                            first * nt_stride,
+                                        )
+                                    };
+                                    if current_vb[2] != Some((buf, off)) {
+                                        rp.set_vertex_buffer(2, buf.slice(off..));
+                                        current_vb[2] = Some((buf, off));
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_COLOR != 0 {
-                                    let stride = if d.vertex_sections.color_unorm8 {
-                                        4u64
+                                    let (buf, off) = if d.vertex_sections.color_offset
+                                        != resources::SECTION_ABSENT
+                                    {
+                                        let color_stride = if d.vertex_sections.color_unorm8 {
+                                            4u64
+                                        } else {
+                                            size_of::<resources::ColorVertex>() as u64
+                                        };
+                                        (
+                                            &d.vertex,
+                                            d.vertex_sections.color_offset + first * color_stride,
+                                        )
                                     } else {
-                                        size_of::<resources::ColorVertex>() as u64
+                                        let color_stride =
+                                            size_of::<resources::ColorVertex>() as u64;
+                                        (
+                                            d.default_color
+                                                .as_ref()
+                                                .expect("default_color bound for absent Color"),
+                                            first * color_stride,
+                                        )
                                     };
-                                    let off = d.vertex_sections.color_offset + first * stride;
-                                    if current_vb[3] != Some((&d.vertex, off)) {
-                                        rp.set_vertex_buffer(3, d.vertex.slice(off..));
-                                        current_vb[3] = Some((&d.vertex, off));
+                                    if current_vb[3] != Some((buf, off)) {
+                                        rp.set_vertex_buffer(3, buf.slice(off..));
+                                        current_vb[3] = Some((buf, off));
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_UV1 != 0 {
-                                    let off = d.vertex_sections.uv1_offset
-                                        + first * size_of::<resources::Uv0Vertex>() as u64;
-                                    if current_vb[4] != Some((&d.vertex, off)) {
-                                        rp.set_vertex_buffer(4, d.vertex.slice(off..));
-                                        current_vb[4] = Some((&d.vertex, off));
+                                    let (buf, off) = if d.vertex_sections.uv1_offset
+                                        != resources::SECTION_ABSENT
+                                    {
+                                        (
+                                            &d.vertex,
+                                            d.vertex_sections.uv1_offset + first * uv_stride,
+                                        )
+                                    } else {
+                                        (
+                                            d.default_uv
+                                                .as_ref()
+                                                .expect("default_uv bound for absent UV1"),
+                                            first * uv_stride,
+                                        )
+                                    };
+                                    if current_vb[4] != Some((buf, off)) {
+                                        rp.set_vertex_buffer(4, buf.slice(off..));
+                                        current_vb[4] = Some((buf, off));
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_UV2 != 0 {
-                                    let off = d.vertex_sections.uv2_offset
-                                        + first * size_of::<resources::Uv0Vertex>() as u64;
-                                    if current_vb[5] != Some((&d.vertex, off)) {
-                                        rp.set_vertex_buffer(5, d.vertex.slice(off..));
-                                        current_vb[5] = Some((&d.vertex, off));
+                                    let (buf, off) = if d.vertex_sections.uv2_offset
+                                        != resources::SECTION_ABSENT
+                                    {
+                                        (
+                                            &d.vertex,
+                                            d.vertex_sections.uv2_offset + first * uv_stride,
+                                        )
+                                    } else {
+                                        (
+                                            d.default_uv
+                                                .as_ref()
+                                                .expect("default_uv bound for absent UV2"),
+                                            first * uv_stride,
+                                        )
+                                    };
+                                    if current_vb[5] != Some((buf, off)) {
+                                        rp.set_vertex_buffer(5, buf.slice(off..));
+                                        current_vb[5] = Some((buf, off));
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_UV3 != 0 {
-                                    let off = d.vertex_sections.uv3_offset
-                                        + first * size_of::<resources::Uv0Vertex>() as u64;
-                                    if current_vb[6] != Some((&d.vertex, off)) {
-                                        rp.set_vertex_buffer(6, d.vertex.slice(off..));
-                                        current_vb[6] = Some((&d.vertex, off));
+                                    let (buf, off) = if d.vertex_sections.uv3_offset
+                                        != resources::SECTION_ABSENT
+                                    {
+                                        (
+                                            &d.vertex,
+                                            d.vertex_sections.uv3_offset + first * uv_stride,
+                                        )
+                                    } else {
+                                        (
+                                            d.default_uv
+                                                .as_ref()
+                                                .expect("default_uv bound for absent UV3"),
+                                            first * uv_stride,
+                                        )
+                                    };
+                                    if current_vb[6] != Some((buf, off)) {
+                                        rp.set_vertex_buffer(6, buf.slice(off..));
+                                        current_vb[6] = Some((buf, off));
                                     }
                                 }
                                 if mask & resources::VERTEX_STREAM_EXTRA != 0

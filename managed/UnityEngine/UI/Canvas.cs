@@ -718,7 +718,7 @@ namespace UnityEngine
             if (m_Own == null)
             {
                 using (ObjectRegistry.AsAssets())
-                    m_Own = new Mesh { name = "CanvasRenderer", hideFlags = HideFlags.HideAndDontSave };
+                    m_Own = new Mesh { name = "CanvasRenderer", hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
             }
             // The renderer's own retained copy, refilled in place.
             m_Own.CopyGeometryFrom(mesh, reuseArrays: true);

@@ -23,6 +23,10 @@ namespace UnityEngine
         Bounds m_Bounds;
         internal int m_BoundsVersion;
         internal bool m_UsedByMeshFilter;
+        /// True only for 2D sprite, UI canvas, and tilemap meshes eligible for dynamic 2D batching
+        /// in native `SpriteMeshCache`. Ordinary 3D and terrain meshes leave this false.
+        internal bool m_SpriteBatchable;
+        internal const int MeshPacketFlagSpriteBatchable = 1 << 30;
         ulong m_NativeHandle;
         Unbound.Runtime.GpuHandleLease m_NativeLease;
         internal ulong m_Handle
@@ -2516,7 +2520,7 @@ namespace UnityEngine
                     Uv7 = uv7,
                     IndexCount = indexTotal,
                     Indices = idx,
-                    SubmeshCount = submeshCount,
+                    SubmeshCount = m_SpriteBatchable ? (submeshCount | MeshPacketFlagSpriteBatchable) : submeshCount,
                     Submeshes = sub,
                 };
                 Native.UploadMesh(m_Handle, &packet);

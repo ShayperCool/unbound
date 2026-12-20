@@ -1809,7 +1809,7 @@ namespace UnityEngine
             if (m_FlippedMesh != null && m_FlippedKey == key) return m_FlippedMesh;
             if (m_FlippedMesh == null)
                 using (Unbound.Runtime.ObjectRegistry.AsAssets())
-                    m_FlippedMesh = new Mesh { name = "Flipped sprite", hideFlags = HideFlags.HideAndDontSave };
+                    m_FlippedMesh = new Mesh { name = "Flipped sprite", hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
             m_FlippedMesh.CopyGeometryFrom(source);
             float x = m_FlipX ? -1f : 1f, y = m_FlipY ? -1f : 1f;
             for (int i = 0; i < m_FlippedMesh.m_Vertices.Length; i++)
@@ -1945,7 +1945,7 @@ namespace UnityEngine
                 m_WarnedTight = true;
                 Debug.LogWarning("Sprite Tiling might not appear correctly because the Sprite used is not generated with Full Rect. To fix this, change the Mesh Type in the Sprite's import setting to Full Rect");
             }
-            m_SlicedMesh ??= new Mesh();
+            m_SlicedMesh ??= new Mesh { m_SpriteBatchable = true };
             m_SlicedMesh.Clear();
             m_SlicedMesh.vertices = vertices;
             m_SlicedMesh.uv = uvs;

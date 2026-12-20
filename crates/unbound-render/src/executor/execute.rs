@@ -2400,8 +2400,14 @@ impl UnityRenderer {
                     let avg_up = p.upload_us as f64 / (1000.0 * n);
                     let avg_gles_drain = p.gles_drain_us as f64 / (1000.0 * n);
                     let avg_plan = (avg_exec - avg_pre - avg_enc - avg_gles_drain).max(0.0);
+                    let mesh_vb_bytes: u64 = self
+                        .resources
+                        .meshes
+                        .values()
+                        .map(|m| m.vertex.size() + m.extra.as_ref().map_or(0, |b| b.size()))
+                        .sum();
                     let extra = format!(
-                        "frames={} pre_ms={:.2} plan_ms={:.2} enc_ms={:.2} sub_ms={:.2} poll_ms={:.2} up_ms={:.2} cmds={:.0} draws={:.0} setpass={:.0} passes={:.1} spasses={:.1} sdraws={:.0} flushes={:.1} bg_new={:.1} deforms={:.1} m_up={:.1} (ip={:.1} det={:.1} gr={:.1} sl={:.1} kb={:.0}) t_up={:.1} mat_up={:.1} srp_hit={:.0} srp_miss={:.0}",
+                        "frames={} pre_ms={:.2} plan_ms={:.2} enc_ms={:.2} sub_ms={:.2} poll_ms={:.2} up_ms={:.2} cmds={:.0} draws={:.0} setpass={:.0} passes={:.1} spasses={:.1} sdraws={:.0} flushes={:.1} bg_new={:.1} deforms={:.1} m_up={:.1} (ip={:.1} det={:.1} gr={:.1} sl={:.1} kb={:.0}) t_up={:.1} mat_up={:.1} srp_hit={:.0} srp_miss={:.0} meshes={} vb_mb={:.2} sc_meshes={} sc_kb={:.1}",
                         p.frames,
                         avg_pre,
                         avg_plan,
@@ -2428,6 +2434,10 @@ impl UnityRenderer {
                         p.mat_updates as f64 / n,
                         p.srp_hits as f64 / n,
                         p.srp_misses as f64 / n,
+                        self.resources.meshes.len(),
+                        mesh_vb_bytes as f64 / (1024.0 * 1024.0),
+                        unbound_world::sprite_batch::global_cached_mesh_count(),
+                        unbound_world::sprite_batch::global_cached_bytes() as f64 / 1024.0,
                     );
                     *p = RenderPerfAccum::default();
                     crate::stage_profile::emit_phase("render_perf", avg_exec, &extra);

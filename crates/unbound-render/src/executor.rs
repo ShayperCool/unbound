@@ -280,9 +280,12 @@ struct PlannedDraw {
     vertex_sections: resources::VertexSections,
     /// 8-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
     vertex_stream_mask: u8,
-    /// Shared default normal/tangent buffer when `vertex_sections.has_nt()` is false and the
-    /// shader declares `VERTEX_STREAM_NT`.
+    /// Shared zero UV buffer bound for any absent UV0..3 stream read by `pipeline`.
+    default_uv: Option<wgpu::Buffer>,
+    /// Shared default normal/tangent buffer bound when `nt` is absent and read by `pipeline`.
     default_nt: Option<wgpu::Buffer>,
+    /// Shared white vertex-color buffer bound when `color` is absent and read by `pipeline`.
+    default_color: Option<wgpu::Buffer>,
     /// Channels 4..7, for programs that read them.
     extra: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
@@ -576,8 +579,11 @@ struct ResourceTables {
     mesh_buffer_pool_bytes: u64,
     /// Zeros standing in for channels 4..7 of meshes without them.
     zero_extra: Option<wgpu::Buffer>,
-    /// Shared buffer filled with default `(normal=[0,0,-1], tangent=[1,0,0,1])` for meshes that
-    /// omit their `NormalTangentVertex` section yet are drawn with a shader declaring NT inputs.
+    /// Zeros standing in for absent UV0..3 streams read by a pipeline.
+    zero_uv: Option<wgpu::Buffer>,
+    /// White `[1, 1, 1, 1]` standing in for absent vertex colors read by a pipeline.
+    white_color: Option<wgpu::Buffer>,
+    /// Default `([0, 0, -1], [1, 0, 0, 1])` standing in for absent normal/tangent streams.
     default_nt: Option<wgpu::Buffer>,
     textures: HashMap<u64, GpuTexture>,
     /// The full-size allocations of dynamically scaled render textures while they are scaled,

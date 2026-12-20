@@ -152,7 +152,7 @@ namespace UnityEngine.Tilemaps
             }
             foreach (var group in groups)
             {
-                var mesh = new Mesh { name = "Tilemap", hideFlags = HideFlags.HideAndDontSave };
+                var mesh = new Mesh { name = "Tilemap", hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
                 if (group.Vertices.Count > 65535) mesh.indexFormat = Rendering.IndexFormat.UInt32;
                 mesh.SetVertices(group.Vertices);
                 mesh.SetNormals(group.Normals);

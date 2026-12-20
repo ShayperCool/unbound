@@ -7,12 +7,18 @@
 //! `unbound-render`'s mesh layout byte-for-byte.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 /// Maximum vertex count of an individual mesh retained in the CPU sprite geometry cache.
 /// Covers tight sprites, 9-slice meshes, tiled meshes, and tilemap cells while skipping
 /// large 3D meshes.
 pub const MAX_CACHED_MESH_VERTICES: usize = 4096;
+
+/// Soft byte cap for CPU geometry retained in [`SpriteMeshCache`].
+/// A typical tight sprite mesh uses ~0.2–2 KiB, so 32 MiB comfortably retains tens of thousands
+/// of live 2D sprites/UI elements without eviction while preventing unbounded CPU growth.
+pub const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum vertex count accumulated into a single merged dynamic sprite batch chunk before
 /// splitting cleanly into the next draw call. Fits comfortably inside 16-bit index space
@@ -53,7 +59,7 @@ const DEFAULT_TANGENT: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const DEFAULT_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const ZERO_UV: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
 
-/// SoA byte layout offsets matching `unbound_render::protocol::VertexSections::of`.
+/// SoA byte layout offsets matching `unbound_render::protocol::VertexSections::all`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SoaSections {
     pub vertices: u32,
@@ -129,7 +135,7 @@ pub struct NativeSpriteBatchChunk {
 }
 
 /// Compact CPU copy of a small single-submesh triangle mesh retained for dynamic 2D batching.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CachedSpriteMesh {
     /// Monotonic revision bumped on every upload or deformed update for batch cache validation.
     pub version: u64,
@@ -142,21 +148,97 @@ pub struct CachedSpriteMesh {
     /// UV1..UV3 alias UV0 identically to `resources::build_mesh_soa`.
     pub uv123: Box<[[[f32; 4]; 3]]>,
     pub indices: Box<[u32]>,
+    approx_bytes: usize,
+    last_touch: AtomicU64,
 }
 
-/// CPU geometry cache for small batchable meshes, keyed by GPU mesh handle.
+impl CachedSpriteMesh {
+    fn compute_approx_bytes(
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        tangents: &[[f32; 4]],
+        colors: &[[f32; 4]],
+        uv0: &[[f32; 4]],
+        uv123: &[[[f32; 4]; 3]],
+        indices: &[u32],
+    ) -> usize {
+        std::mem::size_of_val(positions)
+            + std::mem::size_of_val(normals)
+            + std::mem::size_of_val(tangents)
+            + std::mem::size_of_val(colors)
+            + std::mem::size_of_val(uv0)
+            + std::mem::size_of_val(uv123)
+            + std::mem::size_of_val(indices)
+            + std::mem::size_of::<Self>()
+    }
+}
+
+/// CPU geometry cache for small 2D-batchable meshes, keyed by GPU mesh handle.
 #[derive(Default)]
 pub struct SpriteMeshCache {
     meshes: HashMap<u64, CachedSpriteMesh>,
     next_version: u64,
+    total_bytes: usize,
+    max_bytes: usize,
+    touch_clock: AtomicU64,
+    is_global: bool,
 }
 
 impl SpriteMeshCache {
     pub fn new() -> Self {
+        Self::with_max_bytes(MAX_CACHED_BYTES)
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             meshes: HashMap::new(),
             next_version: 1,
+            total_bytes: 0,
+            max_bytes,
+            touch_clock: AtomicU64::new(1),
+            is_global: false,
         }
+    }
+
+    #[inline]
+    fn sync_global_count(&self) {
+        if self.is_global {
+            GLOBAL_CACHED_MESH_COUNT.store(self.meshes.len(), Ordering::Relaxed);
+            GLOBAL_CACHED_BYTES.store(self.total_bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn next_touch(&self) -> u64 {
+        self.touch_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn evict_if_over_budget(&mut self, keep_handle: u64) {
+        let cap = if self.max_bytes == 0 {
+            MAX_CACHED_BYTES
+        } else {
+            self.max_bytes
+        };
+        if self.total_bytes <= cap || self.meshes.len() <= 1 {
+            return;
+        }
+        let target = cap.saturating_mul(3) / 4;
+        let mut order: Vec<(u64, u64)> = self
+            .meshes
+            .iter()
+            .filter(|&(&h, _)| h != keep_handle)
+            .map(|(&h, m)| (m.last_touch.load(Ordering::Relaxed), h))
+            .collect();
+        order.sort_unstable_by_key(|&(t, _)| t);
+        for (_, h) in order {
+            if self.total_bytes <= target {
+                break;
+            }
+            if let Some(removed) = self.meshes.remove(&h) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.sync_global_count();
     }
 
     #[inline]
@@ -195,12 +277,12 @@ impl SpriteMeshCache {
             || indices.is_empty()
             || !indices.len().is_multiple_of(3)
         {
-            self.meshes.remove(&handle);
+            self.remove_mesh(handle);
             return;
         }
         let limit = n as u32;
         if indices.iter().any(|&idx| idx >= limit) {
-            self.meshes.remove(&handle);
+            self.remove_mesh(handle);
             return;
         }
 
@@ -288,19 +370,38 @@ impl SpriteMeshCache {
         };
 
         let version = self.alloc_version();
-        self.meshes.insert(
+        let positions_box = positions.to_vec().into_boxed_slice();
+        let indices_box = indices.to_vec().into_boxed_slice();
+        let approx_bytes = CachedSpriteMesh::compute_approx_bytes(
+            &positions_box,
+            &normals_box,
+            &tangents_box,
+            &colors_box,
+            &uv0_box,
+            &uv123_box,
+            &indices_box,
+        );
+        let touch = self.next_touch();
+        if let Some(prev) = self.meshes.insert(
             handle,
             CachedSpriteMesh {
                 version,
-                positions: positions.to_vec().into_boxed_slice(),
+                positions: positions_box,
                 normals: normals_box,
                 tangents: tangents_box,
                 colors: colors_box,
                 uv0: uv0_box,
                 uv123: uv123_box,
-                indices: indices.to_vec().into_boxed_slice(),
+                indices: indices_box,
+                approx_bytes,
+                last_touch: AtomicU64::new(touch),
             },
-        );
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.sync_global_count();
+        self.evict_if_over_budget(handle);
     }
 
     /// Updates positions/normals/tangents in place after `UploadMeshDeformed` (e.g. 2D
@@ -313,15 +414,18 @@ impl SpriteMeshCache {
         tangents: &[[f32; 4]],
     ) {
         let next_version = self.alloc_version();
+        let touch = self.next_touch();
         let Some(entry) = self.meshes.get_mut(&handle) else {
             return;
         };
         let n = entry.positions.len();
         if positions.len() != n {
-            self.meshes.remove(&handle);
+            self.remove_mesh(handle);
             return;
         }
+        let old_bytes = entry.approx_bytes;
         entry.version = next_version;
+        entry.last_touch.store(touch, Ordering::Relaxed);
         entry.positions.copy_from_slice(positions);
         if normals.is_empty() {
             entry.normals = Box::new([]);
@@ -343,21 +447,48 @@ impl SpriteMeshCache {
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
         }
+        let new_bytes = CachedSpriteMesh::compute_approx_bytes(
+            &entry.positions,
+            &entry.normals,
+            &entry.tangents,
+            &entry.colors,
+            &entry.uv0,
+            &entry.uv123,
+            &entry.indices,
+        );
+        entry.approx_bytes = new_bytes;
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        self.evict_if_over_budget(handle);
     }
 
     #[inline]
     pub fn remove_mesh(&mut self, handle: u64) {
-        self.meshes.remove(&handle);
+        if let Some(removed) = self.meshes.remove(&handle) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            self.sync_global_count();
+        }
     }
 
     #[inline]
     pub fn clear(&mut self) {
         self.meshes.clear();
+        self.total_bytes = 0;
+        self.sync_global_count();
     }
 
     #[inline]
     pub fn get(&self, handle: u64) -> Option<&CachedSpriteMesh> {
-        self.meshes.get(&handle)
+        let entry = self.meshes.get(&handle)?;
+        entry.last_touch.store(self.next_touch(), Ordering::Relaxed);
+        Some(entry)
+    }
+
+    #[inline]
+    pub fn cached_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     #[inline]
@@ -646,10 +777,32 @@ impl SpriteBatchPool {
 
 static GLOBAL_MESH_CACHE: OnceLock<RwLock<SpriteMeshCache>> = OnceLock::new();
 static GLOBAL_HANDLE_POOL: OnceLock<Mutex<SpriteBatchPool>> = OnceLock::new();
+static GLOBAL_CACHED_MESH_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub fn global_cache() -> &'static RwLock<SpriteMeshCache> {
-    GLOBAL_MESH_CACHE.get_or_init(|| RwLock::new(SpriteMeshCache::new()))
+    GLOBAL_MESH_CACHE.get_or_init(|| {
+        let mut cache = SpriteMeshCache::new();
+        cache.is_global = true;
+        RwLock::new(cache)
+    })
+}
+
+/// Fast lock-free check of whether the global [`SpriteMeshCache`] currently holds any entries.
+#[inline]
+pub fn has_cached_meshes() -> bool {
+    GLOBAL_CACHED_MESH_COUNT.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+pub fn global_cached_mesh_count() -> usize {
+    GLOBAL_CACHED_MESH_COUNT.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn global_cached_bytes() -> usize {
+    GLOBAL_CACHED_BYTES.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -897,7 +1050,7 @@ pub fn pack_sprite_chunk_soa(
                 }
             }
 
-            // Section 3: Color + UV1..UV3
+            // Sections 3..6: Color, UV1, UV2, UV3
             for i in 0..vcount {
                 let c = match (has_colors, bake_color) {
                     (true, true) => {
@@ -1026,7 +1179,7 @@ pub fn pack_sprite_chunk_soa(
                 [wn[0], wn[1], wn[2], wt[0], wt[1], wt[2], wt[3]],
             );
 
-            // Section 3: Color + UV1..UV3
+            // Sections 3..6: Color, UV1, UV2, UV3
             let c = match (has_colors, bake_color) {
                 (true, true) => {
                     let mc = mesh.colors[i];
@@ -1666,5 +1819,40 @@ mod tests {
         }
         assert_eq!(pool.cached_count, 0);
         assert_eq!(pool.next_handle(), Some(SPRITE_BATCH_HANDLE_BASE));
+    }
+
+    #[test]
+    fn sprite_mesh_cache_evicts_least_recently_used_entries_above_byte_budget() {
+        // Each 4-vertex quad with uv0 + indices is ~300 bytes; cap at 1024 bytes so inserting
+        // several quads triggers LRU eviction while keeping the most recently accessed entry.
+        let mut cache = SpriteMeshCache::with_max_bytes(1024);
+        insert_quad(&mut cache, 1, 0.0, None);
+        insert_quad(&mut cache, 2, 0.0, None);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.cached_bytes() > 0);
+
+        // Touch handle 1 so handle 2 becomes the least-recently-used entry.
+        assert!(cache.get(1).is_some());
+
+        for h in 3..=8 {
+            insert_quad(&mut cache, h, 0.0, None);
+        }
+        assert!(
+            cache.cached_bytes() <= 1024,
+            "cached_bytes {} must stay within budget 1024",
+            cache.cached_bytes()
+        );
+        assert!(
+            cache.get(8).is_some(),
+            "most recently inserted handle must remain"
+        );
+        assert!(
+            cache.get(2).is_none(),
+            "oldest untouched handle 2 must be evicted"
+        );
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.cached_bytes(), 0);
     }
 }

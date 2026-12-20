@@ -3376,7 +3376,7 @@ SubShader {
         }
     };
     let make_prepacked = |mesh: &owned::Mesh| {
-        let sections = resources::VertexSections::of(mesh.positions.len() as u32);
+        let sections = resources::VertexSections::for_mesh(mesh);
         let mut vertex_bytes = vec![0u8; sections.total_bytes as usize];
         resources::write_mesh_soa_into(mesh, sections, &mut vertex_bytes);
         owned::PrepackedMesh {
@@ -4613,4 +4613,298 @@ Shader "Tests/SampleDepthSrpCache" {
         "next draw after mark_depth_dirty without SetTarget must miss cache once and refresh depth_copy"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_mesh_renders_defaults_aliased_uvs_and_deform_nt_upgrade_on_gpu() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_compact_vtx_gpu_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("CompactVtx.shader"),
+        r#"
+Shader "Tests/CompactVtx" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        struct appdata {
+            float4 vertex : POSITION;
+            float3 normal : NORMAL;
+            float4 tangent : TANGENT;
+            float4 color : COLOR;
+            float4 uv0 : TEXCOORD0;
+            float4 uv1 : TEXCOORD1;
+            float4 uv2 : TEXCOORD2;
+            float4 uv3 : TEXCOORD3;
+        };
+        struct v2f {
+            float4 pos : SV_POSITION;
+            float4 outColor : COLOR;
+        };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = v.vertex;
+            o.outColor = float4(
+                v.color.r * v.uv1.x,
+                saturate(-v.normal.z) * v.uv2.x,
+                v.tangent.x * v.uv3.x,
+                v.color.a
+            );
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target { return i.outColor; }
+        ENDHLSL
+    }
+}
+}
+"#,
+    )
+    .unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
+    );
+
+    use crate::protocol::{SubMeshPacket, Vector3, Vector4};
+    let rt_h = 9301u64;
+    let mat_h = 9302u64;
+    let mesh_uv0_h = 9303u64;
+    let mesh_pos_only_h = 9304u64;
+
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 16,
+            height: 16,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/CompactVtx".into(),
+            ..Default::default()
+        },
+    ));
+
+    let quad_pos = |x0: f32, x1: f32| {
+        vec![
+            Vector3 {
+                x: x0,
+                y: -1.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: x1,
+                y: -1.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: x1,
+                y: 1.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: x0,
+                y: 1.0,
+                z: 0.5,
+            },
+        ]
+    };
+    let sub = vec![SubMeshPacket {
+        index_start: 0,
+        index_count: 6,
+        base_vertex: 0,
+        topology: 0,
+    }];
+
+    // Mesh 1 (left half): positions + UV0=(1,0,0,0) only. No colors, no normals/tangents, no UV1..3.
+    let mut uv_left: [Vec<Vector4>; 8] = Default::default();
+    uv_left[0] = vec![
+        Vector4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0
+        };
+        4
+    ];
+    renderer.apply(Upload::UploadMesh(
+        mesh_uv0_h,
+        owned::Mesh {
+            positions: quad_pos(-1.0, 0.0),
+            normals: vec![],
+            tangents: vec![],
+            colors: vec![],
+            uv: uv_left,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: sub.clone(),
+        },
+    ));
+    // Mesh 2 (right half): positions only. No UV0..3, no colors, no normals/tangents.
+    renderer.apply(Upload::UploadMesh(
+        mesh_pos_only_h,
+        owned::Mesh {
+            positions: quad_pos(0.0, 1.0),
+            normals: vec![],
+            tangents: vec![],
+            colors: vec![],
+            uv: Default::default(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: sub,
+        },
+    ));
+    renderer.flush_deferred();
+
+    // Verify compact GPU vertex sections omit absent optional channels.
+    let sec_uv0 = renderer.resources.meshes[&mesh_uv0_h].sections;
+    assert_eq!(sec_uv0.total_bytes, 4 * 12 + 4 * 16); // 112 B vs 480 B full
+    assert!(!sec_uv0.has_nt() && !sec_uv0.has_color());
+    assert_eq!(sec_uv0.uv1_offset, sec_uv0.uv0_offset);
+    let sec_pos = renderer.resources.meshes[&mesh_pos_only_h].sections;
+    assert_eq!(sec_pos.total_bytes, 4 * 12); // 48 B vs 480 B full
+    assert!(!sec_pos.has_uv0() && !sec_pos.has_nt() && !sec_pos.has_color());
+
+    let make_draw = |mesh: u64| {
+        Command::Draw(commands::Draw {
+            mesh,
+            submesh: 0,
+            material: mat_h,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            properties: commands::ArenaRange::EMPTY,
+            flip_winding: false,
+            raw_winding: false,
+            tint: commands::DrawTint::None,
+        })
+    };
+
+    let mut frame1 = CommandBatch::new();
+    frame1.push(Command::BeginFrame {
+        screen_width: 16,
+        screen_height: 16,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    frame1.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    frame1.push(Command::Clear {
+        flags: 1,
+        color: [0.25, 0.25, 0.25, 0.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    frame1.push(make_draw(mesh_uv0_h));
+    frame1.push(make_draw(mesh_pos_only_h));
+    frame1.push(Command::EndFrame);
+    renderer.execute(frame1);
+
+    // Left half: white color (1) * aliased uv1 (1), default normal -(-1) * aliased uv2 (1),
+    // default tangent (1) * aliased uv3 (1), white alpha (1) => [255, 255, 255, 255].
+    assert_eq!(
+        renderer.read_pixels(rt_h, [4, 8, 1, 1], false).unwrap(),
+        vec![255, 255, 255, 255],
+        "compact uv0-only mesh must read default white color, default NT, and hardware-aliased UV1..3"
+    );
+    // Right half: absent UV0..3 reads 0, absent color.a reads 1 => [0, 0, 0, 255].
+    assert_eq!(
+        renderer.read_pixels(rt_h, [12, 8, 1, 1], false).unwrap(),
+        vec![0, 0, 0, 255],
+        "position-only mesh must read zero UV0..3 and default white alpha"
+    );
+
+    // Deform mesh_uv0_h (which had NO NT section) with custom normals [0, 0, +1] -> must upgrade
+    // sections to include NT while preserving UV0, changing G channel from 255 -> 0!
+    renderer.apply(Upload::UploadMeshDeformed {
+        handle: mesh_uv0_h,
+        positions: quad_pos(-1.0, 0.0),
+        normals: vec![
+            Vector3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0
+            };
+            4
+        ],
+        tangents: vec![],
+    });
+    let mut frame2 = CommandBatch::new();
+    frame2.push(Command::BeginFrame {
+        screen_width: 16,
+        screen_height: 16,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    frame2.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    frame2.push(Command::Clear {
+        flags: 1,
+        color: [0.0, 0.0, 0.0, 0.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    frame2.push(make_draw(mesh_uv0_h));
+    frame2.push(Command::EndFrame);
+    renderer.execute(frame2);
+
+    assert!(renderer.resources.meshes[&mesh_uv0_h].sections.has_nt());
+    assert_eq!(
+        renderer.read_pixels(rt_h, [4, 8, 1, 1], false).unwrap(),
+        vec![255, 0, 255, 255],
+        "UploadMeshDeformed upgrading a no-NT compact mesh must preserve UV0 and apply new normals"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

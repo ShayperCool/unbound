@@ -186,6 +186,140 @@ impl UnityRenderer {
             }
             return;
         }
+        let Some(old_sections) = self.resources.meshes.get(&m.mesh).map(|mesh| mesh.sections)
+        else {
+            return;
+        };
+        if !old_sections.is_full() {
+            // Promote compact mesh to a full non-aliased 7-section buffer so GPU compute writes
+            // to any vertex attribute channel (including previously absent Color/NT/UV1..3) land
+            // in dedicated storage without clobbering aliased channels.
+            let n = old_sections.vertices as usize;
+            let full = super::resources::VertexSections::all(old_sections.vertices);
+            let total = full.total_bytes as usize;
+            let alloc_size = total.next_multiple_of(4) as u64;
+            let new_buf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unbound vertices (mesh_buffers full)"),
+                size: alloc_size,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+            {
+                let mut mapped = new_buf
+                    .slice(0..alloc_size)
+                    .get_mapped_range_mut()
+                    .expect("full mesh buffer mapped_at_creation");
+                mapped.slice(0..alloc_size as usize).fill(0);
+                if n > 0 {
+                    // Populate default NormalTangent and white Color in case MeshBuffers only
+                    // overwrites a subset of channels.
+                    let nt_start = full.nt_offset as usize;
+                    let nt_stride = size_of::<super::resources::NormalTangentVertex>();
+                    const NT_STRIP: usize = 512;
+                    let nt_strip = [super::resources::NormalTangentVertex {
+                        normal: [0.0, 0.0, -1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                    }; NT_STRIP];
+                    let nt_bytes: &[u8] = bytemuck::cast_slice(&nt_strip);
+                    let mut off = nt_start;
+                    let nt_end = nt_start + n * nt_stride;
+                    while off < nt_end {
+                        let chunk = (nt_end - off).min(nt_bytes.len());
+                        mapped
+                            .slice(off..off + chunk)
+                            .copy_from_slice(&nt_bytes[..chunk]);
+                        off += chunk;
+                    }
+
+                    let color_start = full.color_offset as usize;
+                    let color_stride = size_of::<super::resources::ColorVertex>();
+                    const COLOR_STRIP: usize = 512;
+                    let color_strip =
+                        [super::resources::ColorVertex { color: [1.0; 4] }; COLOR_STRIP];
+                    let color_bytes: &[u8] = bytemuck::cast_slice(&color_strip);
+                    let mut off = color_start;
+                    let color_end = color_start + n * color_stride;
+                    while off < color_end {
+                        let chunk = (color_end - off).min(color_bytes.len());
+                        mapped
+                            .slice(off..off + chunk)
+                            .copy_from_slice(&color_bytes[..chunk]);
+                        off += chunk;
+                    }
+                }
+            }
+            new_buf.unmap();
+
+            if let Some(mesh_mut) = self.resources.meshes.get_mut(&m.mesh) {
+                let old_buf = mesh_mut.vertex.clone();
+                if n > 0 {
+                    let pos_len = (n as u64 * size_of::<super::resources::PositionVertex>() as u64)
+                        .next_multiple_of(4);
+                    self.batch
+                        .pre_stage_mesh_copies
+                        .push(super::uploads::MeshSectionCopy {
+                            source: old_buf.clone(),
+                            destination: new_buf.clone(),
+                            src_offset: 0,
+                            dst_offset: 0,
+                            size: pos_len,
+                        });
+                    let uv_len = (n as u64 * size_of::<super::resources::Uv0Vertex>() as u64)
+                        .next_multiple_of(4);
+                    for (src_off, dst_off) in [
+                        (old_sections.uv0_offset, full.uv0_offset),
+                        (old_sections.uv1_offset, full.uv1_offset),
+                        (old_sections.uv2_offset, full.uv2_offset),
+                        (old_sections.uv3_offset, full.uv3_offset),
+                    ] {
+                        if src_off != super::resources::SECTION_ABSENT {
+                            self.batch.pre_stage_mesh_copies.push(
+                                super::uploads::MeshSectionCopy {
+                                    source: old_buf.clone(),
+                                    destination: new_buf.clone(),
+                                    src_offset: src_off,
+                                    dst_offset: dst_off,
+                                    size: uv_len,
+                                },
+                            );
+                        }
+                    }
+                    if old_sections.has_nt() {
+                        let nt_len = (n as u64
+                            * size_of::<super::resources::NormalTangentVertex>() as u64)
+                            .next_multiple_of(4);
+                        self.batch
+                            .pre_stage_mesh_copies
+                            .push(super::uploads::MeshSectionCopy {
+                                source: old_buf.clone(),
+                                destination: new_buf.clone(),
+                                src_offset: old_sections.nt_offset,
+                                dst_offset: full.nt_offset,
+                                size: nt_len,
+                            });
+                    }
+                    if old_sections.has_color() {
+                        let color_len = (n as u64
+                            * size_of::<super::resources::ColorVertex>() as u64)
+                            .next_multiple_of(4);
+                        self.batch
+                            .pre_stage_mesh_copies
+                            .push(super::uploads::MeshSectionCopy {
+                                source: old_buf,
+                                destination: new_buf.clone(),
+                                src_offset: old_sections.color_offset,
+                                dst_offset: full.color_offset,
+                                size: color_len,
+                            });
+                    }
+                }
+                mesh_mut.vertex = new_buf;
+                mesh_mut.sections = full;
+            }
+        }
         let Some(mesh) = self.resources.meshes.get(&m.mesh) else {
             return;
         };
@@ -402,7 +536,7 @@ mod tests {
                 index_count: 6,
                 submeshes: vec![[0, 4, 2], [0, 2, 3]],
             };
-            let sections = super::super::resources::VertexSections::of(m.vertices);
+            let sections = super::super::resources::VertexSections::all(m.vertices);
             for stream in 0..2 {
                 validate(&vertex_shader(&m, stream, false, sections));
             }
@@ -425,7 +559,7 @@ mod tests {
             index_count: 0,
             submeshes: vec![],
         };
-        let sections = super::super::resources::VertexSections::of(m.vertices);
+        let sections = super::super::resources::VertexSections::all(m.vertices);
         let code = vertex_shader(&m, 0, false, sections);
         validate(&code);
         assert!(code.contains("base + 28u"));
