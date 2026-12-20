@@ -20,13 +20,18 @@ impl Drop for Instance {
 
 impl Instance {
     pub fn acquire(config: &Path) -> Result<Option<Self>> {
-        fs::create_dir_all(config.parent().context("Missing Hub preferences folder")?)?;
+        let folder = config.parent().context("Missing Hub preferences folder")?;
+        fs::create_dir_all(folder).with_context(|| {
+            format!("Cannot create the Hub settings folder {}", folder.display())
+        })?;
+        let lock = config.with_extension("lock");
         let guard = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(config.with_extension("lock"))?;
+            .open(&lock)
+            .with_context(|| format!("Cannot open the Hub lock file {}", lock.display()))?;
         let activate = config.with_extension("activate");
         match guard.try_lock() {
             Ok(()) => Ok(Some(Self { guard, activate })),
@@ -47,6 +52,23 @@ impl Instance {
 mod tests {
     use super::*;
     use crate::settings::Settings;
+
+    #[test]
+    fn startup_errors_identify_the_inaccessible_settings_folder_or_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("settings");
+        let config = folder.join("hub.json");
+        let lock = config.with_extension("lock");
+        fs::write(&folder, "blocked").unwrap();
+        for blocked in [&folder, &lock] {
+            if blocked == &lock {
+                fs::remove_file(&folder).unwrap();
+                fs::create_dir_all(&lock).unwrap();
+            }
+            let error = Instance::acquire(&config).err().expect("should fail");
+            assert!(format!("{error:#}").contains(&blocked.display().to_string()));
+        }
+    }
 
     #[test]
     fn second_window_cannot_restore_revoked_project_permission() {
