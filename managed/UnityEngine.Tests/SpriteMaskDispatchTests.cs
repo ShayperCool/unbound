@@ -212,6 +212,25 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void FixtureIsolatesAndRestoresThePreviousCamerasLights()
+        {
+            using var outer = new Fixture();
+            var stale = outer.Component<Light>();
+            stale.PreserveCreationIdentity();
+            ForwardLights.Lights.Add(stale);
+            stale.m_Destroyed = true;
+            using (var inner = new Fixture())
+            {
+                inner.Item.Renderer = inner.Component<MeshRenderer>();
+                inner.Item.Masked = null;
+                var draw = Assert.Single(inner.Emit(RenderDispatchContext.NoSpriteMasking));
+                Assert.Equal(inner.Item.Mesh, draw.Mesh);
+                Assert.Empty(ForwardLights.Lights);
+            }
+            Assert.Same(stale, Assert.Single(ForwardLights.Lights));
+        }
+
+        [Fact]
         public void MeshRendererWithNoneMaskInteractionWritesCoveringSpriteMaskAndRestoresOverride()
         {
             using var f = new Fixture();
@@ -452,6 +471,9 @@ namespace UnityEngine.Tests
                     Save(typeof(GfxStream), "s_Buffer", "s_Length", "s_State", "s_PassTags", "s_Properties", "<CurrentOverride>k__BackingField");
                     Save(typeof(FrameBuilder), "s_Items", "Sources", "s_DrawKeywords", "s_DrawDescriptions", "s_PassTagScratch");
                     Save(typeof(FrameBuilder), "s_MaterialHandles", "s_DrawCount");
+                    // EmitItems bypasses BeginCamera, so lights from a previous camera may already be destroyed.
+                    Save(typeof(ForwardLights), new[] { "s_Main", "s_Lights", "s_Candidates" }, clear: false);
+                    ForwardLights.ClearDomainState();
                     Save(typeof(SpriteMasking), "s_Camera", "s_Context", "s_Masks", "s_MasksBuffer", "s_Stencil", "s_Wanted", "s_MaskProperties");
                     Save(typeof(Camera), "onPostRender");
                     Save(RenderRegistry.Renderers, "m_Items", "m_Index", "m_SpriteMasks", "m_Holes");
