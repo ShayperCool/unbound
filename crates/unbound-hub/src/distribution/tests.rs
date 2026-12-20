@@ -209,3 +209,79 @@ fn tar_links_and_duplicate_entries_are_rejected() {
     }
     assert_eq!(fs::read_dir(&store.root).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn versions_are_independent_and_repair_preserves_running_or_previous_installations() {
+    let (temp, store) = fixture();
+    let release = |version: &str, actual: &str| {
+        let command = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo unbound {actual};;\n--hub-protocol) echo 1;;\n*) exit 1;; esac\n"
+        );
+        Release {
+            platform: platform(),
+            protocol: PROTOCOL,
+            version: version.into(),
+            artifact: tar_file(
+                temp.path(),
+                &format!("engine-{version}-{actual}.tar.gz"),
+                &[
+                    ("unbound/bin/unbound", command.as_bytes()),
+                    ("unbound/managed/Unbound.Host.dll", b"runtime"),
+                ],
+            ),
+        }
+    };
+    let install = |r: &Release| store.install(r, &|_, _, _| {}, &AtomicBool::new(false));
+    let old = release("6.0.6", "6.0.6");
+    let first = install(&old).unwrap();
+    let next = install(&release("6.0.10", "6.0.10")).unwrap();
+    assert_eq!(
+        store.engines(Vec::new()).unwrap(),
+        [next.clone(), first.clone()]
+    );
+    let running = lease(&first).unwrap().unwrap();
+    assert!(lease(&first).unwrap().is_some());
+    assert!(install(&old).is_err());
+    assert!(store.remove(&first).is_err());
+    drop(running);
+    assert!(install(&release("6.0.6", "6.0.7")).is_err());
+    verify(&first).unwrap();
+    // Recovery after interruption of the atomic repair swap.
+    let dir = first.executable.parent().unwrap().parent().unwrap();
+    fs::rename(dir, dir.with_file_name(".recover-6.0.6")).unwrap();
+    assert_eq!(store.engines(Vec::new()).unwrap().len(), 2);
+    fs::remove_file(&first.executable).unwrap();
+    assert_eq!(store.engines(Vec::new()).unwrap()[1].protocol, 0);
+    assert_eq!(install(&old).unwrap(), first);
+    verify(&first).unwrap();
+    store.remove(&first).unwrap();
+    assert!(!first.executable.exists());
+    verify(&next).unwrap();
+    assert_eq!(store.engines(Vec::new()).unwrap(), [next]);
+}
+
+#[cfg(unix)]
+#[test]
+fn importing_legacy_engines_neither_bypasses_consent_nor_takes_ownership() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, store) = fixture();
+    let bin = temp.path().join("separate install/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("unbound");
+    fs::write(
+        &path,
+        b"#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho unbound 1.2.3\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let imported = store.import(bin.parent().unwrap()).unwrap();
+    assert!(!imported.managed);
+    assert_eq!(imported.protocol, 0);
+    assert!(verify(&imported).is_err());
+    assert_eq!(store.engines(Vec::new()).unwrap(), [imported.clone()]);
+    store.remove(&imported).unwrap();
+    assert!(path.is_file());
+    assert!(store.engines(vec![path.clone()]).unwrap().is_empty());
+    assert_eq!(store.import(&path).unwrap(), imported);
+}

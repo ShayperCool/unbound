@@ -16,6 +16,8 @@ use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 mod archive;
+mod engines;
+pub use engines::{Engine, engines, import, install, lease, remove, verify};
 
 const PROTOCOL: u32 = 1;
 type Progress<'a> = dyn Fn(&str, u64, u64) + 'a;
