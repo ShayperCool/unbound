@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 25;
+const PRECOMPILE_CACHE_VERSION: u32 = 26;
 
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
@@ -1300,7 +1300,16 @@ fn build_candidate_keyword_sets_with_profile(
             }
             push(vec!["USE_VOLUMETRIC".to_string()]);
             push(vec![
+                "USE_SHADOW_MAP".to_string(),
+                "USE_VOLUMETRIC".to_string(),
+            ]);
+            push(vec![
                 "USE_NORMAL_MAP".to_string(),
+                "USE_VOLUMETRIC".to_string(),
+            ]);
+            push(vec![
+                "USE_NORMAL_MAP".to_string(),
+                "USE_SHADOW_MAP".to_string(),
                 "USE_VOLUMETRIC".to_string(),
             ]);
         } else if shader_name == "Hidden/Universal Render Pipeline/Bloom" {
@@ -1582,11 +1591,17 @@ fn build_candidate_keyword_sets_with_profile(
                 "FOG_LINEAR",
             ]);
             if mode_lower == "universal2d" {
-                // URP 2D Light2D blend-style channel combinations (style 0 with optional styles 1..3).
+                // URP 2D Light2D blend-style channel combinations (4 blend styles, bitmask 1..15).
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_1"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_2"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_3"]);
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_2"]);
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_3"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_1", "USE_SHAPE_LIGHT_TYPE_2"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_1", "USE_SHAPE_LIGHT_TYPE_3"]);
+                dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_2", "USE_SHAPE_LIGHT_TYPE_3"]);
                 dynamic_extras.push(&[
                     "USE_SHAPE_LIGHT_TYPE_0",
                     "USE_SHAPE_LIGHT_TYPE_1",
@@ -1599,6 +1614,11 @@ fn build_candidate_keyword_sets_with_profile(
                 ]);
                 dynamic_extras.push(&[
                     "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_2",
+                    "USE_SHAPE_LIGHT_TYPE_3",
+                ]);
+                dynamic_extras.push(&[
+                    "USE_SHAPE_LIGHT_TYPE_1",
                     "USE_SHAPE_LIGHT_TYPE_2",
                     "USE_SHAPE_LIGHT_TYPE_3",
                 ]);
@@ -3960,5 +3980,56 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         assert!(!webgl_profile.forward_plus);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urp_2d_light2d_and_universal2d_precompile_variants() {
+        let sprite_2d = build_candidate_keyword_sets(
+            "Universal Render Pipeline/2D/Sprite-Lit-Default",
+            Some("Universal2D"),
+            &[vec![]],
+            true,
+        );
+        assert!(sprite_2d.contains(&vec![
+            "USE_SHAPE_LIGHT_TYPE_1".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_2".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_3".to_string(),
+        ]));
+        assert!(sprite_2d.contains(&vec![
+            "USE_SHAPE_LIGHT_TYPE_0".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_1".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_2".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_3".to_string(),
+        ]));
+
+        let light_2d = build_candidate_keyword_sets("Hidden/Light2D", None, &[vec![]], true);
+        assert!(light_2d.contains(&vec![
+            "USE_ADDITIVE_BLENDING".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_1".to_string(),
+        ]));
+        assert!(light_2d.contains(&vec![
+            "USE_ADDITIVE_BLENDING".to_string(),
+            "USE_SHADOW_MAP".to_string(),
+            "USE_SHAPE_LIGHT_TYPE_2".to_string(),
+        ]));
+        assert!(light_2d.contains(&vec!["USE_VOLUMETRIC".to_string()]));
+        assert!(light_2d.contains(&vec![
+            "USE_SHADOW_MAP".to_string(),
+            "USE_VOLUMETRIC".to_string(),
+        ]));
+        assert!(light_2d.contains(&vec![
+            "USE_NORMAL_MAP".to_string(),
+            "USE_SHADOW_MAP".to_string(),
+            "USE_VOLUMETRIC".to_string(),
+        ]));
+
+        // Control: 3D UniversalForward pass does not receive Universal2D shape-light variants.
+        let lit_3d = build_candidate_keyword_sets(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            &[vec![]],
+            true,
+        );
+        assert!(!lit_3d.contains(&vec!["USE_SHAPE_LIGHT_TYPE_0".to_string()]));
     }
 }
