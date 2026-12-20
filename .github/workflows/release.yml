@@ -1,24 +1,90 @@
-# Builds the release archives and drafts a GitHub release for a pushed `v*` tag.
-#
-#   1. Set [workspace.package] version in Cargo.toml to X.Y.Z and land it on main.
-#   2. git tag vX.Y.Z && git push origin vX.Y.Z
-#   3. Review the draft release this workflow creates, then publish it. install.sh fetches the
-#      latest published release.
-#
-# Running the workflow by hand (workflow_dispatch) builds the archives as workflow artifacts
-# without creating a release.
+# See tools/release/README.md for draft, verification and publication steps.
 name: release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', 'hub-v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  hub:
+    name: Hub (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, os: ubuntu-22.04 }
+          - { platform: macos-arm64, os: macos-15 }
+          - { platform: windows-x86_64, os: windows-2022 }
+    env:
+      UNBOUND_CATALOG_PUBLIC_KEY: ${{ vars.UNBOUND_CATALOG_PUBLIC_KEY }}
+      UNBOUND_PACKAGES_PUBLIC_KEY: ${{ vars.UNBOUND_PACKAGES_PUBLIC_KEY }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      UNBOUND_OFFLINE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/tests/
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Reuse the verified stable Hub on engine tags
+        if: github.event_name == 'push'
+        run: |
+          python -m pip install cryptography==46.0.5
+          python -B tools/release/catalog.py reuse-hub --tag "$GITHUB_REF_NAME" --platform "${{ matrix.platform }}"
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libgl1-mesa-dri xvfb xauth
+      - uses: Swatinem/rust-cache@v2
+        if: hashFiles('dist/unbound-hub-*') == ''
+        with:
+          shared-key: hub-${{ matrix.platform }}
+      - name: Build and package Hub independently
+        if: hashFiles('dist/unbound-hub-*') == ''
+        run: |
+          cargo build --release --locked -p unbound-hub
+          tag=()
+          if [[ "$GITHUB_REF" == refs/tags/hub-v* ]]; then tag=(--tag "$GITHUB_REF_NAME"); fi
+          python -B tools/release/package.py --hub --platform "${{ matrix.platform }}" --out dist "${tag[@]}"
+      - name: Start Hub outside the checkout
+        timeout-minutes: 3
+        run: |
+          scratch="$(mktemp -d)"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -e dist/unbound-hub-*.zip "$scratch"
+            bin=unbound-hub.exe
+          else
+            tar -xzf dist/unbound-hub-*.tar.gz -C "$scratch"
+            bin=unbound-hub
+          fi
+          cd "$scratch"
+          "./unbound-hub/bin/$bin" --version
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a "./unbound-hub/bin/$bin" --frames 6 --screenshot hub.png
+            test -s hub.png
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hub-${{ matrix.platform }}
+          path: dist/unbound-hub-*
+          if-no-files-found: error
+
   build:
+    needs: hub
+    if: "!startsWith(github.ref, 'refs/tags/hub-v')"
     name: build (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -172,13 +238,17 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: hub-${{ matrix.platform }}
+          path: standalone
       - name: Pack
         if: runner.os != 'Windows'
         shell: bash
         run: |
           tag=()
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag=(--tag "$GITHUB_REF_NAME"); fi
-          python3 tools/release/package.py --platform ${{ matrix.platform }} --out dist "${tag[@]}"
+          python3 tools/release/package.py --hub-archive standalone/unbound-hub-*.tar.gz --platform ${{ matrix.platform }} --out dist "${tag[@]}"
           if [ -f target/player-release/unbound-player ] || [ -f target/release/unbound-player ]; then
             python3 tools/release/package.py --playback-engine --platform ${{ matrix.platform }} --out dist "${tag[@]}"
           else
@@ -192,7 +262,8 @@ jobs:
         run: |
           $tag = @()
           if ($env:GITHUB_REF -like 'refs/tags/v*') { $tag = @('--tag', $env:GITHUB_REF_NAME) }
-          python tools/release/package.py --platform ${{ matrix.platform }} --out dist @tag
+          $hub = (Get-Item standalone/unbound-hub-*.zip).FullName
+          python tools/release/package.py --hub-archive $hub --platform ${{ matrix.platform }} --out dist @tag
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((Test-Path target/player-release/unbound-player.exe) -or (Test-Path target/release/unbound-player.exe)) {
             python tools/release/package.py --playback-engine --platform ${{ matrix.platform }} --out dist @tag
@@ -210,6 +281,7 @@ jobs:
           cd "$RUNNER_TEMP"
           ln -s "$RUNNER_TEMP/unpacked/unbound/bin/unbound" linked-unbound
           ./linked-unbound --version
+          ./unpacked/unbound/bin/unbound-hub --version
           ./linked-unbound --help > /dev/null
       - name: Check the unpacked archive runs outside the checkout (Windows)
         if: runner.os == 'Windows'
@@ -231,6 +303,8 @@ jobs:
           Push-Location $env:RUNNER_TEMP
           try {
             $exe = Join-Path $unpacked "unbound\bin\unbound.exe"
+            & (Join-Path $unpacked "unbound/bin/unbound-hub.exe") --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $exe --version
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $exe --help | Out-Null
@@ -253,21 +327,44 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [hub, build]
+    if: >-
+      always() && github.event_name == 'push' && needs.hub.result == 'success' &&
+      (needs.build.result == 'success' ||
+       (startsWith(github.ref, 'refs/tags/hub-v') && needs.build.result == 'skipped'))
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: tools/release
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install cryptography==46.0.5
+      - name: Sign all platform checksums
+        env:
+          UNBOUND_CATALOG_PUBLIC_KEY: ${{ vars.UNBOUND_CATALOG_PUBLIC_KEY }}
+          CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
+        run: python3 -B tools/release/catalog.py receipt --tag "$GITHUB_REF_NAME"
       - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -la dist
+          title="Unbound $GITHUB_REF_NAME"
+          flags=()
+          if [[ "$GITHUB_REF" == refs/tags/hub-v* ]]; then
+            title="Unbound Hub ${GITHUB_REF_NAME#hub-}"
+            flags=(--latest=false)
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes \
-            --title "Unbound $GITHUB_REF_NAME"
+            --title "$title" "${flags[@]}" \
+            --notes "For the current standalone Hub, see [Unbound releases](https://github.com/ShayperCool/unbound/releases)."

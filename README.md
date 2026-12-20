@@ -12,8 +12,14 @@ your C# scripts while the game runs. You can open the same files again in the Un
 
 ## Install
 
-Install the [.NET 10 runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) first.
-If you already have the .NET 10 SDK, you're ready.
+Download **Unbound Hub** from [Releases](https://github.com/ShayperCool/unbound/releases).
+Choose the newest standalone `unbound-hub-<version>-<platform>` archive, extract it and
+start `bin/unbound-hub` (`unbound-hub.exe` on Windows). Open **Engines** to install
+a version or choose **Locate engine** to use an existing installation.
+
+The Hub runs on its own. Opening a project requires the
+[.NET 10 runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) or SDK.
+To install the engine and Hub together, follow the steps below.
 
 **Linux x86_64 and Apple silicon Macs**
 
@@ -22,12 +28,12 @@ curl -fsSL https://raw.githubusercontent.com/ShayperCool/unbound/main/install.sh
 ```
 
 The installer checks the archive's SHA-256 checksum, installs to `~/.unbound` and links
-`unbound` in `~/.local/bin`. If your shell can't find it, add that directory to your `PATH`.
+`unbound` and `unbound-hub` in `~/.local/bin`. If your shell can't find it, add that directory to your `PATH`.
 
 **Windows x86_64**
 
 Download `unbound-windows-x86_64.zip` from the [latest release](https://github.com/ShayperCool/unbound/releases/latest).
-Extract the whole archive, then double-click `unbound\bin\unbound.exe` to open **Unbound Hub**.
+Extract the whole archive, then double-click `unbound\bin\unbound-hub.exe`.
 To use the CLI from a terminal, add the extracted `unbound\bin` folder to your `PATH`, open a new
 terminal, and run `unbound --version` to check the installation.
 
@@ -54,15 +60,17 @@ Unity Hub installation first. If needed, it asks before downloading a Unity arch
 
 ## Open a project
 
-Start **Unbound Hub** by running `unbound` with no arguments (or double-clicking
-`unbound\bin\unbound.exe` on Windows).
+Start **Unbound Hub** directly or use `unbound` with no arguments.
 
 ```sh
 unbound
 ```
 
-1. Choose **Add from Disk**. Select the project folder containing `Assets` and `ProjectSettings`.
-2. Click **Add Project**, then **Open** beside the project in the list.
+1. Choose **Add** and select the project folder containing `Assets` and `ProjectSettings`.
+2. Click **Add & open**, or click **Add** to review the engine and packages before choosing
+   **Open project**. The default is **Unbound**. If a compatible replacement is missing,
+   review the listed packages before allowing **Hybrid** or **Unity**. Original Unity
+   packages come from Unity and remain subject to their own licenses and applicable terms.
 3. In the Scene view, select an object and press **F** to frame it. Use **W**, **E** or **R**
    to move, rotate or scale it. Save with **Ctrl+S** or **Cmd+S**.
 4. Press **Play** to try the change. Stop the game to return to editing.
@@ -372,7 +380,7 @@ build time from the target Unity release's reference assemblies (cached by conte
 `target/managed-build/generated-stubs/`), so no generated API stubs are stored in Git.
 
 ```sh
-cargo build --release --locked -p unbound   # also builds the managed engine into target/managed
+cargo build --release --locked -p unbound -p unbound-hub
 target/release/unbound
 ```
 
@@ -382,14 +390,15 @@ on `PATH`, or set `PYTHON`) and the .NET 10 SDK (found through `DOTNET_ROOT`, `%
 `%ProgramFiles%\dotnet` or `PATH`). Then build from a normal PowerShell prompt:
 
 ```powershell
-cargo build --release --locked -p unbound
+cargo build --release --locked -p unbound -p unbound-hub
 .\target\release\unbound.exe
 ```
 
 Contributor tooling (shared build cache, probe runners, the landing gate) is described in
 [AGENTS.md](AGENTS.md) and [tools/validation/README.md](tools/validation/README.md). Release
-archives are built by [.github/workflows/release.yml](.github/workflows/release.yml) from a `v*`
-tag.
+archives share [one workflow](.github/workflows/release.yml). Engine tags use `vX.Y.Z` and
+Hub tags use `hub-vX.Y.Z`. See [release and signing instructions](tools/release/README.md)
+for trusted catalogs, build configuration and verification.
 
 ## License
 

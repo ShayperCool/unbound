@@ -1,0 +1,54 @@
+name: Update release catalog
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release to re-index
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-catalog
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          sparse-checkout: tools/release
+      - name: Verify Latest still serves the engine
+        if: startsWith(env.TAG, 'hub-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq \
+            '.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("v"))) | .tag_name')
+          if [[ -n "$latest" ]]; then
+            for file in unbound-windows-x86_64.zip unbound-linux-x86_64.tar.gz unbound-macos-arm64.tar.gz; do
+              for suffix in "" .sha256; do
+                curl -fsSIL --retry 3 -o /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$file$suffix"
+              done
+            done
+          fi
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install cryptography==46.0.5
+      - name: Verify the signed receipt and public archives before updating the catalog
+        env:
+          UNBOUND_CATALOG_PUBLIC_KEY: ${{ vars.UNBOUND_CATALOG_PUBLIC_KEY }}
+          CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
+        run: python3 -B tools/release/catalog.py promote --tag "$TAG"
