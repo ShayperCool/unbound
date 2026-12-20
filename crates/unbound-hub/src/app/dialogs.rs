@@ -19,20 +19,23 @@ fn failure_summary(message: &str, project: &Path) -> String {
     )
 }
 
-fn footer(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+fn footer(ui: &mut Ui, body: impl FnOnce(&mut Ui, f32)) {
     ui.add_space(6.);
     ui.separator();
     ui.add_space(2.);
     ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 38.),
+        vec2(ui.available_width(), CONTROL),
         Layout::right_to_left(Align::Center),
-        body,
+        |ui| {
+            let width = columns(ui.available_width(), 3);
+            body(ui, width);
+        },
     );
 }
 
 fn select(ui: &mut Ui, t: Style, key: &str, value: &str, items: impl FnOnce(&mut Ui)) {
     ui.label(title(key, 15.));
-    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 39.));
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), CONTROL));
     t.dropdown(ui, r, key, value, items);
 }
 
@@ -163,10 +166,13 @@ impl Hub {
     fn project_form(&mut self, ui: &mut Ui, f: &mut Form) -> bool {
         let t = self.style;
         let mut close = false;
-        let available = ui.ctx().content_rect().height() - 214.;
+        // Reserve the heading and footer, keeping validation messages scrollable.
+        let height = ui.ctx().content_rect().height();
+        let available = height - if height < 610. { 166. } else { 214. };
         ScrollArea::vertical()
             .auto_shrink([false, true])
             .max_height(available)
+            .stick_to_bottom(f.error.is_some())
             .show(ui, |ui| {
                 if f.create {
                     ui.label(title("Project name", 15.));
@@ -175,6 +181,9 @@ impl Hub {
                         res.request_focus();
                         f.focus = false;
                     }
+                    if res.changed() {
+                        f.error = None;
+                    }
                     select(ui, t, "Template", f.template.title(), |ui| {
                         for template in ProjectTemplate::ALL {
                             if choice(ui, f.template == template, template.title()) {
@@ -182,18 +191,13 @@ impl Hub {
                             }
                         }
                     });
-                    ui.label(
-                        RichText::new(f.template.description())
-                            .size(14.)
-                            .color(t.dim),
-                    );
-                    ui.label(title("Unity version", 15.));
-                    t.field(
-                        ui,
-                        &mut f.unity,
-                        unbound_compat::DEFAULT_RELEASE,
-                        ui.available_width(),
-                    );
+                    if height >= 520. {
+                        ui.label(
+                            RichText::new(f.template.description())
+                                .size(14.)
+                                .color(t.dim),
+                        );
+                    }
                 } else {
                     ui.label(
                         RichText::new(
@@ -217,7 +221,7 @@ impl Hub {
                         ui,
                         &mut f.folder,
                         "Select a folder or paste a path",
-                        w - 51.,
+                        w - CONTROL - GAP,
                     );
                     if f.focus {
                         res.request_focus();
@@ -226,7 +230,7 @@ impl Hub {
                     if res.changed() {
                         f.error = None;
                     }
-                    let (_, rect) = ui.allocate_space(Vec2::splat(40.));
+                    let (_, rect) = ui.allocate_space(Vec2::splat(CONTROL));
                     if t.icon_button(ui, rect, "Choose folder", Icon::FolderOpen, Kind::Secondary)
                         .clicked()
                     {
@@ -241,49 +245,75 @@ impl Hub {
                         .version
                         .or_else(|| self.default_version());
                 }
-                if self.engines.iter().any(|e| e.protocol == 1) {
-                    let label = f
-                        .version
-                        .as_ref()
-                        .map(|v| format!("Unbound {v}"))
-                        .unwrap_or_else(|| "Select version".into());
-                    select(ui, t, "Engine", &label, |ui| {
-                        for engine in self.engines.iter().filter(|e| e.protocol == 1) {
-                            if choice(
-                                ui,
-                                f.version.as_ref() == Some(&engine.version),
-                                &format!("Unbound {}", engine.version),
-                            ) {
-                                f.version = Some(engine.version.clone());
-                                f.chosen = true;
+                let mut engine = |ui: &mut Ui| {
+                    if self.engines.iter().any(|e| e.protocol == 1) {
+                        let label = f
+                            .version
+                            .as_ref()
+                            .map(|v| format!("Unbound {v}"))
+                            .unwrap_or_else(|| "Select version".into());
+                        select(ui, t, "Engine", &label, |ui| {
+                            for engine in self.engines.iter().filter(|e| e.protocol == 1) {
+                                if choice(
+                                    ui,
+                                    f.version.as_ref() == Some(&engine.version),
+                                    &format!("Unbound {}", engine.version),
+                                ) {
+                                    f.version = Some(engine.version.clone());
+                                    f.chosen = true;
+                                }
                             }
+                        });
+                    } else {
+                        if f.create {
+                            ui.label(title("Engine", 15.));
                         }
+                        ui.label(RichText::new("Choose an engine later in Projects.").color(t.dim));
+                    }
+                };
+                if f.create {
+                    ui.columns(2, |cols| {
+                        let ui = &mut cols[0];
+                        ui.label(title("Unity version", 15.));
+                        if t.field(
+                            ui,
+                            &mut f.unity,
+                            unbound_compat::DEFAULT_RELEASE,
+                            ui.available_width(),
+                        )
+                        .changed()
+                        {
+                            f.error = None;
+                        }
+                        engine(&mut cols[1]);
                     });
                 } else {
-                    ui.label(
-                        RichText::new("You can choose an engine after adding the project.")
-                            .color(t.dim),
-                    );
+                    engine(ui);
                 }
                 if let Some(error) = &f.error {
-                    ui.label(RichText::new(error).color(t.error));
+                    ui.horizontal_top(|ui| {
+                        let (_, r) = ui.allocate_space(Vec2::splat(18.));
+                        t.icon(ui, r.center(), Icon::CircleAlert, 17., t.error);
+                        ui.add(egui::Label::new(RichText::new(error).color(t.error)).wrap());
+                    });
                 }
             });
         let valid = !f.folder.trim().is_empty()
             && (!f.create || !f.name.trim().is_empty())
             && self.picker.is_none();
         let mut submit = None;
-        footer(ui, |ui| {
+        footer(ui, |ui, width| {
             ui.add_enabled_ui(valid, |ui| {
                 if !f.create
                     && f.relocate.is_none()
                     && f.version.is_some()
-                    && t.action(ui, "Add & open", Some(Icon::Play), Kind::Primary)
+                    && t.action(ui, width, "Add & open", Some(Icon::Play), Kind::Primary)
                 {
                     submit = Some(true);
                 }
                 if t.action(
                     ui,
+                    width,
                     if f.create {
                         "Create project"
                     } else if f.relocate.is_some() {
@@ -301,7 +331,7 @@ impl Hub {
                     submit = Some(false);
                 }
             });
-            if t.action(ui, "Cancel", None, Kind::Quiet) {
+            if t.action(ui, width, "Cancel", None, Kind::Quiet) {
                 close = true;
             }
         });
@@ -328,9 +358,11 @@ impl Hub {
         }
         let mut decided = false;
         ui.horizontal(|ui| {
+            let width = columns(ui.available_width(), 2);
             for m in [Mode::Hybrid, Mode::Unity] {
                 if t.action(
                     ui,
+                    width,
                     name(m),
                     if mode == m { Some(Icon::Check) } else { None },
                     if mode == m {
@@ -410,14 +442,14 @@ impl Hub {
             ui.checkbox(&mut self.remember, "Remember for this project");
         }
         let mut cancel = false;
-        footer(ui, |ui| {
+        footer(ui, |ui, width| {
             ui.add_enabled_ui(!missing, |ui| {
                 let label = if missing {
                     "Continue".into()
                 } else {
                     format!("Continue with {}", name(mode))
                 };
-                if t.action(ui, &label, None, Kind::Primary) && !missing && !decided {
+                if t.action(ui, width, &label, None, Kind::Primary) && !missing && !decided {
                     self.answer(Decision::Approve {
                         fingerprint: plan.fingerprint.clone(),
                         remember: self.remember,
@@ -425,7 +457,7 @@ impl Hub {
                     decided = true;
                 }
             });
-            cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+            cancel = t.action(ui, width, "Cancel", None, Kind::Quiet);
         });
         if cancel {
             self.cancel_open();
@@ -494,9 +526,9 @@ impl Hub {
                     dialog,
                     Dialog::Gate(Event::Packages(_)) | Dialog::Error { .. }
                 ) {
-                    568.
+                    3. * WIDE_ACTION + 2. * GAP
                 } else {
-                    508.
+                    3. * ACTION + 2. * GAP
                 };
                 ui.set_width(width.min(ctx.content_rect().width() - 82.));
                 let (_, r) = ui.allocate_space(vec2(ui.available_width(), 31.));
@@ -587,9 +619,9 @@ impl Hub {
                                 ui.monospace(p.history.join("\n"));
                             });
                     }
-                    footer(ui, |ui| {
+                    footer(ui, |ui, width| {
                         if !session.task.cancelling() {
-                            cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                            cancel = t.action(ui, width, "Cancel", None, Kind::Quiet);
                         }
                     });
                 } else {
@@ -607,12 +639,12 @@ impl Hub {
                     "Download .NET 10 from Microsoft",
                     launcher::DOTNET_DOWNLOAD_URL,
                 );
-                footer(ui, |ui| {
-                    if t.action(ui, "Retry", Some(Icon::RefreshCw), Kind::Primary) {
+                footer(ui, |ui, width| {
+                    if t.action(ui, width, "Retry", Some(Icon::RefreshCw), Kind::Primary) {
                         self.answer(Decision::Retry);
                         close = true;
                     }
-                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                    cancel = t.action(ui, width, "Cancel", None, Kind::Quiet);
                 });
             }
             Dialog::Gate(Event::References { release, plan }) => {
@@ -631,6 +663,9 @@ impl Hub {
                                     15.,
                                 ));
                             }
+                            if let Some(total) = plan.total_bytes {
+                                ui.label(title(format!("Total download · {}", bytes(total)), 15.));
+                            }
                             ui.label(
                                 RichText::new(plan.target_dir.display().to_string())
                                     .size(13.)
@@ -645,26 +680,26 @@ impl Hub {
                     "Unity Terms of Service",
                     "https://unity.com/legal/terms-of-service",
                 );
-                footer(ui, |ui| {
-                    if let Ok(plan) = plan {
-                        let label = format!(
-                            "Download{}",
-                            plan.total_bytes
-                                .map(|n| format!(" {}", bytes(n)))
-                                .unwrap_or_default()
-                        );
-                        if t.action(ui, &label, Some(Icon::Download), Kind::Primary) {
+                footer(ui, |ui, width| {
+                    if plan.is_ok() {
+                        if t.action(ui, width, "Download", Some(Icon::Download), Kind::Primary) {
                             self.answer(Decision::Download);
                             close = true;
                         }
-                    } else if t.action(ui, "Retry", None, Kind::Primary) {
+                    } else if t.action(ui, width, "Retry", None, Kind::Primary) {
                         self.answer(Decision::Retry);
                         close = true;
                     }
-                    if t.action(ui, "Locate Unity", Some(Icon::FolderOpen), Kind::Secondary) {
+                    if t.action(
+                        ui,
+                        width,
+                        "Locate Unity",
+                        Some(Icon::FolderOpen),
+                        Kind::Secondary,
+                    ) {
                         self.pick(Picker::References);
                     }
-                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                    cancel = t.action(ui, width, "Cancel", None, Kind::Quiet);
                 });
             }
             Dialog::Gate(Event::Packages(p)) => close = self.package_prompt(ui, p),
@@ -694,21 +729,21 @@ impl Hub {
                         );
                     }
                 });
-                footer(ui, |ui| {
+                footer(ui, |ui, width| {
                     if let Some(path) = project {
-                        if t.action(ui, "Retry", Some(Icon::RefreshCw), Kind::Primary) {
+                        if t.action(ui, width, "Retry", Some(Icon::RefreshCw), Kind::Primary) {
                             self.open(path);
                             close = true;
                         }
-                        if t.action(ui, "Change engine", Some(Icon::Box), Kind::Secondary) {
+                        if t.action(ui, width, "Change engine", Some(Icon::Box), Kind::Secondary) {
                             self.selected = Some(path.clone());
                             self.page = Page::Projects;
                             close = true;
                         }
-                    } else if t.action(ui, "Close", None, Kind::Secondary) {
+                    } else if t.action(ui, width, "Close", None, Kind::Secondary) {
                         close = true;
                     }
-                    if t.action(ui, "Copy details", Some(Icon::Copy), Kind::Quiet) {
+                    if t.action(ui, width, "Copy details", Some(Icon::Copy), Kind::Quiet) {
                         ui.ctx().copy_text(message.clone());
                     }
                 });
@@ -718,8 +753,8 @@ impl Hub {
                     "Remove {} from this list? Your project files will stay on disk.",
                     p.name
                 ));
-                footer(ui, |ui| {
-                    if t.action(ui, "Remove", None, Kind::Danger) {
+                footer(ui, |ui, width| {
+                    if t.action(ui, width, "Remove", None, Kind::Danger) {
                         self.store.remove_path(&p.path);
                         self.prefs.projects.remove(&p.path);
                         self.selected = self.store.projects.first().map(|p| p.path.clone());
@@ -727,7 +762,7 @@ impl Hub {
                         self.save();
                         close = true;
                     }
-                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                    cancel = t.action(ui, width, "Cancel", None, Kind::Quiet);
                 });
             }
             Dialog::RemoveEngine(engine) => {
@@ -740,9 +775,10 @@ impl Hub {
                         "The original files will stay on disk."
                     }
                 ));
-                footer(ui, |ui| {
+                footer(ui, |ui, width| {
                     if t.action(
                         ui,
+                        width,
                         if engine.managed {
                             "Uninstall"
                         } else {
@@ -755,7 +791,7 @@ impl Hub {
                         self.page = Page::Downloads;
                         close = true;
                     }
-                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                    cancel = t.action(ui, width, "Cancel", None, Kind::Quiet);
                 });
             }
         }

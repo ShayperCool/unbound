@@ -1,5 +1,7 @@
 use super::*;
 
+const FOOTER_HEIGHT: f32 = 80.;
+
 fn relative(timestamp: u64) -> String {
     if timestamp == 0 {
         return "Not opened yet".into();
@@ -91,7 +93,7 @@ impl Hub {
             }
             x += w + if compact { 23. } else { 36. };
         }
-        let gear = Rect::from_center_size(pos2(r.right() - 41., h / 2.), Vec2::splat(36.));
+        let gear = Rect::from_center_size(pos2(r.right() - 41., h / 2.), Vec2::splat(CONTROL));
         if t.icon_button(
             ui,
             gear,
@@ -110,7 +112,7 @@ impl Hub {
         if let Some(release) = self.catalog.hub.clone() {
             let staged = self.staged.as_ref() == Some(&release.version);
             let label = if staged { "Update ready" } else { "Update Hub" };
-            let rect = Rect::from_center_size(gear.center() - vec2(101., 0.), vec2(135., 36.));
+            let rect = right_action(header, header.right() - gear.left() + GAP, ACTION);
             if t.button(ui, rect, label, Some(Icon::CircleArrowUp), Kind::Plain)
                 .clicked()
             {
@@ -137,7 +139,12 @@ impl Hub {
         ui.painter().rect_filled(side, 0., t.panel);
         ui.painter()
             .vline(w - 0.5, side.y_range(), Stroke::new(1., t.line));
-        let search = Rect::from_min_size(side.min + vec2(20., 21.), vec2(w - 81., 40.));
+        let margin = if w < 300. { 12. } else { 20. };
+        let inner = w - 2. * margin;
+        let search = Rect::from_min_size(
+            side.min + vec2(margin, 20.),
+            vec2(inner - CONTROL - GAP, CONTROL),
+        );
         ui.painter().rect(
             search,
             8.,
@@ -193,7 +200,10 @@ impl Hub {
         }
         let button = t.icon_button(
             ui,
-            Rect::from_center_size(search.right_center() + vec2(23., 0.), Vec2::splat(34.)),
+            Rect::from_center_size(
+                search.right_center() + vec2(GAP + CONTROL * 0.5, 0.),
+                Vec2::splat(CONTROL),
+            ),
             "Sort projects",
             Icon::ListFilter,
             Kind::Plain,
@@ -207,7 +217,7 @@ impl Hub {
                 }
             }
         });
-        let y = side.bottom() - 73.;
+        let y = side.bottom() - FOOTER_HEIGHT;
         let list = Rect::from_min_max(pos2(12., search.bottom() + 13.), pos2(w - 13., y - 8.));
         let q = self.search.trim().to_lowercase();
         let visible: Vec<_> = self
@@ -283,10 +293,11 @@ impl Hub {
                             launch = Some(p.path.clone());
                         }
                         let at = r.left_center() + vec2(12., -10.);
+                        let text_width = r.width() - if p.pinned { 52. } else { 24. };
                         text(
                             ui,
                             at,
-                            r.width() - 48.,
+                            text_width,
                             &p.name,
                             bold(16.),
                             if selected { t.accent } else { t.text },
@@ -321,7 +332,7 @@ impl Hub {
                         text(
                             ui,
                             at + vec2(0., 21.),
-                            r.width() - 36.,
+                            text_width,
                             &label,
                             FontId::proportional(13.),
                             color,
@@ -334,27 +345,29 @@ impl Hub {
         }
         ui.painter()
             .hline(side.x_range(), y, Stroke::new(1., t.line));
-        let margin = if w < 300. { 12. } else { 21. };
-        let add_width = (w - 2. * margin - 10.) * 0.4;
-        let add = Rect::from_min_size(pos2(margin, y + 17.), vec2(add_width, 38.));
-        if t.button(ui, add, "Add", Some(Icon::FolderPlus), Kind::Quiet)
-            .clicked()
+        let add_width = columns(inner, 2);
+        let icons = add_width >= 135.;
+        let add = Rect::from_min_size(
+            pos2(margin, y + (FOOTER_HEIGHT - CONTROL) * 0.5),
+            vec2(add_width, CONTROL),
+        );
+        if t.button(
+            ui,
+            add,
+            "Add",
+            icons.then_some(Icon::FolderPlus),
+            Kind::Quiet,
+        )
+        .clicked()
         {
             self.form(false);
         }
-        let new = Rect::from_min_max(
-            add.right_top() + vec2(10., 0.),
-            pos2(w - margin, add.bottom()),
-        );
+        let new = add.translate(vec2(add_width + GAP, 0.));
         if t.button(
             ui,
             new,
             "New project",
-            if new.width() > 135. {
-                Some(Icon::Plus)
-            } else {
-                None
-            },
+            icons.then_some(Icon::Plus),
             Kind::Secondary,
         )
         .clicked()
@@ -389,7 +402,7 @@ impl Hub {
             );
             if t.button(
                 ui,
-                Rect::from_center_size(center + vec2(0., 96.), vec2(166., 44.)),
+                Rect::from_center_size(center + vec2(0., 96.), vec2(ACTION, CONTROL)),
                 "Add project",
                 Some(Icon::FolderPlus),
                 Kind::Primary,
@@ -407,7 +420,7 @@ impl Hub {
         let margin = if body.width() > 650. { 34. } else { 21. };
         let r = body.shrink2(vec2(margin, 0.));
         let prefs = self.prefs.preferences(path);
-        let y = body.bottom() - 90.;
+        let y = body.bottom() - FOOTER_HEIGHT;
         let viewport = Rect::from_min_max(r.min, pos2(r.right(), y - 8.));
         panel(ui, viewport, "details", |ui| {
             ScrollArea::vertical()
@@ -427,16 +440,18 @@ impl Hub {
                     text(
                         ui,
                         center,
-                        bounds.width() - 90.,
+                        bounds.width() - 100.,
                         &p.name,
                         bold(if compact { 25. } else { 30. }),
                         t.text,
                     );
-                    let menu =
-                        Rect::from_center_size(pos2(right - 17., center.y), Vec2::splat(34.));
+                    let menu = Rect::from_center_size(
+                        pos2(right - CONTROL / 2., center.y),
+                        Vec2::splat(CONTROL),
+                    );
                     if t.icon_button(
                         ui,
-                        menu.translate(vec2(-42., 0.)),
+                        menu.translate(vec2(-CONTROL - GAP, 0.)),
                         if p.pinned {
                             "Remove favorite"
                         } else {
@@ -525,8 +540,10 @@ impl Hub {
                                 FontId::proportional(15.),
                                 t.soft,
                             );
-                            let select =
-                                Rect::from_center_size(pos2(right - 102., cy), vec2(168., 35.));
+                            let select = Rect::from_center_size(
+                                pos2(right - 18. - ACTION / 2., cy),
+                                vec2(ACTION, CONTROL),
+                            );
                             if index == 0 {
                                 let label = prefs
                                     .version
@@ -594,7 +611,7 @@ impl Hub {
                 });
         });
         ui.painter().hline(r.x_range(), y, Stroke::new(1., t.line));
-        let button = Rect::from_min_size(pos2(r.right() - 166., y + 18.), vec2(166., 45.));
+        let button = right_action(Rect::from_min_max(pos2(r.left(), y), r.max), 0., ACTION);
         let missing = self.missing.get(path) == Some(&true);
         let running = self.editors.iter().any(|e| e.request.path == *path);
         let installed = self
@@ -739,7 +756,8 @@ mod tests {
                         .iter()
                         .find_map(|s| match &s.shape {
                             egui::Shape::Rect(r)
-                                if r.fill == hub.style.field && r.rect.left() == 20. =>
+                                if r.fill == hub.style.field
+                                    && r.rect.contains(pos2(40., 100.)) =>
                             {
                                 Some(r.rect)
                             }

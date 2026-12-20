@@ -1,6 +1,17 @@
 use super::*;
 
-fn row(ui: &mut Ui, t: Style, icon: Icon, label: &str, subtitle: &str, highlight: bool) -> Rect {
+const ROW_INSET: f32 = 18.;
+const ROW_ACTION: f32 = 120.;
+
+fn row(
+    ui: &mut Ui,
+    t: Style,
+    icon: Icon,
+    label: &str,
+    subtitle: &str,
+    highlight: bool,
+    actions: f32,
+) -> Rect {
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), 76.));
     ui.painter()
         .rect(r, 9., t.base, Stroke::new(1., t.line), StrokeKind::Inside);
@@ -15,11 +26,12 @@ fn row(ui: &mut Ui, t: Style, icon: Icon, label: &str, subtitle: &str, highlight
         if highlight { t.accent } else { t.text },
     );
     let at = r.left_center() + vec2(74., -10.);
-    text(ui, at, r.width() - 282., label, bold(16.), t.text);
+    let width = r.right() - at.x - 2. * ROW_INSET - actions;
+    text(ui, at, width, label, bold(16.), t.text);
     text(
         ui,
         at + vec2(0., 23.),
-        r.width() - 282.,
+        width,
         subtitle,
         FontId::proportional(14.),
         if highlight { t.accent } else { t.dim },
@@ -109,7 +121,7 @@ impl Hub {
 
     fn engine_tab(&mut self, ui: &mut Ui, header: Rect) {
         let t = self.style;
-        let r = Rect::from_center_size(header.right_center() - vec2(81., 0.), vec2(162., 38.));
+        let r = right_action(header, 0., ACTION);
         if t.button(
             ui,
             r,
@@ -123,7 +135,7 @@ impl Hub {
         }
         if t.icon_button(
             ui,
-            Rect::from_center_size(r.left_center() - vec2(28., 0.), Vec2::splat(38.)),
+            right_action(header, ACTION + GAP, CONTROL),
             "Refresh engines",
             Icon::RefreshCw,
             Kind::Plain,
@@ -166,6 +178,7 @@ impl Hub {
                     if engine.managed { "Installed" } else { "Local" }
                 )
             };
+            let can_set_default = !current && engine.protocol == 1;
             let row = row(
                 ui,
                 t,
@@ -173,12 +186,17 @@ impl Hub {
                 &format!("Unbound {version}"),
                 &subtitle,
                 current,
+                CONTROL
+                    + if can_set_default {
+                        GAP + ROW_ACTION
+                    } else {
+                        0.
+                    },
             );
-            if !current
-                && engine.protocol == 1
+            if can_set_default
                 && t.button(
                     ui,
-                    Rect::from_center_size(row.right_center() - vec2(120., 0.), vec2(110., 36.)),
+                    right_action(row, ROW_INSET + GAP + CONTROL, ROW_ACTION),
                     "Set default",
                     None,
                     Kind::Quiet,
@@ -190,7 +208,7 @@ impl Hub {
             }
             let more = t.icon_button(
                 ui,
-                Rect::from_center_size(row.right_center() - vec2(32., 0.), Vec2::splat(36.)),
+                right_action(row, ROW_INSET, CONTROL),
                 "Engine actions",
                 Icon::Ellipsis,
                 Kind::Plain,
@@ -251,10 +269,11 @@ impl Hub {
                 &format!("Unbound {}", release.version),
                 &bytes(release.artifact.size),
                 false,
+                ROW_ACTION,
             );
             if t.button(
                 ui,
-                Rect::from_center_size(r.right_center() - vec2(70., 0.), vec2(104., 38.)),
+                right_action(r, ROW_INSET, ROW_ACTION),
                 "Install",
                 Some(Icon::Download),
                 if any { Kind::Secondary } else { Kind::Primary },
@@ -274,7 +293,7 @@ impl Hub {
                 .color(t.error),
             );
             ui.label(RichText::new(error).size(14.).color(t.dim));
-            if t.action(ui, "Retry", Some(Icon::RefreshCw), Kind::Secondary) {
+            if t.action(ui, ACTION, "Retry", Some(Icon::RefreshCw), Kind::Secondary) {
                 self.refresh();
             }
         } else if !any {
@@ -296,7 +315,7 @@ impl Hub {
         if !self.history.is_empty()
             && t.button(
                 ui,
-                Rect::from_center_size(header.right_center() - vec2(74., 0.), vec2(146., 36.)),
+                right_action(header, 0., ACTION),
                 "Clear history",
                 None,
                 Kind::Quiet,
@@ -310,6 +329,7 @@ impl Hub {
             progress(ui, t, &task.reporter.snapshot());
             if t.action(
                 ui,
+                ACTION,
                 if task.cancelling() {
                     "Cancelling…"
                 } else {
@@ -323,10 +343,10 @@ impl Hub {
         }
         let mut cancel = None;
         for (i, job) in self.queue.iter().enumerate() {
-            let r = row(ui, t, Icon::Clock3, &job.name(), "Queued", false);
+            let r = row(ui, t, Icon::Clock3, &job.name(), "Queued", false, CONTROL);
             if t.icon_button(
                 ui,
-                Rect::from_center_size(r.right_center() - vec2(32., 0.), Vec2::splat(36.)),
+                right_action(r, ROW_INSET, CONTROL),
                 "Cancel download",
                 Icon::X,
                 Kind::Plain,
@@ -352,7 +372,13 @@ impl Hub {
                     .color(t.soft),
                 );
                 ui.add_space(10.);
-                if t.action(ui, "Browse engines", Some(Icon::Box), Kind::Secondary) {
+                if t.action(
+                    ui,
+                    ACTION,
+                    "Browse engines",
+                    Some(Icon::Box),
+                    Kind::Secondary,
+                ) {
                     self.page = Page::Engines;
                 }
             });
@@ -363,6 +389,11 @@ impl Hub {
             ui.label(title("History", 18.));
         }
         for (i, h) in self.history.iter().enumerate() {
+            let actions = match (h.failed, h.retry.is_some()) {
+                (true, true) => 2. * ROW_ACTION + GAP,
+                (false, false) => 0.,
+                _ => ROW_ACTION,
+            };
             let r = row(
                 ui,
                 t,
@@ -374,11 +405,12 @@ impl Hub {
                 &h.label,
                 h.result.lines().next().unwrap_or_default(),
                 false,
+                actions,
             );
             if h.failed
                 && t.button(
                     ui,
-                    Rect::from_center_size(r.right_center() - vec2(150., 0.), vec2(87., 36.)),
+                    right_action(r, ROW_INSET + actions - ROW_ACTION, ROW_ACTION),
                     "Details",
                     None,
                     Kind::Quiet,
@@ -394,7 +426,7 @@ impl Hub {
             if h.retry.is_some()
                 && t.button(
                     ui,
-                    Rect::from_center_size(r.right_center() - vec2(56., 0.), vec2(85., 36.)),
+                    right_action(r, ROW_INSET, ROW_ACTION),
                     "Retry",
                     None,
                     Kind::Secondary,
@@ -512,6 +544,7 @@ impl Hub {
         ui.horizontal(|ui| {
             if t.action(
                 ui,
+                WIDE_ACTION,
                 "Check for updates",
                 Some(Icon::RefreshCw),
                 Kind::Secondary,
@@ -545,13 +578,18 @@ impl Hub {
         ui.add_space(12.);
         ui.label(title("Unity reference files", 19.));
         ui.label(RichText::new("The engine needs Unity reference assemblies and resources even when using Unbound packages.").color(t.soft));
-        ui.horizontal_wrapped(|ui| {
-            if t.action(ui, "Locate Unity", Some(Icon::FolderOpen), Kind::Secondary) {
+        ui.horizontal(|ui| {
+            if t.action(
+                ui,
+                WIDE_ACTION,
+                "Locate Unity",
+                Some(Icon::FolderOpen),
+                Kind::Secondary,
+            ) {
                 self.pick(Picker::Settings);
             }
-            if let Some(path) = &self.store.custom_unity_path {
-                ui.label(short_path(path));
-                if t.action(ui, "Reset", None, Kind::Quiet) {
+            if self.store.custom_unity_path.is_some() {
+                if t.action(ui, WIDE_ACTION, "Reset", None, Kind::Quiet) {
                     self.store.custom_unity_path = None;
                     self.save_store();
                 }
@@ -559,6 +597,9 @@ impl Hub {
                 ui.label(RichText::new("Detect automatically").color(t.dim));
             }
         });
+        if let Some(path) = &self.store.custom_unity_path {
+            ui.label(RichText::new(short_path(path)).color(t.dim));
+        }
         ui.add_space(12.);
         ui.label(title("Appearance", 19.));
         if ui.checkbox(&mut self.prefs.light, "Light theme").changed() {

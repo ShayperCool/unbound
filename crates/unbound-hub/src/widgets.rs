@@ -10,6 +10,22 @@ pub fn brand() -> IconData {
     }
 }
 
+pub const CONTROL: f32 = 40.;
+pub const GAP: f32 = 10.;
+pub const ACTION: f32 = 164.;
+pub const WIDE_ACTION: f32 = 184.;
+
+pub fn columns(width: f32, count: usize) -> f32 {
+    (width - (count - 1) as f32 * GAP) / count as f32
+}
+
+pub fn right_action(row: Rect, inset: f32, width: f32) -> Rect {
+    Rect::from_center_size(
+        row.right_center() - vec2(inset + width / 2., 0.),
+        vec2(width, CONTROL),
+    )
+}
+
 pub struct Assets {
     icons: TextureHandle,
     logo: TextureHandle,
@@ -118,7 +134,7 @@ impl Style {
         };
         ctx.set_theme(if light { Theme::Light } else { Theme::Dark });
         ctx.global_style_mut(|s| {
-            s.spacing.item_spacing = vec2(10., 10.);
+            s.spacing.item_spacing = Vec2::splat(GAP);
             s.spacing.button_padding = vec2(12., 8.);
             s.spacing.interact_size.y = 32.;
             s.text_styles
@@ -191,15 +207,17 @@ impl Style {
     pub fn field(self, ui: &mut Ui, text: &mut String, hint: &'static str, width: f32) -> Response {
         ui.add(
             TextEdit::singleline(text)
+                .id_salt(hint)
                 .hint_text(RichText::new(hint).color(self.dim))
                 .frame(
                     Frame::new()
                         .fill(self.field)
-                        .inner_margin(Margin::symmetric(12, 9))
+                        .inner_margin(Margin::symmetric(12, 0))
                         .corner_radius(8.)
                         .stroke(Stroke::new(1., self.edge)),
                 )
-                .desired_width((width - 26.).max(40.)),
+                .min_size(vec2(width, CONTROL))
+                .align(Align2::LEFT_CENTER),
         )
     }
 
@@ -233,19 +251,22 @@ impl Style {
         })
     }
 
-    pub fn action(self, ui: &mut Ui, label: &str, icon: Option<Icon>, kind: Kind) -> bool {
-        let size = ui
-            .painter()
-            .layout_no_wrap(label.to_owned(), bold(15.), self.text)
-            .size();
-        let (_, r) = ui.allocate_space(vec2(size.x + if icon.is_some() { 52. } else { 30. }, 38.));
+    pub fn action(
+        self,
+        ui: &mut Ui,
+        width: f32,
+        label: &str,
+        icon: Option<Icon>,
+        kind: Kind,
+    ) -> bool {
+        let (_, r) = ui.allocate_space(vec2(width, CONTROL));
         self.button(ui, r, label, icon, kind).clicked()
     }
 
     fn paint_button(self, ui: &Ui, res: &Response, label: &str, icon: Option<Icon>, kind: Kind) {
         let r = res.rect;
         let hot = res.hovered() || res.has_focus();
-        let (mut bg, mut stroke, mut ink) = match kind {
+        let (mut bg, mut stroke, ink) = match kind {
             Kind::Primary => (self.accent, Color32::TRANSPARENT, self.on_accent),
             Kind::Plain => (Color32::TRANSPARENT, Color32::TRANSPARENT, self.soft),
             Kind::Quiet => (Color32::TRANSPARENT, self.line, self.text),
@@ -271,10 +292,6 @@ impl Style {
             } else {
                 stroke = self.accent;
             }
-        }
-        if !res.enabled() {
-            ink = ink.gamma_multiply(0.55);
-            bg = bg.gamma_multiply(0.55);
         }
         ui.painter()
             .rect(r, 8., bg, Stroke::new(1., stroke), StrokeKind::Inside);

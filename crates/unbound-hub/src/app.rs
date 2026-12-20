@@ -3,7 +3,10 @@ use crate::{
     launch::{Decision, Event, PackageReview, Request, Session},
     settings::Settings,
     task::{Progress, Task},
-    widgets::{self, Icon, Kind, Style, bold, bytes, choice, click, panel, text, title},
+    widgets::{
+        self, ACTION, CONTROL, GAP, Icon, Kind, Style, WIDE_ACTION, bold, bytes, choice, click,
+        columns, panel, right_action, text, title,
+    },
 };
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Id, Layout, Popup, Rect, RichText, ScrollArea,
@@ -827,3 +830,6 @@ fn hidden_hub_processes_launch_results_without_a_paint_pass() {
     assert!(hub.failures.contains_key(&path));
     assert!(matches!(hub.dialog, Some(Dialog::Error { .. })));
 }
+
+#[cfg(test)]
+mod layout_tests;
