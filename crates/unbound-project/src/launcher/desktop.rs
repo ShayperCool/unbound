@@ -1,6 +1,8 @@
 //! Operating system dialogs available even when the application cannot initialize a GPU.
 
-use anyhow::{Context, Result};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use anyhow::Context;
+use anyhow::Result;
 use std::path::PathBuf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
@@ -96,15 +98,17 @@ pub fn pick_folder_native(prompt: &str) -> Result<Option<PathBuf>> {
         .context(
             "Cannot open the folder picker. Install zenity or kdialog, or enter the path manually",
         )?;
-    if out.status.code() == Some(1) && out.stderr.is_empty() {
-        return Ok(None);
-    }
     selected_folder(out)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn selected_folder(out: std::process::Output) -> Result<Option<PathBuf>> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    // Both Linux choosers return 1 on cancellation. GTK may also emit driver warnings.
+    #[cfg(target_os = "linux")]
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
     anyhow::ensure!(
         out.status.success(),
         "The system folder picker failed ({}). {}",
@@ -178,7 +182,7 @@ pub fn show_startup_error(message: &str) {
             if Command::new(program)
                 .args(args)
                 .status()
-                .is_ok_and(|s| s.success())
+                .is_ok_and(|s| matches!(s.code(), Some(0 | 1)))
             {
                 break;
             }
@@ -189,6 +193,18 @@ pub fn show_startup_error(message: &str) {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelling_a_chooser_that_printed_graphics_warnings_is_still_cancellation() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"libEGL warning: DRI3 error: Could not get DRI3 device".to_vec(),
+        };
+        assert_eq!(selected_folder(output).unwrap(), None);
+    }
 
     #[test]
     fn folder_picker_preserves_spaces_and_reports_failures() {
