@@ -1,0 +1,179 @@
+use super::*;
+use crate::distribution::tests::{signed_index, tar_file};
+use serde_json::{Value, json};
+use std::cell::Cell;
+
+fn entry(root: &Path, name: &str, version: &str, dependencies: Value) -> Value {
+    let compat = json!({"schemaVersion":1,"replaces":format!("com.unity.{name}"),
+        "compatVersion":"1.0.0","supportedVersions":">=1.0.0 <2.0.0"});
+    let pkg =
+        json!({"name":format!("com.unbound.{name}"),"version":version,"dependencies":dependencies});
+    let filename = format!("{name}-{version}.tgz");
+    let artifact = tar_file(
+        root,
+        &filename,
+        &[
+            ("package/package.json", pkg.to_string().as_bytes()),
+            ("package/unbound-compat.json", compat.to_string().as_bytes()),
+            ("package/test.txt", b"original"),
+        ],
+    );
+    json!({"name":pkg["name"], "version":version, "dependencies":dependencies,
+        "replaces":compat["replaces"], "compatVersion":compat["compatVersion"],
+        "supportedVersions":compat["supportedVersions"], "license":"MIT", "engine":">=6.0.6",
+        "size":artifact.size, "sha256":artifact.sha256, "url":artifact.url})
+}
+
+/// Use the actual signed catalog and archive transport under a private cache. Never mutate
+/// process-wide environment variables on a parallel Rust test harness.
+#[test]
+fn signed_packages_and_offline_launch() {
+    if let Some(root) = env::var_os("HUB_PACKAGE_TEST_CHILD") {
+        exercise(Path::new(&root));
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "packages::tests::signed_packages_and_offline_launch",
+            "--nocapture",
+        ])
+        .env("HUB_PACKAGE_TEST_CHILD", temp.path())
+        .env("UNBOUND_HUB_FIXTURES", temp.path())
+        .env("UNBOUND_CACHE", temp.path().join("cache"))
+        .env("UNBOUND_OFFLINE", "1")
+        .env_remove("UNBOUND_HUB_HOME")
+        .env_remove(ENV_UNBOUND_PACKAGES)
+        .env_remove("UNBOUND_PACKAGES")
+        .env_remove("UNBOUND_PACKAGE_CACHES")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(temp.path().join("tested").is_file());
+}
+
+fn exercise(root: &Path) {
+    let dir = root.join("unbound-packages");
+    let project = root.join("project");
+    fs::create_dir_all(project.join("Packages")).unwrap();
+    fs::create_dir_all(project.join("ProjectSettings")).unwrap();
+    fs::write(
+        project.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.71f1\n",
+    )
+    .unwrap();
+    let manifest = project.join("Packages/manifest.json");
+    let text = r#"{"dependencies":{"com.unity.first":"1.0.0"}}"#;
+    fs::write(&manifest, text).unwrap();
+    let install = UnityInstall {
+        data: root.join("Data"),
+        version: UnityVersion::new(6000, 0, 71),
+    };
+    let cancelled = AtomicBool::new(false);
+    let inspect = |engine, mode| plan(&project, engine, &install, mode, &|_, _, _| {}, &cancelled);
+    let strict = || inspect("6.0.6", PackageProvider::Unbound);
+    // Failure to reach the catalog is not a package choice.
+    assert!(strict().unwrap_err().to_string().contains("catalog"));
+    signed_index(&dir, json!({"schema":1, "packages":[]}));
+    let missing = strict().unwrap();
+    assert_eq!(missing.unity[0].name, "com.unity.first");
+    let mut cmd = Command::new("editor");
+    assert!(
+        missing
+            .prepare(&mut cmd, None, &|_, _, _| {}, &cancelled)
+            .is_err()
+    );
+    assert!(cmd.get_envs().next().is_none());
+
+    let first = entry(
+        root,
+        "first",
+        "1.0.0",
+        json!({"com.unbound.referenced":"1.0.0"}),
+    );
+    let other = entry(root, "referenced", "1.0.0", json!({}));
+    let unused = entry(root, "unused", "1.0.0", json!({}));
+    fs::remove_file(root.join("unused-1.0.0.tgz")).unwrap();
+    signed_index(&dir, json!({"schema":1,"packages":[first,other,unused]}));
+    refresh_index().unwrap();
+    assert_eq!(
+        inspect("6.0.5", PackageProvider::Unbound)
+            .unwrap()
+            .unity
+            .len(),
+        1
+    );
+    let initial = strict().unwrap();
+    assert!(initial.unity.is_empty());
+    assert_eq!(initial.packages.len(), 2);
+    let files = Cell::new(0);
+    let progress = |label: &str, _, _| {
+        if label.starts_with("Downloading") {
+            files.set(files.get() + 1);
+        }
+    };
+    cancelled.store(true, Ordering::Relaxed);
+    assert!(
+        initial
+            .prepare(&mut cmd, None, &progress, &cancelled)
+            .is_err()
+    );
+    assert_eq!(files.get(), 0);
+    cancelled.store(false, Ordering::Relaxed);
+    initial
+        .prepare(&mut cmd, None, &progress, &cancelled)
+        .unwrap();
+    assert!(files.get() >= 2);
+    let vars: BTreeMap<_, _> = cmd.get_envs().collect();
+    let paths = vars[std::ffi::OsStr::new(ENV_UNBOUND_PACKAGES)].unwrap();
+    assert_eq!(env::split_paths(&paths).count(), 2);
+    assert_eq!(
+        vars[std::ffi::OsStr::new("UNBOUND_PACKAGE_PROVIDER")].unwrap(),
+        "unbound"
+    );
+    assert_eq!(
+        vars[std::ffi::OsStr::new("UNBOUND_HUB_PACKAGE_GRANTS")].unwrap(),
+        ""
+    );
+
+    let updated = entry(root, "first", "1.1.0", json!({}));
+    let document = signed_index(&dir, json!({"schema":1,"packages":[updated,first,other]}));
+    refresh_index().unwrap();
+    // An update should not change an existing project. Offline repair can restore the exact
+    // previously verified files from the archive cache even when the remote has gone away.
+    fs::remove_file(document).unwrap();
+    fs::remove_file(root.join("first-1.0.0.tgz")).unwrap();
+    fs::remove_file(root.join("referenced-1.0.0.tgz")).unwrap();
+    let path = initial.packages[0].0.join("test.txt");
+    fs::write(&path, "changed").unwrap();
+    let again = strict().unwrap();
+    assert_eq!(again.preview.selected, initial.preview.selected);
+    files.set(0);
+    again
+        .prepare(&mut cmd, None, &progress, &cancelled)
+        .unwrap();
+    assert_eq!(files.get(), 0);
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), text);
+    assert!(!project.join("Library").exists());
+    fs::write(root.join("tested"), "ok").unwrap();
+}
+
+#[test]
+fn catalog_rejects_bad_hash_paths_and_duplicate_identities() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut one = entry(temp.path(), "sample", "1.0.0", json!({}));
+    let validate = |entries: Value| {
+        serde_json::from_value::<Index>(json!({"schema":1,"packages":entries}))
+            .unwrap()
+            .validate()
+    };
+    assert!(validate(json!([one, one])).is_err());
+    one["sha256"] = json!("../outside");
+    assert!(validate(json!([one])).is_err());
+}
