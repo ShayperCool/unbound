@@ -56,6 +56,8 @@ pub struct AndroidBuildArgs {
     /// Skip invoking registered `BuildPlayerWindow` handlers (set automatically during re-entrant
     /// `BuildPipeline.BuildPlayer` execution).
     pub no_build_player_handler: bool,
+    /// Optional explicit Android PlaybackEngine template directory (`<dir>` or `<dir>/android`).
+    pub playback_engine_dir: Option<PathBuf>,
 }
 
 /// Supported Android ABIs and their corresponding Rust target triples and NDK Clang prefixes.
@@ -149,12 +151,12 @@ impl AndroidAbi {
     }
 }
 
-/// Discovered Android SDK, NDK, Build-Tools, Platform, and JDK paths.
+/// Discovered Android SDK, optional NDK, Build-Tools, Platform, and JDK paths.
 #[derive(Debug, Clone)]
 pub struct AndroidToolchain {
     pub sdk_root: PathBuf,
-    pub ndk_root: PathBuf,
-    pub ndk_llvm_bin: PathBuf,
+    pub ndk_root: Option<PathBuf>,
+    pub ndk_llvm_bin: Option<PathBuf>,
     pub build_tools: PathBuf,
     pub aapt2: PathBuf,
     pub d8: PathBuf,
@@ -175,24 +177,65 @@ pub struct AndroidToolchain {
 
 impl AndroidToolchain {
     pub fn discover(requested_target_sdk: Option<u32>, min_sdk: u32) -> Result<Self> {
-        let sdk_root = find_android_sdk().ok_or_else(|| {
-            anyhow!(
-                "Android SDK not found. Set ANDROID_HOME or install Android SDK in \
-                 ~/Library/Android/sdk (macOS), ~/Android/Sdk (Linux), or Unity Hub Android Build Support."
-            )
-        })?;
-        let ndk_root = find_android_ndk(&sdk_root).ok_or_else(|| {
-            anyhow!(
-                "Android NDK not found. Set ANDROID_NDK_HOME or install NDK under {}/ndk or Unity Hub Android Build Support.",
-                sdk_root.display()
-            )
-        })?;
-        let ndk_llvm_bin = find_ndk_llvm_bin(&ndk_root).ok_or_else(|| {
-            anyhow!(
-                "Android NDK LLVM prebuilt toolchain not found under {}",
-                ndk_root.display()
-            )
-        })?;
+        let cache_root = unbound_project::cache_root();
+        Self::discover_in(&cache_root, requested_target_sdk, min_sdk)
+    }
+
+    pub fn discover_in(
+        cache_root: &Path,
+        requested_target_sdk: Option<u32>,
+        min_sdk: u32,
+    ) -> Result<Self> {
+        let env_sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+            .into_iter()
+            .find_map(|v| {
+                std::env::var_os(v)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        let env_ndk = ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
+            .into_iter()
+            .find_map(|v| {
+                std::env::var_os(v)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        let env_java_home = std::env::var_os("JAVA_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Self::discover_with_env(
+            cache_root,
+            env_sdk.as_deref(),
+            env_ndk.as_deref(),
+            env_java_home.as_deref(),
+            true,
+            requested_target_sdk,
+            min_sdk,
+        )
+    }
+
+    pub(crate) fn discover_with_env(
+        cache_root: &Path,
+        env_sdk: Option<&Path>,
+        env_ndk: Option<&Path>,
+        env_java_home: Option<&Path>,
+        include_system_paths: bool,
+        requested_target_sdk: Option<u32>,
+        min_sdk: u32,
+    ) -> Result<Self> {
+        let sdk_root = find_android_sdk_with_env(cache_root, env_sdk, include_system_paths)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Android SDK not found. Run `unbound modules install android-tools --accept-android-license`, \
+                     set ANDROID_HOME, or install Android SDK in ~/Library/Android/sdk (macOS), \
+                     ~/Android/Sdk (Linux), or Unity Hub Android Build Support."
+                )
+            })?;
+        // NDK is optional when building pure-C# Android games with a precompiled Android
+        // PlaybackEngine template; local Rust/C++ builds call `require_ndk()` / `clang_for()`.
+        let ndk_root =
+            find_android_ndk_with_env(&sdk_root, cache_root, env_ndk, include_system_paths);
+        let ndk_llvm_bin = ndk_root.as_deref().and_then(find_ndk_llvm_bin);
         let build_tools = find_latest_build_tools(&sdk_root).ok_or_else(|| {
             anyhow!(
                 "Android SDK build-tools (aapt2/d8/zipalign/apksigner) not found under {}/build-tools",
@@ -201,9 +244,18 @@ impl AndroidToolchain {
         })?;
         let (target_sdk, android_jar) =
             find_android_platform(&sdk_root, requested_target_sdk, min_sdk)?;
-        let (java_home, java, javac, keytool) = find_jdk()?;
-        let bundletool_jar = find_bundletool();
-        let gradle = find_gradle();
+        let (java_home, java, javac, keytool) =
+            discover_jdk_with_env(cache_root, env_java_home, include_system_paths)?;
+        let bundletool_jar = if include_system_paths {
+            find_bundletool()
+        } else {
+            None
+        };
+        let gradle = if include_system_paths {
+            find_gradle()
+        } else {
+            None
+        };
 
         Ok(Self {
             aapt2: build_tools.join(exe("aapt2")),
@@ -225,12 +277,28 @@ impl AndroidToolchain {
         })
     }
 
+    pub fn require_ndk(&self) -> Result<(&Path, &Path)> {
+        let ndk_root = self.ndk_root.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Android NDK is required for local native compilation but was not found. \
+                 Install a precompiled Android PlaybackEngine (`unbound modules install android`) \
+                 or install the NDK (`unbound modules install android-ndk --accept-android-license` / set ANDROID_NDK_HOME)."
+            )
+        })?;
+        let llvm_bin = self.ndk_llvm_bin.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Android NDK LLVM prebuilt toolchain not found under {}",
+                ndk_root.display()
+            )
+        })?;
+        Ok((ndk_root, llvm_bin))
+    }
+
     pub fn clang_for(&self, abi: AndroidAbi, min_sdk: u32) -> Result<PathBuf> {
+        let (_, ndk_llvm_bin) = self.require_ndk()?;
         // NDK r27+/r28+ ships API wrappers from 21..35; pick requested min_sdk or nearest higher.
         for api in min_sdk..=36 {
-            let candidate = self
-                .ndk_llvm_bin
-                .join(format!("{}{}-clang", abi.clang_prefix(), api));
+            let candidate = ndk_llvm_bin.join(format!("{}{}-clang", abi.clang_prefix(), api));
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -239,7 +307,7 @@ impl AndroidToolchain {
             "NDK clang for {} (API >= {}) not found in {}",
             abi.android_name(),
             min_sdk,
-            self.ndk_llvm_bin.display()
+            ndk_llvm_bin.display()
         )
     }
 
@@ -248,8 +316,9 @@ impl AndroidToolchain {
         Ok(PathBuf::from(format!("{}++", clang.display())))
     }
 
-    pub fn ar(&self) -> PathBuf {
-        self.ndk_llvm_bin.join(exe("llvm-ar"))
+    pub fn ar(&self) -> Result<PathBuf> {
+        let (_, ndk_llvm_bin) = self.require_ndk()?;
+        Ok(ndk_llvm_bin.join(exe("llvm-ar")))
     }
 }
 
@@ -309,50 +378,92 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn find_android_sdk() -> Option<PathBuf> {
+pub(crate) fn find_android_sdk_in(cache_root: &Path) -> Option<PathBuf> {
+    let env_sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .find_map(|v| {
+            std::env::var_os(v)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    find_android_sdk_with_env(cache_root, env_sdk.as_deref(), true)
+}
+
+fn find_android_sdk_with_env(
+    cache_root: &Path,
+    env_sdk: Option<&Path>,
+    include_system_paths: bool,
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(p) = std::env::var_os(var) {
-            candidates.push(PathBuf::from(p));
+    if let Some(p) = env_sdk {
+        candidates.push(p.to_path_buf());
+    }
+    // Unbound's managed Android SDK cache (`<cache>/unbound/toolchains/android-sdk`).
+    candidates.push(crate::modules::managed_android_sdk_dir(cache_root));
+    if include_system_paths {
+        if let Some(home) = home_dir() {
+            candidates.push(home.join("Library/Android/sdk"));
+            candidates.push(home.join("Android/Sdk"));
         }
-    }
-    if let Some(home) = home_dir() {
-        candidates.push(home.join("Library/Android/sdk"));
-        candidates.push(home.join("Android/Sdk"));
-    }
-    for player in unity_android_player_roots() {
-        candidates.push(player.join("SDK"));
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(local_app_data).join("Android/Sdk"));
+        }
+        for player in unity_android_player_roots() {
+            candidates.push(player.join("SDK"));
+        }
     }
     candidates
         .into_iter()
         .find(|p| p.join("platforms").is_dir() && p.join("build-tools").is_dir())
 }
 
-fn find_android_ndk(sdk_root: &Path) -> Option<PathBuf> {
-    for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"] {
-        if let Some(p) = std::env::var_os(var) {
-            let path = PathBuf::from(p);
-            if path.join("toolchains/llvm/prebuilt").is_dir() {
-                return Some(path);
-            }
-        }
+pub(crate) fn find_android_ndk_in(sdk_root: &Path, cache_root: &Path) -> Option<PathBuf> {
+    let env_ndk = ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
+        .into_iter()
+        .find_map(|v| {
+            std::env::var_os(v)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    find_android_ndk_with_env(sdk_root, cache_root, env_ndk.as_deref(), true)
+}
+
+fn find_android_ndk_with_env(
+    sdk_root: &Path,
+    cache_root: &Path,
+    env_ndk: Option<&Path>,
+    include_system_paths: bool,
+) -> Option<PathBuf> {
+    if let Some(path) = env_ndk
+        && path.join("toolchains/llvm/prebuilt").is_dir()
+    {
+        return Some(path.to_path_buf());
     }
-    // Check `<sdk>/ndk/<highest>`
-    let ndk_dir = sdk_root.join("ndk");
-    if let Ok(entries) = fs::read_dir(&ndk_dir) {
+    let find_in_sdk = |root: &Path| -> Option<PathBuf> {
+        let ndk_dir = root.join("ndk");
+        let entries = fs::read_dir(&ndk_dir).ok()?;
         let mut versions: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.join("toolchains/llvm/prebuilt").is_dir())
             .collect();
         versions.sort_by(|a, b| compare_version_dir_names(a, b));
-        if let Some(latest) = versions.pop() {
-            return Some(latest);
-        }
+        versions.pop()
+    };
+    if let Some(latest) = find_in_sdk(sdk_root) {
+        return Some(latest);
     }
-    for player in unity_android_player_roots() {
-        let ndk = player.join("NDK");
-        if ndk.join("toolchains/llvm/prebuilt").is_dir() {
-            return Some(ndk);
+    let managed_sdk = crate::modules::managed_android_sdk_dir(cache_root);
+    if managed_sdk != sdk_root
+        && let Some(latest) = find_in_sdk(&managed_sdk)
+    {
+        return Some(latest);
+    }
+    if include_system_paths {
+        for player in unity_android_player_roots() {
+            let ndk = player.join("NDK");
+            if ndk.join("toolchains/llvm/prebuilt").is_dir() {
+                return Some(ndk);
+            }
         }
     }
     None
@@ -433,13 +544,34 @@ fn find_android_platform(
         })
 }
 
-fn find_jdk() -> Result<(Option<PathBuf>, PathBuf, PathBuf, PathBuf)> {
+pub(crate) fn discover_jdk_in(
+    cache_root: &Path,
+) -> Result<(Option<PathBuf>, PathBuf, PathBuf, PathBuf)> {
+    let env_java_home = std::env::var_os("JAVA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    discover_jdk_with_env(cache_root, env_java_home.as_deref(), true)
+}
+
+fn discover_jdk_with_env(
+    cache_root: &Path,
+    env_java_home: Option<&Path>,
+    include_system_paths: bool,
+) -> Result<(Option<PathBuf>, PathBuf, PathBuf, PathBuf)> {
     let mut homes = Vec::new();
-    if let Some(h) = std::env::var_os("JAVA_HOME") {
-        homes.push(PathBuf::from(h));
+    if let Some(h) = env_java_home {
+        homes.push(h.to_path_buf());
     }
-    for player in unity_android_player_roots() {
-        homes.push(player.join("OpenJDK"));
+    // Unbound's managed OpenJDK 17 LTS cache (`<cache>/unbound/toolchains/jdk`).
+    if let Some(managed_home) =
+        crate::modules::resolve_managed_jdk_home(&crate::modules::managed_jdk_dir(cache_root))
+    {
+        homes.push(managed_home);
+    }
+    if include_system_paths {
+        for player in unity_android_player_roots() {
+            homes.push(player.join("OpenJDK"));
+        }
     }
     for home in homes {
         let java = home.join("bin").join(exe("java"));
@@ -449,13 +581,23 @@ fn find_jdk() -> Result<(Option<PathBuf>, PathBuf, PathBuf, PathBuf)> {
             return Ok((Some(home), java, javac, keytool));
         }
     }
-    let java = which_in_path(&exe("java"))
-        .ok_or_else(|| anyhow!("JDK not found (set JAVA_HOME or install OpenJDK 17+)"))?;
-    let javac = which_in_path(&exe("javac"))
-        .ok_or_else(|| anyhow!("javac not found (install a full JDK, not only a JRE)"))?;
-    let keytool = which_in_path(&exe("keytool"))
-        .ok_or_else(|| anyhow!("keytool not found (install a full JDK)"))?;
-    Ok((None, java, javac, keytool))
+    if include_system_paths {
+        let java = which_in_path(&exe("java")).ok_or_else(|| {
+            anyhow!(
+                "JDK not found. Run `unbound modules install jdk` (or `android-tools`), \
+                 set JAVA_HOME, or install OpenJDK 17+."
+            )
+        })?;
+        let javac = which_in_path(&exe("javac"))
+            .ok_or_else(|| anyhow!("javac not found (install a full JDK, not only a JRE)"))?;
+        let keytool = which_in_path(&exe("keytool"))
+            .ok_or_else(|| anyhow!("keytool not found (install a full JDK)"))?;
+        return Ok((None, java, javac, keytool));
+    }
+    bail!(
+        "JDK not found. Run `unbound modules install jdk` (or `android-tools`), \
+         set JAVA_HOME, or install OpenJDK 17+."
+    )
 }
 
 fn find_bundletool() -> Option<PathBuf> {
@@ -826,7 +968,13 @@ pub(crate) fn build_android_with_runtime(
     println!(
         "Android toolchain:\n  SDK:         {}\n  NDK:         {}\n  Build-Tools: {}\n  Platform:    android-{}\n  JDK:         {}\n  Gradle:      {}",
         toolchain.sdk_root.display(),
-        toolchain.ndk_root.display(),
+        toolchain
+            .ndk_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(
+                || "not installed (optional with precompiled Android PlaybackEngine)".to_string()
+            ),
         toolchain.build_tools.display(),
         toolchain.target_sdk,
         toolchain.javac.display(),
@@ -877,41 +1025,77 @@ pub(crate) fn build_android_with_runtime(
     fs::create_dir_all(&unbound_assets)?;
     fs::create_dir_all(&lib_stage)?;
 
-    // 1. Cross-compile libunbound.so and publish .NET 10 Android runtime for each ABI.
+    // 1. Stage libunbound.so, .NET 10 Android runtime, and PhysX for each ABI — preferring a
+    //    precompiled Android PlaybackEngine template (zero Rust / NDK / dotnet publish required)
+    //    and falling back to local workspace builds only inside a source checkout.
     let enable_r2r = validate_android_abi_combination(&abis)?;
-    let workspace_root = find_workspace_root()?;
+    let resolve_opts = crate::modules::MobileResolveOptions {
+        override_dir: args.playback_engine_dir.clone(),
+        ..Default::default()
+    };
+    let android_template = crate::modules::resolve_android_playback_engine(&resolve_opts, &abis)?;
     let mut native_sizes: BTreeMap<String, u64> = BTreeMap::new();
     let mut managed_runtime_dlls: Vec<String> = Vec::new();
     let mut runtime_jars: Vec<PathBuf> = Vec::new();
     let runtime_jars_dir = stage.join("runtime-jars");
-    for (idx, &abi) in abis.iter().enumerate() {
-        let so_path =
-            build_unbound_android_so(&workspace_root, &toolchain, abi, min_sdk, args.release)?;
-        let abi_dir = lib_stage.join(abi.android_name());
-        fs::create_dir_all(&abi_dir)?;
-        let dest = abi_dir.join("libunbound.so");
-        fs::copy(&so_path, &dest)
-            .with_context(|| format!("copying {} -> {}", so_path.display(), dest.display()))?;
-        let raw_bytes = fs::metadata(&dest)?.len();
-        native_sizes.insert(abi.android_name().to_string(), raw_bytes);
 
-        let (dlls, jars) = publish_android_managed_runtime(
-            &workspace_root,
-            abi,
-            &abi_dir,
-            &unbound_assets.join("managed"),
-            &runtime_jars_dir,
-            idx == 0,
-            enable_r2r,
-        )?;
-        if idx == 0 {
-            managed_runtime_dlls = dlls;
-            runtime_jars = jars;
+    if let Some(ref template) = android_template {
+        println!(
+            "Using precompiled Android PlaybackEngine ({}, source={:?}, path={})",
+            template.version,
+            template.source,
+            template.root.display()
+        );
+        for (idx, &abi) in abis.iter().enumerate() {
+            let abi_dir = lib_stage.join(abi.android_name());
+            let (raw_bytes, dlls, jars, had_physx) = stage_android_abi_from_template(
+                template,
+                abi,
+                &abi_dir,
+                &unbound_assets.join("managed"),
+                &runtime_jars_dir,
+                idx == 0,
+            )?;
+            native_sizes.insert(abi.android_name().to_string(), raw_bytes);
+            if idx == 0 {
+                managed_runtime_dlls = dlls;
+                runtime_jars = jars;
+            }
+            if !had_physx && let Ok(workspace_root) = find_workspace_root() {
+                stage_android_physx(&workspace_root, &toolchain, abi, min_sdk, &abi_dir)?;
+            }
         }
-        if !abi.uses_coreclr() {
-            stage_android_openssl(&toolchain, abi, min_sdk, &abi_dir)?;
+    } else {
+        let workspace_root = find_workspace_root()?;
+        for (idx, &abi) in abis.iter().enumerate() {
+            let so_path =
+                build_unbound_android_so(&workspace_root, &toolchain, abi, min_sdk, args.release)?;
+            let abi_dir = lib_stage.join(abi.android_name());
+            fs::create_dir_all(&abi_dir)?;
+            let dest = abi_dir.join("libunbound.so");
+            fs::copy(&so_path, &dest)
+                .with_context(|| format!("copying {} -> {}", so_path.display(), dest.display()))?;
+            let raw_bytes = fs::metadata(&dest)?.len();
+            native_sizes.insert(abi.android_name().to_string(), raw_bytes);
+
+            let (dlls, jars) = publish_android_managed_runtime(
+                &workspace_root,
+                abi,
+                &abi_dir,
+                &unbound_assets.join("managed"),
+                &runtime_jars_dir,
+                idx == 0,
+                enable_r2r,
+            )?;
+            if idx == 0 {
+                managed_runtime_dlls = dlls;
+                runtime_jars = jars;
+            }
+            if !abi.uses_coreclr() {
+                stage_android_openssl(&toolchain, abi, min_sdk, &abi_dir)?;
+            }
+            stage_android_physx(&workspace_root, &toolchain, abi, min_sdk, &abi_dir)?;
         }
-        stage_android_physx(&workspace_root, &toolchain, abi, min_sdk, &abi_dir)?;
     }
 
     // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR)
@@ -1081,7 +1265,13 @@ pub(crate) fn build_android_with_runtime(
             }
         }
     }
-    stage_ndk_cpp_shared_if_needed(&toolchain, &abis, &lib_stage, &plugins)?;
+    stage_ndk_cpp_shared_if_needed(
+        &toolchain,
+        android_template.as_ref(),
+        &abis,
+        &lib_stage,
+        &plugins,
+    )?;
 
     // 4. Pack reachable build scenes + assets (never copying .meta or Editor/).
     let asset_db = project.asset_db();
@@ -1652,7 +1842,7 @@ fn build_unbound_android_so(
 ) -> Result<PathBuf> {
     let clang = toolchain.clang_for(abi, min_sdk)?;
     let clangxx = toolchain.clangxx_for(abi, min_sdk)?;
-    let ar = toolchain.ar();
+    let ar = toolchain.ar()?;
     let profile = if release { "android-release" } else { "dev" };
     let profile_dir = if release { "android-release" } else { "debug" };
 
@@ -1774,18 +1964,21 @@ fn invoke_build_callbacks(
     )
 }
 
-/// Copies NDK's `libc++_shared.so` into `lib_stage/<abi>/` when any native plugin `.so` for that
-/// ABI dynamically depends on `libc++_shared.so` and the project did not already supply it.
+/// Copies `libc++_shared.so` (from NDK or precompiled Android PlaybackEngine template) into
+/// `lib_stage/<abi>/` when any native plugin `.so` for that ABI dynamically depends on
+/// `libc++_shared.so` and the project did not already supply it.
 fn stage_ndk_cpp_shared_if_needed(
     toolchain: &AndroidToolchain,
+    template: Option<&crate::modules::AndroidPlaybackTemplate>,
     abis: &[AndroidAbi],
     lib_stage: &Path,
     plugins: &build_android_gradle::AndroidSdkPlugins,
 ) -> Result<()> {
-    let Some(prebuilt_dir) = toolchain.ndk_llvm_bin.parent() else {
-        return Ok(());
-    };
-    let sysroot_lib = prebuilt_dir.join("sysroot/usr/lib");
+    let sysroot_lib = toolchain
+        .ndk_llvm_bin
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|prebuilt_dir| prebuilt_dir.join("sysroot/usr/lib"));
     for &abi in abis {
         let abi_name = abi.android_name();
         let abi_dir = lib_stage.join(abi_name);
@@ -1807,12 +2000,19 @@ fn stage_ndk_cpp_shared_if_needed(
         if !needs_cpp_shared {
             continue;
         }
-        let candidate = sysroot_lib
-            .join(abi.ndk_sysroot_triple())
-            .join("libc++_shared.so");
-        if candidate.is_file() {
+        if let Some(ref sysroot) = sysroot_lib {
+            let candidate = sysroot
+                .join(abi.ndk_sysroot_triple())
+                .join("libc++_shared.so");
+            if candidate.is_file() {
+                fs::create_dir_all(&abi_dir)?;
+                fs::copy(&candidate, abi_dir.join("libc++_shared.so"))?;
+                continue;
+            }
+        }
+        if let Some(tpl_cpp) = template.and_then(|t| t.abi_cpp_shared_so(abi)) {
             fs::create_dir_all(&abi_dir)?;
-            fs::copy(&candidate, abi_dir.join("libc++_shared.so"))?;
+            fs::copy(&tpl_cpp, abi_dir.join("libc++_shared.so"))?;
         }
     }
     Ok(())
@@ -1854,6 +2054,113 @@ fn validate_android_abi_combination(abis: &[AndroidAbi]) -> Result<bool> {
         );
     }
     Ok(abis.len() == 1 && any_coreclr)
+}
+
+/// Stages `libunbound.so`, optional `libunbound_physx.so`, and the pre-published .NET 10
+/// CoreCLR Android runtime for `abi` directly from a precompiled Android PlaybackEngine template.
+pub(crate) fn stage_android_abi_from_template(
+    template: &crate::modules::AndroidPlaybackTemplate,
+    abi: AndroidAbi,
+    abi_lib_dir: &Path,
+    managed_out_dir: &Path,
+    runtime_jars_dir: &Path,
+    copy_managed_dlls: bool,
+) -> Result<(u64, Vec<String>, Vec<PathBuf>, bool)> {
+    let so_src = template.abi_libunbound_so(abi);
+    if !so_src.is_file() {
+        bail!(
+            "Android PlaybackEngine template {} is missing {}",
+            template.root.display(),
+            so_src.display()
+        );
+    }
+    fs::create_dir_all(abi_lib_dir)?;
+    let so_dest = abi_lib_dir.join("libunbound.so");
+    fs::copy(&so_src, &so_dest)
+        .with_context(|| format!("copying {} -> {}", so_src.display(), so_dest.display()))?;
+    let raw_bytes = fs::metadata(&so_dest)?.len();
+
+    let mut had_physx = false;
+    if let Some(physx_src) = template.abi_physx_so(abi) {
+        let physx_dest = abi_lib_dir.join("libunbound_physx.so");
+        fs::copy(&physx_src, &physx_dest).with_context(|| {
+            format!(
+                "copying {} -> {}",
+                physx_src.display(),
+                physx_dest.display()
+            )
+        })?;
+        had_physx = true;
+    }
+
+    let dotnet_abi_dir = template.abi_dotnet_dir(abi);
+    let (packed_dlls, runtime_jars) = stage_android_managed_runtime_from_dir(
+        &dotnet_abi_dir,
+        abi.dotnet_rid(),
+        abi_lib_dir,
+        managed_out_dir,
+        runtime_jars_dir,
+        copy_managed_dlls,
+    )?;
+
+    Ok((raw_bytes, packed_dlls, runtime_jars, had_physx))
+}
+
+fn stage_android_managed_runtime_from_dir(
+    source_dir: &Path,
+    rid: &str,
+    abi_lib_dir: &Path,
+    managed_out_dir: &Path,
+    runtime_jars_dir: &Path,
+    copy_managed_dlls: bool,
+) -> Result<(Vec<String>, Vec<PathBuf>)> {
+    let mut packed_dlls = Vec::new();
+    let mut runtime_jars = Vec::new();
+    fs::create_dir_all(abi_lib_dir)?;
+    if copy_managed_dlls {
+        fs::create_dir_all(managed_out_dir)?;
+    }
+
+    for entry in fs::read_dir(source_dir).with_context(|| {
+        format!(
+            "reading Android managed runtime directory {}",
+            source_dir.display()
+        )
+    })? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".so") {
+            if SKIPPED_DOTNET_NATIVE_LIBS.contains(&name) {
+                continue;
+            }
+            fs::copy(&path, abi_lib_dir.join(name))?;
+        } else if copy_managed_dlls && name.ends_with(".dll") {
+            fs::copy(&path, managed_out_dir.join(name))?;
+            packed_dlls.push(format!("managed/{name}"));
+        } else if copy_managed_dlls && name.ends_with(".jar") {
+            fs::create_dir_all(runtime_jars_dir)?;
+            let dest = runtime_jars_dir.join(name);
+            fs::copy(&path, &dest)?;
+            runtime_jars.push(dest);
+        }
+    }
+
+    if !abi_lib_dir.join("libcoreclr.so").is_file() {
+        bail!(
+            "Android runtime directory {} for {rid} did not contain libcoreclr.so",
+            source_dir.display()
+        );
+    }
+
+    packed_dlls.sort();
+    runtime_jars.sort();
+    Ok((packed_dlls, runtime_jars))
 }
 
 /// Publishes `managed/Unbound.AndroidHost` for `abi`'s .NET Android RID (CoreCLR on
@@ -1932,47 +2239,14 @@ fn publish_android_managed_runtime(
     }
     run_checked(&mut cmd, "dotnet publish Unbound.AndroidHost")?;
 
-    let mut packed_dlls = Vec::new();
-    let mut runtime_jars = Vec::new();
-    if copy_managed_dlls {
-        fs::create_dir_all(managed_out_dir)?;
-    }
-
-    for entry in fs::read_dir(&publish_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.ends_with(".so") {
-            if SKIPPED_DOTNET_NATIVE_LIBS.contains(&name) {
-                continue;
-            }
-            fs::copy(&path, abi_lib_dir.join(name))?;
-        } else if copy_managed_dlls && name.ends_with(".dll") {
-            fs::copy(&path, managed_out_dir.join(name))?;
-            packed_dlls.push(format!("managed/{name}"));
-        } else if copy_managed_dlls && name.ends_with(".jar") {
-            fs::create_dir_all(runtime_jars_dir)?;
-            let dest = runtime_jars_dir.join(name);
-            fs::copy(&path, &dest)?;
-            runtime_jars.push(dest);
-        }
-    }
-
-    if !abi_lib_dir.join("libcoreclr.so").is_file() {
-        bail!(
-            "dotnet publish for {rid} did not produce libcoreclr.so in {}",
-            publish_dir.display()
-        );
-    }
-
-    packed_dlls.sort();
-    runtime_jars.sort();
-    Ok((packed_dlls, runtime_jars))
+    stage_android_managed_runtime_from_dir(
+        &publish_dir,
+        rid,
+        abi_lib_dir,
+        managed_out_dir,
+        runtime_jars_dir,
+        copy_managed_dlls,
+    )
 }
 
 const ANDROID_OPENSSL_VERSION: &str = "3.4.1";
@@ -2059,15 +2333,16 @@ fn stage_android_openssl(
             "Cross-compiling OpenSSL {ANDROID_OPENSSL_VERSION} for {} (cached once)...",
             abi.android_name()
         );
+        let (ndk_root, ndk_llvm_bin) = toolchain.require_ndk()?;
         let old_path = std::env::var_os("PATH").unwrap_or_default();
-        let mut paths = vec![toolchain.ndk_llvm_bin.clone()];
+        let mut paths = vec![ndk_llvm_bin.to_path_buf()];
         paths.extend(std::env::split_paths(&old_path));
         let joined_path = std::env::join_paths(paths)?;
 
         let api_flag = format!("-D__ANDROID_API__={}", min_sdk.max(24));
         let mut cfg = Command::new("perl");
         cfg.current_dir(&work)
-            .env("ANDROID_NDK_ROOT", &toolchain.ndk_root)
+            .env("ANDROID_NDK_ROOT", ndk_root)
             .env("PATH", &joined_path)
             .args([
                 "Configure",
@@ -2131,14 +2406,14 @@ fn stage_android_openssl(
             .unwrap_or(4);
         let mut make = Command::new("make");
         make.current_dir(&work)
-            .env("ANDROID_NDK_ROOT", &toolchain.ndk_root)
+            .env("ANDROID_NDK_ROOT", ndk_root)
             .env("PATH", &joined_path)
             .args([format!("-j{jobs}"), "build_libs".to_string()]);
         run_checked(&mut make, "make build_libs (OpenSSL for Android)")?;
 
         let built_crypto = work.join("libcrypto.so");
         let built_ssl = work.join("libssl.so");
-        let strip = toolchain.ndk_llvm_bin.join(exe("llvm-strip"));
+        let strip = ndk_llvm_bin.join(exe("llvm-strip"));
         if strip.is_file() {
             let _ = Command::new(&strip)
                 .args(["--strip-unneeded"])
@@ -2351,7 +2626,7 @@ fn compute_android_physx_fingerprint(
 /// `libunbound_physx.so` for Android (cached by content hash under `~/.cache/unbound/android-physx/`)
 /// and copies it into `abi_lib_dir` so 3D Physics (`Rigidbody`, `Collider`, `CharacterController`,
 /// `Physics.Raycast`), Cloth, UI Toolkit fills, and Unity TLS run natively on device.
-fn stage_android_physx(
+pub fn stage_android_physx(
     workspace_root: &Path,
     toolchain: &AndroidToolchain,
     abi: AndroidAbi,
@@ -2380,9 +2655,10 @@ fn stage_android_physx(
     }
 
     let api_level = min_sdk.max(24);
+    let (_, ndk_llvm_bin) = toolchain.require_ndk()?;
     let clang = toolchain.clang_for(abi, api_level)?;
     let clangxx = toolchain.clangxx_for(abi, api_level)?;
-    let ar = toolchain.ar();
+    let ar = toolchain.ar()?;
 
     let clang_ver = Command::new(&clangxx)
         .arg("--version")
@@ -2605,7 +2881,7 @@ fn stage_android_physx(
             .args(["-llog", "-lm", "-ldl"]);
             run_checked(&mut link, "link libunbound_physx.so for Android")?;
 
-            let strip = toolchain.ndk_llvm_bin.join(exe("llvm-strip"));
+            let strip = ndk_llvm_bin.join(exe("llvm-strip"));
             if strip.is_file() {
                 let _ = Command::new(&strip)
                     .args(["--strip-unneeded"])
@@ -6637,5 +6913,127 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_toolchain_discovers_managed_sdk_and_jdk_without_ndk() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-bm01-android-tc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cache_root = root.join("cache");
+        let sdk = crate::modules::managed_android_sdk_dir(&cache_root);
+        let bt = sdk.join("build-tools/35.0.0");
+        let plat = sdk.join("platforms/android-35");
+        fs::create_dir_all(&bt).unwrap();
+        fs::create_dir_all(&plat).unwrap();
+        fs::write(bt.join(exe("aapt2")), b"AAPT2").unwrap();
+        fs::write(bt.join(bat_or_plain("d8")), b"D8").unwrap();
+        fs::write(bt.join(exe("zipalign")), b"ZIPALIGN").unwrap();
+        fs::write(bt.join(bat_or_plain("apksigner")), b"APKSIGNER").unwrap();
+        fs::write(plat.join("android.jar"), b"JAR").unwrap();
+
+        let jdk = crate::modules::managed_jdk_dir(&cache_root).join("jdk-17.0.13+11");
+        let jdk_bin = jdk.join("bin");
+        fs::create_dir_all(&jdk_bin).unwrap();
+        fs::write(jdk_bin.join(exe("java")), b"JAVA").unwrap();
+        fs::write(jdk_bin.join(exe("javac")), b"JAVAC").unwrap();
+        fs::write(jdk_bin.join(exe("keytool")), b"KEYTOOL").unwrap();
+
+        let tc =
+            AndroidToolchain::discover_with_env(&cache_root, None, None, None, false, None, 24)
+                .unwrap();
+        assert_eq!(tc.sdk_root, sdk);
+        assert_eq!(tc.target_sdk, 35);
+        assert_eq!(tc.java_home.as_deref(), Some(jdk.as_path()));
+        assert!(tc.ndk_root.is_none());
+        assert!(tc.ndk_llvm_bin.is_none());
+        // Control: requiring NDK when absent fails with a clear hint.
+        let err = tc.require_ndk().unwrap_err();
+        assert!(format!("{err:#}").contains("Android NDK"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_android_abi_from_precompiled_template_without_rust_or_ndk() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-bm01-android-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tpl_dir = root.join("android-tpl");
+        fs::create_dir_all(tpl_dir.join("lib/arm64-v8a")).unwrap();
+        fs::create_dir_all(tpl_dir.join("dotnet/arm64-v8a")).unwrap();
+        fs::write(tpl_dir.join("lib/arm64-v8a/libunbound.so"), b"UNBOUND_SO").unwrap();
+        fs::write(
+            tpl_dir.join("lib/arm64-v8a/libunbound_physx.so"),
+            b"PHYSX_SO",
+        )
+        .unwrap();
+        fs::write(tpl_dir.join("dotnet/arm64-v8a/libcoreclr.so"), b"CORECLR").unwrap();
+        fs::write(tpl_dir.join("dotnet/arm64-v8a/libhostfxr.so"), b"SKIP_ME").unwrap();
+        fs::write(
+            tpl_dir.join("dotnet/arm64-v8a/Unbound.AndroidHost.dll"),
+            b"HOST",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("dotnet/arm64-v8a/UnityEngine.CoreModule.dll"),
+            b"CORE",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("dotnet/arm64-v8a/libSystem.Security.Cryptography.Native.Android.jar"),
+            b"JAR",
+        )
+        .unwrap();
+        fs::write(tpl_dir.join("VERSION"), "6.0.7\n").unwrap();
+        fs::write(
+            tpl_dir.join("manifest.json"),
+            serde_json::to_string(&crate::modules::AndroidPlaybackManifest {
+                platform: "android".into(),
+                version: "6.0.7".into(),
+                format: crate::modules::ANDROID_PLAYBACK_FORMAT.into(),
+                abis: vec!["arm64-v8a".into()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let template = crate::modules::validate_android_template_dir(
+            &tpl_dir,
+            Some("6.0.7"),
+            &[AndroidAbi::Arm64V8a],
+            crate::desktop_templates::TemplateSource::GlobalCache,
+        )
+        .unwrap();
+        let abi_lib_dir = root.join("stage/lib/arm64-v8a");
+        let managed_out = root.join("stage/assets/unbound/managed");
+        let jars_out = root.join("stage/runtime-jars");
+        let (so_bytes, dlls, jars, had_physx) = stage_android_abi_from_template(
+            &template,
+            AndroidAbi::Arm64V8a,
+            &abi_lib_dir,
+            &managed_out,
+            &jars_out,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(so_bytes, b"UNBOUND_SO".len() as u64);
+        assert!(had_physx);
+        assert!(abi_lib_dir.join("libunbound.so").is_file());
+        assert!(abi_lib_dir.join("libunbound_physx.so").is_file());
+        assert!(abi_lib_dir.join("libcoreclr.so").is_file());
+        assert!(!abi_lib_dir.join("libhostfxr.so").exists());
+        assert_eq!(
+            dlls,
+            vec![
+                "managed/Unbound.AndroidHost.dll",
+                "managed/UnityEngine.CoreModule.dll",
+            ]
+        );
+        assert_eq!(jars.len(), 1);
+        assert!(jars[0].is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

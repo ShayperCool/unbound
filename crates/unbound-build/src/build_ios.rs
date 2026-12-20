@@ -53,6 +53,8 @@ pub struct IosBuildArgs {
     /// Skip invoking registered `BuildPlayerWindow` handlers (set automatically during re-entrant
     /// `BuildPipeline.BuildPlayer` execution).
     pub no_build_player_handler: bool,
+    /// Optional explicit iOS PlaybackEngine template directory (`<dir>` or `<dir>/ios`).
+    pub playback_engine_dir: Option<PathBuf>,
 }
 
 /// CLI arguments for `unbound build ios --build-exported-libs <XCODE_DIR>` on macOS.
@@ -62,6 +64,7 @@ pub struct IosExportedLibsArgs {
     pub simulator: bool,
     pub device: bool,
     pub release: Option<bool>,
+    pub playback_engine_dir: Option<PathBuf>,
 }
 
 /// Selected execution mode for `unbound build ios`.
@@ -187,7 +190,8 @@ pub struct IosToolchain {
     pub xcode_version: String,
     pub sdk_path: PathBuf,
     pub pod_bin: Option<PathBuf>,
-    pub cargo_bin: PathBuf,
+    /// Optional Rust `cargo` binary (only required when compiling `unbound-ios` from a local source checkout).
+    pub cargo_bin: Option<PathBuf>,
     pub dotnet_bin: Option<PathBuf>,
 }
 
@@ -223,7 +227,7 @@ impl IosToolchain {
         }
         let sdk_path = PathBuf::from(String::from_utf8_lossy(&sdk_out.stdout).trim());
         let pod_bin = crate::build_ios_assets::find_pod_executable();
-        let cargo_bin = find_cargo()?;
+        let cargo_bin = find_cargo().ok();
         let dotnet_bin = find_dotnet();
 
         Ok(Self {
@@ -4976,17 +4980,41 @@ pub(crate) fn generate_ios_xcode_project(
     fs::create_dir_all(&libs_dir)?;
     let (lib_size, has_managed_aot, has_physx) = match toolchain.as_ref() {
         Some(tc) => {
-            let staticlib = build_unbound_ios_staticlib(tc, sdk, args.release)?;
-            let dest_lib = libs_dir.join("libunbound_ios.a");
-            fs::copy(&staticlib, &dest_lib).with_context(|| {
-                format!("copying {} to {}", staticlib.display(), dest_lib.display())
-            })?;
-            let lib_size = fs::metadata(&dest_lib)?.len();
-            println!(
-                "Built libunbound_ios.a ({}, {:.2} MiB)",
-                sdk.rust_target(),
-                lib_size as f64 / (1024.0 * 1024.0)
-            );
+            let resolve_opts = crate::modules::MobileResolveOptions {
+                override_dir: args.playback_engine_dir.clone(),
+                ..Default::default()
+            };
+            let ios_template = crate::modules::resolve_ios_playback_engine(&resolve_opts, sdk)?;
+
+            let (lib_size, tpl_had_physx) = if let Some(ref template) = ios_template {
+                println!(
+                    "Using precompiled iOS PlaybackEngine ({}, source={:?}, path={})",
+                    template.version,
+                    template.source,
+                    template.root.display()
+                );
+                let (bytes, had_physx) =
+                    stage_ios_native_libs_from_template(template, sdk, &libs_dir)?;
+                println!(
+                    "Staged precompiled libunbound_ios.a ({}, {:.2} MiB)",
+                    sdk.xcode_sdk_name(),
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+                (bytes, had_physx)
+            } else {
+                let staticlib = build_unbound_ios_staticlib(tc, sdk, args.release)?;
+                let dest_lib = libs_dir.join("libunbound_ios.a");
+                fs::copy(&staticlib, &dest_lib).with_context(|| {
+                    format!("copying {} to {}", staticlib.display(), dest_lib.display())
+                })?;
+                let bytes = fs::metadata(&dest_lib)?.len();
+                println!(
+                    "Built libunbound_ios.a ({}, {:.2} MiB)",
+                    sdk.rust_target(),
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+                (bytes, false)
+            };
 
             let has_managed_aot = if args.skip_scripts {
                 false
@@ -4998,6 +5026,7 @@ pub(crate) fn generate_ios_xcode_project(
                     &out_dir,
                     &libs_dir,
                     &compiled_managed,
+                    ios_template.as_ref(),
                 )?;
                 println!(
                     "Built NativeAOT managed runtime ({}, libunbound_managed.a={:.2} MiB, bootstrap={:.1} KiB)",
@@ -5008,9 +5037,13 @@ pub(crate) fn generate_ios_xcode_project(
                 true
             };
             let has_physx = if has_managed_aot {
-                let repo_root = find_unbound_repo_root()?;
-                stage_ios_physx(&repo_root, tc, sdk, &deployment_target, &libs_dir)?;
-                true
+                if tpl_had_physx {
+                    true
+                } else {
+                    let repo_root = find_unbound_repo_root()?;
+                    stage_ios_physx(&repo_root, tc, sdk, &deployment_target, &libs_dir)?;
+                    true
+                }
             } else {
                 false
             };
@@ -5765,16 +5798,40 @@ pub fn build_exported_ios_libs(args: &IosExportedLibsArgs) -> Result<()> {
     let libs_dir = xcode_dir.join("Libraries");
     fs::create_dir_all(&libs_dir)?;
 
-    let staticlib = build_unbound_ios_staticlib(&toolchain, sdk, release)?;
-    let dest_lib = libs_dir.join("libunbound_ios.a");
-    fs::copy(&staticlib, &dest_lib)
-        .with_context(|| format!("copying {} to {}", staticlib.display(), dest_lib.display()))?;
-    let lib_size = fs::metadata(&dest_lib)?.len();
-    println!(
-        "Built libunbound_ios.a ({}, {:.2} MiB)",
-        sdk.rust_target(),
-        lib_size as f64 / (1024.0 * 1024.0)
-    );
+    let resolve_opts = crate::modules::MobileResolveOptions {
+        override_dir: args.playback_engine_dir.clone(),
+        ..Default::default()
+    };
+    let ios_template = crate::modules::resolve_ios_playback_engine(&resolve_opts, sdk)?;
+
+    let tpl_had_physx = if let Some(ref template) = ios_template {
+        println!(
+            "Using precompiled iOS PlaybackEngine ({}, source={:?}, path={})",
+            template.version,
+            template.source,
+            template.root.display()
+        );
+        let (lib_size, had_physx) = stage_ios_native_libs_from_template(template, sdk, &libs_dir)?;
+        println!(
+            "Staged precompiled libunbound_ios.a ({}, {:.2} MiB)",
+            sdk.xcode_sdk_name(),
+            lib_size as f64 / (1024.0 * 1024.0)
+        );
+        had_physx
+    } else {
+        let staticlib = build_unbound_ios_staticlib(&toolchain, sdk, release)?;
+        let dest_lib = libs_dir.join("libunbound_ios.a");
+        fs::copy(&staticlib, &dest_lib).with_context(|| {
+            format!("copying {} to {}", staticlib.display(), dest_lib.display())
+        })?;
+        let lib_size = fs::metadata(&dest_lib)?.len();
+        println!(
+            "Built libunbound_ios.a ({}, {:.2} MiB)",
+            sdk.rust_target(),
+            lib_size as f64 / (1024.0 * 1024.0)
+        );
+        false
+    };
 
     if manifest.has_managed_aot {
         let props_path = xcode_dir.join("UnboundManaged/ios_game.props");
@@ -5784,8 +5841,14 @@ pub fn build_exported_ios_libs(args: &IosExportedLibsArgs) -> Result<()> {
                 props_path.display()
             );
         }
-        let managed_aot =
-            publish_unbound_ios_host_from_props(&toolchain, sdk, release, &props_path, &libs_dir)?;
+        let managed_aot = publish_unbound_ios_host_from_props(
+            &toolchain,
+            sdk,
+            release,
+            &props_path,
+            &libs_dir,
+            ios_template.as_ref(),
+        )?;
         println!(
             "Built NativeAOT managed runtime ({}, libunbound_managed.a={:.2} MiB, bootstrap={:.1} KiB)",
             sdk.dotnet_rid(),
@@ -5803,7 +5866,7 @@ pub fn build_exported_ios_libs(args: &IosExportedLibsArgs) -> Result<()> {
         }
     }
 
-    if manifest.has_physx {
+    if manifest.has_physx && !tpl_had_physx {
         let repo_root = find_unbound_repo_root()?;
         stage_ios_physx(
             &repo_root,
@@ -5954,18 +6017,61 @@ where
     }
 }
 
+/// Stages precompiled `libunbound_ios.a` (and optional `libunbound_physx.a`) from an iOS
+/// PlaybackEngine template into `libs_dir` without invoking Rust or C++ compilers.
+pub(crate) fn stage_ios_native_libs_from_template(
+    template: &crate::modules::IosPlaybackTemplate,
+    sdk: IosSdk,
+    libs_dir: &Path,
+) -> Result<(u64, bool)> {
+    let src_ios = template.libunbound_ios_a(sdk);
+    if !src_ios.is_file() {
+        bail!(
+            "iOS PlaybackEngine template {} is missing {}",
+            template.root.display(),
+            src_ios.display()
+        );
+    }
+    fs::create_dir_all(libs_dir)?;
+    let dest_ios = libs_dir.join("libunbound_ios.a");
+    fs::copy(&src_ios, &dest_ios)
+        .with_context(|| format!("copying {} to {}", src_ios.display(), dest_ios.display()))?;
+    let ios_bytes = fs::metadata(&dest_ios)?.len();
+
+    let mut had_physx = false;
+    if let Some(src_physx) = template.libunbound_physx_a(sdk) {
+        let dest_physx = libs_dir.join("libunbound_physx.a");
+        fs::copy(&src_physx, &dest_physx).with_context(|| {
+            format!(
+                "copying {} to {}",
+                src_physx.display(),
+                dest_physx.display()
+            )
+        })?;
+        had_physx = true;
+    }
+
+    Ok((ios_bytes, had_physx))
+}
+
 fn build_unbound_ios_staticlib(
     toolchain: &IosToolchain,
     sdk: IosSdk,
     release: bool,
 ) -> Result<PathBuf> {
+    let cargo_bin = toolchain.cargo_bin.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Rust `cargo` is required to compile libunbound_ios.a from source, but was not found. \
+             Install the precompiled iOS PlaybackEngine (`unbound modules install ios`) or install Rust."
+        )
+    })?;
     let repo_root = find_unbound_repo_root()?;
     let target = sdk.rust_target();
     let profile = if release { "ios-release" } else { "dev" };
     let profile_dir = if release { "ios-release" } else { "debug" };
 
     println!("Cross-compiling crates/unbound-ios for {target} (profile={profile})...");
-    let mut cmd = Command::new(&toolchain.cargo_bin);
+    let mut cmd = Command::new(cargo_bin);
     cmd.current_dir(&repo_root)
         .arg("build")
         .arg("--manifest-path")
@@ -7422,11 +7528,11 @@ fn write_export_build_scripts_and_readme(
          Xcode's **Prepare Unbound iOS Native Libraries** build phase runs `Scripts/build_unbound_ios_libs.sh` automatically before compiling & linking. It ensures `{req_libs}` exist for the active SDK (`iphoneos` or `iphonesimulator`) and configuration (`Debug` or `Release`) using whichever option is available on your Mac:\n\n\
          1. **Already populated `Libraries/`** — skips immediately if the required `.a` archives are already present.\n\
          2. **Prebuilt SDK directory** — set `UNBOUND_IOS_LIBS_DIR=/path/to/libs` (either `<dir>/<sdk>/` or `<dir>/`).\n\
-         3. **Installed `unbound` CLI** — ensures `unbound` is on `PATH` (or sets `UNBOUND_BIN=/path/to/unbound`) and invokes:\n\
+         3. **Installed `unbound` CLI + iOS PlaybackEngine module** — install the module once (`unbound modules install ios`) and ensure `unbound` is on `PATH` (or set `UNBOUND_BIN=/path/to/unbound`); Xcode invokes:\n\
             ```sh\n\
             unbound build ios --build-exported-libs . --device --release\n\
             ```\n\
-         4. **Unbound source checkout** — set `UNBOUND_REPO_ROOT=/path/to/unbound` to build via `cargo run`.\n",
+         4. **Unbound source checkout (dev fallback)** — set `UNBOUND_REPO_ROOT=/path/to/unbound` to build via `cargo run`.\n",
         manifest.product_name,
         manifest.export_host_os,
         manifest.sdk,
@@ -7524,7 +7630,7 @@ if [ -n "${UNBOUND_IOS_LIBS_DIR:-}" ]; then
 fi
 
 if [ -n "${HOME:-}" ]; then
-  export PATH="${HOME}/.cargo/bin:${HOME}/.dotnet:/opt/homebrew/bin:/usr/local/bin:/usr/local/share/dotnet:${PATH:-/usr/bin:/bin}"
+  export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.dotnet:/opt/homebrew/bin:/usr/local/bin:/usr/local/share/dotnet:${PATH:-/usr/bin:/bin}"
 else
   export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/local/share/dotnet:${PATH:-/usr/bin:/bin}"
 fi
@@ -7544,6 +7650,9 @@ if [ -z "$UNBOUND_CMD" ] && command -v unbound >/dev/null 2>&1; then
 fi
 if [ -n "$UNBOUND_CMD" ] && [ -x "$UNBOUND_CMD" ]; then
   echo "Building Unbound iOS native libraries ($SDK, $CONFIG) via $UNBOUND_CMD..."
+  if [ -n "${UNBOUND_PLAYBACK_ENGINE:-}" ]; then
+    exec "$UNBOUND_CMD" build ios --build-exported-libs "$XCODE_DIR" "$SDK_FLAG" "$CONFIG_FLAG" --playback-engine "$UNBOUND_PLAYBACK_ENGINE"
+  fi
   exec "$UNBOUND_CMD" build ios --build-exported-libs "$XCODE_DIR" "$SDK_FLAG" "$CONFIG_FLAG"
 fi
 
@@ -7558,23 +7667,25 @@ fi
 echo "error: Missing required Unbound iOS static libraries in $LIBS_DIR ($REQUIRED_LIBS)." >&2
 echo "note: This Xcode project was exported without macOS-compiled iOS static libraries." >&2
 echo "note: On macOS, either:" >&2
-echo "note:   1) Install 'unbound' on PATH (or set UNBOUND_BIN=/path/to/unbound or UNBOUND_REPO_ROOT=/path/to/unbound-repo) and rebuild, OR" >&2
+echo "note:   1) Install Unbound + the iOS PlaybackEngine module (`unbound modules install ios`), ensure 'unbound' is on PATH (or set UNBOUND_BIN=/path/to/unbound), and rebuild, OR" >&2
 echo "note:   2) Run: unbound build ios --build-exported-libs \"$XCODE_DIR\" $SDK_FLAG $CONFIG_FLAG" >&2
 echo "note:   3) Place prebuilt static libraries ($REQUIRED_LIBS) into \"$LIBS_DIR\" (or set UNBOUND_IOS_LIBS_DIR)." >&2
 exit 1
 "#;
 
-fn publish_unbound_ios_host_from_props(
-    toolchain: &IosToolchain,
-    sdk: IosSdk,
-    release: bool,
-    props_path: &Path,
-    libs_dir: &Path,
-) -> Result<IosManagedAotArtifacts> {
-    let dotnet = toolchain
-        .dotnet_bin
-        .as_ref()
-        .context("dotnet SDK 10 is required to build the iOS NativeAOT managed runtime")?;
+fn resolve_ios_host_csproj(
+    ios_template: Option<&crate::modules::IosPlaybackTemplate>,
+) -> Result<(PathBuf, PathBuf)> {
+    if let Some(template) = ios_template {
+        let host_csproj = template.ios_host_csproj();
+        if !host_csproj.is_file() {
+            bail!(
+                "iOS PlaybackEngine template is missing {}",
+                host_csproj.display()
+            );
+        }
+        return Ok((template.managed_dir.clone(), host_csproj));
+    }
     let repo_root = find_unbound_repo_root()?;
     let host_csproj = repo_root.join("managed/Unbound.IosHost/Unbound.IosHost.csproj");
     if !host_csproj.is_file() {
@@ -7583,19 +7694,53 @@ fn publish_unbound_ios_host_from_props(
             host_csproj.display()
         );
     }
+    Ok((repo_root, host_csproj))
+}
+
+fn publish_unbound_ios_host_from_props(
+    toolchain: &IosToolchain,
+    sdk: IosSdk,
+    release: bool,
+    props_path: &Path,
+    libs_dir: &Path,
+    ios_template: Option<&crate::modules::IosPlaybackTemplate>,
+) -> Result<IosManagedAotArtifacts> {
+    let dotnet = toolchain
+        .dotnet_bin
+        .as_ref()
+        .context("dotnet SDK 10 is required to build the iOS NativeAOT managed runtime")?;
+    let (work_cwd, host_csproj) = resolve_ios_host_csproj(ios_template)?;
 
     fs::create_dir_all(libs_dir)?;
     let config = if release { "Release" } else { "Debug" };
     let rid = sdk.dotnet_rid();
 
+    // Keep intermediate obj/bin inside a writable build directory next to props_path so
+    // precompiled iOS PlaybackEngine template directories remain completely read-only.
+    let host_build_dir = props_path
+        .parent()
+        .unwrap_or(libs_dir)
+        .join("ios-host-build");
+    let obj_dir = host_build_dir.join("obj");
+    let bin_dir = host_build_dir.join("bin");
+    fs::create_dir_all(&obj_dir)?;
+    fs::create_dir_all(&bin_dir)?;
+
     let run_publish = |disable_scanner: bool| -> Result<std::process::Output> {
         let mut cmd = Command::new(dotnet);
-        cmd.current_dir(&repo_root)
+        cmd.current_dir(&work_cwd)
             .arg("publish")
             .arg(&host_csproj)
             .args(["-r", rid, "-c", config, "-v", "minimal"])
             .arg(format!("-p:UnboundIosPropsFile={}", props_path.display()))
             .arg(format!("-p:UnboundIosLibsOutputDir={}", libs_dir.display()));
+        if ios_template.is_some() {
+            cmd.arg(format!(
+                "-p:UnboundIosIntermediateDir={}",
+                obj_dir.display()
+            ))
+            .arg(format!("-p:UnboundIosOutputDir={}", bin_dir.display()));
+        }
         clear_xcode_phase_env(&mut cmd);
         if disable_scanner {
             cmd.arg("-p:UnboundIosDisableScanner=true");
@@ -7666,6 +7811,7 @@ fn build_managed_ios_aot(
     out_dir: &Path,
     libs_dir: &Path,
     compiled: &IosCompiledManaged,
+    ios_template: Option<&crate::modules::IosPlaybackTemplate>,
 ) -> Result<IosManagedAotArtifacts> {
     let aot_work_dir = out_dir.join("ManagedAot");
     fs::create_dir_all(&aot_work_dir)?;
@@ -7751,7 +7897,14 @@ fn build_managed_ios_aot(
         rooted_type_count
     );
 
-    publish_unbound_ios_host_from_props(toolchain, sdk, release, &props_path, libs_dir)
+    publish_unbound_ios_host_from_props(
+        toolchain,
+        sdk,
+        release,
+        &props_path,
+        libs_dir,
+        ios_template,
+    )
 }
 
 /// Re-anchors 32-bit `ARM64_RELOC_SUBTRACTOR` relocations inside a 64-bit Mach-O relocatable
@@ -9660,7 +9813,7 @@ fn resolve_xcode_tool(sdk: IosSdk, tool: &str) -> Result<PathBuf> {
 /// Cross-compiles and content-hash caches static `libunbound_physx.a` (PhysX 4.1, NvCloth 1.1,
 /// libtess2, Mbed TLS 3.6 + flat C shims) for `aarch64-apple-ios` or `aarch64-apple-ios-sim`,
 /// then copies it into `Libraries/libunbound_physx.a`.
-fn stage_ios_physx(
+pub fn stage_ios_physx(
     workspace_root: &Path,
     toolchain: &IosToolchain,
     sdk: IosSdk,
@@ -12399,6 +12552,7 @@ PluginImporter:
             scenes: Vec::new(),
             extra_scripting_defines: Vec::new(),
             no_build_player_handler: false,
+            playback_engine_dir: None,
         };
 
         // Full compile fails loudly on Linux and Windows with actionable export instructions.
@@ -15189,5 +15343,87 @@ public class Bootstrap
         let xml = build_game_trim_roots_xml(&compiled).expect("non-empty trim xml");
         assert!(xml.contains("<type fullname=\"Game.PlayerService\" preserve=\"all\" />"));
         assert!(xml.contains("<type fullname=\"Game.B.ConfigModel\" preserve=\"all\" />"));
+    }
+
+    #[test]
+    fn stage_ios_native_libs_and_host_csproj_from_precompiled_template_without_rust() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-bm01-ios-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tpl_dir = root.join("ios-tpl");
+        fs::create_dir_all(tpl_dir.join("device")).unwrap();
+        fs::create_dir_all(tpl_dir.join("simulator")).unwrap();
+        fs::create_dir_all(tpl_dir.join("managed/Unbound.IosHost")).unwrap();
+        fs::write(tpl_dir.join("device/libunbound_ios.a"), b"DEV_IOS_LIB").unwrap();
+        fs::write(tpl_dir.join("device/libunbound_physx.a"), b"DEV_PHYSX_LIB").unwrap();
+        fs::write(tpl_dir.join("simulator/libunbound_ios.a"), b"SIM_IOS_LIB").unwrap();
+        fs::write(
+            tpl_dir.join("managed/Unbound.IosHost/Unbound.IosHost.csproj"),
+            b"<Project />",
+        )
+        .unwrap();
+        fs::write(tpl_dir.join("managed/UnityEngine.CoreModule.dll"), b"CORE").unwrap();
+        fs::write(tpl_dir.join("managed/TrimRoots.xml"), b"<linker />").unwrap();
+        fs::write(
+            tpl_dir.join("managed/BinaryFormatterRd.xml"),
+            b"<Directives />",
+        )
+        .unwrap();
+        fs::write(tpl_dir.join("VERSION"), "6.0.7\n").unwrap();
+        fs::write(
+            tpl_dir.join("manifest.json"),
+            serde_json::to_string(&crate::modules::IosPlaybackManifest {
+                platform: "ios".into(),
+                version: "6.0.7".into(),
+                format: crate::modules::IOS_PLAYBACK_FORMAT.into(),
+                sdks: vec!["iphoneos".into(), "iphonesimulator".into()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let template = crate::modules::validate_ios_template_dir(
+            &tpl_dir,
+            Some("6.0.7"),
+            Some(IosSdk::Device),
+            crate::desktop_templates::TemplateSource::GlobalCache,
+        )
+        .unwrap();
+
+        // Device stages both libunbound_ios.a and libunbound_physx.a.
+        let dev_libs = root.join("out-dev/Libraries");
+        let (dev_bytes, dev_physx) =
+            stage_ios_native_libs_from_template(&template, IosSdk::Device, &dev_libs).unwrap();
+        assert_eq!(dev_bytes, b"DEV_IOS_LIB".len() as u64);
+        assert!(dev_physx);
+        assert_eq!(
+            fs::read(dev_libs.join("libunbound_ios.a")).unwrap(),
+            b"DEV_IOS_LIB"
+        );
+        assert_eq!(
+            fs::read(dev_libs.join("libunbound_physx.a")).unwrap(),
+            b"DEV_PHYSX_LIB"
+        );
+
+        // Simulator stages simulator libunbound_ios.a and reports had_physx=false when omitted.
+        let sim_libs = root.join("out-sim/Libraries");
+        let (sim_bytes, sim_physx) =
+            stage_ios_native_libs_from_template(&template, IosSdk::Simulator, &sim_libs).unwrap();
+        assert_eq!(sim_bytes, b"SIM_IOS_LIB".len() as u64);
+        assert!(!sim_physx);
+        assert_eq!(
+            fs::read(sim_libs.join("libunbound_ios.a")).unwrap(),
+            b"SIM_IOS_LIB"
+        );
+
+        // NativeAOT host csproj resolves to the template's managed/ directory without any repo checkout.
+        let (cwd, csproj) = resolve_ios_host_csproj(Some(&template)).unwrap();
+        assert_eq!(cwd, tpl_dir.join("managed"));
+        assert_eq!(
+            csproj,
+            tpl_dir.join("managed/Unbound.IosHost/Unbound.IosHost.csproj")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

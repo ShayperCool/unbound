@@ -4747,8 +4747,8 @@ PluginImporter:
         fs::create_dir_all(&stage_res).unwrap();
         let toolchain = AndroidToolchain {
             sdk_root: dir.clone(),
-            ndk_root: PathBuf::new(),
-            ndk_llvm_bin: PathBuf::new(),
+            ndk_root: None,
+            ndk_llvm_bin: None,
             build_tools: PathBuf::new(),
             aapt2: PathBuf::new(),
             d8: PathBuf::new(),
@@ -5050,8 +5050,8 @@ dependencies {
         fs::create_dir_all(&stage_assets).unwrap();
         let toolchain = AndroidToolchain {
             sdk_root: dir.join("sdk"),
-            ndk_root: PathBuf::new(),
-            ndk_llvm_bin: PathBuf::new(),
+            ndk_root: None,
+            ndk_llvm_bin: None,
             build_tools: PathBuf::new(),
             aapt2: PathBuf::new(),
             d8: PathBuf::new(),
@@ -5198,8 +5198,8 @@ dependencies {
 
         let toolchain = AndroidToolchain {
             sdk_root: dir.join("sdk"),
-            ndk_root: PathBuf::new(),
-            ndk_llvm_bin: PathBuf::new(),
+            ndk_root: None,
+            ndk_llvm_bin: None,
             build_tools: PathBuf::new(),
             aapt2: PathBuf::new(),
             d8: PathBuf::new(),
@@ -5468,8 +5468,8 @@ android {
 
         let toolchain = AndroidToolchain {
             sdk_root: dir.join("sdk"),
-            ndk_root: PathBuf::new(),
-            ndk_llvm_bin: PathBuf::new(),
+            ndk_root: None,
+            ndk_llvm_bin: None,
             build_tools: PathBuf::new(),
             aapt2: PathBuf::new(),
             d8: PathBuf::new(),
@@ -5583,8 +5583,8 @@ android {
 
         let toolchain = AndroidToolchain {
             sdk_root: dir.join("sdk"),
-            ndk_root: PathBuf::new(),
-            ndk_llvm_bin: PathBuf::new(),
+            ndk_root: None,
+            ndk_llvm_bin: None,
             build_tools: PathBuf::new(),
             aapt2: PathBuf::new(),
             d8: PathBuf::new(),

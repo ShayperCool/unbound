@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Standalone mobile player builders (Android APK/AAB and iOS Xcode/IPA) with unified asset discovery and packing"
 
+[[bin]]
+name = "build-mobile-physx"
+path = "src/bin/build_mobile_physx.rs"
+
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
