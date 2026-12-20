@@ -666,7 +666,7 @@ impl Hub {
             && !running
         {
             if missing {
-                self.form(false);
+                self.locate(p);
             } else if installed {
                 self.open(path);
             } else if let Some(release) = release {

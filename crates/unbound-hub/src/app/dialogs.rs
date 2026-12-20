@@ -39,10 +39,68 @@ fn scroll(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
         .show(ui, body);
 }
 
+fn update_library(
+    store: &mut ProjectsStore,
+    settings: &mut Settings,
+    path: &Path,
+    relocate: Option<&Path>,
+    version: Option<String>,
+    chosen: bool,
+) -> anyhow::Result<()> {
+    let mut incoming = launcher::inspect_unity_project(path).map_err(anyhow::Error::msg)?;
+    if let Some(old) = relocate
+        && old != path
+    {
+        anyhow::ensure!(
+            !store.projects.iter().any(|p| p.path == path),
+            "This project is already in the list."
+        );
+        let row = store
+            .projects
+            .iter_mut()
+            .find(|p| p.path == old)
+            .ok_or_else(|| anyhow::anyhow!("The original entry was removed."))?;
+        incoming.last_opened_unix = row.last_opened_unix;
+        incoming.pinned = row.pinned;
+        *row = incoming;
+        let mut preferences = settings.projects.remove(old).unwrap_or_default();
+        preferences.approval = None;
+        settings.projects.insert(path.to_path_buf(), preferences);
+    } else if let Some(row) = store.projects.iter_mut().find(|p| p.path == path) {
+        incoming.last_opened_unix = row.last_opened_unix;
+        incoming.pinned = row.pinned;
+        *row = incoming;
+    } else {
+        incoming.last_opened_unix = 0;
+        store.projects.push(incoming);
+    }
+    let pref = settings.project(path);
+    if (chosen || pref.version.is_none())
+        && let Some(version) = version
+    {
+        pref.set_engine(version);
+    }
+    Ok(())
+}
+
 impl Hub {
+    pub(super) fn locate(&mut self, project: &ProjectEntry) {
+        self.form(false);
+        if let Some(Dialog::Form(f)) = &mut self.dialog {
+            f.relocate = Some(project.path.clone());
+            f.version = self
+                .prefs
+                .preferences(&project.path)
+                .version
+                .or_else(|| f.version.clone());
+        }
+    }
+
     pub(super) fn form(&mut self, create: bool) {
         self.dialog = Some(Dialog::Form(Form {
             create,
+            relocate: None,
+            chosen: false,
             name: String::new(),
             folder: String::new(),
             version: self.default_version(),
@@ -66,22 +124,28 @@ impl Hub {
             path = launcher::scaffold_project(&path, &f.name, f.unity.trim(), f.template)?;
         }
         let path = launcher::canonical_clean(&path);
-        let mut project = launcher::inspect_unity_project(&path).map_err(anyhow::Error::msg)?;
         let mut next = self.store.clone();
-        if let Some(existing) = next.projects.iter_mut().find(|p| p.path == path) {
-            project.last_opened_unix = existing.last_opened_unix;
-            project.pinned = existing.pinned;
-            *existing = project;
+        let mut prefs = self.prefs.clone();
+        update_library(
+            &mut next,
+            &mut prefs,
+            &path,
+            f.relocate.as_deref(),
+            f.version.clone().or_else(|| self.default_version()),
+            f.chosen,
+        )?;
+        if prefs.alphabetical {
+            next.sort_by_name();
         } else {
-            project.last_opened_unix = 0;
-            next.projects.push(project);
-            if let Some(v) = f.version.clone().or_else(|| self.default_version()) {
-                self.prefs.project(&path).set_engine(v);
-            }
+            next.sort_by_recent();
         }
         next.save_default()?;
         self.store = next;
+        self.prefs = prefs;
         self.save();
+        if let Some(previous) = &f.relocate {
+            self.failures.remove(previous);
+        }
         self.refresh_paths();
         self.selected = Some(path.clone());
         self.search.clear();
@@ -165,8 +229,13 @@ impl Hub {
                         self.pick(Picker::Project);
                     }
                 });
-                if f.version.is_none() {
-                    f.version = self.default_version();
+                if !f.chosen && f.relocate.is_none() {
+                    let input = launcher::sanitize_user_path(&f.folder);
+                    f.version = self
+                        .prefs
+                        .preferences(&input)
+                        .version
+                        .or_else(|| self.default_version());
                 }
                 if self.engines.iter().any(|e| e.protocol == 1) {
                     let label = f
@@ -182,6 +251,7 @@ impl Hub {
                                 &format!("Unbound {}", engine.version),
                             ) {
                                 f.version = Some(engine.version.clone());
+                                f.chosen = true;
                             }
                         }
                     });
@@ -202,6 +272,7 @@ impl Hub {
         footer(ui, |ui| {
             ui.add_enabled_ui(valid, |ui| {
                 if !f.create
+                    && f.relocate.is_none()
                     && f.version.is_some()
                     && t.action(ui, "Add & open", Some(Icon::Play), Kind::Primary)
                 {
@@ -209,9 +280,15 @@ impl Hub {
                 }
                 if t.action(
                     ui,
-                    if f.create { "Create project" } else { "Add" },
+                    if f.create {
+                        "Create project"
+                    } else if f.relocate.is_some() {
+                        "Update location"
+                    } else {
+                        "Add"
+                    },
                     Some(Icon::Plus),
-                    if f.create || f.version.is_none() {
+                    if f.create || f.relocate.is_some() || f.version.is_none() {
                         Kind::Primary
                     } else {
                         Kind::Secondary
@@ -383,7 +460,9 @@ impl Hub {
                 }
             }
             Dialog::Form(f) => {
-                if f.create {
+                if f.relocate.is_some() {
+                    "Locate project"
+                } else if f.create {
                     "New project"
                 } else {
                     "Add project"
@@ -688,6 +767,50 @@ mod tests {
                 Path::new("Assets").join("Bad.cs").display()
             )
         );
+    }
+
+    #[test]
+    fn readding_and_relocating_preserve_favorite_and_honor_engine_choice_without_moving_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Old");
+        let new = dir.path().join("New");
+        std::fs::create_dir_all(old.join("Assets")).unwrap();
+        std::fs::create_dir_all(old.join("ProjectSettings")).unwrap();
+        let mut store = ProjectsStore::default();
+        let mut config = Settings::default();
+        let mut add = |path: &Path, version: &str, chosen| {
+            update_library(
+                &mut store,
+                &mut config,
+                path,
+                None,
+                Some(version.into()),
+                chosen,
+            )
+            .unwrap()
+        };
+        add(&old, "1.0.0", false);
+        add(&old, "2.0.0", true);
+        add(&old, "1.0.0", false);
+        assert_eq!(config.preferences(&old).version.as_deref(), Some("2.0.0"));
+        store.projects[0].pinned = true;
+        config.project(&old).approval = Some("approved".into());
+        std::fs::rename(&old, &new).unwrap();
+        update_library(
+            &mut store,
+            &mut config,
+            &new,
+            Some(&old),
+            Some("1.0.0".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(store.projects.len(), 1);
+        assert_eq!(store.projects[0].path, new);
+        assert!(store.projects[0].pinned);
+        assert!(!config.projects.contains_key(&old));
+        assert_eq!(config.preferences(&new).version.as_deref(), Some("2.0.0"));
+        assert!(config.preferences(&new).approval.is_none());
     }
 
     fn measure(hub: &mut Hub, ctx: &egui::Context, size: Vec2) -> Rect {

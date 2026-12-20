@@ -81,6 +81,8 @@ struct History {
 
 struct Form {
     create: bool,
+    relocate: Option<PathBuf>,
+    chosen: bool,
     name: String,
     folder: String,
     version: Option<String>,

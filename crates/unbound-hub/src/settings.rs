@@ -30,7 +30,7 @@ impl ProjectSettings {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub projects: BTreeMap<PathBuf, ProjectSettings>,
