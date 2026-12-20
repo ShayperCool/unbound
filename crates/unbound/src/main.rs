@@ -4,6 +4,7 @@ mod doctor;
 mod edit_session;
 mod editor_launch;
 mod hub;
+mod report;
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -498,6 +499,50 @@ enum Command {
         #[arg(long)]
         check_unbound_ready: bool,
     },
+    /// Generate a single, privacy-redacted diagnostic report ready to paste into a GitHub issue.
+    Report {
+        #[command(flatten)]
+        project: ProjectArgs,
+        /// Generate a fast package-readiness report for Package Request issues (`com.unity.*` vs
+        /// `com.unbound.*`), skipping compilation, scene scans, and headless launch.
+        #[arg(long)]
+        packages_only: bool,
+        /// Scene to launch during the headless smoke test (`Assets/...`); defaults to the first
+        /// enabled build scene.
+        #[arg(long)]
+        scene: Option<String>,
+        /// Number of frames to run during the headless smoke test.
+        #[arg(long, default_value_t = 5)]
+        frames: u32,
+        /// Timeout in seconds for the headless smoke test subprocess.
+        #[arg(long, default_value_t = 45)]
+        timeout: u64,
+        /// Skip script compilation check (also skips API gaps and headless smoke test).
+        #[arg(long)]
+        no_compile: bool,
+        /// Skip the missing/stubbed Unity API gap scan.
+        #[arg(long)]
+        no_api_gaps: bool,
+        /// Skip the doctor serialized-class / unsupported-content summary.
+        #[arg(long)]
+        no_doctor: bool,
+        /// Skip the headless launch smoke test.
+        #[arg(long)]
+        no_run: bool,
+        /// Keep full local paths instead of redacting the home directory and project root.
+        #[arg(long)]
+        no_redact: bool,
+        /// Do not truncate grouped compile errors, API gaps, doctor lists, packages, or smoke
+        /// test output (also enabled automatically when writing to a file with `-o`).
+        #[arg(long)]
+        full: bool,
+        /// Write the full, untruncated report to this file instead of printing it to stdout.
+        #[arg(long, short = 'o', value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Emit the structured report as JSON instead of the pasteable text block.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the objects of a binary serialized file the Editor wrote with its type trees (a
     /// bake's LightingData.asset, a NavMesh.asset) as JSON: per object its class ID, file ID,
     /// class name and fields, references with the GUIDs of the files they name.
@@ -860,6 +905,7 @@ where
         "shaders",
         "test",
         "doctor",
+        "report",
         "dump",
         "api-gaps",
         "api-check",
@@ -1303,6 +1349,35 @@ fn main() -> anyhow::Result<()> {
             json,
             check_unbound_ready,
         } => doctor::doctor(&project, all, json, check_unbound_ready),
+        Command::Report {
+            project,
+            packages_only,
+            scene,
+            frames,
+            timeout,
+            no_compile,
+            no_api_gaps,
+            no_doctor,
+            no_run,
+            no_redact,
+            full,
+            output,
+            json,
+        } => report::report(report::ReportArgs {
+            project,
+            packages: packages_only,
+            scene,
+            frames,
+            timeout_secs: timeout,
+            no_compile,
+            no_api_gaps,
+            no_doctor,
+            no_run,
+            no_redact,
+            full,
+            output,
+            json,
+        }),
         Command::ApiGaps { project, top, json } => commands::api_gaps(&project, top, json),
         Command::Dump { file } => commands::dump(&file),
         Command::Test {
@@ -2735,6 +2810,65 @@ mod cli_tests {
                 assert_eq!(playback_engine, Some(PathBuf::from("/opt/playback-mac")));
             }
             _ => panic!("expected Command::Build with --target macos"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_report_command_defaults_and_packages_mode() {
+        let default_cli =
+            Cli::try_parse_from(normalize_cli_args(["unbound", "report", "-p", "/proj"])).unwrap();
+        match default_cli.command {
+            Some(Command::Report {
+                project,
+                packages_only,
+                frames,
+                timeout,
+                no_run,
+                no_redact,
+                full,
+                json,
+                ..
+            }) => {
+                assert_eq!(project.project, PathBuf::from("/proj"));
+                assert!(!packages_only);
+                assert_eq!(frames, 5);
+                assert_eq!(timeout, 45);
+                assert!(!no_run);
+                assert!(!no_redact);
+                assert!(!full);
+                assert!(!json);
+            }
+            _ => panic!("expected Command::Report"),
+        }
+
+        let pkg_cli = Cli::try_parse_from(normalize_cli_args([
+            "unbound",
+            "--packages",
+            "/cache/pkgs",
+            "--package-provider=hybrid",
+            "report",
+            "--packages-only",
+            "--full",
+            "-p",
+            "/proj",
+            "-o",
+            "/tmp/out.txt",
+        ]))
+        .unwrap();
+        assert_eq!(pkg_cli.packages, vec![PathBuf::from("/cache/pkgs")]);
+        assert_eq!(pkg_cli.package_provider.as_deref(), Some("hybrid"));
+        match pkg_cli.command {
+            Some(Command::Report {
+                packages_only,
+                full,
+                output,
+                ..
+            }) => {
+                assert!(packages_only);
+                assert!(full);
+                assert_eq!(output, Some(PathBuf::from("/tmp/out.txt")));
+            }
+            _ => panic!("expected Command::Report --packages-only"),
         }
     }
 }

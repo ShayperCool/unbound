@@ -1,0 +1,106 @@
+name: Package request (com.unity.* → com.unbound.*)
+description: Request a clean-room com.unbound.* replacement (or version/feature update) for a Unity UPM package.
+title: "[Package]: com.unity."
+labels: ["package-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Unbound supports clean-room **`com.unbound.*`** replacements for Unity UPM packages (`com.unity.*`) so projects can run and ship standalone builds under `--package-provider=unbound` without modifying `Packages/manifest.json`.
+
+        Run this fast diagnostic command against your project (it skips compilation and launch, and automatically redacts local paths):
+
+        ```sh
+        # Linux / macOS
+        unbound report --packages-only -p /path/to/your-unity-project
+
+        # Windows (PowerShell)
+        unbound.exe report --packages-only -p C:\path\to\your-unity-project
+        ```
+
+        It prints a block like this:
+
+        ```text
+        ===== BEGIN UNBOUND PACKAGE REPORT =====
+        Unbound:         6.0.6
+        OS:              linux/x86_64 (...)
+        Unity Version:   6000.0.71f1 (profile 6000.0)
+        Render Pipeline: URP (17.0.3)
+
+        [Unbound Package Readiness] 2 replaced, 3 runtime missing, 1 editor-only missing
+
+        Runtime com.unity.* packages needing com.unbound.* replacement:
+          - com.unity.cinemachine@3.1.2 (major.minor 3.1) — ...
+        ...
+        ===== END UNBOUND PACKAGE REPORT =====
+        ```
+
+        Copy **everything between `BEGIN` and `END`** and paste it below.
+
+        > **Clean-room policy:** Please do **not** attach or paste Unity package sources, other proprietary C# code, shaders, or assets. Links to public Unity documentation and your own usage descriptions are welcome.
+
+  - type: input
+    id: package_name
+    attributes:
+      label: Unity package ID
+      description: Exact UPM package name from `Packages/manifest.json` (one primary package per issue).
+      placeholder: com.unity.cinemachine
+    validations:
+      required: true
+
+  - type: input
+    id: package_version
+    attributes:
+      label: Version(s) needed
+      description: Exact version or major.minor branch your project uses.
+      placeholder: 3.1.2 (or 2.10.x)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: package_role
+    attributes:
+      label: How does your project use this package?
+      options:
+        - Runtime (needed in Play mode and standalone builds)
+        - Both Runtime and Editor
+        - Editor-only
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact on your project
+      options:
+        - Blocks standalone builds with `--package-provider=unbound`
+        - Blocks opening or running the project in Unbound
+        - Missing a specific API or feature in an existing `com.unbound.*` replacement
+        - Nice to have / planning future migration
+    validations:
+      required: true
+
+  - type: textarea
+    id: package_report
+    attributes:
+      label: Package report (`unbound report --packages-only -p .`)
+      description: Paste everything from `===== BEGIN UNBOUND PACKAGE REPORT =====` through `===== END UNBOUND PACKAGE REPORT =====`.
+      placeholder: |
+        ===== BEGIN UNBOUND PACKAGE REPORT =====
+        ...
+        ===== END UNBOUND PACKAGE REPORT =====
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: used_features
+    attributes:
+      label: Which features and APIs of this package does your project actually use?
+      description: Listing the components, classes, shaders, or workflows you rely on helps us prioritize vertical slices and deliver usable support faster.
+      placeholder: |
+        For example:
+        - CinemachineCamera, CinemachineBrain, CinemachineFollow, CinemachineImpulseSource
+        - Basic noise profiles and blend transitions (not using Timeline integration)
+    validations:
+      required: true

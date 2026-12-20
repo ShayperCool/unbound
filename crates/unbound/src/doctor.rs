@@ -304,28 +304,53 @@ fn some_files(files: &BTreeSet<String>, shown: usize) -> String {
     text
 }
 
-pub fn doctor(
-    args: &ProjectArgs,
-    all: bool,
-    as_json: bool,
-    check_unbound_ready: bool,
-) -> Result<()> {
-    let start = Instant::now();
-    let project = Project::open_with_options(
-        &args.project,
-        &unbound_project::OpenOptions {
-            allow_unreplaced_unity: true,
-            ..Default::default()
-        },
-    )?;
-    let unbound_readiness = (check_unbound_ready
-        || project.package_policy.provider == unbound_project::PackageProvider::Unbound)
-        .then(|| unbound_build::package_gate::audit_unbound_readiness(&project));
-    let project_seconds = start.elapsed().as_secs_f64();
-    let db = project.asset_db();
-    let database_seconds = start.elapsed().as_secs_f64() - project_seconds;
-    let non_folders: Vec<&unbound_project::assetdb::Asset> =
-        db.iter().filter(|a| !a.is_folder).collect();
+/// Compact doctor summary used by `unbound report` (shares the same class inventory,
+/// unimported asset detection, script message analysis, and shader substitution checks as
+/// `unbound doctor`, without the verbose field-by-field serialization dump).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReportDoctorSummary {
+    pub(crate) serialized_files: usize,
+    pub(crate) total_classes: usize,
+    pub(crate) read_classes: usize,
+    pub(crate) unsupported_classes: Vec<ReportClassFinding>,
+    pub(crate) unread_classes: Vec<ReportClassFinding>,
+    pub(crate) unknown_classes: Vec<ReportClassFinding>,
+    pub(crate) unimported_models: Vec<ReportAssetReasonCount>,
+    pub(crate) unimported_textures: Vec<ReportAssetReasonCount>,
+    pub(crate) unsupported_messages: Vec<String>,
+    pub(crate) failed_message_assemblies: Vec<String>,
+    pub(crate) shader_device: String,
+    pub(crate) shader_substitutions_total: usize,
+    pub(crate) shader_substitutions_unmeasured: Vec<String>,
+    pub(crate) play_mode_sprite_atlases: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReportClassFinding {
+    pub(crate) class_id: i32,
+    pub(crate) type_name: String,
+    pub(crate) objects: usize,
+    pub(crate) file_count: usize,
+    pub(crate) detail: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReportAssetReasonCount {
+    pub(crate) reason: String,
+    pub(crate) count: usize,
+    pub(crate) sample_files: Vec<String>,
+}
+
+fn scan_serialized_inventory<'a>(
+    non_folders: &[&'a unbound_project::assetdb::Asset],
+) -> (
+    BTreeMap<i32, Found>,
+    usize,
+    Vec<&'a unbound_project::assetdb::Asset>,
+) {
     let chunks: Vec<_> = non_folders
         .par_chunks(128)
         .enumerate()
@@ -374,6 +399,145 @@ pub fn doctor(
         serialized_assets.extend(local_serialized.into_iter().map(|i| non_folders[i]));
     }
     serialized_assets.sort_by(|a, b| a.path.cmp(&b.path));
+    (found, files, serialized_assets)
+}
+
+fn collect_unimported_models(
+    non_folders: &[&unbound_project::assetdb::Asset],
+) -> Vec<(String, &'static str)> {
+    // Model files of formats Unbound does not import, with why; one whose .meta names a
+    // ScriptedImporter or overrides its importer with one may be imported by a project's
+    // importer and is left out.
+    non_folders
+        .iter()
+        .filter_map(|asset| {
+            let reason = unbound_assets::model::unsupported_format(&asset.file)?;
+            let scripted = unbound_assets::meta::scripted_importer_of(&asset.file).is_some()
+                || unbound_assets::meta::importer_override_hash(&asset.file).is_some();
+            (!scripted).then(|| (asset.path.clone(), reason))
+        })
+        .collect()
+}
+
+fn group_asset_reasons(items: &[(String, &str)]) -> Vec<ReportAssetReasonCount> {
+    let mut grouped: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (path, reason) in items {
+        grouped.entry(*reason).or_default().insert(path.clone());
+    }
+    grouped
+        .into_iter()
+        .map(|(reason, files)| ReportAssetReasonCount {
+            reason: reason.to_string(),
+            count: files.len(),
+            sample_files: files.into_iter().take(3).collect(),
+        })
+        .collect()
+}
+
+pub(crate) fn summarize_for_report(
+    project: &Project,
+    db: &unbound_project::AssetDb,
+    args: &ProjectArgs,
+    target: &str,
+    runtime: &unbound_host::ManagedRuntime,
+) -> Result<ReportDoctorSummary> {
+    let non_folders: Vec<&unbound_project::assetdb::Asset> =
+        db.iter().filter(|a| !a.is_folder).collect();
+    let (found, files, _) = scan_serialized_inventory(&non_folders);
+    let play_mode_atlases = project
+        .settings
+        .play_mode_atlases(non_folders.iter().map(|asset| asset.path.as_str()));
+    let request: Vec<FoundRequest> = found
+        .iter()
+        .map(|(&class_id, f)| FoundRequest {
+            class_id,
+            type_name: &f.type_name,
+            keys: &f.keys,
+            referenced: &f.referenced,
+            documents: &f.documents,
+        })
+        .collect();
+    let release = project.version.to_string();
+    let coverage: Coverage = runtime
+        .call(
+            "class-coverage",
+            &json!({ "release": release, "classes": request }),
+        )
+        .context("classifying the project's classes")?;
+    let messages = message_coverage(project, args, target, runtime).unwrap_or_default();
+    let unimported_models = collect_unimported_models(&non_folders);
+    let unimported_textures = collect_unimported_textures(&non_folders);
+    let (shader_device, shader_subs) = shader_substitutions(project)?;
+
+    let mut unsupported_classes = Vec::new();
+    let mut unread_classes = Vec::new();
+    let mut unknown_classes = Vec::new();
+    let mut read_classes = 0usize;
+    for entry in &coverage.classes {
+        let f = &found[&entry.class_id];
+        let to_finding = || ReportClassFinding {
+            class_id: entry.class_id,
+            type_name: entry.type_name.clone(),
+            objects: f.objects,
+            file_count: f.files.len(),
+            detail: entry.detail.clone(),
+        };
+        match entry.reading.as_str() {
+            "Read" | "Loader" => read_classes += 1,
+            "Unsupported" => unsupported_classes.push(to_finding()),
+            "Unread" => unread_classes.push(to_finding()),
+            "Unknown" => unknown_classes.push(to_finding()),
+            _ => {}
+        }
+    }
+
+    let shader_substitutions_unmeasured = shader_subs
+        .iter()
+        .filter(|(_, unmeasured)| *unmeasured)
+        .map(|(message, _)| message.clone())
+        .collect();
+
+    Ok(ReportDoctorSummary {
+        serialized_files: files,
+        total_classes: coverage.classes.len(),
+        read_classes,
+        unsupported_classes,
+        unread_classes,
+        unknown_classes,
+        unimported_models: group_asset_reasons(&unimported_models),
+        unimported_textures: group_asset_reasons(&unimported_textures),
+        unsupported_messages: messages.messages.iter().map(message_line).collect(),
+        failed_message_assemblies: messages.failed_assemblies,
+        shader_device: shader_device.to_string(),
+        shader_substitutions_total: shader_subs.len(),
+        shader_substitutions_unmeasured,
+        play_mode_sprite_atlases: play_mode_atlases.map(|a| a.doctor_message()),
+    })
+}
+
+pub fn doctor(
+    args: &ProjectArgs,
+    all: bool,
+    as_json: bool,
+    check_unbound_ready: bool,
+) -> Result<()> {
+    let start = Instant::now();
+    let project = Project::open_with_options(
+        &args.project,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )?;
+    let unbound_readiness = (check_unbound_ready
+        || project.package_policy.provider == unbound_project::PackageProvider::Unbound)
+        .then(|| unbound_build::package_gate::audit_unbound_readiness(&project));
+    let project_seconds = start.elapsed().as_secs_f64();
+    let db = project.asset_db();
+    let database_seconds = start.elapsed().as_secs_f64() - project_seconds;
+    let non_folders: Vec<&unbound_project::assetdb::Asset> =
+        db.iter().filter(|a| !a.is_folder).collect();
+    let (found, files, serialized_assets) = scan_serialized_inventory(&non_folders);
     let play_mode_atlases = project
         .settings
         .play_mode_atlases(non_folders.iter().map(|asset| asset.path.as_str()));
@@ -400,18 +564,7 @@ pub fn doctor(
     let target = args.resolved_target();
     let messages = message_coverage(&project, args, &target, &runtime)?;
     let message_seconds = message_start.elapsed().as_secs_f64();
-    // Model files of formats Unbound does not import, with why; one whose .meta names a
-    // ScriptedImporter or overrides its importer with one may be imported by a project's
-    // importer and is left out.
-    let unimported_models: Vec<(String, &str)> = non_folders
-        .iter()
-        .filter_map(|asset| {
-            let reason = unbound_assets::model::unsupported_format(&asset.file)?;
-            let scripted = unbound_assets::meta::scripted_importer_of(&asset.file).is_some()
-                || unbound_assets::meta::importer_override_hash(&asset.file).is_some();
-            (!scripted).then(|| (asset.path.clone(), reason))
-        })
-        .collect();
+    let unimported_models = collect_unimported_models(&non_folders);
     let unimported_textures = collect_unimported_textures(&non_folders);
     let fields_start = Instant::now();
     let field_coverage = fields::report(

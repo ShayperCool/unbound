@@ -4,11 +4,16 @@
 Unity 6 projects. Open your existing project, edit scenes and prefabs, and see changes to
 your C# scripts while the game runs. You can open the same files again in the Unity Editor.
 
+[![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/PWeDB9STqA)
+[![Latest Release](https://img.shields.io/github/v/release/ShayperCool/unbound?label=Release)](https://github.com/ShayperCool/unbound/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 ![Unbound Editor showing a selected hot air balloon above floating islands, with the Hierarchy and Inspector on either side](docs/images/unbound-editor.png)
 
-[Website](https://shaypercool.github.io/unbound-site/) · [Install](#install) ·
-[Open a project](#open-a-project) · [Try the example](#try-the-example) ·
-[CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity)
+[Website](https://shaypercool.github.io/unbound-site/) · [Discord](https://discord.gg/PWeDB9STqA) ·
+[Install](#install) · [Open a project](#open-a-project) · [Try the example](#try-the-example) ·
+[CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity) ·
+[Community](#community)
 
 ## Install
 
@@ -108,6 +113,8 @@ scene in Build Settings and reloads scripts and assets as you save them.
 | Run Unity Test Framework tests and get NUnit XML | `unbound test -p .` |
 | Check for unsupported content | `unbound doctor -p .` |
 | Find missing or stubbed Unity APIs in your code | `unbound api-gaps -p .` |
+| Generate a redacted diagnostic report for a bug report | `unbound report -p .` |
+| Generate a package-readiness report for a package request | `unbound report --packages-only -p .` |
 
 By default, `unbound run` defines `UNITY_EDITOR` like Play mode. Add `--player` to
 compile as a player. Run `unbound run --help` for options including screenshots and
@@ -358,6 +365,36 @@ Windows builds have less test coverage.
   - [ ] 🚧 Interactive Editor windows and unmeasured built-in menus
 
 </details>
+
+## Community
+
+Join the [Unbound Discord server](https://discord.gg/PWeDB9STqA) to get help, share projects,
+and follow development:
+
+- **`#help`** — questions and troubleshooting when running Unity projects in Unbound
+- **`#showcase`** — screenshots, clips, and games running on Unbound
+- **`#ideas-and-packages`** — feature ideas and `com.unbound.*` package priorities
+- **`#contributors`** — Rust, C#, parity probes, and PR coordination
+- **`#general-en` / `#general-ru`** — general chat in English and Russian
+
+## Reporting issues & requesting packages
+
+If your project does not launch, fails to compile, or needs a clean-room `com.unbound.*`
+replacement for a `com.unity.*` package, generate a privacy-redacted report and paste it into the
+matching [GitHub issue template](https://github.com/ShayperCool/unbound/issues/new/choose):
+
+```sh
+# Project is not launching / compile or runtime failure
+unbound report -p /path/to/your-unity-project
+
+# Request a clean-room com.unbound.* replacement for a com.unity.* package
+unbound report --packages-only -p /path/to/your-unity-project
+```
+
+Both commands are read-only and automatically replace your home folder and project root with
+`<HOME>` and `<PROJECT>`. Add `-o report.txt` to save an untruncated report to a file (or `--full`
+for untruncated stdout). You can also join the [Unbound Discord](https://discord.gg/PWeDB9STqA)
+for help, showcase, and package discussions.
 
 ## How it works
 
