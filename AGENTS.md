@@ -153,6 +153,13 @@ these requirements in each worker and reviewer brief.
   For each documented Unity guarantee you implement or rely on, record a control in the Editor
   where applying the guarantee changes the result. For example, let the transform diverge from
   `nextPosition` before testing what happens when `updatePosition` is re-enabled.
+- **Permanent regression capture for every defect or visual/behavioural discrepancy:** Whenever a
+  regression, visual mismatch, or behavioural bug is discovered (in engine subsystems, standalone
+  builds, the Editor, packages, or real projects), the fix MUST add a permanent automated regression
+  test, headless GPU pixel-readback test, or committed parity probe that fails before the fix and
+  passes after it. Never close a visual or functional bug with only a one-off screenshot or manual
+  check; for visual diffs, verify both global metrics and localized anomalies (e.g., tile/block max
+  diff) so small defects cannot hide behind a low full-frame mean.
 
 ### Reviewers
 
@@ -161,6 +168,8 @@ these requirements in each worker and reviewer brief.
   cache version bump, and unrelated conditions used to fit a probe as P1. Treat hot-path
   allocations or quadratic work, release-specific behaviour outside Compat, duplicated logic,
   and retained replaced paths as P2.
+- Closing any regression or visual/behavioural defect without an automated regression test, GPU
+  pixel-readback test, or parity probe that fails before the fix and passes after is a P1.
 - Check that each documented guarantee has a control where it changes the result. A missing
   control is P2, and an implementation that contradicts the documentation is P1 unless an Editor
   capture demonstrates the behaviour.
