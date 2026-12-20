@@ -189,6 +189,11 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
 const PRECOMPILE_CACHE_VERSION: u32 = 29;
 
+/// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
+const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
+/// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unbound's `com.unbound.render-pipelines.universal` package.
+const UNBOUND_URP_SSAO_SCRIPT_GUID: &str = "424d9f4c96b84b3d988183c8413bb640";
+
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
 /// Forward+, Adaptive Probe Volumes, soft-shadow quality tiers, reflection probe blending, SSAO,
@@ -197,6 +202,7 @@ const PRECOMPILE_CACHE_VERSION: u32 = 29;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct UrpPrecompileProfile {
     gpu_resident_drawer: bool,
+    forward: bool,
     deferred: bool,
     forward_plus: bool,
     probe_volumes_l1: bool,
@@ -215,6 +221,7 @@ impl UrpPrecompileProfile {
     fn fold_into(&self, hasher: &mut blake3::Hasher) {
         hasher.update(&[
             u8::from(self.gpu_resident_drawer),
+            u8::from(self.forward),
             u8::from(self.deferred),
             u8::from(self.forward_plus),
             u8::from(self.probe_volumes_l1),
@@ -243,6 +250,7 @@ impl UrpPrecompileProfile {
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_RenderingMode:") {
                 match val.trim() {
+                    "0" => self.forward = true,
                     "1" => self.deferred = true,
                     "2" => self.forward_plus = true,
                     _ => {}
@@ -277,7 +285,8 @@ impl UrpPrecompileProfile {
                 }
             } else if (trimmed.starts_with("m_Name:")
                 && trimmed.contains("ScreenSpaceAmbientOcclusion"))
-                || trimmed.contains("f62c9c65cf3354c93be831c8bc075510")
+                || trimmed.contains(UNITY_URP_SSAO_SCRIPT_GUID)
+                || trimmed.contains(UNBOUND_URP_SSAO_SCRIPT_GUID)
                 || trimmed.starts_with("AOMethod:")
             {
                 self.ssao = true;
@@ -1715,9 +1724,10 @@ fn build_candidate_keyword_sets_with_profile(
             if probe_opts.is_empty() {
                 probe_opts.push(None);
             }
-            // GBuffer passes do not sample SSAO (SSAO is applied in StencilDeferred and
-            // UniversalForward), so skip `_SCREEN_SPACE_OCCLUSION` cross-products on GBuffer.
-            let ssao_opts: &[bool] = if urp_profile.ssao && mode_lower != "universalgbuffer" {
+            // Keep both SSAO-off and SSAO-on candidates across forward and GBuffer passes:
+            // passes that do not declare `_SCREEN_SPACE_OCCLUSION` collapse in `pragmas.select`
+            // at zero compile cost, while GBuffer passes that sample SSAO directly retain it.
+            let ssao_opts: &[bool] = if urp_profile.ssao {
                 &[false, true]
             } else {
                 &[false]
@@ -1811,7 +1821,6 @@ fn build_candidate_keyword_sets_with_profile(
                             && !urp_profile.forward_plus
                             && sh.is_some()
                             && soft == Some("_SHADOWS_SOFT")
-                            && (!urp_profile.ssao || with_ssao)
                         {
                             let mut with_add = kws;
                             with_add.push("_ADDITIONAL_LIGHTS");
@@ -1837,14 +1846,16 @@ fn build_candidate_keyword_sets_with_profile(
                     active_profile_extras.push(terrain);
                 }
             }
+            // Only skip opaque `UniversalForward` SSAO/additional-light combinations when the
+            // active pipeline is deferred-only (no Forward or Forward+ renderer in the profile).
             let deferred_gbuffer_shader = urp_profile.deferred
+                && !urp_profile.forward
+                && !urp_profile.forward_plus
                 && mode_lower == "universalforward"
                 && matches!(
                     shader_name,
                     "Universal Render Pipeline/Lit"
-                        | "Universal Render Pipeline/Complex Lit"
                         | "Universal Render Pipeline/Simple Lit"
-                        | "Universal Render Pipeline/Baked Lit"
                         | "Universal Render Pipeline/Terrain/Lit"
                 );
             for base in &base_sets {
@@ -4487,13 +4498,15 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         assert!(!profile.forward_plus);
 
         // Control: renamed feature without "ScreenSpaceAmbientOcclusion" in m_Name is still
-        // detected via URP's ScreenSpaceAmbientOcclusion script GUID.
-        let mut guid_profile = UrpPrecompileProfile::default();
-        guid_profile.scan_yaml_text(
-            "m_Script: {fileID: 11500000, guid: f62c9c65cf3354c93be831c8bc075510, type: 3}\n\
-             m_Name: CustomAmbientOcclusion\n",
-        );
-        assert!(guid_profile.ssao);
+        // detected via Unity or Unbound URP's ScreenSpaceAmbientOcclusion script GUID.
+        for guid in [UNITY_URP_SSAO_SCRIPT_GUID, UNBOUND_URP_SSAO_SCRIPT_GUID] {
+            let mut guid_profile = UrpPrecompileProfile::default();
+            guid_profile.scan_yaml_text(&format!(
+                "m_Script: {{fileID: 11500000, guid: {guid}, type: 3}}\n\
+                 m_Name: CustomAmbientOcclusion\n"
+            ));
+            assert!(guid_profile.ssao, "expected SSAO detection for guid {guid}");
+        }
 
         // Negative control: disabled additional lights & unrelated renderer feature stay false.
         let mut disabled_profile = UrpPrecompileProfile::default();
@@ -4547,10 +4560,41 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             "expected exact UniversalForward transparent additional-light + lightmap + SSAO variant"
         );
 
-        // Control: Opaque URP/Lit in a Deferred profile renders via UniversalGBuffer rather than
-        // UniversalForward, so opaque UniversalForward does not get the profile-driven
-        // directional-lightmap + SSAO + additional-light-shadow cross-product.
+        // SSAO-off control: when SSAO is present in the asset but inactive at runtime,
+        // transparent UniversalForward must still match additional lights + lightmaps without
+        // `_SCREEN_SPACE_OCCLUSION`.
+        let mut expected_no_ssao: Vec<String> = expected
+            .iter()
+            .filter(|k| k.as_str() != "_SCREEN_SPACE_OCCLUSION")
+            .cloned()
+            .collect();
+        expected_no_ssao.sort();
+        assert!(
+            candidates.contains(&expected_no_ssao),
+            "expected SSAO-off UniversalForward transparent additional-light + lightmap variant"
+        );
+
+        // GBuffer SSAO control: UniversalGBuffer retains `_SCREEN_SPACE_OCCLUSION` candidates for
+        // shaders whose GBuffer pass samples SSAO directly.
         let opaque_lit = vec!["_NORMALMAP".to_string()];
+        let gbuffer_candidates = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalGBuffer"),
+            std::slice::from_ref(&opaque_lit),
+            true,
+            profile,
+            false,
+        );
+        assert!(
+            gbuffer_candidates
+                .iter()
+                .any(|set| set.iter().any(|k| k == "_SCREEN_SPACE_OCCLUSION")),
+            "UniversalGBuffer must retain _SCREEN_SPACE_OCCLUSION candidates when profile.ssao is true"
+        );
+
+        // Control: Opaque URP/Lit in a deferred-only profile renders via UniversalGBuffer rather
+        // than UniversalForward, so opaque UniversalForward does not get the profile-driven
+        // directional-lightmap + SSAO + additional-light-shadow cross-product.
         let opaque_candidates = build_candidate_keyword_sets_with_profile(
             "Universal Render Pipeline/Lit",
             Some("UniversalForward"),
@@ -4565,13 +4609,36 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                     && set.iter().any(|k| k == "_ADDITIONAL_LIGHT_SHADOWS")
                     && set.iter().any(|k| k == "_SCREEN_SPACE_OCCLUSION")
             }),
-            "Deferred opaque UniversalForward must not emit DIRLIGHTMAP_COMBINED + SSAO + _ADDITIONAL_LIGHT_SHADOWS bloat"
+            "Deferred-only opaque UniversalForward must not emit DIRLIGHTMAP_COMBINED + SSAO + _ADDITIONAL_LIGHT_SHADOWS bloat"
+        );
+
+        // Mixed renderer control: a pipeline with both Deferred and Forward renderers must retain
+        // opaque UniversalForward SSAO + additional-light + lightmap variants.
+        let mut mixed_profile = profile;
+        mixed_profile.scan_yaml_text("m_RenderingMode: 0\n");
+        assert!(mixed_profile.forward && mixed_profile.deferred);
+        let mixed_opaque = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            std::slice::from_ref(&opaque_lit),
+            true,
+            mixed_profile,
+            false,
+        );
+        assert!(
+            mixed_opaque.iter().any(|set| {
+                set.iter().any(|k| k == "DIRLIGHTMAP_COMBINED")
+                    && set.iter().any(|k| k == "_ADDITIONAL_LIGHT_SHADOWS")
+                    && set.iter().any(|k| k == "_SCREEN_SPACE_OCCLUSION")
+            }),
+            "Mixed Deferred+Forward profile must retain opaque UniversalForward SSAO + additional-light + lightmap variants"
         );
 
         // Control: Forward+ pipelines evaluate punctual lights via `_FORWARD_PLUS` rather than
         // `_ADDITIONAL_LIGHTS`, so active_profile_extras must not emit `_FORWARD_PLUS` +
         // `_ADDITIONAL_LIGHT_SHADOWS` bloat.
         let mut fplus_profile = profile;
+        fplus_profile.deferred = false;
         fplus_profile.forward_plus = true;
         let fplus_candidates = build_candidate_keyword_sets_with_profile(
             "Universal Render Pipeline/Lit",
@@ -4613,7 +4680,8 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                 && let Some((k, v)) = line.split_once('=')
                 && k.trim() == "opt-level"
             {
-                sections.insert(sec.clone(), v.trim().trim_matches('"').to_string());
+                let value = v.split('#').next().unwrap_or(v).trim().trim_matches('"');
+                sections.insert(sec.clone(), value.to_string());
             }
         }
 
